@@ -158,6 +158,16 @@ impl JitSession {
             .is_some_and(|register| amount > register.max_amount)
     }
 
+    // Inbound the receiver checks is the payment plus this cushion, capped by max_amount.
+    pub(crate) fn inbound_cushion_within_registration(&self, peer: &Pubkey, payment: u128) -> u128 {
+        let Some(register) = self.registrations.get(peer) else {
+            return 0;
+        };
+        self.config
+            .inbound_cushion
+            .min(register.max_amount.saturating_sub(payment))
+    }
+
     pub(crate) fn clear_session(&mut self, peer: Pubkey) -> bool {
         self.pending_registers.remove(&peer);
         if self.registered_lsp == Some(peer) {
@@ -553,6 +563,33 @@ mod tests {
             jit_channel_funding_amount(u128::MAX, 1, 0, u128::MAX),
             Err("JIT funding amount overflows")
         );
+    }
+
+    #[test]
+    fn inbound_cushion_stays_inside_the_registered_maximum() {
+        let peer = gen_rand_fiber_public_key();
+        let mut session = JitSession::new(JitChannelConfig {
+            inbound_cushion: 50,
+            ..JitChannelConfig::default()
+        });
+        session.insert_registration(
+            peer,
+            JitChannelRegister {
+                funding_udt_type_script: None,
+                max_amount: 100,
+                open_fee: 0,
+            },
+        );
+        assert_eq!(session.inbound_cushion_within_registration(&peer, 100), 0);
+        assert_eq!(session.inbound_cushion_within_registration(&peer, 80), 20);
+        assert_eq!(session.inbound_cushion_within_registration(&peer, 40), 50);
+
+        let reserved = 10;
+        let cushion = session.inbound_cushion_within_registration(&peer, 80);
+        let total = jit_channel_funding_amount(80, reserved, cushion, 1_000).unwrap();
+        let inbound = total - reserved;
+        assert!(inbound <= 100);
+        assert_eq!(inbound, 100);
     }
 
     #[test]

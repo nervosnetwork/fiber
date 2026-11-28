@@ -359,6 +359,29 @@ fn trampoline_success_is_this_forward(
         })
 }
 
+/// Node that refused a fee, when this hop can still see that attribution.
+///
+/// An intermediate trampoline wraps the downstream error with its own key, so
+/// the payer cannot read the inner packet. Carry the refusing node's id on the
+/// wrapper when the failure is `FeeInsufficient`.
+fn attributed_fee_refusal_node(
+    session: &fiber_types::PaymentSession,
+    error_code: TlcErrorCode,
+    packet: Option<&TlcErrPacket>,
+) -> Option<Pubkey> {
+    if error_code != TlcErrorCode::FeeInsufficient {
+        return None;
+    }
+    let packet = packet?;
+    session.attempts().rev().find_map(|attempt| {
+        let decoded = packet.decode(&attempt.session_key, attempt.hops_public_keys())?;
+        if decoded.error.error_code != TlcErrorCode::FeeInsufficient {
+            return None;
+        }
+        decoded.error.error_node_id()
+    })
+}
+
 /// `expected_peer` is set only when this node originated the payment.
 fn outgoing_channel_can_carry_hop(
     channel_peer: Pubkey,
@@ -2423,30 +2446,31 @@ where
                 .await;
             }
             NetworkActorEvent::RetrySendPayment(payment_hash, attempt_id) => {
+                // A reserved channel can already look routable. That used to skip
+                // the upstream check and forward after the incoming TLC was gone.
+                if state.jit_payment_depends_on_upstream(payment_hash)
+                    && !state.jit_upstream_still_held(payment_hash)
+                {
+                    state.jit_retry_delay_ms.remove(&payment_hash);
+                    state
+                        .fail_jit_payment(payment_hash, "upstream TLC is no longer held")
+                        .await;
+                    let network_graph = self.network_graph.clone();
+                    state.drain_jit_pumps(&myself, network_graph).await;
+                    return Ok(());
+                }
                 if state.jit_retry_should_wait(payment_hash) {
-                    if state.jit_upstream_still_held(payment_hash) {
-                        // Stretch the wait so a parked payment does not wake the actor
-                        // every 50 ms for the whole TLC lifetime. ChannelReady resets it.
-                        let (delay_ms, next_delay_ms) =
-                            jit_retry_backoff(state.jit_retry_delay_ms.get(&payment_hash).copied());
-                        state.jit_retry_delay_ms.insert(payment_hash, next_delay_ms);
-                        std::mem::drop(myself.send_after(
-                            Duration::from_millis(delay_ms),
-                            move || {
-                                NetworkActorMessage::new_event(NetworkActorEvent::RetrySendPayment(
-                                    payment_hash,
-                                    attempt_id,
-                                ))
-                            },
-                        ));
-                    } else {
-                        state.jit_retry_delay_ms.remove(&payment_hash);
-                        state
-                            .fail_jit_payment(payment_hash, "upstream TLC is no longer held")
-                            .await;
-                        let network_graph = self.network_graph.clone();
-                        state.drain_jit_pumps(&myself, network_graph).await;
-                    }
+                    // Stretch the wait so a parked payment does not wake the actor
+                    // every 50 ms for the whole TLC lifetime. ChannelReady resets it.
+                    let (delay_ms, next_delay_ms) =
+                        jit_retry_backoff(state.jit_retry_delay_ms.get(&payment_hash).copied());
+                    state.jit_retry_delay_ms.insert(payment_hash, next_delay_ms);
+                    std::mem::drop(myself.send_after(Duration::from_millis(delay_ms), move || {
+                        NetworkActorMessage::new_event(NetworkActorEvent::RetrySendPayment(
+                            payment_hash,
+                            attempt_id,
+                        ))
+                    }));
                     return Ok(());
                 }
                 state.jit_retry_delay_ms.remove(&payment_hash);
@@ -3678,7 +3702,7 @@ where
                 }));
             }
             NetworkActorCommand::JitUpstreamTlcRemoved(payment_hash) => {
-                if state.jit_payment_is_waiting(payment_hash)
+                if state.jit_payment_depends_on_upstream(payment_hash)
                     && !state.jit_upstream_still_held(payment_hash)
                 {
                     state
@@ -5322,6 +5346,18 @@ where
                 None,
             ));
         }
+        if state.trampoline_forward_needs_upstream(payment_hash)
+            && !state.jit_upstream_still_held(payment_hash)
+        {
+            error!(
+                "Refusing to forward payment {:?} because its upstream TLC is gone",
+                payment_hash
+            );
+            return Err(TlcErr::new_node_fail(
+                TlcErrorCode::TemporaryNodeFailure,
+                state.get_public_key(),
+            ));
+        }
         let Some(channel_state) = state.store.get_channel_actor_state(&channel_id) else {
             return Err(TlcErr::new_channel_fail(
                 TlcErrorCode::UnknownNextPeer,
@@ -5494,12 +5530,13 @@ where
                 max_parts,
             } => {
                 // JIT opens are CKB channels. A UDT forward is a normal route and
-                // must not be priced with the CKB open fee.
+                // must not be priced with the CKB open fee. Equality is a missing
+                // fee for every asset except a CKB hop whose open fee is explicitly 0.
                 let jit_ckb_forward = udt_type_script.is_none();
+                let allow_equal_fee =
+                    jit_ckb_forward && state.jit.allows_zero_open_fee(&next_node_id);
                 if incoming_amount < amount_to_forward
-                    || (jit_ckb_forward
-                        && incoming_amount == amount_to_forward
-                        && !state.jit.allows_zero_open_fee(&next_node_id))
+                    || (incoming_amount == amount_to_forward && !allow_equal_fee)
                 {
                     error!(
                         "Trampoline forwarding fee insufficient: incoming {}, forward {}",
@@ -6782,6 +6819,9 @@ where
                 if channel.get_local_balance().saturating_sub(offered) < amount {
                     return None;
                 }
+                if !Self::channel_can_forward_jit_amount(&channel, amount) {
+                    return None;
+                }
                 let candidate = matches!(
                     channel.state,
                     ChannelState::ChannelReady | ChannelState::Stale
@@ -6798,11 +6838,43 @@ where
             .collect()
     }
 
-    fn jit_payment_is_waiting(&self, payment_hash: Hash256) -> bool {
-        self.jit.is_waiting(payment_hash) || self.jit.is_waiting_for_existing_channel(payment_hash)
+    fn channel_can_forward_jit_amount(channel: &ChannelActorState, amount: u128) -> bool {
+        channel.can_be_tlc_sender()
+            && channel.local_tlc_info.enabled
+            && (channel.local_tlc_info.tlc_minimum_value == 0
+                || amount >= channel.local_tlc_info.tlc_minimum_value)
+    }
+
+    /// A JIT payment that must not be forwarded once its incoming TLC is gone.
+    ///
+    /// Reservations are included. A ready channel is no longer "waiting", but the
+    /// payment is still bound to the upstream TLC until it is forwarded or failed.
+    fn jit_payment_depends_on_upstream(&self, payment_hash: Hash256) -> bool {
+        self.jit.tracks_payment(payment_hash)
+            || self.jit.is_direct_retry(payment_hash)
+            || self.jit.is_waiting_for_existing_channel(payment_hash)
+    }
+
+    fn trampoline_forward_needs_upstream(&self, payment_hash: Hash256) -> bool {
+        self.store
+            .get_payment_session(payment_hash)
+            .is_some_and(|session| {
+                session
+                    .request
+                    .trampoline_context
+                    .as_ref()
+                    .is_some_and(|context| !context.previous_tlcs.is_empty())
+            })
     }
 
     fn jit_downstream_is_routable(&self, peer: &Pubkey, payment_hash: Hash256) -> bool {
+        let Some(amount) = self
+            .store
+            .get_payment_session(payment_hash)
+            .map(|session| session.request.amount)
+        else {
+            return false;
+        };
         self.peer_channel_index
             .get_channels(peer)
             .into_iter()
@@ -6817,6 +6889,9 @@ where
                 let Some(channel) = self.store.get_channel_actor_state(&channel_id) else {
                     return false;
                 };
+                if !Self::channel_can_forward_jit_amount(&channel, amount) {
+                    return false;
+                }
                 channel.state == ChannelState::ChannelReady
                     && channel.funding_udt_type_script.is_none()
                     && channel.connectivity_state == ChannelConnectivityState::Online
@@ -7072,19 +7147,6 @@ where
         }
 
         let amount = session.request.amount;
-        if self.jit.service_enabled() && self.jit.is_registered(&target) {
-            if self.jit.config().open_fee_required() {
-                self.fail_jit_payment(payment_hash, "JIT open fee is not configured")
-                    .await;
-                return None;
-            }
-            let max_fee = session.request.max_fee_amount.unwrap_or(0);
-            if max_fee < self.jit.config().open_fee_amount() {
-                self.fail_jit_payment(payment_hash, "trampoline fee does not cover JIT open fee")
-                    .await;
-                return None;
-            }
-        }
         let has_ckb_channel = self.peer_has_ckb_channel(&target, amount, payment_hash);
         let channel_can_forward = self.peer_ckb_channel_can_forward(&target, amount, payment_hash);
         if channel_can_forward && self.jit.begin_direct_retry(payment_hash) {
@@ -7179,6 +7241,23 @@ where
             return None;
         }
 
+        // The open fee is required only when this node actually opens a channel.
+        // A channel that already exists is paid a normal routing fee, including
+        // one that is still reestablishing.
+        if self.jit.service_enabled() && self.jit.is_registered(&target) {
+            if self.jit.config().open_fee_required() {
+                self.fail_jit_payment(payment_hash, "JIT open fee is not configured")
+                    .await;
+                return None;
+            }
+            let max_fee = session.request.max_fee_amount.unwrap_or(0);
+            if max_fee < self.jit.config().open_fee_amount() {
+                self.fail_jit_payment(payment_hash, "trampoline fee does not cover JIT open fee")
+                    .await;
+                return None;
+            }
+        }
+
         let reserved = match reserved_capacity(&self.default_shutdown_script, &None) {
             Ok(capacity) => capacity.as_u64() as u128,
             Err(err) => {
@@ -7193,7 +7272,8 @@ where
         let funding_amount = match jit_channel_funding_amount(
             amount,
             reserved,
-            self.jit.config().inbound_cushion,
+            self.jit
+                .inbound_cushion_within_registration(&target, amount),
             self.jit.config().max_funding,
         ) {
             Ok(total) => total,
@@ -9709,6 +9789,8 @@ where
         let error_code = session
             .last_error_code
             .unwrap_or(TlcErrorCode::TemporaryNodeFailure);
+        let failing_node = attributed_fee_refusal_node(&session, error_code, last_error_packet)
+            .unwrap_or_else(|| self.get_public_key());
         for prev_tlc in &context.previous_tlcs {
             if let Some(channel) = self
                 .store
@@ -9742,7 +9824,7 @@ where
                 });
             let wrapper_packet = TlcErrPacket::new_trampoline_failed(
                 error_code,
-                self.get_public_key(),
+                failing_node,
                 inner_error_packet,
                 &shared_secret,
             );

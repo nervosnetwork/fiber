@@ -528,6 +528,33 @@ struct ResolvedRoute {
     final_hop_expiry_delta_override: Option<u64>,
 }
 
+fn choose_jit_trampoline_fees(
+    generous: Vec<u128>,
+    minimal: Vec<u128>,
+    routing_budget: u128,
+    open_fee: u128,
+    max_fee_amount: u128,
+) -> Result<(Vec<u128>, u128), PathFindError> {
+    let last = generous.len() - 1;
+    let generous_routing = checked_sum_u128(
+        generous[..last].iter().copied(),
+        "JIT trampoline routing fees",
+    )?;
+    if generous_routing <= routing_budget {
+        return Ok((generous, generous_routing));
+    }
+    let minimal_routing = checked_sum_u128(
+        minimal[..last].iter().copied(),
+        "JIT trampoline routing fees",
+    )?;
+    if minimal_routing <= routing_budget {
+        return Ok((minimal, minimal_routing));
+    }
+    Err(PathFindError::Other(format!(
+        "max_fee_amount is too low for the route to the JIT liquidity node: open fee {open_fee}, trampoline routing {minimal_routing}, fee cap {max_fee_amount}"
+    )))
+}
+
 impl<S> NetworkGraph<S>
 where
     S: NetworkGraphStateStore
@@ -1784,16 +1811,18 @@ where
                 "max_fee_amount {max_fee_amount} does not cover the invoice JIT open fee {open_fee}"
             ))
         })?;
-        let fees = self.jit_trampoline_hop_fees(final_amount, open_fee, hops)?;
-        let intermediate_fees = checked_sum_u128(
-            fees[..fees.len() - 1].iter().copied(),
-            "JIT trampoline routing fees",
+        // Ten times the default rate is headroom for hops that charge more than
+        // the default. A cap that covers the default rate but not that headroom
+        // still pays the default rate. It does not reject the route.
+        let generous = self.jit_trampoline_hop_fees(final_amount, open_fee, hops, 10)?;
+        let minimal = self.jit_trampoline_hop_fees(final_amount, open_fee, hops, 1)?;
+        let (fees, intermediate_fees) = choose_jit_trampoline_fees(
+            generous,
+            minimal,
+            routing_budget,
+            open_fee,
+            max_fee_amount,
         )?;
-        if intermediate_fees > routing_budget {
-            return Err(PathFindError::Other(format!(
-                "max_fee_amount is too low for the route to the JIT liquidity node: open fee {open_fee}, trampoline routing {intermediate_fees}, fee cap {max_fee_amount}"
-            )));
-        }
         let path_max_fee = routing_budget - intermediate_fees;
         let delivered = checked_add_u128(
             final_amount,
@@ -1921,6 +1950,7 @@ where
         final_amount: u128,
         open_fee: u128,
         hops: &[Pubkey],
+        hop_multiple: u128,
     ) -> Result<Vec<u128>, PathFindError> {
         let mut fees = vec![0u128; hops.len()];
         let last = hops.len() - 1;
@@ -1931,7 +1961,7 @@ where
                 calculate_tlc_forward_fee(amount_to_deliver, DEFAULT_FEE_RATE as u128).map_err(
                     |err| PathFindError::Other(format!("invalid JIT trampoline fee: {err}")),
                 )?;
-            let fee = checked_mul_u128(one_hop_fee.max(1), 10, "JIT trampoline hop fee")?;
+            let fee = checked_mul_u128(one_hop_fee.max(1), hop_multiple, "JIT trampoline hop fee")?;
             fees[idx] = fee;
             amount_to_deliver =
                 checked_add_u128(amount_to_deliver, fee, "JIT trampoline forward amount")?;
@@ -3376,4 +3406,28 @@ pub trait NetworkGraphStateStore {
     fn get_jit_tracking(&self) -> Option<PersistedJit>;
     /// Replaces the saved JIT tracking snapshot.
     fn insert_jit_tracking(&self, tracking: PersistedJit);
+}
+
+#[cfg(test)]
+mod jit_fee_tests {
+    use super::choose_jit_trampoline_fees;
+
+    #[test]
+    fn default_rate_fits_when_the_tenfold_estimate_does_not() {
+        let generous = vec![1_010, 1_000];
+        let minimal = vec![101, 1_000];
+        let (chosen, routing) =
+            choose_jit_trampoline_fees(generous.clone(), minimal.clone(), 1_010, 1_000, 2_010)
+                .unwrap();
+        assert_eq!(chosen, generous);
+        assert_eq!(routing, 1_010);
+
+        let (chosen, routing) =
+            choose_jit_trampoline_fees(generous.clone(), minimal.clone(), 101, 1_000, 1_101)
+                .unwrap();
+        assert_eq!(chosen, minimal);
+        assert_eq!(routing, 101);
+
+        assert!(choose_jit_trampoline_fees(generous, minimal, 100, 1_000, 1_100).is_err());
+    }
 }
