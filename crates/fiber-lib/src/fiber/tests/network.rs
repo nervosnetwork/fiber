@@ -2845,9 +2845,11 @@ impl MockChainActorMiddleware for CkbTxFailureMockMiddleware {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
 struct HoldFirstSign(Option<tokio::sync::mpsc::Sender<CkbChainMessage>>);
 
+#[cfg(not(target_arch = "wasm32"))]
 #[async_trait::async_trait]
 impl MockChainActorMiddleware for HoldFirstSign {
     async fn handle(
@@ -2870,6 +2872,7 @@ impl MockChainActorMiddleware for HoldFirstSign {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn test_open_channel_retries_timed_out_sign_funding_tx() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
