@@ -2846,7 +2846,76 @@ impl MockChainActorMiddleware for CkbTxFailureMockMiddleware {
 }
 
 #[derive(Clone, Debug)]
-struct SignFundingTxFailureMockMiddleware;
+struct HoldFirstSign(Option<tokio::sync::mpsc::Sender<CkbChainMessage>>);
+
+#[async_trait::async_trait]
+impl MockChainActorMiddleware for HoldFirstSign {
+    async fn handle(
+        &mut self,
+        _: ActorRef<CkbChainMessage>,
+        message: CkbChainMessage,
+        _: &mut MockChainActorState,
+    ) -> Result<Option<CkbChainMessage>, ActorProcessingErr> {
+        if matches!(message, CkbChainMessage::Sign(..)) {
+            if let Some(first) = self.0.take() {
+                first.send(message).await.unwrap();
+                return Ok(None);
+            }
+        }
+        Ok(Some(message))
+    }
+
+    fn clone_box(&self) -> Box<dyn MockChainActorMiddleware> {
+        Box::new(self.clone())
+    }
+}
+
+#[tokio::test]
+async fn test_open_channel_retries_timed_out_sign_funding_tx() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut opener = NetworkNode::new_with_config(
+        NetworkNodeConfig::builder()
+            .mock_chain_actor_middleware(Box::new(HoldFirstSign(Some(tx))))
+            .build(),
+    )
+    .await;
+    let mut peer = NetworkNode::new_with_config(
+        NetworkNodeConfig::builder()
+            .fiber_config_updater(|config| {
+                config.auto_accept_channel_ckb_funding_amount =
+                    Some(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT);
+            })
+            .build(),
+    )
+    .await;
+    opener.connect_to(&mut peer).await;
+    open_channel_from_peer(&opener, peer.pubkey, 100_000_000_000).await;
+
+    let CkbChainMessage::Sign(_, first_reply) =
+        tokio::time::timeout(event_wait_timeout(), rx.recv())
+            .await
+            .expect("signing request did not arrive")
+            .expect("chain actor dropped")
+    else {
+        panic!("expected signing request");
+    };
+    // Keep the reply port alive: the call must time out, not fail with SenderError.
+    tokio::time::pause();
+    tokio::time::advance(
+        first_reply.get_timeout().expect("signing deadline") + Duration::from_millis(1),
+    )
+    .await;
+    tokio::time::resume();
+    opener
+        .expect_event(|e| matches!(e, NetworkServiceEvent::ChannelReady(..)))
+        .await;
+    assert!(first_reply.is_closed());
+}
+
+#[derive(Clone, Debug, Default)]
+struct SignFundingTxFailureMockMiddleware {
+    attempted: bool,
+}
 #[async_trait::async_trait]
 impl MockChainActorMiddleware for SignFundingTxFailureMockMiddleware {
     async fn handle(
@@ -2857,9 +2926,10 @@ impl MockChainActorMiddleware for SignFundingTxFailureMockMiddleware {
     ) -> Result<Option<CkbChainMessage>, ActorProcessingErr> {
         match message {
             CkbChainMessage::Sign(_tx, reply_port) => {
-                // Return an error to simulate signing failure
                 use crate::ckb::FundingError;
                 use ckb_sdk::unlock::UnlockError;
+                assert!(!self.attempted, "permanent signing errors must not retry");
+                self.attempted = true;
                 let error = FundingError::CkbTxUnlockError(UnlockError::Other(anyhow!(
                     "Mock signing failure for testing"
                 )));
@@ -2970,7 +3040,7 @@ async fn test_abort_funding_on_sign_funding_tx_failure() {
     let funding_amount_a = 10_000_000_000u128;
     let funding_amount_b: u128 = funding_amount_a;
     // Put middleware on both nodes since either one might trigger signing
-    let middleware = Box::new(SignFundingTxFailureMockMiddleware);
+    let middleware = Box::new(SignFundingTxFailureMockMiddleware::default());
     let mut node_a = NetworkNode::new_with_config(
         NetworkNodeConfig::builder()
             .mock_chain_actor_middleware(middleware.clone())
