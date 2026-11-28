@@ -57,6 +57,7 @@ pub(crate) struct JitSession {
     direct_route_retried: HashSet<Hash256>,
     waiting_existing: HashSet<Hash256>,
     reserved: HashMap<Hash256, (Pubkey, Hash256)>,
+    restored_forwards: HashSet<Hash256>,
 }
 
 impl JitSession {
@@ -76,6 +77,7 @@ impl JitSession {
             direct_route_retried: HashSet::new(),
             waiting_existing: HashSet::new(),
             reserved: HashMap::new(),
+            restored_forwards: HashSet::new(),
         }
     }
 
@@ -238,6 +240,46 @@ impl JitSession {
 
     pub(crate) fn release_reservation(&mut self, payment_hash: Hash256) {
         self.reserved.retain(|_, (_, owner)| *owner != payment_hash);
+        self.restored_forwards.remove(&payment_hash);
+    }
+
+    // An in-flight open keeps this peer's slot. A ready channel on another id is
+    // reserved and woken once. An empty slot is claimed so that reservation is
+    // forwarded with the open.
+    pub(crate) fn restore_ready_channel(
+        &mut self,
+        peer: Pubkey,
+        channel_id: Hash256,
+        payment_hash: Hash256,
+        from_open: bool,
+    ) {
+        let existing = self.open_id(&peer);
+        if from_open || existing.is_none() {
+            self.record_open(peer, channel_id, payment_hash);
+        } else if existing != Some(channel_id) {
+            self.restored_forwards.insert(payment_hash);
+        }
+        self.reserve_channel(peer, channel_id, payment_hash);
+    }
+
+    pub(crate) fn restored_forward_channels(&self, peer: &Pubkey) -> Vec<Hash256> {
+        self.reserved
+            .iter()
+            .filter_map(|(channel_id, (reserved_peer, payment_hash))| {
+                (*reserved_peer == *peer && self.restored_forwards.contains(payment_hash))
+                    .then_some(*channel_id)
+            })
+            .collect()
+    }
+
+    pub(crate) fn take_restored_forward(&mut self, channel_id: Hash256) -> Option<Hash256> {
+        let payment_hash = self
+            .reserved
+            .get(&channel_id)
+            .map(|(_, payment)| *payment)?;
+        self.restored_forwards
+            .remove(&payment_hash)
+            .then_some(payment_hash)
     }
 
     pub(crate) fn allows_channel_for_payment(
@@ -687,6 +729,44 @@ mod tests {
         assert!(restored.has_open(&peer));
         assert!(restored.allows_channel_for_payment(channel_id, first));
         assert!(!restored.allows_channel_for_payment(channel_id, second));
+    }
+
+    #[test]
+    fn ready_reservation_keeps_a_different_in_flight_open() {
+        let peer = gen_rand_fiber_public_key();
+        let mut session = JitSession::new(JitChannelConfig::default());
+        let reserved_payment = Hash256::from([1u8; 32]);
+        let opening_payment = Hash256::from([2u8; 32]);
+        let reserved_channel = Hash256::from([3u8; 32]);
+        let opening_channel = Hash256::from([4u8; 32]);
+
+        session.record_open(peer, opening_channel, opening_payment);
+        session.restore_ready_channel(peer, reserved_channel, reserved_payment, false);
+
+        assert_eq!(session.open_id(&peer), Some(opening_channel));
+        assert_eq!(session.open_payment(&peer), Some(opening_payment));
+        assert!(session.allows_channel_for_payment(reserved_channel, reserved_payment));
+        assert!(!session.allows_channel_for_payment(reserved_channel, opening_payment));
+        assert_eq!(
+            session.take_restored_forward(reserved_channel),
+            Some(reserved_payment)
+        );
+        assert!(session.take_restored_forward(reserved_channel).is_none());
+    }
+
+    #[test]
+    fn lone_ready_reservation_claims_the_open_slot() {
+        let peer = gen_rand_fiber_public_key();
+        let mut session = JitSession::new(JitChannelConfig::default());
+        let payment = Hash256::from([1u8; 32]);
+        let channel_id = Hash256::from([3u8; 32]);
+
+        session.restore_ready_channel(peer, channel_id, payment, false);
+
+        assert_eq!(session.open_id(&peer), Some(channel_id));
+        assert_eq!(session.open_payment(&peer), Some(payment));
+        assert!(session.allows_channel_for_payment(channel_id, payment));
+        assert!(session.restored_forward_channels(&peer).is_empty());
     }
 
     #[test]

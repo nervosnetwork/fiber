@@ -6558,21 +6558,47 @@ where
         outpoint: &OutPoint,
         network_graph: Arc<RwLock<NetworkGraph<S>>>,
     ) {
-        let Some(channel_id) = self.jit.open_id(peer) else {
+        if let Some(channel_id) = self.jit.open_id(peer) {
+            if self.channel_funding_outpoint_is(channel_id, outpoint) {
+                let Some(payment_hash) = self.jit.take_funded_payment(peer) else {
+                    return;
+                };
+                self.jit.reserve_channel(*peer, channel_id, payment_hash);
+                self.dispatch_ready_jit_payment(myself, *peer, payment_hash, network_graph)
+                    .await;
+                return;
+            }
+        }
+
+        let Some(channel_id) = self
+            .jit
+            .restored_forward_channels(peer)
+            .into_iter()
+            .find(|channel_id| self.channel_funding_outpoint_is(*channel_id, outpoint))
+        else {
             return;
         };
-        let same_channel = self
-            .store
+        let Some(payment_hash) = self.jit.take_restored_forward(channel_id) else {
+            return;
+        };
+        self.dispatch_ready_jit_payment(myself, *peer, payment_hash, network_graph)
+            .await;
+    }
+
+    fn channel_funding_outpoint_is(&self, channel_id: Hash256, outpoint: &OutPoint) -> bool {
+        self.store
             .get_channel_actor_state(&channel_id)
             .and_then(|channel| channel.get_funding_transaction_outpoint())
-            .is_some_and(|known| &known == outpoint);
-        if !same_channel {
-            return;
-        }
-        let Some(payment_hash) = self.jit.take_funded_payment(peer) else {
-            return;
-        };
-        self.jit.reserve_channel(*peer, channel_id, payment_hash);
+            .is_some_and(|known| &known == outpoint)
+    }
+
+    async fn dispatch_ready_jit_payment(
+        &mut self,
+        myself: &ActorRef<NetworkActorMessage>,
+        peer: Pubkey,
+        payment_hash: Hash256,
+        network_graph: Arc<RwLock<NetworkGraph<S>>>,
+    ) {
         // Pathfinding reads the stored reservation, so write it before the retry runs.
         self.persist_jit();
         if !self.jit_upstream_still_held(payment_hash) {
@@ -6592,7 +6618,7 @@ where
             self.drain_jit_pumps(myself, network_graph).await;
             return;
         }
-        self.jit.schedule_pump(*peer);
+        self.jit.schedule_pump(peer);
         self.drain_jit_pumps(myself, network_graph).await;
         self.persist_jit();
     }
@@ -6668,8 +6694,8 @@ where
         };
         match channel.state {
             ChannelState::ChannelReady | ChannelState::Stale => {
-                self.jit.record_open(peer, channel_id, payment_hash);
-                self.jit.reserve_channel(peer, channel_id, payment_hash);
+                self.jit
+                    .restore_ready_channel(peer, channel_id, payment_hash, from_open);
             }
             ChannelState::ShuttingDown(_) | ChannelState::Closed(_) => {
                 self.jit.enqueue(peer, payment_hash);

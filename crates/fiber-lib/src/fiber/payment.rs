@@ -105,16 +105,10 @@ fn payment_max_fee(
                 "max fee rate does not cover the invoice JIT open fee: {rate_cap} < {open_fee}"
             ));
         }
-        let cap = match requested_max_fee {
+        return Ok(match requested_max_fee {
             Some(requested) => requested.min(rate_cap),
             None => rate_cap,
-        };
-        if cap < open_fee {
-            return Err(format!(
-                "max fee rate does not cover the invoice JIT open fee: {cap} < {open_fee}"
-            ));
-        }
-        return Ok(cap);
+        });
     }
 
     let routed_amount = amount.checked_add(open_fee).ok_or_else(|| {
