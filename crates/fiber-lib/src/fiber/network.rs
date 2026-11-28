@@ -1,3 +1,9 @@
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub(crate) mod simulation;
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub use simulation::{start_node, SimulatedNode};
+
 use crate::fiber_types::{PaymentSessionKey, UpstreamTlcKey};
 use crate::store::actor::StoreActorMessage;
 use ckb_hash::blake2b_256;
@@ -276,10 +282,10 @@ const ASSUME_GOSSIP_ACTOR_ALIVE: &str = "gossip actor must be alive";
 const MAINTAINING_CONNECTIONS_INTERVAL: Duration = Duration::from_secs(1200);
 
 // The duration for which we will check all channels.
-#[cfg(debug_assertions)]
-// use a short interval for debugging build
+#[cfg(any(debug_assertions, feature = "simulation"))]
+// use a short interval for debugging and deterministic simulation builds
 pub(crate) const CHECK_CHANNELS_INTERVAL: Duration = Duration::from_secs(3);
-#[cfg(not(debug_assertions))]
+#[cfg(not(any(debug_assertions, feature = "simulation")))]
 pub(crate) const CHECK_CHANNELS_INTERVAL: Duration = Duration::from_secs(60);
 
 const CHECK_CHANNELS_SHUTDOWN_INTERVAL: Duration = Duration::from_secs(300);
@@ -1036,6 +1042,20 @@ pub enum FiberActorCommand {
     ActivateInProcessPeer(Pubkey, RpcReplyPort<Result<(), String>>),
     /// Remove a previously registered co-located Fiber endpoint.
     UnregisterInProcessPeer(Pubkey),
+    /// Register the output queue for a simulated TCP link.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    RegisterSimulatedPeer {
+        pubkey: Pubkey,
+        sender: crate::simulation::SimulatedPeerSender,
+        features: FeatureVector,
+        reply: RpcReplyPort<Result<(), String>>,
+    },
+    /// Resume channels after the simulated peer link is ready.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    ActivateSimulatedPeer(Pubkey, RpcReplyPort<Result<(), String>>),
+    /// Disconnect channels from the simulated peer.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    UnregisterSimulatedPeer(Pubkey),
     /// Disconnect the peer of a local channel whose external-signing buffer overflowed.
     DisconnectPeerForChannelOverflow(Hash256),
     // Check hold tlcs that have expired and need to be removed.
@@ -1110,7 +1130,11 @@ pub enum FiberActorCommand {
         SubmitChannelSignatureCommand,
         RpcReplyPort<Result<fiber_types::SubmitSignatureOutcome, String>>,
     ),
-    #[cfg(any(test, feature = "bench"))]
+    #[cfg(any(
+        test,
+        feature = "bench",
+        all(feature = "simulation", not(target_arch = "wasm32"))
+    ))]
     GetChannelActor(Hash256, RpcReplyPort<Option<ActorRef<ChannelActorMessage>>>),
     // Send an onion packet to the next hop. The `PeeledPaymentOnionPacket::current` contains
     // the hop data for the current node.
@@ -1772,6 +1796,8 @@ pub(crate) struct FiberActorCore<S, C> {
     store_actor: Option<ActorRef<StoreActorMessage>>,
     network_graph: Arc<RwLock<NetworkGraph<S>>>,
     chain_client: C,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulation: Option<simulation::SimulatedTransport>,
 }
 
 struct PublicNetworkRuntimeState {
@@ -1838,6 +1864,8 @@ where
             store_actor,
             network_graph,
             chain_client,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulation: None,
         }
     }
 
@@ -1872,6 +1900,8 @@ where
             p2p_peers: Default::default(),
             p2p_peer_features: Default::default(),
             in_process_peers: Default::default(),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulated_peers: Default::default(),
             peer_channel_index,
             channels: Default::default(),
             channels_funding_lock_script_cache: Default::default(),
@@ -3096,6 +3126,22 @@ where
             FiberActorCommand::UnregisterInProcessPeer(pubkey) => {
                 state.disconnect_in_process_peer(pubkey);
             }
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            FiberActorCommand::RegisterSimulatedPeer {
+                pubkey,
+                sender,
+                features,
+                reply,
+            } => {
+                state
+                    .simulated_peers
+                    .insert(pubkey, SimulatedPeer { sender, features });
+                let _ = reply.send(Ok(()));
+            }
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            FiberActorCommand::UnregisterSimulatedPeer(pubkey) => {
+                state.disconnect_simulated_peer(pubkey);
+            }
             FiberActorCommand::CheckChannelsShutdown => {
                 for (_pubkey, channel_id, channel_state) in self.store.get_channel_states(None) {
                     if matches!(
@@ -3205,7 +3251,10 @@ where
                 }
             }
             FiberActorCommand::SettleTlcSet(payment_hash, channel_tlc_ids) => {
-                self.settle_tlc_set(myself, state, payment_hash, channel_tlc_ids);
+                let settlements = self.plan_settle_tlc_set(state, payment_hash, channel_tlc_ids);
+                if !settlements.is_empty() {
+                    self.apply_tlc_settlements(myself, state, settlements, Some(payment_hash));
+                }
             }
             FiberActorCommand::TimeoutHoldTlc(payment_hash, channel_id, tlc_id) => {
                 self.timeout_hold_tlc(myself, state, payment_hash, channel_id, tlc_id);
@@ -3231,7 +3280,11 @@ where
                     ),
                 ))?;
             }
-            #[cfg(any(test, feature = "bench"))]
+            #[cfg(any(
+                test,
+                feature = "bench",
+                all(feature = "simulation", not(target_arch = "wasm32"))
+            ))]
             FiberActorCommand::GetChannelActor(channel_id, reply) => {
                 let _ = reply.send(state.channels.get(&channel_id).cloned());
             }
@@ -3376,6 +3429,10 @@ where
             | FiberActorCommand::DisconnectPeerForChannelOverflow(..)) => Box::pin(
                 Self::handle_network_peer_and_message_command(state, command),
             ),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            command @ FiberActorCommand::ActivateSimulatedPeer(..) => Box::pin(
+                Self::handle_network_peer_and_message_command(state, command),
+            ),
             #[cfg(test)]
             command @ FiberActorCommand::Test(crate::tests::TestCommand::ReleaseHeldMessages(
                 ..,
@@ -3420,6 +3477,22 @@ where
             | FiberActorCommand::SettleLspPaymentOutcome { .. }) => {
                 Box::pin(self.handle_trampoline_command(myself, state, command))
             }
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            FiberActorCommand::SettleTlcSet(payment_hash, channel_tlc_ids) => {
+                Box::pin(async move {
+                    let settlements =
+                        self.plan_settle_tlc_set(state, payment_hash, channel_tlc_ids);
+                    if !settlements.is_empty() {
+                        crate::simulation::after_invoice_marked_received(
+                            state.get_public_key(),
+                            payment_hash,
+                        )
+                        .await;
+                        self.apply_tlc_settlements(myself, state, settlements, Some(payment_hash));
+                    }
+                    Ok(())
+                })
+            }
             command => Box::pin(std::future::ready(
                 self.handle_sync_command(myself, state, command),
             )),
@@ -3460,6 +3533,27 @@ where
                         }
                     }
                     Ok(())
+                };
+                let _ = reply.send(result);
+            }
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            FiberActorCommand::ActivateSimulatedPeer(pubkey, reply) => {
+                let result = if state.simulated_peers.contains_key(&pubkey) {
+                    let mut channels: Vec<_> = state
+                        .peer_channel_index
+                        .get_channels(&pubkey)
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    channels.sort();
+                    for channel in channels {
+                        if let Err(error) = Box::pin(state.reestablish_channel(channel)).await {
+                            debug!(%error, %channel, "Unable to reestablish simulated peer channel");
+                        }
+                    }
+                    Ok(())
+                } else {
+                    Err(format!("simulated peer {pubkey:?} is not registered"))
                 };
                 let _ = reply.send(result);
             }
@@ -3709,6 +3803,14 @@ where
                     return Ok(());
                 }
                 if let Some((upstream, upstream_tlc)) = tlc.forwarding_tlc {
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    if matches!(&reason, RemoveTlcReason::RemoveTlcFulfill(_)) {
+                        crate::simulation::before_forwarding_fulfill(
+                            state.get_public_key(),
+                            channel_id,
+                        )
+                        .await;
+                    }
                     let Ok(backward) = reason.backward(&tlc.shared_secret) else {
                         return Ok(());
                     };
@@ -5147,6 +5249,8 @@ where
         self.retry_hold_tlc_sets(myself, true);
         // Recover only channel-owned work and indexed attempts. Scanning payment
         // history here makes every restart grow with the node's lifetime traffic.
+        let mut payment_hashes: Vec<_> = payment_hashes.into_iter().collect();
+        payment_hashes.sort();
         for payment_hash in payment_hashes {
             let Some(session) = self.store.get_payment_session(payment_hash) else {
                 continue;
@@ -5335,13 +5439,12 @@ where
         self.apply_tlc_settlements(myself, state, settlements, Some(payment_hash));
     }
 
-    fn settle_tlc_set(
+    fn plan_settle_tlc_set(
         &self,
-        myself: FiberActorRef,
-        state: &mut FiberActorState<S, C>,
+        state: &FiberActorState<S, C>,
         payment_hash: Hash256,
         channel_tlc_ids: Vec<(Hash256, u64)>,
-    ) {
+    ) -> Vec<crate::fiber::settle_tlc_set_command::TlcSettlement> {
         let settle_command = if channel_tlc_ids.is_empty() {
             SettleTlcSetCommand::new_hold_tlc_set(payment_hash, &self.store)
         } else {
@@ -5350,12 +5453,12 @@ where
                 .filter(|key| !state.pending_remove_tlcs.contains_key(key))
                 .collect();
             if channel_tlc_ids.is_empty() {
-                return;
+                return Vec::new();
             }
             SettleTlcSetCommand::new_immediate_tlc_set(payment_hash, channel_tlc_ids, &self.store)
         };
 
-        self.apply_tlc_settlements(myself, state, settle_command.run(), Some(payment_hash));
+        settle_command.run()
     }
 
     fn apply_tlc_settlements(
@@ -6530,12 +6633,13 @@ where
             session_key,
             init_command,
         };
+        let name = || format!("Payment-{} Node({:?})", session_key, myself.get_name());
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let name = self.simulation.is_none().then(name);
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+        let name = Some(name());
         match Actor::spawn_linked(
-            Some(format!(
-                "Payment-{} Node({:?})",
-                session_key,
-                myself.get_name(),
-            )),
+            name,
             PaymentActor::new(
                 self.store.clone(),
                 self.network_graph.clone(),
@@ -6979,6 +7083,27 @@ where
                 Ok(())
             }
             PublicNetworkEvent::GossipMessageUpdates(gossip_message_updates) => {
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if self.core.simulation.is_some() {
+                    for message in &gossip_message_updates.messages {
+                        match message {
+                            BroadcastMessageWithTimestamp::ChannelAnnouncement(
+                                timestamp,
+                                announcement,
+                            ) => {
+                                self.core
+                                    .store
+                                    .save_channel_announcement(*timestamp, announcement.clone());
+                            }
+                            BroadcastMessageWithTimestamp::ChannelUpdate(update) => {
+                                self.core.store.save_channel_update(update.clone());
+                            }
+                            BroadcastMessageWithTimestamp::NodeAnnouncement(announcement) => {
+                                self.core.store.save_node_announcement(announcement.clone());
+                            }
+                        }
+                    }
+                }
                 let mut graph = self.core.network_graph.write().await;
                 graph.update_for_messages(gossip_message_updates.messages);
                 debug_event!(
@@ -7225,6 +7350,11 @@ where
                 Ok(())
             }
             PublicNetworkCommand::BroadcastMessages(message) => {
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if let Some(simulation) = &self.core.simulation {
+                    let _ = simulation.broadcast.send(message);
+                    return Ok(());
+                }
                 if let Some(gossip_actor) = state.public.gossip_actor.as_ref() {
                     gossip_actor
                         .send_message(GossipActorMessage::TryBroadcastMessages(message))
@@ -7424,6 +7554,8 @@ pub struct FiberActorState<S, C> {
     p2p_peers: HashMap<Pubkey, P2pFiberPeer>,
     p2p_peer_features: HashMap<Pubkey, FeatureVector>,
     in_process_peers: HashMap<Pubkey, InProcessPeer>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulated_peers: HashMap<Pubkey, SimulatedPeer>,
     peer_channel_index: PeerChannelIndex,
     channels: HashMap<Hash256, ActorRef<ChannelActorMessage>>,
     // Channels funding lock script cache
@@ -7499,6 +7631,12 @@ pub struct ConnectedPeer {
 #[derive(Clone, Debug)]
 struct InProcessPeer {
     actor: FiberActorRef,
+    features: FeatureVector,
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+struct SimulatedPeer {
+    sender: crate::simulation::SimulatedPeerSender,
     features: FeatureVector,
 }
 
@@ -8854,6 +8992,10 @@ where
     }
 
     fn is_peer_available(&self, pubkey: &Pubkey) -> bool {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if self.simulated_peers.contains_key(pubkey) {
+            return true;
+        }
         self.p2p_peers.contains_key(pubkey) || self.in_process_peers.contains_key(pubkey)
     }
 
@@ -8886,10 +9028,15 @@ where
     }
 
     fn check_feature_compatibility(&self, pubkey: &Pubkey) -> ProcessingChannelResult {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let simulated_features = self.simulated_peers.get(pubkey).map(|peer| &peer.features);
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+        let simulated_features: Option<&FeatureVector> = None;
         let peer_features = self
             .in_process_peers
             .get(pubkey)
             .map(|peer| &peer.features)
+            .or(simulated_features)
             .or_else(|| self.p2p_peer_features.get(pubkey));
         if let Some(peer_features) = peer_features {
             // check peer features
@@ -9207,6 +9354,14 @@ where
                 )))
                 .map_err(|error| Error::InternalError(anyhow::anyhow!(error.to_string())))?;
             return Ok(());
+        }
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(peer) = self.simulated_peers.get(pubkey) {
+            return peer
+                .sender
+                .send(message)
+                .await
+                .map_err(|_| Error::PeerNotFound(*pubkey));
         }
         if let Some(peer) = self.p2p_peers.get(pubkey) {
             peer.control
@@ -9655,6 +9810,8 @@ where
             return;
         }
         if let Some(channel_ids) = self.peer_channel_index.get_channels(&pubkey) {
+            let mut channel_ids: Vec<_> = channel_ids.into_iter().collect();
+            channel_ids.sort_unstable();
             for channel_id in channel_ids {
                 if let Some(channel) = self.channels.get(&channel_id) {
                     if let Err(error) = channel
@@ -9667,6 +9824,43 @@ where
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    fn disconnect_simulated_peer(&mut self, pubkey: Pubkey) {
+        if self.simulated_peers.remove(&pubkey).is_none() {
+            return;
+        }
+        if self.p2p_peers.contains_key(&pubkey) || self.in_process_peers.contains_key(&pubkey) {
+            return;
+        }
+        if let Some(channel_ids) = self.peer_channel_index.get_channels(&pubkey) {
+            let mut channel_ids: Vec<_> = channel_ids.into_iter().collect();
+            channel_ids.sort_unstable();
+            for channel_id in channel_ids {
+                if let Some(channel) = self.channels.get(&channel_id) {
+                    if let Err(error) = channel
+                        .send_message(ChannelActorMessage::Event(ChannelEvent::PeerDisconnected))
+                    {
+                        error!(
+                            "Failed to disconnect simulated channel actor {:x}: {:?}",
+                            channel_id, error
+                        );
+                    }
+                }
+            }
+        }
+        let failed_channels = self
+            .to_be_accepted_channels
+            .map
+            .iter()
+            .filter(|(_, (peer_pubkey, _))| *peer_pubkey == pubkey)
+            .map(|(channel_id, _)| *channel_id)
+            .collect::<Vec<_>>();
+        for channel_id in failed_channels {
+            self.store.delete_channel_open_record(&channel_id);
+            self.to_be_accepted_channels.remove(&channel_id);
         }
     }
 
@@ -10633,6 +10827,72 @@ where
             default_shutdown_script,
             ..
         } = args;
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(simulation) = &self.core.simulation {
+            let policy = Arc::new(StdMutex::new(PeerMessagePolicy::new(
+                config.peer_message_policy,
+            )));
+            let service = ServiceBuilder::<SecioKeyPair>::default()
+                .build(NetworkServiceHandle::new(myself.clone(), policy.clone()));
+            let private_key = simulation.key.clone();
+            let features = config.gen_node_features();
+            let state_to_be_persisted = self
+                .core
+                .store
+                .get_network_actor_state(&private_key.pubkey())
+                .unwrap_or_default();
+            let fiber = self.core.build_actor_state(
+                &config,
+                FiberActorStateArgs {
+                    private_key,
+                    entropy: simulation.entropy,
+                    default_shutdown_script,
+                    network: FiberActorRef::from_network(&myself),
+                    peer_channel_index: PeerChannelIndex::build(&self.core.store),
+                    features,
+                },
+            );
+            let announced_addrs = config
+                .announced_addrs
+                .iter()
+                .map(|addr| {
+                    addr.parse::<MultiAddr>()
+                        .expect("valid announced multiaddr")
+                })
+                .collect::<Vec<_>>();
+            let public = PublicNetworkRuntimeState {
+                state_to_be_persisted,
+                node_name: config.announced_node_name,
+                announced_addrs,
+                auto_announce: config.auto_announce_node(),
+                last_node_announcement_message: None,
+                control: service.control().clone(),
+                peer_message_policy: policy,
+                #[cfg(not(target_arch = "wasm32"))]
+                onion_service_token: None,
+                peer_session_map: Default::default(),
+                pending_save_peer_addresses: Default::default(),
+                gossip_actor: None,
+                synced_to_graph: None,
+                max_inbound_peers: config.max_inbound_peers(),
+                min_outbound_peers: config.min_outbound_peers(),
+                enable_peer_reconnect_backoff: false,
+                peer_reconnect_backoff_attempts: Default::default(),
+                requested_disconnect_peers: Default::default(),
+            };
+            let mut state = NetworkActorState { fiber, public };
+            if let Some(node_announcement) = state.get_or_create_new_node_announcement_message() {
+                let mut graph = self.core.network_graph.write().await;
+                graph.process_node_announcement(node_announcement.clone());
+                drop(graph);
+                let _ = myself.send_message(NetworkActorMessage::new_command(
+                    PublicNetworkCommand::BroadcastMessages(vec![
+                        BroadcastMessageWithTimestamp::NodeAnnouncement(node_announcement),
+                    ]),
+                ));
+            }
+            return Ok(state);
+        }
         let kp = config
             .read_or_generate_secret_key()
             .expect("read or generate secret key");
@@ -10976,15 +11236,21 @@ where
     ) -> Result<(), ActorProcessingErr> {
         let payment_hashes = state.fiber.restore_persisted_offline_channels().await;
 
-        // MAINTAINING_CONNECTIONS_INTERVAL is long, we need to trigger when start
-        myself
-            .send_message(NetworkActorMessage::new_command(
-                PublicNetworkCommand::MaintainConnections,
-            ))
-            .expect(ASSUME_NETWORK_MYSELF_ALIVE);
-        myself.send_interval(MAINTAINING_CONNECTIONS_INTERVAL, || {
-            NetworkActorMessage::new_command(PublicNetworkCommand::MaintainConnections)
-        });
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let maintain_connections = self.core.simulation.is_none();
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+        let maintain_connections = true;
+        if maintain_connections {
+            // MAINTAINING_CONNECTIONS_INTERVAL is long, we need to trigger when start
+            myself
+                .send_message(NetworkActorMessage::new_command(
+                    PublicNetworkCommand::MaintainConnections,
+                ))
+                .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            myself.send_interval(MAINTAINING_CONNECTIONS_INTERVAL, || {
+                NetworkActorMessage::new_command(PublicNetworkCommand::MaintainConnections)
+            });
+        }
         myself.send_interval(CHECK_CHANNELS_INTERVAL, || {
             NetworkActorMessage::new_command(FiberActorCommand::CheckChannels)
         });
@@ -11006,6 +11272,8 @@ where
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::before_actor_message(myself.get_id()).await;
         let _handle_log_guard = ActorHandleLogGuard::new(
             "NetworkActor",
             message.to_string(),
@@ -11123,6 +11391,10 @@ where
                     .fiber
                     .inflight_payments
                     .retain(|_, actor| actor.get_id() != who.get_id());
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if self.core.simulation.is_some() {
+                    return Err(format!("Fiber child {:?} failed: {err}", who.get_name()).into());
+                }
                 log_actor_failed(who, err);
             }
             _ => {}
@@ -11459,12 +11731,18 @@ pub(crate) async fn start_hosted_tenant_actor<
     network_graph: Arc<RwLock<NetworkGraph<S>>>,
     default_shutdown_script: Script,
 ) -> Result<FiberActorRef, String> {
-    let actor_name = format!(
-        "HostedTenant {:?}",
-        config
-            .try_public_key()
-            .map_err(|error| format!("failed to read hosted tenant key: {error}"))?
-    );
+    let pubkey = config
+        .try_public_key()
+        .map_err(|error| format!("failed to read hosted tenant key: {error}"))?;
+    #[cfg(feature = "simulation")]
+    let actor_name = {
+        static HOSTED_TENANT_ACTOR_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let seq = HOSTED_TENANT_ACTOR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("HostedTenant {pubkey:?} #{seq}")
+    };
+    #[cfg(not(feature = "simulation"))]
+    let actor_name = format!("HostedTenant {pubkey:?}");
     Actor::spawn_linked(
         Some(actor_name),
         HostedTenantActor::new(

@@ -345,6 +345,15 @@ impl<'a> ChannelStates<'a> {
         }
         cache.discard_if_empty(&key);
     }
+
+    /// The cached snapshot only, without falling back to the record.
+    #[cfg(all(feature = "simulation", not(test), not(target_arch = "wasm32")))]
+    pub(super) fn cache_peek(&self, id: &Hash256) -> Option<ChannelActorState> {
+        let key = self.cache_key(id);
+        self.cache
+            .and_then(|cache| cache.peek(&key))
+            .map(|hit| (*hit).clone())
+    }
 }
 
 /// Bounded read cache of channel state snapshots with per-channel locking.

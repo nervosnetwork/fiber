@@ -1,10 +1,13 @@
 mod actor;
+mod chain;
 mod signer;
 #[cfg(test)]
 pub(crate) use actor::build_settlement_transaction;
 mod store;
 
 pub use actor::{WatchtowerActor, WatchtowerMessage, DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECONDS};
+#[cfg(feature = "simulation")]
+pub use chain::{SimulatedWatchtowerBackend, WatchtowerChain};
 pub use fiber_types::ChannelData;
 pub use signer::{
     sign_onchain_request, verify_onchain_signature, WatchtowerSignOutcome, WatchtowerSigner,
