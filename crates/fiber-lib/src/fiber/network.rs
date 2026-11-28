@@ -440,17 +440,12 @@ fn onchain_upstream_relay_already_handled(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn count_active_hosted_tlcs<S: ChannelActorStateStore>(
-    channel: &ChannelActorState,
-    store: &S,
-) -> usize {
-    // Cooperative close cannot settle TLCs on-chain, and a force-closed channel whose on-chain
-    // settlement has completed with no unresolved TLCs is also idle.
+fn count_active_hosted_tlcs(channel: &ChannelActorState) -> usize {
+    // Cooperative close cannot settle TLCs on-chain, and any closed channel that is no longer
+    // waiting for on-chain settlement has already completed reconciliation (even if a settled TLC
+    // record remains after finalization deletes `shutdown_settlement_record`).
     if let ChannelState::Closed(flags) = channel.state {
-        if flags.contains(CloseFlags::COOPERATIVE)
-            || (!channel.is_waiting_onchain_settlement()
-                && !has_unresolved_onchain_tlcs(channel, store))
-        {
+        if flags.contains(CloseFlags::COOPERATIVE) || !channel.is_waiting_onchain_settlement() {
             return 0;
         }
     }
@@ -1396,6 +1391,10 @@ pub enum NetworkServiceEvent {
     ChannelOffline(Pubkey, Hash256, OutPoint),
     ChannelClosed(Pubkey, Hash256, Byte32),
     ChannelAbandon(Hash256),
+    /// An unaccepted inbound channel offer expired from `to_be_accepted_channels`.
+    /// Kept separate from `ChannelAbandon` so watchtower consumers never retire an
+    /// active channel watch if a peer reuses an existing channel ID as a temporary ID.
+    PendingChannelOfferExpired(Hash256),
     ChannelFundingAborted(Hash256),
     // A RevokeAndAck is received from the peer. Other data relevant to this
     // RevokeAndAck message are also assembled here. The watch tower may use this.
@@ -8074,7 +8073,7 @@ where
             .store
             .get_all_channel_states()
             .into_iter()
-            .map(|channel| count_active_hosted_tlcs(&channel, &self.store))
+            .map(|channel| count_active_hosted_tlcs(&channel))
             .sum();
         HostedTenantActivity {
             inflight_payments: self.inflight_payments.len(),
@@ -9680,7 +9679,7 @@ where
             self.store.delete_channel_open_record(&channel_id);
             self.network
                 .send_message(FiberActorMessage::new_notification(
-                    NetworkServiceEvent::ChannelAbandon(channel_id),
+                    NetworkServiceEvent::PendingChannelOfferExpired(channel_id),
                 ))
                 .expect(ASSUME_NETWORK_MYSELF_ALIVE);
         }
@@ -9906,6 +9905,13 @@ where
                 "Invalid chain hash {:?}, expected {:?}",
                 open_channel.chain_hash,
                 get_chain_hash()
+            )));
+        }
+
+        if self.channels.contains_key(&id) || self.store.get_channel_actor_state(&id).is_some() {
+            return Err(ProcessingChannelError::RepeatedProcessing(format!(
+                "Channel {:?} already exists",
+                id
             )));
         }
 
@@ -11562,8 +11568,7 @@ const DEFAULT_TO_BE_ACCEPTED_CHANNEL_TTL_MS: u64 = 300_000;
 impl ToBeAcceptedChannels {
     fn new_with_config(config: &FiberConfig) -> Self {
         let ttl_ms = config
-            .external_funding_timeout_seconds
-            .min(config.funding_timeout_seconds)
+            .funding_timeout_seconds
             .saturating_mul(1_000)
             .max(1_000);
         Self {

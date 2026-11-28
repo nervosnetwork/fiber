@@ -4544,8 +4544,10 @@ async fn test_restart_rearms_incomplete_mpp_hold_timer_at_persisted_deadline() {
     let channel_id = channels[0];
 
     // Create an Open MPP invoice with a known preimage whose total (2000) is NOT satisfied by a
-    // single partial TLC (1000). Hold the single shard with a tight persisted deadline (~400ms),
-    // much shorter than the 60s periodic hold sweep.
+    // single partial TLC (1000). Set the persisted deadline to 2.5s in the future so it is STILL
+    // strictly in the future after `restart()`'s 1s pause (exercising the `send_after` future
+    // branch rather than immediate overdue expiration), while remaining far shorter than the 60s
+    // periodic hold sweep.
     let preimage = gen_rand_sha256_hash();
     let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage.as_ref()).into();
     let invoice = InvoiceBuilder::new(Currency::Fibd)
@@ -4559,7 +4561,7 @@ async fn test_restart_rearms_incomplete_mpp_hold_timer_at_persisted_deadline() {
         .expect("build MPP invoice");
     node_1.insert_invoice(invoice, Some(preimage));
 
-    let hold_expire_at = crate::now_timestamp_as_millis_u64() + 400;
+    let hold_expire_at = crate::now_timestamp_as_millis_u64() + 2_500;
     let mut channel_state = node_1.get_channel_actor_state(channel_id);
     channel_state
         .tlc_state
@@ -4599,8 +4601,16 @@ async fn test_restart_rearms_incomplete_mpp_hold_timer_at_persisted_deadline() {
     // fires well before the 60s periodic hold sweep.
     node_0.stop().await;
     node_1.restart().await;
+    assert!(
+        crate::now_timestamp_as_millis_u64() < hold_expire_at,
+        "persisted hold deadline must still be in the future after restart() to exercise send_after"
+    );
+    assert!(
+        !node_1.store.get_payment_hold_tlcs(payment_hash).is_empty(),
+        "future hold deadline must not expire immediately during startup recovery"
+    );
 
-    wait_until_timeout(3_000, || {
+    wait_until_timeout(4_000, || {
         node_1.store.get_payment_hold_tlcs(payment_hash).is_empty()
             && node_1
                 .get_channel_actor_state(channel_id)

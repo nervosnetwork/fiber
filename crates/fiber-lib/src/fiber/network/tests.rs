@@ -215,14 +215,13 @@ fn public_messages_cannot_be_derived_as_fiber_messages() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn hosted_tenant_activity_ignores_applied_removed_tlcs_and_settled_closed_channels() {
-    use crate::store::sample::StoreSample;
     use fiber_types::{
         ChannelState, CloseFlags, CommitmentNumbers, HashAlgorithm, InboundTlcStatus, TLCId,
         TlcInfo, TlcStatus,
     };
 
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let store = crate::store::open_store(temp_dir.path()).expect("open store");
+    use crate::store::sample::StoreSample;
+
     let mut channel = ChannelActorState::samples(7)
         .into_iter()
         .next()
@@ -259,7 +258,7 @@ fn hosted_tenant_activity_ignores_applied_removed_tlcs_and_settled_closed_channe
         Some(12345),
         AppliedFlags::ADD | AppliedFlags::REMOVE,
     ));
-    assert_eq!(count_active_hosted_tlcs(&channel, &store), 0);
+    assert_eq!(count_active_hosted_tlcs(&channel), 0);
 
     // 2. Confirmed removal that has not been applied yet is still active.
     channel
@@ -267,7 +266,7 @@ fn hosted_tenant_activity_ignores_applied_removed_tlcs_and_settled_closed_channe
         .received_tlcs
         .tlcs
         .push(make_tlc(2, Some(12345), AppliedFlags::ADD));
-    assert_eq!(count_active_hosted_tlcs(&channel, &store), 1);
+    assert_eq!(count_active_hosted_tlcs(&channel), 1);
 
     // 3. Live uncommitted/active TLC is still active.
     channel
@@ -275,17 +274,101 @@ fn hosted_tenant_activity_ignores_applied_removed_tlcs_and_settled_closed_channe
         .received_tlcs
         .tlcs
         .push(make_tlc(3, None, AppliedFlags::ADD));
-    assert_eq!(count_active_hosted_tlcs(&channel, &store), 2);
+    assert_eq!(count_active_hosted_tlcs(&channel), 2);
 
     // 4. Force-closed channel awaiting on-chain settlement remains busy.
     channel.state = ChannelState::Closed(
         CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
     );
-    assert_eq!(count_active_hosted_tlcs(&channel, &store), 2);
+    assert_eq!(count_active_hosted_tlcs(&channel), 2);
 
-    // 5. Cooperatively closed channel is idle.
+    // 5. Finalized force-closed channel (WAITING_ONCHAIN_SETTLEMENT cleared, settlement record
+    //    deleted) with a retained on-chain-settled TLC (`removed_confirmed_at = None`) is idle.
+    channel.tlc_state.received_tlcs.tlcs.clear();
+    channel.tlc_state.received_tlcs.tlcs.push(make_tlc(
+        4,
+        None,
+        AppliedFlags::ADD | AppliedFlags::REMOVE,
+    ));
+    channel.state = ChannelState::Closed(CloseFlags::UNCOOPERATIVE_LOCAL);
+    assert_eq!(count_active_hosted_tlcs(&channel), 0);
+
+    // 6. Cooperatively closed channel is idle.
     channel.state = ChannelState::Closed(CloseFlags::COOPERATIVE);
-    assert_eq!(count_active_hosted_tlcs(&channel, &store), 0);
+    assert_eq!(count_active_hosted_tlcs(&channel), 0);
+}
+
+#[test]
+fn to_be_accepted_channels_new_with_config_uses_funding_timeout_for_ordinary_offers() {
+    let config = FiberConfig::default();
+    let pending = ToBeAcceptedChannels::new_with_config(&config);
+    assert_eq!(
+        pending.ttl_ms,
+        config
+            .funding_timeout_seconds
+            .saturating_mul(1_000)
+            .max(1_000),
+        "ordinary manual-accept offers must use funding_timeout_seconds instead of external_funding_timeout_seconds"
+    );
+    assert!(
+        pending.ttl_ms
+            > config
+                .external_funding_timeout_seconds
+                .saturating_mul(1_000),
+        "default ordinary offer TTL must outlive the shorter 5-minute external funding timeout"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "watchtower"))]
+#[test]
+fn pending_channel_offer_expired_leaves_active_watchtower_channel_intact() {
+    use fiber_types::{ChannelFeatures, NodeId, SettlementData, SettlementKey, WatchChannelKeys};
+
+    use crate::lsp_config::WatchtowerQuotas;
+    use crate::signing::SigningEvents;
+    use crate::watchtower::WatchtowerStore;
+
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let store = crate::store::open_store(temp_dir.path()).expect("open store");
+    let node_id = NodeId::local();
+    let active_channel_id = Hash256::from([0xAB; 32]);
+    let peer_a = Privkey::from_slice(&[1u8; 32]).pubkey();
+    let peer_b = Privkey::from_slice(&[2u8; 32]).pubkey();
+    let keys = WatchChannelKeys {
+        local_funding: peer_a,
+        remote_funding: peer_b,
+        local_settlement: SettlementKey::External(peer_a),
+        remote_settlement: peer_b,
+    };
+    store.insert_watch_channel(
+        node_id.clone(),
+        active_channel_id,
+        None,
+        keys,
+        SettlementData {
+            local_amount: 1000,
+            remote_amount: 1000,
+            tlcs: vec![],
+        },
+        ChannelFeatures::V2,
+    );
+
+    let events = SigningEvents::default();
+    crate::event_handler::forward_event_to_watchtower_store(
+        &events,
+        NetworkServiceEvent::PendingChannelOfferExpired(active_channel_id),
+        &store,
+        node_id.clone(),
+        &WatchtowerQuotas::default(),
+    );
+
+    assert!(
+        store
+            .get_watch_channels_with_nodes()
+            .into_iter()
+            .any(|(owner, data)| owner == node_id && data.channel_id == active_channel_id),
+        "PendingChannelOfferExpired must not remove an active watched channel"
+    );
 }
 
 fn test_pub_nonce(peer: Pubkey) -> musig2::PubNonce {

@@ -572,9 +572,14 @@ where
 
     fn persist_state_and_publish_pending_effects(&self, state: &mut ChannelActorState) {
         let count = std::mem::take(&mut state.pending_remove_effects_v2);
+        let removed_hold_tlcs = std::mem::take(&mut state.pending_removed_hold_tlcs);
         let signing_update = self.signing_events.prepare(state);
         self.store.insert_channel_actor_state(state.clone());
         signing_update.publish();
+        for (payment_hash, tlc_id) in removed_hold_tlcs {
+            self.store
+                .remove_payment_hold_tlc(&payment_hash, &state.id, tlc_id);
+        }
         let updated_payments = std::mem::take(&mut state.pending_payment_notifications);
         for payment_hash in updated_payments {
             self.network
@@ -2287,8 +2292,11 @@ where
         if let RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill { payment_preimage }) = &reason {
             self.store_preimage(payment_hash, *payment_preimage);
         }
-        self.store
-            .remove_payment_hold_tlc(&payment_hash, &state.id, command.id);
+        // Keep the invoice hold durable until the updated channel state carrying this removal
+        // has been persisted, so a crash before channel save can still recover settlement.
+        state
+            .pending_removed_hold_tlcs
+            .push((payment_hash, command.id));
 
         let remove_tlc = RemoveTlc {
             channel_id: state.get_id(),
@@ -5552,19 +5560,15 @@ where
         if rejected_peer_message
             && !state.needs_backup
             && state.pending_notify_settle_tlcs.is_empty()
+            && state.pending_removed_hold_tlcs.is_empty()
             && state.pending_payment_notifications.is_empty()
             && state.pending_remove_effects_v2 == 0
             && signature_exchange_was_finished
                 == Self::funding_signature_exchange_finished(state.state)
         {
             if let Some(saved) = self.store.get_channel_actor_state(&state.id) {
-                if let (Ok(saved_bytes), Ok(curr_bytes)) = (
-                    bincode::serialize(&saved.core),
-                    bincode::serialize(&state.core),
-                ) {
-                    if saved_bytes == curr_bytes {
-                        return Ok(());
-                    }
+                if persisted_core_eq(&saved.core, &state.core) {
+                    return Ok(());
                 }
             }
         }
@@ -5881,6 +5885,10 @@ pub struct ChannelActorState {
     #[doc = "skip_store"]
     pub pending_notify_settle_tlcs: Vec<PendingNotifySettleTlc>,
 
+    /// Hold-TLC entries to delete only after the channel state recording their removal is saved.
+    #[doc = "skip_store"]
+    pub pending_removed_hold_tlcs: Vec<(Hash256, u64)>,
+
     /// Ready outbox prefix to publish after saving; excludes later failed application intents.
     #[doc = "skip_store"]
     pub pending_remove_effects_v2: usize,
@@ -6003,6 +6011,7 @@ impl From<ChannelActorData> for ChannelActorState {
             network: None,
             scheduled_channel_update_handle: None,
             pending_notify_settle_tlcs: vec![],
+            pending_removed_hold_tlcs: vec![],
             defer_peer_tlc_updates: false,
             deferred_peer_tlc_updates: VecDeque::new(),
             ephemeral_config: Default::default(),
@@ -7059,15 +7068,20 @@ impl ChannelActorState {
     }
 
     fn on_peer_disconnected(&mut self) {
-        // Accumulate online peer-response wait before clearing the live timer so repeated
-        // disconnect/reconnect cycles cannot reset `PEER_CHANNEL_RESPONSE_TIMEOUT` infinitely.
-        if let Some(started) = self.peer_response_wait_v2() {
-            let elapsed = now_timestamp_as_millis_u64().saturating_sub(started);
-            self.ephemeral_config.paused_peer_response_wait_ms = self
-                .ephemeral_config
-                .paused_peer_response_wait_ms
-                .max(elapsed);
-        } else {
+        // Accumulate online peer-response wait only while the channel was actually Online so a
+        // second disconnect during `Syncing` (or while already `Offline`) keeps the previously
+        // paused wait instead of charging the intervening offline period.
+        if self.connectivity_state == ChannelConnectivityState::Online {
+            if let Some(started) = self.peer_response_wait_v2() {
+                let elapsed = now_timestamp_as_millis_u64().saturating_sub(started);
+                self.ephemeral_config.paused_peer_response_wait_ms = self
+                    .ephemeral_config
+                    .paused_peer_response_wait_ms
+                    .max(elapsed);
+            } else {
+                self.ephemeral_config.paused_peer_response_wait_ms = 0;
+            }
+        } else if self.peer_response_wait_v2().is_none() {
             self.ephemeral_config.paused_peer_response_wait_ms = 0;
         }
         // Queued traffic is uncommitted; the peer replays its durable updates
@@ -7412,6 +7426,7 @@ impl ChannelActorState {
             recovery_peer_v2: None,
             scheduled_channel_update_handle: None,
             pending_notify_settle_tlcs: vec![],
+            pending_removed_hold_tlcs: vec![],
             defer_peer_tlc_updates: false,
             deferred_peer_tlc_updates: VecDeque::new(),
             ephemeral_config: Default::default(),
@@ -7543,6 +7558,7 @@ impl ChannelActorState {
             recovery_peer_v2: None,
             scheduled_channel_update_handle: None,
             pending_notify_settle_tlcs: vec![],
+            pending_removed_hold_tlcs: vec![],
             defer_peer_tlc_updates: false,
             deferred_peer_tlc_updates: VecDeque::new(),
             ephemeral_config: Default::default(),
@@ -11335,6 +11351,7 @@ impl ChannelActorState {
             return Err(invalid("Remote V2 nonce number mismatch"));
         }
         let mut replaced_updates = None;
+        let mut preserved_wait_started_at = None;
         if let Some(previous) = &session.outgoing {
             let old = CommitmentSignedV2::try_from(previous.request.clone())
                 .map_err(|e| invalid(e.to_string()))?;
@@ -11343,6 +11360,7 @@ impl ChannelActorState {
                     return Err(invalid("V2 CS already signed; replay exact cached request"));
                 }
                 replaced_updates = Some(previous.updates.clone());
+                preserved_wait_started_at = Some(previous.peer_wait_started_at);
             }
         }
         let remote = session
@@ -11400,9 +11418,21 @@ impl ChannelActorState {
         };
         let mut updates = replaced_updates.unwrap_or_default();
         updates.append(&mut self.collect_pending_tlc_updates());
-        self.ephemeral_config.paused_peer_response_wait_ms = 0;
+        let now = crate::now_timestamp_as_millis_u64();
+        let peer_wait_started_at = if let Some(previous_started_at) = preserved_wait_started_at {
+            // Re-signing the same unacknowledged commitment round (for example on reconnect) must
+            // carry that round's resumed deadline instead of resetting PEER_CHANNEL_RESPONSE_TIMEOUT.
+            if self.ephemeral_config.paused_peer_response_wait_ms > 0 {
+                now.saturating_sub(self.ephemeral_config.paused_peer_response_wait_ms)
+            } else {
+                previous_started_at
+            }
+        } else {
+            self.ephemeral_config.paused_peer_response_wait_ms = 0;
+            now
+        };
         session.outgoing = Some(OutgoingCommitmentV2 {
-            peer_wait_started_at: crate::now_timestamp_as_millis_u64(),
+            peer_wait_started_at,
             request: request.clone().into(),
             transaction: transaction.data(),
             settlement: settlement.clone(),
@@ -13198,6 +13228,32 @@ impl ChannelActorState {
             ))
             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
     }
+}
+
+/// Compare two persisted `ChannelActorData` payloads independently of `HashMap` iteration order
+/// (`waiting_forward_tlc_tasks`), so a cold-cache deserialization with multiple pending forwards
+/// does not cause rejected invalid peer messages to rewrite an unchanged channel.
+pub(crate) fn persisted_core_eq(saved: &ChannelActorData, curr: &ChannelActorData) -> bool {
+    if saved.waiting_forward_tlc_tasks != curr.waiting_forward_tlc_tasks {
+        return false;
+    }
+    if saved.waiting_forward_tlc_tasks.len() <= 1 {
+        return matches!(
+            (bincode::serialize(saved), bincode::serialize(curr)),
+            (Ok(a), Ok(b)) if a == b
+        );
+    }
+    let mut saved_without_map = saved.clone();
+    saved_without_map.waiting_forward_tlc_tasks.clear();
+    let mut curr_without_map = curr.clone();
+    curr_without_map.waiting_forward_tlc_tasks.clear();
+    matches!(
+        (
+            bincode::serialize(&saved_without_map),
+            bincode::serialize(&curr_without_map),
+        ),
+        (Ok(a), Ok(b)) if a == b
+    )
 }
 
 #[cfg(test)]
