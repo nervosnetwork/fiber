@@ -10872,6 +10872,36 @@ async fn test_channel_aborts_funding_after_restart_when_stuck_in_negotiating_fun
     );
 }
 
+#[tokio::test]
+async fn test_startup_replays_cleanup_for_persisted_funding_aborted_channel() {
+    use crate::store::sample::StoreSample;
+
+    init_tracing();
+
+    let mut node = NetworkNode::new().await;
+    let mut aborted = ChannelActorState::samples(19)
+        .into_iter()
+        .next()
+        .expect("sample channel");
+    aborted.id = gen_rand_sha256_hash();
+    aborted.state = ChannelState::Closed(CloseFlags::FUNDING_ABORTED);
+    let aborted_id = aborted.id;
+    node.store.insert_channel_actor_state_for_test(aborted);
+    assert!(
+        node.get_channel_actor_state_unchecked(aborted_id).is_some(),
+        "persisted Closed(FUNDING_ABORTED) state must exist before restart"
+    );
+
+    // Startup recovery in `FiberActor::load_channels` must replay
+    // `ChannelActorStopped(aborted_id, StopReason::AbortFunding)` and delete the terminal record.
+    node.restart().await;
+    wait_until_timeout(3_000, || {
+        node.get_channel_actor_state_unchecked(aborted_id).is_none()
+    })
+    .await;
+    node.stop().await;
+}
+
 // TODO(v2-nonce-rotation): this scenario keeps the whole owed round (commitment and answer) and
 // then replays the ACK captured *before* the reconnect. With nonce rotation that ACK can no longer
 // be verified against the regenerated commitment, and the replay the peer actually sends is the
@@ -14396,6 +14426,7 @@ mod udt_funding_cell_capacity {
             network: None,
             scheduled_channel_update_handle: None,
             pending_notify_settle_tlcs: vec![],
+            pending_removed_hold_tlcs: vec![],
             pending_remove_effects_v2: 0,
             pending_payment_notifications: Default::default(),
             replayed_tlc_updates_v2: 0,

@@ -308,6 +308,7 @@ fn channel_state_with_limits(
         recovery_peer_v2: None,
         scheduled_channel_update_handle: None,
         pending_notify_settle_tlcs: vec![],
+        pending_removed_hold_tlcs: vec![],
         ephemeral_config: ChannelEphemeralConfig::default(),
         funding_abort_detail: None,
         private_key: None,
@@ -1677,4 +1678,227 @@ async fn test_periodic_reconnect_preserves_peer_response_wait_budget() {
 
     network.stop(None);
     net_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_second_disconnect_during_syncing_excludes_offline_time_from_paused_wait() {
+    let (network, net_task) = Actor::spawn(None, NoopFiberActor, ()).await.unwrap();
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state.network = Some(network.clone().into());
+    state.state = ChannelState::ShuttingDown(ShuttingDownFlags::OUR_SHUTDOWN_SENT);
+    state.connectivity_state = ChannelConnectivityState::Online;
+    let own = state
+        .allocate_v2(
+            state.local_channel_public_keys.funding_pubkey,
+            0,
+            NoncePurposeV2::Closing,
+        )
+        .unwrap();
+    let shutdown = ShutdownV2 {
+        channel_id: state.id,
+        close_script: state.get_local_shutdown_script(),
+        fee_rate: 1_000,
+        closing_nonce: own.public_nonce.clone(),
+    };
+    let initial_online_wait = 5_000u64;
+    let now = now_timestamp_as_millis_u64();
+    state.session.closing = Some(fiber_types::ClosingSessionV2 {
+        peer_wait_started_at: now.saturating_sub(initial_online_wait),
+        superseded_by_force_close: false,
+        own,
+        shutdown: shutdown.into(),
+        remote_shutdown: None,
+        transaction: None,
+        response: None,
+        remote_response: None,
+    });
+
+    // Disconnect #1 while Online: records ~5s online wait.
+    state.on_peer_disconnected();
+    let paused_after_first = state.ephemeral_config.paused_peer_response_wait_ms;
+    assert!(paused_after_first >= initial_online_wait && paused_after_first < 10_000);
+
+    // Simulate a long offline interval (> PEER_CHANNEL_RESPONSE_TIMEOUT) followed by a reconnect
+    // that enters Syncing and disconnects AGAIN before the handshake completes.
+    state.session.closing.as_mut().unwrap().peer_wait_started_at =
+        now.saturating_sub(PEER_CHANNEL_RESPONSE_TIMEOUT + 10_000);
+    state.connectivity_state = ChannelConnectivityState::Syncing;
+    state.on_peer_disconnected();
+
+    assert_eq!(
+        state.ephemeral_config.paused_peer_response_wait_ms, paused_after_first,
+        "disconnect during Syncing must preserve paused wait and exclude offline downtime"
+    );
+
+    network.stop(None);
+    net_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_prepare_outgoing_v2_replace_same_commitment_preserves_resumed_deadline() {
+    let (network, net_task) = Actor::spawn(None, NoopFiberActor, ()).await.unwrap();
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state.network = Some(network.clone().into());
+    state.state = ChannelState::ChannelReady;
+    state.connectivity_state = ChannelConnectivityState::Online;
+    state.sign_test_bootstrap_v2().unwrap();
+    state.tlc_state.waiting_ack = true;
+
+    let number = state.get_local_commitment_number();
+    state.session.remote_number = number;
+    state.session.remote_nonce = state.session.bootstrap_remote_nonce.clone();
+
+    let (_initial_cs, _) = state
+        .prepare_outgoing_v2_with_replace(false, false)
+        .unwrap();
+    let accrued_ms = 18_000u64;
+    let now = now_timestamp_as_millis_u64();
+    state
+        .session
+        .outgoing
+        .as_mut()
+        .unwrap()
+        .peer_wait_started_at = now.saturating_sub(accrued_ms);
+
+    // Disconnect, refresh after reestablish, and re-sign the SAME unacknowledged commitment number.
+    state.on_peer_disconnected();
+    assert!(state.ephemeral_config.paused_peer_response_wait_ms >= accrued_ms);
+    state.refresh_peer_response_wait_v2_after_reestablish();
+
+    let (replaced_cs, _) = state.prepare_outgoing_v2_with_replace(false, true).unwrap();
+    assert_eq!(replaced_cs.commitment_number, number);
+    let replaced_started = state
+        .session
+        .outgoing
+        .as_ref()
+        .unwrap()
+        .peer_wait_started_at;
+    let replaced_elapsed = now_timestamp_as_millis_u64().saturating_sub(replaced_started);
+    assert!(
+        replaced_elapsed >= accrued_ms,
+        "re-signing the same commitment number must preserve accrued wait (got {replaced_elapsed}ms < {accrued_ms}ms)"
+    );
+
+    network.stop(None);
+    net_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_remove_tlc_update_keeps_invoice_hold_until_channel_state_is_persisted() {
+    let (network, net_task) = Actor::spawn(None, NoopFiberActor, ()).await.unwrap();
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let store = crate::store::open_store(temp_dir.path()).expect("open store");
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    let network_ref: FiberActorRef = network.clone().into();
+    state.network = Some(network_ref.clone());
+    state.state = ChannelState::ChannelReady;
+    state.connectivity_state = ChannelConnectivityState::Online;
+    state.sign_test_bootstrap_v2().unwrap();
+
+    let preimage = Hash256::from([0x99u8; 32]);
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage.as_ref()).into();
+    state.tlc_state.add_received_tlc(TlcInfo {
+        upstream_tlc_key: None,
+        status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+        tlc_id: TLCId::Received(0),
+        amount: 1_000,
+        payment_hash,
+        total_amount: None,
+        payment_secret: None,
+        attempt_id: None,
+        expiry: now_timestamp_as_millis_u64() + 600_000,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: [0x11; 32],
+        is_trampoline_hop: false,
+        created_at: CommitmentNumbers::default(),
+        removed_reason: None,
+        removed_confirmed_at: None,
+        applied_flags: AppliedFlags::ADD,
+        forwarding_tlc: None,
+    });
+    store.insert_channel_actor_state_for_test(state.clone());
+    store.insert_payment_hold_tlc(
+        payment_hash,
+        HoldTlc {
+            channel_id: state.id,
+            tlc_id: 0,
+            hold_expire_at: now_timestamp_as_millis_u64() + 60_000,
+        },
+    );
+
+    let actor = ChannelActor::new(
+        state.get_local_pubkey(),
+        state.get_remote_pubkey(),
+        network_ref,
+        store.clone(),
+        None,
+    );
+    actor
+        .remove_tlc_update(
+            &mut state,
+            RemoveTlcCommand {
+                id: 0,
+                reason: RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+                    payment_preimage: preimage,
+                }),
+            },
+        )
+        .expect("remove_tlc_update succeeds");
+
+    // Before the channel state is persisted, a crash must still see the hold record on disk!
+    assert_eq!(
+        store.get_payment_hold_tlcs(payment_hash).len(),
+        1,
+        "invoice hold must remain persisted until the channel removal state is saved"
+    );
+    assert_eq!(state.pending_removed_hold_tlcs, vec![(payment_hash, 0)]);
+
+    // Once channel state persistence succeeds, the hold record is cleared.
+    actor.persist_state_and_publish_pending_effects(&mut state);
+    assert!(
+        store.get_payment_hold_tlcs(payment_hash).is_empty(),
+        "invoice hold must be cleared after durable channel state save"
+    );
+    assert!(state.pending_removed_hold_tlcs.is_empty());
+
+    network.stop(None);
+    net_task.await.unwrap();
+}
+
+#[test]
+fn test_persisted_core_eq_ignores_waiting_forward_tlc_tasks_map_order() {
+    use crate::store::sample::StoreSample;
+
+    let mut base = ChannelActorState::samples(11)
+        .into_iter()
+        .next()
+        .expect("sample channel");
+    base.waiting_forward_tlc_tasks.clear();
+    let entries: Vec<(TLCId, [u8; 32])> = (0u64..8)
+        .map(|i| (TLCId::Received(i), [i as u8; 32]))
+        .collect();
+    for &(k, v) in &entries {
+        base.waiting_forward_tlc_tasks.insert(k, v);
+    }
+
+    // Round-trip through bincode and rebuild with reversed insertion order to simulate cold-cache
+    // HashMap deserialization order differences.
+    let mut reordered = base.core.clone();
+    reordered.waiting_forward_tlc_tasks = entries.into_iter().rev().collect();
+    assert!(
+        persisted_core_eq(&base.core, &reordered),
+        "persisted_core_eq must be independent of waiting_forward_tlc_tasks HashMap order"
+    );
+
+    reordered
+        .waiting_forward_tlc_tasks
+        .insert(TLCId::Received(0), [0xFF; 32]);
+    assert!(
+        !persisted_core_eq(&base.core, &reordered),
+        "persisted_core_eq must detect actual map value changes"
+    );
 }
