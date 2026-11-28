@@ -680,6 +680,7 @@ impl FiberConfig {
             .unwrap_or(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT)
     }
 
+    /// Only the JIT liquidity-node pubkey is checked here. Other JIT settings apply at runtime.
     pub fn validate(&self) -> std::result::Result<(), String> {
         if let Some(raw) = &self.jit_lsp_pubkey {
             parse_jit_pubkey(raw).map_err(|err| format!("invalid fiber-jit-lsp-pubkey: {err}"))?;
@@ -838,14 +839,13 @@ pub struct JitChannelConfig {
     pub min_amount: u128,
     pub max_funding: u128,
     pub inbound_cushion: u128,
-    /// `None` refuses inbound JIT opens.
     pub max_amount: Option<u128>,
-    /// `None` accepts an acknowledged open fee of 0 only.
     pub max_open_fee: Option<u128>,
     pub max_inflight_opens: usize,
 }
 
 impl JitChannelConfig {
+    /// Unset is 0. Callers that fund an open check [`Self::open_fee_required`] first.
     pub fn open_fee_amount(&self) -> u128 {
         self.open_fee.unwrap_or(0)
     }

@@ -6947,6 +6947,9 @@ where
     }
 
     async fn finish_jit_payment(&mut self, payment_hash: Hash256) {
+        // Every finished payment reaches here. The store snapshot only changes
+        // when this payment held an open, a queue entry, or a reservation.
+        let persisted = self.jit.tracks_payment(payment_hash);
         self.jit_retry_delay_ms.remove(&payment_hash);
         self.jit.forget_direct_retry(payment_hash);
         self.jit.release_reservation(payment_hash);
@@ -6956,7 +6959,9 @@ where
         if let Some(peer) = peer {
             self.jit.schedule_pump(peer);
         }
-        self.persist_jit();
+        if persisted {
+            self.persist_jit();
+        }
     }
 
     async fn abandon_idle_jit_opens(
@@ -7377,6 +7382,25 @@ where
         register: JitChannelRegister,
     ) -> bool {
         if self.jit.lsp_pubkey() == Some(peer_pubkey) {
+            // Init carries the peer's features. An acknowledgement that arrives
+            // before that is held and applied after this node sends its own register.
+            if self
+                .peer_session_map
+                .get(&peer_pubkey)
+                .and_then(|peer| peer.features.as_ref())
+                .is_none()
+            {
+                self.jit.queue_register(peer_pubkey, register);
+                return false;
+            }
+            if !self.peer_advertises_jit(&peer_pubkey) {
+                debug!(
+                    peer = format!("{peer_pubkey:?}"),
+                    "Ignoring JIT acknowledgement: peer does not advertise JIT_CHANNEL"
+                );
+                debug_event!(self.network, "JitChannelRegisterRejected");
+                return false;
+            }
             self.note_jit_lsp_ack(peer_pubkey, &register);
             return false;
         }
@@ -7390,6 +7414,15 @@ where
             return false;
         }
         self.apply_jit_channel_register(peer_pubkey, register)
+    }
+
+    fn peer_advertises_jit(&self, peer_pubkey: &Pubkey) -> bool {
+        self.features.supports_jit_channel()
+            && self
+                .peer_session_map
+                .get(peer_pubkey)
+                .and_then(|peer| peer.features.as_ref())
+                .is_some_and(|features| features.supports_jit_channel())
     }
 
     fn note_jit_lsp_ack(&mut self, peer_pubkey: Pubkey, register: &JitChannelRegister) {
@@ -9489,10 +9522,18 @@ where
         }
         debug_event!(myself, "PeerInit");
         self.maybe_send_jit_channel_register(peer_pubkey).await;
-        let registered = self
-            .jit
-            .take_pending_register(&peer_pubkey)
-            .is_some_and(|register| self.apply_jit_channel_register(peer_pubkey, register));
+        let registered = if self.jit.lsp_pubkey() == Some(peer_pubkey) {
+            if let Some(register) = self.jit.take_pending_register(&peer_pubkey) {
+                if self.peer_advertises_jit(&peer_pubkey) {
+                    self.note_jit_lsp_ack(peer_pubkey, &register);
+                }
+            }
+            false
+        } else {
+            self.jit
+                .take_pending_register(&peer_pubkey)
+                .is_some_and(|register| self.apply_jit_channel_register(peer_pubkey, register))
+        };
         if registered {
             self.resume_waiting_jit_payments(&myself, peer_pubkey, network_graph)
                 .await;

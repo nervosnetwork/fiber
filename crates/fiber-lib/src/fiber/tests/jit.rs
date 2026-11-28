@@ -1060,8 +1060,10 @@ async fn test_jit_payment_retries_after_open_fee_refusal() {
 
     let session = payer.get_payment_session(payment_hash).unwrap();
     assert!(
-        session.attempts().any(|attempt| attempt.tried_times >= 1),
-        "the liquidity node refuses the route that omits the open fee"
+        session
+            .attempts()
+            .any(|attempt| attempt.is_success() && attempt.tried_times >= 2),
+        "the first route omits the open fee, and the retry that pays it succeeds"
     );
     assert!(session.fee_paid() >= open_fee);
     assert!(session.fee_paid() <= 10_000);

@@ -100,10 +100,9 @@ pub async fn fiber(
     std::panic::set_hook(Box::new(|info| {
         console_error_panic_hook::hook(info);
         FIBER_STATE.store(FIBER_STATE_PANICKED, std::sync::atomic::Ordering::SeqCst);
-        ROOT_ACTOR
-            .get()
-            .unwrap()
-            .stop(Some("Fiber panicked".to_string()));
+        if let Some(actor) = ROOT_ACTOR.get() {
+            actor.stop(Some("Fiber panicked".to_string()));
+        }
     }));
     wasm_logger::init(wasm_logger::Config::new(
         tracing::log::Level::from_str(log_level).expect("Bad log level"),
@@ -115,7 +114,7 @@ pub async fn fiber(
         fnn::get_git_commit_info()
     );
     info!("Database prefix: {:?}", database_prefix);
-    let mut config = Config::parse_from_str(config, database_prefix);
+    let mut config = Config::parse_from_str(config, database_prefix).map_err(JsValue::from_str)?;
     let fiber_key_pair = match fiber_key_pair.map(|value| KeyPair::try_from(&value[..]).unwrap()) {
         Some(v) => v,
         None => {
