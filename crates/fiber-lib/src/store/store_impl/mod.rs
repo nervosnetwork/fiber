@@ -3154,6 +3154,8 @@ impl WatchtowerStore for Store {
     }
 
     fn watchtower_external_signing_stats(&self, node_id: &NodeId) -> (usize, usize, u64) {
+        #[cfg(test)]
+        test_helpers::WATCHTOWER_STATS_READS.with(|reads| reads.set(reads.get() + 1));
         let node_prefix = [&[WATCHTOWER_SIGNER_PREFIX], node_id.as_ref()].concat();
         let mut node_active = 0usize;
         let mut global_active = 0usize;
@@ -3785,4 +3787,4 @@ fn update_channel_timestamp(
 mod tests;
 
 #[cfg(test)]
-mod test_helpers;
+pub(crate) mod test_helpers;
