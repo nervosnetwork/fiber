@@ -395,6 +395,7 @@ pub fn run(scenario: Scenario, seed: u64) -> Result<Vec<String>> {
                 };
                 scenario_result?;
                 if !matches!(scenario, Scenario::ProtocolStateMachineFuzz) {
+                    driver.drain_external_watchtowers()?;
                     crate::oracle::OnionErrorOracle::audit(&driver.runtime)?;
                     crate::oracle::WatchtowerWatchSetOracle::audit(&driver.runtime)?;
                 }
@@ -425,6 +426,35 @@ struct Driver {
 impl Driver {
     fn clock_ms(&self) -> u64 {
         (EPOCH + self.runtime.elapsed()).as_millis() as u64 + CLOCK_OFFSET_MS.get()
+    }
+
+    fn drain_external_watchtowers(&mut self) -> Result<()> {
+        let has_external = self.runtime.watchtowers.as_ref().is_some_and(|towers| {
+            towers
+                .iter()
+                .any(|tower| tower.mode == TowerMode::External && *tower.enabled.borrow())
+        });
+        if !has_external {
+            return Ok(());
+        }
+        self.until("external watchtower RPC queues drained", |s| {
+            let drained =
+                s.runtime
+                    .watchtowers
+                    .as_ref()
+                    .map(|towers| {
+                        towers.iter().enumerate().take(s.runtime.peers.len()).all(
+                            |(node, tower)| {
+                                !s.runtime.node_available(node)
+                                    || tower.mode != TowerMode::External
+                                    || !*tower.enabled.borrow()
+                                    || tower.pending_forwards() == 0
+                            },
+                        )
+                    })
+                    .unwrap_or(true);
+            Ok(drained.then_some(()))
+        })
     }
 
     fn advance_clock_past(&self, deadline: u64) {

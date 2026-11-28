@@ -630,19 +630,20 @@ impl Host {
                 None
             }
             Some(tower) => {
-                let (sender, receiver) = mpsc::unbounded_channel();
+                let (sender, receiver, pending) = tower.start_forward_queue();
                 let (observer, task) = self
                     .chain
                     .start_watchtower(store.clone(), self.key.clone(), self.access.clone(), false)
                     .await?;
                 self.nodes.borrow_mut()[self.index].settlement_observer = Some(observer);
                 let tower = tower.clone();
-                tasks.spawn_local(async move { tower.forward(receiver).await });
+                let forward_pending = pending.clone();
+                tasks.spawn_local(async move { tower.forward(receiver, forward_pending).await });
                 tasks.spawn_local(async move {
                     task.await.context("settlement observer task failed")?;
                     bail!("settlement observer exited");
                 });
-                Some(sender)
+                Some((sender, pending))
             }
             None => None,
         };
@@ -693,7 +694,8 @@ impl Host {
                     if self.watchtower.is_some() {
                         tower::persist_event(&event, &store);
                     }
-                    if let Some(forward) = &forward {
+                    if let Some((forward, pending)) = &forward {
+                        pending.fetch_add(1, Ordering::Relaxed);
                         forward.send(event.clone()).map_err(|_| anyhow!("external watchtower forwarder stopped"))?;
                     }
                     match event {

@@ -4,7 +4,7 @@ use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
 use std::time::Duration;
@@ -52,6 +52,7 @@ pub(crate) struct Tower {
     pub access: SimulatedChainAccess,
     owner: usize,
     preimage_failures: Arc<AtomicU64>,
+    pending_forwards: Rc<RefCell<Arc<AtomicUsize>>>,
     trace: Trace,
 }
 
@@ -61,12 +62,30 @@ impl Tower {
             mode,
             owner,
             preimage_failures: Default::default(),
+            pending_forwards: Rc::new(RefCell::new(Arc::new(AtomicUsize::new(0)))),
             trace,
             enabled: watch::Sender::new(false),
             actor: Default::default(),
             store: Default::default(),
             access: Default::default(),
         }
+    }
+
+    pub fn pending_forwards(&self) -> usize {
+        self.pending_forwards.borrow().load(Ordering::Relaxed)
+    }
+
+    pub fn start_forward_queue(
+        &self,
+    ) -> (
+        mpsc::UnboundedSender<NetworkServiceEvent>,
+        mpsc::UnboundedReceiver<NetworkServiceEvent>,
+        Arc<AtomicUsize>,
+    ) {
+        let pending = Arc::new(AtomicUsize::new(0));
+        self.pending_forwards.replace(pending.clone());
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (sender, receiver, pending)
     }
 
     pub fn name(&self) -> &'static str {
@@ -164,13 +183,16 @@ impl Tower {
     pub async fn forward(
         &self,
         mut events: mpsc::UnboundedReceiver<NetworkServiceEvent>,
+        pending: Arc<AtomicUsize>,
     ) -> Result<()> {
         let client = TowerClient {
             destination: self.name(),
             preimage_failures: self.preimage_failures.clone(),
         };
         while let Some(event) = events.recv().await {
-            if let Err(error) = forward_event_to_client(event, &client).await {
+            let result = forward_event_to_client(event, &client).await;
+            pending.fetch_sub(1, Ordering::Relaxed);
+            if let Err(error) = result {
                 record(
                     &self.trace,
                     format_args!(
