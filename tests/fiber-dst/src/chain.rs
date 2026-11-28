@@ -1,0 +1,516 @@
+//! Shared in-memory CKB chain wrapper and inspection helpers for Fiber DST.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, RwLock as StdRwLock};
+
+use ckb_types::{
+    core::{tx_pool::TxStatus, TransactionView},
+    packed::{CellDep, CellOutput, OutPoint, Script},
+    prelude::{Builder, Entity, Unpack},
+};
+use fnn::ckb::contracts::{get_cell_deps, get_cell_deps_count, get_script_by_contract, Contract};
+use fnn::ckb::signer::LocalSigner;
+use fnn::ckb::tests::test_utils::MockChainState;
+use fnn::fiber::onchain_tlc_reconcile::verify_and_select_settlement_data_with_superseded;
+use fnn::fiber::{FiberConfig, Privkey};
+use fnn::fiber_types::{Hash256, NodeId};
+use fnn::simulation::SimulatedNode;
+use fnn::store::Store;
+use fnn::watchtower::{WatchtowerActor, WatchtowerMessage, WatchtowerStore};
+use ractor::{Actor, ActorRef};
+
+use crate::chain_fault::SimulatedChainAccess;
+use crate::watchtower_chain::{live_cells, SimulatedChainClock, SimulatedWatchtowerChain};
+
+/// Chain state shared by all simulated nodes and retained across host crashes.
+#[derive(Clone)]
+pub struct SimulatedChain {
+    state: Arc<StdRwLock<MockChainState>>,
+    clock: Arc<SimulatedChainClock>,
+}
+
+impl Default for SimulatedChain {
+    fn default() -> Self {
+        let clock = Arc::new(SimulatedChainClock::default());
+        let mut state = MockChainState::default();
+        state.driver = Some(clock.clone());
+        Self {
+            state: Arc::new(StdRwLock::new(state)),
+            clock,
+        }
+    }
+}
+
+impl SimulatedChain {
+    /// Start a Fiber node connected to this shared simulated chain.
+    pub async fn start_node(
+        &self,
+        config: FiberConfig,
+        private_key: Privkey,
+        entropy: [u8; 32],
+        store: Store,
+        access: SimulatedChainAccess,
+    ) -> anyhow::Result<SimulatedNode> {
+        fnn::simulation::start_node(
+            config,
+            private_key,
+            entropy,
+            store,
+            self.state.clone(),
+            Box::new(access.clone()),
+            Arc::new(access),
+        )
+        .await
+    }
+
+    /// Start the real watchtower using in-memory CKB RPC. An observer with
+    /// `can_submit = false` verifies witnesses without funding or spending cells.
+    pub async fn start_watchtower(
+        &self,
+        store: Store,
+        signer: Privkey,
+        access: SimulatedChainAccess,
+        can_submit: bool,
+    ) -> anyhow::Result<(ActorRef<WatchtowerMessage>, tokio::task::JoinHandle<()>)> {
+        let chain = Arc::new(SimulatedWatchtowerChain::new(
+            self.state.clone(),
+            self.clock.clone(),
+            access,
+            signer,
+            can_submit,
+        )?);
+        let actor = WatchtowerActor::new(store).with_simulated_chain(chain);
+        Ok(Actor::spawn(None, actor, Default::default()).await?)
+    }
+
+    /// Sum the live CKB in the test wallet that funds Watchtower fees and receives payouts.
+    pub fn watchtower_wallet_capacity(&self, key: Privkey) -> u128 {
+        let signer = LocalSigner::new(key.into());
+        let lock = get_script_by_contract(Contract::Secp256k1Lock, signer.pubkey_hash());
+        self.lock_capacity(&lock)
+    }
+
+    /// Sum the live native CKB capacity held by `lock` on the simulated chain.
+    pub fn lock_capacity(&self, lock: &Script) -> u128 {
+        live_cells(&self.state.read().unwrap())
+            .into_iter()
+            .filter(|cell| cell.output.lock() == *lock && cell.output.type_().is_none())
+            .map(|cell| u128::from(Unpack::<u64>::unpack(&cell.output.capacity())))
+            .sum()
+    }
+
+    /// Return the first confirmed settlement spend of a commitment transaction.
+    pub fn commitment_spend(&self, commitment: Hash256) -> Option<Hash256> {
+        let outpoint = OutPoint::new(commitment.into(), 0);
+        self.confirmed_spend(&outpoint)
+    }
+
+    /// Return a confirmed transaction by hash if present on the simulated chain.
+    pub fn confirmed_transaction(&self, tx_hash: Hash256) -> Option<TransactionView> {
+        let state = self.state.read().unwrap();
+        let record = state.txs.get(&tx_hash)?;
+        matches!(record.tx_status, TxStatus::Committed(..))
+            .then(|| record.transaction.clone())
+            .flatten()
+    }
+
+    /// Return the confirmed spend of the channel's funding output.
+    pub fn funding_spend(&self, funding_tx: Hash256) -> Option<Hash256> {
+        self.confirmed_spend(&OutPoint::new(funding_tx.into(), 0))
+    }
+
+    /// List confirmed settlements that consumed this commitment or its successor cells.
+    pub fn commitment_settlements(&self, commitment: Hash256) -> BTreeSet<Hash256> {
+        let state = self.state.read().unwrap();
+        let mut settlements = BTreeSet::new();
+        let Some(lock) = confirmed_commitment_lock(&state, commitment) else {
+            return settlements;
+        };
+        let args = lock.args().raw_data();
+        let Some(prefix) = args.get(..36) else {
+            return settlements;
+        };
+        let mut outpoint = OutPoint::new(commitment.into(), 0);
+        while let Some((hash, tx)) = state.txs.iter().find_map(|(hash, record)| {
+            let tx = record.transaction.as_ref()?;
+            (matches!(record.tx_status, TxStatus::Committed(..))
+                && tx.input_pts_iter().any(|input| input == outpoint))
+            .then_some((*hash, tx))
+        }) {
+            settlements.insert(hash);
+            let successor = tx.outputs().into_iter().position(|output| {
+                let next = output.lock();
+                next.code_hash() == lock.code_hash()
+                    && next.hash_type() == lock.hash_type()
+                    && next.args().raw_data().starts_with(prefix)
+            });
+            let Some(index) = successor else {
+                break;
+            };
+            outpoint = OutPoint::new(hash.into(), index as u32);
+        }
+        settlements
+    }
+
+    /// Check that this tower's durable snapshot matches the confirmed commitment.
+    pub fn watchtower_matches_commitment(
+        &self,
+        store: &Store,
+        channel_id: &Hash256,
+        commitment: Hash256,
+    ) -> bool {
+        let Some(lock) = confirmed_commitment_lock(&self.state.read().unwrap(), commitment) else {
+            return false;
+        };
+        let node = NodeId::local();
+        let Some((_, channel)) = store
+            .get_watch_channels_with_nodes()
+            .into_iter()
+            .find(|(owner, channel)| *owner == node && channel.channel_id == *channel_id)
+        else {
+            return false;
+        };
+        let superseded = store.get_superseded_remote_settlements(&node, channel_id);
+        verify_and_select_settlement_data_with_superseded(&channel, &superseded, &lock).is_some()
+    }
+
+    /// Whether the commitment and all successor cells have been spent.
+    pub fn commitment_settled(&self, commitment: Hash256) -> bool {
+        let state = self.state.read().unwrap();
+        let Some(commitment_lock) = confirmed_commitment_lock(&state, commitment) else {
+            return false;
+        };
+        let args = commitment_lock.args().raw_data();
+        let Some(prefix) = args.get(..36) else {
+            return false;
+        };
+        !live_cells(&state).into_iter().any(|cell| {
+            let lock = cell.output.lock();
+            lock.code_hash() == commitment_lock.code_hash()
+                && lock.hash_type() == commitment_lock.hash_type()
+                && lock.args().raw_data().starts_with(prefix)
+        })
+    }
+
+    /// Return the confirmed transaction that consumed this cell.
+    pub fn confirmed_spend(&self, outpoint: &OutPoint) -> Option<Hash256> {
+        self.state
+            .read()
+            .unwrap()
+            .txs
+            .iter()
+            .find_map(|(hash, record)| {
+                (matches!(record.tx_status, TxStatus::Committed(..))
+                    && record
+                        .transaction
+                        .as_ref()
+                        .is_some_and(|tx| tx.input_pts_iter().any(|input| &input == outpoint)))
+                .then_some(*hash)
+            })
+    }
+
+    /// List transactions that created an output with this funding lock and whether each committed.
+    pub fn funding_transactions(&self, lock: &Script) -> BTreeMap<Hash256, bool> {
+        self.state
+            .read()
+            .expect("shared simulated chain")
+            .txs
+            .iter()
+            .filter(|(_, response)| {
+                response.transaction.as_ref().is_some_and(|tx| {
+                    tx.outputs()
+                        .into_iter()
+                        .any(|output| output.lock() == *lock)
+                })
+            })
+            .map(|(hash, response)| (*hash, matches!(response.tx_status, TxStatus::Committed(..))))
+            .collect()
+    }
+
+    /// Look up a live cell on the simulated chain for independent wallet verification.
+    pub fn live_cell(&self, outpoint: &OutPoint) -> Option<(CellOutput, Vec<u8>)> {
+        live_cells(&self.state.read().unwrap())
+            .into_iter()
+            .find(|cell| &cell.out_point == outpoint)
+            .map(|cell| (cell.output, cell.output_data.to_vec()))
+    }
+
+    /// Verify that `outpoint` is the source commitment or a confirmed settlement descendant.
+    pub fn verify_commitment_lineage(
+        &self,
+        source: Hash256,
+        outpoint: &OutPoint,
+    ) -> Result<(), String> {
+        let onchain_tx_hash = {
+            let state = self.state.read().unwrap();
+            if state
+                .txs
+                .get(&source)
+                .is_some_and(|record| matches!(record.tx_status, TxStatus::Committed(..)))
+            {
+                Some(source)
+            } else {
+                // On-chain commitment transactions attach FundingLock cell_deps at broadcast time,
+                // whereas SDK RecoveryRecord::reference::tx_hash is computed over the pre-broadcast
+                // commitment template with empty cell_deps.
+                state.txs.iter().find_map(|(hash, record)| {
+                    if !matches!(record.tx_status, TxStatus::Committed(..)) {
+                        return None;
+                    }
+                    let tx = record.transaction.as_ref()?;
+                    let stripped = tx
+                        .data()
+                        .raw()
+                        .as_builder()
+                        .cell_deps(ckb_types::packed::CellDepVec::default())
+                        .build();
+                    (Hash256::from(stripped.calc_tx_hash()) == source).then_some(*hash)
+                })
+            }
+        }
+        .ok_or_else(|| format!("source commitment {source} is not committed"))?;
+
+        let tx_hash: Hash256 = outpoint.tx_hash().into();
+        if tx_hash == onchain_tx_hash
+            || self
+                .commitment_settlements(onchain_tx_hash)
+                .contains(&tx_hash)
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "outpoint tx {tx_hash} does not descend from commitment {source}"
+            ))
+        }
+    }
+
+    /// Cell dependencies used by simulated commitment settlement transactions.
+    pub async fn settlement_cell_deps(&self) -> Vec<CellDep> {
+        get_cell_deps(vec![Contract::CommitmentLock], &None)
+            .await
+            .expect("simulated settlement cell deps")
+            .into_iter()
+            .collect()
+    }
+
+    /// Trusted lock scripts and commitment dep count for SDK opening validation.
+    pub fn opening_network_scripts(&self) -> (Script, Script, usize) {
+        (
+            get_script_by_contract(Contract::FundingLock, &[]),
+            get_script_by_contract(Contract::CommitmentLock, &[]),
+            get_cell_deps_count(vec![Contract::FundingLock], &None),
+        )
+    }
+
+    /// Standard secp256k1 lock script for a simulated wallet key.
+    pub fn wallet_lock_script(key: Privkey) -> Script {
+        let signer = LocalSigner::new(key.into());
+        get_script_by_contract(Contract::Secp256k1Lock, signer.pubkey_hash())
+    }
+
+    /// Submit a raw signed transaction directly to the shared simulated chain.
+    #[allow(dead_code)]
+    pub fn submit_raw_transaction(&self, tx: TransactionView) -> anyhow::Result<Hash256> {
+        let hash: Hash256 = tx.hash().into();
+        self.clock.activate();
+        self.state
+            .write()
+            .unwrap()
+            .submit_transaction(tx)
+            .map_err(|error| anyhow::anyhow!("submit_raw_transaction({hash}): {error}"))?;
+        Ok(hash)
+    }
+
+    /// Consume a live `Secp256k1Lock` cell in a competing confirmed transaction (for testing
+    /// UTXO double-spend / `FundingInputSpent` races against unconfirmed funding transactions).
+    #[allow(dead_code)]
+    pub async fn spend_outpoint_conflict(
+        &self,
+        outpoint: OutPoint,
+        signer_key: Privkey,
+        payout_lock: Script,
+    ) -> anyhow::Result<Hash256> {
+        use ckb_sdk::traits::TransactionDependencyProvider;
+        use ckb_types::core::TransactionBuilder;
+        use ckb_types::packed::{Bytes, CellInput, WitnessArgs};
+        use ckb_types::prelude::Pack;
+        use fnn::ckb::FundingTx;
+
+        let (input_cell, input_data) = self
+            .live_cell(&outpoint)
+            .ok_or_else(|| anyhow::anyhow!("outpoint {outpoint:?} is not live"))?;
+        let input_capacity: u64 = input_cell.capacity().unpack();
+        let fee: u64 = 1_000;
+        let output_capacity = input_capacity
+            .checked_sub(fee)
+            .ok_or_else(|| anyhow::anyhow!("cell capacity {input_capacity} below fee {fee}"))?;
+        let output = CellOutput::new_builder()
+            .capacity(output_capacity)
+            .lock(payout_lock)
+            .type_(input_cell.type_())
+            .build();
+        let secp_deps = get_cell_deps(vec![Contract::Secp256k1Lock], &None)
+            .await
+            .map_err(|err| anyhow::anyhow!("secp256k1 cell deps: {err}"))?;
+        let witness = WitnessArgs::new_builder()
+            .lock(Some(ckb_types::bytes::Bytes::from(vec![0u8; 65])).pack())
+            .build();
+        let unsigned = TransactionBuilder::default()
+            .cell_deps(secp_deps)
+            .input(CellInput::new(outpoint.clone(), 0))
+            .output(output)
+            .output_data(Bytes::from(input_data))
+            .witness(witness.as_bytes().pack())
+            .build();
+
+        struct ChainDepProvider(Arc<StdRwLock<MockChainState>>);
+        #[async_trait::async_trait]
+        impl TransactionDependencyProvider for ChainDepProvider {
+            async fn get_transaction_async(
+                &self,
+                tx_hash: &ckb_types::packed::Byte32,
+            ) -> Result<TransactionView, ckb_sdk::traits::TransactionDependencyError> {
+                let hash = Hash256::from(tx_hash.clone());
+                self.0
+                    .read()
+                    .unwrap()
+                    .txs
+                    .get(&hash)
+                    .and_then(|record| record.transaction.clone())
+                    .ok_or_else(|| {
+                        ckb_sdk::traits::TransactionDependencyError::NotFound(format!(
+                            "tx {hash} not found"
+                        ))
+                    })
+            }
+
+            async fn get_cell_async(
+                &self,
+                out_point: &OutPoint,
+            ) -> Result<CellOutput, ckb_sdk::traits::TransactionDependencyError> {
+                let tx = self.get_transaction_async(&out_point.tx_hash()).await?;
+                let index: u32 = out_point.index().unpack();
+                tx.output(index as usize).ok_or_else(|| {
+                    ckb_sdk::traits::TransactionDependencyError::NotFound(format!(
+                        "cell {out_point:?} not found"
+                    ))
+                })
+            }
+
+            async fn get_cell_data_async(
+                &self,
+                out_point: &OutPoint,
+            ) -> Result<ckb_types::bytes::Bytes, ckb_sdk::traits::TransactionDependencyError>
+            {
+                let tx = self.get_transaction_async(&out_point.tx_hash()).await?;
+                let index: u32 = out_point.index().unpack();
+                tx.outputs_data()
+                    .get(index as usize)
+                    .map(|data| data.raw_data())
+                    .ok_or_else(|| {
+                        ckb_sdk::traits::TransactionDependencyError::NotFound(format!(
+                            "cell data {out_point:?} not found"
+                        ))
+                    })
+            }
+
+            async fn get_header_async(
+                &self,
+                _block_hash: &ckb_types::packed::Byte32,
+            ) -> Result<ckb_types::core::HeaderView, ckb_sdk::traits::TransactionDependencyError>
+            {
+                Err(ckb_sdk::traits::TransactionDependencyError::NotFound(
+                    "headers unavailable in SimulatedChain".to_owned(),
+                ))
+            }
+
+            async fn get_block_extension_async(
+                &self,
+                _block_hash: &ckb_types::packed::Byte32,
+            ) -> Result<Option<ckb_types::packed::Bytes>, ckb_sdk::traits::TransactionDependencyError>
+            {
+                Ok(None)
+            }
+        }
+
+        let signer = LocalSigner::new(signer_key.into());
+        let local_lock = get_script_by_contract(Contract::Secp256k1Lock, signer.pubkey_hash());
+        let mut funding_tx = FundingTx::new();
+        funding_tx.update_for_self(unsigned);
+        let signed = signer
+            .sign_funding_tx_with_provider(
+                funding_tx,
+                &ChainDepProvider(self.state.clone()),
+                &local_lock,
+                None,
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!("sign conflict tx: {err}"))?
+            .into_inner()
+            .ok_or_else(|| anyhow::anyhow!("signed conflict tx absent"))?;
+        self.submit_raw_transaction(signed)
+    }
+}
+
+fn confirmed_commitment_lock(state: &MockChainState, commitment: Hash256) -> Option<Script> {
+    let record = state.txs.get(&commitment)?;
+    if !matches!(record.tx_status, TxStatus::Committed(..)) {
+        return None;
+    }
+    Some(record.transaction.as_ref()?.output(0)?.lock())
+}
+
+#[cfg(test)]
+mod tests {
+    use ckb_types::core::TransactionBuilder;
+    use ckb_types::packed::{Bytes, CellOutput, OutPoint};
+    use ckb_types::prelude::*;
+    use fnn::fiber::Privkey;
+
+    use super::SimulatedChain;
+
+    #[test]
+    fn simulated_chain_spend_outpoint_conflict_consumes_live_cell() {
+        fnn::simulation::run(
+            1,
+            || Some(1_700_000_000_000),
+            || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let chain = SimulatedChain::default();
+                    let owner_key = Privkey::from([0x41u8; 32]);
+                    let payout_key = Privkey::from([0x42u8; 32]);
+                    let owner_lock = SimulatedChain::wallet_lock_script(owner_key.clone());
+                    let payout_lock = SimulatedChain::wallet_lock_script(payout_key);
+
+                    let genesis = TransactionBuilder::default()
+                        .output(
+                            CellOutput::new_builder()
+                                .capacity(1_000 * 100_000_000u64)
+                                .lock(owner_lock)
+                                .build(),
+                        )
+                        .output_data(Bytes::default())
+                        .build();
+                    let genesis_hash = chain.submit_raw_transaction(genesis).unwrap();
+                    let outpoint = OutPoint::new(genesis_hash.into(), 0);
+                    assert!(chain.live_cell(&outpoint).is_some());
+
+                    let conflict_hash = chain
+                        .spend_outpoint_conflict(outpoint.clone(), owner_key, payout_lock.clone())
+                        .await
+                        .expect("competing conflict tx must verify and commit");
+                    assert_eq!(chain.confirmed_spend(&outpoint), Some(conflict_hash));
+                    assert!(chain.live_cell(&outpoint).is_none());
+                    assert_eq!(
+                        chain.lock_capacity(&payout_lock),
+                        1_000 * 100_000_000 - 1_000
+                    );
+                });
+            },
+        );
+    }
+}
