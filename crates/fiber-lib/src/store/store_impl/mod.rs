@@ -324,32 +324,6 @@ impl Store {
         ChannelStates::new(self, self.channel_cache.as_ref())
     }
 
-    #[cfg(test)]
-    pub(crate) fn channel_cache_len(&self) -> usize {
-        self.channel_states().cache_len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn channel_cache_peek(&self, id: &Hash256) -> Option<ChannelActorState> {
-        self.channel_states().cache_peek(id)
-    }
-
-    /// Drop every cached snapshot, as if the store had just been opened (tests only).
-    #[cfg(test)]
-    pub(crate) fn clear_channel_cache(&self) {
-        if let Some(cache) = &self.channel_cache {
-            cache.clear();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn channel_cache_and_record(
-        &self,
-        id: &Hash256,
-    ) -> Option<(ChannelActorState, Option<ChannelActorState>)> {
-        self.channel_states().cache_and_record(id)
-    }
-
     #[cfg(feature = "watchtower")]
     fn watchtower_write_lock(&self, node_id: &NodeId) -> Arc<parking_lot::Mutex<()>> {
         self.watchtower_write_locks
@@ -883,7 +857,14 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
             INVOICE_PREIMAGE_PREFIX => {
                 check_deserialization::<()>(&value, "INVOICE_PREIMAGE_PREFIX", &mut errors);
             }
-            PUBKEY_CHANNEL_ID_PREFIX => {}
+            PUBKEY_CHANNEL_ID_PREFIX | PAYMENT_HASH_CHANNEL_ID_PREFIX => {}
+            CHANNEL_PAYMENT_HASHES_PREFIX => {
+                check_deserialization::<Vec<Hash256>>(
+                    &value,
+                    "CHANNEL_PAYMENT_HASHES_PREFIX",
+                    &mut errors,
+                );
+            }
             CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX => {
                 check_deserialization::<Hash256>(
                     &value,
@@ -937,6 +918,14 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
                 check_deserialization::<CchSendBtcOrderCreation>(
                     &value,
                     "CCH_SEND_BTC_ORDER_CREATION_PREFIX",
+                    &mut errors,
+                );
+            }
+            #[cfg(feature = "watchtower")]
+            WATCHTOWER_NUMBERED_SETTLEMENT_PREFIX if split_schema => {
+                check_deserialization::<NumberedSettlements>(
+                    &value,
+                    "numbered settlements",
                     &mut errors,
                 );
             }
@@ -1084,11 +1073,6 @@ impl StoreChangePort {
         self.subscribers
             .lock()
             .retain(|deliver| deliver(change.clone()));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn subscriber_count(&self) -> usize {
-        self.subscribers.lock().len()
     }
 }
 
@@ -1276,7 +1260,76 @@ impl Store {
 }
 
 #[cfg(feature = "watchtower")]
+type NumberedSettlements = std::collections::BTreeMap<u64, Vec<SettlementData>>;
+
+#[cfg(feature = "watchtower")]
+fn settlement_key(prefix: u8, node: &NodeId, channel: &Hash256) -> Vec<u8> {
+    [&[prefix], node.as_ref(), channel.as_ref()].concat()
+}
+
+#[cfg(feature = "watchtower")]
+fn superseded_settlements(
+    db: &impl StorageBackend,
+    node: &NodeId,
+    channel: &Hash256,
+) -> Vec<SettlementData> {
+    let mut legacy: Vec<SettlementData> = db
+        .get(settlement_key(
+            WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX,
+            node,
+            channel,
+        ))
+        .map(|v| deserialize_from(&v, "legacy settlements"))
+        .unwrap_or_default();
+    if let Some(bytes) = db.get(settlement_key(
+        WATCHTOWER_NUMBERED_SETTLEMENT_PREFIX,
+        node,
+        channel,
+    )) {
+        let mut numbered: NumberedSettlements = deserialize_from(&bytes, "numbered settlements");
+        // The latest round's last entry is already in ChannelData's pending slot.
+        if let Some(mut latest) = numbered.last_entry() {
+            latest.get_mut().pop();
+        }
+        legacy.extend(numbered.into_values().flatten());
+    }
+    legacy
+}
+
+#[cfg(feature = "watchtower")]
 impl Store {
+    fn numbered_settlements(
+        &self,
+        key: &[u8],
+        node: &NodeId,
+        channel: &ChannelData,
+        batch: &mut StoreBatch,
+    ) -> NumberedSettlements {
+        if let Some(bytes) = self.get(key) {
+            return deserialize_from(&bytes, "numbered settlements");
+        }
+        // Old rows have no round metadata. Keep their last two slots with the legacy candidates.
+        let legacy_key = settlement_key(
+            WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX,
+            node,
+            &channel.channel_id,
+        );
+        let mut legacy: Vec<SettlementData> = self
+            .get(&legacy_key)
+            .map(|v| deserialize_from(&v, "legacy settlements"))
+            .unwrap_or_default();
+        for slot in [
+            &channel.remote_settlement_data,
+            &channel.pending_remote_settlement_data,
+        ] {
+            if !legacy.contains(slot) {
+                legacy.push(slot.clone());
+            }
+        }
+        batch.put(legacy_key, serialize_to_vec(&legacy, "legacy settlements"));
+        NumberedSettlements::new()
+    }
+
     fn tlc_on_chain_settled_key(node_id: &NodeId, channel_id: &Hash256, tlc_id: TLCId) -> Vec<u8> {
         let (direction, id) = match tlc_id {
             TLCId::Offered(id) => (0u8, id),
@@ -1715,6 +1768,24 @@ impl ChannelActorStateStore for Store {
             .collect()
     }
 
+    fn other_channel_has_pending_payment_hash(
+        &self,
+        payment_hash: &Hash256,
+        channel_id: &Hash256,
+    ) -> bool {
+        let prefix = [&[PAYMENT_HASH_CHANNEL_ID_PREFIX][..], payment_hash.as_ref()].concat();
+        let take_prefix = prefix.clone();
+        // Two rows are enough: at most one of them is the excluded channel.
+        self.collect_iterator(
+            prefix,
+            IteratorDirection::Forward,
+            Box::new(move |key| key.starts_with(&take_prefix)),
+            2,
+        )
+        .into_iter()
+        .any(|kv| kv.key.get(33..) != Some(channel_id.as_ref()))
+    }
+
     fn get_channel_state_by_outpoint(&self, outpoint: &OutPoint) -> Option<ChannelActorState> {
         let key = [&[CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX], outpoint.as_slice()].concat();
         self.get(key)
@@ -1885,16 +1956,7 @@ impl ChannelActorStateStore for Store {
         let Some(node_id) = self.local_watchtower_node_id(channel_id) else {
             return Vec::new();
         };
-        let key = [
-            &[WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX],
-            node_id.as_ref(),
-            channel_id.as_ref(),
-        ]
-        .concat();
-        self.inner
-            .get(&key)
-            .map(|value| deserialize_from(&value, "WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX"))
-            .unwrap_or_default()
+        superseded_settlements(&self.inner, &node_id, channel_id)
     }
 }
 
@@ -2616,7 +2678,6 @@ impl Store {
         keys: WatchChannelKeys,
         settlement_data: SettlementData,
         channel_features: ChannelFeatures,
-        payout_lock_script: Option<Script>,
         quotas: Option<&crate::lsp_config::WatchtowerQuotas>,
     ) -> Result<bool, String> {
         let lock = self.watchtower_write_lock(&node_id);
@@ -2649,7 +2710,6 @@ impl Store {
                 local_settlement_data: settlement_data.clone(),
                 revocation_data: None,
                 channel_features,
-                payout_lock_script,
             },
             "ChannelData",
         );
@@ -2666,6 +2726,10 @@ impl Store {
         .concat();
         let mut batch = self.batch();
         batch.put(key, value);
+        batch.put(
+            settlement_key(WATCHTOWER_NUMBERED_SETTLEMENT_PREFIX, &node_id, &channel_id),
+            serialize_to_vec(&NumberedSettlements::new(), "numbered settlements"),
+        );
         batch.put(
             signer_key,
             serialize_to_vec(&signer_state, "WatchtowerSignerState"),
@@ -2757,7 +2821,6 @@ impl WatchtowerStore for Store {
         keys: WatchChannelKeys,
         settlement_data: SettlementData,
         channel_features: ChannelFeatures,
-        payout_lock_script: Option<Script>,
     ) -> bool {
         match self.insert_watch_channel_inner(
             node_id,
@@ -2766,7 +2829,6 @@ impl WatchtowerStore for Store {
             keys,
             settlement_data,
             channel_features,
-            payout_lock_script,
             None,
         ) {
             Ok(created) => created,
@@ -2785,7 +2847,6 @@ impl WatchtowerStore for Store {
         keys: WatchChannelKeys,
         settlement_data: SettlementData,
         channel_features: ChannelFeatures,
-        payout_lock_script: Option<Script>,
         quotas: &crate::lsp_config::WatchtowerQuotas,
     ) -> Result<bool, String> {
         self.insert_watch_channel_inner(
@@ -2795,7 +2856,6 @@ impl WatchtowerStore for Store {
             keys,
             settlement_data,
             channel_features,
-            payout_lock_script,
             Some(quotas),
         )
     }
@@ -2858,29 +2918,7 @@ impl WatchtowerStore for Store {
             let signer_state: WatchtowerSignerState =
                 deserialize_from(raw_signer.as_ref(), "WatchtowerSignerState");
             if let WatchtowerSignerState::External(ext) = signer_state {
-                // Release any fee-sponsor UTXOs held by this channel's pending or signed
-                // requests so deleting the channel cannot leak 30-minute held-cell locks,
-                // and preserve any active per-node backoff floor across deletion.
-                let fee_inputs: Vec<OutPoint> = ext
-                    .pending_requests
-                    .values()
-                    .map(|content| &content.transaction)
-                    .chain(
-                        ext.signed_signatures
-                            .values()
-                            .map(|(content, _)| &content.transaction),
-                    )
-                    .flat_map(|tx| {
-                        tx.raw()
-                            .inputs()
-                            .into_iter()
-                            .skip(1)
-                            .map(|input| input.previous_output())
-                    })
-                    .collect();
-                if !fee_inputs.is_empty() {
-                    crate::ckb::held_cells::release_for_watchtower(fee_inputs);
-                }
+                // Preserve any active per-node backoff floor across channel deletion.
                 if ext.retry_after_ms > 0 {
                     retry_after_ms = Some(ext.retry_after_ms);
                 }
@@ -2889,6 +2927,11 @@ impl WatchtowerStore for Store {
         let mut batch = self.batch();
         batch.delete(key);
         batch.delete(signer_key);
+        batch.delete(settlement_key(
+            WATCHTOWER_NUMBERED_SETTLEMENT_PREFIX,
+            &node_id,
+            &channel_id,
+        ));
         batch.delete(
             [
                 &[WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX],
@@ -2949,18 +2992,16 @@ impl WatchtowerStore for Store {
             {
                 return;
             }
+            let key = settlement_key(WATCHTOWER_NUMBERED_SETTLEMENT_PREFIX, &node_id, &channel_id);
+            let mut batch = self.batch();
+            let mut snapshots =
+                self.numbered_settlements(&key, &node_id, &channel_data, &mut batch);
+            snapshots.retain(|n, _| *n > revocation_data.commitment_number);
+            batch.put(key, serialize_to_vec(&snapshots, "numbered settlements"));
             channel_data.remote_settlement_data = remote_settlement_data;
             channel_data.revocation_data = Some(revocation_data);
-            let superseded_key = [
-                &[WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX],
-                node_id.as_ref(),
-                channel_id.as_ref(),
-            ]
-            .concat();
-            let mut batch = self.batch();
             let kv = KeyValue::WatchtowerChannel(node_id, channel_id, channel_data);
             batch.put(kv.key(), kv.value());
-            batch.delete(superseded_key);
             batch.commit();
         } else {
             tracing::warn!(
@@ -2975,79 +3016,48 @@ impl WatchtowerStore for Store {
         &self,
         node_id: NodeId,
         channel_id: Hash256,
-        pending_remote_settlement_data: SettlementData,
-    ) {
+        number: u64,
+        settlement: SettlementData,
+    ) -> Result<(), String> {
         let lock = self.watchtower_write_lock(&node_id);
         let _guard = lock.lock();
-        let key = [
-            &[WATCHTOWER_CHANNEL_PREFIX],
-            node_id.as_ref(),
-            channel_id.as_ref(),
-        ]
-        .concat();
-        let superseded_key = [
-            &[WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX],
-            node_id.as_ref(),
-            channel_id.as_ref(),
-        ]
-        .concat();
-        if let Some(mut channel_data) = self
-            .get(key)
-            .map(|v| deserialize_from::<ChannelData>(v.as_ref(), "ChannelData"))
+        let mut channel = self
+            .get_watch_channel(&node_id, &channel_id)
+            .ok_or_else(|| "watch channel not found".to_string())?;
+        settlement.validate_signing_keys(channel.local_settlement_key.is_none())?;
+        if channel
+            .revocation_data
+            .as_ref()
+            .is_some_and(|r| number <= r.commitment_number)
         {
-            if let Err(error) = pending_remote_settlement_data
-                .validate_signing_keys(channel_data.local_settlement_key.is_none())
-            {
-                tracing::error!(%channel_id, %error, "invalid pending settlement signing keys");
-                return;
-            }
-            // A replay of a snapshot we already hold must not rotate anything.
-            if pending_remote_settlement_data == channel_data.pending_remote_settlement_data
-                || pending_remote_settlement_data == channel_data.remote_settlement_data
-            {
-                return;
-            }
-            // `remote_settlement_data` is the peer's latest unrevoked commitment and must stay
-            // selectable even after a same-number re-sign. Keep each replaced pending snapshot
-            // in a separate bounded list instead of rotating the remote slot.
-            let previous = std::mem::replace(
-                &mut channel_data.pending_remote_settlement_data,
-                pending_remote_settlement_data,
-            );
-            let keep_previous = previous != channel_data.remote_settlement_data;
-            let mut batch = self.batch();
-            let kv = KeyValue::WatchtowerChannel(node_id, channel_id, channel_data);
-            batch.put(kv.key(), kv.value());
-            if keep_previous {
-                const MAX_SUPERSEDED: usize = 32;
-                let mut superseded: Vec<SettlementData> = self
-                    .get(superseded_key.clone())
-                    .map(|value| {
-                        deserialize_from(value.as_ref(), "WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX")
-                    })
-                    .unwrap_or_default();
-                let mut changed = false;
-                if !superseded.contains(&previous) {
-                    if superseded.len() < MAX_SUPERSEDED {
-                        superseded.push(previous);
-                        changed = true;
-                    } else {
-                        tracing::warn!(
-                            %channel_id,
-                            max = MAX_SUPERSEDED,
-                            "superseded remote settlement snapshot cap reached; preserving earliest unrevoked snapshots"
-                        );
-                    }
-                }
-                if changed {
-                    batch.put(
-                        superseded_key,
-                        serialize_to_vec(&superseded, "WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX"),
-                    );
-                }
-            }
-            batch.commit();
+            return Ok(());
         }
+        let key = settlement_key(WATCHTOWER_NUMBERED_SETTLEMENT_PREFIX, &node_id, &channel_id);
+        let mut batch = self.batch();
+        let mut snapshots = self.numbered_settlements(&key, &node_id, &channel, &mut batch);
+        let latest = snapshots.last_key_value().is_none_or(|(n, _)| number >= *n);
+        let round = snapshots.entry(number).or_default();
+        if round.last() == Some(&settlement) {
+            return Ok(());
+        }
+        if let Some(index) = round.iter().position(|s| s == &settlement) {
+            round.remove(index);
+        } else if round.len() >= fiber_types::MAX_SETTLEMENT_VARIANTS {
+            return Err("watch channel settlement budget exhausted".to_string());
+        }
+        round.push(settlement.clone());
+        // A missed revocation must not prevent retention of a newer signed round.
+        if snapshots.len() > 2 {
+            snapshots.pop_first();
+        }
+        if latest {
+            channel.pending_remote_settlement_data = settlement;
+            let kv = KeyValue::WatchtowerChannel(node_id, channel_id, channel);
+            batch.put(kv.key(), kv.value());
+        }
+        batch.put(key, serialize_to_vec(&snapshots, "numbered settlements"));
+        batch.commit();
+        Ok(())
     }
 
     fn get_superseded_remote_settlements(
@@ -3055,16 +3065,7 @@ impl WatchtowerStore for Store {
         node_id: &NodeId,
         channel_id: &Hash256,
     ) -> Vec<SettlementData> {
-        self.get(
-            [
-                &[WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX],
-                node_id.as_ref(),
-                channel_id.as_ref(),
-            ]
-            .concat(),
-        )
-        .map(|value| deserialize_from(value.as_ref(), "WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX"))
-        .unwrap_or_default()
+        superseded_settlements(self, node_id, channel_id)
     }
 
     fn update_local_settlement(
@@ -3152,7 +3153,7 @@ impl WatchtowerStore for Store {
             .unwrap_or(WatchtowerSignerState::Internal)
     }
 
-    fn watchtower_fee_hold_stats(&self, node_id: &NodeId) -> (usize, usize, u64) {
+    fn watchtower_external_signing_stats(&self, node_id: &NodeId) -> (usize, usize, u64) {
         let node_prefix = [&[WATCHTOWER_SIGNER_PREFIX], node_id.as_ref()].concat();
         let mut node_active = 0usize;
         let mut global_active = 0usize;
@@ -3780,106 +3781,8 @@ fn update_channel_timestamp(
 }
 
 #[cfg(all(test, feature = "watchtower", not(target_arch = "wasm32")))]
-mod watchtower_preimage_gc_tests {
-    use std::sync::{mpsc, Arc, Barrier};
-    use std::time::Duration;
+#[cfg(test)]
+mod tests;
 
-    use fiber_types::{Hash256, NodeId};
-    use tempfile::tempdir;
-
-    use crate::watchtower::WatchtowerStore;
-
-    use super::{open_store, WatchtowerPreimageCleanupTarget};
-
-    #[test]
-    fn concurrent_preimage_insert_is_not_deleted_by_stale_gc_decision() {
-        let path = tempdir().expect("temp directory");
-        let store = open_store(path.path()).expect("open store");
-        let node_id = NodeId::local();
-        let payment_hash = Hash256::from([1; 32]);
-        let old_preimage = Hash256::from([2; 32]);
-        let new_preimage = Hash256::from([3; 32]);
-        store.insert_watch_preimage(node_id.clone(), payment_hash, old_preimage);
-
-        let concurrent_store = store.clone();
-        let concurrent_node_id = node_id.clone();
-        let before_insert = Arc::new(Barrier::new(2));
-        let concurrent_before_insert = Arc::clone(&before_insert);
-        let (finished_tx, finished_rx) = mpsc::channel();
-        let insert = std::thread::spawn(move || {
-            concurrent_before_insert.wait();
-            concurrent_store.insert_watch_preimage(concurrent_node_id, payment_hash, new_preimage);
-            finished_tx.send(()).expect("signal insert finish");
-        });
-
-        store.cleanup_unused_watch_preimages_with_hook(
-            &node_id,
-            WatchtowerPreimageCleanupTarget::Exact(&payment_hash),
-            || {
-                before_insert.wait();
-                assert!(
-                    finished_rx
-                        .recv_timeout(Duration::from_millis(100))
-                        .is_err(),
-                    "concurrent insert must wait for the GC delete commit"
-                );
-            },
-        );
-        insert.join().expect("concurrent insert thread");
-
-        assert_eq!(
-            store.get_watch_preimage(&node_id, &payment_hash),
-            Some(new_preimage),
-            "GC must not delete a preimage committed after its liveness decision"
-        );
-    }
-
-    #[test]
-    fn one_node_preimage_gc_does_not_block_another_node_writer() {
-        let path = tempdir().expect("temp directory");
-        let store = open_store(path.path()).expect("open store");
-        let cleanup_node_id = NodeId::from_bytes(vec![1]);
-        let writer_node_id = NodeId::from_bytes(vec![2]);
-        let cleanup_payment_hash = Hash256::from([4; 32]);
-        let writer_payment_hash = Hash256::from([5; 32]);
-        let writer_preimage = Hash256::from([6; 32]);
-        store.insert_watch_preimage(
-            cleanup_node_id.clone(),
-            cleanup_payment_hash,
-            Hash256::from([7; 32]),
-        );
-
-        let concurrent_store = store.clone();
-        let concurrent_writer_node_id = writer_node_id.clone();
-        let before_insert = Arc::new(Barrier::new(2));
-        let concurrent_before_insert = Arc::clone(&before_insert);
-        let (finished_tx, finished_rx) = mpsc::channel();
-        let insert = std::thread::spawn(move || {
-            concurrent_before_insert.wait();
-            concurrent_store.insert_watch_preimage(
-                concurrent_writer_node_id,
-                writer_payment_hash,
-                writer_preimage,
-            );
-            finished_tx.send(()).expect("signal insert finish");
-        });
-
-        store.cleanup_unused_watch_preimages_with_hook(
-            &cleanup_node_id,
-            WatchtowerPreimageCleanupTarget::Exact(&cleanup_payment_hash),
-            || {
-                before_insert.wait();
-                finished_rx
-                    .recv_timeout(Duration::from_secs(1))
-                    .expect("another node's writer must not wait for this node's GC");
-            },
-        );
-        insert.join().expect("concurrent insert thread");
-
-        assert_eq!(
-            store.get_watch_preimage(&writer_node_id, &writer_payment_hash),
-            Some(writer_preimage),
-            "another node's preimage write must complete independently"
-        );
-    }
-}
+#[cfg(test)]
+mod test_helpers;

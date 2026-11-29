@@ -77,10 +77,44 @@ pub struct PendingRequest {
     kind: RequestKind,
 }
 
+impl PendingRequest {
+    /// Whether this pending request is an externally funded watchtower settlement request
+    /// confirmed via [`HostedSession::confirm_external_funding_onchain`].
+    pub fn is_external_funding(&self) -> bool {
+        matches!(self.kind, RequestKind::WatchtowerExternalFunding { .. })
+    }
+
+    /// Optional absolute timestamp `since` required on a funding input for an externally funded
+    /// timeout TLC unlock.
+    pub fn required_expiry_since(&self) -> Option<u64> {
+        match self.kind {
+            RequestKind::WatchtowerExternalFunding {
+                required_expiry_since,
+                ..
+            } => required_expiry_since,
+            RequestKind::Channel => None,
+        }
+    }
+
+    /// Exclusive request expiry in Unix milliseconds when carried by an externally funded
+    /// watchtower request (`None` if unset/0 or not an external-funding watchtower request).
+    pub fn expires_at_ms(&self) -> Option<u64> {
+        match self.kind {
+            RequestKind::WatchtowerExternalFunding { expires_at_ms, .. } => {
+                (expires_at_ms != 0).then_some(expires_at_ms)
+            }
+            RequestKind::Channel => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RequestKind {
     Channel,
-    Watchtower,
+    WatchtowerExternalFunding {
+        required_expiry_since: Option<u64>,
+        expires_at_ms: u64,
+    },
 }
 
 /// What the caller should do with a handled status.
@@ -504,31 +538,36 @@ impl<S: SignerStore> HostedSession<S> {
     }
 
     /// Handle a full `get_watchtower_signing_status` (or `watchtower_signing` subscription)
-    /// payload with trusted chain verification and wallet-approved on-chain spending terms,
+    /// payload with trusted chain verification and wallet-funded transaction + spending terms,
     /// reporting structured [`WatchtowerHealthStatus`] (TTL / backoff) to `handler` alongside
     /// the verified signing [`ProcessOutcome`]. Does not submit.
     pub async fn handle_watchtower_status_result<C: crate::ChainVerifier>(
         &self,
         result: GetWatchtowerSigningStatusResult,
         now_ms: u64,
-        authorization: Option<crate::OnchainSpendAuthorization>,
+        funded_spend: Option<(
+            ckb_jsonrpc_types::Transaction,
+            crate::OnchainSpendAuthorization,
+        )>,
         chain: &C,
         handler: &mut impl WatchtowerEventHandler,
     ) -> Result<(WatchtowerHealthStatus, ProcessOutcome), SessionError> {
         let health = evaluate_watchtower_status(&result, now_ms);
         handler.on_status_update(&health);
         let outcome = match result.status {
-            WatchtowerSigningStatus::SignatureRequired { .. } => {
-                let auth = authorization.ok_or_else(|| {
+            WatchtowerSigningStatus::ExternalFundingRequired { .. } => {
+                let (funded_tx, auth) = funded_spend.ok_or_else(|| {
                     SessionError::Invalid(
-                        "on-chain watchtower signing requires OnchainSpendAuthorization".into(),
+                        "on-chain watchtower signing requires a funded transaction and OnchainSpendAuthorization".into(),
                     )
                 })?;
-                self.handle_watchtower_status_verified(
+                self.handle_external_funding_watchtower_status(
                     result.channel_id.into(),
                     result.status,
+                    funded_tx,
                     auth,
                     chain,
+                    now_ms,
                 )
                 .await?
             }
@@ -576,17 +615,6 @@ impl<S: SignerStore> HostedSession<S> {
             .ok_or(SessionError::ChannelNotInDirectory)?;
         let signer = self.root.open_channel(key_id).await?;
         let keys = signer.public_material().base_public_keys;
-        let payout_lock_script = signer
-            .load_binding()
-            .await?
-            .map(|binding| {
-                ckb_types::core::ScriptHashType::try_from(binding.local_shutdown_script.hash_type())
-                    .map(|_| ckb_jsonrpc_types::Script::from(binding.local_shutdown_script))
-                    .map_err(|error| {
-                        SessionError::Invalid(format!("invalid local_shutdown_script: {error}"))
-                    })
-            })
-            .transpose()?;
         Ok(CreateWatchChannelParams {
             channel_id: channel_id.into(),
             funding_udt_type_script,
@@ -597,7 +625,6 @@ impl<S: SignerStore> HostedSession<S> {
             remote_funding_pubkey: remote_funding_pubkey.into(),
             settlement_data,
             channel_features: commitment_contract_features.into(),
-            payout_lock_script,
         })
     }
 
@@ -734,45 +761,96 @@ impl<S: SignerStore> HostedSession<S> {
         }))
     }
 
-    /// Prepare a watchtower request with wallet-approved spending terms and trusted chain data.
-    /// On-chain signatures always require confirmation, regardless of policy.
-    pub async fn handle_watchtower_status_verified<C: crate::ChainVerifier>(
+    /// Prepare an externally funded watchtower request
+    /// ([`WatchtowerSigningStatus::ExternalFundingRequired`]) after the wallet has funded
+    /// transaction fees (and any required CKB shortfall, plus `cell_deps`, `inputs[1..]`,
+    /// payout/change outputs, and `witness[1..]` when needed) on the watchtower-issued template
+    /// transaction. On-chain signatures always require confirmation, regardless of policy.
+    ///
+    /// Validates `funded_transaction` against both the watchtower template (preserving `inputs[0]`,
+    /// any residual commitment `outputs[0]`, `witness[0]`, and any `required_expiry_since`) and the
+    /// wallet's trusted [`crate::ChainVerifier`] + [`crate::OnchainSpendAuthorization`].
+    pub async fn handle_external_funding_watchtower_status<C: crate::ChainVerifier>(
         &self,
         channel_id: Hash256,
         status: WatchtowerSigningStatus,
+        funded_transaction: ckb_jsonrpc_types::Transaction,
         authorization: crate::OnchainSpendAuthorization,
         chain: &C,
+        now_ms: u64,
     ) -> Result<ProcessOutcome, SessionError> {
-        let WatchtowerSigningStatus::SignatureRequired {
-            request_id,
-            content,
-            ..
-        } = status
-        else {
-            return Ok(ProcessOutcome::Idle);
+        let (request_id, template, expires_at_ms, required_expiry_since) = match status {
+            WatchtowerSigningStatus::ExternalFundingRequired {
+                request_id,
+                content,
+                expires_at_ms,
+                required_expiry_since,
+            } => (request_id, content, expires_at_ms, required_expiry_since),
+            WatchtowerSigningStatus::NoSignatureRequired
+            | WatchtowerSigningStatus::Backoff { .. } => {
+                return Ok(ProcessOutcome::Idle);
+            }
+        };
+        if expires_at_ms != 0 && now_ms >= expires_at_ms {
+            return Err(SessionError::Invalid(
+                "watchtower signing request has expired".into(),
+            ));
+        }
+        let template_content = onchain_from_rpc(template);
+        let funded_packed: ckb_types::packed::Transaction = funded_transaction.into();
+        let normalized_funded = fiber_types::validate_and_normalize_external_funding_watchtower_tx(
+            &template_content.transaction,
+            &funded_packed,
+            required_expiry_since,
+            None,
+        )
+        .map_err(SessionError::Invalid)?;
+        let funded_content = crate::OnchainSigningContent {
+            key_purpose: template_content.key_purpose,
+            transaction: normalized_funded,
         };
         let signer = self.channel_signer(channel_id).await?;
         let prepared = signer
-            .prepare_onchain(onchain_from_rpc(content), authorization, chain)
+            .prepare_onchain(funded_content, authorization, chain)
             .await?;
         Ok(ProcessOutcome::NeedConfirmation(PendingRequest {
             channel_id,
             request_id: request_id.into(),
             prepared,
             settlement: None,
-            kind: RequestKind::Watchtower,
+            kind: RequestKind::WatchtowerExternalFunding {
+                required_expiry_since,
+                expires_at_ms,
+            },
         }))
     }
 
-    /// Confirm an on-chain request, rechecking live chain inputs and maturity before signing.
-    pub async fn confirm_onchain<C: crate::ChainVerifier>(
+    /// Confirm an externally funded on-chain watchtower request (`pending.is_external_funding() == true`),
+    /// rechecking request expiry, live chain inputs, and maturity before signing `inputs[0]` and
+    /// returning [`SubmitWatchtowerSignatureParams`] carrying both `signature` and
+    /// `signed_transaction` (with all client funding inputs, cell_deps, outputs, and `witness[1..]`
+    /// intact).
+    pub async fn confirm_external_funding_onchain<C: crate::ChainVerifier>(
         &self,
         pending: PendingRequest,
         chain: &C,
+        now_ms: u64,
     ) -> Result<SubmitParams, SessionError> {
-        if !matches!(pending.kind, RequestKind::Watchtower) {
-            return Err(SessionError::Invalid("expected watchtower request".into()));
+        let expires_at_ms = match pending.kind {
+            RequestKind::WatchtowerExternalFunding { expires_at_ms, .. } => expires_at_ms,
+            RequestKind::Channel => {
+                return Err(SessionError::Invalid("expected watchtower request".into()));
+            }
+        };
+        if expires_at_ms != 0 && now_ms >= expires_at_ms {
+            return Err(SessionError::Invalid(
+                "watchtower signing request has expired".into(),
+            ));
         }
+        let crate::ChannelSigningContent::Onchain(onchain) = pending.prepared.content() else {
+            return Err(SessionError::Invalid("expected on-chain content".into()));
+        };
+        let funded_tx: ckb_jsonrpc_types::Transaction = onchain.transaction.clone().into();
         let signer = self.channel_signer(pending.channel_id).await?;
         let ChannelSignature::Onchain(signature) =
             signer.sign_onchain(pending.prepared, chain).await?
@@ -783,6 +861,7 @@ impl<S: SignerStore> HostedSession<S> {
             channel_id: pending.channel_id.into(),
             request_id: pending.request_id.into(),
             signature: signature.signature.to_vec(),
+            signed_transaction: funded_tx,
         }))
     }
 
@@ -863,13 +942,6 @@ impl<S: SignerStore> HostedSession<S> {
                     next_material,
                 }))
             }
-            (RequestKind::Watchtower, ChannelSignature::Onchain(signature)) => {
-                Ok(SubmitParams::Watchtower(SubmitWatchtowerSignatureParams {
-                    channel_id: pending.channel_id.into(),
-                    request_id: pending.request_id.into(),
-                    signature: signature.signature.to_vec(),
-                }))
-            }
             _ => Err(SessionError::Invalid(
                 "signature type does not match the signing request".to_string(),
             )),
@@ -878,333 +950,4 @@ impl<S: SignerStore> HostedSession<S> {
 }
 
 #[cfg(test)]
-mod tests {
-    use ckb_types::prelude::*;
-    use fiber_json_types::{
-        ChannelSigningTransition, LspTenantRuntimeStatus, LspTenantStatus, RegisterLspTenantResult,
-    };
-    use fiber_types::Privkey;
-
-    use super::*;
-    use crate::{json::musig2_to_rpc, MemoryStore, RootKey};
-
-    fn root_key() -> RootKey {
-        RootKey::import([42; 32]).expect("root key")
-    }
-
-    fn lsp_pubkey() -> fiber_types::Pubkey {
-        Privkey::from(&[7; 32]).pubkey()
-    }
-
-    async fn session() -> HostedSession<MemoryStore> {
-        let created = RootSigner::create(root_key(), MemoryStore::default())
-            .await
-            .expect("create root");
-        HostedSession::new(created)
-    }
-
-    fn registration_request() -> (fiber_types::Pubkey, Hash256, u64) {
-        (lsp_pubkey(), Hash256::from([3; 32]), 1_700_000_000_123)
-    }
-
-    #[tokio::test]
-    async fn new_session_defaults_to_auto() {
-        let session = session().await;
-        assert_eq!(session.policy, SigningPolicy::Auto);
-    }
-
-    #[tokio::test]
-    async fn registration_binds_trusted_lsp_and_client_request() {
-        let session = session().await;
-        let (lsp_node_id, request_id, signed_at) = registration_request();
-        let params = session
-            .begin_registration(lsp_node_id, request_id, signed_at)
-            .expect("begin");
-        assert_eq!(params.request_id, request_id.into());
-        assert_eq!(params.signed_at, signed_at);
-        let root_signer_pubkey: fiber_types::Pubkey = session.identity_public_key().into();
-        assert_eq!(params.root_signer_pubkey, root_signer_pubkey.into());
-
-        let payload = TenantRegistryPayload::new(
-            lsp_node_id,
-            session.identity_public_key().into(),
-            request_id.into(),
-            signed_at,
-        );
-        let signature = fiber_types::TenantRegistrySignature::from_slice(
-            &hex::decode(&params.signature).expect("signature hex"),
-        )
-        .expect("signature");
-        payload
-            .verify_signature(&signature)
-            .expect("registration signature");
-    }
-
-    #[tokio::test]
-    async fn registration_round_trip_stores_the_token() {
-        let mut session = session().await;
-        let (lsp_node_id, request_id, signed_at) = registration_request();
-        let params = session
-            .begin_registration(lsp_node_id, request_id, signed_at)
-            .expect("begin");
-        session
-            .finish_registration(RegisterLspTenantResult {
-                tenant: LspTenantStatus {
-                    tenant_id: session.tenant_id().as_str().to_string(),
-                    root_signer_pubkey: Some(params.root_signer_pubkey),
-                    invoice_pubkey: lsp_pubkey().into(),
-                    channels: Vec::new(),
-                    created_at: 1,
-                    runtime_status: LspTenantRuntimeStatus::Cold,
-                },
-                access_token: "token".to_string(),
-                expires_at_ms: 3_601_000,
-            })
-            .expect("finish");
-        assert_eq!(session.tenant_token(), Some("token"));
-    }
-
-    #[tokio::test]
-    async fn opening_consumes_the_pending_channel() {
-        let mut session = session().await;
-        session.allocate_pending_channel().await.unwrap();
-        let pending = session.pending_channel_key_id().unwrap();
-        let signer = session.open_channel(pending).await.unwrap();
-        let (request, result, network, inputs) = crate::opening::tests::proposal(&signer).await;
-        session.begin_channel_opening(request).await.unwrap();
-        session
-            .finish_channel_opening(&result, &network, &inputs)
-            .await
-            .unwrap();
-        assert!(session.pending_channel_key_id().is_none());
-        assert_eq!(session.binding(result.channel_id.into()), Some(pending));
-    }
-
-    async fn bound_session_with_inbound() -> (
-        HostedSession<MemoryStore>,
-        Hash256,
-        ChannelSigningStatus,
-        Hash256,
-    ) {
-        let f = crate::commitment_tests::Fixture::new(false).await;
-        f.sign(true, 0, f.opening()).await;
-        let (content, context) = f.request(true, 1, f.incoming(true)).await;
-        let ChannelSigningContent::Musig2(content) = content else {
-            panic!()
-        };
-        let snapshot = context.settlement;
-        let settlement = fiber_json_types::SigningSettlement {
-            local_amount: snapshot.data.local_amount,
-            remote_amount: snapshot.data.remote_amount,
-            local_settlement_pubkey: snapshot.local_settlement_key.into(),
-            remote_settlement_pubkey: snapshot.remote_settlement_key.into(),
-            for_remote: true,
-            tlcs: snapshot
-                .data
-                .tlcs
-                .iter()
-                .map(|tlc| fiber_json_types::SigningSettlementTlc {
-                    tlc_id: u64::from(tlc.tlc_id),
-                    local_key_commitment_number: tlc.local_key_commitment_number.unwrap(),
-                    inbound: true,
-                    payment_hash: tlc.payment_hash.into(),
-                    payment_amount: tlc.payment_amount,
-                    hash_algorithm: tlc.hash_algorithm.into(),
-                    expiry: tlc.expiry,
-                    local_key_pubkey: tlc.local_pubkey().into(),
-                    remote_key: tlc.remote_key.into(),
-                })
-                .collect(),
-        };
-        let channel_id = Hash256::from([0x22; 32]);
-        let hash = f.terms(true).payment_hash;
-        let mut session = HostedSession::new(f.root);
-        session
-            .state
-            .bindings
-            .insert(channel_id, f.signer.channel_key_id());
-        let status = ChannelSigningStatus::SignatureRequired {
-            session_evidence: crate::json::session_evidence_to_rpc(&context.session),
-            request_id: Hash256::from([0x33; 32]).into(),
-            transition: ChannelSigningTransition::SendCommitmentSigned,
-            content: musig2_to_rpc(&content),
-            settlement: Some(settlement),
-        };
-        (session, channel_id, status, hash)
-    }
-
-    async fn authorize_receive(
-        session: &HostedSession<MemoryStore>,
-        channel_id: Hash256,
-        payment_hash: Hash256,
-    ) {
-        session
-            .channel_signer(channel_id)
-            .await
-            .unwrap()
-            .authorize_invoice(
-                crate::PaymentAuthorization {
-                    payment_hash,
-                    hash_algorithm: fiber_types::HashAlgorithm::CkbHash,
-                    inbound: true,
-                    amount: 50,
-                    expires_at_ms: 10_000,
-                    min_tlc_expiry_delta_ms: 1000,
-                    max_tlc_expiry_ms: 100_000,
-                },
-                [9; 32].into(),
-            )
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn auto_allows_an_issued_inbound_commitment() {
-        let (mut session, channel_id, status, payment_hash) = bound_session_with_inbound().await;
-        authorize_receive(&session, channel_id, payment_hash).await;
-        session.registry_mut().note_signed_balance(10);
-        let outcome = session
-            .handle_channel_status(channel_id, status, 0)
-            .await
-            .expect("handle");
-        assert!(matches!(outcome, ProcessOutcome::ReadyToSubmit(_)));
-    }
-
-    #[tokio::test]
-    async fn auto_denies_an_unissued_inbound_commitment() {
-        let (mut session, channel_id, status, _) = bound_session_with_inbound().await;
-        session.registry_mut().note_signed_balance(10);
-        let error = session
-            .handle_channel_status(channel_id, status, 0)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("no local payment authorization"));
-    }
-
-    #[tokio::test]
-    async fn hash_only_registry_cannot_authorize_an_unverified_receipt() {
-        let (mut session, channel_id, status, hash) = bound_session_with_inbound().await;
-        session.registry_mut().record_issued_invoice(hash);
-        session.registry_mut().note_signed_balance(0);
-        assert!(session
-            .handle_channel_status(channel_id, status, 0)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("no local payment authorization"));
-    }
-
-    #[tokio::test]
-    async fn manual_asks_before_signing() {
-        let (session, channel_id, status, payment_hash) = bound_session_with_inbound().await;
-        let mut session = session.with_policy(SigningPolicy::Manual);
-        authorize_receive(&session, channel_id, payment_hash).await;
-        let outcome = session
-            .handle_channel_status(channel_id, status, 0)
-            .await
-            .expect("handle");
-        assert!(matches!(outcome, ProcessOutcome::NeedConfirmation(_)));
-    }
-
-    fn watchtower_required_status() -> WatchtowerSigningStatus {
-        let tx = ckb_types::core::TransactionBuilder::default()
-            .output(
-                ckb_types::packed::CellOutput::new_builder()
-                    .capacity(1000u64)
-                    .build(),
-            )
-            .output_data(ckb_types::packed::Bytes::default())
-            .build()
-            .data();
-        WatchtowerSigningStatus::SignatureRequired {
-            request_id: Hash256::from([0x44; 32]).into(),
-            content: fiber_json_types::OnchainSigningContent {
-                key_purpose: fiber_json_types::OnchainKeyPurpose::Settlement,
-                transaction: tx.into(),
-            },
-            expires_at_ms: 0,
-        }
-    }
-
-    #[tokio::test]
-    async fn watchtower_status_result_rejects_missing_onchain_authorization() {
-        struct UnreachableChain;
-
-        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
-        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
-        impl crate::ChainVerifier for UnreachableChain {
-            async fn live_cell(
-                &self,
-                _out_point: &ckb_types::packed::OutPoint,
-            ) -> Result<crate::VerifiedCell, crate::SignerError> {
-                unreachable!("authorization check runs before chain queries")
-            }
-
-            async fn verify_commitment_lineage(
-                &self,
-                _source: Hash256,
-                _outpoint: &ckb_types::packed::OutPoint,
-            ) -> Result<(), crate::SignerError> {
-                unreachable!("authorization check runs before chain queries")
-            }
-
-            async fn verify_maturity(
-                &self,
-                _inputs: &[ckb_types::packed::CellInput],
-            ) -> Result<(), crate::SignerError> {
-                unreachable!("authorization check runs before chain queries")
-            }
-
-            async fn median_time_ms(&self) -> Result<u64, crate::SignerError> {
-                unreachable!("authorization check runs before chain queries")
-            }
-        }
-
-        let (session, channel_id, _, _) = bound_session_with_inbound().await;
-        let result = GetWatchtowerSigningStatusResult {
-            channel_id: channel_id.into(),
-            status: watchtower_required_status(),
-        };
-        let mut handler = crate::NoopWatchtowerEventHandler;
-        assert!(session
-            .handle_watchtower_status_result(
-                result.clone(),
-                0,
-                None,
-                &UnreachableChain,
-                &mut handler,
-            )
-            .await
-            .is_err());
-
-        let manual = session.with_policy(SigningPolicy::Manual);
-        assert!(manual
-            .handle_watchtower_status_result(result, 0, None, &UnreachableChain, &mut handler)
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn watch_channel_params_omit_the_settlement_secret() {
-        let (session, channel_id, _, _) = bound_session_with_inbound().await;
-        let params = session
-            .watch_channel_params(
-                channel_id,
-                Privkey::from(&[8; 32]).pubkey(),
-                Privkey::from(&[9; 32]).pubkey(),
-                None,
-                fiber_json_types::SettlementData {
-                    local_amount: 1,
-                    remote_amount: 1,
-                    tlcs: Vec::new(),
-                },
-                fiber_types::ChannelFeatures::V2,
-            )
-            .await
-            .expect("watch params");
-        assert!(params.local_settlement_key.is_none());
-        assert!(params.local_settlement_key_pubkey.is_some());
-        assert!(params.payout_lock_script.is_some());
-        assert_eq!(params.channel_id, channel_id.into());
-    }
-}
+mod tests;

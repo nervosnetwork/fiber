@@ -6,6 +6,7 @@ use crate::fiber::fee::MAX_FUNDING_FEE_RATE;
 use crate::fiber::network::get_chain_hash;
 use crate::fiber::network::onchain_upstream_removed_reason_matches;
 use crate::fiber::tests::settle_tlc_set_command_tests::create_test_channel_state_with_tlc;
+use crate::tests::TestCommand;
 use crate::{
     ckb::{
         tests::test_utils::{
@@ -309,7 +310,9 @@ async fn test_fiber_message_hold_release_retains_unattempted_messages_after_send
 
     let result = tokio::time::timeout(event_wait_timeout(), async {
         call!(node.network_actor, |reply| {
-            NetworkActorMessage::new_command(FiberActorCommand::ReleaseTestHeldFiberMessages(reply))
+            NetworkActorMessage::new_command(FiberActorCommand::Test(
+                TestCommand::ReleaseHeldMessages(reply),
+            ))
         })
     })
     .await
@@ -321,7 +324,9 @@ async fn test_fiber_message_hold_release_retains_unattempted_messages_after_send
 
     let remaining = tokio::time::timeout(event_wait_timeout(), async {
         call!(node.network_actor, |reply| {
-            NetworkActorMessage::new_command(FiberActorCommand::TakeTestHeldFiberMessages(reply))
+            NetworkActorMessage::new_command(FiberActorCommand::Test(
+                TestCommand::TakeHeldMessages(reply),
+            ))
         })
     })
     .await
@@ -433,11 +438,11 @@ async fn relay_onchain_tlc_remove_does_not_block_network_actor() {
     .expect("spawn delayed channel actor");
 
     call!(node.network_actor, |reply| {
-        NetworkActorMessage::new_command(FiberActorCommand::InstallTestChannelActor(
+        NetworkActorMessage::new_command(FiberActorCommand::Test(TestCommand::InstallChannelActor(
             forwarding_channel_id,
             channel_actor,
             reply,
-        ))
+        )))
     })
     .expect("network actor alive");
 
@@ -1489,6 +1494,52 @@ async fn test_sync_node_announcement_on_startup() {
 
     let node_info = node2.get_network_graph_node(&test_pub_key).await;
     assert!(node_info.is_some());
+}
+
+#[tokio::test]
+async fn test_node_info_graph_sync_status() {
+    init_tracing();
+
+    let mut node = NetworkNode::new_with_node_name("graph-sync-status").await;
+    assert_eq!(node.node_info().await.synced_to_graph, Some(false));
+
+    let mut peer = NetworkNode::new_with_node_name("graph-sync-peer").await;
+    node.connect_to(&mut peer).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if node.node_info().await.synced_to_graph == Some(true) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("active graph sync completes");
+
+    node.network_actor
+        .send_message(NetworkActorMessage::new_command(
+            PublicNetworkCommand::DisconnectPeer(
+                peer.pubkey,
+                PeerDisconnectReason::Requested,
+                None,
+            ),
+        ))
+        .expect("node alive");
+    peer.expect_event(|event| match event {
+        NetworkServiceEvent::PeerDisConnected(pubkey, _) => pubkey == &node.pubkey,
+        _ => false,
+    })
+    .await;
+    assert_eq!(node.node_info().await.synced_to_graph, Some(true));
+}
+
+#[tokio::test]
+async fn test_node_info_graph_sync_disabled() {
+    let config = NetworkNodeConfigBuilder::new()
+        .fiber_config_updater(|config| config.sync_network_graph = Some(false))
+        .build();
+    let node = NetworkNode::new_with_config(config).await;
+    assert_eq!(node.node_info().await.synced_to_graph, None);
 }
 
 #[tokio::test]
@@ -2794,8 +2845,80 @@ impl MockChainActorMiddleware for CkbTxFailureMockMiddleware {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
-struct SignFundingTxFailureMockMiddleware;
+struct HoldFirstSign(Option<tokio::sync::mpsc::Sender<CkbChainMessage>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[async_trait::async_trait]
+impl MockChainActorMiddleware for HoldFirstSign {
+    async fn handle(
+        &mut self,
+        _: ActorRef<CkbChainMessage>,
+        message: CkbChainMessage,
+        _: &mut MockChainActorState,
+    ) -> Result<Option<CkbChainMessage>, ActorProcessingErr> {
+        if matches!(message, CkbChainMessage::Sign(..)) {
+            if let Some(first) = self.0.take() {
+                first.send(message).await.unwrap();
+                return Ok(None);
+            }
+        }
+        Ok(Some(message))
+    }
+
+    fn clone_box(&self) -> Box<dyn MockChainActorMiddleware> {
+        Box::new(self.clone())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn test_open_channel_retries_timed_out_sign_funding_tx() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut opener = NetworkNode::new_with_config(
+        NetworkNodeConfig::builder()
+            .mock_chain_actor_middleware(Box::new(HoldFirstSign(Some(tx))))
+            .build(),
+    )
+    .await;
+    let mut peer = NetworkNode::new_with_config(
+        NetworkNodeConfig::builder()
+            .fiber_config_updater(|config| {
+                config.auto_accept_channel_ckb_funding_amount =
+                    Some(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT);
+            })
+            .build(),
+    )
+    .await;
+    opener.connect_to(&mut peer).await;
+    open_channel_from_peer(&opener, peer.pubkey, 100_000_000_000).await;
+
+    let CkbChainMessage::Sign(_, first_reply) =
+        tokio::time::timeout(event_wait_timeout(), rx.recv())
+            .await
+            .expect("signing request did not arrive")
+            .expect("chain actor dropped")
+    else {
+        panic!("expected signing request");
+    };
+    // Keep the reply port alive: the call must time out, not fail with SenderError.
+    tokio::time::pause();
+    tokio::time::advance(
+        first_reply.get_timeout().expect("signing deadline") + Duration::from_millis(1),
+    )
+    .await;
+    tokio::time::resume();
+    opener
+        .expect_event(|e| matches!(e, NetworkServiceEvent::ChannelReady(..)))
+        .await;
+    assert!(first_reply.is_closed());
+}
+
+#[derive(Clone, Debug, Default)]
+struct SignFundingTxFailureMockMiddleware {
+    attempted: bool,
+}
 #[async_trait::async_trait]
 impl MockChainActorMiddleware for SignFundingTxFailureMockMiddleware {
     async fn handle(
@@ -2806,9 +2929,10 @@ impl MockChainActorMiddleware for SignFundingTxFailureMockMiddleware {
     ) -> Result<Option<CkbChainMessage>, ActorProcessingErr> {
         match message {
             CkbChainMessage::Sign(_tx, reply_port) => {
-                // Return an error to simulate signing failure
                 use crate::ckb::FundingError;
                 use ckb_sdk::unlock::UnlockError;
+                assert!(!self.attempted, "permanent signing errors must not retry");
+                self.attempted = true;
                 let error = FundingError::CkbTxUnlockError(UnlockError::Other(anyhow!(
                     "Mock signing failure for testing"
                 )));
@@ -2919,7 +3043,7 @@ async fn test_abort_funding_on_sign_funding_tx_failure() {
     let funding_amount_a = 10_000_000_000u128;
     let funding_amount_b: u128 = funding_amount_a;
     // Put middleware on both nodes since either one might trigger signing
-    let middleware = Box::new(SignFundingTxFailureMockMiddleware);
+    let middleware = Box::new(SignFundingTxFailureMockMiddleware::default());
     let mut node_a = NetworkNode::new_with_config(
         NetworkNodeConfig::builder()
             .mock_chain_actor_middleware(middleware.clone())

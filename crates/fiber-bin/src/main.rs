@@ -39,6 +39,7 @@ use jsonrpsee::ws_client::{HeaderMap, HeaderValue};
 use ractor::{Actor, ActorRef};
 #[cfg(debug_assertions)]
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -47,6 +48,8 @@ use tokio::select;
 use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, error, info, info_span, trace};
 use tracing_subscriber::{field::MakeExt, fmt, fmt::format, EnvFilter};
+
+mod drop_v1_channel;
 
 const ASSUME_WATCHTOWER_ACTOR_ALIVE: &str = "watchtower actor must be alive";
 
@@ -101,6 +104,18 @@ pub fn main() -> Result<(), ExitMessage> {
         use nix::sys::stat::{umask, Mode};
 
         umask(Mode::from_bits_truncate(0o077));
+    }
+
+    if std::env::args_os().nth(1).as_deref() == Some(OsStr::new("drop-v1-channel")) {
+        let mut sub_args = Vec::new();
+        for arg in std::env::args_os().skip(2) {
+            sub_args.push(
+                arg.into_string()
+                    .map_err(|_| ExitMessage("subcommand arguments must be valid UTF-8".into()))?,
+            );
+        }
+        drop_v1_channel::run(sub_args.into_iter()).map_err(ExitMessage)?;
+        return Ok(());
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -369,8 +384,8 @@ async fn run_node(
                 None
             };
 
-            // Start watchtower before network so WatchtowerActor::pre_start restores
-            // persisted external fee-cell holds before any channel funding can pick cells.
+            // Start built-in watchtower before network so channel monitoring is ready
+            // when early network events arrive.
             let watchtower_actor = if fiber_config.disable_built_in_watchtower.unwrap_or_default() {
                 None
             } else {
@@ -753,7 +768,6 @@ fn forward_event_to_actor(
             keys,
             remote_settlement_data,
             channel_features,
-            _local_shutdown_script,
         ) => {
             watchtower_actor
                 .send_message(WatchtowerMessage::CreateChannel(
@@ -798,10 +812,11 @@ fn forward_event_to_actor(
                 ))
                 .expect(ASSUME_WATCHTOWER_ACTOR_ALIVE);
         }
-        NetworkServiceEvent::LocalCommitmentSigned(channel_id, settlement_data) => {
+        NetworkServiceEvent::LocalCommitmentSigned(channel_id, number, settlement_data) => {
             watchtower_actor
                 .send_message(WatchtowerMessage::UpdatePendingRemoteSettlement(
                     channel_id,
+                    number,
                     settlement_data,
                 ))
                 .expect(ASSUME_WATCHTOWER_ACTOR_ALIVE);
@@ -847,43 +862,4 @@ async fn signal_listener() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::validate_watchtower_config;
-    use fnn::FiberConfig;
-
-    #[test]
-    fn validate_watchtower_config_rejects_lsp_with_disabled_built_in_watchtower() {
-        let mut lsp_with_disabled_and_standalone = FiberConfig::default();
-        lsp_with_disabled_and_standalone.disable_built_in_watchtower = Some(true);
-        lsp_with_disabled_and_standalone.standalone_watchtower_rpc_url =
-            Some("http://127.0.0.1:8227".to_string());
-        let err = validate_watchtower_config(&lsp_with_disabled_and_standalone, true).expect_err(
-            "LSP must reject disable_built_in_watchtower: true even with standalone URL",
-        );
-        assert!(
-            err.0.contains("LSP") && err.0.contains("built-in watchtower"),
-            "unexpected error message: {}",
-            err.0
-        );
-
-        let mut lsp_with_disabled_only = FiberConfig::default();
-        lsp_with_disabled_only.disable_built_in_watchtower = Some(true);
-        assert!(validate_watchtower_config(&lsp_with_disabled_only, true).is_err());
-
-        // LSP with built-in watchtower enabled succeeds (with or without standalone URL).
-        let lsp_default = FiberConfig::default();
-        assert!(validate_watchtower_config(&lsp_default, true).is_ok());
-
-        let mut lsp_explicit_enabled = FiberConfig::default();
-        lsp_explicit_enabled.disable_built_in_watchtower = Some(false);
-        lsp_explicit_enabled.standalone_watchtower_rpc_url =
-            Some("http://127.0.0.1:8227".to_string());
-        assert!(validate_watchtower_config(&lsp_explicit_enabled, true).is_ok());
-
-        // Non-LSP with standalone watchtower and disable_built_in_watchtower: true still succeeds.
-        assert!(validate_watchtower_config(&lsp_with_disabled_and_standalone, false).is_ok());
-
-        // Non-LSP with neither standalone nor built-in watchtower fails.
-        assert!(validate_watchtower_config(&lsp_with_disabled_only, false).is_err());
-    }
-}
+mod tests;

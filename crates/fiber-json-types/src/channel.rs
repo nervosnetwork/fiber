@@ -2,7 +2,7 @@
 
 use crate::define_rpc_flags;
 use crate::schema_helpers::*;
-use crate::serde_utils::{EntityHex, Hash256, Pubkey, SliceHex, U128Hex, U32Hex, U64Hex};
+use crate::serde_utils::{EntityHex, Hash256, Pubkey, SliceHex, U128Hex, U32Hex, U64Hex, U8Hex};
 use ckb_jsonrpc_types::{CellDep, EpochNumberWithFraction, Script, Transaction};
 use ckb_types::packed::CellOutput;
 use ckb_types::packed::OutPoint;
@@ -454,6 +454,21 @@ pub enum ChannelState {
     Stale,
 }
 
+/// Channel features. Only "0x1" (V2 with full payment hashes) is supported.
+#[serde_as]
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ChannelFeatures(
+    #[serde_as(as = "U8Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub u8,
+);
+
+impl Default for ChannelFeatures {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
 /// The channel data structure.
 #[serde_as]
 #[derive(Clone, Serialize, Deserialize, Debug, JsonSchema)]
@@ -476,6 +491,8 @@ pub struct Channel {
     pub pubkey: Pubkey,
     /// The UDT type script of the channel
     pub funding_udt_type_script: Option<Script>,
+    /// Channel feature bitmap selected when the channel was opened.
+    pub channel_features: ChannelFeatures,
     /// The state of the channel
     pub state: ChannelState,
     /// The local balance of the channel
@@ -1017,21 +1034,29 @@ pub struct GetWatchtowerSigningStatusResult {
 #[serde_as]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "type")]
+#[allow(clippy::large_enum_variant)]
 pub enum WatchtowerSigningStatus {
     /// No external signature is currently required and no retry backoff is active.
     NoSignatureRequired,
-    /// Settlement or TLC spend is paused until this signature is submitted.
-    SignatureRequired {
+    /// Watchtower issued an unfunded template transaction; the client's external wallet must fund
+    /// transaction fees (and any CKB capacity shortfall), sign `inputs[0]`, and submit both
+    /// `signature` and `signed_transaction`.
+    ExternalFundingRequired {
         /// Identifier of the outstanding signature request.
         request_id: Hash256,
-        /// Structured on-chain plaintext independently hashed by the signer.
+        /// Unfunded template on-chain plaintext (`inputs[0]`, settlement outputs, `witness[0]`).
         content: OnchainSigningContent,
-        /// Unix millisecond timestamp when this request's 30-minute fee-cell hold expires.
+        /// Unix millisecond timestamp when this request's TTL expires.
         #[serde_as(as = "U64Hex")]
         #[schemars(schema_with = "schema_as_uint_hex")]
         expires_at_ms: u64,
+        /// Optional absolute timestamp `since` required on the first absolute-timestamp input (`since >> 56 == 0x40`) for a timeout TLC unlock.
+        #[serde_as(as = "Option<U64Hex>")]
+        #[schemars(schema_with = "schema_as_uint_hex_optional")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_expiry_since: Option<u64>,
     },
-    /// New fee-holding signing requests are paused due to channel or tenant retry backoff.
+    /// New signing requests are paused due to channel or tenant retry backoff.
     Backoff {
         /// Effective Unix millisecond timestamp when retry backoff ends.
         #[serde_as(as = "U64Hex")]
@@ -1056,6 +1081,14 @@ pub struct SubmitWatchtowerSignatureParams {
     #[serde_as(as = "SliceHex")]
     #[schemars(schema_with = "schema_as_hex_bytes")]
     pub signature: Vec<u8>,
+    /// Client-funded transaction carrying client `cell_deps`, optional `inputs[1..]`,
+    /// payout/change outputs, and `witness[1..]`.
+    ///
+    /// Callers performing idempotent retries after a lost response must persist and replay the
+    /// exact `signed_transaction` (including client funding `witness[1..]`) together with the
+    /// same `signature`; re-signing funding inputs with fresh nonces changes
+    /// `signed_transaction_hash` and is rejected as a mismatch.
+    pub signed_transaction: Transaction,
 }
 
 /// Result of submitting an external watchtower signature.
@@ -1064,80 +1097,14 @@ pub struct SubmitWatchtowerSignatureParams {
 pub enum SubmitWatchtowerSignatureResult {
     /// The signature was verified and the watchtower resumed.
     Applied,
-    /// The same signature was already applied for this request.
+    /// The same `signature` and `signed_transaction` were already applied for this request.
+    ///
+    /// To receive `AlreadyApplied` on an idempotent retry after a lost response, callers must
+    /// persist and replay the exact previously submitted `signed_transaction` (including client
+    /// funding `witness[1..]`) along with the same `signature`; re-signing funding inputs with
+    /// fresh nonces changes `signed_transaction_hash` and is rejected as a mismatch.
     AlreadyApplied,
 }
 
 #[cfg(test)]
-mod opening_result_tests {
-    use super::*;
-
-    #[test]
-    fn v2_followup_material_preserves_fresh_nonce_pool_and_point_indices() {
-        let material = NextChannelSignerMaterial {
-            v2_nonces: vec![vec![7; 66], vec![8; 66]],
-            commitment_points: vec![(42, Pubkey([2; 33]))],
-            ..Default::default()
-        };
-        let value = serde_json::to_value(&material).expect("serialize V2 material");
-        assert_eq!(value["v2_nonces"][0], format!("0x{}", "07".repeat(66)));
-        assert_eq!(value["commitment_points"][0][0], "0x2a");
-        let decoded: NextChannelSignerMaterial =
-            serde_json::from_value(value).expect("deserialize V2 material");
-        assert_eq!(decoded.v2_nonces, material.v2_nonces);
-        assert_eq!(decoded.commitment_points, material.commitment_points);
-    }
-
-    #[test]
-    fn opening_material_requires_v2_pool_without_old_lsp_fallback() {
-        let material = ChannelOpenSignerMaterial {
-            v2_nonces: vec![vec![7; 66]],
-            base_public_keys: ChannelBasePublicKeys {
-                funding_pubkey: Pubkey([2; 33]),
-                tlc_base_key: Pubkey([3; 33]),
-            },
-            first_commitment_point: Pubkey([2; 33]),
-            second_commitment_point: Pubkey([3; 33]),
-            commitment_nonce: vec![4; 66],
-            next_commitment_nonce: vec![5; 66],
-            revocation_nonce: vec![6; 66],
-            channel_announcement_nonce: None,
-        };
-        let mut value = serde_json::to_value(&material).expect("serialize opening material");
-        let decoded: ChannelOpenSignerMaterial =
-            serde_json::from_value(value.clone()).expect("deserialize V2 opening material");
-        assert_eq!(decoded.v2_nonces, material.v2_nonces);
-        value.as_object_mut().unwrap().remove("v2_nonces");
-        assert!(serde_json::from_value::<ChannelOpenSignerMaterial>(value).is_err());
-    }
-
-    #[test]
-    fn v2_nonce_binding_preserves_channel_owner_and_public_nonce() {
-        let binding = V2NonceBinding {
-            channel_id: Hash256([1; 32]),
-            owner: Pubkey([2; 33]),
-            public_nonce: vec![3; 66],
-        };
-        let encoded = serde_json::to_value(&binding).expect("serialize V2 binding");
-        assert_eq!(encoded["public_nonce"], format!("0x{}", "03".repeat(66)));
-        assert_eq!(
-            serde_json::from_value::<V2NonceBinding>(encoded).expect("deserialize V2 binding"),
-            binding
-        );
-        assert_eq!(
-            serde_json::to_value(NoncePurpose::Closing).expect("serialize closing domain"),
-            "Closing"
-        );
-    }
-
-    #[test]
-    fn ordinary_external_funding_result_omits_opening_context() {
-        let result = OpenChannelWithExternalFundingResult {
-            channel_id: Hash256([0; 32]),
-            unsigned_funding_tx: Transaction::default(),
-            opening_context: None,
-        };
-        let value = serde_json::to_value(result).expect("serialize ordinary result");
-        assert!(value.get("opening_context").is_none());
-    }
-}
+mod tests;

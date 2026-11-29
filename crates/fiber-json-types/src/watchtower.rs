@@ -2,27 +2,14 @@
 
 use crate::invoice::HashAlgorithm;
 use crate::schema_helpers::*;
-use crate::serde_utils::{EntityHex, Hash256, Privkey, Pubkey, SliceHex, U128Hex, U64Hex, U8Hex};
+use crate::serde_utils::{EntityHex, Hash256, Privkey, Pubkey, SliceHex, U128Hex, U64Hex};
 use ckb_jsonrpc_types::Script;
 use ckb_types::packed::{Bytes, CellOutput};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
-/// Channel features. Only "0x1" (V2 with full payment hashes) is supported.
-#[serde_as]
-#[derive(Copy, Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct ChannelFeatures(
-    #[serde_as(as = "U8Hex")]
-    #[schemars(schema_with = "schema_as_uint_hex")]
-    pub u8,
-);
-
-impl Default for ChannelFeatures {
-    fn default() -> Self {
-        Self(1)
-    }
-}
+pub use crate::channel::ChannelFeatures;
 
 /// The id of a TLC, it can be either offered or received.
 #[serde_as]
@@ -140,10 +127,6 @@ pub struct CreateWatchChannelParams {
     pub settlement_data: SettlementData,
     /// Required channel feature bitmap as hex. Only "0x1" (V2 with full payment hashes) is supported.
     pub channel_features: ChannelFeatures,
-    /// Optional lock script that receives settled funds. When omitted, settled funds
-    /// are sent to the watchtower fee provider lock script.
-    #[serde(default)]
-    pub payout_lock_script: Option<Script>,
 }
 
 /// Parameters for removing a watch channel.
@@ -170,6 +153,10 @@ pub struct UpdateRevocationParams {
 #[serde_as]
 #[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
 pub struct UpdatePendingRemoteSettlementParams {
+    /// Commitment number of the signed remote settlement.
+    #[serde_as(as = "U64Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub commitment_number: u64,
     /// Channel ID
     pub channel_id: Hash256,
     /// Settlement data

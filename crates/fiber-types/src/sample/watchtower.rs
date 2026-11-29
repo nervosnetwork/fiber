@@ -37,7 +37,6 @@ impl StoreSample for ChannelData {
                 },
                 revocation_data: None,
                 channel_features: Default::default(),
-                payout_lock_script: None,
             },
             // Channel with TLCs and revocation data
             ChannelData {
@@ -75,18 +74,10 @@ impl StoreSample for ChannelData {
                 },
                 revocation_data: None, // Skip RevocationData with CompactSignature for simplicity
                 channel_features: Default::default(),
-                payout_lock_script: Some(ckb_types::packed::Script::default()),
             },
         ]
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_channel_data_samples_roundtrip() {
-        ChannelData::verify_samples_roundtrip(42);
-    }
-}
+mod tests;

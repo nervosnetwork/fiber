@@ -311,11 +311,6 @@ pub struct ChannelData {
     /// The commitment-lock features used by this channel.
     #[serde(default)]
     pub channel_features: ChannelFeatures,
-    /// Optional lock script that receives settled funds for this channel.
-    /// Falls back to the watchtower fee provider lock script when omitted.
-    #[serde(default)]
-    #[serde_as(as = "Option<EntityHex>")]
-    pub payout_lock_script: Option<Script>,
 }
 
 /// Persistable watchtower signer sub-state for one watched channel.
@@ -328,31 +323,65 @@ pub enum WatchtowerSignerState {
     External(WatchtowerExternalSignerState),
 }
 
-/// External watchtower signer state machine.
+/// Maximum serialized byte length allowed for an externally funded watchtower transaction.
+pub const MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_BYTES: usize = 64 * 1024;
+/// Maximum number of inputs, outputs, cell_deps, or witnesses allowed in an externally funded
+/// watchtower transaction.
+pub const MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_ITEMS: usize = 64;
+
+/// Outstanding external watchtower signing request awaiting a client-funded transaction and signature.
+///
+/// The watchtower issues an unfunded template transaction containing only the commitment input
+/// (`inputs[0]`), settlement outputs (`[residual_commitment_output, payout_output]` or
+/// `[payout_output]` when both parties are settled), and the `CommitmentLock` witness placeholder
+/// (`witness[0]`). The client wallet funds fees (either from the payout output when permitted or
+/// by attaching its own `cell_deps`, `inputs[1..]`, change output, and `witness[1..]`) and submits
+/// both `signature` and `signed_transaction`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PendingWatchtowerRequest {
+    /// Unfunded template on-chain plaintext.
+    pub content: OnchainSigningContent,
+    /// Creation timestamp (Unix ms), used to bound request TTL.
+    #[serde(default)]
+    pub created_at_ms: u64,
+    /// Optional absolute timestamp `since` required on a funding input for a timeout TLC unlock
+    /// (matching `CommitmentLock`'s `load_expiry_raw_since_value`).
+    #[serde(default)]
+    pub required_expiry_since: Option<u64>,
+}
+
+/// Verified external watchtower signature awaiting transaction assembly and broadcast.
 #[serde_as]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SignedWatchtowerRequest {
+    /// Client-funded transaction carrying client `cell_deps`, optional `inputs[1..]`,
+    /// outputs, and `witness[1..]`, with `witness[0]` normalized to the template placeholder.
+    pub content: OnchainSigningContent,
+    /// Recoverable ECDSA signature for `inputs[0]`.
+    #[serde_as(as = "SliceHex")]
+    pub signature: [u8; 65],
+    /// Acceptance timestamp (Unix ms), used to bound TTL if broadcast fails.
+    #[serde(default)]
+    pub created_at_ms: u64,
+}
+
+/// External watchtower signer state machine.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct WatchtowerExternalSignerState {
-    /// Outstanding requests awaiting external signature: request_id -> OnchainSigningContent.
+    /// Outstanding requests awaiting external signature: request_id -> PendingWatchtowerRequest.
     #[serde(default)]
-    pub pending_requests: BTreeMap<Hash256, OnchainSigningContent>,
+    pub pending_requests: BTreeMap<Hash256, PendingWatchtowerRequest>,
     /// Verified signatures received from external signer, awaiting application:
-    /// request_id -> (OnchainSigningContent, [u8; 65]).
-    #[serde_as(as = "BTreeMap<_, (_, SliceHex)>")]
+    /// request_id -> SignedWatchtowerRequest.
     #[serde(default)]
-    pub signed_signatures: BTreeMap<Hash256, (OnchainSigningContent, [u8; 65])>,
+    pub signed_signatures: BTreeMap<Hash256, SignedWatchtowerRequest>,
     /// Last signature that successfully resumed this watch channel (kept simple for persistence).
     #[serde(default)]
     pub last_applied: Option<LastAppliedWatchtowerSignature>,
-    /// Creation timestamps (Unix ms) for outstanding `pending_requests`, used to bound fee-cell holds.
-    #[serde(default)]
-    pub pending_request_created_at_ms: BTreeMap<Hash256, u64>,
-    /// Creation timestamps (Unix ms) for `signed_signatures`, used to bound fee-cell holds if broadcast fails.
-    #[serde(default)]
-    pub signed_signature_created_at_ms: BTreeMap<Hash256, u64>,
     /// Consecutive expired or failed external requests for retry backoff.
     #[serde(default)]
     pub consecutive_expired_requests: u32,
-    /// Earliest Unix ms timestamp before which this channel will not create new fee-holding requests.
+    /// Earliest Unix ms timestamp before which this channel will not create new signing requests.
     #[serde(default)]
     pub retry_after_ms: u64,
 }
@@ -362,9 +391,52 @@ impl WatchtowerExternalSignerState {
         self.pending_requests.is_empty() && self.signed_signatures.is_empty()
     }
 
-    pub fn first_pending(&self) -> Option<(Hash256, &OnchainSigningContent)> {
-        self.pending_requests.iter().next().map(|(id, c)| (*id, c))
+    /// Return the highest-priority pending request for RPC status and subscription replay:
+    /// prefer self-fundable plain-CKB payouts (`>= EXTERNAL_SELF_FUNDABLE_CKB_MIN_CAPACITY`,
+    /// no expiry input required), then any non-timeout claim (`required_expiry_since.is_none()`),
+    /// then larger CKB payout capacity, breaking ties deterministically by lowest `request_id`.
+    pub fn first_pending(&self) -> Option<(Hash256, &PendingWatchtowerRequest)> {
+        self.pending_requests
+            .iter()
+            .max_by(|(id_a, req_a), (id_b, req_b)| {
+                pending_request_priority(req_a)
+                    .cmp(&pending_request_priority(req_b))
+                    .then_with(|| id_b.cmp(id_a))
+            })
+            .map(|(id, req)| (*id, req))
     }
+}
+
+/// Minimum plain-CKB payout capacity (61 CKB standard secp256k1 occupied floor + 10,000 shannons
+/// fee buffer) for an external watchtower request to be treated as self-fundable without attaching
+/// a separate wallet funding input.
+pub const EXTERNAL_SELF_FUNDABLE_CKB_MIN_CAPACITY: u64 = 6_100_010_000;
+
+/// Compute the priority key `(self_fundable, no_expiry_required, payout_capacity)` for a pending
+/// external watchtower request.
+///
+/// Higher tuples take precedence: self-fundable plain-CKB payouts
+/// (`required_expiry_since.is_none()`, no type script, and
+/// `payout_capacity >= EXTERNAL_SELF_FUNDABLE_CKB_MIN_CAPACITY`) rank first, then non-timeout
+/// claims, then larger CKB payout capacity.
+pub fn pending_request_priority(req: &PendingWatchtowerRequest) -> (bool, bool, u64) {
+    use ckb_types::prelude::Unpack;
+
+    let no_expiry_required = req.required_expiry_since.is_none();
+    let outputs = req.content.transaction.raw().outputs();
+    let payout = outputs
+        .len()
+        .checked_sub(1)
+        .and_then(|idx| outputs.get(idx));
+    let payout_capacity = payout
+        .as_ref()
+        .map(|o| Unpack::<u64>::unpack(&o.capacity()))
+        .unwrap_or(0);
+    let is_plain_ckb = payout.is_some_and(|o| o.type_().is_none());
+    let self_fundable = no_expiry_required
+        && is_plain_ckb
+        && payout_capacity >= EXTERNAL_SELF_FUNDABLE_CKB_MIN_CAPACITY;
+    (self_fundable, no_expiry_required, payout_capacity)
 }
 
 /// Receipt for one applied watchtower signature.
@@ -376,6 +448,490 @@ pub struct LastAppliedWatchtowerSignature {
     /// Signature that resumed the spend.
     #[serde_as(as = "SliceHex")]
     pub signature: [u8; 65],
+    /// Blake2b-256 digest of `tx.raw()` and client funding witnesses (`witness[1..]`)
+    /// for exact idempotency checking.
+    pub signed_transaction_hash: Hash256,
+}
+
+/// Parse a V2 single-unlock `CommitmentLock` settlement witness (`witness[0]`), returning
+/// `(htlc_count, unlock_type, with_preimage, sig_start, sig_end)`.
+fn parse_settlement_witness_unlock(witness: &[u8]) -> Result<(u8, u8, bool, usize, usize), String> {
+    // Layout: 16B xudt placeholder + 1B unlock_count(0x01) + 1B htlc_count(N) +
+    // N * 97B V2 HTLC scripts + 72B party balances + 1B unlock_type + 1B with_preimage +
+    // 65B signature + optional 32B preimage.
+    if witness.len() < 18 {
+        return Err("commitment settlement witness is too short".to_string());
+    }
+    if witness[16] != 0x01 {
+        return Err(format!(
+            "commitment settlement witness must have unlock_count=1, got {}",
+            witness[16]
+        ));
+    }
+    let htlc_count_u8 = witness[17];
+    let htlc_count = htlc_count_u8 as usize;
+    let unlock_offset = 18usize
+        .checked_add(
+            htlc_count
+                .checked_mul(97)
+                .ok_or_else(|| "settlement witness htlc offset overflow".to_string())?,
+        )
+        .and_then(|v| v.checked_add(72))
+        .ok_or_else(|| "settlement witness unlock offset overflow".to_string())?;
+    let with_preimage_idx = unlock_offset
+        .checked_add(1)
+        .ok_or_else(|| "settlement witness flag offset overflow".to_string())?;
+    if witness.len() <= with_preimage_idx {
+        return Err("commitment settlement witness is truncated before unlock".to_string());
+    }
+    let unlock_type = witness[unlock_offset];
+    let with_preimage = match witness[with_preimage_idx] {
+        0 => false,
+        1 => true,
+        flag => {
+            return Err(format!(
+                "invalid with_preimage flag in commitment witness: {flag}"
+            ));
+        }
+    };
+    let sig_start = with_preimage_idx + 1;
+    let sig_end = sig_start + 65;
+    let expected_len = sig_end + if with_preimage { 32 } else { 0 };
+    if witness.len() != expected_len {
+        return Err(format!(
+            "unexpected commitment witness length: expected {expected_len}, got {}",
+            witness.len()
+        ));
+    }
+    Ok((
+        htlc_count_u8,
+        unlock_type,
+        with_preimage,
+        sig_start,
+        sig_end,
+    ))
+}
+
+/// Return whether a V2 single-unlock `CommitmentLock` settlement witness (`witness[0]`)
+/// carries a 32-byte preimage (`with_preimage == true`).
+pub fn settlement_witness_with_preimage(witness: &[u8]) -> Result<bool, String> {
+    parse_settlement_witness_unlock(witness).map(|(_, _, with_preimage, _, _)| with_preimage)
+}
+
+/// Locate the 65-byte signature slice `(start, end)` inside a V2 single-unlock
+/// `CommitmentLock` settlement witness (`witness[0]`).
+fn settlement_witness_signature_range(witness: &[u8]) -> Result<(usize, usize), String> {
+    let (_, _, _, sig_start, sig_end) = parse_settlement_witness_unlock(witness)?;
+    Ok((sig_start, sig_end))
+}
+
+fn is_absolute_timestamp_since(raw_since: u64) -> bool {
+    (raw_since >> 56) == 0x40
+}
+
+/// Enforce byte-size and item-count bounds on an externally funded watchtower transaction
+/// before acquiring signer locks or hashing its contents.
+pub fn validate_external_funding_watchtower_tx_bounds(tx: &Transaction) -> Result<(), String> {
+    use ckb_types::prelude::Entity;
+
+    if tx.as_slice().len() > MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_BYTES {
+        return Err(format!(
+            "externally funded watchtower transaction exceeds maximum size ({MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_BYTES} bytes)"
+        ));
+    }
+    let raw = tx.raw();
+    let inputs_len = raw.inputs().len();
+    if inputs_len > MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_ITEMS {
+        return Err(format!(
+            "externally funded watchtower transaction exceeds maximum inputs ({MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_ITEMS}), got {inputs_len}"
+        ));
+    }
+    let outputs_len = raw.outputs().len();
+    if outputs_len > MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_ITEMS {
+        return Err(format!(
+            "externally funded watchtower transaction exceeds maximum outputs ({MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_ITEMS}), got {outputs_len}"
+        ));
+    }
+    if outputs_len != raw.outputs_data().len() {
+        return Err(
+            "externally funded watchtower transaction outputs and outputs_data length mismatch"
+                .to_string(),
+        );
+    }
+    if raw.cell_deps().len() > MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_ITEMS {
+        return Err(format!(
+            "externally funded watchtower transaction exceeds maximum cell_deps ({MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_ITEMS})"
+        ));
+    }
+    let witnesses_len = tx.witnesses().len();
+    if witnesses_len > MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_ITEMS {
+        return Err(format!(
+            "externally funded watchtower transaction exceeds maximum witnesses ({MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_ITEMS}), got {witnesses_len}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate `witness[0]` of a retried externally funded watchtower transaction submission.
+///
+/// Requires `witness[0]` to be present, parse as a single-unlock V2 settlement witness, and carry
+/// either the all-zero placeholder or `signature` in its 65-byte signature slot.
+pub fn validate_external_funding_retry_witness_zero(
+    tx: &Transaction,
+    signature: &[u8; 65],
+) -> Result<(), String> {
+    let w0 = tx
+        .witnesses()
+        .get(0)
+        .ok_or_else(|| "externally funded transaction is missing witness[0]".to_string())?;
+    let w0_bytes = w0.raw_data();
+    let (sig_start, sig_end) = settlement_witness_signature_range(&w0_bytes)?;
+    let sig_slot = &w0_bytes[sig_start..sig_end];
+    if sig_slot != [0u8; 65].as_slice() && sig_slot != signature.as_slice() {
+        return Err(
+            "externally funded watchtower transaction witness[0] signature slot must be zero placeholder or match submitted signature"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Deterministic digest binding an externally funded watchtower transaction's raw body,
+/// normalized `witness[0]` (with its 65-byte signature slot zeroed), and all client funding
+/// witnesses (`witness[1..]`), independent of whether `witness[0]` carries the placeholder or
+/// applied signature.
+pub fn external_funding_watchtower_tx_hash(tx: &Transaction) -> Hash256 {
+    use ckb_types::prelude::*;
+
+    let mut blake2b = ckb_hash::new_blake2b();
+    blake2b.update(tx.raw().as_slice());
+    if let Some(w0) = tx.witnesses().get(0) {
+        blake2b.update(&[1u8]);
+        let mut w0_bytes = w0.raw_data().to_vec();
+        if let Ok((sig_start, sig_end)) = settlement_witness_signature_range(&w0_bytes) {
+            w0_bytes[sig_start..sig_end].fill(0);
+        }
+        blake2b.update(&(w0_bytes.len() as u64).to_le_bytes());
+        blake2b.update(&w0_bytes);
+    } else {
+        blake2b.update(&[0u8]);
+    }
+    let funding_witnesses: Vec<_> = tx.witnesses().into_iter().skip(1).collect();
+    blake2b.update(&(funding_witnesses.len() as u64).to_le_bytes());
+    for witness in funding_witnesses {
+        let raw = witness.raw_data();
+        blake2b.update(&(raw.len() as u64).to_le_bytes());
+        blake2b.update(&raw);
+    }
+    let mut out = [0u8; 32];
+    blake2b.finalize(&mut out);
+    Hash256::from(out)
+}
+
+/// Validate an externally funded watchtower transaction against its watchtower-issued template,
+/// returning a normalized copy whose `witness[0]` is reset to the exact template placeholder
+/// while preserving all client-provided `cell_deps`, `inputs[1..]`, payout/change outputs, and
+/// `witness[1..]`.
+///
+/// Templates have either 2 outputs (`[residual_commitment_output, payout_output]`) when the
+/// commitment cell continues on-chain, or 1 output (`[payout_output]`) when both parties are
+/// settled. All template `cell_deps` must be retained, every submitted output must satisfy CKB
+/// occupied capacity for its actual lock/type/data, every payout/change output must replace the
+/// template placeholder lock (`Script::default()`), and any template UDT payout type/amount must
+/// be preserved across the submitted payout outputs.
+///
+/// When `required_expiry_since` is `None`, the client may pay fees directly out of the payout
+/// output (`inputs.len() == 1`) or attach extra wallet inputs (`inputs.len() >= 2`); absolute
+/// timestamp `since` values (`0x40` prefix) are permitted on balance withdrawals
+/// (`unlock_type >= 0xFE`, with or without already-expired TLCs in the witness) where the contract
+/// never inspects input timestamps, and rejected on unlocks where a timestamp could affect the
+/// contract path.
+/// When `required_expiry_since` is `Some(required)`, the client must attach at least one funding
+/// input (`inputs.len() >= 2`), and the **first** input carrying an absolute timestamp `since`
+/// (`0x40` prefix) must satisfy `since >= required` (matching
+/// `CommitmentLock::load_expiry_raw_since_value`).
+///
+/// When `submitted_signature` is `Some(sig)`, `witness[0]` in `submitted` may contain either
+/// the all-zero placeholder or `sig` in its 65-byte signature slot. When `None` (pre-signing
+/// validation in the SDK), `witness[0]` must equal the template witness verbatim.
+pub fn validate_and_normalize_external_funding_watchtower_tx(
+    template: &Transaction,
+    submitted: &Transaction,
+    required_expiry_since: Option<u64>,
+    submitted_signature: Option<&[u8; 65]>,
+) -> Result<Transaction, String> {
+    use ckb_types::prelude::*;
+
+    validate_external_funding_watchtower_tx_bounds(submitted)?;
+    let template_raw = template.raw();
+    let submitted_raw = submitted.raw();
+    if submitted_raw.version() != template_raw.version() {
+        return Err("externally funded watchtower transaction version mismatch".to_string());
+    }
+    if !submitted_raw.header_deps().is_empty() {
+        return Err(
+            "externally funded watchtower transaction must not include header_deps".to_string(),
+        );
+    }
+    let mut submitted_deps =
+        std::collections::HashSet::with_capacity(submitted_raw.cell_deps().len());
+    for dep in submitted_raw.cell_deps() {
+        if !submitted_deps.insert(dep) {
+            return Err(
+                "externally funded watchtower transaction contains duplicate cell_deps".to_string(),
+            );
+        }
+    }
+    for template_dep in template_raw.cell_deps() {
+        if !submitted_deps.contains(&template_dep) {
+            return Err(
+                "externally funded watchtower transaction must retain all template cell_deps"
+                    .to_string(),
+            );
+        }
+    }
+    let template_outputs_len = template_raw.outputs().len();
+    if template_outputs_len != 1 && template_outputs_len != 2 {
+        return Err(format!(
+            "invalid watchtower template outputs count: expected 1 or 2, got {template_outputs_len}"
+        ));
+    }
+    let min_inputs = if required_expiry_since.is_some() {
+        2
+    } else {
+        1
+    };
+    let inputs_len = submitted_raw.inputs().len();
+    if !(min_inputs..=MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_ITEMS).contains(&inputs_len) {
+        return Err(format!(
+            "externally funded watchtower transaction must have between {min_inputs} and {MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_ITEMS} inputs, got {inputs_len}"
+        ));
+    }
+    let outputs_len = submitted_raw.outputs().len();
+    if !(template_outputs_len..=MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_ITEMS).contains(&outputs_len) {
+        return Err(format!(
+            "externally funded watchtower transaction must have between {template_outputs_len} and {MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_ITEMS} outputs, got {outputs_len}"
+        ));
+    }
+    let witnesses_len = submitted.witnesses().len();
+    if !(1..=MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_ITEMS).contains(&witnesses_len) {
+        return Err(format!(
+            "externally funded watchtower transaction must have between 1 and {MAX_EXTERNAL_FUNDING_WATCHTOWER_TX_ITEMS} witnesses, got {witnesses_len}"
+        ));
+    }
+
+    let template_input0 = template_raw
+        .inputs()
+        .get(0)
+        .ok_or_else(|| "template transaction is missing input[0]".to_string())?;
+    let submitted_input0 = submitted_raw
+        .inputs()
+        .get(0)
+        .ok_or_else(|| "externally funded transaction is missing input[0]".to_string())?;
+    if submitted_input0 != template_input0 {
+        return Err(
+            "externally funded watchtower transaction input[0] must match template commitment input"
+                .to_string(),
+        );
+    }
+    let mut seen_outpoints = std::collections::HashSet::with_capacity(inputs_len);
+    for input in submitted_raw.inputs() {
+        if !seen_outpoints.insert(input.previous_output()) {
+            return Err(
+                "externally funded watchtower transaction contains duplicate input outpoints"
+                    .to_string(),
+            );
+        }
+    }
+
+    // When the template carries a residual commitment output (`outputs.len() == 2`),
+    // `outputs[0]` and `outputs_data[0]` must match the template verbatim. When `outputs.len() == 1`
+    // (`two_parties_all_settled`), `outputs[0]` is the client's final payout and may be adjusted
+    // for transaction fees.
+    let payout_start = if template_outputs_len == 2 {
+        let template_output0 = template_raw
+            .outputs()
+            .get(0)
+            .ok_or_else(|| "template transaction is missing output[0]".to_string())?;
+        let template_data0 = template_raw
+            .outputs_data()
+            .get(0)
+            .ok_or_else(|| "template transaction is missing outputs_data[0]".to_string())?;
+        if submitted_raw.outputs().get(0) != Some(template_output0)
+            || submitted_raw.outputs_data().get(0) != Some(template_data0)
+        {
+            return Err(
+                "externally funded watchtower transaction output[0] must match template commitment output"
+                    .to_string(),
+            );
+        }
+        1usize
+    } else {
+        0usize
+    };
+
+    let template_payout_idx = template_outputs_len - 1;
+    let template_payout_output = template_raw
+        .outputs()
+        .get(template_payout_idx)
+        .ok_or_else(|| "template transaction is missing payout output".to_string())?;
+    let template_payout_udt = match template_payout_output.type_().to_opt() {
+        Some(udt_type) => {
+            let payout_data = template_raw
+                .outputs_data()
+                .get(template_payout_idx)
+                .ok_or_else(|| "template transaction is missing payout outputs_data".to_string())?
+                .raw_data();
+            let amount_bytes: [u8; 16] = payout_data
+                .get(..16)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| {
+                    "template UDT payout outputs_data is shorter than 16 bytes".to_string()
+                })?;
+            Some((udt_type, u128::from_le_bytes(amount_bytes)))
+        }
+        None => None,
+    };
+
+    let default_lock = Script::default();
+    let mut funded_udt_total = 0u128;
+    for (i, output) in submitted_raw.outputs().into_iter().enumerate() {
+        let data = submitted_raw
+            .outputs_data()
+            .get(i)
+            .ok_or_else(|| {
+                format!("externally funded watchtower transaction is missing outputs_data[{i}]")
+            })?
+            .raw_data();
+        let capacity: u64 = output.capacity().unpack();
+        let data_cap = ckb_types::core::Capacity::bytes(data.len())
+            .map_err(|e| format!("output[{i}] data capacity overflow: {e}"))?;
+        let occupied = output
+            .occupied_capacity(data_cap)
+            .map_err(|e| format!("output[{i}] occupied capacity overflow: {e}"))?
+            .as_u64();
+        if capacity < occupied {
+            return Err(format!(
+                "externally funded watchtower transaction output[{i}] capacity ({capacity}) is below occupied capacity ({occupied})"
+            ));
+        }
+        if i >= payout_start {
+            if output.lock() == default_lock {
+                return Err(format!(
+                    "externally funded watchtower transaction output[{i}] must replace placeholder lock script"
+                ));
+            }
+            if let Some((ref udt_type, _)) = template_payout_udt {
+                if output.type_().to_opt().as_ref() == Some(udt_type) {
+                    let amount_bytes: [u8; 16] = data
+                        .get(..16)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| {
+                            format!(
+                                "externally funded watchtower transaction UDT output[{i}] data is shorter than 16 bytes"
+                            )
+                        })?;
+                    funded_udt_total = funded_udt_total
+                        .checked_add(u128::from_le_bytes(amount_bytes))
+                        .ok_or_else(|| {
+                            "externally funded watchtower transaction UDT payout overflow"
+                                .to_string()
+                        })?;
+                }
+            }
+        }
+    }
+    if let Some((_, expected_udt_amount)) = template_payout_udt {
+        if funded_udt_total < expected_udt_amount {
+            return Err(format!(
+                "externally funded watchtower transaction UDT payout ({funded_udt_total}) is below template payout ({expected_udt_amount})"
+            ));
+        }
+    }
+
+    let template_w0 = template
+        .witnesses()
+        .get(0)
+        .ok_or_else(|| "template transaction is missing witness[0]".to_string())?;
+    let submitted_w0 = submitted
+        .witnesses()
+        .get(0)
+        .ok_or_else(|| "externally funded transaction is missing witness[0]".to_string())?;
+    let template_w0_bytes = template_w0.raw_data();
+    let submitted_w0_bytes = submitted_w0.raw_data();
+    let (_htlc_count, unlock_type, _with_preimage, sig_start, sig_end) =
+        parse_settlement_witness_unlock(&template_w0_bytes)?;
+    if template_w0_bytes[sig_start..sig_end] != [0u8; 65] {
+        return Err("template witness[0] signature slot must be all-zero placeholder".to_string());
+    }
+    if submitted_w0_bytes.len() != template_w0_bytes.len()
+        || submitted_w0_bytes[..sig_start] != template_w0_bytes[..sig_start]
+        || submitted_w0_bytes[sig_end..] != template_w0_bytes[sig_end..]
+    {
+        return Err(
+            "externally funded watchtower transaction witness[0] does not match template unlock"
+                .to_string(),
+        );
+    }
+    let sig_slot = &submitted_w0_bytes[sig_start..sig_end];
+    let is_zero_placeholder = sig_slot == [0u8; 65].as_slice();
+    let matches_submitted_sig = submitted_signature.is_some_and(|sig| sig_slot == sig.as_slice());
+    if !is_zero_placeholder && !matches_submitted_sig {
+        return Err(
+            "externally funded watchtower transaction witness[0] signature slot must be zero placeholder or match submitted signature"
+                .to_string(),
+        );
+    }
+
+    // Mirror CommitmentLock::load_expiry_raw_since_value: first absolute-timestamp input since.
+    let first_abs_timestamp_since = submitted_raw
+        .inputs()
+        .into_iter()
+        .map(|input| Unpack::<u64>::unpack(&input.since()))
+        .find(|raw_since| is_absolute_timestamp_since(*raw_since));
+    match required_expiry_since {
+        Some(required) => {
+            if !is_absolute_timestamp_since(required) {
+                return Err(
+                    "template required_expiry_since is not an absolute timestamp".to_string(),
+                );
+            }
+            let Some(actual) = first_abs_timestamp_since else {
+                return Err(
+                    "externally funded timeout TLC transaction requires an input with absolute timestamp since >= expiry"
+                        .to_string(),
+                );
+            };
+            if actual < required {
+                return Err(format!(
+                    "externally funded timeout TLC transaction expiry since ({actual}) is earlier than required ({required})"
+                ));
+            }
+        }
+        None => {
+            // On balance withdrawals (`unlock_type >= 0xFE`, even when already-expired TLCs
+            // remain in the witness), CommitmentLock never inspects input absolute timestamps,
+            // so wallets may spend mature timestamp-locked funding cells.
+            let allow_timestamp_funding = unlock_type >= 0xFE;
+            if !allow_timestamp_funding && first_abs_timestamp_since.is_some() {
+                return Err(
+                    "externally funded non-timeout watchtower transaction must not carry an absolute timestamp since"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let mut normalized_witnesses = Vec::with_capacity(witnesses_len);
+    normalized_witnesses.push(template_w0);
+    normalized_witnesses.extend(submitted.witnesses().into_iter().skip(1));
+    Ok(submitted
+        .clone()
+        .into_view()
+        .as_advanced_builder()
+        .set_witnesses(normalized_witnesses)
+        .build()
+        .data())
 }
 
 impl ChannelData {
@@ -571,371 +1127,7 @@ pub fn settlement_matches_commitment_tx(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use ckb_types::prelude::*;
-
-    fn keys() -> (Pubkey, Pubkey) {
-        (
-            Privkey::from(&[1; 32]).pubkey(),
-            Privkey::from(&[2; 32]).pubkey(),
-        )
-    }
-
-    fn tlc(payment_hash: [u8; 32]) -> SettlementTlc {
-        SettlementTlc {
-            tlc_id: TLCId::Received(0),
-            hash_algorithm: HashAlgorithm::CkbHash,
-            payment_amount: 5,
-            payment_hash: Hash256::from(payment_hash),
-            expiry: 1_000,
-            local_key: None,
-            local_key_pubkey: Some(Privkey::from(&[3; 32]).pubkey()),
-            local_key_commitment_number: None,
-            remote_key: Privkey::from(&[4; 32]).pubkey(),
-        }
-    }
-
-    fn settlement(local_amount: u128, payment_hash: [u8; 32]) -> SettlementData {
-        SettlementData {
-            local_amount,
-            remote_amount: 1,
-            tlcs: vec![tlc(payment_hash)],
-        }
-    }
-
-    fn commitment_tx(data: &SettlementData, for_remote: bool) -> Transaction {
-        let (local, remote) = keys();
-        let hash = settlement_witness_hash(data, for_remote, local, remote);
-        let mut args = vec![0u8; 36];
-        args.extend_from_slice(&hash);
-        args.push(0x00);
-        args.push(ChannelFeatures::V2.bits());
-        ckb_types::core::TransactionBuilder::default()
-            .output(
-                CellOutput::new_builder()
-                    .lock(Script::new_builder().args(args.pack()).build())
-                    .capacity(1000u64)
-                    .build(),
-            )
-            .output_data(Bytes::default())
-            .build()
-            .data()
-    }
-
-    #[test]
-    fn matching_settlement_binds_to_commitment_lock_args() {
-        let (local, remote) = keys();
-        let data = settlement(15, [9; 32]);
-        let tx = commitment_tx(&data, true);
-        assert!(settlement_matches_commitment_tx(
-            &tx,
-            &data,
-            local,
-            remote,
-            Some(true)
-        ));
-        assert!(settlement_matches_commitment_tx(
-            &tx, &data, local, remote, None
-        ));
-        assert!(!settlement_matches_commitment_tx(
-            &tx,
-            &data,
-            local,
-            remote,
-            Some(false)
-        ));
-    }
-
-    #[test]
-    fn only_v2_lock_layout_is_accepted() {
-        let (local, remote) = keys();
-        let data = settlement(15, [9; 32]);
-        let tx = commitment_tx(&data, true);
-        let output = tx.raw().outputs().get(0).unwrap();
-        let args = output.lock().args().raw_data();
-        assert_eq!(args.len(), ChannelFeatures::LOCK_ARGS_LEN);
-        assert!(!settlement_matches_commitment_lock_args(
-            &args[..57],
-            &data,
-            local,
-            remote,
-            None
-        ));
-        let mut unsupported = args.to_vec();
-        unsupported[57] = 0;
-        assert!(!settlement_matches_commitment_lock_args(
-            &unsupported,
-            &data,
-            local,
-            remote,
-            None
-        ));
-        unsupported[57] = 2;
-        assert!(!settlement_matches_commitment_lock_args(
-            &unsupported,
-            &data,
-            local,
-            remote,
-            None
-        ));
-    }
-
-    #[test]
-    fn full_payment_hash_is_committed() {
-        let (local, remote) = keys();
-        let committed = settlement(15, [9; 32]);
-        let mut changed = [9; 32];
-        changed[31] ^= 1;
-        let tx = commitment_tx(&committed, true);
-        assert!(!settlement_matches_commitment_tx(
-            &tx,
-            &settlement(15, changed),
-            local,
-            remote,
-            None
-        ));
-    }
-
-    #[test]
-    fn local_amount_mismatch_is_rejected() {
-        let (local, remote) = keys();
-        let committed = settlement(15, [9; 32]);
-        let lied = settlement(99, [9; 32]);
-        let tx = commitment_tx(&committed, true);
-        assert!(!settlement_matches_commitment_tx(
-            &tx, &lied, local, remote, None
-        ));
-    }
-
-    #[test]
-    fn tlc_set_mismatch_is_rejected() {
-        let (local, remote) = keys();
-        let committed = settlement(15, [9; 32]);
-        let lied = settlement(15, [8; 32]);
-        let tx = commitment_tx(&committed, true);
-        assert!(!settlement_matches_commitment_tx(
-            &tx, &lied, local, remote, None
-        ));
-    }
-
-    #[test]
-    fn empty_or_short_lock_args_do_not_match() {
-        let (local, remote) = keys();
-        let data = settlement(15, [9; 32]);
-        let tx = ckb_types::core::TransactionBuilder::default()
-            .output(
-                CellOutput::new_builder()
-                    .lock(Script::new_builder().args([0u8; 20].pack()).build())
-                    .capacity(1000u64)
-                    .build(),
-            )
-            .output_data(Bytes::default())
-            .build()
-            .data();
-        assert!(!settlement_matches_commitment_tx(
-            &tx, &data, local, remote, None
-        ));
-        assert!(!settlement_matches_commitment_tx(
-            &Transaction::default(),
-            &data,
-            local,
-            remote,
-            None
-        ));
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod key_material_tests {
-    use super::*;
-
-    fn key(byte: u8) -> Privkey {
-        Privkey::from(&[byte; 32])
-    }
-
-    fn settlement_data() -> SettlementData {
-        SettlementData {
-            local_amount: 0,
-            remote_amount: 0,
-            tlcs: Vec::new(),
-        }
-    }
-
-    fn channel_data(local_key: Option<Privkey>, local_pubkey: Option<Pubkey>) -> ChannelData {
-        ChannelData {
-            channel_id: Hash256::from([7; 32]),
-            funding_udt_type_script: None,
-            local_settlement_key: local_key,
-            local_settlement_key_pubkey: local_pubkey,
-            remote_settlement_key: key(2).pubkey(),
-            local_funding_pubkey: key(3).pubkey(),
-            remote_funding_pubkey: key(4).pubkey(),
-            remote_settlement_data: settlement_data(),
-            pending_remote_settlement_data: settlement_data(),
-            local_settlement_data: settlement_data(),
-            revocation_data: None,
-            channel_features: ChannelFeatures::V2,
-            payout_lock_script: None,
-        }
-    }
-
-    #[test]
-    fn from_parts_rejects_a_contradicting_pair() {
-        let error = SettlementKey::from_parts(Some(key(1)), Some(key(9).pubkey()))
-            .expect_err("a public key that does not match the secret must be rejected");
-        assert!(error.contains("does not match"), "{error}");
-    }
-
-    #[test]
-    fn from_parts_round_trips_through_the_persisted_pair() {
-        let local = SettlementKey::from_parts(Some(key(1)), Some(key(1).pubkey()))
-            .unwrap()
-            .expect("local key material");
-        assert_eq!(local.secret(), Some(&key(1)));
-        assert!(!local.is_external());
-        assert_eq!(
-            local.to_parts(),
-            (Some(key(1)), Some(key(1).pubkey())),
-            "writers persist a pair the readers can trust"
-        );
-
-        let external = SettlementKey::from_parts(None, Some(key(2).pubkey()))
-            .unwrap()
-            .expect("public-only key material");
-        assert_eq!(external.secret(), None);
-        assert!(external.is_external());
-        assert_eq!(external.to_parts(), (None, Some(key(2).pubkey())));
-
-        assert_eq!(SettlementKey::from_parts(None, None), Ok(None));
-    }
-
-    #[test]
-    fn stored_rows_trust_the_secret_over_a_contradicting_public_key() {
-        let data = channel_data(Some(key(1)), Some(key(9).pubkey()));
-        assert_eq!(data.settlement_key(), Some(SettlementKey::Local(key(1))));
-        assert_eq!(
-            data.local_settlement_pubkey(),
-            key(1).pubkey(),
-            "signatures come from the secret, so a contradicting stored key is ignored"
-        );
-        assert_eq!(
-            data.expected_onchain_pubkey(&crate::channel_signer::OnchainKeyPurpose::Settlement),
-            Ok(key(1).pubkey())
-        );
-
-        let external = channel_data(None, Some(key(2).pubkey()));
-        assert_eq!(
-            external.settlement_key(),
-            Some(SettlementKey::External(key(2).pubkey()))
-        );
-        assert_eq!(
-            channel_data(None, None).settlement_key(),
-            None,
-            "a row with no key material has no settlement key"
-        );
-    }
-
-    #[test]
-    fn external_settlement_rejects_secrets_and_missing_derivation_metadata() {
-        let mut data = settlement_data();
-        data.tlcs.push(SettlementTlc {
-            tlc_id: TLCId::Offered(1),
-            hash_algorithm: HashAlgorithm::CkbHash,
-            payment_amount: 1,
-            payment_hash: Hash256::from([8; 32]),
-            expiry: 1000,
-            local_key: None,
-            local_key_pubkey: Some(key(1).pubkey()),
-            local_key_commitment_number: Some(7),
-            remote_key: key(2).pubkey(),
-        });
-        assert!(data.validate_signing_keys(true).is_ok());
-        data.tlcs[0].local_key = Some(key(1));
-        assert!(data.validate_signing_keys(true).is_err());
-        data.tlcs[0].local_key = None;
-        data.tlcs[0].local_key_commitment_number = None;
-        assert!(data.validate_signing_keys(true).is_err());
-    }
-
-    #[test]
-    fn settlement_snapshot_rejects_unencodable_tlc_count() {
-        let mut data = settlement_data();
-        let entry = SettlementTlc {
-            tlc_id: TLCId::Offered(1),
-            hash_algorithm: HashAlgorithm::CkbHash,
-            payment_amount: 1,
-            payment_hash: Hash256::from([8; 32]),
-            expiry: 1000,
-            local_key: None,
-            local_key_pubkey: Some(key(1).pubkey()),
-            local_key_commitment_number: Some(7),
-            remote_key: key(2).pubkey(),
-        };
-        data.tlcs = vec![entry; MAX_WITNESS_TLC_COUNT];
-        let (local, remote) = (key(1).pubkey(), key(2).pubkey());
-        assert!(data.validate_signing_keys(true).is_ok());
-        assert!(settlement_data_witness(&data, false, local, remote).is_ok());
-        data.tlcs.push(data.tlcs[0].clone());
-        assert!(data
-            .validate_signing_keys(true)
-            .unwrap_err()
-            .contains("max 254"));
-        assert!(settlement_data_witness(&data, false, local, remote).is_err());
-        // A malformed persisted snapshot must be a mismatch, not a panic.
-        let mut args = [0; 58];
-        args[57] = ChannelFeatures::V2.bits();
-        assert!(!settlement_matches_commitment_lock_args(
-            &args, &data, local, remote, None,
-        ));
-    }
-
-    #[test]
-    fn superseded_tlc_keys_remain_verifiable_without_settlement_key_fallback() {
-        let data = channel_data(None, Some(key(1).pubkey()));
-        let purpose = crate::channel_signer::OnchainKeyPurpose::Tlc {
-            commitment_number: 7,
-        };
-        assert!(data.expected_onchain_pubkey(&purpose).is_err());
-        let mut superseded = settlement_data();
-        superseded.tlcs.push(SettlementTlc {
-            tlc_id: TLCId::Offered(1),
-            hash_algorithm: HashAlgorithm::CkbHash,
-            payment_amount: 1,
-            payment_hash: Hash256::from([8; 32]),
-            expiry: 1000,
-            local_key: None,
-            local_key_pubkey: Some(key(5).pubkey()),
-            local_key_commitment_number: Some(7),
-            remote_key: key(2).pubkey(),
-        });
-        assert_eq!(
-            data.expected_onchain_pubkey_with_settlements(&purpose, &[superseded.clone()]),
-            Ok(key(5).pubkey())
-        );
-        let mut conflicting = superseded.clone();
-        conflicting.tlcs[0].local_key_pubkey = Some(key(6).pubkey());
-        assert!(data
-            .expected_onchain_pubkey_with_settlements(&purpose, &[superseded, conflicting])
-            .is_err());
-    }
-
-    #[test]
-    fn inverted_keys_swap_sides_and_drop_the_secret() {
-        let keys = WatchChannelKeys {
-            local_settlement: SettlementKey::Local(key(1)),
-            remote_settlement: key(2).pubkey(),
-            local_funding: key(3).pubkey(),
-            remote_funding: key(4).pubkey(),
-        };
-        let mirrored = keys.inverted();
-        assert_eq!(
-            mirrored.local_settlement,
-            SettlementKey::External(key(2).pubkey()),
-            "the mirrored row can only verify the original owner's signatures"
-        );
-        assert_eq!(mirrored.remote_settlement, key(1).pubkey());
-        assert_eq!(mirrored.local_funding, key(4).pubkey());
-        assert_eq!(mirrored.remote_funding, key(3).pubkey());
-    }
-}
+mod key_material_tests;

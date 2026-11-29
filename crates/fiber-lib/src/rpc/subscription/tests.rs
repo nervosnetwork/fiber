@@ -57,7 +57,7 @@ impl Fixture {
             )
             .unwrap();
         let (handle, address) =
-            crate::rpc::server::start_server("127.0.0.1:0", auth, module, false, vec![])
+            crate::rpc::server::tests::start_server("127.0.0.1:0", auth, module, false, vec![])
                 .await
                 .unwrap();
         Self {
@@ -367,7 +367,6 @@ async fn subscription_watchtower_uses_the_authorized_node_even_for_shared_channe
                 tlcs: vec![],
             },
             ChannelFeatures::V2,
-            None,
         );
     }
     // The query RPC also permits read("channels") for watchtower signing status.

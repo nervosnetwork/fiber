@@ -142,8 +142,6 @@ pub(crate) struct HostedWatchChannelSnapshot {
     pub channel_features: ChannelFeatures,
     pub funding_udt_type_script: Option<Script>,
     pub settlement_data: SettlementData,
-    pub payout_lock_script: Option<Script>,
-    pub remote_payout_lock_script: Option<Script>,
 }
 
 // - `empty_witness_args`: 16 bytes, fixed to 0x10000000100000001000000010000000, for compatibility with the xudt
@@ -195,13 +193,6 @@ pub(crate) fn funding_timeout_check_delay(
         .map(|delay| delay.saturating_add(FUNDING_TIMEOUT_CHECK_DELAY_GRACE))
 }
 
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub struct TestPendingMessages {
-    pub pending_peer_message_count: usize,
-    pub has_pending_peer_commitment: bool,
-}
-
 #[derive(Debug)]
 pub enum ChannelActorMessage {
     /// Command are the messages that are sent to the channel actor to perform some action.
@@ -214,8 +205,9 @@ pub enum ChannelActorMessage {
     /// Signature results delivered asynchronously by the channel signer
     /// (local immediate send-to-self, or external submit via network/RPC).
     SignerNotification(SignerNotification),
+    /// Test-only messages. The payload and its handler live in `tests`.
     #[cfg(test)]
-    TestGetPendingMessages(RpcReplyPort<TestPendingMessages>),
+    Test(crate::tests::TestChannelMessage),
 }
 
 impl Display for ChannelActorMessage {
@@ -228,7 +220,7 @@ impl Display for ChannelActorMessage {
                 write!(f, "SignerNotification.{notification:?}")
             }
             #[cfg(test)]
-            Self::TestGetPendingMessages(_) => write!(f, "TestGetPendingMessages"),
+            Self::Test(_) => write!(f, "Test"),
         }
     }
 }
@@ -278,9 +270,9 @@ pub enum ChannelCommand {
     SetDeferPeerTlcUpdates(bool),
     #[cfg(any(test, feature = "bench"))]
     TestBarrier(RpcReplyPort<()>),
-    /// Pause local processing until the test releases the returned sender.
+    /// Test-only commands. The payload and its handler live in `tests`.
     #[cfg(test)]
-    TestPause(RpcReplyPort<oneshot::Sender<()>>),
+    Test(crate::tests::TestChannelCommand),
     /// Disable outbound TLCs in the actor without advertising the fixture change.
     #[cfg(any(test, feature = "bench"))]
     TestDisableTlc(RpcReplyPort<()>),
@@ -311,7 +303,7 @@ impl Display for ChannelCommand {
             #[cfg(any(test, feature = "bench"))]
             ChannelCommand::TestBarrier(_) => write!(f, "TestBarrier"),
             #[cfg(test)]
-            ChannelCommand::TestPause(_) => write!(f, "TestPause"),
+            ChannelCommand::Test(_) => write!(f, "Test"),
             #[cfg(any(test, feature = "bench"))]
             ChannelCommand::TestDisableTlc(_) => write!(f, "TestDisableTlc"),
             #[cfg(any(test, feature = "bench"))]
@@ -661,6 +653,10 @@ where
                         // Both announcement signatures are already final. Reestablishment
                         // replays our cached signature independently; replying here would
                         // make two ready peers echo signatures and rebroadcast gossip forever.
+                        debug_event!(
+                            self.network,
+                            "Ignored AnnouncementSignatures on a ready channel"
+                        );
                         return Ok(());
                     }
                     ChannelState::AwaitingChannelReady(flags)
@@ -1213,7 +1209,8 @@ where
         error: &ProcessingChannelError,
     ) -> TlcErr {
         let error_code = match error {
-            ProcessingChannelError::AwaitingExternalSignature => {
+            ProcessingChannelError::SettlementVariantsExhausted
+            | ProcessingChannelError::AwaitingExternalSignature => {
                 TlcErrorCode::TemporaryChannelFailure
             }
             ProcessingChannelError::PeelingOnionPacketError(_) => TlcErrorCode::InvalidOnionPayload,
@@ -3171,10 +3168,8 @@ where
                 Ok(())
             }
             #[cfg(test)]
-            ChannelCommand::TestPause(reply) => {
-                let (release, wait) = oneshot::channel();
-                let _ = reply.send(release);
-                let _ = wait.await;
+            ChannelCommand::Test(command) => {
+                tests::handle_test_command(command).await;
                 Ok(())
             }
             #[cfg(any(test, feature = "bench"))]
@@ -5433,15 +5428,8 @@ where
 
         match message {
             #[cfg(test)]
-            ChannelActorMessage::TestGetPendingMessages(reply) => {
-                let _ = reply.send(TestPendingMessages {
-                    pending_peer_message_count: state.pending_messages.peer_messages.len(),
-                    has_pending_peer_commitment: state
-                        .pending_messages
-                        .peer_messages
-                        .iter()
-                        .any(|(m, _)| matches!(m, FiberChannelMessage::CommitmentSignedV2(_))),
-                });
+            ChannelActorMessage::Test(message) => {
+                tests::handle_test_message(state, message);
             }
             ChannelActorMessage::PeerMessage(message) => {
                 if let Err(error) =
@@ -6000,6 +5988,8 @@ pub type ProcessingChannelResult<T = ()> = Result<T, ProcessingChannelError>;
 
 #[derive(Error, Debug, Clone)]
 pub enum ProcessingChannelError {
+    #[error("Commitment settlement variant budget exhausted")]
+    SettlementVariantsExhausted,
     #[error("Awaiting external V2 signature")]
     AwaitingExternalSignature,
     #[error("Invalid state: {0}")]
@@ -7848,6 +7838,28 @@ impl ChannelActorState {
             .expect("public channel info exists")
     }
 
+    /// Whether the peer's handshake still needs our cached announcement signature.
+    ///
+    /// The handshake proves the peer's own opening progress, compared only with values we
+    /// validated while opening: `next_ack_number` stays at the bootstrap commitment until the
+    /// peer completes the Ready exchange, and `next_local_commitment_nonce` still equals the
+    /// bootstrap Ready it sent us until a later reconnect rotates it. Our local state is not
+    /// part of the decision: a ready or shutting-down node still owes the signature to a peer
+    /// that never finished opening, while a ready peer re-runs its ready transition on a late
+    /// `AnnouncementSignatures` and moves both commitment numbers without a signed update.
+    pub(crate) fn should_replay_announcement_signature(&self, peer: &ReestablishChannelV2) -> bool {
+        let Some(info) = self.public_channel_info.as_ref() else {
+            return false;
+        };
+        info.local_channel_announcement_signature.is_some()
+            && peer.next_ack_number == INITIAL_COMMITMENT_NUMBER + 1
+            && self.session.remote_ready.as_ref().is_some_and(|ready| {
+                ChannelReadyV2::try_from(ready.clone()).is_ok_and(|ready| {
+                    ready.next_commitment_nonce == peer.next_local_commitment_nonce
+                })
+            })
+    }
+
     fn get_remote_channel_announcement_nonce(&self) -> Option<PubNonce> {
         self.public_channel_info
             .as_ref()
@@ -9233,7 +9245,6 @@ impl ChannelActorState {
                             self.watch_channel_keys(),
                             settlement_data,
                             self.channel_features,
-                            self.get_local_shutdown_script(),
                         ),
                     ))
                     .expect(ASSUME_NETWORK_ACTOR_ALIVE);
@@ -10348,8 +10359,6 @@ impl ChannelActorState {
             channel_features: self.channel_features,
             funding_udt_type_script: self.funding_udt_type_script.clone(),
             settlement_data,
-            payout_lock_script: Some(self.get_local_shutdown_script()),
-            remote_payout_lock_script: self.remote_shutdown_script.clone(),
         })
     }
 
@@ -10590,31 +10599,21 @@ pub(crate) fn has_pending_tlc_for_payment_hash<S>(
 where
     S: ChannelActorStateStore,
 {
-    let has_matching_tlc = |state: &ChannelActorState| {
-        state
-            .tlc_state
-            .all_tlcs()
-            .any(|tlc| tlc.payment_hash == payment_hash)
-            || {
-                let session = &state.session;
-                session
-                    .remove_effects
-                    .iter()
-                    .any(|(tlc, _)| tlc.payment_hash == payment_hash)
-            }
-    };
+    // The current channel's in-memory state may be ahead of its stored state.
+    channel_has_pending_payment_hash(current_state, &payment_hash)
+        || store.other_channel_has_pending_payment_hash(&payment_hash, &current_state.get_id())
+}
 
-    if has_matching_tlc(current_state) {
-        return true;
-    }
-
-    let current_channel_id = current_state.get_id();
-    store
-        .get_channel_states(None)
-        .into_iter()
-        .filter(|(_, channel_id, _)| *channel_id != current_channel_id)
-        .filter_map(|(_, channel_id, _)| store.get_channel_actor_state(&channel_id))
-        .any(|state| has_matching_tlc(&state))
+fn channel_has_pending_payment_hash(state: &ChannelActorState, payment_hash: &Hash256) -> bool {
+    state
+        .tlc_state
+        .all_tlcs()
+        .any(|tlc| tlc.payment_hash == *payment_hash)
+        || state
+            .session
+            .remove_effects
+            .iter()
+            .any(|(tlc, _)| tlc.payment_hash == *payment_hash)
 }
 
 pub trait ChannelActorStateStore {
@@ -10675,6 +10674,19 @@ pub trait ChannelActorStateStore {
             .collect()
     }
     fn get_channel_states(&self, pubkey: Option<Pubkey>) -> Vec<(Pubkey, Hash256, ChannelState)>;
+    /// Whether a stored channel other than `channel_id` records a TLC or a V2 remove effect
+    /// with this payment hash. This default reads every stored channel.
+    fn other_channel_has_pending_payment_hash(
+        &self,
+        payment_hash: &Hash256,
+        channel_id: &Hash256,
+    ) -> bool {
+        self.get_channel_states(None)
+            .into_iter()
+            .filter(|(_, id, _)| id != channel_id)
+            .filter_map(|(_, id, _)| self.get_channel_actor_state(&id))
+            .any(|state| channel_has_pending_payment_hash(&state, payment_hash))
+    }
     fn get_active_channel_states(
         &self,
         pubkey: Option<Pubkey>,
@@ -11015,79 +11027,6 @@ impl ChannelActorState {
         fiber_types::channel_v2_validation::validate_channel_v2(&self.core).map_err(invalid)
     }
 
-    /// Give synthetic on-chain fixtures genuine signed V2 bootstrap history.
-    #[cfg(test)]
-    pub(crate) fn sign_test_bootstrap_v2(&mut self) -> ProcessingChannelResult {
-        let state = self.state;
-        let tlcs = std::mem::take(&mut self.tlc_state);
-        self.state = ChannelState::NegotiatingFunding(NegotiatingFundingFlags::empty());
-        self.funding_tx.get_or_insert_with(Default::default);
-        self.local_channel_public_keys = self.signer.as_ref().unwrap().get_base_public_keys();
-        let remote_signer = fiber_types::InMemorySigner::generate_from_seed(&[1; 32]);
-        self.remote_channel_public_keys = Some(remote_signer.get_base_public_keys());
-        self.commitment_numbers = fiber_types::CommitmentNumbers {
-            local: 1,
-            remote: 1,
-        };
-        self.musig2_agg_context_local_first = OnceLock::new();
-        self.musig2_agg_context_remote_first = OnceLock::new();
-        let mut peer = self.clone();
-        peer.channel_signer = ChannelSigner::local(remote_signer.clone());
-        peer.signer = Some(remote_signer);
-        peer.local_channel_public_keys = peer.signer.as_ref().unwrap().get_base_public_keys();
-        peer.remote_channel_public_keys = Some(self.local_channel_public_keys.clone());
-        peer.to_local_amount = self.to_remote_amount;
-        peer.to_remote_amount = self.to_local_amount;
-        peer.local_reserved_ckb_amount = self.remote_reserved_ckb_amount;
-        peer.remote_reserved_ckb_amount = self.local_reserved_ckb_amount;
-        self.session = new_session(
-            self.id,
-            &self
-                .channel_signer
-                .local_material()
-                .ok_or_else(|| invalid("External signing required"))?
-                .funding_key,
-            None,
-        );
-        let local_nonce = self.session.own.public_nonce.clone();
-        peer.session = new_session(
-            peer.id,
-            &peer.signer.as_ref().unwrap().funding_key,
-            Some(local_nonce),
-        );
-        let remote_nonce = peer.session.own.public_nonce.clone();
-        let session = &mut self.session;
-        session.remote_nonce = Some(remote_nonce.clone());
-        session.bootstrap_remote_nonce = Some(remote_nonce);
-        let (ours, _) = self.prepare_outgoing_v2(true)?;
-        let (theirs, _) = peer.prepare_outgoing_v2(true)?;
-        let verified = self.stage_incoming_v2(&theirs, true)?;
-        self.accept_commitment_v2(&theirs, true, verified)?;
-        let verified = peer.stage_incoming_v2(&ours, true)?;
-        peer.accept_commitment_v2(&ours, true, verified)?;
-        self.commitment_numbers = fiber_types::CommitmentNumbers {
-            local: 2,
-            remote: 2,
-        };
-        peer.commitment_numbers = self.commitment_numbers;
-        self.ready_wire_message()?;
-        let FiberMessage::ChannelNormalOperation(FiberChannelMessage::ChannelReadyV2(ready)) =
-            peer.ready_wire_message()?
-        else {
-            return Err(invalid("Expected V2 bootstrap Ready"));
-        };
-        let session = &mut self.session;
-        session.remote_number = ready.next_commitment_number;
-        session.remote_nonce = Some(ready.next_commitment_nonce.clone());
-        session.remote_ready = Some(ready.into());
-        if tlcs.waiting_ack {
-            self.prepare_outgoing_v2(false)?;
-        }
-        self.tlc_state = tlcs;
-        self.state = state;
-        self.validate_session()
-    }
-
     fn tx_complete_wire_message(&self) -> FiberMessage {
         let session = &self.session;
         FiberMessage::tx_complete_v2(TxCompleteV2 {
@@ -11235,6 +11174,18 @@ impl ChannelActorState {
             .clone()
             .ok_or_else(|| invalid("Missing remote V2 commitment nonce"))?;
         let (transaction, settlement) = self.build_commitment_tx_and_settlement_data(true)?;
+        if let Some(previous) = &session.outgoing {
+            if previous.funding.number == number && previous.settlement != settlement {
+                let history = &mut session.superseded_settlements;
+                history.retain(|(n, data)| *n != number || *data != settlement);
+                if history.iter().filter(|(n, _)| *n == number).count()
+                    >= fiber_types::MAX_SETTLEMENT_VARIANTS - 1
+                {
+                    return Err(ProcessingChannelError::SettlementVariantsExhausted);
+                }
+                history.push((number, previous.settlement.clone()));
+            }
+        }
         let mut funding = self.allocate_v2(
             *self.get_remote_funding_pubkey(),
             number,
@@ -11700,6 +11651,9 @@ impl ChannelActorState {
             output,
             output_data,
         };
+        session
+            .superseded_settlements
+            .retain(|(n, _)| *n > revocation.commitment_number);
         session.revocation_effect = Some((revocation.clone(), settlement.clone()));
         self.session = session;
         Ok(Some((revocation, settlement)))
@@ -12221,6 +12175,7 @@ where
                 return Err(invalid("Incompatible V2 funding Ready history"));
             }
             let replay_initial = peer.next_commitment_number == INITIAL_COMMITMENT_NUMBER + 1;
+            self.replay_announcement_signature_v2(state, &peer);
             state.recovery_peer_v2 = Some(peer);
             self.replay_effects_v2(state);
             if state.ephemeral_config.external_funding.signed_submitted && !state.is_acceptor {
@@ -12380,6 +12335,11 @@ where
         };
         let peer_nonce = peer.next_local_commitment_nonce.clone();
         let peer_number = peer.next_commitment_number;
+        // A v0.10.1 peer takes a late AnnouncementSignatures on a ready channel as a new
+        // ChannelReady and moves both commitment numbers without a signed update, so the next
+        // reestablish fails and the channel has to be closed by force. Its handshake is the only
+        // evidence of its opening progress, so replay only while it still shows opening.
+        self.replay_announcement_signature_v2(state, &peer);
         state.recovery_peer_v2 = Some(peer);
         let rebind_pending_send = peer_number == local
             && pending_send
@@ -12543,24 +12503,36 @@ where
         self.progress_close_v2(state).await
     }
 
-    fn replay_effects_v2(&self, state: &ChannelActorState) {
-        // The remote may have lost its runtime queue while an external
-        // announcement signature was pending. Replay our durable signature on
-        // recovery; ordinary ready-channel announcements never echo replies.
-        if let Some((node_signature, partial_signature)) = state
+    /// Our cached announcement signature is owed to a peer that never finished opening.
+    ///
+    /// Sent only after a validated handshake, never from the restore path, which runs before the
+    /// peer's opening progress is known.
+    fn replay_announcement_signature_v2(
+        &self,
+        state: &ChannelActorState,
+        peer: &ReestablishChannelV2,
+    ) {
+        if !state.should_replay_announcement_signature(peer) {
+            return;
+        }
+        let Some((node_signature, partial_signature)) = state
             .public_channel_info
             .as_ref()
             .and_then(|info| info.local_channel_announcement_signature.clone())
-        {
-            state.send_message_to_peer(FiberMessage::announcement_signatures(
-                AnnouncementSignatures {
-                    channel_id: state.id,
-                    channel_outpoint: state.must_get_funding_transaction_outpoint(),
-                    node_signature,
-                    partial_signature,
-                },
-            ));
-        }
+        else {
+            return;
+        };
+        state.send_message_to_peer(FiberMessage::announcement_signatures(
+            AnnouncementSignatures {
+                channel_id: state.id,
+                channel_outpoint: state.must_get_funding_transaction_outpoint(),
+                node_signature,
+                partial_signature,
+            },
+        ));
+    }
+
+    fn replay_effects_v2(&self, state: &ChannelActorState) {
         let session = &state.session;
         if let Some(settlement) = &session.bootstrap_settlement {
             self.network
@@ -12572,7 +12544,6 @@ where
                         state.watch_channel_keys(),
                         settlement.clone(),
                         state.channel_features,
-                        state.get_local_shutdown_script(),
                     ),
                 ))
                 .expect(ASSUME_NETWORK_ACTOR_ALIVE);
@@ -12592,17 +12563,25 @@ where
                 ))
                 .expect(ASSUME_NETWORK_ACTOR_ALIVE);
         }
+        for (number, settlement) in &session.superseded_settlements {
+            self.publish_remote_settlement(state.id, *number, settlement.clone());
+        }
         if let Some(outgoing) = &session.outgoing {
-            self.network
-                .send_message(FiberActorMessage::new_notification(
-                    NetworkServiceEvent::LocalCommitmentSigned(
-                        state.id,
-                        outgoing.settlement.clone(),
-                    ),
-                ))
-                .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+            self.publish_remote_settlement(
+                state.id,
+                outgoing.funding.number,
+                outgoing.settlement.clone(),
+            );
         }
         self.publish_usable_local_commitment_v2(state);
+    }
+
+    fn publish_remote_settlement(&self, id: Hash256, number: u64, settlement: SettlementData) {
+        self.network
+            .send_message(FiberActorMessage::new_notification(
+                NetworkServiceEvent::LocalCommitmentSigned(id, number, settlement),
+            ))
+            .expect(ASSUME_NETWORK_ACTOR_ALIVE);
     }
 
     fn publish_usable_local_commitment_v2(&self, state: &ChannelActorState) {
@@ -12721,6 +12700,10 @@ where
         }
         let (request, settlement) =
             match state.prepare_outgoing_v2_with_replace(flags.is_some(), replacing_outgoing) {
+                Err(ProcessingChannelError::SettlementVariantsExhausted) => {
+                    self.notify_network_actor_shutdown_me(state);
+                    return Err(ProcessingChannelError::SettlementVariantsExhausted);
+                }
                 Err(ProcessingChannelError::AwaitingExternalSignature) => {
                     self.checkpoint_external_wait(state);
                     return Ok(());
@@ -12749,11 +12732,7 @@ where
                 }
             });
         }
-        self.network
-            .send_message(FiberActorMessage::new_notification(
-                NetworkServiceEvent::LocalCommitmentSigned(state.id, settlement),
-            ))
-            .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+        self.publish_remote_settlement(state.id, request.commitment_number, settlement);
         state.send_message_to_peer(FiberMessage::commitment_signed_v2(request));
         if let ChannelState::SigningCommitment(flags) = state.state {
             state.maybe_transfer_to_tx_signatures(flags)?;
@@ -13037,843 +13016,7 @@ impl ChannelActorState {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::items_after_test_module,
-    reason = "V2 external-signing helpers are grouped separately below the channel tests"
-)]
-mod tests {
-    use super::*;
-
-    use fiber_types::{HashAlgorithm, TlcState};
-
-    struct PaymentNoticeCounter;
-
-    #[async_trait::async_trait]
-    impl Actor for PaymentNoticeCounter {
-        type Msg = FiberActorMessage;
-        type State = u32;
-        type Arguments = ();
-        async fn pre_start(
-            &self,
-            _: ActorRef<Self::Msg>,
-            _: (),
-        ) -> Result<u32, ActorProcessingErr> {
-            Ok(0)
-        }
-        async fn handle(
-            &self,
-            _: ActorRef<Self::Msg>,
-            message: Self::Msg,
-            count: &mut u32,
-        ) -> Result<(), ActorProcessingErr> {
-            match message {
-                FiberActorMessage::Command(FiberActorCommand::PaymentTlcUpdated(_)) => *count += 1,
-                FiberActorMessage::Command(FiberActorCommand::GetInflightPaymentCount(reply)) => {
-                    let _ = reply.send(Ok(*count));
-                }
-                FiberActorMessage::Command(FiberActorCommand::CompleteClosedLocalAdd {
-                    reply,
-                    ..
-                }) => {
-                    let _ = reply.send(Ok(()));
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-    }
-
-    struct NoticeChannelMailbox;
-
-    #[async_trait::async_trait]
-    impl Actor for NoticeChannelMailbox {
-        type Msg = ChannelActorMessage;
-        type State = ();
-        type Arguments = ();
-        async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
-            Ok(())
-        }
-        async fn handle(
-            &self,
-            _: ActorRef<Self::Msg>,
-            _: Self::Msg,
-            _: &mut (),
-        ) -> Result<(), ActorProcessingErr> {
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn test_review_queued_add_owner_release_notifies_once() {
-        for closed in [false, true] {
-            let (store, _dir) = crate::tests::test_utils::generate_store();
-            let (network, task) = Actor::spawn(None, PaymentNoticeCounter, ()).await.unwrap();
-            let (myself, channel_task) =
-                Actor::spawn(None, NoticeChannelMailbox, ()).await.unwrap();
-            let mut state = channel_state_with_limits(
-                ChannelConstraints::default(),
-                ChannelConstraints::default(),
-            );
-            state.funding_tx = Some(ckb_types::packed::Transaction::default());
-            if closed {
-                state.state = ChannelState::Closed(
-                    CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
-                );
-            }
-            let command = AddTlcCommand {
-                upstream_tlc_key: None,
-                amount: 100,
-                payment_hash: [7; 32].into(),
-                attempt_id: Some(1),
-                expiry: 0,
-                hash_algorithm: HashAlgorithm::CkbHash,
-                onion_packet: None,
-                shared_secret: [0; 32],
-                is_trampoline_hop: false,
-                previous_tlc: None,
-            };
-            state
-                .retryable_tlc_operations
-                .push_back(RetryableTlcOperation::AddTlc(command.clone()));
-            store.insert_channel_actor_state_for_test(state.clone());
-            let actor = ChannelActor::new(
-                state.local_pubkey,
-                state.remote_pubkey,
-                network.clone(),
-                store,
-                None,
-            );
-            if closed {
-                actor
-                    .finalize_closed_retryable_tlc_operations(&myself, &mut state)
-                    .await;
-            } else {
-                state.retryable_tlc_operations.pop_front();
-                actor.post_add_tlc_command(
-                    &myself,
-                    &mut state,
-                    command,
-                    &Err(ProcessingChannelError::InternalError(
-                        "queued Add rejected".to_owned(),
-                    )),
-                );
-            }
-            assert!(state.retryable_tlc_operations.is_empty());
-            actor.persist_state_and_publish_pending_effects(&mut state);
-            actor.persist_state_and_publish_pending_effects(&mut state);
-            let count = ractor::call_t!(
-                network,
-                |reply| FiberActorMessage::new_command(FiberActorCommand::GetInflightPaymentCount(
-                    reply
-                )),
-                5000
-            )
-            .unwrap()
-            .unwrap();
-            myself.stop(None);
-            channel_task.await.unwrap();
-            network.stop(None);
-            task.await.unwrap();
-            assert_eq!(
-                count, 1,
-                "releasing the last queued Add owner must notify once (closed={closed})"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_review_unchanged_tlc_does_not_republish_payment() {
-        let (store, _dir) = crate::tests::test_utils::generate_store();
-        let (network, task) = Actor::spawn(None, PaymentNoticeCounter, ()).await.unwrap();
-        let mut state =
-            channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
-        let mut tlc = failed_remove_ack_confirmed_tlc(TLCId::Offered(0), 100);
-        tlc.attempt_id = Some(1);
-        let hash = tlc.payment_hash;
-        state.tlc_state.add_offered_tlc(tlc);
-        // Synthetic established channel: seed the fixed-field record it would have.
-        store.insert_channel_actor_state_for_test(state.clone());
-        let actor = ChannelActor::new(
-            state.local_pubkey,
-            state.remote_pubkey,
-            network.clone(),
-            store,
-            None,
-        );
-        state.notify_payment_hash_v2(hash);
-        for _ in 0..3 {
-            actor.persist_state_and_publish_pending_effects(&mut state);
-        }
-        let count = ractor::call_t!(
-            network,
-            |reply| FiberActorMessage::new_command(FiberActorCommand::GetInflightPaymentCount(
-                reply
-            )),
-            5000
-        )
-        .unwrap()
-        .unwrap();
-        network.stop(None);
-        task.await.unwrap();
-        assert_eq!(
-            count, 1,
-            "unrelated channel messages must not republish a completed TLC"
-        );
-    }
-
-    #[test]
-    fn reestablish_timer_excludes_offline_time_and_preserves_remaining_budget() {
-        let start = 1_000_000;
-        let online = REESTABLISH_TIMEOUT * 3 / 5;
-        let running = ReestablishTimer::RunningSince(start);
-        let paused = running.pause(start + online);
-        assert_eq!(paused, ReestablishTimer::PausedAfter(online));
-        let reconnect = start + online + REESTABLISH_TIMEOUT * 100;
-        assert_eq!(paused.elapsed(reconnect), online);
-        assert!(!paused.expired(reconnect));
-        assert_eq!(paused.pause(reconnect), paused);
-        let resumed = paused.resume(reconnect);
-        assert_eq!(resumed.elapsed(reconnect), online);
-        assert_eq!(
-            resumed.remaining_millis(reconnect),
-            REESTABLISH_TIMEOUT - online + 1
-        );
-        // Duplicate reconnect/handshake events must not grant another window.
-        assert_eq!(resumed.resume(reconnect + online), resumed);
-        assert!(!resumed.expired(reconnect + REESTABLISH_TIMEOUT - online));
-        assert!(resumed.expired(reconnect + REESTABLISH_TIMEOUT - online + 1));
-        let expired_pause = resumed.pause(reconnect + online);
-        assert!(!expired_pause.expired(reconnect + online));
-        let resumed_expired = expired_pause.resume(reconnect + online * 10);
-        assert_eq!(resumed_expired.remaining_millis(reconnect + online * 10), 1);
-        assert!(resumed_expired.expired(reconnect + online * 10));
-    }
-
-    #[test]
-    fn test_musig2_agg_context_is_cached_per_key_order() {
-        let state =
-            channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
-        let local = state.get_local_channel_public_keys().funding_pubkey;
-        let remote = state.get_remote_channel_public_keys().funding_pubkey;
-
-        let local_first = state.get_musig2_agg_context(true);
-        let local_first_again = state.get_musig2_agg_context(true);
-        assert!(Arc::ptr_eq(&local_first, &local_first_again), "cached");
-
-        let remote_first = state.get_musig2_agg_context(false);
-        assert!(
-            !Arc::ptr_eq(&local_first, &remote_first),
-            "one per key order"
-        );
-
-        // The cache must not change the aggregated key for either order.
-        assert_eq!(
-            local_first.aggregated_pubkey::<Pubkey>(),
-            KeyAggContext::new([local, remote])
-                .unwrap()
-                .aggregated_pubkey::<Pubkey>()
-        );
-        assert_eq!(
-            remote_first.aggregated_pubkey::<Pubkey>(),
-            KeyAggContext::new([remote, local])
-                .unwrap()
-                .aggregated_pubkey::<Pubkey>()
-        );
-
-        // The deterministic helper reuses whichever cached order matches its ordering.
-        let deterministic = state.get_deterministic_musig2_agg_context();
-        assert_eq!(
-            deterministic.aggregated_pubkey::<Pubkey>(),
-            KeyAggContext::new(state.order_things_for_musig2(local, remote))
-                .unwrap()
-                .aggregated_pubkey::<Pubkey>()
-        );
-        let expected = if state.should_local_go_first_in_musig2() {
-            local_first
-        } else {
-            remote_first
-        };
-        assert!(Arc::ptr_eq(&deterministic, &expected));
-    }
-
-    fn channel_state_with_limits(
-        local_constraints: ChannelConstraints,
-        remote_constraints: ChannelConstraints,
-    ) -> ChannelActorState {
-        let signer = InMemorySigner::generate_from_seed(b"tlc-limit-local");
-        let remote_signer = InMemorySigner::generate_from_seed(b"tlc-limit-remote");
-
-        ChannelActorState {
-            channel_signer: ChannelSigner::local(signer.clone()),
-            pending_messages: Default::default(),
-            core: ChannelActorData {
-                state: ChannelState::ChannelReady,
-                signing_context: Default::default(),
-                public_channel_info: None,
-                local_tlc_info: ChannelTlcInfo {
-                    enabled: true,
-                    ..Default::default()
-                },
-                remote_tlc_info: None,
-                local_pubkey: signer.funding_key.pubkey(),
-                remote_pubkey: remote_signer.funding_key.pubkey(),
-                id: Hash256::from([42; 32]),
-                funding_tx: None,
-                funding_tx_confirmed_at: None,
-                funding_udt_type_script: None,
-                is_acceptor: false,
-                is_one_way: false,
-                to_local_amount: 1_000_000,
-                to_remote_amount: 1_000_000,
-                local_reserved_ckb_amount: 0,
-                remote_reserved_ckb_amount: 0,
-                commitment_fee_rate: DEFAULT_COMMITMENT_FEE_RATE,
-                commitment_delay_epoch: DEFAULT_COMMITMENT_DELAY_EPOCHS,
-                funding_fee_rate: DEFAULT_FEE_RATE,
-                local_channel_public_keys: signer.get_base_public_keys(),
-                session: new_session(Hash256::from([42; 32]), &signer.funding_key, None),
-                signer: Some(signer),
-                commitment_numbers: CommitmentNumbers::default(),
-                local_constraints,
-                remote_constraints,
-                tlc_state: TlcState::default(),
-                retryable_tlc_operations: VecDeque::new(),
-                waiting_forward_tlc_tasks: HashMap::new(),
-                remote_shutdown_script: None,
-                local_shutdown_script: Script::default(),
-                remote_commitment_points: Vec::new(),
-                remote_channel_public_keys: Some(remote_signer.get_base_public_keys()),
-                local_shutdown_info: None,
-                remote_shutdown_info: None,
-                shutdown_transaction_hash: None,
-                reestablishing: false,
-                created_at: SystemTime::now(),
-                pending_replay_updates: vec![],
-                last_was_revoke: false,
-                connectivity_state: ChannelConnectivityState::Online,
-                external_funding: None,
-                channel_features: Default::default(),
-            },
-            defer_peer_tlc_updates: false,
-            deferred_peer_tlc_updates: VecDeque::new(),
-            waiting_peer_response: None,
-            reestablish_timer: None,
-            network: None,
-            recovery_peer_v2: None,
-            scheduled_channel_update_handle: None,
-            pending_notify_settle_tlcs: vec![],
-            ephemeral_config: ChannelEphemeralConfig::default(),
-            funding_abort_detail: None,
-            private_key: None,
-            needs_backup: false,
-            musig2_agg_context_local_first: Default::default(),
-            musig2_agg_context_remote_first: Default::default(),
-            pending_remove_effects_v2: 0,
-            pending_payment_notifications: Default::default(),
-            replayed_tlc_updates_v2: 0,
-            resigning_outgoing_v2: false,
-        }
-    }
-
-    #[test]
-    fn external_v2_material_is_atomic_and_nonce_exhaustion_fails_closed() {
-        let mut state =
-            channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
-        let signer = state.signer.take().unwrap();
-        state.channel_signer = ChannelSigner::external();
-        let owner = signer.funding_key.pubkey();
-        let other_owner = state
-            .remote_channel_public_keys
-            .as_ref()
-            .unwrap()
-            .funding_pubkey;
-        let nonces: Vec<_> = (1..=3)
-            .map(|byte| musig2::SecNonce::build([byte; 32]).build().public_nonce())
-            .collect();
-        let point = signer.get_commitment_point(3);
-        let other_point = signer.get_commitment_point(4);
-        assert!(state
-            .install_public_material_v2(nonces.clone(), vec![(3, point), (3, other_point)])
-            .is_err());
-        assert!(state.signing_context.v2_nonce_pool.is_empty());
-        assert!(state.signing_context.v2_commitment_points.is_empty());
-        state
-            .install_public_material_v2(nonces, vec![(3, point)])
-            .unwrap();
-        let first = state
-            .allocate_v2(owner, 2, NoncePurposeV2::Commitment)
-            .unwrap();
-        let replay = state
-            .allocate_v2(owner, 2, NoncePurposeV2::Commitment)
-            .unwrap();
-        assert_eq!(first.public_nonce, replay.public_nonce);
-        let reverse = state
-            .allocate_v2(other_owner, 2, NoncePurposeV2::Commitment)
-            .unwrap();
-        let closing = state
-            .allocate_v2(owner, 0, NoncePurposeV2::Closing)
-            .unwrap();
-        assert_ne!(first.public_nonce, reverse.public_nonce);
-        assert_ne!(first.public_nonce, closing.public_nonce);
-        assert!(state.refresh_own_nonce_v2(3).is_err());
-        assert_eq!(state.signing_context.v2_allocations.len(), 3);
-        assert!(state
-            .signing_context
-            .v2_allocations
-            .iter()
-            .all(|record| record.seed == [0; 32]));
-        assert!(state.signer.is_none());
-        assert!(state
-            .install_public_material_v2(vec![first.public_nonce], vec![])
-            .is_err());
-        assert!(state.signing_context.v2_nonce_pool.is_empty());
-    }
-
-    fn failed_remove_ack_confirmed_tlc(tlc_id: TLCId, amount: u128) -> TlcInfo {
-        let status = if tlc_id.is_offered() {
-            TlcStatus::Outbound(OutboundTlcStatus::RemoveAckConfirmed)
-        } else {
-            TlcStatus::Inbound(InboundTlcStatus::RemoveAckConfirmed)
-        };
-
-        TlcInfo {
-            upstream_tlc_key: None,
-            status,
-            tlc_id,
-            amount,
-            payment_hash: Hash256::from([u64::from(tlc_id) as u8; 32]),
-            total_amount: None,
-            payment_secret: None,
-            attempt_id: None,
-            expiry: 0,
-            hash_algorithm: HashAlgorithm::CkbHash,
-            onion_packet: None,
-            shared_secret: NO_SHARED_SECRET,
-            is_trampoline_hop: false,
-            created_at: CommitmentNumbers {
-                local: 1,
-                remote: 1,
-            },
-            removed_reason: Some(RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                TlcErr::new(TlcErrorCode::TemporaryChannelFailure),
-                &NO_SHARED_SECRET,
-            ))),
-            forwarding_tlc: None,
-            removed_confirmed_at: Some(1),
-            applied_flags: AppliedFlags::REMOVE,
-        }
-    }
-
-    fn committed_tlc(tlc_id: TLCId, amount: u128) -> TlcInfo {
-        let status = if tlc_id.is_offered() {
-            TlcStatus::Outbound(OutboundTlcStatus::Committed)
-        } else {
-            TlcStatus::Inbound(InboundTlcStatus::Committed)
-        };
-
-        TlcInfo {
-            upstream_tlc_key: None,
-            status,
-            tlc_id,
-            amount,
-            payment_hash: Hash256::from([u64::from(tlc_id) as u8 + 1; 32]),
-            total_amount: None,
-            payment_secret: None,
-            attempt_id: None,
-            expiry: 0,
-            hash_algorithm: HashAlgorithm::CkbHash,
-            onion_packet: None,
-            shared_secret: NO_SHARED_SECRET,
-            is_trampoline_hop: false,
-            created_at: CommitmentNumbers {
-                local: 1,
-                remote: 1,
-            },
-            removed_reason: None,
-            forwarding_tlc: None,
-            removed_confirmed_at: None,
-            applied_flags: AppliedFlags::ADD,
-        }
-    }
-
-    #[test]
-    fn remote_commitment_points_keep_references_and_prune_obsolete_rounds() {
-        let mut state = channel_state_with_limits(
-            ChannelConstraints::new(1_000_000, 1),
-            ChannelConstraints::new(1_000_000, 1),
-        );
-        let remote_signer = InMemorySigner::generate_from_seed(b"tlc-limit-remote");
-        let mut offered = committed_tlc(TLCId::Offered(0), 10);
-        offered.created_at = CommitmentNumbers {
-            local: 2,
-            remote: 3,
-        };
-        let mut received = committed_tlc(TLCId::Received(0), 10);
-        received.created_at = CommitmentNumbers {
-            local: 4,
-            remote: 5,
-        };
-        state.tlc_state.add_offered_tlc(offered.clone());
-        state.tlc_state.add_received_tlc(received.clone());
-        state.remote_commitment_points = (2..=5)
-            .map(|number| (number, remote_signer.get_commitment_point(number)))
-            .collect();
-        let offered_keys = state.get_tlc_pubkeys(&offered).unwrap();
-        let received_keys = state.get_tlc_pubkeys(&received).unwrap();
-
-        assert_eq!(state.channel_features, ChannelFeatures::V2);
-        for number in 6..=40 {
-            state.commitment_numbers = CommitmentNumbers {
-                local: number,
-                remote: number - 1,
-            };
-            state.append_remote_commitment_point(remote_signer.get_commitment_point(number));
-            assert_eq!(state.get_tlc_pubkeys(&offered).unwrap(), offered_keys);
-            assert_eq!(state.get_tlc_pubkeys(&received).unwrap(), received_keys);
-            assert!(state.remote_commitment_points.len() <= 6);
-        }
-        let point_numbers = |state: &ChannelActorState| {
-            state
-                .remote_commitment_points
-                .iter()
-                .map(|(number, _)| *number)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(point_numbers(&state), vec![2, 3, 4, 5, 39, 40]);
-        state.apply_remove_tlc(offered.tlc_id);
-        assert_eq!(point_numbers(&state), vec![4, 5, 39, 40]);
-        state.apply_remove_tlc(received.tlc_id);
-        assert_eq!(point_numbers(&state), vec![39, 40]);
-        for number in 41..=64 {
-            state.commitment_numbers = CommitmentNumbers {
-                local: number,
-                remote: number - 1,
-            };
-            state.append_remote_commitment_point(remote_signer.get_commitment_point(number));
-            assert_eq!(point_numbers(&state), vec![number - 1, number]);
-        }
-    }
-
-    #[test]
-    fn signature_deadline_reserves_normal_onchain_delay() {
-        let mut state =
-            channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
-        state.commitment_delay_epoch = EpochNumberWithFraction::new(6, 0, 1).full_value();
-        let reserve = tlc_expiry_delay(&EpochNumberWithFraction::from_full_value(
-            state.commitment_delay_epoch,
-        ));
-        let mut tlc = committed_tlc(TLCId::Received(0), 10);
-        tlc.status = TlcStatus::Inbound(InboundTlcStatus::AnnounceWaitAck);
-        tlc.expiry = 100_000 + reserve;
-        state.tlc_state.received_tlcs.tlcs.push(tlc);
-        assert_eq!(state.pending_tlc_signature_deadline(), Some(100_000));
-        // A removal is still at risk until its acknowledgement is confirmed.
-        state.tlc_state.received_tlcs.tlcs[0].removed_reason =
-            Some(RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                TlcErr::new(TlcErrorCode::ExpiryTooSoon),
-                &NO_SHARED_SECRET,
-            )));
-        assert_eq!(state.pending_tlc_signature_deadline(), Some(100_000));
-        state.tlc_state.received_tlcs.tlcs[0].removed_confirmed_at = Some(1);
-        assert_eq!(state.pending_tlc_signature_deadline(), None);
-        // Include outgoing updates not yet signed, unlike normal committed-TLC maintenance.
-        let mut offered = committed_tlc(TLCId::Offered(0), 10);
-        offered.status = TlcStatus::Outbound(OutboundTlcStatus::LocalAnnounced);
-        offered.expiry = reserve - 1;
-        state.tlc_state.offered_tlcs.tlcs.push(offered);
-        assert_eq!(state.pending_tlc_signature_deadline(), Some(0));
-    }
-
-    #[test]
-    fn periodic_signature_deadline_guards_healthy_received_tlcs_and_catches_stalled_local_announced(
-    ) {
-        let mut state =
-            channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
-        state.state = ChannelState::ChannelReady;
-        state.ephemeral_config.is_internal_channel = true;
-        state.commitment_delay_epoch = EpochNumberWithFraction::new(6, 0, 1).full_value();
-        let reserve = tlc_expiry_delay(&EpochNumberWithFraction::from_full_value(
-            state.commitment_delay_epoch,
-        ));
-
-        // Healthy internal channel with an expiring Received TLC must NOT trigger force-close.
-        let mut received = committed_tlc(TLCId::Received(0), 10);
-        received.status = TlcStatus::Inbound(InboundTlcStatus::Committed);
-        received.expiry = 100_000 + reserve;
-        state.tlc_state.received_tlcs.tlcs.push(received);
-        assert!(!state.periodic_signature_tlc_deadline_reached(100_000));
-        assert!(!state.periodic_signature_tlc_deadline_reached(100_000 + reserve));
-
-        // Stalled LocalAnnounced offered TLC on internal channel MUST trigger at deadline.
-        let mut offered = committed_tlc(TLCId::Offered(0), 10);
-        offered.status = TlcStatus::Outbound(OutboundTlcStatus::LocalAnnounced);
-        offered.expiry = 100_000 + reserve;
-        state.tlc_state.offered_tlcs.tlcs.push(offered);
-        state.tlc_state.waiting_ack = true;
-        assert!(!state.periodic_signature_tlc_deadline_reached(99_999));
-        assert!(state.periodic_signature_tlc_deadline_reached(100_000));
-
-        // Even if waiting_ack was cleared by reestablish while offered TLC stays LocalAnnounced,
-        // the deadline check still triggers.
-        state.tlc_state.waiting_ack = false;
-        assert!(state.periodic_signature_tlc_deadline_reached(100_000));
-
-        // Once force-close has started waiting for on-chain confirmation, stop re-triggering.
-        state.state =
-            ChannelState::ShuttingDown(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION);
-        assert!(!state.periodic_signature_tlc_deadline_reached(100_000));
-    }
-
-    #[test]
-    fn onchain_received_fulfill_can_mark_announce_wait_ack_tlc() {
-        let mut tlc_state = TlcState::default();
-        let mut tlc = committed_tlc(TLCId::Received(0), 10);
-        let payment_hash = tlc.payment_hash;
-        tlc.status = TlcStatus::Inbound(InboundTlcStatus::AnnounceWaitAck);
-        tlc_state.received_tlcs.tlcs.push(tlc);
-
-        tlc_state.set_received_tlc_removed(
-            0,
-            RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
-                payment_preimage: Hash256::from([42; 32]),
-            }),
-        );
-
-        let tlc = tlc_state
-            .get(&TLCId::Received(0))
-            .expect("received TLC remains in state");
-        assert_eq!(tlc.payment_hash, payment_hash);
-        assert!(matches!(
-            tlc.removed_reason,
-            Some(RemoveTlcReason::RemoveTlcFulfill(..))
-        ));
-        assert_eq!(tlc.inbound_status(), InboundTlcStatus::LocalRemoved);
-    }
-
-    #[test]
-    fn failed_remove_ack_confirmed_tlcs_do_not_consume_number_limits() {
-        let mut state = channel_state_with_limits(
-            ChannelConstraints::new(1_000_000, 1),
-            ChannelConstraints::new(1_000_000, 1),
-        );
-        state
-            .tlc_state
-            .offered_tlcs
-            .tlcs
-            .push(failed_remove_ack_confirmed_tlc(TLCId::Offered(0), 10));
-        assert!(
-            state.check_tlc_limits(10, true).is_ok(),
-            "settled failed offered TLC should not consume remote incoming number limit"
-        );
-
-        let mut state = channel_state_with_limits(
-            ChannelConstraints::new(1_000_000, 1),
-            ChannelConstraints::new(1_000_000, 1),
-        );
-        state
-            .tlc_state
-            .received_tlcs
-            .tlcs
-            .push(failed_remove_ack_confirmed_tlc(TLCId::Received(0), 10));
-        assert!(
-            state.check_tlc_limits(10, false).is_ok(),
-            "settled failed received TLC should not consume local incoming number limit"
-        );
-    }
-
-    #[test]
-    fn failed_remove_ack_confirmed_tlcs_do_not_consume_value_limits() {
-        let mut state = channel_state_with_limits(
-            ChannelConstraints::new(100, 10),
-            ChannelConstraints::new(100, 10),
-        );
-        state
-            .tlc_state
-            .offered_tlcs
-            .tlcs
-            .push(failed_remove_ack_confirmed_tlc(TLCId::Offered(0), 90));
-        assert!(
-            state.check_tlc_limits(20, true).is_ok(),
-            "settled failed offered TLC should not consume remote incoming value limit"
-        );
-
-        let mut state = channel_state_with_limits(
-            ChannelConstraints::new(100, 10),
-            ChannelConstraints::new(100, 10),
-        );
-        state
-            .tlc_state
-            .received_tlcs
-            .tlcs
-            .push(failed_remove_ack_confirmed_tlc(TLCId::Received(0), 90));
-        assert!(
-            state.check_tlc_limits(20, false).is_ok(),
-            "settled failed received TLC should not consume local incoming value limit"
-        );
-    }
-
-    #[test]
-    fn active_received_tlcs_still_limit_peer_adds_with_settled_failed_tlcs_present() {
-        let mut state = channel_state_with_limits(
-            ChannelConstraints::new(100, 1),
-            ChannelConstraints::new(100, 1),
-        );
-        state
-            .tlc_state
-            .received_tlcs
-            .tlcs
-            .push(failed_remove_ack_confirmed_tlc(TLCId::Received(0), 90));
-        state
-            .tlc_state
-            .received_tlcs
-            .tlcs
-            .push(committed_tlc(TLCId::Received(1), 90));
-
-        assert!(matches!(
-            state.check_tlc_limits(1, false),
-            Err(ProcessingChannelError::TlcNumberExceedLimit)
-        ));
-
-        let mut state = channel_state_with_limits(
-            ChannelConstraints::new(100, 10),
-            ChannelConstraints::new(100, 10),
-        );
-        state
-            .tlc_state
-            .received_tlcs
-            .tlcs
-            .push(failed_remove_ack_confirmed_tlc(TLCId::Received(0), 90));
-        state
-            .tlc_state
-            .received_tlcs
-            .tlcs
-            .push(committed_tlc(TLCId::Received(1), 90));
-        assert!(matches!(
-            state.check_tlc_limits(20, false),
-            Err(ProcessingChannelError::TlcValueInflightExceedLimit)
-        ));
-    }
-
-    #[test]
-    fn received_tlc_fulfill_cannot_be_overridden_by_expiry_fail() {
-        use crate::store::sample::StoreSample;
-
-        for algorithm in [HashAlgorithm::Sha256, HashAlgorithm::CkbHash] {
-            let mut state = channel_state_with_limits(
-                ChannelConstraints::new(1_000_000, 10),
-                ChannelConstraints::new(1_000_000, 10),
-            );
-            state.session = ChannelActorState::samples(0).remove(0).session.clone();
-            let preimage = Hash256::from([7; 32]);
-            let fulfill = RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
-                payment_preimage: preimage,
-            });
-            let fail = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                TlcErr::new(TlcErrorCode::ExpiryTooSoon),
-                &NO_SHARED_SECRET,
-            ));
-            let mut tlc = committed_tlc(TLCId::Received(0), 10);
-            tlc.hash_algorithm = algorithm;
-            tlc.payment_hash = algorithm.hash(preimage).into();
-            state.tlc_state.received_tlcs.tlcs.push(tlc.clone());
-            // A fulfill for another TLC, even with the same hash, does not authorize this one.
-            state
-                .retryable_tlc_operations
-                .push_back(RetryableTlcOperation::RemoveTlc(
-                    TLCId::Received(1),
-                    fulfill.clone(),
-                ));
-            assert!(state.pending_received_tlc_claim_preimage(&tlc).is_none());
-            assert!(state
-                .check_remove_tlc_with_reason(tlc.tlc_id, &fail)
-                .is_ok());
-
-            // An older queued failure must neither hide nor supersede a valid fulfill.
-            state
-                .retryable_tlc_operations
-                .push_back(RetryableTlcOperation::RemoveTlc(tlc.tlc_id, fail.clone()));
-            state
-                .retryable_tlc_operations
-                .push_back(RetryableTlcOperation::RemoveTlc(
-                    tlc.tlc_id,
-                    fulfill.clone(),
-                ));
-            assert_eq!(
-                state.pending_received_tlc_claim_preimage(&tlc),
-                Some(preimage)
-            );
-            assert!(matches!(
-                state.check_remove_tlc_with_reason(tlc.tlc_id, &fail),
-                Err(ProcessingChannelError::RepeatedProcessing(_))
-            ));
-            assert!(state
-                .check_remove_tlc_with_reason(tlc.tlc_id, &fulfill)
-                .is_ok());
-            tlc.payment_hash = Hash256::from([9; 32]);
-            assert!(state.pending_received_tlc_claim_preimage(&tlc).is_none());
-            tlc.payment_hash = algorithm.hash(preimage).into();
-            tlc.status = TlcStatus::Inbound(InboundTlcStatus::LocalRemoved);
-            tlc.removed_reason = Some(fulfill);
-            assert_eq!(
-                state.pending_received_tlc_claim_preimage(&tlc),
-                Some(preimage)
-            );
-            tlc.removed_confirmed_at = Some(1);
-            assert!(state.pending_received_tlc_claim_preimage(&tlc).is_none());
-            tlc.removed_confirmed_at = None;
-            tlc.removed_reason = Some(fail);
-            assert!(state.pending_received_tlc_claim_preimage(&tlc).is_none());
-        }
-    }
-
-    #[test]
-    fn reject_invalid_script_hash_type_in_channel_validation_and_tenant_opening() {
-        let state =
-            channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
-        let invalid_script = Script::new_builder()
-            .hash_type(ckb_types::packed::Byte::new(0xff))
-            .build();
-
-        assert!(!state.check_shutdown_fee_valid(&invalid_script, DEFAULT_FEE_RATE));
-
-        let err = ChannelActorState::check_accept_channel_parameters_for_values(
-            1_000_000,
-            1_000_000,
-            6_100_000_000,
-            6_100_000_000,
-            DEFAULT_COMMITMENT_FEE_RATE,
-            &None,
-            &invalid_script,
-            1,
-            1,
-        )
-        .unwrap_err();
-        assert!(matches!(err, ProcessingChannelError::InvalidParameter(_)));
-
-        let udt_err = ChannelActorState::check_accept_channel_parameters_for_values(
-            1_000_000,
-            1_000_000,
-            14_200_000_000,
-            14_200_000_000,
-            DEFAULT_COMMITMENT_FEE_RATE,
-            &Some(invalid_script.clone()),
-            &Script::default(),
-            1,
-            1,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            udt_err,
-            ProcessingChannelError::InvalidParameter(_)
-        ));
-
-        let mut tenant_state = state;
-        tenant_state.core.remote_shutdown_script = Some(invalid_script);
-        assert!(tenant_state
-            .tenant_opening_result(Transaction::default())
-            .is_err());
-    }
-}
+mod tests;
 
 impl ChannelActorState {
     fn allocate_v2(

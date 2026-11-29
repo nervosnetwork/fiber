@@ -1502,6 +1502,9 @@ pub struct IncomingCommitmentV2 {
     pub response: Option<PackedRevokeAndAckV2>,
 }
 
+/// Maximum distinct settlements retained for one commitment number, including the current one.
+pub const MAX_SETTLEMENT_VARIANTS: usize = 33;
+
 /// Persisted V2 sessions with completely independent commitment-owner directions.
 #[serde_as]
 #[derive(Clone, Serialize, Deserialize)]
@@ -1546,6 +1549,8 @@ pub struct ChannelSessionV2 {
     pub remove_effects: Vec<(TlcInfo, Option<u32>)>,
     /// Dedicated cooperative closing session, retained for exact replay.
     pub closing: Option<ClosingSessionV2>,
+    /// Replaced settlements still needed to replay watchtower updates after recovery.
+    pub superseded_settlements: Vec<(u64, SettlementData)>,
 }
 
 /// Immutable cooperative closing intent and exact cached wire responses.
@@ -2076,6 +2081,36 @@ pub struct ChannelMutableData {
 
     /// Independent owner signing sessions.
     pub session: ChannelSessionV2,
+}
+
+/// Payment hashes of the TLCs and V2 remove effects a channel still records.
+fn pending_payment_hashes(
+    tlc_state: &TlcState,
+    session: &ChannelSessionV2,
+) -> std::collections::BTreeSet<Hash256> {
+    tlc_state
+        .all_tlcs()
+        .chain(session.remove_effects.iter().map(|(tlc, _)| tlc))
+        .map(|tlc| tlc.payment_hash)
+        .collect()
+}
+
+impl ChannelMutableData {
+    /// Payment hashes of the TLCs and V2 remove effects this channel still records.
+    ///
+    /// A preimage is kept while any channel lists its hash here.
+    pub fn pending_payment_hashes(&self) -> std::collections::BTreeSet<Hash256> {
+        pending_payment_hashes(&self.tlc_state, &self.session)
+    }
+}
+
+impl ChannelActorData {
+    /// Payment hashes of the TLCs and V2 remove effects this channel still records.
+    ///
+    /// A preimage is kept while any channel lists its hash here.
+    pub fn pending_payment_hashes(&self) -> std::collections::BTreeSet<Hash256> {
+        pending_payment_hashes(&self.tlc_state, &self.session)
+    }
 }
 
 impl ChannelActorData {
