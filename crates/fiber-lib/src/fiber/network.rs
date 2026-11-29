@@ -6632,7 +6632,8 @@ where
             DEFAULT_CHAIN_ACTOR_TIMEOUT,
             funding_tx.into()
         )
-        .expect(ASSUME_CHAIN_ACTOR_ALWAYS_ALIVE_FOR_NOW)
+        .map_err(FundingError::from)
+        .flatten()
         {
             Ok(funding_tx) => funding_tx,
             Err(err) => {
