@@ -41,13 +41,14 @@ pub(crate) struct Harness {
     pub(crate) nodes: Nodes,
     pub(crate) peers: Vec<Pubkey>,
     trace: Trace,
-    storage_root: PathBuf,
+    pub(crate) storage_root: PathBuf,
     snapshots: RefCell<BTreeMap<(usize, Hash256), ChannelSnapshot>>,
     pub(crate) links: BTreeMap<(usize, usize), LinkControl>,
     pub(crate) chain: SimulatedChain,
     pub(crate) chain_access: Vec<SimulatedChainAccess>,
     pub(crate) chain_hits: Vec<Vec<ChainFaultHit>>,
     pub(crate) disks: Vec<SimulatedDisk>,
+    pub(crate) watchtower_disks: Vec<SimulatedDisk>,
     pub(crate) watchtowers: Option<Vec<Tower>>,
     pub(crate) tower_hits: Vec<Vec<ChainFaultHit>>,
     pub(crate) lsp_node: Option<usize>,
@@ -74,6 +75,7 @@ pub(crate) struct HarnessOptions {
     pub(crate) tcp_capacity: Option<usize>,
     pub(crate) tower_mode: Option<TowerMode>,
     pub(crate) funding_timeout_seconds: Option<u64>,
+    pub(crate) store_channel_cache_capacity: Option<usize>,
     pub(crate) lsp: Option<LspSetup>,
 }
 
@@ -90,6 +92,7 @@ impl Harness {
             tcp_capacity,
             tower_mode,
             funding_timeout_seconds,
+            store_channel_cache_capacity,
             lsp,
         } = options;
         let mut builder = turmoil::Builder::new();
@@ -178,6 +181,7 @@ impl Harness {
                 trace: trace.clone(),
                 watchtower: watchtowers.as_ref().map(|controls| controls[index].clone()),
                 funding_timeout_seconds,
+                store_channel_cache_capacity,
                 lsp: lsp_cfg,
             };
             world.host(NAMES[index], move || {
@@ -213,6 +217,7 @@ impl Harness {
                 });
             }
         }
+        let mut watchtower_disks = Vec::new();
         if let Some(towers) = watchtowers
             .as_ref()
             .filter(|_| tower_mode == Some(TowerMode::External))
@@ -220,6 +225,8 @@ impl Harness {
             for (node, tower) in towers.iter().enumerate() {
                 let tower = tower.clone();
                 let store_path = path.join(tower.name());
+                let disk = SimulatedDisk::new(&store_path).map_err(|error| anyhow!(error))?;
+                watchtower_disks.push(disk.clone());
                 let chain = chain.clone();
                 let key = Privkey::from([(node + 1) as u8; 32]);
                 world.host(tower.name(), move || {
@@ -227,7 +234,8 @@ impl Harness {
                     let path = store_path.clone();
                     let chain = chain.clone();
                     let key = key.clone();
-                    async move { Ok(tower.run_external(path, chain, key).await?) }
+                    let disk = disk.clone();
+                    async move { Ok(tower.run_external(path, chain, key, disk).await?) }
                 });
             }
         }
@@ -243,6 +251,7 @@ impl Harness {
             chain_access,
             chain_hits: vec![Vec::new(); count],
             disks,
+            watchtower_disks,
             watchtowers,
             tower_hits: vec![Vec::new(); count],
             lsp_node,
@@ -688,27 +697,30 @@ impl Harness {
                 .insert(node_idx, self.disks[node_idx].batch_commits());
             let db_path = self.storage_root.join(NAMES[node_idx]).join("data.sqlite");
             if db_path.exists() {
-                if let Ok(conn) = rusqlite::Connection::open_with_flags(
+                let conn = rusqlite::Connection::open_with_flags(
                     &db_path,
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                ) {
-                    if let Ok(rows) = conn.query_row("SELECT count(*) FROM kv_store", [], |row| {
+                )
+                .with_context(|| format!("sample_resources open {}", db_path.display()))?;
+                let rows = conn
+                    .query_row("SELECT count(*) FROM kv_store", [], |row| {
                         row.get::<_, i64>(0)
-                    }) {
-                        snapshot.store_rows.insert(node_idx, rows.max(0) as u64);
-                    }
-                    let page_count = conn
-                        .query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))
-                        .unwrap_or(0)
-                        .max(0) as u64;
-                    let page_size = conn
-                        .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
-                        .unwrap_or(0)
-                        .max(0) as u64;
-                    snapshot
-                        .store_bytes
-                        .insert(node_idx, page_count.saturating_mul(page_size));
-                }
+                    })
+                    .with_context(|| {
+                        format!("sample_resources count kv_store on {}", NAMES[node_idx])
+                    })?;
+                snapshot.store_rows.insert(node_idx, rows.max(0) as u64);
+                let page_count = conn
+                    .query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))
+                    .with_context(|| format!("sample_resources page_count on {}", NAMES[node_idx]))?
+                    .max(0) as u64;
+                let page_size = conn
+                    .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+                    .with_context(|| format!("sample_resources page_size on {}", NAMES[node_idx]))?
+                    .max(0) as u64;
+                snapshot
+                    .store_bytes
+                    .insert(node_idx, page_count.saturating_mul(page_size));
             }
         }
         drop(nodes);
@@ -719,10 +731,14 @@ impl Harness {
                 let lsp_store = store.namespaced(NodeNamespace::lsp_metadata());
                 snapshot.lsp_pending_deliveries = lsp_store
                     .list_pending_lsp_payment_deliveries()
-                    .map(|list| list.len())
-                    .unwrap_or(0);
-                snapshot.lsp_registered_tenants =
-                    lsp_store.list_tenants().map(|list| list.len()).unwrap_or(0);
+                    .map_err(|err| {
+                        anyhow!("sample_resources list_pending_lsp_payment_deliveries: {err}")
+                    })?
+                    .len();
+                snapshot.lsp_registered_tenants = lsp_store
+                    .list_tenants()
+                    .map_err(|err| anyhow!("sample_resources list_tenants: {err}"))?
+                    .len();
                 if self.lsp_slot.borrow().is_some() {
                     // Count hosted tenant namespaces that currently have an online/syncing channel
                     // without injecting actor messages during a read-only sample.
@@ -794,6 +810,7 @@ mod tests {
                         tower_mode: None,
                         funding_timeout_seconds: None,
                         lsp: None,
+                        store_channel_cache_capacity: None,
                     },
                 )
                 .unwrap();

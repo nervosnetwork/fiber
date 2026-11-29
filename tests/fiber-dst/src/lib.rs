@@ -10,8 +10,14 @@ mod lsp;
 mod lsp_runtime;
 mod oracle;
 mod scenario;
+mod shrink;
 mod sqlite_vfs;
 mod tower;
 mod watchtower_chain;
 
-pub use scenario::{run, HardeningProbe, RandomFaultPolicy, Scenario};
+pub use oracle::{FaultTelemetry, RunOutput, RunReport};
+pub use scenario::{run, run_with_report, HardeningProbe, RandomFaultPolicy, Scenario};
+pub use shrink::{
+    load_corpus, parse_corpus, parse_fixture_scenario, shrink_random_seed, CorpusEntry,
+    ShrinkResult,
+};

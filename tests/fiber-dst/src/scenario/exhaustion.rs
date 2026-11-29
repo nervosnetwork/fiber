@@ -1058,10 +1058,10 @@ impl Driver {
                 ));
             }
             (Err(evict_err), Ok(_)) => {
-                self.runtime.note(format_args!(
-                    "Probe C diagnostic: refusing tenant {} blocked eviction ({evict_err}) yet {} activated unexpectedly",
+                bail!(
+                    "max_active_tenants violated: refusing tenant {} blocked eviction ({evict_err}) yet {} activated unexpectedly",
                     WALLET_HOSTS[1], WALLET_HOSTS[2]
-                ));
+                );
             }
         }
 

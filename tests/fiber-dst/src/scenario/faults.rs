@@ -45,12 +45,78 @@ impl Driver {
             100,
             ChainFault::Timeout(Duration::from_millis(30)),
         )?;
-        for fault in [DiskFault::WriteIo, DiskFault::DiskFull, DiskFault::SyncIo] {
+        for fault in [
+            DiskFault::WriteIo,
+            DiskFault::TornWrite,
+            DiskFault::DiskFull,
+            DiskFault::SyncIo,
+            DiskFault::Locked,
+        ] {
             self.disk_fault_payment(&channel, 0, 100, fault)?;
         }
-        for fault in [TcpFault::Dial, TcpFault::Read, TcpFault::Write] {
+        // Transient SQLITE_BUSY is absorbed transparently by SQLite's busy handler without crash.
+        {
+            let before = self.balances(&channel)?;
+            let busy = Fault::Sqlite {
+                node: 1,
+                fault: DiskFault::Busy,
+                batch: None,
+            }
+            .inject(&mut self.runtime)?;
+            let payment = self.start_payment(0, 100)?;
+            self.until("transient SQLite Busy hits node B without crashing", |s| {
+                Ok(busy.hit(&s.runtime).then_some(()))
+            })?;
+            ensure!(
+                !self.runtime.nodes.borrow()[1].storage_failed,
+                "transient SQLite Busy unexpectedly crashed node B"
+            );
+            // Clear the non-fatal Busy receipt so `Harness::node_available(1)` remains true.
+            self.runtime.disks[1].clear();
+            let status = self.finish_payment(&channel, 0, payment, 100, before)?;
+            ensure!(
+                status == PaymentStatus::Success,
+                "payment did not settle after transient SQLite Busy"
+            );
+            self.runtime
+                .note("B absorbed transient SQLite Busy via busy handler without crash");
+        }
+        // Verify hard power-loss WAL truncation leaves a synced SQLite node completely intact.
+        self.runtime.crash(1);
+        let discarded = self.runtime.disks[1]
+            .discard_unsynced_wal()
+            .map_err(|e| anyhow!(e))?;
+        self.runtime.note(format_args!(
+            "B power-loss WAL truncation discarded={discarded} bytes under synchronous=FULL"
+        ));
+        self.runtime.restart(1);
+        self.wait_online(0, 1, &channel)?;
+        for fault in [
+            TcpFault::Dial,
+            TcpFault::Read,
+            TcpFault::Write,
+            TcpFault::MidFrameEof,
+        ] {
             self.tcp_fault_payment(&channel, 0, 100, fault)?;
         }
+        // Stress partial TCP framing reassembly (13-byte writes) + natural idle keepalive timeout.
+        self.runtime.links[&(0, 1)].set_chunk_size(Some(13));
+        self.runtime.links[&(1, 0)].set_chunk_size(Some(13));
+        self.probe(&channel)?;
+        self.runtime.links[&(0, 1)].set_chunk_size(None);
+        self.runtime.links[&(1, 0)].set_chunk_size(None);
+        self.runtime.note("chunked TCP framing reassembly verified");
+
+        let idle_before = self.runtime.links[&(1, 0)].idle_disconnects();
+        self.runtime.links[&(1, 0)].set_idle_timeout(Some(Duration::from_millis(80)));
+        self.until("link idle keepalive timeout disconnects quiet peer", |s| {
+            Ok((s.runtime.links[&(1, 0)].idle_disconnects() > idle_before).then_some(()))
+        })?;
+        self.runtime.links[&(1, 0)].set_idle_timeout(None);
+        self.wait_online(0, 1, &channel)?;
+        self.runtime
+            .note("TCP idle keepalive disconnect and reconnect verified");
+
         self.queue_fault_payment(&channel, 0, 100)?;
         self.mailbox_fault_payment(&channel, 0, 1, 100, Duration::from_millis(50))?;
         self.long_frame_delay_payment(&channel)?;
@@ -225,7 +291,7 @@ impl Driver {
         let target = match fault {
             TcpFault::Dial => 0,
             TcpFault::Read => 1 - from,
-            TcpFault::Write => from,
+            TcpFault::Write | TcpFault::MidFrameEof => from,
         };
         let injection = Fault::Tcp {
             from: target,

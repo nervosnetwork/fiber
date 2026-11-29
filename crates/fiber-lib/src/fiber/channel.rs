@@ -12212,6 +12212,9 @@ where
             .signature = Some(signature);
         if first {
             self.store.insert_channel_actor_state(state.clone());
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            crate::simulation::after_closing_signed_persisted(state.get_local_pubkey(), state.id)
+                .await;
             self.arm_peer_response_v2(state);
             state.send_message_to_peer(FiberMessage::closing_signed_v2(response));
         }

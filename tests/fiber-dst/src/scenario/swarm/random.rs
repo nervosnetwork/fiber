@@ -359,11 +359,10 @@ impl Driver {
                 lsp_payments,
                 continuous,
             )?;
-            // Multi-hop public <-> SDK payments shift balances on the public mesh and emit
-            // hosted-channel TLC settlements; discard those observations, keep only live
-            // online edges (so previously closed edges are not re-audited against the fresh
-            // recovery ledger), and re-snapshot their balances before recovery probes.
-            let _ = simulation::take_tlc_settlements();
+            // Audit hosted-channel TLC settlements and LSP<->tenant balance/commitment symmetry
+            // before re-snapshotting live public edges for recovery probes.
+            let lsp_settlements = simulation::take_tlc_settlements();
+            crate::oracle::HostedChannelConservationOracle::audit(&self.runtime, &lsp_settlements)?;
             let mut live_edges = Vec::new();
             for edge in &edges {
                 if self

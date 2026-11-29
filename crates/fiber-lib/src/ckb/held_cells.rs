@@ -42,6 +42,16 @@ struct Held {
 static HELD: LazyLock<Mutex<Held>> = LazyLock::new(Default::default);
 static NEXT_HOLDER: AtomicU64 = AtomicU64::new(1);
 
+/// Reset process-global held cell reservations between deterministic simulation runs.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub(crate) fn reset_for_simulation() {
+    if let Ok(mut held) = HELD.lock() {
+        held.funding.clear();
+        held.watchtower.clear();
+    }
+    NEXT_HOLDER.store(1, Ordering::Relaxed);
+}
+
 /// A holder for one chain actor's funding inputs.
 pub(crate) fn new_holder() -> u64 {
     NEXT_HOLDER.fetch_add(1, Ordering::Relaxed)

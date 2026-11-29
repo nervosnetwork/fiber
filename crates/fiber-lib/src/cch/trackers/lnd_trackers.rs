@@ -938,7 +938,15 @@ impl InvoiceTracker {
 
 fn invoice_tracker_retry_delay() -> Duration {
     let jitter_millis = INVOICE_TRACKER_RETRY_JITTER.as_millis() as u64;
-    let jitter = Duration::from_millis(rand::random::<u64>() % (jitter_millis + 1));
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    let random_u64 = if crate::simulation::is_running() {
+        crate::simulation::with_random(|rng| rng.next_u64())
+    } else {
+        rand::random::<u64>()
+    };
+    #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+    let random_u64 = rand::random::<u64>();
+    let jitter = Duration::from_millis(random_u64 % (jitter_millis + 1));
     INVOICE_TRACKER_RETRY_DELAY + jitter
 }
 

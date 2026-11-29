@@ -330,6 +330,17 @@ pub trait SimulatedChainDriver: Send + Sync + std::fmt::Debug {
     ) -> ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Cell>;
 }
 
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+struct SimulationMockContext(Arc<RwLock<MockContext>>);
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+impl std::fmt::Debug for SimulationMockContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SimulationMockContext(..)")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MockChainState {
     pub txs: HashMap<Hash256, GetTxResponse>,
@@ -341,6 +352,10 @@ pub struct MockChainState {
     simulation_timestamps: BlockTimestampContext,
     #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
     pub driver: Option<Arc<dyn SimulatedChainDriver>>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    sim_context: Option<SimulationMockContext>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    tx_pool_conflicts: std::collections::HashSet<Hash256>,
 }
 
 impl Default for MockChainState {
@@ -361,12 +376,100 @@ impl MockChainState {
             simulation_timestamps: BlockTimestampContext::default(),
             #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
             driver: None,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            sim_context: crate::simulation::is_running()
+                .then(|| SimulationMockContext(Arc::new(RwLock::new(MockContext::new())))),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            tx_pool_conflicts: std::collections::HashSet::new(),
         }
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn arm_tx_pool_conflict(&mut self, tx_hash: Hash256) {
+        self.tx_pool_conflicts.insert(tx_hash);
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn stage_pending_tx(&mut self, tx: TransactionView) {
+        let hash: Hash256 = tx.hash().into();
+        self.txs.insert(
+            hash,
+            GetTxResponse {
+                transaction: Some(tx),
+                tx_status: TxStatus::Pending,
+            },
+        );
+        self.tx_notifications
+            .send(MockTxNotification::Tx(CkbTxTracingResult::new(
+                hash,
+                TxStatus::Pending,
+            )));
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn propose_staged_tx(&mut self, hash: Hash256) -> bool {
+        let Some(record) = self.txs.get_mut(&hash) else {
+            return false;
+        };
+        if !matches!(record.tx_status, TxStatus::Pending) {
+            return false;
+        }
+        record.tx_status = TxStatus::Proposed;
+        self.tx_notifications
+            .send(MockTxNotification::Tx(CkbTxTracingResult::new(
+                hash,
+                TxStatus::Proposed,
+            )));
+        true
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn commit_staged_tx(&mut self, hash: Hash256) -> Result<(), ckb_sdk::RpcError> {
+        let tx = self
+            .txs
+            .get(&hash)
+            .and_then(|r| r.transaction.clone())
+            .ok_or_else(|| ckb_sdk::RpcError::Other(anyhow!("staged tx {hash} not found")))?;
+        self.submit_transaction(tx)
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn reorg_committed_tx(&mut self, hash: Hash256) -> bool {
+        let Some(record) = self.txs.get_mut(&hash) else {
+            return false;
+        };
+        if !matches!(record.tx_status, TxStatus::Committed(..)) {
+            return false;
+        }
+        let inputs: Vec<OutPoint> = record
+            .transaction
+            .as_ref()
+            .map(|tx| tx.input_pts_iter().collect())
+            .unwrap_or_default();
+        record.tx_status = TxStatus::Pending;
+        for input in inputs {
+            self.cell_status.remove(&input);
+        }
+        self.tx_notifications
+            .send(MockTxNotification::Tx(CkbTxTracingResult::new(
+                hash,
+                TxStatus::Pending,
+            )));
+        true
     }
 
     pub fn submit_transaction(&mut self, tx: TransactionView) -> Result<(), ckb_sdk::RpcError> {
         const MAX_CYCLES: u64 = 100_000_000;
         let hash = tx.hash().into();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if self.tx_pool_conflicts.remove(&hash) {
+            let err = serde_json::from_value(serde_json::json!({
+                "code": -1111,
+                "message": "PoolRejectedRBF: transaction conflict in tx pool",
+            }))
+            .expect("valid jsonrpc Error");
+            return Err(ckb_sdk::RpcError::Rpc(err));
+        }
         if self
             .txs
             .get(&hash)
@@ -389,7 +492,15 @@ impl MockChainState {
             if let Some(driver) = self.driver.as_ref().filter(|driver| driver.is_active()) {
                 driver.validate_spend(self, &tx)?;
             }
-            let context = &mut MOCK_CONTEXT.write().unwrap().context;
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            let mut context_guard = self
+                .sim_context
+                .as_ref()
+                .map(|ctx| ctx.0.write().unwrap())
+                .unwrap_or_else(|| MOCK_CONTEXT.write().unwrap());
+            #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+            let mut context_guard = MOCK_CONTEXT.write().unwrap();
+            let context = &mut context_guard.context;
             if !inputs.is_empty() {
                 context
                     .verify_tx(&tx, MAX_CYCLES)

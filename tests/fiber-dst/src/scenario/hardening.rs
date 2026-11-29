@@ -30,7 +30,7 @@ use fnn::fiber_types::CloseFlags;
 use fnn::invoice::{CkbInvoiceStatus, InvoiceStore};
 use fnn::lsp::LspServiceMessage;
 
-use crate::host::{FrameKindFilter, FrameMatcher, InjectedWireAction};
+use crate::host::{AdversarialDelayRule, FrameKindFilter, FrameMatcher, InjectedWireAction};
 use crate::lsp::WalletCommand;
 use crate::oracle::{HostedTenantIdleOracle, WatchtowerWatchSetOracle};
 use crate::sqlite_vfs::{BatchTarget, DiskFault};
@@ -146,29 +146,68 @@ impl Driver {
     /// Probe 2: A malicious `OpenChannelV2` whose `temporary_channel_id` collides with an active
     /// funded channel must not remove that active channel from the victim's watchtower when the
     /// unaccepted offer expires.
+    /// Probe 2: A malicious peer injects an unaccepted `OpenChannelV2` reusing the predicted final
+    /// `channel_id` of an in-flight channel before the victim rewrites `temp_id -> final_id`.
+    /// Once the real channel reaches `ChannelReady` and is watched by the external watchtower,
+    /// advancing past `funding_timeout_seconds` (24h) expires the colliding offer from
+    /// `to_be_accepted_channels` and MUST NOT remove the active channel from the watchtower.
     fn probe_offer_collision_watchtower(&mut self) -> Result<()> {
-        self.start_all_watchtowers(2)?;
-        let ch01 = self
-            .open_between(0, 1, FUNDING_AMOUNT, 0, false, OpeningFault::None)?
-            .channel;
-        WatchtowerWatchSetOracle::audit(&self.runtime)?;
+        const FUNDING_TIMEOUT_EXPIRE_MS: u64 =
+            (fnn::fiber::config::DEFAULT_FUNDING_TIMEOUT_SECONDS + 5) * 1_000;
 
-        let ch01_state = self
+        self.start_all_watchtowers(2)?;
+        self.until("link 0-1 online", |s| {
+            Ok(s.runtime.link(0, 1).then_some(()))
+        })?;
+
+        // Step 1: Node 0 opens a real channel to Node 1, while we defer `AcceptChannelV2` (1->0)
+        // out-of-order for 80ms right before Node 1 accepts. Node 1 immediately computes `final_id`
+        // while Node 0 still only knows `temp_id` (so `final_id` is NOT yet in Node 0's `channels`).
+        let temp_id = self.begin_open(0, 1, FUNDING_AMOUNT, 0, false)?;
+        let delay_accept = Fault::AdversarialDelayPeerFrame {
+            from: 1,
+            to: 0,
+            rule: AdversarialDelayRule {
+                matcher: FrameMatcher::channel(FrameKindFilter::AcceptChannelV2, temp_id),
+                duration: std::time::Duration::from_millis(80),
+                out_of_order: true,
+                persistent: false,
+            },
+        }
+        .inject(&mut self.runtime)?;
+        let accept_reply = self.accept_open(1, temp_id, FUNDING_AMOUNT)?;
+        let accepted = self.reply("Node 1 accepts ch01 and derives final_id", accept_reply)?;
+        let ch01 = accepted.new_channel_id;
+        ensure!(
+            ch01 != temp_id,
+            "expected rewritten final channel id distinct from temp_id"
+        );
+        self.until("AcceptChannelV2 deferred out-of-order on 1->0", |s| {
+            Ok(delay_accept.hit(&s.runtime).then_some(()))
+        })?;
+
+        // Step 2: While Node 0 has not yet received AcceptChannelV2 (so `ch01` is not in Node 0's
+        // channels), peer 1 injects a forged manual-accept OpenChannelV2 reusing `ch01` as its
+        // temporary channel ID. Node 0 MUST insert `ch01` into `to_be_accepted_channels`.
+        let temp_state = self
             .runtime
-            .channel(0, &ch01)
-            .context("missing ch01 state on Node 0")?;
-        let shutdown_script = ch01_state.get_local_shutdown_script();
-        let reserved_ckb_amount = ch01_state.local_reserved_ckb_amount;
-        let valid_nonce = ch01_state
+            .channel(0, &temp_id)
+            .context("missing temp_id state on Node 0 before rewrite")?;
+        let shutdown_script = temp_state.get_local_shutdown_script();
+        let reserved_ckb_amount = temp_state.local_reserved_ckb_amount;
+        let ch01_state_1 = self
+            .runtime
+            .channel(1, &ch01)
+            .context("missing ch01 state on Node 1")?;
+        let valid_nonce = ch01_state_1
             .session
             .remote_nonce
             .clone()
-            .or_else(|| ch01_state.session.bootstrap_remote_nonce.clone())
+            .or_else(|| ch01_state_1.session.bootstrap_remote_nonce.clone())
             .context("missing valid PubNonce from ch01")?;
         let commitment_delay_epoch =
             EpochNumberWithFraction::new(MIN_COMMITMENT_DELAY_EPOCHS, 0, 1).full_value();
 
-        // Inject a forged OpenChannelV2 reusing active `ch01` as its temporary channel ID.
         let forged_open = OpenChannelV2 {
             chain_hash: get_chain_hash(),
             channel_id: ch01,
@@ -190,35 +229,53 @@ impl Driver {
             channel_flags: ChannelFlags::empty(),
             channel_features: 1,
         };
-        let sent_before = self.runtime.links[&(0, 1)].injected_sent();
+        let sent_before = self.runtime.links[&(1, 0)].injected_sent();
         let flood = Fault::FloodWire {
-            from: 0,
-            to: 1,
+            from: 1,
+            to: 0,
             actions: vec![InjectedWireAction::SendFrame(
                 FiberMessage::open_channel_v2(forged_open.clone()),
             )],
             allow_malformed_disconnect: false,
         }
         .inject(&mut self.runtime)?;
-        self.until("forged colliding OpenChannelV2 delivered to Node 1", |s| {
-            Ok((s.runtime.links[&(0, 1)].injected_sent() > sent_before).then_some(()))
-        })?;
-        for _ in 0..15 {
-            self.step()?;
-        }
+        self.until(
+            "forged colliding OpenChannelV2 inserted into Node 0 to_be_accepted_channels",
+            |s| {
+                Ok((s.runtime.links[&(1, 0)].injected_sent() > sent_before
+                    && s.runtime.nodes.borrow()[0].pending_channels.contains(&ch01))
+                .then_some(()))
+            },
+        )?;
         flood.heal(&mut self.runtime);
 
-        // Advance past pending-offer TTL, then trigger `prune_expired_to_be_accepted_channels` on
-        // Node 1 by delivering a second fresh OpenChannelV2 offer.
-        self.advance_clock_by(MANUAL_ACCEPT_WAIT_MS);
+        // Step 3: Heal delay rule and let the deferred AcceptChannelV2 arrive so `ch01` completes
+        // funding into ChannelReady + external watchtower registration on Node 0 while the forged
+        // colliding offer remains in Node 0's `to_be_accepted_channels`.
+        delay_accept.heal(&mut self.runtime);
+        self.until("ch01 reaches ChannelReady on both nodes", |s| {
+            let ready = [0, 1].into_iter().all(|node| {
+                s.runtime
+                    .channel(node, &ch01)
+                    .is_some_and(|st| st.state == ChannelState::ChannelReady)
+            });
+            Ok(ready.then_some(()))
+        })?;
+        self.drain_external_watchtowers()?;
+        WatchtowerWatchSetOracle::audit(&self.runtime)?;
+
+        // Step 4: Advance past `funding_timeout_seconds` (24h) so the colliding entry `ch01` in
+        // Node 0's `to_be_accepted_channels` genuinely expires when a fresh offer triggers pruning.
+        self.advance_clock_by(FUNDING_TIMEOUT_EXPIRE_MS);
+        let trigger_id = Hash256::from([0xCC; 32]);
         let trigger_open = OpenChannelV2 {
-            channel_id: Hash256::from([0xCC; 32]),
+            channel_id: trigger_id,
             ..forged_open
         };
-        let sent_before_trigger = self.runtime.links[&(0, 1)].injected_sent();
+        let sent_before_trigger = self.runtime.links[&(1, 0)].injected_sent();
         let trigger_flood = Fault::FloodWire {
-            from: 0,
-            to: 1,
+            from: 1,
+            to: 0,
             actions: vec![InjectedWireAction::SendFrame(
                 FiberMessage::open_channel_v2(trigger_open),
             )],
@@ -226,23 +283,21 @@ impl Driver {
         }
         .inject(&mut self.runtime)?;
         self.until(
-            "second OpenChannelV2 triggers expired offer pruning on Node 1",
+            "fresh OpenChannelV2 triggers actual expiry pruning of colliding ch01 on Node 0",
             |s| {
+                let nodes = s.runtime.nodes.borrow();
                 Ok(
-                    (s.runtime.links[&(0, 1)].injected_sent() > sent_before_trigger
-                        && s.runtime.nodes.borrow()[1]
-                            .pending_channels
-                            .contains(&Hash256::from([0xCC; 32])))
+                    (s.runtime.links[&(1, 0)].injected_sent() > sent_before_trigger
+                        && nodes[0].pending_channels.contains(&trigger_id)
+                        && !nodes[0].pending_channels.contains(&ch01))
                     .then_some(()),
                 )
             },
         )?;
-        for _ in 0..30 {
-            self.step()?;
-        }
         trigger_flood.heal(&mut self.runtime);
 
-        // Active channel `ch01` must still be watched by Node 1's watchtower!
+        // Step 5: Drain external watchtower RPCs and verify active `ch01` is STILL watched on Node 0!
+        self.drain_external_watchtowers()?;
         WatchtowerWatchSetOracle::audit(&self.runtime)?;
         self.runtime.note("Probe OfferCollisionWatchtower passed");
         Ok(())
@@ -505,6 +560,38 @@ impl Driver {
             },
         )?;
         bh_cs.heal(&mut self.runtime);
+        let commit_tx = self.until("ch force-close tx confirmed on Node 0", |s| {
+            Ok(s.runtime.channel(0, &ch).and_then(|st| {
+                matches!(st.state, ChannelState::Closed(_))
+                    .then(|| st.shutdown_transaction_hash.clone().map(Hash256::from))
+                    .flatten()
+            }))
+        })?;
+        let max_expiry = self
+            .runtime
+            .channel(0, &ch)
+            .and_then(|st| st.tlc_state.all_tlcs().map(|t| t.expiry).max())
+            .unwrap_or_else(|| self.clock_ms());
+        self.advance_clock_past(max_expiry);
+        self.until(
+            "ch finishes on-chain settlement on both nodes after deadline force-close",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([0, 1])?;
+                }
+                let chain_settled = s.runtime.chain.commitment_settled(commit_tx);
+                let both_final = [0, 1].into_iter().all(|node| {
+                    s.runtime
+                        .channel(node, &ch)
+                        .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement())
+                });
+                let pay_final = s
+                    .runtime
+                    .payment_status(0, hash)
+                    .is_some_and(|st| st.is_final());
+                Ok((chain_settled && both_final && pay_final).then_some(()))
+            },
+        )?;
         self.runtime
             .note("Probe SameNumberResignPreservesDeadline passed");
         Ok(())

@@ -94,6 +94,7 @@ pub(in crate::scenario) enum Fault {
     },
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(in crate::scenario) enum ProtocolPoint {
     CommitmentAck,
@@ -103,6 +104,11 @@ pub(in crate::scenario) enum ProtocolPoint {
     RemoveConfirmedBeforeRelay,
     PeerFailRecordedBeforeAck,
     InvoiceMarkedReceived,
+    LspDispatching,
+    LspSettlingUpstream,
+    LspInvoiceRegistered,
+    ForwardRemoveFail,
+    ClosingSignedPersisted,
 }
 
 pub(in crate::scenario) enum MailboxTarget {
@@ -308,6 +314,33 @@ impl Fault {
                     }
                     ProtocolPoint::InvoiceMarkedReceived => {
                         fnn::simulation::pause_after_invoice_marked_received(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
+                    ProtocolPoint::LspDispatching => {
+                        fnn::simulation::pause_after_lsp_dispatching(peer, channel, preceding_hits)
+                    }
+                    ProtocolPoint::LspSettlingUpstream => {
+                        fnn::simulation::pause_before_lsp_settling_upstream(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
+                    ProtocolPoint::LspInvoiceRegistered => {
+                        fnn::simulation::pause_after_lsp_invoice_registered(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
+                    ProtocolPoint::ForwardRemoveFail => {
+                        fnn::simulation::pause_before_forwarding_fail(peer, channel, preceding_hits)
+                    }
+                    ProtocolPoint::ClosingSignedPersisted => {
+                        fnn::simulation::pause_after_closing_signed_persisted(
                             peer,
                             channel,
                             preceding_hits,

@@ -23,6 +23,7 @@ mod liveness;
 mod lsp;
 mod onchain;
 mod routes;
+mod subsystems;
 mod swarm;
 mod two_node;
 mod udt;
@@ -146,24 +147,25 @@ pub enum Scenario {
     ProtocolStateMachineFuzz,
     /// Exercise one targeted adversarial hardening probe.
     HardeningProbe(HardeningProbe),
+    /// Exercise core subsystems (StoreActor backup/restore/zero-cache, GossipPolicyState/cursors,
+    /// CCH state-machine persistence, and CKB mempool/reorg/-1111/pagination) under determinism.
+    SubsystemSuite,
 }
 
 /// Exercise real Fiber actors and return the logical trace for cross-process replay.
 /// Failures include the seed and the events preceding the failed assertion.
 pub fn run(scenario: Scenario, seed: u64) -> Result<Vec<String>> {
+    Ok(run_with_report(scenario, seed)?.trace)
+}
+
+/// Exercise real Fiber actors and return both the logical replay trace and structured
+/// armed-vs-fired telemetry + deterministic state/trace digests.
+pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::RunOutput> {
     let trace = Trace::default();
+    let coverage = crate::oracle::CoverageTracker::default();
+    let state_digest_cell = std::cell::RefCell::new(String::new());
+    let disk_fault_hit_cell = std::cell::Cell::new(false);
     let result: Result<()> = crate::oracle::with_error_oracle(|error_oracle| {
-        let disk_faults_armed = matches!(
-            scenario,
-            Scenario::Faults
-                | Scenario::Random { .. }
-                | Scenario::ChannelIdRewrite {
-                    after_commit: false
-                }
-                | Scenario::ParallelFundingCleanup
-                | Scenario::LspSignerFaults
-                | Scenario::HardeningProbe(HardeningProbe::SplitWriteHoldCrash)
-        );
         let run_result = simulation::run(seed ^ 0x0066_6962_6572, virtual_time, || {
             fiber_lsp_sdk::with_simulation_rng(simulation::fill_random, || {
                 struct ResetClock;
@@ -275,6 +277,17 @@ pub fn run(scenario: Scenario, seed: u64) -> Result<Vec<String>> {
                         // eviction and cold/hot runtime churn.
                         config.max_active_tenants = 2;
                     }
+                    if matches!(scenario, Scenario::LspRpcAndBufferDos) {
+                        // Tight TTL and quotas force real natural Biscuit expiry, proactive SDK
+                        // refresh, deferred delivery cap rejection, and watchtower quota hits.
+                        config.token_ttl_secs = 60;
+                        config.max_pending_deliveries_per_tenant = 8;
+                        config.max_pending_deliveries = 16;
+                        config.max_watch_channels_per_tenant = 2;
+                        config.max_watch_channels = 8;
+                        config.max_watch_preimages_per_tenant = 4;
+                        config.max_watch_preimages = 16;
+                    }
                     LspSetup {
                         lsp_node,
                         wallet_count: if lsp_multi_wallet { 3 } else { 1 },
@@ -313,13 +326,15 @@ pub fn run(scenario: Scenario, seed: u64) -> Result<Vec<String>> {
                             } => Some(10),
                             _ => None,
                         },
+                        store_channel_cache_capacity: matches!(scenario, Scenario::SubsystemSuite)
+                            .then_some(0),
                         lsp,
                     },
                 )?;
                 let mut driver = Driver {
                     runtime,
                     chaos: None,
-                    coverage: crate::oracle::CoverageTracker::default(),
+                    coverage: coverage.clone(),
                 };
                 driver.runtime.note(format_args!(
                     "fiber={} seed={seed} scenario={scenario:?}",
@@ -382,6 +397,7 @@ pub fn run(scenario: Scenario, seed: u64) -> Result<Vec<String>> {
                     Scenario::LspAdversarialExhaustion => driver.lsp_adversarial_exhaustion(),
                     Scenario::ProtocolStateMachineFuzz => driver.protocol_state_machine_fuzz(seed),
                     Scenario::HardeningProbe(probe) => driver.run_hardening_probe(probe),
+                    Scenario::SubsystemSuite => driver.subsystem_suite(seed),
                     Scenario::CrashBeforeAck | Scenario::TwoNodeFaults => {
                         let channel = driver.open_channel()?;
                         match scenario {
@@ -394,20 +410,45 @@ pub fn run(scenario: Scenario, seed: u64) -> Result<Vec<String>> {
                     }
                 };
                 scenario_result?;
+                driver.drain_external_watchtowers()?;
+                crate::oracle::StorageIntegrityOracle::audit(&driver.runtime)?;
+                crate::oracle::WatchtowerWatchSetOracle::audit(&driver.runtime)?;
                 if !matches!(scenario, Scenario::ProtocolStateMachineFuzz) {
-                    driver.drain_external_watchtowers()?;
                     crate::oracle::OnionErrorOracle::audit(&driver.runtime)?;
-                    crate::oracle::WatchtowerWatchSetOracle::audit(&driver.runtime)?;
                 }
+                disk_fault_hit_cell.set(
+                    driver
+                        .runtime
+                        .disks
+                        .iter()
+                        .chain(driver.runtime.watchtower_disks.iter())
+                        .any(|disk| disk.total_fault_hits() > 0),
+                );
+                *state_digest_cell.borrow_mut() =
+                    crate::oracle::compute_state_digest(&driver.runtime);
                 Ok(())
             })
         });
         run_result?;
-        error_oracle.check(disk_faults_armed)?;
+        error_oracle.check(disk_fault_hit_cell.get())?;
         Ok(())
     });
     result.with_context(|| trace.borrow().join("\n"))?;
-    Ok(trace.take())
+    let trace_lines = trace.take();
+    let trace_digest = crate::oracle::digest_lines(&trace_lines);
+    let report = crate::oracle::RunReport {
+        scenario: format!("{scenario:?}"),
+        seed,
+        trace_digest,
+        state_digest: state_digest_cell.into_inner(),
+        faults: coverage.fault_entries(),
+        coverage: coverage.snapshot_hits(),
+        never_gates: coverage.snapshot_never_gates(),
+    };
+    Ok(crate::oracle::RunOutput {
+        trace: trace_lines,
+        report,
+    })
 }
 
 fn virtual_time() -> Option<u64> {
@@ -477,6 +518,17 @@ impl Driver {
     }
 
     #[allow(dead_code)]
+    fn step_clock_backward_by(&self, delta_ms: u64) {
+        let cur = CLOCK_OFFSET_MS.get();
+        let applied = delta_ms.min(cur);
+        CLOCK_OFFSET_MS.set(cur - applied);
+        self.runtime.note(format_args!(
+            "step virtual Unix clock backward by {applied}ms (now={})",
+            self.clock_ms()
+        ));
+    }
+
+    #[allow(dead_code)]
     fn trigger_channel_maintenance(&self, nodes: impl IntoIterator<Item = usize>) -> Result<()> {
         let slots = self.runtime.nodes.borrow();
         for node in nodes {
@@ -492,7 +544,7 @@ impl Driver {
 
     fn step(&mut self) -> Result<()> {
         if let Some(mut chaos) = self.chaos.take() {
-            let result = chaos.advance(&mut self.runtime);
+            let result = chaos.advance(&mut self.runtime, &self.coverage);
             self.chaos = Some(chaos);
             result?;
         }

@@ -12,6 +12,9 @@ pub mod profiling;
 pub mod types;
 
 mod fee;
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub mod gossip_policy;
+#[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
 pub(crate) mod gossip_policy;
 mod in_flight_ckb_tx_actor;
 mod key;

@@ -440,6 +440,7 @@ impl Driver {
             0,
             SendPaymentCommand {
                 invoice: Some(inv1.invoice_address),
+                tlc_expiry_limit: Some(2 * 86_400_000),
                 ..Default::default()
             },
         )?;
@@ -482,6 +483,7 @@ impl Driver {
             0,
             SendPaymentCommand {
                 invoice: Some(inv2.invoice_address),
+                final_tlc_expiry_delta: Some(4 * 86_400_000),
                 ..Default::default()
             },
         )?;
@@ -550,22 +552,11 @@ impl Driver {
             "Probe 2: ch_ok={ch_ok} autonomously force-closed commit={commit_ok} under permanent SDK refusal"
         ));
 
-        // Advance past all TLC expiries on ch_ok so LSP's watchtower settles on-chain even while
-        // RefusalTarget::All remains armed, and both p1 & p2 fail cleanly on Public Node 0.
-        let max_expiry = self
-            .runtime
-            .channel(lsp_node, &ch_ok)
-            .into_iter()
-            .flat_map(|st| {
-                st.tlc_state
-                    .all_tlcs()
-                    .map(|tlc| tlc.expiry)
-                    .collect::<Vec<_>>()
-            })
-            .chain(std::iter::once(p1_expiry))
-            .max()
-            .unwrap_or(p1_expiry);
-        self.advance_clock_past(max_expiry);
+        // Advance past committed TLC p1's on-chain expiry on ch_ok (staying strictly before
+        // p1/p2's upstream expiries on public hop 0-1) so LSP's watchtower settles commit_ok
+        // on-chain even while RefusalTarget::All remains armed, and both p1 & p2 fail cleanly
+        // back to Public Node 0 off-chain.
+        self.advance_clock_past(p1_expiry);
 
         // Phase 2a: Even while RefusalTarget::All remains armed (SDK permanently offline/refusing),
         // LSP's own watchtower MUST reclaim expired offered TLC p1 on-chain and fail p1/p2 cleanly

@@ -49,9 +49,11 @@ use crate::host::{record, Trace, NAMES};
 
 pub(crate) const LSP_RPC_PORT: u16 = 7300;
 const RPC_TIMEOUT: Duration = Duration::from_millis(250);
-const MAX_RPC_FRAME: usize = 2 << 20;
+const MAX_RPC_FRAME: usize = 12 << 20;
 const WALLET_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const WATCHTOWER_MAX_FEE: u64 = 100_000;
+const MAX_OPENING_FUNDING_FEE: u64 = 100_000_000;
+const MAX_REMOTE_CLOSE_FEE: u64 = 100_000;
 
 pub(crate) const WALLET_HOSTS: [&str; 4] = ["SDK-0", "SDK-1", "SDK-2", "SDK-3"];
 
@@ -123,10 +125,17 @@ pub(crate) async fn serve_lsp_rpc(
 }
 
 /// Fault injected on the Turmoil TCP JSON-RPC transport between an external SDK wallet and LSP.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) enum LspRpcFault {
     /// Send the exact same serialized JSON-RPC request frame `copies` times back-to-back.
     DuplicateRequest {
+        method: Option<&'static str>,
+        copies: usize,
+        once: bool,
+    },
+    /// Send the exact same serialized JSON-RPC request frame concurrently across parallel TCP sockets.
+    ConcurrentDuplicateRequest {
         method: Option<&'static str>,
         copies: usize,
         once: bool,
@@ -153,6 +162,7 @@ impl LspRpcFault {
     fn matches(&self, method: &str) -> bool {
         let filter = match self {
             Self::DuplicateRequest { method, .. }
+            | Self::ConcurrentDuplicateRequest { method, .. }
             | Self::DropResponseAfterCommit { method, .. }
             | Self::DropRequest { method, .. }
             | Self::DelayRequest { method, .. } => *method,
@@ -163,6 +173,7 @@ impl LspRpcFault {
     fn is_once(&self) -> bool {
         match self {
             Self::DuplicateRequest { once, .. }
+            | Self::ConcurrentDuplicateRequest { once, .. }
             | Self::DropResponseAfterCommit { once, .. }
             | Self::DropRequest { once, .. }
             | Self::DelayRequest { once, .. } => *once,
@@ -304,6 +315,56 @@ impl LspRpcClient {
                 }
                 first
             }
+            Some(LspRpcFault::ConcurrentDuplicateRequest { copies, .. }) => {
+                let copies = copies.max(2);
+                let mut set = JoinSet::new();
+                for copy in 0..copies {
+                    let client = self.clone();
+                    let tok = token.map(str::to_owned);
+                    let body = payload.clone();
+                    set.spawn_local(async move {
+                        (copy, client.send_once(tok.as_deref(), &body).await)
+                    });
+                }
+                let mut results: Vec<(usize, Result<String>)> = Vec::with_capacity(copies);
+                while let Some(joined) = set.join_next().await {
+                    results.push(joined?);
+                }
+                results.sort_by_key(|(copy, _)| *copy);
+                let mut primary: Option<String> = None;
+                for (copy, res) in results {
+                    if copy > 0 {
+                        self.control.duplicates_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let summary = match &res {
+                        Ok(body) => {
+                            let val: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                            if let Some(err) = val.get("error") {
+                                ensure!(
+                                    err["code"].as_i64() != Some(-32603),
+                                    "concurrent duplicate {method} triggered internal server error: {body}"
+                                );
+                                format!("err={}", err["message"].as_str().unwrap_or("rpc error"))
+                            } else {
+                                if primary.is_none() {
+                                    primary = Some(body.clone());
+                                }
+                                format!("ok={}", val["result"])
+                            }
+                        }
+                        Err(err) => format!("transport_err={err}"),
+                    };
+                    if copy > 0 {
+                        self.control.push_event(format!(
+                            "{} RPC duplicate #{copy} {method} [concurrent] -> {summary}",
+                            self.wallet_name
+                        ));
+                    } else if primary.is_none() {
+                        primary = Some(res?);
+                    }
+                }
+                primary.context("concurrent duplicate RPC returned no response")?
+            }
             None => self.send_once(token, &payload).await?,
         };
         let value: Value = serde_json::from_str(&raw_response)
@@ -322,6 +383,7 @@ impl LspRpcClient {
 }
 
 /// One-shot fault injected at exact persistence/RPC/confirmation boundaries inside `WalletHost`.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SdkSignerFault {
     /// Crash the SDK wallet immediately after `confirm()` mutates in-memory signer state,
@@ -330,6 +392,9 @@ pub(crate) enum SdkSignerFault {
     /// Crash the SDK wallet immediately after `confirm()` persists `sdk_store.bin` to disk,
     /// BEFORE transmitting `submit_channel_signature` to the LSP.
     CrashAfterPersistBeforeSubmit,
+    /// Crash the SDK wallet after persisting `sdk_store.bin` to disk, BEFORE writing
+    /// `session_state.json`, exercising torn dual-file wallet crash recovery.
+    CrashBetweenStoreAndSessionFile,
     /// Dismiss the next `ProcessOutcome::NeedConfirmation` without calling `confirm()`, and
     /// assert that persistent signer state is bit-for-bit unchanged (Zero-Mutation Oracle).
     DismissNextConfirmation,
@@ -410,6 +475,10 @@ pub(crate) enum RpcFloodKind {
         declared_len: u32,
         payload_len: usize,
     },
+    /// Send valid envelopes whose JSON-RPC body exceeds production jsonrpsee `max_request_body_size`.
+    OversizedBody { body_len: usize },
+    /// Send valid JSON-RPC batch arrays exceeding production jsonrpsee `MAX_BATCH_REQUESTS` (32).
+    OversizedBatch { count: usize },
     /// Concurrently replay the wallet's last `lsp_register_tenant` request.
     ReplayedLastRegistration,
     /// Concurrently replay the wallet's last `submit_channel_signature` request.
@@ -469,6 +538,9 @@ pub(crate) struct WalletSlot {
     pub watchtower_backoff_hits: u64,
     pub last_registration: Option<RegisterLspTenantParams>,
     pub last_channel_sig: Option<SubmitChannelSignatureParams>,
+    pub last_watchtower_sig: Option<SubmitWatchtowerSignatureParams>,
+    pub clock_skew_ms: Rc<Cell<i64>>,
+    pub skip_proactive_token_refresh: Rc<Cell<bool>>,
 }
 
 impl Default for WalletSlot {
@@ -479,7 +551,7 @@ impl Default for WalletSlot {
             tenant_id: None,
             bound_channels: Vec::new(),
             commands: None,
-            signing_policy: Rc::new(Cell::new(SigningPolicy::Always)),
+            signing_policy: Rc::new(Cell::new(SigningPolicy::Auto)),
             signing_paused: Rc::new(Cell::new(false)),
             sdk_fault: Rc::new(Cell::new(None)),
             sdk_policy: Rc::new(RefCell::new(SdkAdversarialPolicy::default())),
@@ -498,6 +570,9 @@ impl Default for WalletSlot {
             watchtower_backoff_hits: 0,
             last_registration: None,
             last_channel_sig: None,
+            last_watchtower_sig: None,
+            clock_skew_ms: Rc::new(Cell::new(0)),
+            skip_proactive_token_refresh: Rc::new(Cell::new(false)),
         }
     }
 }
@@ -554,6 +629,15 @@ pub(crate) enum WalletCommand {
         conflicting: bool,
         reply: oneshot::Sender<Result<String>>,
     },
+    #[allow(dead_code)]
+    ReplayLastWatchtowerSignature {
+        conflicting: bool,
+        reply: oneshot::Sender<Result<String>>,
+    },
+    #[allow(dead_code)]
+    RefreshToken {
+        reply: oneshot::Sender<Result<TenantId>>,
+    },
     CreateWatchPreimage {
         payment_hash: Hash256,
         preimage: Hash256,
@@ -571,6 +655,18 @@ pub(crate) enum WalletCommand {
     RpcFlood {
         spec: RpcFloodSpec,
         reply: oneshot::Sender<Result<RpcFloodReport>>,
+    },
+    #[allow(dead_code)]
+    AdminRpc {
+        method: &'static str,
+        params: Value,
+        reply: oneshot::Sender<Result<Value>>,
+    },
+    #[allow(dead_code)]
+    RawRpc {
+        bearer_token: Option<String>,
+        raw_payload: String,
+        reply: oneshot::Sender<Result<String>>,
     },
 }
 
@@ -603,9 +699,11 @@ impl ChainVerifier for SimChainVerifier {
 
     async fn verify_maturity(
         &self,
-        _inputs: &[CellInput],
+        inputs: &[CellInput],
     ) -> Result<(), fiber_lsp_sdk::SignerError> {
-        Ok(())
+        self.chain
+            .verify_inputs_maturity(inputs)
+            .map_err(|err| fiber_lsp_sdk::SignerError::InvalidContent(err.to_string()))
     }
 
     async fn median_time_ms(&self) -> Result<u64, fiber_lsp_sdk::SignerError> {
@@ -614,12 +712,14 @@ impl ChainVerifier for SimChainVerifier {
 }
 
 struct SimOpeningAdapter<'a> {
+    chain: &'a SimulatedChain,
+    wallet_lock: &'a Script,
     rpc: &'a LspRpcClient,
     session_file: &'a Path,
     store: &'a MemoryStore,
     store_file: &'a Path,
     pending_outbound: &'a BTreeMap<Hash256, Hash256>,
-    local_initiated_close: &'a BTreeSet<Hash256>,
+    local_initiated_close: &'a BTreeMap<Hash256, u64>,
     tamper_opening_output: std::sync::atomic::AtomicBool,
     opening_tamper_applied: std::sync::atomic::AtomicBool,
 }
@@ -672,15 +772,64 @@ impl TenantOpeningRpc for SimOpeningAdapter<'_> {
 impl FundingVerifier for SimOpeningAdapter<'_> {
     async fn verify_funding(
         &self,
-        _request: &OpenChannelWithExternalFundingParams,
+        request: &OpenChannelWithExternalFundingParams,
         result: &OpenChannelWithExternalFundingResult,
     ) -> Result<Vec<OutPoint>, SessionError> {
-        Ok(result
-            .unsigned_funding_tx
-            .inputs
-            .iter()
-            .map(|input| input.previous_output.clone().into())
-            .collect())
+        let tx: Transaction = result.unsigned_funding_tx.clone().into();
+        let outputs: Vec<_> = tx.raw().outputs().into_iter().collect();
+        if outputs.is_empty() {
+            return Err(SessionError::Invalid(
+                "unsigned funding transaction has no outputs".into(),
+            ));
+        }
+        let funding_cap: u64 = outputs[0].capacity().unpack();
+        if request.funding_udt_type_script.is_none()
+            && u128::from(funding_cap) < request.funding_amount
+        {
+            return Err(SessionError::Invalid(format!(
+                "funding output capacity {funding_cap} below requested funding_amount {}",
+                request.funding_amount
+            )));
+        }
+        let mut total_outputs = u128::from(funding_cap);
+        for change in &outputs[1..] {
+            if change.lock() != *self.wallet_lock {
+                return Err(SessionError::Invalid(
+                    "funding change output lock does not match wallet lock".into(),
+                ));
+            }
+            total_outputs =
+                total_outputs.saturating_add(u128::from(Unpack::<u64>::unpack(&change.capacity())));
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut verified_inputs = Vec::with_capacity(result.unsigned_funding_tx.inputs.len());
+        let mut total_inputs = 0u128;
+        for input in &result.unsigned_funding_tx.inputs {
+            let outpoint: OutPoint = input.previous_output.clone().into();
+            if !seen.insert(outpoint.as_bytes().to_vec()) {
+                return Err(SessionError::Invalid(
+                    "duplicate input outpoint in unsigned funding transaction".into(),
+                ));
+            }
+            let (cell, _) = self.chain.live_cell(&outpoint).ok_or_else(|| {
+                SessionError::Invalid(format!("funding input {outpoint:?} is not live on chain"))
+            })?;
+            total_inputs =
+                total_inputs.saturating_add(u128::from(Unpack::<u64>::unpack(&cell.capacity())));
+            verified_inputs.push(outpoint);
+        }
+        if !verified_inputs.is_empty() {
+            let fee = total_inputs
+                .checked_sub(total_outputs)
+                .ok_or_else(|| SessionError::Invalid("funding outputs exceed inputs".into()))?;
+            if fee > u128::from(MAX_OPENING_FUNDING_FEE) {
+                return Err(SessionError::Invalid(format!(
+                    "funding fee {fee} exceeds budget {MAX_OPENING_FUNDING_FEE}"
+                )));
+            }
+        }
+        Ok(verified_inputs)
     }
 }
 
@@ -709,7 +858,7 @@ struct PersistedWalletSession {
     #[serde(default)]
     pending_outbound: BTreeMap<String, String>,
     #[serde(default)]
-    local_initiated_close: BTreeSet<String>,
+    local_initiated_close: BTreeMap<String, u64>,
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -722,18 +871,23 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn persist_store_only(store: &MemoryStore, store_file: &Path) -> Result<()> {
+    let snapshot = store
+        .snapshot()
+        .map_err(|err| anyhow!("snapshot SDK MemoryStore: {err}"))?;
+    atomic_write(store_file, &snapshot)?;
+    Ok(())
+}
+
 fn persist_wallet_files(
     store: &MemoryStore,
     store_file: &Path,
     state: &HostedSessionState,
     pending_outbound: &BTreeMap<Hash256, Hash256>,
-    local_initiated_close: &BTreeSet<Hash256>,
+    local_initiated_close: &BTreeMap<Hash256, u64>,
     session_file: &Path,
 ) -> Result<()> {
-    let snapshot = store
-        .snapshot()
-        .map_err(|err| anyhow!("snapshot SDK MemoryStore: {err}"))?;
-    atomic_write(store_file, &snapshot)?;
+    persist_store_only(store, store_file)?;
     let persisted = PersistedWalletSession {
         tenant_token: state.tenant_token.clone(),
         token_expires_at_ms: state.token_expires_at_ms,
@@ -752,7 +906,7 @@ fn persist_wallet_files(
             .collect(),
         local_initiated_close: local_initiated_close
             .iter()
-            .map(|channel_id| format!("{channel_id:#x}"))
+            .map(|(channel_id, fee_rate)| (format!("{channel_id:#x}"), *fee_rate))
             .collect(),
     };
     atomic_write(session_file, &serde_json::to_vec(&persisted)?)?;
@@ -775,7 +929,7 @@ fn load_wallet_files(
     MemoryStore,
     HostedSessionState,
     BTreeMap<Hash256, Hash256>,
-    BTreeSet<Hash256>,
+    BTreeMap<Hash256, u64>,
     bool,
 )> {
     let existed = store_file.exists();
@@ -787,7 +941,7 @@ fn load_wallet_files(
         MemoryStore::default()
     };
     let mut pending_outbound = BTreeMap::new();
-    let mut local_initiated_close = BTreeSet::new();
+    let mut local_initiated_close = BTreeMap::new();
     let state = if session_file.exists() {
         let persisted: PersistedWalletSession =
             serde_json::from_slice(&std::fs::read(session_file)?)?;
@@ -801,8 +955,8 @@ fn load_wallet_files(
         for (payment_hash, channel_id) in persisted.pending_outbound {
             pending_outbound.insert(parse_hex_hash(&payment_hash)?, parse_hex_hash(&channel_id)?);
         }
-        for channel_id in persisted.local_initiated_close {
-            local_initiated_close.insert(parse_hex_hash(&channel_id)?);
+        for (channel_id, fee_rate) in persisted.local_initiated_close {
+            local_initiated_close.insert(parse_hex_hash(&channel_id)?, fee_rate);
         }
         HostedSessionState {
             tenant_token: persisted.tenant_token,
@@ -990,22 +1144,50 @@ impl WalletHost {
                         }
                         WalletCommand::SettleInvoice { payment_hash, preimage, reply } => {
                             let res = async {
+                                let verifier = SimChainVerifier {
+                                    chain: self.chain.clone(),
+                                };
+                                let now_ms = fnn::now_timestamp_as_millis_u64();
+                                let channels = sorted_bindings(session.state());
                                 let mut authorized = false;
-                                for channel_id in sorted_bindings(session.state()) {
+                                let mut last_err: Option<String> = None;
+                                for channel_id in &channels {
                                     let signer = session
-                                        .channel_signer(channel_id)
+                                        .channel_signer(*channel_id)
                                         .await
                                         .map_err(|err| anyhow!("channel_signer for settle: {err}"))?;
-                                    match signer.authorize_fulfillment(payment_hash, preimage).await {
-                                        Ok(()) => {
+                                    match signer
+                                        .authorize_preimage_release(
+                                            payment_hash,
+                                            preimage,
+                                            now_ms,
+                                            &verifier,
+                                        )
+                                        .await
+                                    {
+                                        Ok(_) => {
                                             authorized = true;
                                         }
-                                        Err(err) if err.to_string().contains("unknown payment") => continue,
-                                        Err(err) => return Err(anyhow!("SDK authorize_fulfillment: {err}")),
+                                        Err(err) => {
+                                            let msg = err.to_string();
+                                            if msg.contains("unknown invoice")
+                                                || msg.contains(
+                                                    "invoice is not protected by latest recoverable commitment",
+                                                )
+                                            {
+                                                last_err = Some(msg);
+                                                continue;
+                                            }
+                                            return Err(anyhow!(
+                                                "SDK authorize_preimage_release({channel_id}): {err}"
+                                            ));
+                                        }
                                     }
                                 }
                                 if !authorized {
-                                    bail!("no bound channel has invoice authorization for {payment_hash}");
+                                    bail!(
+                                        "no bound channel authorized preimage release for {payment_hash} (last_err={last_err:?})"
+                                    );
                                 }
                                 persist_wallet_files(
                                     &store,
@@ -1139,7 +1321,7 @@ impl WalletHost {
                         }
                         WalletCommand::CooperativeClose { channel_id, fee_rate, reply } => {
                             let res = async {
-                                local_initiated_close.insert(channel_id);
+                                local_initiated_close.insert(channel_id, fee_rate);
                                 persist_wallet_files(
                                     &store,
                                     &store_file,
@@ -1221,6 +1403,55 @@ impl WalletHost {
                             rpc.control.flush_events(&self.trace);
                             let _ = reply.send(res);
                         }
+                        WalletCommand::ReplayLastWatchtowerSignature { conflicting, reply } => {
+                            let res = async {
+                                let mut params = self.wallets.borrow()[self.index]
+                                    .last_watchtower_sig
+                                    .clone()
+                                    .context("no previous watchtower signature to replay")?;
+                                if conflicting {
+                                    if let Some(witness) =
+                                        params.signed_transaction.witnesses.first_mut()
+                                    {
+                                        let mut bytes = witness.as_bytes().to_vec();
+                                        if let Some(first) = bytes.first_mut() {
+                                            *first ^= 0xff;
+                                        } else {
+                                            bytes.push(0xff);
+                                        }
+                                        *witness = ckb_jsonrpc_types::JsonBytes::from_vec(bytes);
+                                    }
+                                }
+                                let token = session.tenant_token().context("wallet not registered")?.to_owned();
+                                match rpc
+                                    .call::<SubmitWatchtowerSignatureResult>(
+                                        Some(&token),
+                                        "submit_watchtower_signature",
+                                        json!([params]),
+                                    )
+                                    .await
+                                {
+                                    Ok(result) => Ok(format!("{result:?}")),
+                                    Err(err) => Ok(err.to_string()),
+                                }
+                            }.await;
+                            rpc.control.flush_events(&self.trace);
+                            let _ = reply.send(res);
+                        }
+                        WalletCommand::RefreshToken { reply } => {
+                            let res = self.register_tenant(
+                                &mut session,
+                                &store,
+                                &store_file,
+                                &pending_outbound,
+                                &local_initiated_close,
+                                &session_file,
+                                &rpc,
+                                true,
+                            ).await;
+                            rpc.control.flush_events(&self.trace);
+                            let _ = reply.send(res);
+                        }
                         WalletCommand::CreateWatchPreimage { payment_hash, preimage, reply } => {
                             let res = async {
                                 let token = session.tenant_token().context("wallet not registered")?.to_owned();
@@ -1244,6 +1475,28 @@ impl WalletHost {
                         }
                         WalletCommand::RpcFlood { spec, reply } => {
                             let res = self.run_rpc_flood(&session, spec).await;
+                            let _ = reply.send(res);
+                        }
+                        WalletCommand::AdminRpc {
+                            method,
+                            params,
+                            reply,
+                        } => {
+                            let res = async {
+                                let admin_token = self.admin_token()?;
+                                rpc.call::<Value>(Some(&admin_token), method, params).await
+                            }
+                            .await;
+                            rpc.control.flush_events(&self.trace);
+                            let _ = reply.send(res);
+                        }
+                        WalletCommand::RawRpc {
+                            bearer_token,
+                            raw_payload,
+                            reply,
+                        } => {
+                            let res = rpc.send_once(bearer_token.as_deref(), &raw_payload).await;
+                            rpc.control.flush_events(&self.trace);
                             let _ = reply.send(res);
                         }
                     }
@@ -1286,6 +1539,12 @@ impl WalletHost {
             .context("LSP host is offline")
     }
 
+    fn wallet_now_ms(&self) -> u64 {
+        let base = fnn::now_timestamp_as_millis_u64();
+        let skew = self.wallets.borrow()[self.index].clock_skew_ms.get();
+        add_signed_u64(base, skew)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn register_tenant(
         &self,
@@ -1293,7 +1552,7 @@ impl WalletHost {
         store: &MemoryStore,
         store_file: &Path,
         pending_outbound: &BTreeMap<Hash256, Hash256>,
-        local_initiated_close: &BTreeSet<Hash256>,
+        local_initiated_close: &BTreeMap<Hash256, u64>,
         session_file: &Path,
         rpc: &LspRpcClient,
         force: bool,
@@ -1304,7 +1563,7 @@ impl WalletHost {
         let mut request_id_bytes = [0u8; 32];
         simulation::fill_random(&mut request_id_bytes);
         let request_id = Hash256::from(request_id_bytes);
-        let signed_at = fnn::now_timestamp_as_millis_u64();
+        let signed_at = self.wallet_now_ms();
         let params = session
             .begin_registration(self.lsp_pubkey, request_id, signed_at)
             .map_err(|err| anyhow!("begin registration: {err}"))?;
@@ -1354,7 +1613,7 @@ impl WalletHost {
         store: &MemoryStore,
         store_file: &Path,
         pending_outbound: &mut BTreeMap<Hash256, Hash256>,
-        local_initiated_close: &mut BTreeSet<Hash256>,
+        local_initiated_close: &mut BTreeMap<Hash256, u64>,
         session_file: &Path,
         rpc: &LspRpcClient,
         wallet_lock: &Script,
@@ -1418,6 +1677,8 @@ impl WalletHost {
         let arm_opening_tamper =
             sdk_policy.borrow().lsp_tamper == Some(LspTamperKind::OpeningFundingOutputTamper);
         let adapter = SimOpeningAdapter {
+            chain: &self.chain,
+            wallet_lock,
             rpc,
             session_file,
             store,
@@ -1511,10 +1772,10 @@ impl WalletHost {
             .context("wallet not registered")?
             .to_owned();
         let unsigned_tx: Transaction = result.unsigned_funding_tx.into();
-        let no_sdk_fault = Cell::new(None);
+        let sdk_fault = self.wallets.borrow()[self.index].sdk_fault.clone();
         let sdk_policy = self.wallets.borrow()[self.index].sdk_policy.clone();
         for _ in 0..400 {
-            let _ = self
+            if let Ok(true) = self
                 .poll_channel(
                     session,
                     store,
@@ -1525,10 +1786,13 @@ impl WalletHost {
                     rpc,
                     &token,
                     channel_id,
-                    &no_sdk_fault,
+                    &sdk_fault,
                     &sdk_policy,
                 )
-                .await;
+                .await
+            {
+                bail!("simulated SDK signer crash during channel opening {channel_id}");
+            }
             let signer = session
                 .channel_signer(channel_id)
                 .await
@@ -1615,7 +1879,7 @@ impl WalletHost {
         store: &MemoryStore,
         store_file: &Path,
         pending_outbound: &mut BTreeMap<Hash256, Hash256>,
-        local_initiated_close: &mut BTreeSet<Hash256>,
+        local_initiated_close: &mut BTreeMap<Hash256, u64>,
         session_file: &Path,
         rpc: &LspRpcClient,
         wallet_lock: &Script,
@@ -1647,7 +1911,7 @@ impl WalletHost {
         store: &MemoryStore,
         store_file: &Path,
         pending_outbound: &mut BTreeMap<Hash256, Hash256>,
-        local_initiated_close: &mut BTreeSet<Hash256>,
+        local_initiated_close: &mut BTreeMap<Hash256, u64>,
         session_file: &Path,
         rpc: &LspRpcClient,
         wallet_lock: &Script,
@@ -1657,6 +1921,36 @@ impl WalletHost {
         let Some(mut token) = session.tenant_token().map(str::to_owned) else {
             return Ok(false);
         };
+        let skip_proactive = self.wallets.borrow()[self.index]
+            .skip_proactive_token_refresh
+            .get();
+        if !skip_proactive && session.is_token_near_expiry(self.wallet_now_ms(), 5_000) {
+            record(
+                &self.trace,
+                format_args!(
+                    "{} proactively refreshing near-expiry token via lsp_register_tenant",
+                    WALLET_HOSTS[self.index]
+                ),
+            );
+            if self
+                .register_tenant(
+                    session,
+                    store,
+                    store_file,
+                    pending_outbound,
+                    local_initiated_close,
+                    session_file,
+                    rpc,
+                    true,
+                )
+                .await
+                .is_ok()
+            {
+                if let Some(fresh) = session.tenant_token() {
+                    token = fresh.to_owned();
+                }
+            }
+        }
         let channels = sorted_bindings(session.state());
         for channel_id in channels {
             match self
@@ -1716,7 +2010,7 @@ impl WalletHost {
                     }
                 }
             }
-            if let Err(err) = self
+            match self
                 .poll_watchtower(
                     session,
                     store,
@@ -1728,46 +2022,54 @@ impl WalletHost {
                     &token,
                     channel_id,
                     wallet_lock,
+                    sdk_fault,
                     sdk_policy,
                 )
                 .await
             {
-                if err.to_string().contains("ORACLE VIOLATION") {
-                    return Err(err);
-                }
-                if is_auth_rejection(&err) {
-                    record(
-                        &self.trace,
-                        format_args!(
-                            "{} watchtower token rejected, refreshing via lsp_register_tenant",
-                            WALLET_HOSTS[self.index]
-                        ),
-                    );
-                    let _ = self
-                        .register_tenant(
-                            session,
-                            store,
-                            store_file,
-                            pending_outbound,
-                            local_initiated_close,
-                            session_file,
-                            rpc,
-                            true,
-                        )
-                        .await;
-                    continue;
-                }
-                let msg = err.to_string();
-                if !msg.contains("timeout")
-                    && !msg.contains("simulated dropped")
-                    && !msg.contains("Connection refused")
-                    && !msg.contains("Broken pipe")
-                    && !msg.contains("reset by peer")
-                {
-                    record(
-                        &self.trace,
-                        format_args!("{} poll_watchtower error: {err}", WALLET_HOSTS[self.index]),
-                    );
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(err) => {
+                    if err.to_string().contains("ORACLE VIOLATION") {
+                        return Err(err);
+                    }
+                    if is_auth_rejection(&err) {
+                        record(
+                            &self.trace,
+                            format_args!(
+                                "{} watchtower token rejected, refreshing via lsp_register_tenant",
+                                WALLET_HOSTS[self.index]
+                            ),
+                        );
+                        let _ = self
+                            .register_tenant(
+                                session,
+                                store,
+                                store_file,
+                                pending_outbound,
+                                local_initiated_close,
+                                session_file,
+                                rpc,
+                                true,
+                            )
+                            .await;
+                        continue;
+                    }
+                    let msg = err.to_string();
+                    if !msg.contains("timeout")
+                        && !msg.contains("simulated dropped")
+                        && !msg.contains("Connection refused")
+                        && !msg.contains("Broken pipe")
+                        && !msg.contains("reset by peer")
+                    {
+                        record(
+                            &self.trace,
+                            format_args!(
+                                "{} poll_watchtower error: {err}",
+                                WALLET_HOSTS[self.index]
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -1781,7 +2083,7 @@ impl WalletHost {
         store: &MemoryStore,
         store_file: &Path,
         pending_outbound: &mut BTreeMap<Hash256, Hash256>,
-        local_initiated_close: &BTreeSet<Hash256>,
+        local_initiated_close: &BTreeMap<Hash256, u64>,
         session_file: &Path,
         rpc: &LspRpcClient,
         token: &str,
@@ -1924,7 +2226,20 @@ impl WalletHost {
                             .map(|o| Unpack::<u64>::unpack(&o.capacity()))
                             .sum();
                         if let Some(fee) = input_cap.checked_sub(output_cap) {
-                            let local_initiated = local_initiated_close.contains(&channel_id);
+                            let max_close_fee =
+                                match local_initiated_close.get(&channel_id).copied() {
+                                    Some(fee_rate) => fee_rate
+                                        .saturating_mul(2)
+                                        .max(DEFAULT_MIN_SHUTDOWN_FEE)
+                                        .max(MAX_REMOTE_CLOSE_FEE),
+                                    None => MAX_REMOTE_CLOSE_FEE,
+                                };
+                            if fee > max_close_fee {
+                                bail!(
+                                    "SDK close fee policy rejected proposed fee {fee} > max_close_fee {max_close_fee} on channel={channel_id}"
+                                );
+                            }
+                            let local_initiated = local_initiated_close.contains_key(&channel_id);
                             let terms = if local_initiated {
                                 CloseAuthorization {
                                     fee,
@@ -2038,14 +2353,22 @@ impl WalletHost {
         if matches!(
             outcome,
             ProcessOutcome::ReadyToSubmit(SubmitParams::Channel(_))
-        ) && sdk_fault.get() == Some(SdkSignerFault::SkipPersistAfterConfirmCrash)
-        {
-            sdk_fault.set(None);
+        ) && matches!(
+            sdk_fault.get(),
+            Some(
+                SdkSignerFault::SkipPersistAfterConfirmCrash
+                    | SdkSignerFault::CrashBetweenStoreAndSessionFile
+            )
+        ) {
+            let fault = sdk_fault.take().unwrap();
             self.wallets.borrow_mut()[self.index].sdk_faults_hit += 1;
+            if fault == SdkSignerFault::CrashBetweenStoreAndSessionFile {
+                persist_store_only(store, store_file)?;
+            }
             record(
                 &self.trace,
                 format_args!(
-                    "{} hit SdkSignerFault::SkipPersistAfterConfirmCrash channel={channel_id}",
+                    "{} hit SdkSignerFault::{fault:?} channel={channel_id}",
                     WALLET_HOSTS[self.index]
                 ),
             );
@@ -2129,14 +2452,23 @@ impl WalletHost {
                 Ok(false)
             }
             ProcessOutcome::NeedConfirmation(pending) => {
+                let confirm_now_ms = fnn::now_timestamp_as_millis_u64();
                 let SubmitParams::Channel(params) = session
-                    .confirm(pending, now_ms)
+                    .confirm(pending, confirm_now_ms)
                     .await
                     .map_err(|err| anyhow!("SDK confirm({channel_id}): {err}"))?
                 else {
                     bail!("expected channel submit params");
                 };
-                if let Some(fault) = sdk_fault.take() {
+                if matches!(
+                    sdk_fault.get(),
+                    Some(
+                        SdkSignerFault::SkipPersistAfterConfirmCrash
+                            | SdkSignerFault::CrashAfterPersistBeforeSubmit
+                            | SdkSignerFault::CrashBetweenStoreAndSessionFile
+                    )
+                ) {
+                    let fault = sdk_fault.take().unwrap();
                     self.wallets.borrow_mut()[self.index].sdk_faults_hit += 1;
                     match fault {
                         SdkSignerFault::SkipPersistAfterConfirmCrash => {
@@ -2144,6 +2476,17 @@ impl WalletHost {
                                 &self.trace,
                                 format_args!(
                                     "{} hit SdkSignerFault::SkipPersistAfterConfirmCrash channel={channel_id}",
+                                    WALLET_HOSTS[self.index]
+                                ),
+                            );
+                            return Ok(true);
+                        }
+                        SdkSignerFault::CrashBetweenStoreAndSessionFile => {
+                            persist_store_only(store, store_file)?;
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} hit SdkSignerFault::CrashBetweenStoreAndSessionFile channel={channel_id}",
                                     WALLET_HOSTS[self.index]
                                 ),
                             );
@@ -2199,6 +2542,13 @@ impl WalletHost {
                         wallets[self.index].channel_sigs_already_applied += 1;
                     }
                 }
+                record(
+                    &self.trace,
+                    format_args!(
+                        "{} submit_channel_signature channel={channel_id} -> {res:?}",
+                        WALLET_HOSTS[self.index]
+                    ),
+                );
                 Ok(false)
             }
             ProcessOutcome::Denied => bail!("SDK denied channel signing request"),
@@ -2215,14 +2565,15 @@ impl WalletHost {
         store: &MemoryStore,
         store_file: &Path,
         pending_outbound: &BTreeMap<Hash256, Hash256>,
-        local_initiated_close: &BTreeSet<Hash256>,
+        local_initiated_close: &BTreeMap<Hash256, u64>,
         session_file: &Path,
         rpc: &LspRpcClient,
         token: &str,
         channel_id: Hash256,
         wallet_lock: &Script,
+        sdk_fault: &Cell<Option<SdkSignerFault>>,
         sdk_policy: &RefCell<SdkAdversarialPolicy>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut result: GetWatchtowerSigningStatusResult = match rpc
             .call(
                 Some(token),
@@ -2234,14 +2585,14 @@ impl WalletHost {
             .await
         {
             Ok(result) => result,
-            Err(err) if err.to_string().contains("watched channel not found") => return Ok(()),
+            Err(err) if err.to_string().contains("watched channel not found") => return Ok(false),
             Err(err) => return Err(err),
         };
         match &result.status {
-            WatchtowerSigningStatus::NoSignatureRequired => return Ok(()),
+            WatchtowerSigningStatus::NoSignatureRequired => return Ok(false),
             WatchtowerSigningStatus::Backoff { .. } => {
                 self.wallets.borrow_mut()[self.index].watchtower_backoff_hits += 1;
-                return Ok(());
+                return Ok(false);
             }
             WatchtowerSigningStatus::ExternalFundingRequired { .. } => {}
         }
@@ -2258,17 +2609,17 @@ impl WalletHost {
                     WALLET_HOSTS[self.index]
                 ),
             );
-            return Ok(());
+            return Ok(false);
         }
         let WatchtowerSigningStatus::ExternalFundingRequired { content, .. } = &result.status
         else {
-            return Ok(());
+            return Ok(false);
         };
         let template_tx: Transaction = content.transaction.clone().into();
         let Some((mut funded_tx, fee)) =
             fund_external_funding_template(&template_tx, wallet_lock.clone(), WATCHTOWER_MAX_FEE)?
         else {
-            return Ok(());
+            return Ok(false);
         };
         let verifier = SimChainVerifier {
             chain: self.chain.clone(),
@@ -2393,11 +2744,35 @@ impl WalletHost {
                             WALLET_HOSTS[self.index]
                         ),
                     );
-                    return Ok(());
+                    return Ok(false);
                 }
                 return Err(anyhow!("SDK handle_watchtower_status_result: {err}"));
             }
         };
+        if matches!(outcome, ProcessOutcome::NeedConfirmation(_))
+            && sdk_fault.get() == Some(SdkSignerFault::DismissNextConfirmation)
+        {
+            sdk_fault.set(None);
+            let store_after = store.snapshot().map_err(|e| {
+                anyhow!("snapshot signer store after watchtower confirmation dismissal: {e}")
+            })?;
+            if store_after != store_before {
+                bail!(
+                    "ORACLE VIOLATION: SDK mutated persistent signer store before watchtower confirmation on channel={channel_id}"
+                );
+            }
+            let mut wallets = self.wallets.borrow_mut();
+            wallets[self.index].sdk_faults_hit += 1;
+            wallets[self.index].sdk_confirmations_dismissed += 1;
+            record(
+                &self.trace,
+                format_args!(
+                    "{} dismissed watchtower NeedConfirmation with zero store mutation channel={channel_id}",
+                    WALLET_HOSTS[self.index]
+                ),
+            );
+            return Ok(false);
+        }
         persist_wallet_files(
             store,
             store_file,
@@ -2409,13 +2784,68 @@ impl WalletHost {
         let params: SubmitWatchtowerSignatureParams = match outcome {
             ProcessOutcome::ReadyToSubmit(SubmitParams::Watchtower(params)) => params,
             ProcessOutcome::NeedConfirmation(pending) => {
+                let confirm_now_ms = self.wallet_now_ms();
                 let SubmitParams::Watchtower(params) = session
-                    .confirm_external_funding_onchain(pending, &verifier, now_ms)
+                    .confirm_external_funding_onchain(pending, &verifier, confirm_now_ms)
                     .await
                     .map_err(|err| anyhow!("SDK confirm_external_funding_onchain: {err}"))?
                 else {
                     bail!("expected watchtower submit params");
                 };
+                if matches!(
+                    sdk_fault.get(),
+                    Some(
+                        SdkSignerFault::SkipPersistAfterConfirmCrash
+                            | SdkSignerFault::CrashAfterPersistBeforeSubmit
+                            | SdkSignerFault::CrashBetweenStoreAndSessionFile
+                    )
+                ) {
+                    let fault = sdk_fault.take().unwrap();
+                    self.wallets.borrow_mut()[self.index].sdk_faults_hit += 1;
+                    match fault {
+                        SdkSignerFault::SkipPersistAfterConfirmCrash => {
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} hit watchtower SdkSignerFault::SkipPersistAfterConfirmCrash channel={channel_id}",
+                                    WALLET_HOSTS[self.index]
+                                ),
+                            );
+                            return Ok(true);
+                        }
+                        SdkSignerFault::CrashBetweenStoreAndSessionFile => {
+                            persist_store_only(store, store_file)?;
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} hit watchtower SdkSignerFault::CrashBetweenStoreAndSessionFile channel={channel_id}",
+                                    WALLET_HOSTS[self.index]
+                                ),
+                            );
+                            return Ok(true);
+                        }
+                        SdkSignerFault::CrashAfterPersistBeforeSubmit => {
+                            persist_wallet_files(
+                                store,
+                                store_file,
+                                session.state(),
+                                pending_outbound,
+                                local_initiated_close,
+                                session_file,
+                            )?;
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} hit watchtower SdkSignerFault::CrashAfterPersistBeforeSubmit channel={channel_id}",
+                                    WALLET_HOSTS[self.index]
+                                ),
+                            );
+                            return Ok(true);
+                        }
+                        SdkSignerFault::DismissNextConfirmation
+                        | SdkSignerFault::TamperNextCommitmentBalance => {}
+                    }
+                }
                 persist_wallet_files(
                     store,
                     store_file,
@@ -2426,13 +2856,14 @@ impl WalletHost {
                 )?;
                 params
             }
-            ProcessOutcome::Idle => return Ok(()),
+            ProcessOutcome::Idle => return Ok(false),
             other => bail!("unexpected watchtower signing outcome: {other:?}"),
         };
         let watchtower_delay = sdk_policy.borrow().watchtower_delay;
         if !watchtower_delay.is_zero() {
             tokio::time::sleep(watchtower_delay).await;
         }
+        self.wallets.borrow_mut()[self.index].last_watchtower_sig = Some(params.clone());
         let res: SubmitWatchtowerSignatureResult = rpc
             .call(Some(token), "submit_watchtower_signature", json!([params]))
             .await?;
@@ -2452,7 +2883,7 @@ impl WalletHost {
                 WALLET_HOSTS[self.index]
             ),
         );
-        Ok(())
+        Ok(false)
     }
 
     async fn run_rpc_flood(
@@ -2505,6 +2936,36 @@ impl WalletHost {
                 declared_len,
                 payload_len,
             },
+            RpcFloodKind::OversizedBody { body_len } => {
+                let pad = "a".repeat(body_len);
+                let payload = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "list_channels",
+                    "params": [{"padding": pad}],
+                })
+                .to_string();
+                FloodRequest::Envelope(serde_json::to_string(&WireRpcEnvelope {
+                    token: current_token,
+                    payload,
+                })?)
+            }
+            RpcFloodKind::OversizedBatch { count } => {
+                let batch: Vec<Value> = (0..count)
+                    .map(|idx| {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": idx + 1,
+                            "method": "list_channels",
+                            "params": [{"include_closed": true}],
+                        })
+                    })
+                    .collect();
+                FloodRequest::Envelope(serde_json::to_string(&WireRpcEnvelope {
+                    token: current_token,
+                    payload: serde_json::to_string(&batch)?,
+                })?)
+            }
             RpcFloodKind::ReplayedLastRegistration => {
                 let params = self.wallets.borrow()[self.index]
                     .last_registration

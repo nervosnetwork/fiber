@@ -20,7 +20,6 @@ pub use config::Config;
 pub mod tests;
 
 use fiber_types::Hash256;
-use rand::Rng;
 #[cfg(any(test, feature = "bench"))]
 pub use tests::*;
 
@@ -118,9 +117,8 @@ pub fn set_mocked_time(time: u64) {
 }
 
 pub fn gen_rand_sha256_hash() -> Hash256 {
-    let mut rng = rand::rng();
     let mut result = [0u8; 32];
-    rng.fill(&mut result[..]);
+    with_random(|rng| rng.fill_bytes(&mut result));
     result.into()
 }
 

@@ -443,7 +443,10 @@ pub mod duration_hex {
         D: Deserializer<'de>,
     {
         let hex_str = String::deserialize(deserializer)?;
-        let seconds = u64::from_str_radix(&hex_str[2..], 16).map_err(|err| {
+        let hex_digits = hex_str.strip_prefix("0x").ok_or_else(|| {
+            serde::de::Error::custom(format!("duration hex missing 0x prefix: {}", hex_str))
+        })?;
+        let seconds = u64::from_str_radix(hex_digits, 16).map_err(|err| {
             serde::de::Error::custom(format!(
                 "failed to parse duration hex {}: {:?}",
                 hex_str, err

@@ -20,8 +20,19 @@ pub use crate::lsp::BiscuitTokenIssuer;
 const DEFAULT_BISCUIT_AUTH_MAX_TIME: Duration = Duration::from_millis(10);
 
 fn authorizer_builder() -> AuthorizerBuilder {
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    let max_time = if crate::simulation::is_running() {
+        // Avoid host wall-clock preemption flakiness (while staying well within `Instant` range)
+        // and rely on deterministic `max_facts` / `max_iterations` limits in simulation.
+        Duration::from_secs(3_600)
+    } else {
+        DEFAULT_BISCUIT_AUTH_MAX_TIME
+    };
+    #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+    let max_time = DEFAULT_BISCUIT_AUTH_MAX_TIME;
+
     AuthorizerBuilder::new().set_limits(AuthorizerLimits {
-        max_time: DEFAULT_BISCUIT_AUTH_MAX_TIME,
+        max_time,
         ..Default::default()
     })
 }

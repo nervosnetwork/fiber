@@ -29,12 +29,12 @@ use crate::chain_fault::SimulatedChainAccess;
 use crate::lsp::{serve_lsp_rpc, LspHandle, LspHostConfig};
 use crate::lsp_runtime::start_lsp_runtime;
 use crate::sqlite_vfs::SimulatedDisk;
-use crate::tower::{self, Tower, TowerMode};
+use crate::tower::{Tower, TowerMode};
 
 const PORT: u16 = 7100;
 const RECONNECT_DELAY: Duration = Duration::from_millis(25);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
-const MAX_FRAME_SIZE: usize = 1 << 20;
+const MAX_FRAME_SIZE: usize = fnn::fiber::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE;
 const QUEUE_FRAMES: usize = 1;
 
 pub(crate) type Trace = Rc<RefCell<Vec<String>>>;
@@ -47,6 +47,7 @@ pub(crate) struct Slot {
     pub settlement_observer: Option<ActorRef<WatchtowerMessage>>,
     pub connected: BTreeSet<usize>,
     pub pending_channels: BTreeSet<Hash256>,
+    pub expired_pending_offers: BTreeSet<Hash256>,
     pub aborted_channels: BTreeSet<Hash256>,
     pub storage_failed: bool,
     pub broadcasts: Vec<BroadcastMessageWithTimestamp>,
@@ -71,6 +72,7 @@ pub(crate) enum TcpFault {
     Dial,
     Read,
     Write,
+    MidFrameEof,
 }
 
 #[derive(Clone, Copy)]
@@ -277,6 +279,9 @@ pub(crate) struct LinkControl {
     injected_queue: Rc<RefCell<VecDeque<InjectedWireAction>>>,
     injected_notify: watch::Sender<u64>,
     injected_sent: Rc<Cell<u64>>,
+    chunk_size: Rc<Cell<Option<usize>>>,
+    idle_timeout: watch::Sender<Option<Duration>>,
+    idle_disconnects: Rc<Cell<u64>>,
 }
 
 impl LinkControl {
@@ -380,6 +385,21 @@ impl LinkControl {
     #[allow(dead_code)]
     pub fn injected_sent(&self) -> u64 {
         self.injected_sent.get()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_chunk_size(&self, size: Option<usize>) {
+        self.chunk_size.set(size.filter(|&s| s > 0));
+    }
+
+    #[allow(dead_code)]
+    pub fn set_idle_timeout(&self, timeout: Option<Duration>) {
+        self.idle_timeout.send_replace(timeout);
+    }
+
+    #[allow(dead_code)]
+    pub fn idle_disconnects(&self) -> u64 {
+        self.idle_disconnects.get()
     }
 
     fn pop_wire_action(&self) -> Option<InjectedWireAction> {
@@ -533,6 +553,7 @@ pub(crate) struct Host {
     pub trace: Trace,
     pub watchtower: Option<Tower>,
     pub funding_timeout_seconds: Option<u64>,
+    pub store_channel_cache_capacity: Option<usize>,
     pub lsp: Option<LspHostConfig>,
 }
 
@@ -541,7 +562,8 @@ impl Host {
         let store = open_store_with_migration(
             &self.path,
             true,
-            fnn::fiber::config::DEFAULT_STORE_CHANNEL_CACHE_CAPACITY,
+            self.store_channel_cache_capacity
+                .unwrap_or(fnn::fiber::config::DEFAULT_STORE_CHANNEL_CACHE_CAPACITY),
             Box::new(|_| true),
             Box::new(|_| {}),
         )
@@ -620,20 +642,28 @@ impl Host {
         };
         let forward = match &self.watchtower {
             Some(tower) if tower.mode == TowerMode::BuiltIn => {
-                let (tower, store, chain, key) = (
+                let (tower, store, chain, key, signing_events) = (
                     tower.clone(),
                     store.clone(),
                     self.chain.clone(),
                     self.key.clone(),
+                    runtime.signing_events.clone(),
                 );
-                tasks.spawn_local(async move { tower.run(store, chain, key).await });
+                tasks
+                    .spawn_local(async move { tower.run(store, chain, key, signing_events).await });
                 None
             }
             Some(tower) => {
                 let (sender, receiver, pending) = tower.start_forward_queue();
                 let (observer, task) = self
                     .chain
-                    .start_watchtower(store.clone(), self.key.clone(), self.access.clone(), false)
+                    .start_watchtower(
+                        store.clone(),
+                        self.key.clone(),
+                        self.access.clone(),
+                        false,
+                        runtime.signing_events.clone(),
+                    )
                     .await?;
                 self.nodes.borrow_mut()[self.index].settlement_observer = Some(observer);
                 let tower = tower.clone();
@@ -653,7 +683,10 @@ impl Host {
             let actor = runtime.actor.clone();
             let features = features.clone();
             let peer = peer.clone();
-            tasks.spawn_local(async move { host.connection(&actor, features, peer).await });
+            let peer_policy = runtime.peer_policy.clone();
+            tasks.spawn_local(
+                async move { host.connection(&actor, features, peer, peer_policy).await },
+            );
         }
         loop {
             tokio::select! {
@@ -686,13 +719,31 @@ impl Host {
                     result.context("Fiber host child task failed")??;
                     bail!("{} Fiber host child task exited", NAMES[self.index]);
                 }
+                Some(disconnected_pubkey) = runtime.peer_disconnects.recv() => {
+                    if let Some(peer) = self.peers.iter().find(|p| p.key == disconnected_pubkey) {
+                        record(
+                            &self.trace,
+                            format_args!(
+                                "{} policy/overflow disconnecting {}",
+                                NAMES[self.index], NAMES[peer.index]
+                            ),
+                        );
+                        let _ = peer.control.reset.send(());
+                    }
+                }
                 Some(broadcast) = runtime.broadcasts.recv() => {
                     self.nodes.borrow_mut()[self.index].broadcasts.extend(broadcast);
                 }
                 notification = runtime.events.recv() => {
                     let event = notification.context("Fiber events closed")?;
                     if self.watchtower.is_some() {
-                        tower::persist_event(&event, &store);
+                        fnn::event_handler::forward_event_to_watchtower_store(
+                            &runtime.signing_events,
+                            event.clone(),
+                            &store,
+                            fnn::fiber_types::NodeId::local(),
+                            &Default::default(),
+                        );
                     }
                     if let Some((forward, pending)) = &forward {
                         pending.fetch_add(1, Ordering::Relaxed);
@@ -725,6 +776,20 @@ impl Host {
                                 }
                             }
                         }
+                        NetworkServiceEvent::ChannelAbandon(id) => {
+                            self.nodes.borrow_mut()[self.index]
+                                .pending_channels
+                                .remove(&id);
+                        }
+                        NetworkServiceEvent::PendingChannelOfferExpired(id) => {
+                            let mut nodes = self.nodes.borrow_mut();
+                            nodes[self.index].pending_channels.remove(&id);
+                            nodes[self.index].expired_pending_offers.insert(id);
+                            record(
+                                &self.trace,
+                                format_args!("{} pending offer expired {id}", NAMES[self.index]),
+                            );
+                        }
                         NetworkServiceEvent::ChannelFundingAborted(id) => {
                             self.nodes.borrow_mut()[self.index].aborted_channels.insert(id);
                             record(
@@ -745,6 +810,7 @@ impl Host {
         actor: &ActorRef<NetworkActorMessage>,
         features: FeatureVector,
         peer: Peer,
+        peer_policy: fnn::simulation::SimulatedPeerPolicy,
     ) -> Result<()> {
         let port = PORT + self.index.min(peer.index) as u16;
         let listener = if self.index > peer.index {
@@ -755,8 +821,24 @@ impl Host {
         let mut reset = peer.control.reset.subscribe();
         loop {
             let socket = if let Some(listener) = &listener {
-                listener.accept().await?.0
+                let socket = listener.accept().await?.0;
+                if peer_policy.is_banned(&peer.key) {
+                    record(
+                        &self.trace,
+                        format_args!(
+                            "{} rejected banned peer {}",
+                            NAMES[self.index], NAMES[peer.index]
+                        ),
+                    );
+                    drop(socket);
+                    continue;
+                }
+                socket
             } else {
+                if peer_policy.is_banned(&peer.key) {
+                    tokio::time::sleep(RECONNECT_DELAY).await;
+                    continue;
+                }
                 let dial = async {
                     peer.control.fail(TcpFault::Dial)?;
                     TcpStream::connect((NAMES[peer.index], port)).await
@@ -789,7 +871,7 @@ impl Host {
                 .map_err(|error| anyhow!(error.to_string()))?
                 .map_err(|error| anyhow!(error))
             };
-            let wire = self.wire(&peer, socket, actor, outgoing, reader_gate);
+            let wire = self.wire(&peer, socket, actor, outgoing, reader_gate, &peer_policy);
             let result = drive_connection(setup, wire, &mut reset, || {
                 self.nodes.borrow_mut()[self.index]
                     .connected
@@ -805,6 +887,7 @@ impl Host {
             if self.disk.hit().is_some() {
                 return std::future::pending().await;
             }
+            peer_policy.on_disconnected(&peer.key);
             if self.nodes.borrow_mut()[self.index]
                 .connected
                 .remove(&peer.index)
@@ -837,21 +920,62 @@ impl Host {
         actor: &ActorRef<NetworkActorMessage>,
         mut outgoing: mpsc::Receiver<FiberMessage>,
         reader_gate: oneshot::Receiver<()>,
+        peer_policy: &fnn::simulation::SimulatedPeerPolicy,
     ) -> Result<()> {
         let (mut reader, mut writer) = socket.into_split();
         let read = async {
             reader_gate.await?;
             let mut deferred = tokio::task::JoinSet::new();
+            let mut idle_rx = peer.control.idle_timeout.subscribe();
             loop {
-                let len = tokio::select! {
-                    biased;
-                    Some(result) = deferred.join_next(), if !deferred.is_empty() => {
-                        result.context("deferred peer frame task failed")??;
-                        continue;
+                let mut hdr = [0u8; 4];
+                let mut hdr_pos = 0usize;
+                let len = loop {
+                    if hdr_pos == 4 {
+                        break u32::from_be_bytes(hdr) as usize;
                     }
-                    len = reader.read_u32() => len? as usize,
+                    let timeout_opt = *idle_rx.borrow_and_update();
+                    let sleep = async {
+                        if let Some(d) = timeout_opt {
+                            tokio::time::sleep(d).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        Some(result) = deferred.join_next(), if !deferred.is_empty() => {
+                            result.context("deferred peer frame task failed")??;
+                            continue;
+                        }
+                        changed = idle_rx.changed() => {
+                            let _ = changed;
+                            continue;
+                        }
+                        () = sleep => {
+                            peer.control
+                                .idle_disconnects
+                                .set(peer.control.idle_disconnects.get() + 1);
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} idle keepalive timeout disconnecting {}",
+                                    NAMES[self.index], NAMES[peer.index]
+                                ),
+                            );
+                            return Ok(());
+                        }
+                        n = reader.read(&mut hdr[hdr_pos..]) => {
+                            let n = n?;
+                            if n == 0 {
+                                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed").into());
+                            }
+                            hdr_pos += n;
+                        }
+                    }
                 };
                 if len > MAX_FRAME_SIZE {
+                    peer_policy.record_invalid(&peer.key);
                     if peer.control.allow_malformed_disconnect.get() {
                         peer.control
                             .malformed_disconnects
@@ -873,6 +997,7 @@ impl Host {
                 let message = match FiberMessage::from_molecule_slice(&bytes) {
                     Ok(message) => message,
                     Err(error) => {
+                        peer_policy.record_invalid(&peer.key);
                         if peer.control.allow_malformed_disconnect.get() {
                             peer.control
                                 .malformed_disconnects
@@ -887,6 +1012,26 @@ impl Host {
                             return Ok(());
                         }
                         return Err(error.into());
+                    }
+                };
+                let permit = match peer_policy.admit(&peer.key, bytes.len() as u64) {
+                    fnn::simulation::SimulatedPeerAdmission::Admitted(permit) => permit,
+                    decision @ (fnn::simulation::SimulatedPeerAdmission::Disconnect
+                    | fnn::simulation::SimulatedPeerAdmission::Ban) => {
+                        peer.control
+                            .malformed_disconnects
+                            .set(peer.control.malformed_disconnects.get() + 1);
+                        record(
+                            &self.trace,
+                            format_args!(
+                                "{} policy {:?} disconnecting {} len={}",
+                                NAMES[self.index],
+                                decision,
+                                NAMES[peer.index],
+                                bytes.len()
+                            ),
+                        );
+                        return Ok(());
                     }
                 };
                 peer.control.capture_received_frame(&message);
@@ -940,7 +1085,9 @@ impl Host {
                         send(
                             &actor,
                             NetworkActorMessage::new_event(PublicNetworkEvent::FiberMessage(
-                                peer_key, message, None,
+                                peer_key,
+                                message,
+                                Some(permit),
                             )),
                         )
                     });
@@ -956,7 +1103,9 @@ impl Host {
                 send(
                     actor,
                     NetworkActorMessage::new_event(PublicNetworkEvent::FiberMessage(
-                        peer.key, message, None,
+                        peer.key,
+                        message,
+                        Some(permit),
                     )),
                 )?;
             }
@@ -1018,7 +1167,12 @@ impl Host {
                         result?;
                         continue;
                     }
-                    message = outgoing.recv() => message.context("Fiber outbox exited")?,
+                    message = outgoing.recv() => {
+                        let Some(message) = message else {
+                            return Ok(());
+                        };
+                        message
+                    }
                 };
                 if let Some(delay) = peer
                     .control
@@ -1053,8 +1207,30 @@ impl Host {
                     );
                 }
                 for _ in 0..copies {
-                    writer.write_u32(bytes.len() as u32).await?;
-                    writer.write_all(&bytes).await?;
+                    if *peer.control.fault.borrow() == Some(TcpFault::MidFrameEof) {
+                        peer.control.fault.take();
+                        peer.control.hits.borrow_mut().push(TcpFault::MidFrameEof);
+                        writer.write_u32(bytes.len() as u32).await?;
+                        let prefix = (bytes.len() / 2).max(1).min(bytes.len());
+                        writer.write_all(&bytes[..prefix]).await?;
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "simulated TCP MidFrameEof",
+                        )
+                        .into());
+                    }
+                    if let Some(chunk) = peer.control.chunk_size.get() {
+                        let mut framed = Vec::with_capacity(4 + bytes.len());
+                        framed.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                        framed.extend_from_slice(&bytes);
+                        for piece in framed.chunks(chunk) {
+                            writer.write_all(piece).await?;
+                            tokio::task::yield_now().await;
+                        }
+                    } else {
+                        writer.write_u32(bytes.len() as u32).await?;
+                        writer.write_all(&bytes).await?;
+                    }
                 }
             }
         };

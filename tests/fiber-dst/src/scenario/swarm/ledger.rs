@@ -37,6 +37,8 @@ struct InvoiceIntent {
 pub(super) struct Ledger<'a> {
     edges: &'a [Edge],
     balances: Vec<[u128; 2]>,
+    high_water: Vec<[(u64, u64, u64, u64); 2]>,
+    final_payment_statuses: BTreeMap<(usize, Hash256), PaymentStatus>,
     payments: BTreeMap<Hash256, InvoiceIntent>,
     tlcs: BTreeMap<TlcKey, Fulfillment>,
     consumed: BTreeSet<TlcKey>,
@@ -48,6 +50,8 @@ impl<'a> Ledger<'a> {
         Self {
             edges,
             balances: edges.iter().map(|edge| edge.before).collect(),
+            high_water: vec![[(0, 0, 0, 0); 2]; edges.len()],
+            final_payment_statuses: BTreeMap::new(),
             payments: BTreeMap::new(),
             tlcs: BTreeMap::new(),
             consumed: BTreeSet::new(),
@@ -115,6 +119,38 @@ impl<'a> Ledger<'a> {
                         balances[side],
                         capacity - balances[side]
                     );
+                    let cn = state.get_current_commitment_numbers();
+                    let next_off = state.tlc_state.offered_tlcs.next_tlc_id;
+                    let next_rec = state.tlc_state.received_tlcs.next_tlc_id;
+                    let hw = &mut self.high_water[index][side];
+                    ensure!(
+                        cn.local >= hw.0
+                            && cn.remote >= hw.1
+                            && next_off >= hw.2
+                            && next_rec >= hw.3,
+                        "monotonicity regression on channel {} node {}: prev={hw:?} now=({},{},{next_off},{next_rec})",
+                        edge.channel,
+                        NAMES[node],
+                        cn.local,
+                        cn.remote
+                    );
+                    *hw = (cn.local, cn.remote, next_off, next_rec);
+                }
+            }
+        }
+        // Monotonicity & RYW check for finalized payment statuses across crashes/restarts.
+        for &payment_hash in self.payments.keys() {
+            for (node, name) in NAMES.iter().enumerate().take(driver.runtime.peers.len()) {
+                if let Some(status) = driver.runtime.payment_status(node, payment_hash) {
+                    if let Some(&prev) = self.final_payment_statuses.get(&(node, payment_hash)) {
+                        ensure!(
+                            status == prev,
+                            "payment status regression on {name} payment {payment_hash}: final {prev:?} reverted to {status:?}"
+                        );
+                    } else if status.is_final() {
+                        self.final_payment_statuses
+                            .insert((node, payment_hash), status);
+                    }
                 }
             }
         }
@@ -281,6 +317,40 @@ impl<'a> Ledger<'a> {
                     edge.channel, settlement.payment
                 ));
             }
+        }
+        // Verify on-chain payout conservation across confirmed commitment and settlement spends.
+        if let Some(commit_tx) = driver.runtime.chain.confirmed_transaction(commitment) {
+            use ckb_types::prelude::Unpack;
+            let commit_outputs: u128 = commit_tx
+                .outputs()
+                .into_iter()
+                .map(|o| Unpack::<u64>::unpack(&o.capacity()) as u128)
+                .sum();
+            let mut terminal_outputs: u128 = 0;
+            for &tx_hash in &settlements {
+                if let Some(tx) = driver.runtime.chain.confirmed_transaction(tx_hash) {
+                    for (idx, output) in tx.outputs().into_iter().enumerate() {
+                        let op = ckb_types::packed::OutPoint::new(tx.hash(), idx as u32);
+                        if driver.runtime.chain.live_cell(&op).is_some() {
+                            terminal_outputs = terminal_outputs
+                                .saturating_add(Unpack::<u64>::unpack(&output.capacity()) as u128);
+                        }
+                    }
+                }
+            }
+            for (idx, output) in commit_tx.outputs().into_iter().enumerate() {
+                let op = ckb_types::packed::OutPoint::new(commit_tx.hash(), idx as u32);
+                if driver.runtime.chain.live_cell(&op).is_some() {
+                    terminal_outputs = terminal_outputs
+                        .saturating_add(Unpack::<u64>::unpack(&output.capacity()) as u128);
+                }
+            }
+            ensure!(
+                terminal_outputs > 0
+                    && terminal_outputs <= commit_outputs.saturating_add(100_000 * 100_000_000),
+                "Ledger::audit_close: on-chain payout conservation violated for channel {} commitment={commitment}: terminal_outputs={terminal_outputs} commit_outputs={commit_outputs}",
+                edge.channel
+            );
         }
         Ok(())
     }

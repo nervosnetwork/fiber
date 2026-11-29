@@ -5,28 +5,37 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::Duration;
 
 use crate::chain::SimulatedChain;
 use crate::chain_fault::SimulatedChainAccess;
+use crate::sqlite_vfs::SimulatedDisk;
 use anyhow::{bail, Context, Result};
+use biscuit_auth::{macros::biscuit, Algorithm, KeyPair, PrivateKey};
 use fnn::event_handler::forward_event_to_client;
 use fnn::fiber::{NetworkServiceEvent, Privkey};
-use fnn::fiber_types::NodeId;
-use fnn::rpc::watchtower::{RpcContext, WatchtowerRpcServer, WatchtowerRpcServerImpl};
+use fnn::rpc::biscuit::BiscuitAuth;
+use fnn::rpc::middleware::BiscuitAuthMiddleware;
+use fnn::rpc::watchtower::{WatchtowerRpcServer, WatchtowerRpcServerImpl};
+use fnn::signing::SigningEvents;
 use fnn::store::{open_store_with_migration, Store};
-use fnn::watchtower::{WatchtowerMessage, WatchtowerStore};
+use fnn::watchtower::WatchtowerMessage;
+use hyper::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use jsonrpsee::core::client::{BatchResponse, ClientT, Error as ClientError};
 use jsonrpsee::core::params::BatchRequestBuilder;
 use jsonrpsee::core::traits::ToRpcParams;
+use jsonrpsee::server::HttpBody;
+use jsonrpsee::ws_client::RpcServiceBuilder;
 use ractor::ActorRef;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
+use tower::Service;
 use turmoil::net::{TcpListener, TcpStream};
 
 use crate::host::{record, Trace, NAMES};
@@ -34,6 +43,20 @@ use crate::host::{record, Trace, NAMES};
 const RPC_PORT: u16 = 7200;
 const RPC_TIMEOUT: Duration = Duration::from_millis(150);
 const MAX_RPC_FRAME: usize = 1 << 20;
+
+#[derive(Serialize, Deserialize)]
+struct TowerWireEnvelope {
+    token: Option<String>,
+    payload: String,
+}
+
+fn tower_biscuit_root(owner: usize) -> Result<KeyPair> {
+    let mut seed = [0x57u8; 32];
+    seed[0] = owner as u8;
+    let privkey = PrivateKey::from_bytes(&seed, Algorithm::Ed25519)
+        .map_err(|err| anyhow::anyhow!("watchtower deterministic Biscuit key: {err}"))?;
+    Ok(KeyPair::from(&privkey))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TowerMode {
@@ -43,6 +66,91 @@ pub(crate) enum TowerMode {
 
 const EXTERNAL_HOSTS: [&str; 8] = ["W-A", "W-B", "W-C", "W-D", "W-E", "W-F", "W-G", "W-H"];
 
+/// Fault injected on external watchtower JSON-RPC transport calls.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) enum TowerRpcFault {
+    DropRequest {
+        method: Option<&'static str>,
+        once: bool,
+    },
+    DropResponseAfterCommit {
+        method: Option<&'static str>,
+        once: bool,
+    },
+    DelayRequest {
+        method: Option<&'static str>,
+        duration: Duration,
+        once: bool,
+    },
+    DuplicateRequest {
+        method: Option<&'static str>,
+        copies: usize,
+        once: bool,
+    },
+}
+
+impl TowerRpcFault {
+    fn matches(&self, method: &str) -> bool {
+        let filter = match self {
+            Self::DropRequest { method, .. }
+            | Self::DropResponseAfterCommit { method, .. }
+            | Self::DelayRequest { method, .. }
+            | Self::DuplicateRequest { method, .. } => *method,
+        };
+        filter.is_none_or(|expected| expected == method)
+    }
+
+    fn is_once(&self) -> bool {
+        match self {
+            Self::DropRequest { once, .. }
+            | Self::DropResponseAfterCommit { once, .. }
+            | Self::DelayRequest { once, .. }
+            | Self::DuplicateRequest { once, .. } => *once,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct TowerRpcControl {
+    fault: Arc<Mutex<Option<TowerRpcFault>>>,
+    hits: Arc<AtomicU64>,
+    duplicates_sent: Arc<AtomicU64>,
+    responses_dropped: Arc<AtomicU64>,
+}
+
+#[allow(dead_code)]
+impl TowerRpcControl {
+    pub fn set_fault(&self, fault: Option<TowerRpcFault>) {
+        *self.fault.lock().unwrap() = fault;
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    pub fn duplicates_sent(&self) -> u64 {
+        self.duplicates_sent.load(Ordering::Relaxed)
+    }
+
+    pub fn responses_dropped(&self) -> u64 {
+        self.responses_dropped.load(Ordering::Relaxed)
+    }
+
+    fn take_matching_fault(&self, method: &str) -> Option<TowerRpcFault> {
+        let mut slot = self.fault.lock().unwrap();
+        let fault = slot.as_ref()?.clone();
+        if !fault.matches(method) {
+            return None;
+        }
+        if fault.is_once() {
+            slot.take();
+        }
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(fault)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Tower {
     pub mode: TowerMode,
@@ -50,6 +158,7 @@ pub(crate) struct Tower {
     pub actor: Rc<RefCell<Option<ActorRef<WatchtowerMessage>>>>,
     pub store: Rc<RefCell<Option<Store>>>,
     pub access: SimulatedChainAccess,
+    pub rpc: TowerRpcControl,
     owner: usize,
     preimage_failures: Arc<AtomicU64>,
     pending_forwards: Rc<RefCell<Arc<AtomicUsize>>>,
@@ -68,6 +177,7 @@ impl Tower {
             actor: Default::default(),
             store: Default::default(),
             access: Default::default(),
+            rpc: TowerRpcControl::default(),
         }
     }
 
@@ -99,13 +209,25 @@ impl Tower {
         self.preimage_failures.load(Ordering::Relaxed)
     }
 
-    pub async fn run(&self, store: Store, chain: SimulatedChain, key: Privkey) -> Result<()> {
+    pub async fn run(
+        &self,
+        store: Store,
+        chain: SimulatedChain,
+        key: Privkey,
+        signing_events: SigningEvents,
+    ) -> Result<()> {
         self.store.replace(Some(store.clone()));
         let mut enabled = self.enabled.subscribe();
         loop {
             enabled.wait_for(|active| *active).await?;
             let (actor, mut task) = chain
-                .start_watchtower(store.clone(), key.clone(), self.access.clone(), true)
+                .start_watchtower(
+                    store.clone(),
+                    key.clone(),
+                    self.access.clone(),
+                    true,
+                    signing_events.clone(),
+                )
                 .await?;
             self.actor.replace(Some(actor.clone()));
             record(
@@ -135,6 +257,7 @@ impl Tower {
         path: PathBuf,
         chain: SimulatedChain,
         key: Privkey,
+        disk: SimulatedDisk,
     ) -> Result<()> {
         let store = open_store_with_migration(
             &path,
@@ -144,33 +267,110 @@ impl Tower {
             Box::new(|_| {}),
         )
         .map_err(|error| anyhow::anyhow!(error))?;
-        tokio::try_join!(self.run(store.clone(), chain, key), self.serve_rpc(store),)?;
+        let signing_events = SigningEvents::default();
+        let res = tokio::try_join!(
+            self.run(store.clone(), chain, key, signing_events.clone()),
+            self.serve_rpc(store, signing_events, disk.clone()),
+        );
+        if let Some(fault) = disk.hit() {
+            record(
+                &self.trace,
+                format_args!("{} SQLite fault {fault:?} stopped watchtower", self.name()),
+            );
+            return future::pending().await;
+        }
+        res?;
         Ok(())
     }
 
-    async fn serve_rpc(&self, store: Store) -> Result<()> {
-        let module = WatchtowerRpcServerImpl::new(store).into_rpc();
-        let context = json!(RpcContext {
-            node_id: NodeId::local().to_string(),
-            tenant_scoped: false,
-        });
+    async fn serve_rpc(
+        &self,
+        store: Store,
+        signing_events: SigningEvents,
+        disk: SimulatedDisk,
+    ) -> Result<()> {
+        let root = tower_biscuit_root(self.owner)?;
+        let auth = Arc::new(BiscuitAuth::from_pubkey(root.public().to_string())?);
+        let methods: jsonrpsee::Methods = WatchtowerRpcServerImpl::new(store)
+            .with_signing_events(signing_events)
+            .into_rpc()
+            .into();
+        let (stop_handle, _server_handle) = jsonrpsee::server::stop_channel();
         let listener = TcpListener::bind(("0.0.0.0", RPC_PORT)).await?;
         let mut requests = JoinSet::new();
         loop {
             tokio::select! {
                 result = listener.accept() => {
+                    if disk.hit().is_some() {
+                        drop(requests);
+                        return future::pending().await;
+                    }
                     let (mut socket, _) = result?;
-                    let module = module.clone();
-                    let context = context.clone();
+                    let methods = methods.clone();
+                    let auth = auth.clone();
+                    let stop_handle = stop_handle.clone();
+                    let disk = disk.clone();
                     requests.spawn_local(async move {
                         // Bound the lifetime of half-open requests and lost responses.
                         let _ = tokio::time::timeout(RPC_TIMEOUT, async {
-                            let mut request: Value = serde_json::from_str(&read_message(&mut socket).await?)?;
-                            // Mirror the context injection of the local RPC middleware.
-                            let params = request["params"].get(0).cloned().context("missing watchtower RPC params")?;
-                            request["params"] = json!([context, params]);
-                            let (response, _) = module.raw_json_request(&request.to_string(), 1).await?;
-                            write_message(&mut socket, response.get()).await?;
+                            let raw = read_message(&mut socket).await?;
+                            if disk.hit().is_some() {
+                                return Ok::<_, anyhow::Error>(());
+                            }
+                            let envelope: TowerWireEnvelope = serde_json::from_str(&raw)?;
+                            let mut req_builder = hyper::Request::builder()
+                                .method(hyper::Method::POST)
+                                .uri("/")
+                                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                            if let Some(token) = envelope.token.as_deref() {
+                                req_builder = req_builder.header(
+                                    AUTHORIZATION,
+                                    HeaderValue::from_str(&format!("Bearer {token}"))?,
+                                );
+                            }
+                            let req = req_builder.body(HttpBody::from(envelope.payload))?;
+                            let headers = req.headers().clone();
+                            let rpc_middleware =
+                                RpcServiceBuilder::new().layer_fn(move |service| {
+                                    BiscuitAuthMiddleware {
+                                        headers: headers.clone(),
+                                        inner: service,
+                                        auth: auth.clone(),
+                                        enable_auth: true,
+                                    }
+                                });
+                            let server_config = jsonrpsee::server::ServerConfig::builder()
+                                .max_subscriptions_per_connection(32)
+                                .set_message_buffer_capacity(64)
+                                .set_batch_request_config(
+                                    jsonrpsee::server::BatchRequestConfig::Limit(32),
+                                )
+                                .build();
+                            let mut svc = jsonrpsee::server::Server::builder()
+                                .set_config(server_config)
+                                .to_service_builder()
+                                .set_rpc_middleware(rpc_middleware)
+                                .build(methods, stop_handle);
+                            let response = svc
+                                .call(req)
+                                .await
+                                .map_err(|err| anyhow::anyhow!("watchtower RPC service error: {err}"))?;
+                            let mut body = response.into_body();
+                            let mut bytes = Vec::new();
+                            while let Some(frame) = std::future::poll_fn(|cx| {
+                                hyper::body::Body::poll_frame(std::pin::Pin::new(&mut body), cx)
+                            })
+                            .await
+                            {
+                                let frame = frame.map_err(|err| {
+                                    anyhow::anyhow!("read watchtower RPC response body: {err}")
+                                })?;
+                                if let Ok(data) = frame.into_data() {
+                                    bytes.extend_from_slice(&data);
+                                }
+                            }
+                            let response_text = String::from_utf8(bytes)?;
+                            write_message(&mut socket, &response_text).await?;
                             Ok::<_, anyhow::Error>(())
                         }).await;
                     });
@@ -185,9 +385,22 @@ impl Tower {
         mut events: mpsc::UnboundedReceiver<NetworkServiceEvent>,
         pending: Arc<AtomicUsize>,
     ) -> Result<()> {
+        let root = tower_biscuit_root(self.owner)?;
+        let builder = biscuit!(
+            r#"
+                read("watchtower");
+                write("watchtower");
+            "#
+        );
+        let token = fnn::simulation::build_biscuit(builder, &root)
+            .map_err(|err| anyhow::anyhow!("build watchtower biscuit: {err}"))?
+            .to_base64()
+            .map_err(|err| anyhow::anyhow!("encode watchtower biscuit: {err}"))?;
         let client = TowerClient {
             destination: self.name(),
+            bearer_token: token,
             preimage_failures: self.preimage_failures.clone(),
+            rpc: self.rpc.clone(),
         };
         while let Some(event) = events.recv().await {
             let result = forward_event_to_client(event, &client).await;
@@ -206,53 +419,26 @@ impl Tower {
     }
 }
 
-/// Persist the same watcher events delivered to a built-in Watchtower.
-pub(crate) fn persist_event(event: &NetworkServiceEvent, store: &Store) {
-    let node = NodeId::local();
-    match event {
-        NetworkServiceEvent::RemoteTxComplete(_, channel, udt, keys, settlement, features) => {
-            store.insert_watch_channel(
-                node,
-                *channel,
-                udt.clone(),
-                keys.clone(),
-                settlement.clone(),
-                *features,
-            );
-        }
-        NetworkServiceEvent::ChannelClosed(_, channel, _)
-        | NetworkServiceEvent::ChannelAbandon(channel)
-        | NetworkServiceEvent::ChannelFundingAborted(channel) => {
-            store.remove_watch_channel(node, *channel);
-        }
-        NetworkServiceEvent::RevokeAndAckReceived(_, channel, revocation, settlement) => {
-            store.update_revocation(node, *channel, revocation.clone(), settlement.clone());
-        }
-        NetworkServiceEvent::LocalCommitmentSigned(channel, number, settlement) => {
-            let _ =
-                store.update_pending_remote_settlement(node, *channel, *number, settlement.clone());
-        }
-        NetworkServiceEvent::RemoteCommitmentSigned(_, channel, _, settlement) => {
-            store.update_local_settlement(node, *channel, settlement.clone());
-        }
-        NetworkServiceEvent::PreimageCreated(payment, preimage)
-            if fnn::fiber_types::HashAlgorithm::supported_algorithms()
-                .iter()
-                .any(|algorithm| *payment == algorithm.hash(*preimage).into()) =>
-        {
-            store.insert_watch_preimage(node, *payment, *preimage);
-        }
-        NetworkServiceEvent::PreimageRemoved(payment) => {
-            store.remove_watch_preimage(node, *payment);
-        }
-        _ => {}
-    }
-}
-
 /// Carry Fiber's existing JSON-RPC methods over a length-prefixed Turmoil TCP stream.
 struct TowerClient {
     destination: &'static str,
+    bearer_token: String,
     preimage_failures: Arc<AtomicU64>,
+    rpc: TowerRpcControl,
+}
+
+impl TowerClient {
+    async fn send_once(&self, envelope: &str) -> Result<String, ClientError> {
+        let result = tokio::time::timeout(RPC_TIMEOUT, async {
+            let mut socket = TcpStream::connect((self.destination, RPC_PORT)).await?;
+            write_message(&mut socket, envelope).await?;
+            read_message(&mut socket).await
+        })
+        .await;
+        result
+            .map_err(|_| ClientError::RequestTimeout)
+            .and_then(|result| result.map_err(|error| ClientError::Transport(Box::new(error))))
+    }
 }
 
 impl ClientT for TowerClient {
@@ -268,15 +454,35 @@ impl ClientT for TowerClient {
             "params": params.to_rpc_params()?,
         })
         .to_string();
-        let result = tokio::time::timeout(RPC_TIMEOUT, async {
-            let mut socket = TcpStream::connect((self.destination, RPC_PORT)).await?;
-            write_message(&mut socket, &payload).await?;
-            read_message(&mut socket).await
-        })
-        .await;
-        let response = result
-            .map_err(|_| ClientError::RequestTimeout)
-            .and_then(|result| result.map_err(|error| ClientError::Transport(Box::new(error))));
+        let envelope = serde_json::to_string(&TowerWireEnvelope {
+            token: Some(self.bearer_token.clone()),
+            payload,
+        })?;
+        let fault = self.rpc.take_matching_fault(method);
+        let response = match fault {
+            Some(TowerRpcFault::DropRequest { .. }) => Err(ClientError::Custom(format!(
+                "simulated dropped watchtower RPC request {method}"
+            ))),
+            Some(TowerRpcFault::DelayRequest { duration, .. }) => {
+                tokio::time::sleep(duration).await;
+                self.send_once(&envelope).await
+            }
+            Some(TowerRpcFault::DropResponseAfterCommit { .. }) => {
+                let _ = self.send_once(&envelope).await?;
+                self.rpc.responses_dropped.fetch_add(1, Ordering::Relaxed);
+                Err(ClientError::RequestTimeout)
+            }
+            Some(TowerRpcFault::DuplicateRequest { copies, .. }) => {
+                let copies = copies.max(2);
+                let first = self.send_once(&envelope).await;
+                for _ in 1..copies {
+                    self.rpc.duplicates_sent.fetch_add(1, Ordering::Relaxed);
+                    let _ = self.send_once(&envelope).await;
+                }
+                first
+            }
+            None => self.send_once(&envelope).await,
+        };
         if response.is_err() && method == "create_preimage" {
             self.preimage_failures.fetch_add(1, Ordering::Relaxed);
         }

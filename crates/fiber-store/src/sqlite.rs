@@ -144,16 +144,26 @@ impl StorageBackend for Store {
 
     fn put<K: AsRef<[u8]>, V: AsRef<[u8]>>(&self, key: K, value: V) {
         let conn = self.conn.lock().expect("lock poisoned");
+        let key_bytes = key.as_ref();
+        #[cfg(feature = "simulation")]
+        let _batch_scope = self.batch_faults.as_ref().and_then(|faults| {
+            faults.enter_batch(&|prefix| key_bytes.starts_with(prefix), &|_| false)
+        });
         conn.execute(
             "INSERT OR REPLACE INTO kv_store (key, value) VALUES (?1, ?2)",
-            rusqlite::params![key.as_ref(), value.as_ref()],
+            rusqlite::params![key_bytes, value.as_ref()],
         )
         .expect("put should be ok");
     }
 
     fn delete<K: AsRef<[u8]>>(&self, key: K) {
         let conn = self.conn.lock().expect("lock poisoned");
-        conn.execute("DELETE FROM kv_store WHERE key = ?1", [key.as_ref()])
+        let key_bytes = key.as_ref();
+        #[cfg(feature = "simulation")]
+        let _batch_scope = self.batch_faults.as_ref().and_then(|faults| {
+            faults.enter_batch(&|_| false, &|prefix| key_bytes.starts_with(prefix))
+        });
+        conn.execute("DELETE FROM kv_store WHERE key = ?1", [key_bytes])
             .expect("delete should be ok");
     }
 
@@ -270,10 +280,7 @@ impl Store {
         }
 
         if target_file.exists() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("Duration since unix epoch")
-                .as_millis() as u64;
+            let now = fiber_types::now_timestamp_as_millis_u64();
             // Prevent accidental deletion of the current database
             let backup_name = format!("data.sqlite.bak.{}", now);
             let safety_bak_path = db_path.join(backup_name);

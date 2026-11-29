@@ -193,10 +193,7 @@ impl Store {
         }
 
         // Create a safety backup path for the current database
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("Duration since unix epoch")
-            .as_millis() as u64;
+        let now = fiber_types::now_timestamp_as_millis_u64();
         let backup_path = db_path.with_extension(format!("bak.{}", now));
 
         info!("Starting physical database restoration.");

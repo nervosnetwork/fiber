@@ -1,6 +1,9 @@
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use ckb_types::core::EpochNumberWithFraction;
-use fiber_json_types::ListChannelsParams;
+use fiber_json_types::{
+    ListChannelsParams, ListLspTenantsResult, LspPaymentDelivery as JsonLspPaymentDelivery,
+    LspServiceStatus, LspTenantRuntimeStatus, LspTenantStatus, RevokeLspTenantTokensResult,
+};
 use fnn::fiber::channel::{
     DEFAULT_COMMITMENT_FEE_RATE, DEFAULT_FEE_RATE, MAX_TLC_NUMBER_IN_FLIGHT,
     MIN_COMMITMENT_DELAY_EPOCHS,
@@ -17,14 +20,10 @@ use fnn::fiber_types::{
     Privkey, UdtCfgInfos,
 };
 use fnn::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
-use fnn::lsp::{
-    LspPaymentDelivery, LspPaymentDeliveryStatus, LspPaymentDeliveryStore, LspServiceMessage,
-    TenantId, TenantRuntimeStatus,
-};
+use fnn::lsp::{LspPaymentDelivery, LspPaymentDeliveryStatus, LspPaymentDeliveryStore, TenantId};
 use fnn::store::NodeNamespace;
 use secp256k1::SECP256K1;
 use serde_json::json;
-use tokio::sync::oneshot;
 
 use crate::host::{FrameKindFilter, FrameMatcher, InjectedWireAction, NAMES};
 use crate::lsp::{RpcFloodKind, RpcFloodReport, RpcFloodSpec, WalletCommand, WALLET_HOSTS};
@@ -35,13 +34,16 @@ use super::funding::OpeningFault;
 use super::{receive, Driver, FUNDING_AMOUNT};
 
 const TENANT_FUNDING_AMOUNT: u128 = 50_000 * 100_000_000;
-const P2P_OVERSIZED_FRAME_LEN: u32 = (1 << 20) + 128;
-const LSP_OVERSIZED_RPC_LEN: u32 = (2 << 20) + 256;
+const P2P_OVERSIZED_FRAME_LEN: u32 =
+    (fnn::fiber::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE as u32) + 128;
+const LSP_OVERSIZED_BODY_LEN: usize = (10 * 1024 * 1024) + 1024;
+const LSP_OVERSIZED_BATCH_COUNT: usize = 33;
 const SIBLING_PAYMENT_STEP_BOUND: u64 = 1_500;
 const OPEN_CHANNEL_FLOOD_COUNT: usize = 25;
 const OPEN_CHANNEL_PER_PEER_CAP: usize = 20;
 const GOSSIP_BURST_COUNT: usize = 64;
 const BUFFER_FLOOD_INVOICES: usize = 8;
+const PEER_BAN_DURATION_MS: u64 = 10 * 60 * 1000;
 
 impl Driver {
     /// Exercise P2P frame/DoS floods (oversized/malformed raw frames, duplicate & invalid
@@ -272,6 +274,49 @@ impl Driver {
         tracked_payments.push((Endpoint::Public(1), probe2));
         audited_payments.push((Endpoint::Public(1), Endpoint::Public(2), probe2));
 
+        // Attack 2b: Unknown-channel frame burst triggering production PeerMessagePolicy ban
+        // (`PEER_MESSAGE_VIOLATION_BAN_THRESHOLD = 20`), real disconnect + ban rejection,
+        // and clean recovery after virtual clock advances past `ban_duration_ms`.
+        let mut unknown_ch_actions = Vec::with_capacity(24);
+        for i in 0..24u64 {
+            let mut cid_bytes = [0u8; 32];
+            cid_bytes[0] = 0xee;
+            cid_bytes[1..9].copy_from_slice(&i.to_le_bytes());
+            let forged_cs: CommitmentSignedV2 = serde_json::from_value(json!({
+                "channel_id": Hash256::from(cid_bytes),
+                "commitment_number": 1u64,
+                "funding_tx_partial_signature": sig_bytes,
+                "funding_nonce": nonce_json.clone(),
+                "revocation_nonce": nonce_json.clone(),
+            }))?;
+            unknown_ch_actions.push(InjectedWireAction::SendFrame(
+                FiberMessage::commitment_signed_v2(forged_cs),
+            ));
+        }
+        let ban_flood = Fault::FloodWire {
+            from: 0,
+            to: 1,
+            actions: unknown_ch_actions,
+            allow_malformed_disconnect: true,
+        }
+        .inject(&mut self.runtime)?;
+        self.until(
+            "victim PeerMessagePolicy bans and disconnects attacker 0",
+            |s| Ok((!s.runtime.link(0, 1)).then_some(())),
+        )?;
+        ban_flood.heal(&mut self.runtime);
+        for _ in 0..10 {
+            self.step()?;
+            ensure!(
+                !self.runtime.link(0, 1),
+                "banned attacker 0 unexpectedly reconnected to victim 1 during ban window"
+            );
+        }
+        self.coverage.hit("dos_p2p_peer_message_policy_ban");
+        let unban_deadline = self.clock_ms().saturating_add(PEER_BAN_DURATION_MS + 1_000);
+        self.advance_clock_past(unban_deadline);
+        self.wait_online(0, 1, &ch_att)?;
+
         // Attack 3: OpenChannelV2 flood (25 distinct temp channels > per-peer cap of 20).
         let chain_hash = get_chain_hash();
         let commitment_delay_epoch =
@@ -431,12 +476,27 @@ impl Driver {
         })?;
         self.wait_tenant_channel_online(&tenant_1, ch_1)?;
 
-        // Confirm max_active_tenants=2 is actively enforced while SDK-2 stays cold.
-        let slot_limit_res = self
-            .dos_lsp_call_raw(|reply| LspServiceMessage::EnsureTenant(tenant_2.clone(), reply))?;
+        // Confirm max_active_tenants=2 is actively enforced via real admin JSON-RPC (`lsp_ensure_tenant`).
+        let slot_limit_res = self.dos_admin_rpc_raw(
+            "lsp_ensure_tenant",
+            json!([{"tenant_id": tenant_2.as_str()}]),
+        );
         ensure!(
             slot_limit_res.is_err(),
-            "max_active_tenants=2 unexpectedly allowed activating cold tenant SDK-2"
+            "max_active_tenants=2 unexpectedly allowed activating cold tenant SDK-2 via lsp_ensure_tenant"
+        );
+        let status: LspServiceStatus =
+            serde_json::from_value(self.dos_admin_rpc("lsp_get_status", json!([]))?)?;
+        ensure!(
+            status.active_tenants == 2 && status.registered_tenants == 3,
+            "unexpected lsp_get_status: {status:?}"
+        );
+        let list: ListLspTenantsResult =
+            serde_json::from_value(self.dos_admin_rpc("lsp_list_tenants", json!([]))?)?;
+        ensure!(
+            list.tenants.len() == 3,
+            "unexpected lsp_list_tenants count: {}",
+            list.tenants.len()
         );
 
         let res_before = self.runtime.sample_resources_exact()?;
@@ -444,7 +504,7 @@ impl Driver {
         let mut audited_payments: Vec<(Endpoint, Endpoint, Hash256)> = Vec::new();
         let mut tracked_deliveries: Vec<Hash256> = Vec::new();
 
-        // Attack 1: Malformed JSON + oversized RPC frame flood from SDK-0.
+        // Attack 1: Malformed JSON + real jsonrpsee oversized HTTP body (>10 MiB) + oversized batch (>32).
         let malformed_report: RpcFloodReport =
             self.wallet_call(0, |reply| WalletCommand::RpcFlood {
                 spec: RpcFloodSpec {
@@ -468,23 +528,41 @@ impl Driver {
         let oversized_report: RpcFloodReport =
             self.wallet_call(0, |reply| WalletCommand::RpcFlood {
                 spec: RpcFloodSpec {
-                    concurrency: 4,
-                    total_requests: 16,
-                    kind: RpcFloodKind::OversizedFrame {
-                        declared_len: LSP_OVERSIZED_RPC_LEN,
-                        payload_len: 128,
+                    concurrency: 2,
+                    total_requests: 4,
+                    kind: RpcFloodKind::OversizedBody {
+                        body_len: LSP_OVERSIZED_BODY_LEN,
                     },
                 },
                 reply,
             })?;
         ensure!(
-            oversized_report.sent == 16
+            oversized_report.sent == 4
                 && oversized_report.ok == 0
                 && (oversized_report.rpc_errors + oversized_report.transport_errors)
                     == oversized_report.sent,
-            "oversized RPC frame flood unexpected report: {oversized_report:?}"
+            "oversized RPC body flood unexpected report: {oversized_report:?}"
         );
         self.coverage.hit("dos_lsp_oversized_frame");
+
+        let batch_report: RpcFloodReport =
+            self.wallet_call(0, |reply| WalletCommand::RpcFlood {
+                spec: RpcFloodSpec {
+                    concurrency: 4,
+                    total_requests: 8,
+                    kind: RpcFloodKind::OversizedBatch {
+                        count: LSP_OVERSIZED_BATCH_COUNT,
+                    },
+                },
+                reply,
+            })?;
+        ensure!(
+            batch_report.sent == 8
+                && batch_report.ok == 0
+                && (batch_report.rpc_errors + batch_report.transport_errors) == batch_report.sent,
+            "oversized JSON-RPC batch flood unexpected report: {batch_report:?}"
+        );
+        self.coverage.hit("dos_lsp_oversized_batch");
 
         ensure!(
             self.runtime.node_available(lsp_node) && self.runtime.lsp_slot.borrow().is_some(),
@@ -510,10 +588,13 @@ impl Driver {
         // automatic post-storm token refresh once polling resumes.
         self.runtime.wallets.borrow()[0].signing_paused.set(true);
 
-        let new_epoch = self
-            .dos_lsp_call(|reply| LspServiceMessage::RevokeTenantTokens(tenant_0.clone(), reply))?;
+        let revoke: RevokeLspTenantTokensResult = serde_json::from_value(self.dos_admin_rpc(
+            "lsp_revoke_tenant_tokens",
+            json!([{"tenant_id": tenant_0.as_str()}]),
+        )?)?;
+        let new_epoch = revoke.token_epoch;
         self.runtime.note(format_args!(
-            "revoked {} Biscuit tokens -> epoch={new_epoch}",
+            "revoked {} Biscuit tokens via admin RPC -> epoch={new_epoch}",
             WALLET_HOSTS[0]
         ));
 
@@ -576,7 +657,380 @@ impl Driver {
         ));
         tracked_deliveries.push(p_sdk0_recovered);
 
-        // Attack 3: Offline deferred delivery buffer flood + honest tenant non-starvation.
+        // Attack 2b: Clock skew rejection, natural Biscuit TTL expiry (token_ttl_secs=60),
+        // backward NTP step, and proactive near-expiry token refresh.
+        self.wait_tenant_idle(&tenant_0)?;
+        self.runtime.wallets.borrow()[0].clock_skew_ms.set(60_000);
+        let ahead_err = self.wallet_call(0, |reply| WalletCommand::RefreshToken { reply });
+        ensure!(
+            ahead_err.is_err(),
+            "LSP unexpectedly accepted +60s future-skewed registration timestamp"
+        );
+        self.runtime.wallets.borrow()[0].clock_skew_ms.set(-600_000);
+        let behind_err = self.wallet_call(0, |reply| WalletCommand::RefreshToken { reply });
+        ensure!(
+            behind_err.is_err(),
+            "LSP unexpectedly accepted -10min past-skewed registration timestamp"
+        );
+        self.runtime.wallets.borrow()[0].clock_skew_ms.set(0);
+        self.coverage.hit("dos_lsp_clock_skew_rejected");
+
+        // Pause SDK-0 polling and disable proactive refresh to observe real server-side
+        // Biscuit TTL expiry rejection after advancing virtual clock past 60s.
+        self.runtime.wallets.borrow()[0].signing_paused.set(true);
+        self.runtime.wallets.borrow()[0]
+            .skip_proactive_token_refresh
+            .set(true);
+        let expiring_token = self
+            .wallet_call(0, |reply| WalletCommand::CurrentToken { reply })?
+            .context("SDK-0 missing current token before expiry test")?;
+        let refreshes_before_expiry = self.runtime.wallets.borrow()[0].token_refreshes;
+        self.advance_clock_by(65_000);
+        let expired_resp = self.wallet_call(0, |reply| WalletCommand::RawRpc {
+            bearer_token: Some(expiring_token.clone()),
+            raw_payload: json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "list_channels",
+                "params": [list_params],
+            })
+            .to_string(),
+            reply,
+        })?;
+        let expired_val: serde_json::Value = serde_json::from_str(&expired_resp)?;
+        ensure!(
+            expired_val.get("error").is_some(),
+            "ORACLE VIOLATION: expired Biscuit token was accepted after 65s (>60s TTL): {expired_resp}"
+        );
+        self.coverage.hit("dos_lsp_biscuit_ttl_expiry_rejected");
+
+        // Backward NTP step of 2s still leaves token expired (63s > 60s) and must not stall node/wallet.
+        self.step_clock_backward_by(2_000);
+        let expired_after_ntp = self.wallet_call(0, |reply| WalletCommand::RawRpc {
+            bearer_token: Some(expiring_token),
+            raw_payload: json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "list_channels",
+                "params": [list_params],
+            })
+            .to_string(),
+            reply,
+        })?;
+        let expired_after_ntp_val: serde_json::Value = serde_json::from_str(&expired_after_ntp)?;
+        ensure!(
+            expired_after_ntp_val.get("error").is_some(),
+            "expired Biscuit token accepted after 2s backward NTP step: {expired_after_ntp}"
+        );
+        self.runtime.wallets.borrow()[0].signing_paused.set(false);
+        self.until("SDK-0 recovers from naturally expired Biscuit token", |s| {
+            Ok(
+                (s.runtime.wallets.borrow()[0].token_refreshes > refreshes_before_expiry)
+                    .then_some(()),
+            )
+        })?;
+        // Now enable proactive near-expiry refresh and advance 56s (<5s remaining) to verify
+        // SDK proactively rotates credentials BEFORE expiry.
+        self.runtime.wallets.borrow()[0]
+            .skip_proactive_token_refresh
+            .set(false);
+        let refreshes_before_proactive = self.runtime.wallets.borrow()[0].token_refreshes;
+        self.advance_clock_by(56_000);
+        self.until(
+            "SDK-0 proactively refreshes near-expiry Biscuit token",
+            |s| {
+                Ok(
+                    (s.runtime.wallets.borrow()[0].token_refreshes > refreshes_before_proactive)
+                        .then_some(()),
+                )
+            },
+        )?;
+        self.coverage.hit("dos_lsp_proactive_token_refresh");
+        // Ensure SDK-1 also rotates its token cleanly after the 120s virtual clock advance.
+        let _ = self.wallet_call(1, |reply| WalletCommand::RefreshToken { reply })?;
+
+        // Attack 2c: Complete Auth Bypass Matrix (missing/forged bearer, tenant->admin allowlist,
+        // cross-tenant isolation, tenant local_settlement_key rejection, mixed batch, notification).
+        let sdk0_token = self
+            .wallet_call(0, |reply| WalletCommand::CurrentToken { reply })?
+            .context("SDK-0 missing refreshed token")?;
+        // 1. Missing bearer token.
+        let missing_auth: serde_json::Value =
+            serde_json::from_str(&self.wallet_call(0, |reply| {
+                WalletCommand::RawRpc {
+                    bearer_token: None,
+                    raw_payload: json!({
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "list_channels",
+                        "params": [list_params],
+                    })
+                    .to_string(),
+                    reply,
+                }
+            })?)?;
+        ensure!(
+            missing_auth.get("error").is_some(),
+            "missing bearer token was accepted: {missing_auth}"
+        );
+        // 2. Forged bearer token.
+        let forged_auth: serde_json::Value =
+            serde_json::from_str(&self.wallet_call(0, |reply| {
+                WalletCommand::RawRpc {
+                    bearer_token: Some("forged.not.a.valid.biscuit".to_owned()),
+                    raw_payload: json!({
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "list_channels",
+                        "params": [list_params],
+                    })
+                    .to_string(),
+                    reply,
+                }
+            })?)?;
+        ensure!(
+            forged_auth.get("error").is_some(),
+            "forged bearer token was accepted: {forged_auth}"
+        );
+        // 3. Tenant token invoking admin methods.
+        for admin_method in ["lsp_list_tenants", "lsp_evict_tenant"] {
+            let params = if admin_method == "lsp_evict_tenant" {
+                json!([{"tenant_id": tenant_1.as_str()}])
+            } else {
+                json!([])
+            };
+            let tenant_admin: serde_json::Value =
+                serde_json::from_str(&self.wallet_call(0, |reply| {
+                    WalletCommand::RawRpc {
+                        bearer_token: Some(sdk0_token.clone()),
+                        raw_payload: json!({
+                            "jsonrpc": "2.0",
+                            "id": 12,
+                            "method": admin_method,
+                            "params": params,
+                        })
+                        .to_string(),
+                        reply,
+                    }
+                })?)?;
+            ensure!(
+                tenant_admin.get("error").is_some(),
+                "tenant token unexpectedly authorized admin method {admin_method}: {tenant_admin}"
+            );
+        }
+        // 4. Cross-tenant isolation: SDK-0 querying SDK-1's channel/invoice.
+        let cross_ch: serde_json::Value = serde_json::from_str(&self.wallet_call(0, |reply| {
+            WalletCommand::RawRpc {
+                bearer_token: Some(sdk0_token.clone()),
+                raw_payload: json!({
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "get_channel_signing_status",
+                    "params": [{"channel_id": ch_1}],
+                })
+                .to_string(),
+                reply,
+            }
+        })?)?;
+        ensure!(
+            cross_ch.get("error").is_some(),
+            "SDK-0 token accessed SDK-1 channel signing status: {cross_ch}"
+        );
+        let cross_inv: serde_json::Value =
+            serde_json::from_str(&self.wallet_call(0, |reply| {
+                WalletCommand::RawRpc {
+                    bearer_token: Some(sdk0_token.clone()),
+                    raw_payload: json!({
+                        "jsonrpc": "2.0",
+                        "id": 14,
+                        "method": "get_invoice",
+                        "params": [{"payment_hash": p_honest_1, "tenant_id": tenant_1.as_str()}],
+                    })
+                    .to_string(),
+                    reply,
+                }
+            })?)?;
+        ensure!(
+            cross_inv.get("error").is_some(),
+            "SDK-0 token accessed SDK-1 invoice via tenant_id override: {cross_inv}"
+        );
+        // 5. Tenant token registering watchtower channel with private `local_settlement_key`.
+        let peer0_key = self.runtime.peers[0];
+        let lsp_key = self.runtime.peers[lsp_node];
+        let wt_priv_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "create_watch_channel",
+            "params": [{
+                "channel_id": Hash256::from([0x99; 32]),
+                "funding_udt_type_script": null,
+                "local_settlement_key": "0x1111111111111111111111111111111111111111111111111111111111111111",
+                "remote_settlement_key": lsp_key,
+                "local_funding_pubkey": peer0_key,
+                "remote_funding_pubkey": lsp_key,
+                "settlement_data": {
+                    "local_amount": "0x0",
+                    "remote_amount": "0x0",
+                    "tlcs": []
+                },
+                "channel_features": "0x1"
+            }],
+        })
+        .to_string();
+        let wt_priv_key_resp: serde_json::Value =
+            serde_json::from_str(&self.wallet_call(0, |reply| WalletCommand::RawRpc {
+                bearer_token: Some(sdk0_token.clone()),
+                raw_payload: wt_priv_payload,
+                reply,
+            })?)?;
+        ensure!(
+            wt_priv_key_resp.get("error").is_some(),
+            "tenant token unexpectedly registered private local_settlement_key: {wt_priv_key_resp}"
+        );
+        // 6. Mixed JSON-RPC batch (valid tenant call + unauthorized admin call) + unauthenticated notification.
+        let mixed_batch: serde_json::Value =
+            serde_json::from_str(&self.wallet_call(0, |reply| {
+                WalletCommand::RawRpc {
+                    bearer_token: Some(sdk0_token.clone()),
+                    raw_payload: json!([
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 101,
+                            "method": "list_channels",
+                            "params": [list_params]
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 102,
+                            "method": "lsp_list_tenants",
+                            "params": []
+                        }
+                    ])
+                    .to_string(),
+                    reply,
+                }
+            })?)?;
+        let batch_arr = mixed_batch
+            .as_array()
+            .context("mixed JSON-RPC batch did not return array")?;
+        ensure!(
+            batch_arr.len() == 2
+                && batch_arr[0].get("result").is_some()
+                && batch_arr[1].get("error").is_some(),
+            "mixed batch auth enforcement unexpected: {mixed_batch}"
+        );
+        let unauth_notif = self.wallet_call(0, |reply| WalletCommand::RawRpc {
+            bearer_token: None,
+            raw_payload: json!({
+                "jsonrpc": "2.0",
+                "method": "list_channels",
+                "params": [list_params],
+            })
+            .to_string(),
+            reply,
+        })?;
+        ensure!(
+            unauth_notif.is_empty()
+                || serde_json::from_str::<serde_json::Value>(&unauth_notif)
+                    .ok()
+                    .and_then(|v| v.get("error").cloned())
+                    .is_some(),
+            "unauthenticated JSON-RPC notification unexpectedly returned result: {unauth_notif}"
+        );
+        self.coverage.hit("dos_lsp_auth_bypass_matrix");
+
+        // Attack 2d: Watchtower per-tenant quotas (max_watch_preimages_per_tenant=4, max_watch_channels_per_tenant=2).
+        for idx in 0..4u8 {
+            let pre = Hash256::from([0xc0 + idx; 32]);
+            let hash: Hash256 = HashAlgorithm::CkbHash.hash(pre).into();
+            self.wallet_call(0, |reply| WalletCommand::CreateWatchPreimage {
+                payment_hash: hash,
+                preimage: pre,
+                reply,
+            })?;
+        }
+        let pre5 = Hash256::from([0xc4; 32]);
+        let hash5: Hash256 = HashAlgorithm::CkbHash.hash(pre5).into();
+        let pre5_res = self.wallet_call(0, |reply| WalletCommand::CreateWatchPreimage {
+            payment_hash: hash5,
+            preimage: pre5,
+            reply,
+        });
+        ensure!(
+            pre5_res.is_err(),
+            "watchtower max_watch_preimages_per_tenant=4 unexpectedly accepted 5th preimage"
+        );
+        self.coverage.hit("dos_lsp_watchtower_preimage_quota");
+
+        // SDK-0 already has 1 watched channel (ch_0); opening a 2nd channel fills 2/2 and a 3rd must
+        // respect max_watch_channels_per_tenant=2 (tested via direct watchtower create_watch_channel RPC
+        // using external pubkey, then cleaned up via remove_watch_channel).
+        let syn_wt_1 = Hash256::from([0xd1; 32]);
+        let syn_wt_2 = Hash256::from([0xd2; 32]);
+        let make_wt_create = |cid: Hash256, id: u64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "create_watch_channel",
+                "params": [{
+                    "channel_id": cid,
+                    "funding_udt_type_script": null,
+                    "local_settlement_key_pubkey": peer0_key,
+                    "remote_settlement_key": lsp_key,
+                    "local_funding_pubkey": peer0_key,
+                    "remote_funding_pubkey": lsp_key,
+                    "settlement_data": {
+                        "local_amount": "0x0",
+                        "remote_amount": "0x0",
+                        "tlcs": []
+                    },
+                    "channel_features": "0x1"
+                }],
+            })
+            .to_string()
+        };
+        let wt1_payload = make_wt_create(syn_wt_1, 21);
+        let wt2_payload = make_wt_create(syn_wt_2, 22);
+        let wt1_val: serde_json::Value =
+            serde_json::from_str(&self.wallet_call(0, |reply| WalletCommand::RawRpc {
+                bearer_token: Some(sdk0_token.clone()),
+                raw_payload: wt1_payload,
+                reply,
+            })?)?;
+        ensure!(
+            wt1_val.get("error").is_none(),
+            "2nd watched channel within quota=2 failed: {wt1_val}"
+        );
+        let wt2_val: serde_json::Value =
+            serde_json::from_str(&self.wallet_call(0, |reply| WalletCommand::RawRpc {
+                bearer_token: Some(sdk0_token.clone()),
+                raw_payload: wt2_payload,
+                reply,
+            })?)?;
+        ensure!(
+            wt2_val.get("error").is_some(),
+            "3rd watched channel exceeded max_watch_channels_per_tenant=2 yet succeeded: {wt2_val}"
+        );
+        let wt1_rm: serde_json::Value = serde_json::from_str(&self.wallet_call(0, |reply| {
+            WalletCommand::RawRpc {
+                bearer_token: Some(sdk0_token.clone()),
+                raw_payload: json!({
+                    "jsonrpc": "2.0",
+                    "id": 23,
+                    "method": "remove_watch_channel",
+                    "params": [{"channel_id": syn_wt_1}],
+                })
+                .to_string(),
+                reply,
+            }
+        })?)?;
+        ensure!(
+            wt1_rm.get("error").is_none(),
+            "failed to remove synthetic watched channel: {wt1_rm}"
+        );
+        self.coverage.hit("dos_lsp_watchtower_channel_quota");
+
+        // Attack 3: Offline deferred delivery buffer flood + per-tenant quota=8 rejection + honest tenant non-starvation.
         self.wait_tenant_idle(&tenant_0)?;
         let mut buffered_invoices = Vec::with_capacity(BUFFER_FLOOD_INVOICES);
         for i in 0..BUFFER_FLOOD_INVOICES {
@@ -593,6 +1047,15 @@ impl Driver {
             })?;
             buffered_invoices.push((payment_hash, inv.invoice_address));
         }
+        // 9th invoice created before crashing SDK-0 to prove per-tenant cap=8 rejects the 9th delivery!
+        let overflow_pre = Hash256::from([0xb9; 32]);
+        let overflow_hash: Hash256 = HashAlgorithm::CkbHash.hash(overflow_pre).into();
+        let overflow_inv = self.wallet_call(0, |reply| WalletCommand::CreateHoldInvoice {
+            amount: 200 * 100_000_000,
+            payment_hash: overflow_hash,
+            preimage: overflow_pre,
+            reply,
+        })?;
 
         self.runtime.crash_wallet(0);
         self.dos_evict_tenant_when_idle(&tenant_0)?;
@@ -620,8 +1083,8 @@ impl Driver {
         )?;
         let res_buffered = self.runtime.sample_resources()?;
         ensure!(
-            res_buffered.lsp_pending_deliveries > 0 && res_buffered.lsp_pending_deliveries <= 64,
-            "unexpected lsp_pending_deliveries={} during offline buffer flood",
+            res_buffered.lsp_pending_deliveries == 8,
+            "unexpected lsp_pending_deliveries={} during offline buffer flood (expected 8)",
             res_buffered.lsp_pending_deliveries
         );
         self.coverage.hit("dos_lsp_offline_buffer_flood");
@@ -632,7 +1095,7 @@ impl Driver {
             .max()
             .context("missing buffer_deadline on Deferred deliveries")?;
 
-        // While SDK-0's 8 deliveries sit buffered, honest online SDK-1 must settle promptly.
+        // While SDK-0's 8 deliveries sit buffered at full per-tenant quota, honest online SDK-1 must settle promptly.
         let p_honest_2 =
             self.settle_inbound_tenant_payment(1, &tenant_1, 350 * 100_000_000, 0x23)?;
         tracked_payments.push((Endpoint::Public(0), p_honest_2));
@@ -642,6 +1105,40 @@ impl Driver {
             p_honest_2,
         ));
         tracked_deliveries.push(p_honest_2);
+
+        // Send 9th payment while SDK-0 is at max_pending_deliveries_per_tenant=8 -> must fail immediately!
+        let sent_overflow = self.pay(
+            0,
+            SendPaymentCommand {
+                invoice: Some(overflow_inv.invoice_address),
+                ..Default::default()
+            },
+        )?;
+        ensure!(sent_overflow == overflow_hash);
+        self.until(
+            "9th buffered payment rejected by per-tenant delivery quota=8",
+            |s| {
+                Ok(
+                    (s.runtime.payment_status(0, overflow_hash) == Some(PaymentStatus::Failed))
+                        .then_some(()),
+                )
+            },
+        )?;
+        ensure!(
+            self.dos_lsp_delivery_now(overflow_hash)
+                .is_none_or(|d| !matches!(
+                    d.status,
+                    LspPaymentDeliveryStatus::Deferred | LspPaymentDeliveryStatus::InFlight
+                )),
+            "9th delivery bypassed max_pending_deliveries_per_tenant=8"
+        );
+        tracked_payments.push((Endpoint::Public(0), overflow_hash));
+        audited_payments.push((
+            Endpoint::Public(0),
+            Endpoint::Tenant(tenant_0.clone()),
+            overflow_hash,
+        ));
+        self.coverage.hit("dos_lsp_delivery_quota_enforced");
 
         // Advance virtual clock past buffer_deadline and assert all 8 expire cleanly.
         self.advance_clock_past(max_deadline);
@@ -670,11 +1167,21 @@ impl Driver {
             tracked_deliveries.push(hash);
         }
 
-        // Bring SDK-0 back online, ensure active, and run full resource/liveness/consistency audits.
+        // Bring SDK-0 back online, ensure active via admin JSON-RPC, and audit delivery RPC.
         self.runtime.restart_wallet(0);
         self.wait_wallet_online(0)?;
-        let _ =
-            self.dos_lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_0.clone(), reply))?;
+        let _ = self.dos_admin_rpc(
+            "lsp_ensure_tenant",
+            json!([{"tenant_id": tenant_0.as_str()}]),
+        )?;
+        let delivery: JsonLspPaymentDelivery = serde_json::from_value(self.dos_admin_rpc(
+            "lsp_get_payment_delivery",
+            json!([{"payment_hash": p_honest_1}]),
+        )?)?;
+        ensure!(
+            Hash256::from(delivery.payment_hash) == p_honest_1,
+            "unexpected lsp_get_payment_delivery response: {delivery:?}"
+        );
         self.wait_tenant_channel_online(&tenant_0, ch_0)?;
         self.wait_tenant_idle(&tenant_0)?;
         self.wait_tenant_idle(&tenant_1)?;
@@ -823,23 +1330,27 @@ impl Driver {
         Ok(payment_hash)
     }
 
-    fn dos_lsp_call<T>(
+    fn dos_admin_rpc(
         &mut self,
-        command: impl FnOnce(ractor::RpcReplyPort<Result<T, String>>) -> LspServiceMessage,
-    ) -> Result<T> {
-        self.dos_lsp_call_raw(command)?.map_err(|err| anyhow!(err))
+        method: &'static str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.dos_admin_rpc_raw(method, params)
     }
 
-    fn dos_lsp_call_raw<T>(
+    fn dos_admin_rpc_raw(
         &mut self,
-        command: impl FnOnce(ractor::RpcReplyPort<Result<T, String>>) -> LspServiceMessage,
-    ) -> Result<Result<T, String>> {
-        let actor = self.runtime.lsp_actor()?;
-        let (tx, mut rx) = oneshot::channel();
-        actor
-            .send_message(command(tx.into()))
-            .map_err(|err| anyhow!("send LSP service command: {err}"))?;
-        self.until("LSP service command", |_| receive(&mut rx))
+        method: &'static str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let caller = (0..self.runtime.wallets.borrow().len())
+            .find(|&idx| self.runtime.wallets.borrow()[idx].online)
+            .context("no online wallet host available to transport admin JSON-RPC")?;
+        self.wallet_call(caller, |reply| WalletCommand::AdminRpc {
+            method,
+            params,
+            reply,
+        })
     }
 
     fn dos_lsp_delivery_now(&self, payment_hash: Hash256) -> Option<LspPaymentDelivery> {
@@ -856,9 +1367,11 @@ impl Driver {
     fn dos_evict_tenant_when_idle(&mut self, tenant_id: &TenantId) -> Result<()> {
         self.wait_tenant_idle(tenant_id)?;
         for _ in 0..50 {
-            let status = self
-                .dos_lsp_call(|reply| LspServiceMessage::EvictTenant(tenant_id.clone(), reply))?;
-            if status.runtime_status == TenantRuntimeStatus::Cold {
+            let status: LspTenantStatus = serde_json::from_value(self.dos_admin_rpc(
+                "lsp_evict_tenant",
+                json!([{"tenant_id": tenant_id.as_str()}]),
+            )?)?;
+            if matches!(status.runtime_status, LspTenantRuntimeStatus::Cold) {
                 return Ok(());
             }
             self.step()?;

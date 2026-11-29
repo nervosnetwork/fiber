@@ -71,6 +71,7 @@ impl SimulatedChain {
         signer: Privkey,
         access: SimulatedChainAccess,
         can_submit: bool,
+        signing_events: fnn::signing::SigningEvents,
     ) -> anyhow::Result<(ActorRef<WatchtowerMessage>, tokio::task::JoinHandle<()>)> {
         let chain = Arc::new(SimulatedWatchtowerChain::new(
             self.state.clone(),
@@ -79,8 +80,79 @@ impl SimulatedChain {
             signer,
             can_submit,
         )?);
-        let actor = WatchtowerActor::new(store).with_simulated_chain(chain);
+        let actor = WatchtowerActor::new(store)
+            .with_signing_events(signing_events)
+            .with_simulated_chain(chain);
         Ok(Actor::spawn(None, actor, Default::default()).await?)
+    }
+
+    /// Verify CKB `since` maturity for all `inputs` against the simulated chain clock & UTXO set.
+    pub fn verify_inputs_maturity(
+        &self,
+        inputs: &[ckb_types::packed::CellInput],
+    ) -> anyhow::Result<()> {
+        let state = self.state.read().unwrap();
+        self.clock.verify_inputs_maturity(&state, inputs)
+    }
+
+    /// Stage a transaction in `Pending` mempool state before proposal and confirmation.
+    pub fn stage_pending_tx(&self, tx: TransactionView) {
+        self.clock.activate();
+        self.state.write().unwrap().stage_pending_tx(tx);
+    }
+
+    /// Advance a `Pending` mempool transaction to `Proposed`.
+    pub fn propose_staged_tx(&self, hash: Hash256) -> bool {
+        self.state.write().unwrap().propose_staged_tx(hash)
+    }
+
+    /// Confirm a `Pending` or `Proposed` transaction into a simulated committed block.
+    pub fn commit_staged_tx(&self, hash: Hash256) -> Result<(), ckb_sdk::RpcError> {
+        self.clock.activate();
+        self.state.write().unwrap().commit_staged_tx(hash)
+    }
+
+    /// Simulate a 1-block chain reorg rolling a committed transaction back to `Pending`.
+    pub fn reorg_committed_tx(&self, hash: Hash256) -> bool {
+        self.state.write().unwrap().reorg_committed_tx(hash)
+    }
+
+    /// Arm a `-1111` tx-pool duplicate/conflict RPC rejection for the next submission of `hash`.
+    pub fn arm_tx_pool_conflict(&self, hash: Hash256) {
+        self.state.write().unwrap().arm_tx_pool_conflict(hash);
+    }
+
+    /// Submit a transaction directly through `MockChainState::submit_transaction`.
+    pub fn submit_tx(&self, tx: TransactionView) -> Result<(), ckb_sdk::RpcError> {
+        self.state.write().unwrap().submit_transaction(tx)
+    }
+
+    /// Query the current `TxStatus` of `hash` on the simulated chain.
+    pub fn tx_status(&self, hash: Hash256) -> Option<TxStatus> {
+        self.state
+            .read()
+            .unwrap()
+            .txs
+            .get(&hash)
+            .map(|r| r.tx_status.clone())
+    }
+
+    /// Query live cells via the simulated CKB indexer pagination cursor (`limit`, `after`).
+    pub fn query_cells_paginated(
+        &self,
+        key: &ckb_sdk::rpc::ckb_indexer::SearchKey,
+        limit: u32,
+        after: Option<ckb_jsonrpc_types::JsonBytes>,
+    ) -> ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Cell> {
+        let state = self.state.read().unwrap();
+        use fnn::ckb::tests::test_utils::SimulatedChainDriver as _;
+        self.clock.query_cells(
+            &state,
+            key,
+            ckb_sdk::rpc::ckb_indexer::Order::Asc,
+            limit,
+            after,
+        )
     }
 
     /// Sum the live CKB in the test wallet that funds Watchtower fees and receives payouts.

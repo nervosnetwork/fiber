@@ -51,12 +51,13 @@ pub(in crate::scenario) struct Chaos {
     active: Vec<Active>,
     protected_open: Option<(usize, usize)>,
     protected_node: Option<usize>,
-    cut: Option<Cut>,
+    cuts: Vec<Cut>,
     relays: BTreeSet<usize>,
     launched: usize,
     funding_cuts: usize,
     long_delay_rng: Option<StdRng>,
     adversarial_rng: Option<StdRng>,
+    storage_chaos_rng: Option<StdRng>,
 }
 
 impl Chaos {
@@ -70,17 +71,23 @@ impl Chaos {
             active: Vec::new(),
             protected_open: None,
             protected_node: None,
-            cut: None,
+            cuts: Vec::new(),
             relays: BTreeSet::new(),
             launched: 0,
             funding_cuts: 0,
             long_delay_rng: super::long_delay_rng(seed),
             adversarial_rng: None,
+            storage_chaos_rng: None,
         }
     }
 
     pub(in crate::scenario) fn with_adversarial(mut self, seed: u64) -> Self {
         self.adversarial_rng = Some(StdRng::seed_from_u64(seed ^ 0x6164_7663_6861_6f73));
+        self
+    }
+
+    pub(in crate::scenario) fn with_storage_chaos(mut self, seed: u64) -> Self {
+        self.storage_chaos_rng = Some(StdRng::seed_from_u64(seed ^ 0x7374_6f72_6167_6563));
         self
     }
 
@@ -112,7 +119,7 @@ impl Chaos {
     ) -> Result<()> {
         self.protected_open = None;
         self.opening_deadline = Some(harness.elapsed() + Duration::from_millis(250));
-        if self.cut.is_none() && (self.funding_cuts == 0 || self.rng.random_ratio(1, 4)) {
+        if self.cuts.is_empty() && (self.funding_cuts == 0 || self.rng.random_ratio(1, 4)) {
             let node = if self.rng.random() { a } else { b };
             let preceding_hits = if self.funding_cuts == 0 {
                 0
@@ -133,11 +140,17 @@ impl Chaos {
 
     pub(in crate::scenario) fn finish_open(&mut self, harness: &Harness) {
         self.opening_deadline = None;
-        if let Some(cut) = self.cut.take() {
-            harness.note(format_args!(
-                "chaos missed persisted boundary node={} channel={}",
-                NAMES[cut.node], cut.channel
-            ));
+        let mut idx = 0;
+        while idx < self.cuts.len() {
+            if matches!(self.cuts[idx].point, ProtocolPoint::FundingPersisted) {
+                let cut = self.cuts.remove(idx);
+                harness.note(format_args!(
+                    "chaos missed persisted boundary node={} channel={}",
+                    NAMES[cut.node], cut.channel
+                ));
+            } else {
+                idx += 1;
+            }
         }
     }
 
@@ -148,7 +161,7 @@ impl Chaos {
         node: usize,
         relay: bool,
     ) -> Result<()> {
-        if self.cut.is_none() {
+        if self.cuts.is_empty() {
             let point = if relay && self.rng.random() {
                 ProtocolPoint::ForwardFulfill
             } else {
@@ -158,6 +171,25 @@ impl Chaos {
             self.arm_cut(harness, node, channel, point, preceding_hits)?;
         }
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::scenario) fn arm_extra_cut(
+        &mut self,
+        harness: &mut Harness,
+        node: usize,
+        channel: Hash256,
+        point: ProtocolPoint,
+        preceding_hits: usize,
+    ) -> Result<()> {
+        if self
+            .cuts
+            .iter()
+            .any(|c| c.node == node && c.channel == channel && c.point as u8 == point as u8)
+        {
+            return Ok(());
+        }
+        self.arm_cut(harness, node, channel, point, preceding_hits)
     }
 
     fn arm_cut(
@@ -173,7 +205,7 @@ impl Chaos {
             NAMES[node],
             preceding_hits + 1
         ));
-        self.cut = Some(Cut {
+        self.cuts.push(Cut {
             node,
             channel,
             point,
@@ -216,7 +248,7 @@ impl Chaos {
     }
 
     pub(in crate::scenario) fn quiescent(&self, now: Duration) -> bool {
-        self.stop.is_some_and(|stop| now >= stop) && self.active.is_empty() && self.cut.is_none()
+        self.stop.is_some_and(|stop| now >= stop) && self.active.is_empty() && self.cuts.is_empty()
     }
 
     pub(in crate::scenario) fn fault_active(&self) -> bool {
@@ -227,7 +259,11 @@ impl Chaos {
         self.relays = relays;
     }
 
-    pub(in crate::scenario) fn advance(&mut self, harness: &mut Harness) -> Result<()> {
+    pub(in crate::scenario) fn advance(
+        &mut self,
+        harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
+    ) -> Result<()> {
         let now = harness.elapsed();
         let mut index = 0;
         while index < self.active.len() {
@@ -235,6 +271,10 @@ impl Chaos {
                 let active = self.active.remove(index);
                 let hit = active.fault.hit(harness);
                 active.fault.heal(harness);
+                coverage.arm(format!("chaos:{}", active.label));
+                if hit {
+                    coverage.record_fired(format!("chaos:{}", active.label), 1);
+                }
                 if active.label == "blackhole" && hit {
                     if let Target::Link(a, b) = active.target {
                         harness.reset_link(a, b);
@@ -247,11 +287,14 @@ impl Chaos {
         }
 
         let healing = self.stop.is_some_and(|stop| now >= stop);
-        if let Some(cut) = &self.cut {
-            let hit = cut.fault.hit(harness);
-            if hit || healing || cut.expires <= now {
-                let cut = self.cut.take().expect("armed cut");
+        let mut cut_idx = 0;
+        while cut_idx < self.cuts.len() {
+            let hit = self.cuts[cut_idx].fault.hit(harness);
+            if hit || healing || self.cuts[cut_idx].expires <= now {
+                let cut = self.cuts.remove(cut_idx);
+                coverage.arm(format!("pause:{:?}", cut.point));
                 if hit && harness.node_available(cut.node) {
+                    coverage.record_fired(format!("pause:{:?}", cut.point), 1);
                     harness.note(format_args!(
                         "chaos hit {:?} node={} channel={}",
                         cut.point, NAMES[cut.node], cut.channel
@@ -259,6 +302,8 @@ impl Chaos {
                     self.crash(harness, cut.node, now)?;
                 }
                 cut.fault.heal(harness);
+            } else {
+                cut_idx += 1;
             }
         }
         if healing
@@ -270,6 +315,17 @@ impl Chaos {
             return Ok(());
         }
         self.next = now + Duration::from_millis(self.rng.random_range(35..=85));
+
+        if self.launched > 1
+            && self
+                .storage_chaos_rng
+                .as_mut()
+                .is_some_and(|rng| rng.random_ratio(1, 10))
+            && self.launch_storage_fault(harness, now)?
+        {
+            self.launched += 1;
+            return Ok(());
+        }
 
         if self.launched > 0
             && self
@@ -394,6 +450,53 @@ impl Chaos {
             label: "crash",
         });
         Ok(())
+    }
+
+    fn launch_storage_fault(&mut self, harness: &mut Harness, now: Duration) -> Result<bool> {
+        let candidates: Vec<usize> = (0..harness.peers.len())
+            .filter(|&node| {
+                harness.node_available(node)
+                    && self.protected_node != Some(node)
+                    && !self
+                        .active
+                        .iter()
+                        .any(|active| active.target == Target::Node(node))
+                    && !self
+                        .protected_open
+                        .is_some_and(|(a, b)| node == a || node == b)
+            })
+            .collect();
+        let Some(rng) = self.storage_chaos_rng.as_mut() else {
+            return Ok(false);
+        };
+        let Some(node) = candidates.into_iter().choose(rng) else {
+            return Ok(false);
+        };
+        const FAULTS: [DiskFault; 4] = [
+            DiskFault::WriteIo,
+            DiskFault::TornWrite,
+            DiskFault::DiskFull,
+            DiskFault::SyncIo,
+        ];
+        let disk_fault = FAULTS[rng.random_range(0..FAULTS.len())];
+        let length = rng.random_range(80..=220);
+        harness.note(format_args!(
+            "chaos sqlite {} {disk_fault:?} duration={length}ms",
+            NAMES[node]
+        ));
+        let injection = Fault::Sqlite {
+            node,
+            fault: disk_fault,
+            batch: None,
+        }
+        .inject(harness)?;
+        self.active.push(Active {
+            target: Target::Node(node),
+            ends: now + Duration::from_millis(length),
+            fault: injection,
+            label: "sqlite",
+        });
+        Ok(true)
     }
 
     fn launch_adversarial(&mut self, harness: &mut Harness, now: Duration) -> Result<bool> {

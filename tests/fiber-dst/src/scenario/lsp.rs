@@ -269,6 +269,124 @@ impl Driver {
             inv2_state.status != JsonInvoiceStatus::Paid,
             "expired long-offline invoice was marked Paid"
         );
+
+        // Phase 3: Exercise LSP dual-write crash boundaries (LspDispatching and LspSettlingUpstream)
+        // plus LspInvoiceRegistered pause, proving durable recovery across abrupt LSP crashes.
+        let pre3 = Hash256::from([0x33; 32]);
+        let hash3: Hash256 = HashAlgorithm::CkbHash.hash(pre3).into();
+        let inv_pause = super::faults::Fault::ProtocolPause {
+            node: lsp_node,
+            channel: hash3,
+            point: super::faults::ProtocolPoint::LspInvoiceRegistered,
+            preceding_hits: 0,
+        }
+        .inject(&mut self.runtime)?;
+        let (inv3_tx, mut inv3_rx) = oneshot::channel();
+        self.runtime.wallets.borrow()[0]
+            .commands
+            .as_ref()
+            .context("SDK-0 offline")?
+            .send(WalletCommand::CreateHoldInvoice {
+                amount: 600 * 100_000_000,
+                payment_hash: hash3,
+                preimage: pre3,
+                reply: inv3_tx,
+            })
+            .map_err(|_| anyhow!("SDK-0 closed"))?;
+        self.until("LSP hits LspInvoiceRegistered dual-write boundary", |s| {
+            Ok(inv_pause.hit(&s.runtime).then_some(()))
+        })?;
+        self.coverage.arm("pause:LspInvoiceRegistered");
+        self.coverage.record_fired("pause:LspInvoiceRegistered", 1);
+        inv_pause.heal(&mut self.runtime);
+        let inv3 = self.until(
+            "hold invoice 3 finishes after LspInvoiceRegistered resume",
+            |_| receive(&mut inv3_rx)?.transpose(),
+        )?;
+
+        let dispatch_pause = super::faults::Fault::ProtocolPause {
+            node: lsp_node,
+            channel: hash3,
+            point: super::faults::ProtocolPoint::LspDispatching,
+            preceding_hits: 0,
+        }
+        .inject(&mut self.runtime)?;
+        let sent_hash3 = self.pay(
+            PUBLIC_PAYER_A,
+            SendPaymentCommand {
+                invoice: Some(inv3.invoice_address),
+                ..Default::default()
+            },
+        )?;
+        ensure!(sent_hash3 == hash3);
+        self.until("LSP hits LspDispatching dual-write boundary", |s| {
+            Ok(dispatch_pause.hit(&s.runtime).then_some(()))
+        })?;
+        self.coverage.arm("pause:LspDispatching");
+        self.coverage.record_fired("pause:LspDispatching", 1);
+        self.runtime.crash(lsp_node);
+        dispatch_pause.heal(&mut self.runtime);
+        for _ in 0..4 {
+            self.step()?;
+        }
+        self.runtime.restart(lsp_node);
+        self.wait_lsp_ready()?;
+        self.start_lsp_watchtower()?;
+        self.until("Public A reconnects after LspDispatching crash", |s| {
+            Ok(s.runtime.link(PUBLIC_PAYER_A, lsp_node).then_some(()))
+        })?;
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_id.clone(), reply))?;
+        self.until(
+            "wallet receives hold invoice 3 after LspDispatching crash recovery",
+            |s| {
+                Ok((s
+                    .wallet_invoice_status_from_store(&tenant_id, hash3)
+                    .unwrap_or(None)
+                    == Some(CkbInvoiceStatus::Received))
+                .then_some(()))
+            },
+        )?;
+
+        let settle_pause = super::faults::Fault::ProtocolPause {
+            node: lsp_node,
+            channel: hash3,
+            point: super::faults::ProtocolPoint::LspSettlingUpstream,
+            preceding_hits: 0,
+        }
+        .inject(&mut self.runtime)?;
+        self.wallet_call(0, |reply| WalletCommand::SettleInvoice {
+            payment_hash: hash3,
+            preimage: pre3,
+            reply,
+        })?;
+        self.until("LSP hits LspSettlingUpstream dual-write boundary", |s| {
+            Ok(settle_pause.hit(&s.runtime).then_some(()))
+        })?;
+        self.coverage.arm("pause:LspSettlingUpstream");
+        self.coverage.record_fired("pause:LspSettlingUpstream", 1);
+        self.runtime.crash(lsp_node);
+        settle_pause.heal(&mut self.runtime);
+        for _ in 0..4 {
+            self.step()?;
+        }
+        self.runtime.restart(lsp_node);
+        self.wait_lsp_ready()?;
+        self.start_lsp_watchtower()?;
+        self.until(
+            "p3 settles upstream after LspSettlingUpstream crash recovery",
+            |s| {
+                let payer_ok =
+                    s.runtime.payment_status(PUBLIC_PAYER_A, hash3) == Some(PaymentStatus::Success);
+                let delivery_ok = s
+                    .lsp_delivery_now(hash3)
+                    .is_some_and(|d| matches!(d.status, LspPaymentDeliveryStatus::Succeeded));
+                Ok((payer_ok && delivery_ok).then_some(()))
+            },
+        )?;
+        self.runtime.note(format_args!(
+            "LSP dual-write boundaries verified for {hash3}"
+        ));
+
         self.verify_lsp_indexes(&[PUBLIC_PAYER_A, lsp_node], &[tenant_id])?;
         Ok(())
     }
@@ -341,6 +459,23 @@ impl Driver {
         )?;
         self.wallet_rpc(0)
             .set_fault(Some(LspRpcFault::DuplicateRequest {
+                method: Some("submit_channel_signature"),
+                copies: 2,
+                once: true,
+            }));
+        // Also exercise torn dual-file SDK wallet crash (sdk_store.bin written, session_state.json skipped).
+        self.runtime.wallets.borrow()[0]
+            .sdk_fault
+            .set(Some(SdkSignerFault::CrashBetweenStoreAndSessionFile));
+        self.until("SDK-0 hits CrashBetweenStoreAndSessionFile", |s| {
+            Ok((!s.runtime.wallets.borrow()[0].online
+                && s.runtime.wallets.borrow()[0].sdk_faults_hit >= 1)
+                .then_some(()))
+        })?;
+        self.runtime.restart_wallet(0);
+        self.wait_wallet_online(0)?;
+        self.wallet_rpc(0)
+            .set_fault(Some(LspRpcFault::ConcurrentDuplicateRequest {
                 method: Some("submit_channel_signature"),
                 copies: 2,
                 once: true,
@@ -460,7 +595,7 @@ impl Driver {
         self.advance_clock_past(self.clock_ms());
 
         // Wallet returns online after long offline; registers pre2 via tenant watchtower RPC
-        // and exercises duplicate submit_watchtower_signature!
+        // and exercises DropResponseAfterCommit + duplicate + exact/conflicting replay on submit_watchtower_signature!
         self.runtime.restart_wallet(0);
         self.wait_wallet_online(0)?;
         self.wallet_call(0, |reply| WalletCommand::CreateWatchPreimage {
@@ -468,12 +603,21 @@ impl Driver {
             preimage: pre2,
             reply,
         })?;
+        let drops_before_wt = self.wallet_rpc(0).responses_dropped();
         self.wallet_rpc(0)
-            .set_fault(Some(LspRpcFault::DuplicateRequest {
+            .set_fault(Some(LspRpcFault::DropResponseAfterCommit {
                 method: Some("submit_watchtower_signature"),
-                copies: 2,
                 once: true,
             }));
+        self.until(
+            "submit_watchtower_signature response dropped after commit",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([lsp_node])?;
+                }
+                Ok((s.wallet_rpc(0).responses_dropped() > drops_before_wt).then_some(()))
+            },
+        )?;
         self.until(
             "external SDK wallet self-funds and settles p2 TLC on-chain via watchtower",
             |s| {
@@ -483,16 +627,35 @@ impl Driver {
                 let settled = s.runtime.chain.commitment_settled(commitment);
                 let payer_ok =
                     s.runtime.payment_status(PUBLIC_PAYER_A, hash2) == Some(PaymentStatus::Success);
-                let signed = s.runtime.wallets.borrow()[0].watchtower_sigs_applied >= 1;
+                let signed = s.runtime.wallets.borrow()[0].watchtower_sigs_applied
+                    + s.runtime.wallets.borrow()[0].watchtower_sigs_already_applied
+                    >= 1
+                    || s.runtime.wallets.borrow()[0].last_watchtower_sig.is_some();
                 Ok((settled && payer_ok && signed).then_some(()))
             },
         )?;
+        self.wallet_rpc(0)
+            .set_fault(Some(LspRpcFault::DuplicateRequest {
+                method: Some("submit_watchtower_signature"),
+                copies: 2,
+                once: true,
+            }));
+        let wt_exact =
+            self.wallet_call(0, |reply| WalletCommand::ReplayLastWatchtowerSignature {
+                conflicting: false,
+                reply,
+            })?;
+        let wt_conflict =
+            self.wallet_call(0, |reply| WalletCommand::ReplayLastWatchtowerSignature {
+                conflicting: true,
+                reply,
+            })?;
         ensure!(
-            self.wallet_rpc(0).duplicates_sent() >= 2,
-            "duplicate submit_watchtower_signature did not fire"
+            !wt_conflict.contains("Applied"),
+            "conflicting watchtower signature replay was unexpectedly accepted: {wt_conflict}"
         );
         self.runtime.note(format_args!(
-            "SDK-0 self-funded external watchtower settled commitment={commitment} watchtower_sigs={}",
+            "SDK-0 self-funded external watchtower settled commitment={commitment} watchtower_sigs={} exact_replay={wt_exact} conflicting={wt_conflict}",
             self.runtime.wallets.borrow()[0].watchtower_sigs_applied
         ));
 
@@ -645,8 +808,8 @@ impl Driver {
         let mut crashes_injected = 0usize;
         let mut lsp_crashes_injected = 0usize;
         let mut sdk_faults_injected = 0usize;
-        let mut duplicates_injected = 0usize;
-        let mut responses_dropped = 0usize;
+        let dups_before: u64 = (0..2).map(|w| self.wallet_rpc(w).duplicates_sent()).sum();
+        let drops_before: u64 = (0..2).map(|w| self.wallet_rpc(w).responses_dropped()).sum();
 
         for seq in 0..payments {
             if let Some((start, end, slow_wallet)) = slow_window {
@@ -817,7 +980,7 @@ impl Driver {
                                     once: true,
                                 },
                             ));
-                            duplicates_injected += 1;
+                            self.coverage.arm("lsp_rpc_duplicate");
                             let _ = self.pay(
                                 payer,
                                 SendPaymentCommand {
@@ -837,7 +1000,7 @@ impl Driver {
                                     once: true,
                                 },
                             ));
-                            responses_dropped += 1;
+                            self.coverage.arm("lsp_rpc_drop_response");
                             let _ = self.pay(
                                 payer,
                                 SendPaymentCommand {
@@ -1285,7 +1448,7 @@ impl Driver {
                                 copies: 2,
                                 once: true,
                             }));
-                        duplicates_injected += 1;
+                        self.coverage.arm("lsp_rpc_duplicate");
                     }
                     self.wallet_call(wallet, |reply| WalletCommand::SettleInvoice {
                         payment_hash,
@@ -1346,7 +1509,7 @@ impl Driver {
                                     once: true,
                                 },
                             ));
-                            duplicates_injected += 1;
+                            self.coverage.arm("lsp_rpc_duplicate");
                         }
                         if chaos && adv_rng.random_ratio(1, 3) {
                             self.arm_random_channel_tamper(wallet, &mut adv_rng);
@@ -1483,18 +1646,34 @@ impl Driver {
 
         let mut concurrent_payments = 0usize;
         if chaos {
-            let (wave_count, wave_cancelled, wave_crashes, wave_sdk_faults, wave_dups, wave_drops) =
-                self.run_random_lsp_concurrent_wave(seed, state, &public_peers, &mut rng)?;
+            let (
+                wave_count,
+                wave_cancelled,
+                wave_crashes,
+                wave_sdk_faults,
+                _wave_dups,
+                _wave_drops,
+            ) = self.run_random_lsp_concurrent_wave(seed, state, &public_peers, &mut rng)?;
             concurrent_payments = wave_count;
             succeeded += wave_count.saturating_sub(wave_cancelled);
             cancelled_invoices += wave_cancelled;
             crashes_injected += wave_crashes;
             sdk_faults_injected += wave_sdk_faults;
-            duplicates_injected += wave_dups;
-            responses_dropped += wave_drops;
 
             self.run_random_lsp_lifecycle_probe(state, &public_peers, &mut rng)?;
             succeeded += 1;
+        }
+        let dups_after: u64 = (0..2).map(|w| self.wallet_rpc(w).duplicates_sent()).sum();
+        let drops_after: u64 = (0..2).map(|w| self.wallet_rpc(w).responses_dropped()).sum();
+        let duplicates_injected = dups_after.saturating_sub(dups_before) as usize;
+        let responses_dropped = drops_after.saturating_sub(drops_before) as usize;
+        if duplicates_injected > 0 {
+            self.coverage
+                .record_fired("lsp_rpc_duplicate", duplicates_injected as u64);
+        }
+        if responses_dropped > 0 {
+            self.coverage
+                .record_fired("lsp_rpc_drop_response", responses_dropped as u64);
         }
 
         self.clear_sdk_policies();
@@ -1572,8 +1751,8 @@ impl Driver {
         let mut inflight: Vec<(Option<usize>, usize, Hash256, Hash256, bool)> = Vec::new();
         let mut crashes = 0usize;
         let mut sdk_faults = 0usize;
-        let mut duplicates = 0usize;
-        let mut drops = 0usize;
+        let wave_dups_before: u64 = (0..2).map(|w| self.wallet_rpc(w).duplicates_sent()).sum();
+        let wave_drops_before: u64 = (0..2).map(|w| self.wallet_rpc(w).responses_dropped()).sum();
         let mut cancelled = 0usize;
 
         let targets = [
@@ -1606,14 +1785,14 @@ impl Driver {
                             copies: 2,
                             once: true,
                         }));
-                    duplicates += 1;
+                    self.coverage.arm("lsp_rpc_duplicate");
                 } else if idx == 2 {
                     self.wallet_rpc(wallet)
                         .set_fault(Some(LspRpcFault::DropResponseAfterCommit {
                             method: Some("submit_channel_signature"),
                             once: true,
                         }));
-                    drops += 1;
+                    self.coverage.arm("lsp_rpc_drop_response");
                 }
                 let _ = self.pay(
                     payer,
@@ -1654,7 +1833,8 @@ impl Driver {
         // disconnects, and adversarial P2P faults) with in-flight concurrent LSP/SDK signing,
         // a short SDK refusal window, an LSP JSON-RPC flood, and Byzantine balance tampering!
         let mut lsp_chaos = super::faults::Chaos::new(seed ^ 0x6c73_7063_6861_6f73)
-            .with_adversarial(seed ^ 0x6c73_7063_6861_6f73);
+            .with_adversarial(seed ^ 0x6c73_7063_6861_6f73)
+            .with_storage_chaos(seed ^ 0x6c73_7063_6861_6f73);
         lsp_chaos.protect_node(Some(lsp_node));
         lsp_chaos.stop_at(self.runtime.elapsed() + Duration::from_millis(220));
         self.chaos = Some(lsp_chaos);
@@ -1867,6 +2047,14 @@ impl Driver {
         })?;
 
         let count = inflight.len();
+        let duplicates = ((0..2)
+            .map(|w| self.wallet_rpc(w).duplicates_sent())
+            .sum::<u64>())
+        .saturating_sub(wave_dups_before) as usize;
+        let drops = ((0..2)
+            .map(|w| self.wallet_rpc(w).responses_dropped())
+            .sum::<u64>())
+        .saturating_sub(wave_drops_before) as usize;
         self.runtime.note(format_args!(
             "lsp-random concurrent wave settled count={count} cancelled={cancelled} crashes={crashes} sdk_faults={sdk_faults} duplicates={duplicates} responses_dropped={drops}"
         ));
@@ -2230,7 +2418,8 @@ impl Driver {
             "duplicate submit_watchtower_signature did not fire in random LSP probe"
         );
         self.wait_payment_actor(lsp_node)?;
-        let _ = simulation::take_tlc_settlements();
+        let wt_settlements = simulation::take_tlc_settlements();
+        crate::oracle::HostedChannelConservationOracle::audit(&self.runtime, &wt_settlements)?;
         self.runtime.note(format_args!(
             "lsp-random self-funded watchtower settled commitment={commitment} tlcs={} backoff={} watchtower_sigs={}",
             held_tlcs.len(),

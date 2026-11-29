@@ -1,7 +1,7 @@
 //! Strict simulation oracles and deterministic coverage accounting for `fiber-dst`.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -86,8 +86,9 @@ impl ErrorOracle {
     }
 
     /// Check captured `ERROR` events against forbidden protocol-violation patterns.
-    /// When `allow_disk_fault_panics` is false, any `Actor unexpectedly panicked` error also fails.
-    pub(crate) fn check(&self, disk_faults_armed: bool) -> Result<()> {
+    /// Any `Actor unexpectedly panicked` fails unless an injected SQLite disk fault actually
+    /// fired during the run AND the panic message reflects an injected SQLite I/O or disk-full error.
+    pub(crate) fn check(&self, disk_fault_actually_hit: bool) -> Result<()> {
         let errors = self.errors.lock().expect("error oracle lock");
         for entry in errors.iter() {
             for &(pattern, reason) in FORBIDDEN_ERROR_PATTERNS {
@@ -99,16 +100,22 @@ impl ErrorOracle {
                     );
                 }
             }
-            if !disk_faults_armed
-                && entry.message.contains("Actor unexpectedly panicked")
-                && !entry.message.contains("disk I/O error")
-                && !entry.message.contains("database or disk is full")
-            {
-                bail!(
-                    "ErrorOracle caught unexpected actor panic: [{}] {}",
-                    entry.target,
-                    entry.message
-                );
+            if entry.message.contains("Actor unexpectedly panicked") {
+                let is_injected_disk_error = entry.message.contains("disk I/O error")
+                    || entry.message.contains("database or disk is full")
+                    || entry.message.contains("database is locked")
+                    || entry.message.contains("database table is locked")
+                    || entry.message.contains("SQLITE_IOERR")
+                    || entry.message.contains("SQLITE_FULL")
+                    || entry.message.contains("SQLITE_BUSY")
+                    || entry.message.contains("SQLITE_LOCKED");
+                if !(disk_fault_actually_hit && is_injected_disk_error) {
+                    bail!(
+                        "ErrorOracle caught unexpected actor panic (disk_fault_hit={disk_fault_actually_hit}): [{}] {}",
+                        entry.target,
+                        entry.message
+                    );
+                }
             }
         }
         Ok(())
@@ -160,21 +167,135 @@ pub(crate) fn with_error_oracle<T>(f: impl FnOnce(ErrorOracle) -> T) -> T {
     }
 }
 
+/// Armed-vs-fired telemetry for one injectable fault or pause class.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct FaultTelemetry {
+    /// Stable fault class identifier (e.g. `chaos:crash`, `pause:ForwardFulfill`).
+    pub name: String,
+    /// Number of times this fault class was armed during the run.
+    pub armed: u64,
+    /// Number of times this fault class actually fired/took effect.
+    pub fired: u64,
+}
+
+/// Machine-readable report emitted by `--report-json` for mechanical telemetry and determinism gates.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RunReport {
+    /// Human-readable scenario name.
+    pub scenario: String,
+    /// Seed controlling this simulation run.
+    pub seed: u64,
+    /// Deterministic CKB-blake2b digest of the complete logical trace.
+    pub trace_digest: String,
+    /// Deterministic CKB-blake2b digest of persisted node, watchtower, and SDK wallet state.
+    pub state_digest: String,
+    /// Armed-vs-fired counters for every fault class touched during the run.
+    pub faults: Vec<FaultTelemetry>,
+    /// General protocol/scenario branch hit counters.
+    pub coverage: BTreeMap<String, u64>,
+    /// Negative (`never!`) invariant violation counters (all entries must remain `0`).
+    pub never_gates: BTreeMap<String, u64>,
+}
+
+impl RunReport {
+    /// Enforce honesty telemetry: zero vacuous faults (`armed > 0 && fired == 0`)
+    /// and zero `never!` negative gate violations.
+    pub fn assert_coverage(&self) -> Result<()> {
+        let vacuous: Vec<String> = self
+            .faults
+            .iter()
+            .filter(|f| f.armed > 0 && f.fired == 0)
+            .map(|f| format!("{}(armed={}, fired=0)", f.name, f.armed))
+            .collect();
+        let never_hits: Vec<String> = self
+            .never_gates
+            .iter()
+            .filter(|(_, &count)| count > 0)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        if !vacuous.is_empty() || !never_hits.is_empty() {
+            bail!(
+                "honesty telemetry gate failed: vacuous_faults=[{}] never_violations=[{}]",
+                vacuous.join(", "),
+                never_hits.join(", ")
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Complete output of one simulation run, pairing its replay trace with structured telemetry.
+#[derive(Clone, Debug)]
+pub struct RunOutput {
+    /// Logical trace lines emitted by the driver and hosts.
+    pub trace: Vec<String>,
+    /// Structured telemetry and deterministic state digests for mechanical verification.
+    pub report: RunReport,
+}
+
 /// Deterministic fault and protocol-branch coverage counters accumulated across one DST run.
 #[derive(Clone, Default)]
 pub(crate) struct CoverageTracker {
-    hits: Rc<RefCell<BTreeMap<&'static str, u64>>>,
+    hits: Rc<RefCell<BTreeMap<String, u64>>>,
+    armed: Rc<RefCell<BTreeMap<String, u64>>>,
+    fired: Rc<RefCell<BTreeMap<String, u64>>>,
+    never_gates: Rc<RefCell<BTreeMap<String, u64>>>,
 }
 
 impl CoverageTracker {
     pub(crate) fn hit(&self, key: &'static str) {
-        *self.hits.borrow_mut().entry(key).or_insert(0) += 1;
+        *self.hits.borrow_mut().entry(key.to_string()).or_insert(0) += 1;
     }
 
     pub(crate) fn add(&self, key: &'static str, delta: u64) {
         if delta > 0 {
-            *self.hits.borrow_mut().entry(key).or_insert(0) += delta;
+            *self.hits.borrow_mut().entry(key.to_string()).or_insert(0) += delta;
         }
+    }
+
+    pub(crate) fn arm(&self, key: impl Into<String>) {
+        let key = key.into();
+        *self.armed.borrow_mut().entry(key.clone()).or_insert(0) += 1;
+        self.fired.borrow_mut().entry(key).or_insert(0);
+    }
+
+    pub(crate) fn record_fired(&self, key: impl Into<String>, delta: u64) {
+        let key = key.into();
+        self.armed.borrow_mut().entry(key.clone()).or_insert(0);
+        *self.fired.borrow_mut().entry(key).or_insert(0) += delta;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn register_never_gate(&self, key: impl Into<String>) {
+        self.never_gates.borrow_mut().entry(key.into()).or_insert(0);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn record_never_violation(&self, key: impl Into<String>) {
+        *self.never_gates.borrow_mut().entry(key.into()).or_insert(0) += 1;
+    }
+
+    pub(crate) fn fault_entries(&self) -> Vec<FaultTelemetry> {
+        let armed = self.armed.borrow();
+        let fired = self.fired.borrow();
+        let mut keys = BTreeSet::new();
+        keys.extend(armed.keys().cloned());
+        keys.extend(fired.keys().cloned());
+        keys.into_iter()
+            .map(|name| FaultTelemetry {
+                armed: armed.get(&name).copied().unwrap_or(0),
+                fired: fired.get(&name).copied().unwrap_or(0),
+                name,
+            })
+            .collect()
+    }
+
+    pub(crate) fn snapshot_hits(&self) -> BTreeMap<String, u64> {
+        self.hits.borrow().clone()
+    }
+
+    pub(crate) fn snapshot_never_gates(&self) -> BTreeMap<String, u64> {
+        self.never_gates.borrow().clone()
     }
 
     pub(crate) fn format_summary(&self) -> String {
@@ -184,6 +305,101 @@ impl CoverageTracker {
             .collect::<Vec<_>>()
             .join(" ")
     }
+}
+
+pub(crate) fn digest_lines(lines: &[String]) -> String {
+    let mut joined = Vec::new();
+    for line in lines {
+        joined.extend_from_slice(line.as_bytes());
+        joined.push(b'\n');
+    }
+    let hash = fnn::fiber::HashAlgorithm::CkbHash.hash(&joined);
+    hex::encode(hash)
+}
+
+/// Compute a deterministic digest over persisted node channel states, payment sessions,
+/// invoice statuses, watchtower records, and SDK wallet snapshots.
+pub(crate) fn compute_state_digest(harness: &Harness) -> String {
+    let mut summary = String::new();
+    for node in 0..harness.peers.len() {
+        summary.push_str(&format!("node:{node}\n"));
+        if let Ok(store) = harness.store(node) {
+            let mut channels = store.get_all_channel_states();
+            channels.sort_by_key(|c| c.id);
+            for ch in channels {
+                summary.push_str(&format!(
+                    "  ch:{:?} st:{:?} l:{} r:{} cn:{:?} tlcs:{}/{} next:{}/{}\n",
+                    ch.id,
+                    ch.state,
+                    ch.get_local_balance(),
+                    ch.get_remote_balance(),
+                    ch.get_current_commitment_numbers(),
+                    ch.tlc_state.offered_tlcs.tlcs.len(),
+                    ch.tlc_state.received_tlcs.tlcs.len(),
+                    ch.tlc_state.offered_tlcs.next_tlc_id,
+                    ch.tlc_state.received_tlcs.next_tlc_id,
+                ));
+            }
+            let mut sessions = store.get_all_payment_sessions();
+            sessions.sort_by_key(|s| s.payment_hash());
+            for sess in sessions {
+                summary.push_str(&format!(
+                    "  pay:{:?} st:{:?} pre:{}\n",
+                    sess.payment_hash(),
+                    sess.status,
+                    sess.payment_preimage().is_some(),
+                ));
+            }
+            let mut watched = store.get_watch_channels();
+            watched.sort_by_key(|a| a.channel_id);
+            for w in watched {
+                summary.push_str(&format!(
+                    "  wt:{:?} rev:{:?} pend:{}/{}\n",
+                    w.channel_id,
+                    w.revocation_data.as_ref().map(|r| r.commitment_number),
+                    w.pending_remote_settlement_data.local_amount,
+                    w.pending_remote_settlement_data.remote_amount,
+                ));
+            }
+            for tenant_ns in store.hosted_tenant_namespaces() {
+                summary.push_str(&format!("  tenant_ns:{tenant_ns:?}\n"));
+                let tstore = store.namespaced(tenant_ns);
+                let mut tchannels = tstore.get_all_channel_states();
+                tchannels.sort_by_key(|c| c.id);
+                for ch in tchannels {
+                    summary.push_str(&format!(
+                        "    tch:{:?} st:{:?} l:{} r:{} cn:{:?}\n",
+                        ch.id,
+                        ch.state,
+                        ch.get_local_balance(),
+                        ch.get_remote_balance(),
+                        ch.get_current_commitment_numbers(),
+                    ));
+                }
+                let mut tsessions = tstore.get_all_payment_sessions();
+                tsessions.sort_by_key(|s| s.payment_hash());
+                for sess in tsessions {
+                    summary.push_str(&format!(
+                        "    tpay:{:?} st:{:?}\n",
+                        sess.payment_hash(),
+                        sess.status,
+                    ));
+                }
+            }
+        }
+    }
+    for (idx, wallet) in harness.wallets.borrow().iter().enumerate() {
+        summary.push_str(&format!(
+            "wallet:{idx} online:{} gen:{} refreshes:{} closing_sigs:{} rejections:{}\n",
+            wallet.online,
+            wallet.generation,
+            wallet.token_refreshes,
+            wallet.closing_sigs_applied,
+            wallet.sdk_rejections_verified,
+        ));
+    }
+    let hash = fnn::fiber::HashAlgorithm::CkbHash.hash(summary.as_bytes());
+    hex::encode(hash)
 }
 
 /// Identifies either a public simulated Fiber node or a hosted LSP tenant endpoint.
@@ -271,6 +487,10 @@ fn check_channel_liveness(
         "LivenessOracle: {scope_label} channel {channel_id} stuck in reestablishing"
     );
     ensure!(
+        state.is_closed() || !state.any_tlc_pending(),
+        "LivenessOracle: {scope_label} open channel {channel_id} still has pending TLCs"
+    );
+    ensure!(
         state.is_closed() || !state.tlc_state.waiting_ack,
         "LivenessOracle: {scope_label} channel {channel_id} stuck waiting_ack"
     );
@@ -279,6 +499,17 @@ fn check_channel_liveness(
         "LivenessOracle: {scope_label} channel {channel_id} stuck waiting_onchain_settlement"
     );
     if state.is_closed() {
+        let funding_aborted = matches!(
+            state.state,
+            ChannelState::Closed(flags) if flags.contains(CloseFlags::FUNDING_ABORTED)
+        );
+        if !funding_aborted {
+            ensure!(
+                state.shutdown_transaction_hash.is_some(),
+                "LivenessOracle: {scope_label} closed channel {channel_id} ({:?}) missing shutdown_transaction_hash",
+                state.state
+            );
+        }
         if let Some(tx_hash) = state.shutdown_transaction_hash.clone() {
             let tx_hash = Hash256::from(tx_hash);
             if matches!(
@@ -546,7 +777,19 @@ impl ConsistencyOracle {
                             .namespaced(NodeNamespace::lsp_metadata());
                         let deliveries = lsp_store
                             .list_lsp_payment_deliveries_by_payment_hash(payment_hash)
-                            .unwrap_or_default();
+                            .map_err(|err| {
+                                anyhow::anyhow!(
+                                    "ConsistencyOracle: list LSP deliveries for {payment_hash}: {err}"
+                                )
+                            })?;
+                        if matches!(payer, Endpoint::Public(_))
+                            && matches!(payee, Endpoint::Tenant(_))
+                        {
+                            ensure!(
+                                !deliveries.is_empty(),
+                                "ConsistencyOracle: succeeded public->tenant payment {payment_hash} missing LSP delivery row"
+                            );
+                        }
                         if !deliveries.is_empty() {
                             ensure!(
                                 deliveries
@@ -648,7 +891,6 @@ impl ConsistencyOracle {
     }
 }
 
-#[allow(dead_code)]
 fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
     for state in store.get_all_channel_states() {
         let channel_id = state.get_id();
@@ -662,11 +904,262 @@ fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
                 "ConsistencyOracle: {label} channel {channel_id} cache diverges from disk"
             );
         }
+        if state.state == ChannelState::ChannelReady {
+            if let Some(outpoint) = state.get_funding_transaction_outpoint() {
+                let indexed = simulation::indexed_funding_outpoints(store, &channel_id);
+                ensure!(
+                    indexed.contains(&outpoint),
+                    "ConsistencyOracle: {label} ChannelReady {channel_id} funding outpoint missing from outpoint index"
+                );
+            }
+        }
+    }
+    for session in store.get_all_payment_sessions() {
+        if session.status == PaymentStatus::Failed {
+            ensure!(
+                session.payment_preimage().is_none(),
+                "ConsistencyOracle: {label} failed payment {} leaked preimage in persisted session",
+                session.payment_hash()
+            );
+        }
     }
     simulation::verify_payment_hash_index(store)
         .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} payment-hash index: {err}"))?;
     audit_payment_sessions_no_invalid_onion(store, label)?;
     Ok(())
+}
+
+fn check_sqlite_integrity(db_path: &std::path::Path, label: &str) -> Result<()> {
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| {
+                format!(
+                    "StorageIntegrityOracle: open {} ({})",
+                    label,
+                    db_path.display()
+                )
+            })?;
+    let quick: String = conn
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .with_context(|| format!("StorageIntegrityOracle: PRAGMA quick_check on {label}"))?;
+    ensure!(
+        quick == "ok",
+        "StorageIntegrityOracle: PRAGMA quick_check failed on {label}: {quick}"
+    );
+    let mut fk_stmt = conn
+        .prepare("PRAGMA foreign_key_check")
+        .with_context(|| format!("StorageIntegrityOracle: PRAGMA foreign_key_check on {label}"))?;
+    let fk_rows = fk_stmt.query_map([], |_row| Ok(()))?.count();
+    ensure!(
+        fk_rows == 0,
+        "StorageIntegrityOracle: PRAGMA foreign_key_check found {fk_rows} violation(s) on {label}"
+    );
+    Ok(())
+}
+
+/// Universal storage-integrity oracle executed at the end of every DST run:
+/// checks SQLite `PRAGMA quick_check` / `foreign_key_check` on every node and external watchtower
+/// database, audits cache-vs-disk & secondary index parity across public/tenant/LSP namespaces,
+/// and verifies failed-payment preimage hygiene.
+pub(crate) struct StorageIntegrityOracle;
+
+impl StorageIntegrityOracle {
+    pub(crate) fn audit(harness: &Harness) -> Result<()> {
+        use fnn::lsp::TenantRegistryStore;
+
+        for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
+            let db_path = harness.storage_root.join(name).join("data.sqlite");
+            check_sqlite_integrity(&db_path, &format!("node {name}"))?;
+            if harness.node_available(node) {
+                let store = harness.store(node)?;
+                audit_store_scope(&store, &format!("node {name}"))?;
+            }
+        }
+        if let Some(towers) = &harness.watchtowers {
+            for tower in towers.iter().take(harness.peers.len()) {
+                let db_path = harness.storage_root.join(tower.name()).join("data.sqlite");
+                check_sqlite_integrity(&db_path, &format!("watchtower {}", tower.name()))?;
+            }
+        }
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                let store = harness.store(lsp_node)?;
+                for ns in store.hosted_tenant_namespaces() {
+                    let tenant_store = store.namespaced(ns.clone());
+                    audit_store_scope(&tenant_store, &format!("tenant {ns:?}"))?;
+                }
+                let lsp_meta = store.namespaced(NodeNamespace::lsp_metadata());
+                let tenants = lsp_meta.list_tenants().map_err(|err| {
+                    anyhow::anyhow!("StorageIntegrityOracle: list_tenants: {err}")
+                })?;
+                for tenant in &tenants {
+                    let fetched = lsp_meta.get_tenant(&tenant.tenant_id).map_err(|err| {
+                        anyhow::anyhow!("StorageIntegrityOracle: get_tenant: {err}")
+                    })?;
+                    ensure!(
+                        fetched.is_some(),
+                        "StorageIntegrityOracle: tenant {} listed but missing via get_tenant",
+                        tenant.tenant_id
+                    );
+                    let by_pubkey = lsp_meta
+                        .tenant_id_by_tenant_pubkey(&tenant.tenant_pubkey)
+                        .map_err(|err| {
+                            anyhow::anyhow!(
+                                "StorageIntegrityOracle: tenant_id_by_tenant_pubkey: {err}"
+                            )
+                        })?;
+                    ensure!(
+                        by_pubkey.as_ref() == Some(&tenant.tenant_id),
+                        "StorageIntegrityOracle: tenant pubkey index mismatch for {}: got {by_pubkey:?}",
+                        tenant.tenant_id
+                    );
+                    if let Some(root_pk) = tenant.root_signer_pubkey.as_ref() {
+                        let by_root =
+                            lsp_meta
+                                .tenant_id_by_root_signer_pubkey(root_pk)
+                                .map_err(|err| {
+                                    anyhow::anyhow!(
+                                    "StorageIntegrityOracle: tenant_id_by_root_signer_pubkey: {err}"
+                                )
+                                })?;
+                        ensure!(
+                            by_root.as_ref() == Some(&tenant.tenant_id),
+                            "StorageIntegrityOracle: root signer index mismatch for {}: got {by_root:?}",
+                            tenant.tenant_id
+                        );
+                    }
+                }
+                let pending = lsp_meta
+                    .list_pending_lsp_payment_deliveries()
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "StorageIntegrityOracle: list_pending_lsp_payment_deliveries: {err}"
+                        )
+                    })?;
+                for delivery in pending {
+                    let by_hash = lsp_meta
+                        .list_lsp_payment_deliveries_by_payment_hash(&delivery.payment_hash)
+                        .map_err(|err| {
+                            anyhow::anyhow!(
+                                "StorageIntegrityOracle: list_lsp_payment_deliveries_by_payment_hash: {err}"
+                            )
+                        })?;
+                    ensure!(
+                        by_hash.iter().any(|d| {
+                            d.payment_hash == delivery.payment_hash
+                                && d.tenant_id == delivery.tenant_id
+                                && d.private_channel_id == delivery.private_channel_id
+                        }),
+                        "StorageIntegrityOracle: pending delivery {} for tenant {} missing from payment_hash index",
+                        delivery.payment_hash,
+                        delivery.tenant_id
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Hosted LSP channel conservation & TLC fulfillment symmetry oracle.
+/// Audits drained `simulation::take_tlc_settlements()` (zero duplicate fulfillments, matching
+/// offered/received amounts & payment hashes) and verifies LSP <-> hosted tenant balance,
+/// TLC drain, and commitment-number mirror symmetry.
+pub(crate) struct HostedChannelConservationOracle;
+
+impl HostedChannelConservationOracle {
+    pub(crate) fn audit(
+        harness: &Harness,
+        settlements: &[simulation::TlcSettlement],
+    ) -> Result<()> {
+        let mut offered: BTreeMap<(Hash256, fnn::fiber::types::Pubkey, u64), (Hash256, u128)> =
+            BTreeMap::new();
+        let mut received: BTreeMap<(Hash256, fnn::fiber::types::Pubkey, u64), (Hash256, u128)> =
+            BTreeMap::new();
+        for s in settlements {
+            let key = (s.channel, s.node, s.id);
+            let inserted = if s.offered {
+                offered.insert(key, (s.payment, s.amount)).is_none()
+            } else {
+                received.insert(key, (s.payment, s.amount)).is_none()
+            };
+            ensure!(
+                inserted,
+                "HostedChannelConservationOracle: duplicate TLC fulfillment on channel={} node={:?} offered={} tlc_id={} payment={}",
+                s.channel,
+                s.node,
+                s.offered,
+                s.id,
+                s.payment
+            );
+        }
+        for (&(channel, offerer, id), &(payment, amount)) in &offered {
+            let mut matched = 0usize;
+            for (&(r_channel, receiver, r_id), &(r_payment, r_amount)) in &received {
+                if r_channel == channel && r_id == id && receiver != offerer {
+                    matched += 1;
+                    ensure!(
+                        r_payment == payment && r_amount == amount,
+                        "HostedChannelConservationOracle: offered/received mismatch on channel={channel} tlc_id={id}: ({payment},{amount}) vs ({r_payment},{r_amount})"
+                    );
+                }
+            }
+            ensure!(
+                matched <= 1,
+                "HostedChannelConservationOracle: multiple receiving endpoints ({matched}) matched channel={channel} offerer={offerer:?} tlc_id={id}"
+            );
+        }
+
+        let Some(lsp_node) = harness.lsp_node else {
+            return Ok(());
+        };
+        if !harness.node_available(lsp_node) {
+            return Ok(());
+        }
+        let lsp_store = harness.store(lsp_node)?;
+        for ns in lsp_store.hosted_tenant_namespaces() {
+            let tenant_store = lsp_store.namespaced(ns.clone());
+            for tenant_ch in tenant_store.get_all_channel_states() {
+                if tenant_ch.state != ChannelState::ChannelReady {
+                    continue;
+                }
+                let channel_id = tenant_ch.get_id();
+                let lsp_ch = lsp_store
+                    .get_channel_actor_state(&channel_id)
+                    .with_context(|| {
+                        format!(
+                            "HostedChannelConservationOracle: hosted channel {channel_id} in {ns:?} missing on LSP node"
+                        )
+                    })?;
+                if lsp_ch.state != ChannelState::ChannelReady {
+                    continue;
+                }
+                ensure!(
+                    lsp_ch.get_local_balance() == tenant_ch.get_remote_balance()
+                        && lsp_ch.get_remote_balance() == tenant_ch.get_local_balance(),
+                    "HostedChannelConservationOracle: balance asymmetry on hosted channel {channel_id} ({ns:?}): lsp=[{},{}] tenant=[{},{}]",
+                    lsp_ch.get_local_balance(),
+                    lsp_ch.get_remote_balance(),
+                    tenant_ch.get_local_balance(),
+                    tenant_ch.get_remote_balance(),
+                );
+                let lsp_cn = lsp_ch.get_current_commitment_numbers();
+                let tenant_cn = tenant_ch.get_current_commitment_numbers();
+                ensure!(
+                    lsp_cn.local == tenant_cn.remote && lsp_cn.remote == tenant_cn.local,
+                    "HostedChannelConservationOracle: commitment number asymmetry on hosted channel {channel_id} ({ns:?}): lsp={lsp_cn:?} tenant={tenant_cn:?}",
+                );
+                ensure!(
+                    !lsp_ch.any_tlc_pending() && !tenant_ch.any_tlc_pending(),
+                    "HostedChannelConservationOracle: hosted channel {channel_id} ({ns:?}) still has pending TLCs after drain"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Global Sphinx error-decoding oracle asserting that honest nodes never decode
@@ -748,9 +1241,9 @@ impl WatchtowerWatchSetOracle {
             let Some(tower_store) = tower.store.borrow().clone() else {
                 continue;
             };
-            let watched: std::collections::BTreeSet<Hash256> = tower_store
-                .get_watch_channels_with_nodes()
-                .into_iter()
+            let all_watched = tower_store.get_watch_channels_with_nodes();
+            let watched: std::collections::BTreeSet<Hash256> = all_watched
+                .iter()
                 .filter(|(owner, _)| *owner == NodeId::local())
                 .map(|(_, data)| data.channel_id)
                 .collect();
@@ -764,6 +1257,34 @@ impl WatchtowerWatchSetOracle {
                         NAMES[node],
                         tower.name(),
                     );
+                }
+            }
+            if harness.lsp_node == Some(node) {
+                use fnn::lsp::TenantRegistryStore;
+                let lsp_meta = node_store.namespaced(NodeNamespace::lsp_metadata());
+                let hosted_watched_rows = node_store.get_watch_channels_with_nodes();
+                if let Ok(tenants) = lsp_meta.list_tenants() {
+                    for tenant in tenants {
+                        let tenant_node_id =
+                            fnn::lsp::tenant_watchtower_node_id(&tenant.tenant_pubkey);
+                        let tenant_watched: BTreeSet<Hash256> = hosted_watched_rows
+                            .iter()
+                            .filter(|(owner, _)| *owner == tenant_node_id)
+                            .map(|(_, data)| data.channel_id)
+                            .collect();
+                        let tenant_store = node_store
+                            .namespaced(NodeNamespace::hosted_tenant(tenant.tenant_id.as_str()));
+                        for state in tenant_store.get_all_channel_states() {
+                            if state.state == ChannelState::ChannelReady {
+                                let channel_id = state.get_id();
+                                ensure!(
+                                    tenant_watched.contains(&channel_id),
+                                    "WatchtowerWatchSetOracle: hosted tenant {} active ChannelReady channel {channel_id} is missing from LSP watchtower store under {tenant_node_id:?}",
+                                    tenant.tenant_id,
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }

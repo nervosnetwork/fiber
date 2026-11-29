@@ -134,17 +134,19 @@ impl Driver {
         })?;
         self.wait_udt_channels_drained(&[&ch_ab, &ch_bd])?;
         self.wait_payment_actor(a)?;
-        let fwd_fee = self.udt_channel_delta(&ch_ab, net_ab)?;
+        let expected_fwd_fee = (fwd_amount * UDT_RELAY_FEE_PPM).div_ceil(1_000_000);
+        let expected_fwd_debit = (fwd_amount + expected_fwd_fee) as i128;
+        let actual_fwd_debit = self.udt_channel_delta(&ch_ab, net_ab)?;
         ensure!(
-            fwd_fee >= fwd_amount as i128,
-            "UDT forward payment did not debit A->relay: delta={fwd_fee}"
+            actual_fwd_debit == expected_fwd_debit,
+            "UDT forward payment A->relay exact fee conservation failed: expected={expected_fwd_debit} (amount={fwd_amount} + fee={expected_fwd_fee}), actual={actual_fwd_debit}"
         );
-        net_ab += fwd_fee;
+        net_ab += expected_fwd_debit;
         net_bd += fwd_amount as i128;
         succeeded += 1;
         self.coverage.hit("udt_payments");
 
-        // 2. Reverse multi-hop UDT payment dst -> relay -> A (validates reverse routing & UDT fees).
+        // 2. Reverse multi-hop UDT payment dst -> relay -> A (validates reverse routing & exact UDT fees).
         let rev_amount: u128 = 6_000;
         let rev_pre = Hash256::from(rng.random::<[u8; 32]>());
         let rev_inv = self.add_udt_invoice(a, rev_amount, rev_pre, true, udt_script.clone())?;
@@ -171,13 +173,15 @@ impl Driver {
         })?;
         self.wait_udt_channels_drained(&[&ch_ab, &ch_bd])?;
         self.wait_payment_actor(dst)?;
-        net_ab -= rev_amount as i128;
-        let rev_debit_bd = self.udt_channel_delta(&ch_bd, net_bd)?;
+        // ch_ab was opened with fee = 0 ppm in both directions, so reverse relay fee is exactly 0.
+        let expected_rev_debit = -(rev_amount as i128);
+        let actual_rev_debit = self.udt_channel_delta(&ch_bd, net_bd)?;
         ensure!(
-            rev_debit_bd <= -(rev_amount as i128),
-            "UDT reverse payment did not debit dst->relay: delta={rev_debit_bd}"
+            actual_rev_debit == expected_rev_debit,
+            "UDT reverse payment dst->relay exact fee conservation failed: expected={expected_rev_debit}, actual={actual_rev_debit}"
         );
-        net_bd += rev_debit_bd;
+        net_ab -= rev_amount as i128;
+        net_bd += expected_rev_debit;
         succeeded += 1;
         self.coverage.hit("udt_payments");
 
@@ -246,7 +250,42 @@ impl Driver {
                 "UDT channel {} has pending TLCs",
                 ch.channel
             );
+            let cn_a = s_a.get_current_commitment_numbers();
+            let cn_b = s_b.get_current_commitment_numbers();
+            ensure!(
+                cn_a.local == cn_b.remote && cn_a.remote == cn_b.local,
+                "UDT channel {} commitment numbers diverged: a={cn_a:?} b={cn_b:?}",
+                ch.channel
+            );
+            ensure!(
+                s_a.tlc_state.offered_tlcs.next_tlc_id == s_b.tlc_state.received_tlcs.next_tlc_id
+                    && s_b.tlc_state.offered_tlcs.next_tlc_id
+                        == s_a.tlc_state.received_tlcs.next_tlc_id,
+                "UDT channel {} TLC cursor mismatch",
+                ch.channel
+            );
         }
+        crate::oracle::ConsistencyOracle::audit(
+            &self.runtime,
+            &[
+                (
+                    crate::oracle::Endpoint::Public(a),
+                    crate::oracle::Endpoint::Public(dst),
+                    fwd_hash,
+                ),
+                (
+                    crate::oracle::Endpoint::Public(dst),
+                    crate::oracle::Endpoint::Public(a),
+                    rev_hash,
+                ),
+                (
+                    crate::oracle::Endpoint::Public(a),
+                    crate::oracle::Endpoint::Public(dst),
+                    cancel_hash,
+                ),
+            ],
+            &[],
+        )?;
         for node in nodes {
             let store = self.runtime.store(node)?;
             simulation::verify_payment_hash_index(&store)

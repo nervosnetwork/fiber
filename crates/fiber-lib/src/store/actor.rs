@@ -8,8 +8,12 @@ use std::collections::HashSet;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::time::Instant;
 use tracing::{debug, error, info};
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 pub struct StoreActorInitializationParameter<S> {
     pub store: S,
@@ -75,7 +79,9 @@ where
         // Run a high-frequency tick (e.g., 1s) to act as the scheduler engine
         myself.send_interval(Duration::from_secs(1), || StoreActorMessage::PeriodicCheck);
 
-        let first_deadline = Instant::now() - Duration::from_secs(61);
+        let first_deadline = Instant::now()
+            .checked_sub(Duration::from_secs(61))
+            .unwrap_or_else(Instant::now);
 
         Ok(StoreActorState {
             store: args.store,

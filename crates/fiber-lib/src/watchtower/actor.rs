@@ -4304,7 +4304,7 @@ fn build_signed_settlement_tx<S: WatchtowerStore>(
                     // Generate a fresh request ID per issuance so a delayed retry for an evicted
                     // attempt cannot consume the replacement request with stale funding inputs.
                     let request_id = loop {
-                        let candidate = Hash256::from(rand::random::<[u8; 32]>());
+                        let candidate = crate::gen_rand_sha256_hash();
                         let collides_last_applied = external
                             .last_applied
                             .as_ref()

@@ -30,10 +30,19 @@ struct Vfs {
 pub enum DiskFault {
     /// Fail a file write with SQLITE_IOERR_WRITE.
     WriteIo,
+    /// Write a partial/torn prefix before failing with SQLITE_IOERR_WRITE.
+    TornWrite,
     /// Fail a file write with SQLITE_FULL.
     DiskFull,
     /// Fail a file sync with SQLITE_IOERR_FSYNC.
     SyncIo,
+    /// Fail a file read with SQLITE_IOERR_READ.
+    #[allow(dead_code)]
+    ReadIo,
+    /// Fail a lock acquisition with SQLITE_BUSY.
+    Busy,
+    /// Fail a lock acquisition with SQLITE_LOCKED.
+    Locked,
 }
 
 /// Select a batch by the key prefixes it puts and deletes. Supplied conditions must all match.
@@ -52,9 +61,13 @@ struct DiskState {
     skip_batches: u64,
     skip_syncs: u64,
     hit: Option<DiskFault>,
+    total_fault_hits: u64,
     write_ops: u64,
+    read_ops: u64,
     batch_commits: u64,
     sync_ops: u64,
+    wal_path: Option<PathBuf>,
+    last_synced_wal_len: u64,
 }
 
 thread_local! {
@@ -188,9 +201,14 @@ impl SimulatedDisk {
         state.hit = None;
     }
 
-    /// Return the fault actually delivered to SQLite.
+    /// Return the fault actually delivered to SQLite since the last `clear()`.
     pub fn hit(&self) -> Option<DiskFault> {
         lock(&self.0.state).hit
+    }
+
+    /// Cumulative number of faults actually delivered to SQLite across the entire run.
+    pub fn total_fault_hits(&self) -> u64 {
+        lock(&self.0.state).total_fault_hits
     }
 
     /// Total VFS write calls executed on this simulated node's SQLite files.
@@ -217,6 +235,40 @@ impl SimulatedDisk {
         state.skip_batches = 0;
         state.skip_syncs = 0;
         state.hit = None;
+    }
+
+    /// Simulate an abrupt power-loss crash by discarding all `-wal` bytes written since the last
+    /// completed `xSync` on the WAL file and removing the `-shm` index before reopening.
+    /// Returns the number of unsynced WAL bytes discarded.
+    pub fn discard_unsynced_wal(&self) -> Result<u64, String> {
+        let (wal_path, synced_len) = {
+            let state = lock(&self.0.state);
+            let wal = state
+                .wal_path
+                .clone()
+                .unwrap_or_else(|| self.0.path.join("data.sqlite-wal"));
+            (wal, state.last_synced_wal_len)
+        };
+        let shm_path = self.0.path.join("data.sqlite-shm");
+        if shm_path.exists() {
+            let _ = std::fs::remove_file(&shm_path);
+        }
+        if !wal_path.exists() {
+            return Ok(0);
+        }
+        let current_len = std::fs::metadata(&wal_path)
+            .map_err(|e| e.to_string())?
+            .len();
+        if current_len <= synced_len {
+            return Ok(0);
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&wal_path)
+            .map_err(|e| e.to_string())?;
+        file.set_len(synced_len).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        Ok(current_len - synced_len)
     }
 }
 
@@ -252,6 +304,16 @@ struct FileTail {
     methods: sqlite3_io_methods,
     original: *const sqlite3_io_methods,
     disk: Arc<Mutex<DiskState>>,
+    path: PathBuf,
+    is_wal: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VfsOp {
+    Read,
+    Write,
+    Sync,
+    Lock,
 }
 
 fn register() -> Result<Vfs, String> {
@@ -298,52 +360,95 @@ unsafe extern "C" fn open(
         let Some(parent_open) = (*parent).xOpen else {
             return ffi::SQLITE_CANTOPEN;
         };
+        let is_persistent_file = (flags
+            & (ffi::SQLITE_OPEN_MAIN_DB | ffi::SQLITE_OPEN_WAL | ffi::SQLITE_OPEN_MAIN_JOURNAL))
+            != 0;
+        let resolved = if filename.is_null() {
+            None
+        } else {
+            let name = CStr::from_ptr(filename).to_string_lossy();
+            if name.is_empty() {
+                None
+            } else {
+                let file_path = PathBuf::from(name.as_ref());
+                let canonical_dir = file_path.parent().and_then(|dir| dir.canonicalize().ok());
+                let disk = canonical_dir.as_ref().and_then(|dir| {
+                    let disks = lock(&DISKS);
+                    dir.ancestors()
+                        .find_map(|ancestor| disks.get(ancestor).and_then(Weak::upgrade))
+                });
+                if disk.is_none() && is_persistent_file {
+                    return ffi::SQLITE_CANTOPEN;
+                }
+                disk.map(|disk| {
+                    let is_wal = (flags & ffi::SQLITE_OPEN_WAL) != 0 || name.ends_with("-wal");
+                    (disk, file_path, is_wal)
+                })
+            }
+        };
         let result = parent_open(parent, filename, file, flags, out);
-        if result != ffi::SQLITE_OK || filename.is_null() || (*file).pMethods.is_null() {
+        if result != ffi::SQLITE_OK || (*file).pMethods.is_null() {
             return result;
         }
-        let name = CStr::from_ptr(filename).to_string_lossy();
-        let Some(directory) = Path::new(name.as_ref()).parent() else {
+        let Some((disk, file_path, is_wal)) = resolved else {
             return result;
         };
-        let Some(disk) = lock(&DISKS).get(directory).and_then(Weak::upgrade) else {
-            return result;
-        };
+        if is_wal {
+            let mut state = lock(&disk);
+            state.wal_path = Some(file_path.clone());
+            if let Ok(meta) = std::fs::metadata(&file_path) {
+                if state.last_synced_wal_len == 0 || meta.len() < state.last_synced_wal_len {
+                    state.last_synced_wal_len = meta.len();
+                }
+            }
+        }
         let original = (*file).pMethods;
         let mut methods = *original;
         methods.xClose = Some(close);
+        methods.xRead = Some(read);
         methods.xWrite = Some(write);
         methods.xSync = Some(sync);
+        methods.xLock = Some(lock_file);
+        if (*original).xShmLock.is_some() {
+            methods.xShmLock = Some(shm_lock);
+        }
         let tail = file.cast::<u8>().add(vfs.tail_offset).cast::<FileTail>();
         tail.write(FileTail {
             methods,
             original,
             disk,
+            path: file_path,
+            is_wal,
         });
         (*file).pMethods = ptr::addr_of!((*tail).methods);
         result
     }
 }
 
-fn fault(disk: &Mutex<DiskState>, sync: bool) -> Option<c_int> {
+fn fault(disk: &Mutex<DiskState>, op: VfsOp) -> Option<(DiskFault, c_int)> {
     let mut state = lock(disk);
-    if sync {
-        state.sync_ops = state.sync_ops.saturating_add(1);
-    } else {
-        state.write_ops = state.write_ops.saturating_add(1);
+    match op {
+        VfsOp::Sync => state.sync_ops = state.sync_ops.saturating_add(1),
+        VfsOp::Write => state.write_ops = state.write_ops.saturating_add(1),
+        VfsOp::Read => state.read_ops = state.read_ops.saturating_add(1),
+        VfsOp::Lock => {}
     }
     let plan = state.armed?;
     if state.batch.is_some() && !ACTIVE_BATCH.with(|active| ptr::eq(active.get(), disk)) {
         return None;
     }
-    if sync && state.skip_syncs > 0 {
+    if op == VfsOp::Sync && state.skip_syncs > 0 {
         state.skip_syncs -= 1;
         return None;
     }
-    let result = match (plan, sync) {
-        (DiskFault::WriteIo, false) => ffi::SQLITE_IOERR_WRITE,
-        (DiskFault::DiskFull, false) => ffi::SQLITE_FULL,
-        (DiskFault::SyncIo, true) => ffi::SQLITE_IOERR_FSYNC,
+    let result = match (plan, op) {
+        (DiskFault::WriteIo, VfsOp::Write) => ffi::SQLITE_IOERR_WRITE,
+        (DiskFault::TornWrite, VfsOp::Write) => ffi::SQLITE_IOERR_WRITE,
+        (DiskFault::DiskFull, VfsOp::Write) => ffi::SQLITE_FULL,
+        (DiskFault::SyncIo, VfsOp::Sync) => ffi::SQLITE_IOERR_FSYNC,
+        (DiskFault::ReadIo, VfsOp::Read) => ffi::SQLITE_IOERR_READ,
+        (DiskFault::Busy, VfsOp::Lock) => ffi::SQLITE_BUSY,
+        (DiskFault::Locked, VfsOp::Lock) => ffi::SQLITE_LOCKED,
         _ => return None,
     };
     state.armed = None;
@@ -351,7 +456,8 @@ fn fault(disk: &Mutex<DiskState>, sync: bool) -> Option<c_int> {
     state.skip_batches = 0;
     state.skip_syncs = 0;
     state.hit = Some(plan);
-    Some(result)
+    state.total_fault_hits = state.total_fault_hits.saturating_add(1);
+    Some((plan, result))
 }
 
 unsafe fn tail(file: *mut sqlite3_file) -> *mut FileTail {
@@ -374,6 +480,25 @@ unsafe extern "C" fn close(file: *mut sqlite3_file) -> c_int {
     }
 }
 
+unsafe extern "C" fn read(
+    file: *mut sqlite3_file,
+    data: *mut c_void,
+    bytes: c_int,
+    offset: sqlite3_int64,
+) -> c_int {
+    unsafe {
+        let tail = &*tail(file);
+        if let Some((_, code)) = fault(&tail.disk, VfsOp::Read) {
+            return code;
+        }
+        (*tail.original)
+            .xRead
+            .map_or(ffi::SQLITE_IOERR_READ, |read| {
+                read(file, data, bytes, offset)
+            })
+    }
+}
+
 unsafe extern "C" fn write(
     file: *mut sqlite3_file,
     data: *const c_void,
@@ -384,13 +509,20 @@ unsafe extern "C" fn write(
     // precisely the same file pointer and arguments when the operation passes.
     unsafe {
         let tail = &*tail(file);
-        fault(&tail.disk, false).unwrap_or_else(|| {
-            (*tail.original)
-                .xWrite
-                .map_or(ffi::SQLITE_IOERR_WRITE, |write| {
-                    write(file, data, bytes, offset)
-                })
-        })
+        if let Some((plan, code)) = fault(&tail.disk, VfsOp::Write) {
+            if plan == DiskFault::TornWrite && bytes > 1 {
+                if let Some(parent_write) = (*tail.original).xWrite {
+                    // Persist a torn half-page/half-frame prefix before returning the I/O error.
+                    let _ = parent_write(file, data, bytes / 2, offset);
+                }
+            }
+            return code;
+        }
+        (*tail.original)
+            .xWrite
+            .map_or(ffi::SQLITE_IOERR_WRITE, |write| {
+                write(file, data, bytes, offset)
+            })
     }
 }
 
@@ -398,11 +530,53 @@ unsafe extern "C" fn sync(file: *mut sqlite3_file, flags: c_int) -> c_int {
     // SAFETY: as for xWrite, SQLite keeps the opened file and methods alive.
     unsafe {
         let tail = &*tail(file);
-        fault(&tail.disk, true).unwrap_or_else(|| {
-            (*tail.original)
-                .xSync
-                .map_or(ffi::SQLITE_IOERR_FSYNC, |sync| sync(file, flags))
-        })
+        if let Some((_, code)) = fault(&tail.disk, VfsOp::Sync) {
+            return code;
+        }
+        let code = (*tail.original)
+            .xSync
+            .map_or(ffi::SQLITE_IOERR_FSYNC, |sync| sync(file, flags));
+        if code == ffi::SQLITE_OK && tail.is_wal {
+            if let Ok(meta) = std::fs::metadata(&tail.path) {
+                let mut state = lock(&tail.disk);
+                state.wal_path = Some(tail.path.clone());
+                state.last_synced_wal_len = meta.len();
+            }
+        }
+        code
+    }
+}
+
+unsafe extern "C" fn lock_file(file: *mut sqlite3_file, level: c_int) -> c_int {
+    unsafe {
+        let tail = &*tail(file);
+        if level > ffi::SQLITE_LOCK_NONE {
+            if let Some((_, code)) = fault(&tail.disk, VfsOp::Lock) {
+                return code;
+            }
+        }
+        (*tail.original)
+            .xLock
+            .map_or(ffi::SQLITE_OK, |lock_fn| lock_fn(file, level))
+    }
+}
+
+unsafe extern "C" fn shm_lock(
+    file: *mut sqlite3_file,
+    offset: c_int,
+    n: c_int,
+    flags: c_int,
+) -> c_int {
+    unsafe {
+        let tail = &*tail(file);
+        if (flags & ffi::SQLITE_SHM_LOCK) != 0 && (flags & ffi::SQLITE_SHM_EXCLUSIVE) != 0 {
+            if let Some((_, code)) = fault(&tail.disk, VfsOp::Lock) {
+                return code;
+            }
+        }
+        (*tail.original)
+            .xShmLock
+            .map_or(ffi::SQLITE_OK, |shm_fn| shm_fn(file, offset, n, flags))
     }
 }
 
@@ -554,5 +728,116 @@ mod tests {
                 "partial commit: {values:?}"
             );
         }
+    }
+
+    #[test]
+    fn torn_write_read_lock_unregistered_fail_closed_and_wal_power_loss() {
+        // 1. Fail-closed open on an unregistered directory using VFS_NAME.
+        let unregistered = tempfile::tempdir().unwrap();
+        let _ensure_vfs = SimulatedDisk::new(tempfile::tempdir().unwrap().path()).unwrap();
+        assert!(
+            Connection::open_with_flags_and_vfs(
+                unregistered.path().join("data.sqlite"),
+                OpenFlags::default(),
+                VFS_NAME,
+            )
+            .is_err(),
+            "opening a persistent DB in an unregistered directory must fail closed"
+        );
+
+        // 2. TornWrite preserves atomicity and SQLite integrity on reopen.
+        let temp = tempfile::tempdir().unwrap();
+        let disk = SimulatedDisk::new(temp.path()).unwrap();
+        let mut store = Store::open_db(temp.path()).unwrap();
+        store.set_sync_writes(true);
+        store.put(b"k/1", b"v1");
+        disk.arm(DiskFault::TornWrite);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut batch = store.batch();
+            batch.put(b"k/1", b"v2");
+            batch.put(b"k/2", b"v2");
+            batch.commit();
+        }))
+        .is_err());
+        assert_eq!(disk.hit(), Some(DiskFault::TornWrite));
+        drop(store);
+        disk.clear();
+        let reopened = Store::open_db(temp.path()).unwrap();
+        assert_eq!(reopened.get(b"k/1").as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(reopened.get(b"k/2"), None);
+
+        // 3. Single-key put matches prefix batch target, and ReadIo/Busy/Locked fire cleanly.
+        disk.arm_batch(
+            DiskFault::WriteIo,
+            BatchTarget {
+                put_prefix: Some(b"single/".to_vec()),
+                delete_prefix: None,
+            },
+        );
+        reopened.put(b"other/a", b"ok");
+        assert_eq!(disk.hit(), None);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reopened.put(b"single/a", b"boom");
+        }))
+        .is_err());
+        assert_eq!(disk.hit(), Some(DiskFault::WriteIo));
+        drop(reopened);
+        disk.clear();
+
+        for (fault, expected) in [
+            (DiskFault::ReadIo, ffi::SQLITE_IOERR_READ),
+            (DiskFault::Busy, ffi::SQLITE_BUSY),
+            (DiskFault::Locked, ffi::SQLITE_LOCKED),
+        ] {
+            let conn = Connection::open_with_flags_and_vfs(
+                temp.path().join("data.sqlite"),
+                OpenFlags::default(),
+                VFS_NAME,
+            )
+            .unwrap();
+            conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+            let _ = conn.execute_batch("PRAGMA cache_size = 0;");
+            disk.arm(fault);
+            let err = if fault == DiskFault::ReadIo {
+                conn.query_row("SELECT count(*) FROM kv_store", [], |r| r.get::<_, i64>(0))
+                    .unwrap_err()
+            } else {
+                conn.execute("INSERT OR REPLACE INTO kv_store VALUES (X'aa', X'bb')", [])
+                    .unwrap_err()
+            };
+            assert_eq!(err.sqlite_error().unwrap().extended_code, expected);
+            assert_eq!(disk.hit(), Some(fault));
+            disk.clear();
+        }
+
+        // 4. WAL power-loss discard: synchronous=FULL survives intact; synchronous=NORMAL drops
+        // unsynced tail cleanly while keeping database readable and integrity-valid.
+        let full_dir = tempfile::tempdir().unwrap();
+        let full_disk = SimulatedDisk::new(full_dir.path()).unwrap();
+        let mut full_store = Store::open_db(full_dir.path()).unwrap();
+        full_store.set_sync_writes(true);
+        full_store.put(b"durable", b"yes");
+        drop(full_store);
+        assert_eq!(full_disk.discard_unsynced_wal().unwrap(), 0);
+        let reopened_full = Store::open_db(full_dir.path()).unwrap();
+        assert_eq!(
+            reopened_full.get(b"durable").as_deref(),
+            Some(b"yes".as_slice())
+        );
+
+        let normal_dir = tempfile::tempdir().unwrap();
+        let normal_disk = SimulatedDisk::new(normal_dir.path()).unwrap();
+        let normal_store = Store::open_db(normal_dir.path()).unwrap();
+        assert!(!normal_store.sync_writes());
+        normal_store.put(b"unsynced", b"maybe-lost");
+        // Simulate hard power loss before close (do not checkpoint cleanly first).
+        let discarded = normal_disk.discard_unsynced_wal().unwrap();
+        drop(normal_store);
+        assert!(
+            discarded > 0,
+            "expected unsynced WAL bytes under synchronous=NORMAL"
+        );
+        let reopened_normal = Store::open_db(normal_dir.path()).unwrap();
+        assert_eq!(reopened_normal.get(b"unsynced"), None);
     }
 }

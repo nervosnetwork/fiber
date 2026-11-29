@@ -85,25 +85,36 @@ impl SimulatedChainClock {
         );
         self.header(elapsed / BLOCK_MS)
     }
-}
 
-impl SimulatedChainDriver for SimulatedChainClock {
-    fn is_active(&self) -> bool {
-        self.settlement_epoch_ms.get().is_some()
-    }
-
-    fn validate_spend(&self, state: &MockChainState, tx: &TransactionView) -> anyhow::Result<()> {
-        if tx.inputs().is_empty() {
-            // Synthetic funding and fee cells provide the starting value in DST.
+    pub(crate) fn verify_inputs_maturity(
+        &self,
+        state: &MockChainState,
+        inputs: &[ckb_types::packed::CellInput],
+    ) -> anyhow::Result<()> {
+        if inputs.is_empty() {
             return Ok(());
         }
+        if !self.is_active() {
+            let any_nonzero_since = inputs
+                .iter()
+                .any(|input| Unpack::<u64>::unpack(&input.since()) != 0);
+            if !any_nonzero_since {
+                for input in inputs {
+                    anyhow::ensure!(
+                        confirmed_cell(state, &input.previous_output()).is_some(),
+                        "unknown simulated input {}",
+                        input.previous_output()
+                    );
+                }
+                return Ok(());
+            }
+            self.activate();
+        }
         let tip = self.tip();
-        let mut total_inputs = 0u128;
-        for input in tx.inputs() {
+        for input in inputs {
             let cell = confirmed_cell(state, &input.previous_output()).ok_or_else(|| {
                 anyhow::anyhow!("unknown simulated input {}", input.previous_output())
             })?;
-            total_inputs += u128::from(Unpack::<u64>::unpack(&cell.output.capacity()));
             let since = Since::from_raw_value(input.since().unpack());
             anyhow::ensure!(since.flags_is_valid(), "invalid since flags");
             let (metric, value) = since
@@ -137,6 +148,29 @@ impl SimulatedChainDriver for SimulatedChainClock {
                 }
             };
             anyhow::ensure!(mature, "simulated transaction has an immature input");
+        }
+        Ok(())
+    }
+}
+
+impl SimulatedChainDriver for SimulatedChainClock {
+    fn is_active(&self) -> bool {
+        self.settlement_epoch_ms.get().is_some()
+    }
+
+    fn validate_spend(&self, state: &MockChainState, tx: &TransactionView) -> anyhow::Result<()> {
+        if tx.inputs().is_empty() {
+            // Synthetic funding and fee cells provide the starting value in DST.
+            return Ok(());
+        }
+        let inputs: Vec<_> = tx.inputs().into_iter().collect();
+        self.verify_inputs_maturity(state, &inputs)?;
+        let mut total_inputs = 0u128;
+        for input in &inputs {
+            let cell = confirmed_cell(state, &input.previous_output()).ok_or_else(|| {
+                anyhow::anyhow!("unknown simulated input {}", input.previous_output())
+            })?;
+            total_inputs += u128::from(Unpack::<u64>::unpack(&cell.output.capacity()));
         }
         let total_outputs: u128 = tx
             .outputs()

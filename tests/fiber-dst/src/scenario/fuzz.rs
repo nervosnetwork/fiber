@@ -1041,7 +1041,7 @@ impl Driver {
         if after3_1.state == ChannelState::ChannelReady {
             self.wait_online(0, 1, &ch_fuzz)?;
         } else {
-            self.fuzz_converge_channel_close(ch_fuzz, &mut closed_channels)?;
+            self.fuzz_converge_channel_close(ch_fuzz, false, &mut closed_channels)?;
         }
         self.coverage.hit("fuzz_state3_channel_ready_burst");
         self.coverage
@@ -1195,7 +1195,7 @@ impl Driver {
             ));
             self.advance_clock_by(REESTABLISH_TIMEOUT_ADVANCE_MS);
             self.trigger_channel_maintenance([0, 1])?;
-            self.fuzz_converge_channel_close(ch_reest, &mut closed_channels)?;
+            self.fuzz_converge_channel_close(ch_reest, true, &mut closed_channels)?;
         }
         self.coverage.hit("fuzz_state4_reestablishing");
 
@@ -1406,6 +1406,7 @@ impl Driver {
     fn fuzz_converge_channel_close(
         &mut self,
         channel: Hash256,
+        require_autonomous: bool,
         closed_channels: &mut Vec<(Endpoint, Endpoint, Hash256)>,
     ) -> Result<()> {
         let already_closed = self.runtime.channel(1, &channel).and_then(|st| {
@@ -1430,6 +1431,11 @@ impl Driver {
             }
             match auto_commit {
                 Some(tx) => tx,
+                None if require_autonomous => {
+                    anyhow::bail!(
+                        "ORACLE VIOLATION: channel {channel} failed to autonomously force-close after timeout"
+                    );
+                }
                 None => self.confirm_force_close(channel, 1, 0)?,
             }
         };

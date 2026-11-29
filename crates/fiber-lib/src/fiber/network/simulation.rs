@@ -1,4 +1,4 @@
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
 use ractor::{Actor, ActorRef};
 use tokio::sync::{mpsc, RwLock};
@@ -8,13 +8,74 @@ use crate::ckb::tests::test_utils::{
 };
 use crate::ckb::CkbChainMessage;
 use crate::fiber::graph::NetworkGraph;
+use crate::fiber::peer_message_policy::PeerMessagePolicy;
 use crate::fiber::types::BroadcastMessageWithTimestamp;
-use crate::fiber::{FiberConfig, Privkey};
+use crate::fiber::{FiberConfig, Privkey, Pubkey};
 use crate::signing::SigningEvents;
 use crate::simulation::SimulatedChainClientHook;
 use crate::store::Store;
 
-use super::{NetworkActor, NetworkActorMessage, NetworkActorStartArguments, NetworkServiceEvent};
+use super::{
+    admit_inbound_fiber_message, FiberIngressPermit, InboundFiberAdmission, NetworkActor,
+    NetworkActorMessage, NetworkActorStartArguments, NetworkServiceEvent,
+};
+
+/// Admission outcome from production [`PeerMessagePolicy`] on a simulated transport link.
+#[derive(Debug)]
+pub enum SimulatedPeerAdmission {
+    /// Admitted with a live [`FiberIngressPermit`] holding global ingress budget.
+    Admitted(FiberIngressPermit),
+    /// Rate-limit or global ingress budget exceeded; disconnect peer.
+    Disconnect,
+    /// Repeated violation threshold reached or peer is currently banned; disconnect & reject reconnects.
+    Ban,
+}
+
+/// Handle to a simulated node's production [`PeerMessagePolicy`].
+#[derive(Clone, Debug)]
+pub struct SimulatedPeerPolicy {
+    policy: Arc<StdMutex<PeerMessagePolicy>>,
+}
+
+impl SimulatedPeerPolicy {
+    /// Return whether `peer` is currently banned at the active simulation clock.
+    pub fn is_banned(&self, peer: &Pubkey) -> bool {
+        self.policy
+            .lock()
+            .expect("peer message policy lock")
+            .is_banned(peer, crate::now_timestamp_as_millis_u64())
+    }
+
+    /// Admit an inbound frame of `bytes` from `peer` through production rate limits & ingress budget.
+    pub fn admit(&self, peer: &Pubkey, bytes: u64) -> SimulatedPeerAdmission {
+        match admit_inbound_fiber_message(
+            &self.policy,
+            peer,
+            bytes,
+            crate::now_timestamp_as_millis_u64(),
+        ) {
+            InboundFiberAdmission::Admitted(permit) => SimulatedPeerAdmission::Admitted(permit),
+            InboundFiberAdmission::Disconnect => SimulatedPeerAdmission::Disconnect,
+            InboundFiberAdmission::Ban => SimulatedPeerAdmission::Ban,
+        }
+    }
+
+    /// Record an invalid frame (malformed/oversized) from `peer`; returns `true` if now banned.
+    pub fn record_invalid(&self, peer: &Pubkey) -> bool {
+        self.policy
+            .lock()
+            .expect("peer message policy lock")
+            .record_invalid(peer, crate::now_timestamp_as_millis_u64())
+    }
+
+    /// Notify policy of peer disconnect so depleted buckets persist across reconnects.
+    pub fn on_disconnected(&self, peer: &Pubkey) {
+        self.policy
+            .lock()
+            .expect("peer message policy lock")
+            .on_disconnected(peer, crate::now_timestamp_as_millis_u64());
+    }
+}
 
 /// A Fiber data plane and its service events, owned by the current host runtime.
 pub struct SimulatedNode {
@@ -32,6 +93,10 @@ pub struct SimulatedNode {
     pub signing_events: SigningEvents,
     /// Shared mock CKB RPC client wired into the node and optional LSP runtime.
     pub chain_client: MockCkbChainClient,
+    /// Shared production `PeerMessagePolicy` enforcing rate limits, bans, and ingress permits.
+    pub peer_policy: SimulatedPeerPolicy,
+    /// Notifies the simulator transport whenever production policy or overflow disconnects a peer.
+    pub peer_disconnects: mpsc::UnboundedReceiver<Pubkey>,
 }
 
 impl Drop for SimulatedNode {
@@ -75,6 +140,10 @@ pub async fn start_node(
     let graph = NetworkGraph::new(store.clone(), private_key.pubkey(), true);
     let (sender, events) = mpsc::channel(512);
     let (broadcast, broadcasts) = mpsc::unbounded_channel();
+    let (peer_disconnect, peer_disconnects) = mpsc::unbounded_channel();
+    let policy = Arc::new(StdMutex::new(PeerMessagePolicy::new(
+        config.peer_message_policy,
+    )));
     let signing_events = SigningEvents::default();
     let mut node = NetworkActor::new(
         sender,
@@ -89,6 +158,8 @@ pub async fn start_node(
         key: private_key,
         entropy,
         broadcast,
+        policy: policy.clone(),
+        peer_disconnect,
     });
     let (actor, task) = Actor::spawn(
         None,
@@ -108,6 +179,8 @@ pub async fn start_node(
         chain_actor,
         signing_events,
         chain_client,
+        peer_policy: SimulatedPeerPolicy { policy },
+        peer_disconnects,
     })
 }
 
@@ -115,4 +188,6 @@ pub(super) struct SimulatedTransport {
     pub key: Privkey,
     pub entropy: [u8; 32],
     pub broadcast: mpsc::UnboundedSender<Vec<BroadcastMessageWithTimestamp>>,
+    pub policy: Arc<StdMutex<PeerMessagePolicy>>,
+    pub peer_disconnect: mpsc::UnboundedSender<Pubkey>,
 }

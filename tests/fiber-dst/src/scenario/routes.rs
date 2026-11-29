@@ -73,6 +73,132 @@ impl Driver {
         self.runtime.note(format_args!(
             "multihop settled {payment} amount={AMOUNT} relay_fee={FEE}"
         ));
+
+        // Exercise ForwardRemoveFail dual-write boundary: pay an unknown payment hash to C so C
+        // returns RemoveTlc(Fail), crash relay B right before forwarding fail upstream, and verify
+        // B durably relays the failure to A after restart with zero balance drift.
+        let fail_cut = Fault::ProtocolPause {
+            node: 1,
+            channel: edges[1].channel,
+            point: ProtocolPoint::ForwardRemoveFail,
+            preceding_hits: 0,
+        }
+        .inject(&mut self.runtime)?;
+        let bad_hash = Hash256::from([0x77; 32]);
+        let failed_pay = self.pay(
+            0,
+            SendPaymentCommand {
+                target_pubkey: Some(self.runtime.peers[2]),
+                amount: Some(AMOUNT),
+                payment_hash: Some(bad_hash),
+                max_fee_amount: Some(FEE * 2),
+                max_fee_rate: Some(20),
+                ..Default::default()
+            },
+        )?;
+        self.until("relay B hits ForwardRemoveFail dual-write boundary", |s| {
+            Ok(fail_cut.hit(&s.runtime).then_some(()))
+        })?;
+        self.coverage.arm("pause:ForwardRemoveFail");
+        self.coverage.record_fired("pause:ForwardRemoveFail", 1);
+        let crash_fail = Fault::Crash(1).inject(&mut self.runtime)?;
+        fail_cut.heal(&mut self.runtime);
+        self.wait_links_down(1, &[0, 2])?;
+        crash_fail.heal(&mut self.runtime);
+        self.until(
+            "failed multihop payment propagates back to payer A after relay crash",
+            |s| {
+                let failed = s.runtime.payment_status(0, failed_pay) == Some(PaymentStatus::Failed);
+                let drained = edges.iter().all(|edge| {
+                    [edge.sender, edge.receiver].into_iter().all(|node| {
+                        s.runtime.channel(node, &edge.channel).is_some_and(|st| {
+                            st.state == ChannelState::ChannelReady
+                                && !st.tlc_state.waiting_ack
+                                && !st.any_tlc_pending()
+                        })
+                    })
+                });
+                Ok((failed && drained).then_some(()))
+            },
+        )
+        .with_context(|| {
+            let channels: Vec<_> = edges
+                .iter()
+                .flat_map(|edge| {
+                    [edge.sender, edge.receiver].into_iter().map(|node| {
+                        let summary = self.runtime.channel(node, &edge.channel).map(|st| {
+                            (
+                                st.state,
+                                st.tlc_state.waiting_ack,
+                                st.tlc_state.all_tlcs().count(),
+                            )
+                        });
+                        (NAMES[node], edge.channel, summary)
+                    })
+                })
+                .collect();
+            format!(
+                "failed_pay status={:?} channels={channels:?}",
+                self.runtime.payment_status(0, failed_pay),
+            )
+        })?;
+        self.wait_payment_actor(0)?;
+        self.runtime.note(format_args!(
+            "multihop ForwardRemoveFail crash recovered {failed_pay}"
+        ));
+
+        // Exercise ClosingSignedPersisted dual-write boundary on cooperative close of A-B.
+        let close_cut = Fault::ProtocolPause {
+            node: 0,
+            channel: edges[0].channel,
+            point: ProtocolPoint::ClosingSignedPersisted,
+            preceding_hits: 0,
+        }
+        .inject(&mut self.runtime)?;
+        let close_reply = self.runtime.request(0, |reply| {
+            fnn::fiber::FiberActorCommand::ControlFiberChannel(
+                fnn::fiber::channel::ChannelCommandWithId {
+                    channel_id: edges[0].channel,
+                    command: fnn::fiber::channel::ChannelCommand::Shutdown(
+                        fnn::fiber::channel::ShutdownCommand {
+                            close_script: None,
+                            fee_rate: None,
+                            force: false,
+                        },
+                        reply,
+                    ),
+                },
+            )
+        })?;
+        self.reply("request cooperative close on A-B", close_reply)?;
+        self.until("node A hits ClosingSignedPersisted boundary", |s| {
+            Ok(close_cut.hit(&s.runtime).then_some(()))
+        })?;
+        self.coverage.arm("pause:ClosingSignedPersisted");
+        self.coverage
+            .record_fired("pause:ClosingSignedPersisted", 1);
+        let crash_close = Fault::Crash(0).inject(&mut self.runtime)?;
+        close_cut.heal(&mut self.runtime);
+        self.wait_links_down(0, &[1])?;
+        crash_close.heal(&mut self.runtime);
+        self.until(
+            "cooperative close A-B confirms on both sides after ClosingSignedPersisted crash",
+            |s| {
+                let closed = [0, 1].into_iter().all(|node| {
+                    s.runtime
+                        .channel(node, &edges[0].channel)
+                        .is_some_and(|st| {
+                            matches!(st.state, ChannelState::Closed(_))
+                                && st.shutdown_transaction_hash.is_some()
+                        })
+                });
+                Ok(closed.then_some(()))
+            },
+        )?;
+        self.runtime.note(format_args!(
+            "multihop ClosingSignedPersisted crash recovered channel={}",
+            edges[0].channel
+        ));
         Ok(())
     }
 

@@ -15,7 +15,7 @@ use fnn::watchtower::{WatchtowerMessage, WatchtowerStore};
 use super::faults::Fault;
 use super::{receive, Driver};
 use crate::host::{FrameDelay, FrameLoss, NAMES};
-use crate::tower::{Tower, TowerMode};
+use crate::tower::{Tower, TowerMode, TowerRpcFault};
 
 impl Driver {
     pub(super) fn confirm_force_close(
@@ -468,13 +468,20 @@ impl Driver {
             ));
             self.runtime.set_tower_partition(payee, false)?;
             // Production forwarding logs a failed RPC and proceeds to the next event.
+            // Inject a duplicate `create_preimage` RPC on recovery to verify idempotency.
+            tower.rpc.set_fault(Some(TowerRpcFault::DuplicateRequest {
+                method: Some("create_preimage"),
+                copies: 2,
+                once: true,
+            }));
             self.reveal_preimage(payee, payment, preimage)?;
             self.until(
                 "external watchtower persists the preimage after network recovery",
                 |_| {
                     Ok((tower_store.get_watch_preimage(&NodeId::local(), &payment)
-                        == Some(preimage))
-                    .then_some(()))
+                        == Some(preimage)
+                        && tower.rpc.duplicates_sent() >= 1)
+                        .then_some(()))
                 },
             )?;
             self.runtime.note(format_args!(

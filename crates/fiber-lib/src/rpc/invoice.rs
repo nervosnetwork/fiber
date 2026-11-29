@@ -22,7 +22,6 @@ use jsonrpsee::types::ErrorObjectOwned;
 #[cfg(not(target_arch = "wasm32"))]
 use jsonrpsee::Extensions;
 use ractor::{call, ActorRef};
-use rand::Rng;
 use secp256k1::{PublicKey, SecretKey, SECP256K1};
 use std::time::Duration;
 use tentacle::secio::SecioKeyPair;
@@ -284,6 +283,12 @@ where
                 })
                 .rpc_err()?
                 .rpc_err()?;
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                crate::simulation::after_lsp_invoice_registered(
+                    tenant.public_node_id,
+                    *registration.invoice.payment_hash(),
+                )
+                .await;
                 return backend.insert_built_invoice(registration.invoice, preimage_opt);
             }
             #[cfg(not(feature = "lsp"))]
@@ -426,9 +431,8 @@ where
                 {
                     return error("Node does not support MPP, please enable MPP feature");
                 }
-                let mut rng = rand::rng();
-                let payment_secret: [u8; 32] = rng.random();
-                invoice_builder = invoice_builder.payment_secret(payment_secret.into());
+                let payment_secret = gen_rand_sha256_hash();
+                invoice_builder = invoice_builder.payment_secret(payment_secret);
             }
         };
         if let Some(allow_trampoline_routing) = params.allow_trampoline_routing {

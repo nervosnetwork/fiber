@@ -79,6 +79,7 @@ fn emit_fixture_trace() {
         "hardening-finalized-hosted-tenant-idle" => {
             Scenario::HardeningProbe(HardeningProbe::FinalizedForceCloseHostedTenantIdle)
         }
+        "subsystem-suite" => Scenario::SubsystemSuite,
         other if other.starts_with("legacy-random:") => {
             let parts: Vec<_> = other.split(':').collect();
             assert_eq!(parts.len(), 4, "invalid legacy-random fixture {other}");
@@ -373,6 +374,7 @@ fn tx_abort_while_syncing_cleans_up_funding_and_allows_retry() {
         .lines()
         .any(|line| { line.contains("opened V2 channel C-D ") && !line.contains(channel) }));
     assert!(retry.contains("random reconciled workload=12"));
+    assert_eq!(trace, run_legacy_random("9", 12, 3, "continuous"));
 }
 
 #[test]
@@ -499,6 +501,10 @@ fn receiver_restart_expires_an_incomplete_mpp_hold() {
         "{audit}"
     );
     assert!(trace.contains("random reconciled workload=128"));
+    assert_eq!(
+        trace,
+        run_legacy_random("13661109889927125842", 128, 8, "windows")
+    );
 }
 
 #[test]
@@ -873,34 +879,100 @@ fn protocol_state_machine_fuzz_replays_across_processes() {
 fn hardening_split_write_hold_crash_recovers_invoice_settlement() {
     let trace = run_fixture("hardening-split-write-hold-crash", "42");
     assert!(trace.contains("Probe SplitWriteHoldCrash passed"));
+    assert_eq!(trace, run_fixture("hardening-split-write-hold-crash", "42"));
 }
 
 #[test]
 fn hardening_offer_collision_preserves_active_watchtower_channel() {
     let trace = run_fixture("hardening-offer-collision-watchtower", "42");
     assert!(trace.contains("Probe OfferCollisionWatchtower passed"));
+    assert_eq!(
+        trace,
+        run_fixture("hardening-offer-collision-watchtower", "42")
+    );
 }
 
 #[test]
 fn hardening_manual_accept_respects_default_funding_ttl() {
     let trace = run_fixture("hardening-manual-accept-default-ttl", "42");
     assert!(trace.contains("Probe ManualAcceptDefaultTtl passed"));
+    assert_eq!(
+        trace,
+        run_fixture("hardening-manual-accept-default-ttl", "42")
+    );
 }
 
 #[test]
 fn hardening_offline_syncing_disconnect_avoids_false_force_close() {
     let trace = run_fixture("hardening-offline-syncing-no-false-close", "42");
     assert!(trace.contains("Probe OfflineSyncingDisconnectNoFalseForceClose passed"));
+    assert_eq!(
+        trace,
+        run_fixture("hardening-offline-syncing-no-false-close", "42")
+    );
 }
 
 #[test]
 fn hardening_same_number_resign_preserves_peer_response_deadline() {
     let trace = run_fixture("hardening-same-number-resign-deadline", "42");
     assert!(trace.contains("Probe SameNumberResignPreservesDeadline passed"));
+    assert_eq!(
+        trace,
+        run_fixture("hardening-same-number-resign-deadline", "42")
+    );
 }
 
 #[test]
 fn hardening_finalized_force_close_allows_hosted_tenant_eviction() {
     let trace = run_fixture("hardening-finalized-hosted-tenant-idle", "42");
     assert!(trace.contains("Probe FinalizedForceCloseHostedTenantIdle passed"));
+    assert_eq!(
+        trace,
+        run_fixture("hardening-finalized-hosted-tenant-idle", "42")
+    );
+}
+
+#[test]
+fn subsystem_suite_replays_store_gossip_cch_and_ckb_reorg_across_processes() {
+    let trace = run_fixture("subsystem-suite", "42");
+    for marker in [
+        "subsystem A StoreActor backup/restore/watcher/zero-cache verified",
+        "subsystem B GossipPolicyState/timestamp-order/cursor-pagination verified",
+        "subsystem C CCH state-machine persistence & crash recovery verified",
+        "subsystem D CKB mempool/reorg/-1111/pagination verified",
+        "subsystem_suite passed",
+    ] {
+        assert!(
+            trace.contains(marker),
+            "missing subsystem-suite marker {marker}"
+        );
+    }
+    assert_eq!(trace, run_fixture("subsystem-suite", "42"));
+}
+
+#[test]
+fn regression_corpus_cli_runs_fast_fixtures_with_coverage_gate() {
+    let corpus_dir = tempfile::tempdir().expect("temp corpus dir");
+    let corpus_file = corpus_dir.path().join("fast.txt");
+    std::fs::write(
+        &corpus_file,
+        "fixture subsystem-suite 42 # fast subsystem check\n",
+    )
+    .expect("write temp corpus");
+    let output = Command::new(env!("CARGO_BIN_EXE_fiber-dst"))
+        .args([
+            "corpus",
+            corpus_file.to_str().expect("utf8 path"),
+            "--fixtures-only",
+            "--assert-coverage",
+        ])
+        .env_remove("RUST_LOG")
+        .output()
+        .expect("run fiber-dst corpus");
+    check_output(&output, "corpus", "fast");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("PASS fixture subsystem-suite 42"),
+        "unexpected corpus stdout: {stdout}"
+    );
 }

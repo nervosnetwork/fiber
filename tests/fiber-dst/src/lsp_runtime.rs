@@ -78,7 +78,18 @@ impl SimulatedLspRuntime {
                 auth: auth.clone(),
                 enable_auth: true,
             });
+        const MAX_BATCH_REQUESTS: u32 = 32;
+        const MAX_REQUEST_BODY_SIZE: u32 = 10 * 1024 * 1024;
+        let server_config = jsonrpsee::server::ServerConfig::builder()
+            .max_subscriptions_per_connection(32)
+            .set_message_buffer_capacity(64)
+            .max_request_body_size(MAX_REQUEST_BODY_SIZE)
+            .set_batch_request_config(jsonrpsee::server::BatchRequestConfig::Limit(
+                MAX_BATCH_REQUESTS,
+            ))
+            .build();
         let mut svc = jsonrpsee::server::Server::builder()
+            .set_config(server_config)
             .to_service_builder()
             .set_rpc_middleware(rpc_middleware)
             .build(self.methods.clone(), self.stop_handle.clone());
@@ -183,7 +194,7 @@ pub async fn start_lsp_runtime(
             .with_lsp_enabled(true)
             .with_tenant_token_epochs(token_epochs),
     );
-    let admin_token = biscuit!(
+    let admin_builder = biscuit!(
         r#"
             read("lsp");
             write("lsp");
@@ -196,11 +207,11 @@ pub async fn start_lsp_runtime(
             read("watchtower");
             write("watchtower");
         "#
-    )
-    .build(&biscuit_root)
-    .map_err(|err| anyhow::anyhow!("build admin biscuit: {err}"))?
-    .to_base64()
-    .map_err(|err| anyhow::anyhow!("encode admin biscuit: {err}"))?;
+    );
+    let admin_token = fnn::simulation::build_biscuit(admin_builder, &biscuit_root)
+        .map_err(|err| anyhow::anyhow!("build admin biscuit: {err}"))?
+        .to_base64()
+        .map_err(|err| anyhow::anyhow!("encode admin biscuit: {err}"))?;
 
     let mut modules = RpcModule::new(());
     modules.merge(

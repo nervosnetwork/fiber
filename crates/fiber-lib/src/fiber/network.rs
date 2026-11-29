@@ -2,7 +2,7 @@
 pub(crate) mod simulation;
 
 #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-pub use simulation::{start_node, SimulatedNode};
+pub use simulation::{start_node, SimulatedNode, SimulatedPeerAdmission, SimulatedPeerPolicy};
 
 use crate::fiber_types::{PaymentSessionKey, UpstreamTlcKey};
 use crate::store::actor::StoreActorMessage;
@@ -1902,6 +1902,11 @@ where
             in_process_peers: Default::default(),
             #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
             simulated_peers: Default::default(),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulated_peer_disconnect: self
+                .simulation
+                .as_ref()
+                .map(|sim| sim.peer_disconnect.clone()),
             peer_channel_index,
             channels: Default::default(),
             channels_funding_lock_script_cache: Default::default(),
@@ -3574,6 +3579,13 @@ where
                 if let Some(peer) = state.p2p_peers.get(&pubkey) {
                     Box::pin(peer.control.disconnect(peer.session_id)).await?;
                 }
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if state.simulated_peers.contains_key(&pubkey) {
+                    state.disconnect_simulated_peer(pubkey);
+                    if let Some(tx) = &state.simulated_peer_disconnect {
+                        let _ = tx.send(pubkey);
+                    }
+                }
             }
             _ => unreachable!("unexpected network peer/message command"),
         }
@@ -3804,12 +3816,21 @@ where
                 }
                 if let Some((upstream, upstream_tlc)) = tlc.forwarding_tlc {
                     #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-                    if matches!(&reason, RemoveTlcReason::RemoveTlcFulfill(_)) {
-                        crate::simulation::before_forwarding_fulfill(
-                            state.get_public_key(),
-                            channel_id,
-                        )
-                        .await;
+                    match &reason {
+                        RemoveTlcReason::RemoveTlcFulfill(_) => {
+                            crate::simulation::before_forwarding_fulfill(
+                                state.get_public_key(),
+                                channel_id,
+                            )
+                            .await;
+                        }
+                        RemoveTlcReason::RemoveTlcFail(_) => {
+                            crate::simulation::before_forwarding_fail(
+                                state.get_public_key(),
+                                channel_id,
+                            )
+                            .await;
+                        }
                     }
                     let Ok(backward) = reason.backward(&tlc.shared_secret) else {
                         return Ok(());
@@ -7556,6 +7577,8 @@ pub struct FiberActorState<S, C> {
     in_process_peers: HashMap<Pubkey, InProcessPeer>,
     #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
     simulated_peers: HashMap<Pubkey, SimulatedPeer>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulated_peer_disconnect: Option<mpsc::UnboundedSender<Pubkey>>,
     peer_channel_index: PeerChannelIndex,
     channels: HashMap<Hash256, ActorRef<ChannelActorMessage>>,
     // Channels funding lock script cache
@@ -8058,6 +8081,18 @@ where
     }
 
     async fn disconnect_peer_for_message_policy(&mut self, pubkey: Pubkey) {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if self.fiber.simulated_peers.contains_key(&pubkey) {
+            warn!(
+                peer = format!("{pubkey:?}"),
+                "Temporarily banning simulated peer after repeated invalid Fiber messages"
+            );
+            self.fiber.disconnect_simulated_peer(pubkey);
+            if let Some(tx) = &self.fiber.simulated_peer_disconnect {
+                let _ = tx.send(pubkey);
+            }
+            return;
+        }
         let Some(session_id) = self
             .public
             .peer_session_map
@@ -9851,13 +9886,14 @@ where
                 }
             }
         }
-        let failed_channels = self
+        let mut failed_channels = self
             .to_be_accepted_channels
             .map
             .iter()
             .filter(|(_, (peer_pubkey, _))| *peer_pubkey == pubkey)
             .map(|(channel_id, _)| *channel_id)
             .collect::<Vec<_>>();
+        failed_channels.sort_unstable();
         for channel_id in failed_channels {
             self.store.delete_channel_open_record(&channel_id);
             self.to_be_accepted_channels.remove(&channel_id);
@@ -9865,9 +9901,10 @@ where
     }
 
     fn prune_expired_to_be_accepted_channels(&mut self) {
-        let expired = self
+        let mut expired = self
             .to_be_accepted_channels
             .prune_expired(now_timestamp_as_millis_u64());
+        expired.sort_unstable();
         for channel_id in expired {
             self.store.delete_channel_open_record(&channel_id);
             self.network
@@ -10297,12 +10334,20 @@ where
                     failure: session.last_error.clone(),
                     failure_code: session.last_error_code,
                 };
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                let sim_node_pubkey = self.get_public_key();
                 crate::tasks::spawn(async move {
                     const MAX_ATTEMPTS: usize = 5;
                     let mut backoff = Duration::from_millis(500);
                     for attempt in 1..=MAX_ATTEMPTS {
                         match port.decide_payment_outcome(request.clone()).await {
                             Ok(PaymentOutcomeDecision::SettleUpstream) => {
+                                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                                crate::simulation::before_lsp_settling_upstream(
+                                    sim_node_pubkey,
+                                    session_key.payment_hash,
+                                )
+                                .await;
                                 let _ = _myself.send_message(FiberActorMessage::new_command(
                                     FiberActorCommand::SettleLspPaymentOutcome {
                                         session: Box::new(session),
@@ -10656,6 +10701,13 @@ where
             .expect("valid length for hosted tenant key")
             .into();
         let mut entropy_rand = [0u8; 32];
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if crate::simulation::is_running() {
+            crate::with_random(|rng| rng.fill_bytes(&mut entropy_rand));
+        } else {
+            getrandom::fill(&mut entropy_rand).expect("getrandom fill should not fail");
+        }
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
         getrandom::fill(&mut entropy_rand).expect("getrandom fill should not fail");
         let entropy = blake2b_hash_with_salt(
             [kp.as_ref(), entropy_rand.as_slice()].concat().as_slice(),
@@ -10829,9 +10881,7 @@ where
         } = args;
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
         if let Some(simulation) = &self.core.simulation {
-            let policy = Arc::new(StdMutex::new(PeerMessagePolicy::new(
-                config.peer_message_policy,
-            )));
+            let policy = simulation.policy.clone();
             let service = ServiceBuilder::<SecioKeyPair>::default()
                 .build(NetworkServiceHandle::new(myself.clone(), policy.clone()));
             let private_key = simulation.key.clone();
@@ -10900,6 +10950,13 @@ where
             .expect("valid length for key")
             .into();
         let mut entropy_rand = [0u8; 32];
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if crate::simulation::is_running() {
+            crate::with_random(|rng| rng.fill_bytes(&mut entropy_rand));
+        } else {
+            getrandom::fill(&mut entropy_rand).expect("getrandom fill should not fail");
+        }
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
         getrandom::fill(&mut entropy_rand).expect("getrandom fill should not fail");
         let entropy = blake2b_hash_with_salt(
             [kp.as_ref(), entropy_rand.as_slice()].concat().as_slice(),

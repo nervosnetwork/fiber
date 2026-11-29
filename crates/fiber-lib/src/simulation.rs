@@ -15,7 +15,14 @@ use tokio::sync::{mpsc, oneshot};
 use crate::fiber::types::FiberMessage;
 use crate::store::Store;
 
-pub use crate::fiber::network::{start_node, SimulatedNode};
+pub use crate::fiber::gossip_policy::{
+    ByteRateLimitConfig, ChannelUpdateLimiter, ChannelUpdateLimiterKey,
+    ChannelUpdateRateLimitConfig, GossipBanConfig, GossipPolicyConfig, GossipPolicyState,
+    GossipViolation,
+};
+pub use crate::fiber::network::{
+    start_node, SimulatedNode, SimulatedPeerAdmission, SimulatedPeerPolicy,
+};
 pub use crate::store::store_impl::ChannelRecords;
 
 thread_local! {
@@ -43,9 +50,11 @@ pub fn run<T>(seed: u64, clock: fn() -> Option<u64>, run: impl FnOnce() -> T) ->
     impl Drop for Reset {
         fn drop(&mut self) {
             ENVIRONMENT.take();
+            crate::ckb::held_cells::reset_for_simulation();
         }
     }
 
+    crate::ckb::held_cells::reset_for_simulation();
     ENVIRONMENT.with_borrow_mut(|environment| {
         assert!(environment.is_none(), "cannot nest Fiber simulations");
         *environment = Some(Environment {
@@ -58,6 +67,47 @@ pub fn run<T>(seed: u64, clock: fn() -> Option<u64>, run: impl FnOnce() -> T) ->
     });
     let _reset = Reset;
     fiber_types::with_simulation_clock(clock, run)
+}
+
+/// Build a Biscuit token using the active deterministic simulation RNG rather than host `OsRng`.
+#[cfg(feature = "lsp")]
+pub fn build_biscuit(
+    builder: biscuit_auth::builder::BiscuitBuilder,
+    root: &biscuit_auth::KeyPair,
+) -> Result<biscuit_auth::Biscuit, biscuit_auth::error::Token> {
+    struct SimBiscuitRng;
+
+    impl secp256k1::rand::RngCore for SimBiscuitRng {
+        fn next_u32(&mut self) -> u32 {
+            let mut buf = [0u8; 4];
+            self.fill_bytes(&mut buf);
+            u32::from_le_bytes(buf)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut buf = [0u8; 8];
+            self.fill_bytes(&mut buf);
+            u64::from_le_bytes(buf)
+        }
+
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            with_random(|rng| rng.fill_bytes(dest));
+        }
+
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), secp256k1::rand::Error> {
+            self.fill_bytes(dest);
+            Ok(())
+        }
+    }
+
+    impl secp256k1::rand::CryptoRng for SimBiscuitRng {}
+
+    let mut rng = SimBiscuitRng;
+    builder.build_with_rng(
+        root,
+        biscuit_auth::datalog::SymbolTable::default(),
+        &mut rng,
+    )
 }
 
 pub(crate) fn is_running() -> bool {
@@ -379,6 +429,76 @@ pub fn pause_after_invoice_marked_received(
     )
 }
 
+/// Pause after `LspService` persists `begin_dispatch` (`Dispatching`) and before calling `DispatchBufferedTrampoline`.
+pub fn pause_after_lsp_dispatching(
+    node: Pubkey,
+    payment_hash: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::LspDispatching,
+        node,
+        payment_hash,
+        preceding_hits,
+    )
+}
+
+/// Pause after `LspDeliveryPort::decide_payment_outcome` persists `SettlingUpstream` and before sending `SettleLspPaymentOutcome`.
+pub fn pause_before_lsp_settling_upstream(
+    node: Pubkey,
+    payment_hash: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::LspSettlingUpstream,
+        node,
+        payment_hash,
+        preceding_hits,
+    )
+}
+
+/// Pause after `LspServiceMessage::RegisterInvoice` persists the LSP registration and before inserting the tenant invoice.
+pub fn pause_after_lsp_invoice_registered(
+    node: Pubkey,
+    payment_hash: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::LspInvoiceRegistered,
+        node,
+        payment_hash,
+        preceding_hits,
+    )
+}
+
+/// Pause a relay after it persists downstream TLC failure and before forwarding `RemoveTlc(Fail)` upstream.
+pub fn pause_before_forwarding_fail(
+    node: Pubkey,
+    downstream: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::ForwardRemoveFail,
+        node,
+        downstream,
+        preceding_hits,
+    )
+}
+
+/// Pause after `progress_close_v2` persists `ClosingSignedV2` and before sending it to the peer.
+pub fn pause_after_closing_signed_persisted(
+    node: Pubkey,
+    channel: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::ClosingSignedPersisted,
+        node,
+        channel,
+        preceding_hits,
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PausePoint {
     CommitmentAck,
@@ -388,6 +508,11 @@ enum PausePoint {
     RemoveConfirmedBeforeRelay,
     PeerFailRecordedBeforeAck,
     InvoiceMarkedReceived,
+    LspDispatching,
+    LspSettlingUpstream,
+    LspInvoiceRegistered,
+    ForwardRemoveFail,
+    ClosingSignedPersisted,
 }
 
 fn arm(
@@ -449,6 +574,28 @@ pub(crate) async fn after_peer_fail_recorded(node: Pubkey, channel: Hash256) {
 
 pub(crate) async fn after_invoice_marked_received(node: Pubkey, payment_hash: Hash256) {
     pause_at(PausePoint::InvoiceMarkedReceived, node, payment_hash).await;
+}
+
+#[cfg(feature = "lsp")]
+pub(crate) async fn after_lsp_dispatching(node: Pubkey, payment_hash: Hash256) {
+    pause_at(PausePoint::LspDispatching, node, payment_hash).await;
+}
+
+pub(crate) async fn before_lsp_settling_upstream(node: Pubkey, payment_hash: Hash256) {
+    pause_at(PausePoint::LspSettlingUpstream, node, payment_hash).await;
+}
+
+#[cfg(feature = "lsp")]
+pub(crate) async fn after_lsp_invoice_registered(node: Pubkey, payment_hash: Hash256) {
+    pause_at(PausePoint::LspInvoiceRegistered, node, payment_hash).await;
+}
+
+pub(crate) async fn before_forwarding_fail(node: Pubkey, channel: Hash256) {
+    pause_at(PausePoint::ForwardRemoveFail, node, channel).await;
+}
+
+pub(crate) async fn after_closing_signed_persisted(node: Pubkey, channel: Hash256) {
+    pause_at(PausePoint::ClosingSignedPersisted, node, channel).await;
 }
 
 async fn pause_at(point: PausePoint, node: Pubkey, channel: Hash256) {

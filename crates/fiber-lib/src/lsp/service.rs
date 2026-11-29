@@ -1579,6 +1579,8 @@ impl LspService {
         }
 
         delivery = state.delivery_manager.begin_dispatch(&key, now)?;
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::after_lsp_dispatching(state.public_node_id, delivery.payment_hash).await;
         let dispatch_result = match ractor::call_t!(
             state.public_network_actor,
             |reply| NetworkActorMessage::new_command(
