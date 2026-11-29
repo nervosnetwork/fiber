@@ -171,15 +171,18 @@ impl ChannelInfo {
         }
     }
 
+    /// Sender, receiver and the forwarding policy advertised by the sender.
+    fn direction(&self, sender: SentNode) -> (Pubkey, Pubkey, Option<&ChannelUpdateInfo>) {
+        match sender {
+            SentNode::Node1 => (self.node1, self.node2, self.update_of_node1.as_ref()),
+            SentNode::Node2 => (self.node2, self.node1, self.update_of_node2.as_ref()),
+        }
+    }
+
     #[cfg(any(test, feature = "bench"))]
     pub fn get_channel_update_of(&self, node: Pubkey) -> Option<&ChannelUpdateInfo> {
-        if self.node1() == node {
-            self.update_of_node1.as_ref()
-        } else if self.node2() == node {
-            self.update_of_node2.as_ref()
-        } else {
-            None
-        }
+        let (_, _, update) = self.direction(self.get_send_node(node)?);
+        update
     }
 }
 
@@ -990,15 +993,7 @@ where
     }
 
     pub fn get_channel_sent_node(&self, outpoint: &OutPoint, from: Pubkey) -> Option<SentNode> {
-        self.get_channel(outpoint).and_then(|channel_info| {
-            if channel_info.node1() == from {
-                Some(SentNode::Node1)
-            } else if channel_info.node2() == from {
-                Some(SentNode::Node2)
-            } else {
-                None
-            }
-        })
+        self.get_channel(outpoint)?.get_send_node(from)
     }
 
     pub(crate) fn get_outbound_channel_info_and_update(
@@ -1006,18 +1001,13 @@ where
         outpoint: &OutPoint,
         from: Pubkey,
     ) -> (Option<&ChannelInfo>, Option<&ChannelUpdateInfo>) {
-        let channel_info = self.get_channel(outpoint);
-        if let Some(channel_info) = channel_info {
-            if channel_info.node1() == from {
-                (Some(channel_info), channel_info.update_of_node1.as_ref())
-            } else if channel_info.node2() == from {
-                (Some(channel_info), channel_info.update_of_node2.as_ref())
-            } else {
-                (None, None)
+        if let Some(channel) = self.get_channel(outpoint) {
+            if let Some(sender) = channel.get_send_node(from) {
+                let (_, _, update) = channel.direction(sender);
+                return (Some(channel), update);
             }
-        } else {
-            (None, None)
         }
+        (None, None)
     }
 
     pub fn get_channels_with_params(
@@ -1070,61 +1060,27 @@ where
         &self,
         node_id: Pubkey,
     ) -> impl Iterator<Item = (Pubkey, &ChannelInfo, &ChannelUpdateInfo)> {
-        // Use index to avoid iterating all channels
-        self.node_channels
-            .get(&node_id)
-            .map(|outpoints| {
-                outpoints.iter().filter_map(move |outpoint| {
-                    self.channels.get(outpoint).and_then(|channel| {
-                        match channel.update_of_node1.as_ref() {
-                            Some(info) if node_id == channel.node1() && info.enabled => {
-                                return Some((channel.node2(), channel, info));
-                            }
-                            _ => {}
-                        }
-                        match channel.update_of_node2.as_ref() {
-                            Some(info) if node_id == channel.node2() && info.enabled => {
-                                return Some((channel.node1(), channel, info));
-                            }
-                            _ => {}
-                        }
-                        None
-                    })
-                })
+        self.get_channels_by_peer(node_id)
+            .filter_map(move |channel| {
+                let (_, to, update) = channel.direction(channel.get_send_node(node_id)?);
+                Some((to, channel, update.filter(|u| u.enabled)?))
             })
-            .into_iter()
-            .flatten()
     }
 
     pub fn get_node_inbounds(
         &self,
         node_id: Pubkey,
     ) -> impl Iterator<Item = (Pubkey, Pubkey, &ChannelInfo, &ChannelUpdateInfo)> {
-        // Use index to avoid iterating all channels
         let mut channels: Vec<_> = self
-            .node_channels
-            .get(&node_id)
-            .map(|outpoints| {
-                outpoints.iter().filter_map(move |outpoint| {
-                    self.channels.get(outpoint).and_then(|channel| {
-                        match channel.update_of_node1.as_ref() {
-                            Some(info) if node_id == channel.node2() && info.enabled => {
-                                return Some((channel.node1(), channel.node2(), channel, info));
-                            }
-                            _ => {}
-                        }
-                        match channel.update_of_node2.as_ref() {
-                            Some(info) if node_id == channel.node1() && info.enabled => {
-                                return Some((channel.node2(), channel.node1(), channel, info));
-                            }
-                            _ => {}
-                        }
-                        None
-                    })
-                })
+            .get_channels_by_peer(node_id)
+            .filter_map(|channel| {
+                let sender = match channel.get_send_node(node_id)? {
+                    SentNode::Node1 => SentNode::Node2,
+                    SentNode::Node2 => SentNode::Node1,
+                };
+                let (from, to, update) = channel.direction(sender);
+                Some((from, to, channel, update.filter(|u| u.enabled)?))
             })
-            .into_iter()
-            .flatten()
             .collect();
 
         // Iterating over HashMap's values is not guaranteed to be in order,

@@ -409,6 +409,48 @@ fn test_graph_graph_apis() {
 
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_uses_senders_policy_in_both_directions() {
+    let mut network = MockNetworkGraph::new(2);
+    network.add_edge_with_config(1, 2, None, Some(11), None, None, Some(29), None);
+    let a = network.keys[1].into();
+    let b = network.keys[2].into();
+    let graph = &mut network.graph;
+    for (from, to, fee) in [(a, b, 11), (b, a, 29)] {
+        assert!(graph
+            .get_node_outbounds(from)
+            .map(|(peer, _, u)| (peer, u.fee_rate))
+            .eq([(to, fee)]));
+        assert!(graph
+            .get_node_inbounds(to)
+            .map(|(src, dst, _, u)| (src, dst, u.fee_rate))
+            .eq([(from, to, fee)]));
+        let (_, update) = graph.get_outbound_channel_info_and_update(&network.edges[0].2, from);
+        assert_eq!(update.unwrap().fee_rate, fee);
+    }
+
+    graph.mark_node_failed(b); // Disable only a -> b.
+    assert_eq!(graph.get_node_outbounds(a).count(), 0);
+    assert_eq!(graph.get_node_inbounds(b).count(), 0);
+    assert_eq!(graph.get_node_outbounds(b).count(), 1);
+    assert_eq!(graph.get_node_inbounds(a).count(), 1);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_outbound_lookup_distinguishes_missing_update_from_nonmember() {
+    let mut network = MockNetworkGraph::new(2);
+    network.add_edge(1, 2, None, Some(11));
+    let lookup = |index: usize| {
+        network
+            .graph
+            .get_outbound_channel_info_and_update(&network.edges[0].2, network.keys[index].into())
+    };
+    assert!(matches!(lookup(2), (Some(_), None)));
+    assert!(matches!(lookup(0), (None, None)));
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 fn test_graph_find_path_basic() {
     let mut network = MockNetworkGraph::new(4);
     network.add_edge(1, 2, Some(1), Some(2));
