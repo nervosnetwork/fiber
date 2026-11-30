@@ -640,9 +640,11 @@ where
     pub(crate) fn cannot_send(&self, fail_amount: u128, time: u64, capacity: u128) -> u128 {
         let fail_amount = fail_amount.min(capacity);
         let factor = self.time_factor(time);
-        let delta = capacity.saturating_sub(fail_amount);
-        let relaxed = ((delta as f64) * (1.0 - factor)) as u128;
-        fail_amount.saturating_add(relaxed).min(capacity)
+        if fail_amount == 0 {
+            let relaxed = ((capacity as f64) * (1.0 - factor)) as u128;
+            return relaxed.min(capacity);
+        }
+        (fail_amount.saturating_mul((1.0 / factor) as u128)).min(capacity)
     }
 
     // Get the probability of a payment success through a direct channel,
