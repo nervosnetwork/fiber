@@ -357,9 +357,11 @@ impl Chaos {
                         ProtocolPoint::ForwardFulfill => find_inflight_relay_hop(harness),
                         ProtocolPoint::CommitmentAck
                         | ProtocolPoint::CommitmentSignedPersisted
-                        | ProtocolPoint::RemoveConfirmedBeforeRelay
-                        | ProtocolPoint::InboundCommittedBeforeApplyAdd => {
+                        | ProtocolPoint::RemoveConfirmedBeforeRelay => {
                             find_inflight_tlc_channel(harness)
+                        }
+                        ProtocolPoint::InboundCommittedBeforeApplyAdd => {
+                            find_inflight_unapplied_inbound_add_channel(harness)
                         }
                         ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify
                         | ProtocolPoint::AttemptPreimagePersistedBeforeSession
@@ -1001,6 +1003,30 @@ fn find_inflight_tlc_channel(harness: &Harness) -> Option<(usize, Hash256)> {
         for state in states {
             if matches!(state.state, fnn::fiber::ChannelState::ChannelReady)
                 && state.any_tlc_pending()
+            {
+                return Some((node, state.id));
+            }
+        }
+    }
+    None
+}
+
+fn find_inflight_unapplied_inbound_add_channel(harness: &Harness) -> Option<(usize, Hash256)> {
+    for node in 0..harness.peers.len() {
+        if !harness.node_available(node) {
+            continue;
+        }
+        let Ok(store) = harness.store(node) else {
+            continue;
+        };
+        let mut states = store.get_all_channel_states();
+        states.sort_by_key(|state| state.id);
+        for state in states {
+            if matches!(state.state, fnn::fiber::ChannelState::ChannelReady)
+                && state.tlc_state.received_tlcs.tlcs.iter().any(|tlc| {
+                    tlc.removed_reason.is_none()
+                        && !tlc.applied_flags.contains(fnn::fiber::AppliedFlags::ADD)
+                })
             {
                 return Some((node, state.id));
             }

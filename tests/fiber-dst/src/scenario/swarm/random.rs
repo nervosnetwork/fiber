@@ -1185,8 +1185,6 @@ impl Driver {
         if !self.runtime.node_available(initiator) || !self.runtime.node_available(peer) {
             return Ok(());
         }
-        // Hold peer's replies so the outbound channel stays in `WaitingForPeer`.
-        self.runtime.partition(initiator, peer, false);
         let open_reply = self.runtime.request(initiator, |reply| {
             fnn::fiber::FiberActorCommand::OpenChannel(
                 fnn::fiber::network::OpenChannelCommand {
@@ -1209,13 +1207,9 @@ impl Driver {
             )
         })?;
         let Ok(open_res) = self.reply("random abandon open channel", open_reply) else {
-            self.runtime.repair(initiator, peer, false);
             return Ok(());
         };
         let temp_id = open_res.channel_id;
-        for _ in 0..4 {
-            self.step()?;
-        }
         self.runtime.note(format_args!(
             "random abandon-channel-restart {}->{} ch={temp_id}",
             NAMES[initiator], NAMES[peer]
@@ -1227,14 +1221,22 @@ impl Driver {
         // Crash & restart initiator immediately to exercise abandoned-channel startup replay (#8).
         self.runtime.crash(initiator);
         self.step()?;
-        self.runtime.repair(initiator, peer, false);
         self.runtime.restart(initiator);
         self.until("random abandon initiator online after restart", |s| {
             Ok(s.runtime.node_available(initiator).then_some(()))
         })?;
-        for _ in 0..8 {
-            self.step()?;
-        }
+        self.until("random abandon channels reestablished", |s| {
+            use fnn::fiber::channel::ChannelActorStateStore;
+            let stuck = s
+                .runtime
+                .store(initiator)?
+                .get_all_channel_states()
+                .into_iter()
+                .any(|st| {
+                    matches!(st.state, fnn::fiber::ChannelState::ChannelReady) && st.reestablishing
+                });
+            Ok((!stuck).then_some(()))
+        })?;
         crate::oracle::OpeningRecordOracle::audit(&self.runtime)?;
         self.coverage.hit("chaos_abandon_channel_restart");
         Ok(())
@@ -1465,6 +1467,10 @@ impl Driver {
             Ok(None)
         })?;
         if !received {
+            // Drain any in-flight `RevokeAndAckV2` handshake after the payment failed.
+            for _ in 0..10 {
+                self.step()?;
+            }
             return Ok(());
         }
         // Discover the exact two channels carrying the hold TLC (routing may pick another 2-hop relay).
@@ -1519,6 +1525,10 @@ impl Driver {
                         == Some(fnn::fiber::PaymentStatus::Success))
                     .then_some(()))
                 })?;
+                // Drain the final `RevokeAndAckV2` handshake so no pending TLC remains.
+                for _ in 0..10 {
+                    self.step()?;
+                }
                 return Ok(());
             };
             triple
