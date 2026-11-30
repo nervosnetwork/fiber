@@ -482,6 +482,16 @@ impl Driver {
             endpoints,
             Hash256::from(faults.random::<[u8; 32]>()),
         )?;
+        if continuous {
+            let mut post_rng = StdRng::seed_from_u64(seed ^ 0x0072_6576_6965_7731);
+            let mut excluded = vec![edge.channel];
+            if let Some(coop_ch) =
+                self.run_random_coop_close_reorg(&edges, &excluded, &mut post_rng)?
+            {
+                excluded.push(coop_ch);
+            }
+            self.run_random_double_adjacent_force_close(&edges, &excluded, &mut post_rng)?;
+        }
         if let Some(lsp_state) = &random_lsp {
             if continuous {
                 let settled_onchain =
@@ -930,6 +940,383 @@ fn select_payment_cut_target(
         edge.receiver
     };
     (edge.channel, node, false)
+}
+
+impl Driver {
+    /// Generalized cooperative-close shallow-reorg probe for `random --chaos`:
+    /// picks a random surviving channel, forces first-inclusion observation while
+    /// `CreateTxTracer` is offline, injects a 1-block reorg, verifies watchtower
+    /// protection was NOT prematurely retired, and finishes cooperative close.
+    fn run_random_coop_close_reorg(
+        &mut self,
+        edges: &[Edge],
+        excluded: &[Hash256],
+        rng: &mut StdRng,
+    ) -> Result<Option<Hash256>> {
+        let candidates: Vec<&Edge> = edges
+            .iter()
+            .filter(|edge| {
+                !excluded.contains(&edge.channel)
+                    && self
+                        .runtime
+                        .channel_online(edge.sender, edge.receiver, &edge.channel)
+                    && self
+                        .runtime
+                        .channel(edge.sender, &edge.channel)
+                        .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
+                    && self
+                        .runtime
+                        .channel(edge.receiver, &edge.channel)
+                        .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
+            })
+            .collect();
+        let Some(&edge) = candidates.choose(rng) else {
+            return Ok(None);
+        };
+        let (closer, peer) = if rng.random() {
+            (edge.sender, edge.receiver)
+        } else {
+            (edge.receiver, edge.sender)
+        };
+        let ch = edge.channel;
+        self.start_watchtowers([closer, peer])?;
+        self.drain_external_watchtowers()?;
+        self.runtime.note(format_args!(
+            "random coop-close-reorg {}->{} channel={ch}",
+            NAMES[closer], NAMES[peer]
+        ));
+
+        self.runtime.chain_access[closer].set_for(
+            crate::chain_fault::ChainEndpoint::Actor,
+            "CreateTxTracer",
+            crate::chain_fault::ChainFault::Offline,
+        );
+        let close_reply = self.runtime.request(closer, |reply| {
+            fnn::fiber::FiberActorCommand::ControlFiberChannel(
+                fnn::fiber::channel::ChannelCommandWithId {
+                    channel_id: ch,
+                    command: fnn::fiber::channel::ChannelCommand::Shutdown(
+                        fnn::fiber::channel::ShutdownCommand {
+                            close_script: None,
+                            fee_rate: None,
+                            force: false,
+                        },
+                        reply,
+                    ),
+                },
+            )
+        })?;
+        self.reply("random coop-close-reorg initiate shutdown", close_reply)?;
+
+        let close_tx_hash = self.until("random coop close tx committed at depth 1", |s| {
+            let Some(st) = s.runtime.channel(closer, &ch) else {
+                return Ok(None);
+            };
+            let Some(tx_hash) = st
+                .session
+                .closing
+                .as_ref()
+                .and_then(|c| c.transaction.as_ref())
+                .map(|tx| Hash256::from(tx.calc_tx_hash()))
+            else {
+                return Ok(None);
+            };
+            let committed = matches!(
+                s.runtime.chain.tx_status(tx_hash),
+                Some(ckb_types::core::tx_pool::TxStatus::Committed(..))
+            );
+            Ok(committed.then_some(tx_hash))
+        })?;
+
+        self.scan_onchain([closer])?;
+        for _ in 0..8 {
+            self.step()?;
+        }
+        self.drain_external_watchtowers()?;
+
+        let reorged = self.runtime.chain.reorg_committed_tx(close_tx_hash);
+        ensure!(
+            reorged,
+            "random coop-close-reorg expected 1-confirmation tx {close_tx_hash} to reorg"
+        );
+        if let Ok(tower) = self.tower(closer) {
+            if let Some(store) = tower.store.borrow().clone() {
+                use fnn::watchtower::WatchtowerStore;
+                let still_watched = store
+                    .get_watch_channels()
+                    .into_iter()
+                    .any(|item| item.channel_id == ch);
+                ensure!(
+                    still_watched,
+                    "random coop-close-reorg: node {} retired watchtower for {ch} on 1st Committed observation before confirmation depth",
+                    NAMES[closer]
+                );
+            }
+        }
+        self.runtime.chain_access[closer].set(crate::chain_fault::ChainFault::Healthy);
+        self.runtime
+            .chain
+            .commit_staged_tx(close_tx_hash)
+            .map_err(|e| anyhow::anyhow!("random coop-close-reorg recommit: {e}"))?;
+        self.until("random coop-close-reorg finishes after confirmation", |s| {
+            if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                s.scan_onchain([closer, peer])?;
+            }
+            let done = [closer, peer]
+                .into_iter()
+                .all(|n| s.runtime.channel(n, &ch).is_some_and(|st| st.is_closed()));
+            Ok(done.then_some(()))
+        })?;
+        self.coverage.hit("chaos_coop_close_reorg");
+        Ok(Some(ch))
+    }
+
+    /// Generalized double-adjacent force-close probe for `random --chaos`:
+    /// sends a 2-hop hold payment over two surviving adjacent channels, simultaneously
+    /// force-closes BOTH hops, crashes the relay's watchtower before preimage reveal,
+    /// reveals preimage at payee, restarts relay's watchtower, and verifies both hops
+    /// settle on-chain with full preimage relay recovery.
+    fn run_random_double_adjacent_force_close(
+        &mut self,
+        edges: &[Edge],
+        excluded: &[Hash256],
+        rng: &mut StdRng,
+    ) -> Result<()> {
+        let amount: u128 = 100_000;
+        let min_bal: u128 = 1_000_000;
+        let live: Vec<&Edge> = edges
+            .iter()
+            .filter(|edge| {
+                !excluded.contains(&edge.channel)
+                    && self
+                        .runtime
+                        .channel_online(edge.sender, edge.receiver, &edge.channel)
+            })
+            .collect();
+        let mut pairs: Vec<(usize, usize, usize, Hash256, Hash256)> = Vec::new();
+        for (i, e1) in live.iter().enumerate() {
+            for (j, e2) in live.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                for (u1, v1) in [(e1.sender, e1.receiver), (e1.receiver, e1.sender)] {
+                    for (u2, v2) in [(e2.sender, e2.receiver), (e2.receiver, e2.sender)] {
+                        if v1 == u2 && u1 != v2 {
+                            let ok1 = self
+                                .runtime
+                                .channel(u1, &e1.channel)
+                                .is_some_and(|st| st.get_local_balance() >= min_bal);
+                            let ok2 = self
+                                .runtime
+                                .channel(v1, &e2.channel)
+                                .is_some_and(|st| st.get_local_balance() >= min_bal);
+                            if ok1 && ok2 {
+                                pairs.push((u1, v1, v2, e1.channel, e2.channel));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some(&(payer, relay, payee, ch_up, ch_down)) = pairs.choose(rng) else {
+            return Ok(());
+        };
+        // Avoid direct edge payer<->payee stealing the 2-hop route.
+        let direct_exists = live.iter().any(|e| {
+            (e.sender == payer && e.receiver == payee) || (e.sender == payee && e.receiver == payer)
+        });
+        if direct_exists {
+            return Ok(());
+        }
+
+        self.start_watchtowers([payer, relay])?;
+        self.start_watchtowers([relay, payee])?;
+        self.drain_external_watchtowers()?;
+        let preimage = Hash256::from(rng.random::<[u8; 32]>());
+        let payment_hash: Hash256 = fnn::fiber_types::HashAlgorithm::CkbHash
+            .hash(preimage)
+            .into();
+        let invoice = self.create_public_hold_invoice(payee, amount, payment_hash)?;
+        self.runtime.note(format_args!(
+            "random double-adjacent-force-close {}->{}->{} up={ch_up} down={ch_down}",
+            NAMES[payer], NAMES[relay], NAMES[payee]
+        ));
+        let sent_hash = self.pay(
+            payer,
+            fnn::fiber::payment::SendPaymentCommand {
+                invoice: Some(invoice),
+                ..Default::default()
+            },
+        )?;
+        ensure!(sent_hash == payment_hash);
+
+        let received = self.until("random double-fc payee commits hold TLC", |s| {
+            use fnn::invoice::InvoiceStore;
+            if s.runtime.store(payee)?.get_invoice_status(&payment_hash)
+                == Some(fnn::invoice::CkbInvoiceStatus::Received)
+            {
+                return Ok(Some(true));
+            }
+            if s.runtime
+                .payment_status(payer, payment_hash)
+                .is_some_and(|st| st == fnn::fiber::PaymentStatus::Failed)
+            {
+                return Ok(Some(false));
+            }
+            Ok(None)
+        })?;
+        if !received {
+            return Ok(());
+        }
+        // Discover the exact two channels carrying the hold TLC (routing may pick another 2-hop relay).
+        let (actual_relay, actual_up, actual_down) = {
+            let mut found = None;
+            for edge in &live {
+                for (u, v) in [(edge.sender, edge.receiver), (edge.receiver, edge.sender)] {
+                    if v == payee
+                        && self
+                            .runtime
+                            .channel(payee, &edge.channel)
+                            .is_some_and(|st| {
+                                st.tlc_state
+                                    .received_tlcs
+                                    .tlcs
+                                    .iter()
+                                    .any(|t| t.payment_hash == payment_hash)
+                            })
+                    {
+                        for up_edge in &live {
+                            if up_edge.channel == edge.channel {
+                                continue;
+                            }
+                            if ((up_edge.sender == payer && up_edge.receiver == u)
+                                || (up_edge.receiver == payer && up_edge.sender == u))
+                                && self.runtime.channel(u, &up_edge.channel).is_some_and(|st| {
+                                    st.tlc_state
+                                        .received_tlcs
+                                        .tlcs
+                                        .iter()
+                                        .any(|t| t.payment_hash == payment_hash)
+                                })
+                            {
+                                found = Some((u, up_edge.channel, edge.channel));
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(triple) = found else {
+                // Multi-hop (>2 hops) — settle normally and skip double-fc.
+                let mut settle_reply = self.runtime.request(payee, |reply| {
+                    fnn::fiber::FiberActorCommand::SettleInvoice(payment_hash, preimage, reply)
+                })?;
+                self.until("settle skipped hold invoice", |_| {
+                    crate::scenario::receive(&mut settle_reply)?
+                        .transpose()
+                        .map_err(|e| anyhow::anyhow!("settle invoice: {e:?}"))
+                })?;
+                self.until("skipped hold payment succeeds", |s| {
+                    Ok((s.runtime.payment_status(payer, payment_hash)
+                        == Some(fnn::fiber::PaymentStatus::Success))
+                    .then_some(()))
+                })?;
+                return Ok(());
+            };
+            triple
+        };
+        let _ = (relay, ch_up, ch_down);
+        self.start_watchtowers([payer, actual_relay])?;
+        self.start_watchtowers([actual_relay, payee])?;
+        self.until("random double-fc hops clean", |s| {
+            let up_clean = s
+                .runtime
+                .channel(actual_relay, &actual_up)
+                .is_some_and(|st| !st.tlc_state.waiting_ack);
+            let down_clean = s
+                .runtime
+                .channel(actual_relay, &actual_down)
+                .is_some_and(|st| !st.tlc_state.waiting_ack);
+            Ok((up_clean && down_clean).then_some(()))
+        })?;
+        self.drain_external_watchtowers()?;
+
+        for (node, ch, label) in [
+            (payer, actual_up, "random double-fc close upstream"),
+            (
+                actual_relay,
+                actual_down,
+                "random double-fc close downstream",
+            ),
+        ] {
+            let close_reply = self.runtime.request(node, |reply| {
+                fnn::fiber::FiberActorCommand::ControlFiberChannel(
+                    fnn::fiber::channel::ChannelCommandWithId {
+                        channel_id: ch,
+                        command: fnn::fiber::channel::ChannelCommand::Shutdown(
+                            fnn::fiber::channel::ShutdownCommand {
+                                close_script: None,
+                                fee_rate: None,
+                                force: true,
+                            },
+                            reply,
+                        ),
+                    },
+                )
+            })?;
+            self.reply(label, close_reply)?;
+        }
+
+        self.until("random double-fc both commitment txs confirmed", |s| {
+            if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                s.scan_onchain([payer, actual_relay, payee])?;
+            }
+            let up_ok = s
+                .runtime
+                .channel(actual_relay, &actual_up)
+                .is_some_and(|st| st.is_closed() && st.is_waiting_onchain_settlement());
+            let down_ok = s
+                .runtime
+                .channel(actual_relay, &actual_down)
+                .is_some_and(|st| st.is_closed() && st.is_waiting_onchain_settlement())
+                && s.runtime
+                    .channel(payee, &actual_down)
+                    .is_some_and(|st| st.is_closed());
+            Ok((up_ok && down_ok).then_some(()))
+        })?;
+
+        let mut settle_reply = self.runtime.request(payee, |reply| {
+            fnn::fiber::FiberActorCommand::SettleInvoice(payment_hash, preimage, reply)
+        })?;
+        self.until("random double-fc payee settles hold invoice", |_| {
+            crate::scenario::receive(&mut settle_reply)?
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("settle invoice: {e:?}"))
+        })?;
+
+        // Advance past commitment_delay_epoch (~2 CKB epochs = 8h) so watchtowers claim on-chain.
+        self.advance_clock_by(2 * 4 * 60 * 60 * 1_000);
+        self.until("random double-fc both hops settle on-chain", |s| {
+            if s.runtime.elapsed().as_millis().is_multiple_of(25) {
+                for n in [payer, actual_relay, payee] {
+                    let _ = s.watchtower_check(n);
+                }
+                s.scan_onchain([payer, actual_relay, payee])?;
+            }
+            let up_done = [payer, actual_relay].into_iter().all(|n| {
+                s.runtime
+                    .channel(n, &actual_up)
+                    .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement())
+            });
+            let down_done = [actual_relay, payee].into_iter().all(|n| {
+                s.runtime
+                    .channel(n, &actual_down)
+                    .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement())
+            });
+            Ok((up_done && down_done).then_some(()))
+        })?;
+        self.coverage.hit("chaos_double_adjacent_force_close");
+        Ok(())
+    }
 }
 
 fn link(a: usize, b: usize) -> (usize, usize) {

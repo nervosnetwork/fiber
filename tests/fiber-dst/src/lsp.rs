@@ -434,6 +434,8 @@ pub(crate) enum LspTamperKind {
     SettlementTlcExpiry { delta: i64 },
     /// Drop `settlement.tlcs[0]` from the commitment snapshot.
     DropFirstTlc,
+    /// Pad `settlement.tlcs` beyond `MAX_WITNESS_TLC_COUNT` so the SDK must reject before refund scanning.
+    ExcessWitnessTlcCount,
     /// Mutate `content.slot.commitment_number` by signed `delta`.
     BadCommitmentNumber { delta: i64 },
     /// Mutate watchtower `ExternalFundingRequired` payout output capacity to steal `extra_fee`.
@@ -3409,6 +3411,24 @@ fn apply_channel_tamper(
             }
             settlement.tlcs.remove(0);
             Some("DropFirstTlc")
+        }
+        (
+            ChannelSigningStatus::SignatureRequired {
+                settlement: Some(ref mut settlement),
+                ..
+            },
+            LspTamperKind::ExcessWitnessTlcCount,
+        ) => {
+            let template = settlement.tlcs.first().cloned()?;
+            let target_len = fnn::fiber_types::MAX_WITNESS_TLC_COUNT + 1;
+            let mut next_id: u64 = 10_000;
+            while settlement.tlcs.len() < target_len {
+                let mut extra = template.clone();
+                extra.tlc_id = next_id;
+                next_id += 1;
+                settlement.tlcs.push(extra);
+            }
+            Some("ExcessWitnessTlcCount")
         }
         (
             ChannelSigningStatus::SignatureRequired {

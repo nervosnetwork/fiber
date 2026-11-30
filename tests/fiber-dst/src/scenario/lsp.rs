@@ -3194,11 +3194,12 @@ impl Driver {
         if policy.lsp_tamper.is_some() {
             return;
         }
-        let kind = match rng.random_range(0..5) {
+        let kind = match rng.random_range(0..6) {
             0 => LspTamperKind::CommitmentBalance { delta: 1 },
             1 => LspTamperKind::SettlementTlcAmount { delta: 1 },
             2 => LspTamperKind::SettlementTlcExpiry { delta: 1_000 },
             3 => LspTamperKind::DropFirstTlc,
+            4 => LspTamperKind::ExcessWitnessTlcCount,
             _ => LspTamperKind::BadCommitmentNumber { delta: 1 },
         };
         policy.lsp_tamper = Some(kind);

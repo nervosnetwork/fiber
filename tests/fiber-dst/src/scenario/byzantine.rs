@@ -289,6 +289,7 @@ impl Driver {
             LspTamperKind::SettlementTlcAmount { delta: 1 },
             LspTamperKind::SettlementTlcExpiry { delta: 1_000 },
             LspTamperKind::DropFirstTlc,
+            LspTamperKind::ExcessWitnessTlcCount,
             LspTamperKind::BadCommitmentNumber { delta: 1 },
         ];
 
