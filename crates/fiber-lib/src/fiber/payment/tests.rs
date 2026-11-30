@@ -703,3 +703,52 @@ async fn test_retrying_add_respects_live_owner_but_not_closed_failure_queue() {
     mailbox.stop(None);
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn test_mpp_exhausted_attempt_fails_session_on_retryable_error() {
+    let (mut a, mut b, _id) =
+        create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    let hash = a
+        .send_payment_keysend(&b, 1000, false)
+        .await
+        .unwrap()
+        .payment_hash;
+    b.stop().await;
+    a.stop().await;
+    let actor = PaymentActor::new(
+        a.store.clone(),
+        a.network_graph.clone(),
+        FiberActorRef::from_network(&a.network_actor),
+    );
+    let mut session = a.store.get_payment_session(hash).unwrap();
+    let mut attempt = a.store.get_attempts(hash).pop().unwrap();
+    // Simulate an MPP session whose overall try_limit exceeds the single attempt's try_limit,
+    // and whose sole attempt has exhausted its per-attempt retries on a retryable error.
+    session.status = fiber_types::PaymentStatus::Created;
+    session.try_limit = 16;
+    attempt.status = AttemptStatus::Created;
+    attempt.try_limit = 2;
+    attempt.tried_times = 3;
+    session.cached_attempts = vec![attempt.clone()];
+    a.store.insert_payment_session(session.clone());
+    a.store.insert_attempt(attempt.clone());
+
+    actor.set_attempt_fail_with_error(
+        &mut session,
+        &mut attempt,
+        Some(fiber_types::TlcErrorCode::TemporaryChannelFailure),
+        "The tlc amount exceed maximal",
+        true,
+    );
+
+    assert_eq!(attempt.status, AttemptStatus::Failed);
+    assert_eq!(
+        session.status,
+        fiber_types::PaymentStatus::Failed,
+        "sole exhausted MPP attempt must fail the payment session instead of stalling in Created"
+    );
+    assert_eq!(
+        a.store.get_payment_session(hash).unwrap().status,
+        fiber_types::PaymentStatus::Failed
+    );
+}
