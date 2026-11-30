@@ -34,6 +34,7 @@ pub struct SimulatedLspRuntime {
     pub lsp_actor: ActorRef<LspServiceMessage>,
     pub admin_token: String,
     methods: jsonrpsee::Methods,
+    subscription_module: RpcModule<()>,
     auth: Arc<BiscuitAuth>,
     _stop_handle: jsonrpsee::server::ServerHandle,
     stop_handle: jsonrpsee::server::StopHandle,
@@ -52,12 +53,13 @@ impl Drop for SimulatedLspRuntime {
 }
 
 impl SimulatedLspRuntime {
-    /// Execute a single raw JSON-RPC request through production `BiscuitAuthMiddleware`.
-    pub async fn call_rpc(
+    /// Execute a single raw JSON-RPC request through production `BiscuitAuthMiddleware`
+    /// and `build_rpc_server_config`, returning `(http_status_code, response_body)`.
+    pub async fn call_rpc_with_status(
         &self,
         bearer_token: Option<&str>,
         raw_request: &str,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<(u16, String)> {
         let mut req_builder = hyper::Request::builder()
             .method(hyper::Method::POST)
             .uri("/")
@@ -78,16 +80,7 @@ impl SimulatedLspRuntime {
                 auth: auth.clone(),
                 enable_auth: true,
             });
-        const MAX_BATCH_REQUESTS: u32 = 32;
-        const MAX_REQUEST_BODY_SIZE: u32 = 10 * 1024 * 1024;
-        let server_config = jsonrpsee::server::ServerConfig::builder()
-            .max_subscriptions_per_connection(32)
-            .set_message_buffer_capacity(64)
-            .max_request_body_size(MAX_REQUEST_BODY_SIZE)
-            .set_batch_request_config(jsonrpsee::server::BatchRequestConfig::Limit(
-                MAX_BATCH_REQUESTS,
-            ))
-            .build();
+        let server_config = fnn::rpc::server::build_rpc_server_config(false);
         let mut svc = jsonrpsee::server::Server::builder()
             .set_config(server_config)
             .to_service_builder()
@@ -97,6 +90,7 @@ impl SimulatedLspRuntime {
             .call(req)
             .await
             .map_err(|err| anyhow::anyhow!("in-memory LSP RPC service error: {err}"))?;
+        let status = response.status().as_u16();
         let mut body = response.into_body();
         let mut bytes = Vec::new();
         while let Some(frame) = std::future::poll_fn(|cx| {
@@ -109,7 +103,44 @@ impl SimulatedLspRuntime {
                 bytes.extend_from_slice(&data);
             }
         }
-        Ok(String::from_utf8(bytes)?)
+        Ok((status, String::from_utf8(bytes)?))
+    }
+
+    /// Execute a single raw JSON-RPC request through production `BiscuitAuthMiddleware`.
+    pub async fn call_rpc(
+        &self,
+        bearer_token: Option<&str>,
+        raw_request: &str,
+    ) -> anyhow::Result<String> {
+        let (_status, body) = self.call_rpc_with_status(bearer_token, raw_request).await?;
+        Ok(body)
+    }
+
+    /// Open a real in-memory `SubscriptionRpcServerImpl` stream authorized by `bearer_token`.
+    #[allow(dead_code)]
+    pub async fn subscribe_raw(
+        &self,
+        bearer_token: Option<&str>,
+        raw_request: &str,
+    ) -> anyhow::Result<(
+        String,
+        tokio::sync::mpsc::Receiver<Box<serde_json::value::RawValue>>,
+    )> {
+        if let Some(token) = bearer_token {
+            self.auth.check_permission("subscribe", token)?;
+        }
+        let mut module = self.subscription_module.clone();
+        module
+            .extensions_mut()
+            .insert(fnn::rpc::middleware::RpcAuthorization {
+                auth: self.auth.clone(),
+                token: bearer_token.map(str::to_owned),
+            });
+        let (resp, rx) = module
+            .raw_json_request(raw_request, 16)
+            .await
+            .map_err(|err| anyhow::anyhow!("in-memory subscription request failed: {err}"))?;
+        Ok((resp.to_string(), rx))
     }
 }
 
@@ -206,6 +237,7 @@ pub async fn start_lsp_runtime(
             write("payments");
             read("watchtower");
             write("watchtower");
+            write("subscriptions");
         "#
     );
     let admin_token = fnn::simulation::build_biscuit(admin_builder, &biscuit_root)
@@ -234,7 +266,7 @@ pub async fn start_lsp_runtime(
             .into_rpc(),
     )?;
     modules.merge(
-        WatchtowerRpcServerImpl::new(store)
+        WatchtowerRpcServerImpl::new(store.clone())
             .with_signing_events(node.signing_events.clone())
             .with_quotas(watchtower_quotas)
             .with_lsp_enabled(true)
@@ -243,11 +275,23 @@ pub async fn start_lsp_runtime(
     )?;
     modules.merge(LspRpcServerImpl::new(lsp_actor.clone()).into_rpc())?;
 
+    let mut subscription_module = RpcModule::new(());
+    subscription_module.merge(
+        fnn::rpc::subscription::SubscriptionRpcServerImpl::into_simulation_rpc_module(
+            node.signing_events.clone(),
+            store,
+            Some(lsp_actor.clone()),
+            true,
+            true,
+        ),
+    )?;
+
     let (stop_handle, server_handle) = jsonrpsee::server::stop_channel();
     Ok(SimulatedLspRuntime {
         lsp_actor,
         admin_token,
         methods: modules.into(),
+        subscription_module,
         auth,
         _stop_handle: server_handle,
         stop_handle,

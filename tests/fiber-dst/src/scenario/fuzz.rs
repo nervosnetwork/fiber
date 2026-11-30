@@ -371,7 +371,57 @@ impl Driver {
         audited_payments.push((Endpoint::Public(1), Endpoint::Public(2), canary1));
 
         // ---------------------------------------------------------------------
-        // State 2: AwaitingChannelReady / Post-Funding-Confirmation Fuzz
+        // State 2a: Real `AwaitingChannelReady` State Fuzz & Force-Close
+        // ---------------------------------------------------------------------
+        // Hold `ChannelReadyV2` frames from attacker 0 -> victim 1 so victim 1 stays
+        // genuinely in `ChannelState::AwaitingChannelReady` (instead of racing to `ChannelReady`).
+        let ready_blackhole = Fault::BlackholePeer {
+            from: 0,
+            to: 1,
+            matcher: FrameMatcher::kind(FrameKindFilter::ChannelReadyV2),
+        }
+        .inject(&mut self.runtime)?;
+        let temp_awaiting = self.begin_open(0, 1, FUNDING_AMOUNT, 0, false)?;
+        let accept_awaiting_reply = self.accept_open(1, temp_awaiting, FUNDING_AMOUNT)?;
+        let accept_awaiting = self.reply("accept awaiting-ready channel", accept_awaiting_reply)?;
+        let ch_awaiting = accept_awaiting.new_channel_id;
+        self.until("victim 1 reaches genuine AwaitingChannelReady state", |s| {
+            Ok(s.runtime
+                .channel(1, &ch_awaiting)
+                .is_some_and(|st| matches!(st.state, ChannelState::AwaitingChannelReady(_)))
+                .then_some(()))
+        })?;
+        // Fuzz victim 1 while genuinely in AwaitingChannelReady, then force-close at initial commitment!
+        let awaiting_actions = vec![
+            InjectedWireAction::SendFrame(FiberMessage::tx_abort(TxAbort {
+                channel_id: ch_awaiting,
+                message: b"late TxAbort during AwaitingChannelReady".to_vec(),
+            })),
+            InjectedWireAction::SendFrame(FiberMessage::tx_signatures(TxSignatures {
+                channel_id: ch_awaiting,
+                witnesses: vec![vec![0xab; 65]],
+            })),
+        ];
+        self.fuzz_send_burst(
+            awaiting_actions,
+            "state2a genuine AwaitingChannelReady burst",
+        )?;
+        ensure!(
+            self.runtime
+                .channel(1, &ch_awaiting)
+                .is_some_and(|st| matches!(st.state, ChannelState::AwaitingChannelReady(_))),
+            "victim 1 unexpectedly left AwaitingChannelReady under state2a fuzz"
+        );
+        // Force-close from genuine AwaitingChannelReady (initial commitment_number == 2/0) and settle!
+        let awaiting_close_tx = self.confirm_force_close(ch_awaiting, 1, 0)?;
+        self.advance_clock_past(self.clock_ms());
+        let _ = self.finish_onchain_close([0, 1], ch_awaiting, awaiting_close_tx)?;
+        ready_blackhole.heal(&mut self.runtime);
+        self.coverage
+            .hit("fuzz_state2a_genuine_awaiting_channel_ready_force_close");
+
+        // ---------------------------------------------------------------------
+        // State 2b: Post-Funding-Confirmation / ChannelReady Replay Fuzz
         // ---------------------------------------------------------------------
         let ch_fuzz = self
             .open_between(0, 1, FUNDING_AMOUNT, 0, false, OpeningFault::None)?

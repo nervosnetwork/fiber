@@ -39,6 +39,7 @@ pub(super) struct Ledger<'a> {
     balances: Vec<[u128; 2]>,
     high_water: Vec<[(u64, u64, u64, u64); 2]>,
     final_payment_statuses: BTreeMap<(usize, Hash256), PaymentStatus>,
+    final_invoice_statuses: BTreeMap<(usize, Hash256), CkbInvoiceStatus>,
     payments: BTreeMap<Hash256, InvoiceIntent>,
     tlcs: BTreeMap<TlcKey, Fulfillment>,
     consumed: BTreeSet<TlcKey>,
@@ -52,6 +53,7 @@ impl<'a> Ledger<'a> {
             balances: edges.iter().map(|edge| edge.before).collect(),
             high_water: vec![[(0, 0, 0, 0); 2]; edges.len()],
             final_payment_statuses: BTreeMap::new(),
+            final_invoice_statuses: BTreeMap::new(),
             payments: BTreeMap::new(),
             tlcs: BTreeMap::new(),
             consumed: BTreeSet::new(),
@@ -80,7 +82,23 @@ impl<'a> Ledger<'a> {
 
     pub(super) fn observe(&mut self, driver: &Driver) -> Result<()> {
         for receipt in simulation::take_tlc_settlements() {
-            let (key, node) = self.record(&driver.runtime.peers, &receipt)?;
+            let (key, node) = self
+                .record(&driver.runtime.peers, &receipt)
+                .inspect_err(|err| {
+                    let msg = err.to_string();
+                    if msg.contains("duplicate durable fulfillment")
+                        || msg.contains("fulfilled attempt")
+                        || msg.contains("overpaid invoice")
+                    {
+                        driver
+                            .coverage
+                            .record_never_violation("never:double_settlement");
+                    } else if msg.contains("balance") || msg.contains("capacity") {
+                        driver
+                            .coverage
+                            .record_never_violation("never:balance_conservation_violation");
+                    }
+                })?;
             driver.runtime.note(format_args!(
                 "swarm fulfilled {} on {} from {} TLC {} at {} amount={}",
                 receipt.payment, key.channel, NAMES[key.from], key.id, NAMES[node], receipt.amount
@@ -97,7 +115,7 @@ impl<'a> Ledger<'a> {
                 Self::closed_commitment(driver, edge, a, b).map(|commitment| (commitment, [a, b]))
             });
             if let Some((commitment, states)) = close {
-                self.audit_close(driver, edge, commitment, states)?;
+                self.audit_close(driver, index, edge, commitment, states)?;
                 self.closed.insert(edge.channel);
                 driver.runtime.note(format_args!(
                     "swarm audited close channel={} commitment={commitment}",
@@ -111,45 +129,123 @@ impl<'a> Ledger<'a> {
                 if let Some(state) = state {
                     let local = state.get_local_balance();
                     let remote = state.get_remote_balance();
-                    ensure!(
-                        local == balances[side] && remote == capacity - balances[side],
-                        "channel {} node {} balance mismatch: expected {}/{}, got {local}/{remote}",
-                        edge.channel,
-                        NAMES[node],
-                        balances[side],
-                        capacity - balances[side]
-                    );
+                    if local != balances[side] || remote != capacity - balances[side] {
+                        driver
+                            .coverage
+                            .record_never_violation("never:balance_conservation_violation");
+                        anyhow::bail!(
+                            "channel {} node {} balance mismatch: expected {}/{}, got {local}/{remote}",
+                            edge.channel,
+                            NAMES[node],
+                            balances[side],
+                            capacity - balances[side]
+                        );
+                    }
                     let cn = state.get_current_commitment_numbers();
                     let next_off = state.tlc_state.offered_tlcs.next_tlc_id;
                     let next_rec = state.tlc_state.received_tlcs.next_tlc_id;
                     let hw = &mut self.high_water[index][side];
-                    ensure!(
-                        cn.local >= hw.0
-                            && cn.remote >= hw.1
-                            && next_off >= hw.2
-                            && next_rec >= hw.3,
-                        "monotonicity regression on channel {} node {}: prev={hw:?} now=({},{},{next_off},{next_rec})",
-                        edge.channel,
-                        NAMES[node],
-                        cn.local,
-                        cn.remote
-                    );
+                    if !(cn.local >= hw.0
+                        && cn.remote >= hw.1
+                        && next_off >= hw.2
+                        && next_rec >= hw.3)
+                    {
+                        driver
+                            .coverage
+                            .record_never_violation("never:monotonicity_regression");
+                        anyhow::bail!(
+                            "monotonicity regression on channel {} node {}: prev={hw:?} now=({},{},{next_off},{next_rec})",
+                            edge.channel,
+                            NAMES[node],
+                            cn.local,
+                            cn.remote
+                        );
+                    }
                     *hw = (cn.local, cn.remote, next_off, next_rec);
                 }
             }
         }
-        // Monotonicity & RYW check for finalized payment statuses across crashes/restarts.
-        for &payment_hash in self.payments.keys() {
+        // Monotonicity & Read-Your-Writes durability check for finalized payment & invoice
+        // statuses across crashes/restarts.
+        for (&payment_hash, intent) in &self.payments {
             for (node, name) in NAMES.iter().enumerate().take(driver.runtime.peers.len()) {
-                if let Some(status) = driver.runtime.payment_status(node, payment_hash) {
-                    if let Some(&prev) = self.final_payment_statuses.get(&(node, payment_hash)) {
-                        ensure!(
-                            status == prev,
-                            "payment status regression on {name} payment {payment_hash}: final {prev:?} reverted to {status:?}"
+                if !driver.runtime.node_available(node) {
+                    continue;
+                }
+                match driver.runtime.payment_status(node, payment_hash) {
+                    Some(status) => {
+                        if let Some(&prev) = self.final_payment_statuses.get(&(node, payment_hash))
+                        {
+                            if status != prev {
+                                driver
+                                    .coverage
+                                    .record_never_violation("never:monotonicity_regression");
+                                anyhow::bail!(
+                                    "payment status regression on {name} payment {payment_hash}: final {prev:?} reverted to {status:?}"
+                                );
+                            }
+                        } else if status.is_final() {
+                            self.final_payment_statuses
+                                .insert((node, payment_hash), status);
+                        }
+                    }
+                    None => {
+                        if let Some(&prev) = self.final_payment_statuses.get(&(node, payment_hash))
+                        {
+                            driver
+                                .coverage
+                                .record_never_violation("never:monotonicity_regression");
+                            anyhow::bail!(
+                                "payment RYW loss on {name} payment {payment_hash}: finalized {prev:?} vanished after crash/restart"
+                            );
+                        }
+                    }
+                }
+            }
+            let recipient = intent.recipient;
+            if driver.runtime.node_available(recipient) {
+                let inv_status = driver
+                    .runtime
+                    .store(recipient)
+                    .ok()
+                    .and_then(|store| store.get_invoice_status(&payment_hash));
+                match inv_status {
+                    Some(status) => {
+                        let is_final = matches!(
+                            status,
+                            CkbInvoiceStatus::Paid
+                                | CkbInvoiceStatus::Cancelled
+                                | CkbInvoiceStatus::Expired
                         );
-                    } else if status.is_final() {
-                        self.final_payment_statuses
-                            .insert((node, payment_hash), status);
+                        if let Some(&prev) =
+                            self.final_invoice_statuses.get(&(recipient, payment_hash))
+                        {
+                            if status != prev {
+                                driver
+                                    .coverage
+                                    .record_never_violation("never:monotonicity_regression");
+                                anyhow::bail!(
+                                    "invoice status regression on {} payment {payment_hash}: final {prev:?} reverted to {status:?}",
+                                    NAMES[recipient]
+                                );
+                            }
+                        } else if is_final {
+                            self.final_invoice_statuses
+                                .insert((recipient, payment_hash), status);
+                        }
+                    }
+                    None => {
+                        if let Some(&prev) =
+                            self.final_invoice_statuses.get(&(recipient, payment_hash))
+                        {
+                            driver
+                                .coverage
+                                .record_never_violation("never:monotonicity_regression");
+                            anyhow::bail!(
+                                "invoice RYW loss on {} payment {payment_hash}: finalized {prev:?} vanished after crash/restart",
+                                NAMES[recipient]
+                            );
+                        }
                     }
                 }
             }
@@ -160,6 +256,7 @@ impl<'a> Ledger<'a> {
     fn audit_close(
         &mut self,
         driver: &Driver,
+        edge_index: usize,
         edge: &Edge,
         commitment: Hash256,
         states: [&ChannelActorState; 2],
@@ -318,39 +415,160 @@ impl<'a> Ledger<'a> {
                 ));
             }
         }
-        // Verify on-chain payout conservation across confirmed commitment and settlement spends.
+        // Verify exact on-chain value conservation and per-endpoint lock-script payouts across
+        // confirmed commitment and settlement spends (accounting for watchtower fee inputs and
+        // bounded CKB fees).
         if let Some(commit_tx) = driver.runtime.chain.confirmed_transaction(commitment) {
-            use ckb_types::prelude::Unpack;
+            use ckb_types::prelude::{Entity, Unpack};
+            let mut tx_set = settlements.clone();
+            tx_set.insert(commitment);
+
             let commit_outputs: u128 = commit_tx
                 .outputs()
                 .into_iter()
-                .map(|o| Unpack::<u64>::unpack(&o.capacity()) as u128)
+                .map(|o| u128::from(Unpack::<u64>::unpack(&o.capacity())))
                 .sum();
-            let mut terminal_outputs: u128 = 0;
+
+            let mut consumed_internal: BTreeSet<(Hash256, u32)> = BTreeSet::new();
+            let mut external_inputs_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
+            let mut total_external_inputs: u128 = 0;
+            let mut total_settlement_fees: u128 = 0;
+
             for &tx_hash in &settlements {
+                let tx = driver
+                    .runtime
+                    .chain
+                    .confirmed_transaction(tx_hash)
+                    .with_context(|| format!("missing confirmed settlement tx {tx_hash}"))?;
+                let mut tx_in_cap: u128 = 0;
+                for input_pt in tx.input_pts_iter() {
+                    let prev_tx = Hash256::from(input_pt.tx_hash());
+                    let prev_idx: u32 = input_pt.index().unpack();
+                    let prev_out =
+                        driver
+                            .runtime
+                            .chain
+                            .cell_output(&input_pt)
+                            .with_context(|| {
+                                format!(
+                                    "settlement {tx_hash} references unknown input {input_pt:?}"
+                                )
+                            })?;
+                    let cap = u128::from(Unpack::<u64>::unpack(&prev_out.capacity()));
+                    tx_in_cap = tx_in_cap.saturating_add(cap);
+                    if tx_set.contains(&prev_tx) {
+                        consumed_internal.insert((prev_tx, prev_idx));
+                    } else {
+                        let lock_hash: [u8; 32] = prev_out
+                            .lock()
+                            .calc_script_hash()
+                            .as_slice()
+                            .try_into()
+                            .expect("32-byte script hash");
+                        *external_inputs_by_lock.entry(lock_hash).or_default() += cap;
+                        total_external_inputs = total_external_inputs.saturating_add(cap);
+                    }
+                }
+                let tx_out_cap: u128 = tx
+                    .outputs()
+                    .into_iter()
+                    .map(|o| u128::from(Unpack::<u64>::unpack(&o.capacity())))
+                    .sum();
+                if tx_out_cap > tx_in_cap {
+                    driver
+                        .coverage
+                        .record_never_violation("never:balance_conservation_violation");
+                    anyhow::bail!(
+                        "Ledger::audit_close: settlement tx {tx_hash} inflated value (out={tx_out_cap} > in={tx_in_cap})"
+                    );
+                }
+                let fee = tx_in_cap - tx_out_cap;
+                if fee > 100_000_000 {
+                    driver
+                        .coverage
+                        .record_never_violation("never:balance_conservation_violation");
+                    anyhow::bail!(
+                        "Ledger::audit_close: settlement tx {tx_hash} fee {fee} exceeded 1 CKB bound"
+                    );
+                }
+                total_settlement_fees = total_settlement_fees.saturating_add(fee);
+            }
+
+            let mut terminal_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
+            let mut total_terminal_outputs: u128 = 0;
+            for &tx_hash in &tx_set {
                 if let Some(tx) = driver.runtime.chain.confirmed_transaction(tx_hash) {
                     for (idx, output) in tx.outputs().into_iter().enumerate() {
-                        let op = ckb_types::packed::OutPoint::new(tx.hash(), idx as u32);
-                        if driver.runtime.chain.live_cell(&op).is_some() {
-                            terminal_outputs = terminal_outputs
-                                .saturating_add(Unpack::<u64>::unpack(&output.capacity()) as u128);
+                        if consumed_internal.contains(&(tx_hash, idx as u32)) {
+                            continue;
                         }
+                        let cap = u128::from(Unpack::<u64>::unpack(&output.capacity()));
+                        let lock_hash: [u8; 32] = output
+                            .lock()
+                            .calc_script_hash()
+                            .as_slice()
+                            .try_into()
+                            .expect("32-byte script hash");
+                        *terminal_by_lock.entry(lock_hash).or_default() += cap;
+                        total_terminal_outputs = total_terminal_outputs.saturating_add(cap);
                     }
                 }
             }
-            for (idx, output) in commit_tx.outputs().into_iter().enumerate() {
-                let op = ckb_types::packed::OutPoint::new(commit_tx.hash(), idx as u32);
-                if driver.runtime.chain.live_cell(&op).is_some() {
-                    terminal_outputs = terminal_outputs
-                        .saturating_add(Unpack::<u64>::unpack(&output.capacity()) as u128);
+
+            if total_terminal_outputs.saturating_add(total_settlement_fees)
+                != commit_outputs.saturating_add(total_external_inputs)
+            {
+                driver
+                    .coverage
+                    .record_never_violation("never:balance_conservation_violation");
+                anyhow::bail!(
+                    "Ledger::audit_close: global on-chain conservation mismatch on channel {} commitment={commitment}: terminal={total_terminal_outputs} fees={total_settlement_fees} commit={commit_outputs} ext_in={total_external_inputs}",
+                    edge.channel
+                );
+            }
+
+            // Per-endpoint lock-script payout check for CKB channels.
+            if states[0].funding_udt_type_script.is_none() {
+                for (side, state) in states.into_iter().enumerate() {
+                    let node = endpoints[side];
+                    let wallet_lock = crate::chain::SimulatedChain::wallet_lock_script(
+                        fnn::fiber::Privkey::from([(node + 1) as u8; 32]),
+                    );
+                    let lock_hash: [u8; 32] = wallet_lock
+                        .calc_script_hash()
+                        .as_slice()
+                        .try_into()
+                        .expect("32-byte script hash");
+                    let received = terminal_by_lock.get(&lock_hash).copied().unwrap_or(0);
+                    let contributed = external_inputs_by_lock
+                        .get(&lock_hash)
+                        .copied()
+                        .unwrap_or(0);
+                    let Some(net_payout) = received.checked_sub(contributed) else {
+                        driver
+                            .coverage
+                            .record_never_violation("never:balance_conservation_violation");
+                        anyhow::bail!(
+                            "Ledger::audit_close: node {} net on-chain payout underflowed (received={received} < contributed={contributed}) on channel {}",
+                            NAMES[node],
+                            edge.channel
+                        );
+                    };
+                    let expected = self.balances[edge_index][side]
+                        .saturating_add(u128::from(state.local_reserved_ckb_amount));
+                    // Expected payout includes reserve before commitment + settlement fees (<= 2 CKB).
+                    if net_payout > expected || expected - net_payout >= 200_000_000 {
+                        driver
+                            .coverage
+                            .record_never_violation("never:balance_conservation_violation");
+                        anyhow::bail!(
+                            "Ledger::audit_close: per-endpoint payout mismatch for node {} channel {} commitment={commitment}: net_payout={net_payout} expected={expected}",
+                            NAMES[node],
+                            edge.channel
+                        );
+                    }
                 }
             }
-            ensure!(
-                terminal_outputs > 0
-                    && terminal_outputs <= commit_outputs.saturating_add(100_000 * 100_000_000),
-                "Ledger::audit_close: on-chain payout conservation violated for channel {} commitment={commitment}: terminal_outputs={terminal_outputs} commit_outputs={commit_outputs}",
-                edge.channel
-            );
         }
         Ok(())
     }

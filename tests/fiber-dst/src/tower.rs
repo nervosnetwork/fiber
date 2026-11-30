@@ -88,6 +88,19 @@ pub(crate) enum TowerRpcFault {
         copies: usize,
         once: bool,
     },
+    ConcurrentDuplicateRequest {
+        method: Option<&'static str>,
+        copies: usize,
+        once: bool,
+    },
+    PartialFrameEof {
+        method: Option<&'static str>,
+        once: bool,
+    },
+    AuthRejectionProbe {
+        method: Option<&'static str>,
+        once: bool,
+    },
 }
 
 impl TowerRpcFault {
@@ -96,7 +109,10 @@ impl TowerRpcFault {
             Self::DropRequest { method, .. }
             | Self::DropResponseAfterCommit { method, .. }
             | Self::DelayRequest { method, .. }
-            | Self::DuplicateRequest { method, .. } => *method,
+            | Self::DuplicateRequest { method, .. }
+            | Self::ConcurrentDuplicateRequest { method, .. }
+            | Self::PartialFrameEof { method, .. }
+            | Self::AuthRejectionProbe { method, .. } => *method,
         };
         filter.is_none_or(|expected| expected == method)
     }
@@ -106,7 +122,10 @@ impl TowerRpcFault {
             Self::DropRequest { once, .. }
             | Self::DropResponseAfterCommit { once, .. }
             | Self::DelayRequest { once, .. }
-            | Self::DuplicateRequest { once, .. } => *once,
+            | Self::DuplicateRequest { once, .. }
+            | Self::ConcurrentDuplicateRequest { once, .. }
+            | Self::PartialFrameEof { once, .. }
+            | Self::AuthRejectionProbe { once, .. } => *once,
         }
     }
 }
@@ -272,7 +291,7 @@ impl Tower {
             self.run(store.clone(), chain, key, signing_events.clone()),
             self.serve_rpc(store, signing_events, disk.clone()),
         );
-        if let Some(fault) = disk.hit() {
+        if let Some(fault) = disk.fatal_hit() {
             record(
                 &self.trace,
                 format_args!("{} SQLite fault {fault:?} stopped watchtower", self.name()),
@@ -301,7 +320,7 @@ impl Tower {
         loop {
             tokio::select! {
                 result = listener.accept() => {
-                    if disk.hit().is_some() {
+                    if disk.fatal_hit().is_some() {
                         drop(requests);
                         return future::pending().await;
                     }
@@ -314,7 +333,7 @@ impl Tower {
                         // Bound the lifetime of half-open requests and lost responses.
                         let _ = tokio::time::timeout(RPC_TIMEOUT, async {
                             let raw = read_message(&mut socket).await?;
-                            if disk.hit().is_some() {
+                            if disk.fatal_hit().is_some() {
                                 return Ok::<_, anyhow::Error>(());
                             }
                             let envelope: TowerWireEnvelope = serde_json::from_str(&raw)?;
@@ -339,13 +358,7 @@ impl Tower {
                                         enable_auth: true,
                                     }
                                 });
-                            let server_config = jsonrpsee::server::ServerConfig::builder()
-                                .max_subscriptions_per_connection(32)
-                                .set_message_buffer_capacity(64)
-                                .set_batch_request_config(
-                                    jsonrpsee::server::BatchRequestConfig::Limit(32),
-                                )
-                                .build();
+                            let server_config = fnn::rpc::server::build_rpc_server_config(false);
                             let mut svc = jsonrpsee::server::Server::builder()
                                 .set_config(server_config)
                                 .to_service_builder()
@@ -456,7 +469,7 @@ impl ClientT for TowerClient {
         .to_string();
         let envelope = serde_json::to_string(&TowerWireEnvelope {
             token: Some(self.bearer_token.clone()),
-            payload,
+            payload: payload.clone(),
         })?;
         let fault = self.rpc.take_matching_fault(method);
         let response = match fault {
@@ -480,6 +493,89 @@ impl ClientT for TowerClient {
                     let _ = self.send_once(&envelope).await;
                 }
                 first
+            }
+            Some(TowerRpcFault::ConcurrentDuplicateRequest { copies, .. }) => {
+                let copies = copies.max(2);
+                let mut set = JoinSet::new();
+                for i in 0..copies {
+                    if i > 0 {
+                        self.rpc.duplicates_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let dest = self.destination;
+                    let env = envelope.clone();
+                    set.spawn_local(async move {
+                        let result = tokio::time::timeout(RPC_TIMEOUT, async {
+                            let mut socket = TcpStream::connect((dest, RPC_PORT)).await?;
+                            write_message(&mut socket, &env).await?;
+                            read_message(&mut socket).await
+                        })
+                        .await;
+                        result
+                            .map_err(|_| ClientError::RequestTimeout)
+                            .and_then(|r| r.map_err(|e| ClientError::Transport(Box::new(e))))
+                    });
+                }
+                let mut results = Vec::with_capacity(copies);
+                while let Some(joined) = set.join_next().await {
+                    if let Ok(res) = joined {
+                        results.push(res);
+                    }
+                }
+                results
+                    .into_iter()
+                    .find(|res| res.is_ok())
+                    .unwrap_or_else(|| Err(ClientError::RequestTimeout))
+            }
+            Some(TowerRpcFault::PartialFrameEof { .. }) => {
+                // Send a truncated length-prefixed frame and close socket abruptly, then verify
+                // the server stays healthy by issuing a real request afterwards.
+                let _ = tokio::time::timeout(RPC_TIMEOUT, async {
+                    if let Ok(mut socket) = TcpStream::connect((self.destination, RPC_PORT)).await {
+                        let bytes = envelope.as_bytes();
+                        let _ = socket.write_u32(bytes.len() as u32).await;
+                        let half = (bytes.len() / 2).max(1);
+                        let _ = socket.write_all(&bytes[..half]).await;
+                    }
+                })
+                .await;
+                self.send_once(&envelope).await
+            }
+            Some(TowerRpcFault::AuthRejectionProbe { .. }) => {
+                // Probe 1: missing bearer token must be rejected by external watchtower BiscuitAuthMiddleware.
+                let missing_env = serde_json::to_string(&TowerWireEnvelope {
+                    token: None,
+                    payload: payload.clone(),
+                })?;
+                let missing_resp = self.send_once(&missing_env).await?;
+                let missing_val: Value = serde_json::from_str(&missing_resp)?;
+                if missing_val.get("error").is_none() {
+                    return Err(ClientError::Custom(format!(
+                        "ORACLE VIOLATION: external watchtower accepted missing Biscuit token: {missing_resp}"
+                    )));
+                }
+                // Probe 2: wrong-root Biscuit token must be rejected.
+                let wrong_priv = PrivateKey::from_bytes(&[0xdd; 32], Algorithm::Ed25519)
+                    .map_err(|e| ClientError::Custom(e.to_string()))?;
+                let wrong_root = KeyPair::from(&wrong_priv);
+                let wrong_token = fnn::simulation::build_biscuit(
+                    biscuit!(r#"read("watchtower"); write("watchtower");"#),
+                    &wrong_root,
+                )
+                .map_err(|e| ClientError::Custom(e.to_string()))?
+                .to_base64()
+                .map_err(|e| ClientError::Custom(e.to_string()))?;
+                let wrong_env = serde_json::to_string(&TowerWireEnvelope {
+                    token: Some(wrong_token),
+                    payload: payload.clone(),
+                })?;
+                let wrong_resp = self.send_once(&wrong_env).await?;
+                let wrong_val: Value = serde_json::from_str(&wrong_resp)?;
+                if wrong_val.get("error").is_none() {
+                    return Err(ClientError::Custom(format!(
+                        "ORACLE VIOLATION: external watchtower accepted wrong-root Biscuit token: {wrong_resp}"
+                    )));
+                }
+                self.send_once(&envelope).await
             }
             None => self.send_once(&envelope).await,
         };

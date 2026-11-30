@@ -97,6 +97,12 @@ impl SimulatedChainAccess {
         });
     }
 
+    /// Return whether a non-healthy fault is currently targeting `(endpoint, request)`.
+    pub fn has_targeted_fault(&self, endpoint: ChainEndpoint, request: &'static str) -> bool {
+        let rule = *self.fault.borrow();
+        rule.fault != ChainFault::Healthy && rule.target == Some((endpoint, request))
+    }
+
     /// Drain observed faults for the deterministic trace.
     pub fn take_hits(&self) -> Vec<ChainFaultHit> {
         std::mem::take(&mut *self.hits.lock().expect("chain fault hits"))

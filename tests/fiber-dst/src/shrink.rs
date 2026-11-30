@@ -34,8 +34,48 @@ impl ShrinkResult {
     }
 }
 
+/// Normalize an error message into a stable failure-class signature so shrinking never drifts
+/// onto a different, unrelated failure (e.g., an `assert_coverage()` vacuous-fault error).
+pub fn error_signature(err: &str) -> String {
+    let first_line = err.lines().next().unwrap_or(err).trim();
+    let mut out = String::with_capacity(first_line.len());
+    let mut chars = first_line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '0' && chars.peek() == Some(&'x') {
+            chars.next();
+            while chars.peek().is_some_and(|ch| ch.is_ascii_hexdigit()) {
+                chars.next();
+            }
+            out.push_str("<HEX>");
+        } else if c.is_ascii_digit() {
+            let mut hex_len = 1usize;
+            let mut had_alpha = false;
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_hexdigit() {
+                    if next.is_ascii_alphabetic() {
+                        had_alpha = true;
+                    }
+                    hex_len += 1;
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if had_alpha && hex_len >= 8 {
+                out.push_str("<HEX>");
+            } else {
+                out.push_str("<N>");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Binary-search smaller `(payments, phases, fault_policy, lsp)` parameters for a failing random
 /// seed using `predicate` (which returns `Err(msg)` on failure and `Ok(())` on pass).
+/// Only accepts smaller candidates whose failure matches the original failure signature.
 pub fn shrink_with_predicate<F>(
     seed: u64,
     initial_payments: usize,
@@ -59,7 +99,12 @@ where
         initial_lsp,
     ) {
         Ok(()) => bail!("initial configuration passed; nothing to shrink"),
-        Err(err) => err.to_string(),
+        Err(err) => err.root_cause().to_string(),
+    };
+    let initial_sig = error_signature(&initial_err);
+    let matches_initial = |err: &anyhow::Error| -> Option<String> {
+        let text = err.root_cause().to_string();
+        (error_signature(&text) == initial_sig).then_some(text)
     };
 
     let mut best_payments = initial_payments;
@@ -72,8 +117,10 @@ where
     if best_lsp {
         attempts += 1;
         if let Err(err) = predicate(best_payments, best_phases, best_policy, false) {
-            best_lsp = false;
-            best_err = err.to_string();
+            if let Some(text) = matches_initial(&err) {
+                best_lsp = false;
+                best_err = text;
+            }
         }
     }
 
@@ -86,9 +133,11 @@ where
     for &candidate_policy in simpler_policies {
         attempts += 1;
         if let Err(err) = predicate(best_payments, best_phases, candidate_policy, best_lsp) {
-            best_policy = candidate_policy;
-            best_err = err.to_string();
-            break;
+            if let Some(text) = matches_initial(&err) {
+                best_policy = candidate_policy;
+                best_err = text;
+                break;
+            }
         }
     }
 
@@ -100,13 +149,13 @@ where
         let cand_phases = best_phases.min(mid);
         attempts += 1;
         match predicate(mid, cand_phases, best_policy, best_lsp) {
-            Err(err) => {
+            Err(err) if matches_initial(&err).is_some() => {
                 best_payments = mid;
                 best_phases = cand_phases;
-                best_err = err.to_string();
+                best_err = err.root_cause().to_string();
                 hi = mid;
             }
-            Ok(()) => {
+            _ => {
                 lo = mid + 1;
             }
         }
@@ -119,12 +168,12 @@ where
         let mid = p_lo + (p_hi - p_lo) / 2;
         attempts += 1;
         match predicate(best_payments, mid, best_policy, best_lsp) {
-            Err(err) => {
+            Err(err) if matches_initial(&err).is_some() => {
                 best_phases = mid;
-                best_err = err.to_string();
+                best_err = err.root_cause().to_string();
                 p_hi = mid;
             }
-            Ok(()) => {
+            _ => {
                 p_lo = mid + 1;
             }
         }
@@ -141,7 +190,134 @@ where
     })
 }
 
+/// Structured delta-debugging (`ddmin`) result minimizing an arbitrary slice of fault
+/// events, workload operations, or topology edges while preserving the exact failure signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DdminResult<T> {
+    pub minimal: Vec<T>,
+    pub error: String,
+    pub attempts: usize,
+}
+
+/// Zeller's `ddmin` delta-debugging algorithm over a sequence of structured elements
+/// (fault windows, operation schedules, or graph edges).
+///
+/// Only accepts reduced subsets whose error matches the original `error_signature()` so
+/// shrinking can never drift onto an unrelated error (such as telemetry coverage failure).
+pub fn shrink_sequence_ddmin<T, F>(items: &[T], mut predicate: F) -> Result<DdminResult<T>>
+where
+    T: Clone,
+    F: FnMut(&[T]) -> Result<()>,
+{
+    let mut attempts = 1usize;
+    let initial_err = match predicate(items) {
+        Ok(()) => bail!("initial sequence passed; nothing to shrink"),
+        Err(err) => err.root_cause().to_string(),
+    };
+    let initial_sig = error_signature(&initial_err);
+    let mut current: Vec<usize> = (0..items.len()).collect();
+    let mut best_err = initial_err;
+    let mut tested: std::collections::BTreeSet<Vec<usize>> = std::collections::BTreeSet::new();
+    tested.insert(current.clone());
+    let mut n = 2usize;
+
+    let mut try_candidate = |candidate: &[usize],
+                             attempts: &mut usize,
+                             tested: &mut std::collections::BTreeSet<Vec<usize>>|
+     -> Option<String> {
+        if !tested.insert(candidate.to_vec()) {
+            return None;
+        }
+        *attempts += 1;
+        let materialized: Vec<T> = candidate.iter().map(|&i| items[i].clone()).collect();
+        match predicate(&materialized) {
+            Err(err) => {
+                let text = err.root_cause().to_string();
+                (error_signature(&text) == initial_sig).then_some(text)
+            }
+            Ok(()) => None,
+        }
+    };
+
+    while current.len() >= 2 {
+        let len = current.len();
+        let mut reduced = false;
+        let chunk_size = len.div_ceil(n);
+
+        // 1. Try each individual chunk (reduce to subset).
+        let parts = n;
+        for idx in 0..parts {
+            let start = idx * chunk_size;
+            if start >= len {
+                break;
+            }
+            let end = (start + chunk_size).min(len);
+            let candidate = &current[start..end];
+            if candidate.len() == len {
+                continue;
+            }
+            if let Some(text) = try_candidate(candidate, &mut attempts, &mut tested) {
+                current = candidate.to_vec();
+                best_err = text;
+                n = 2;
+                reduced = true;
+                break;
+            }
+        }
+        if reduced {
+            continue;
+        }
+
+        // 2. Try each complement (remove one chunk at a time). Skip when `n == 2` since
+        //    the two complements are identical to the two chunks tested above.
+        if parts > 2 {
+            for idx in 0..parts {
+                let start = idx * chunk_size;
+                if start >= len {
+                    break;
+                }
+                let end = (start + chunk_size).min(len);
+                if start == 0 && end == len {
+                    continue;
+                }
+                let mut complement = Vec::with_capacity(len - (end - start));
+                complement.extend_from_slice(&current[..start]);
+                complement.extend_from_slice(&current[end..]);
+                if let Some(text) = try_candidate(&complement, &mut attempts, &mut tested) {
+                    current = complement;
+                    best_err = text;
+                    n = (parts - 1).max(2);
+                    reduced = true;
+                    break;
+                }
+            }
+        }
+        if !reduced {
+            if n >= len {
+                break;
+            }
+            n = (n * 2).min(len);
+        }
+    }
+
+    // Finally check if the empty sequence already reproduces the same failure signature.
+    if current.len() == 1 {
+        if let Some(text) = try_candidate(&[], &mut attempts, &mut tested) {
+            current.clear();
+            best_err = text;
+        }
+    }
+
+    let minimal: Vec<T> = current.into_iter().map(|i| items[i].clone()).collect();
+    Ok(DdminResult {
+        minimal,
+        error: best_err,
+        attempts,
+    })
+}
+
 /// Shrink a failing `Scenario::Random` seed directly against the real simulation runner.
+/// Never conflates unrelated `assert_coverage()` telemetry errors with a protocol/oracle failure.
 pub fn shrink_random_seed(
     seed: u64,
     payments: usize,
@@ -149,6 +325,16 @@ pub fn shrink_random_seed(
     fault_policy: RandomFaultPolicy,
     lsp: bool,
 ) -> Result<ShrinkResult> {
+    let initial = run_with_report(
+        Scenario::Random {
+            payments,
+            phases,
+            fault_policy,
+            lsp,
+        },
+        seed,
+    );
+    let shrink_coverage_only = matches!(&initial, Ok(out) if out.report.assert_coverage().is_err());
     shrink_with_predicate(
         seed,
         payments,
@@ -165,7 +351,11 @@ pub fn shrink_random_seed(
                 },
                 seed,
             )?;
-            out.report.assert_coverage()
+            if shrink_coverage_only {
+                out.report.assert_coverage()
+            } else {
+                Ok(())
+            }
         },
     )
 }
@@ -216,6 +406,7 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "lsp-adversarial-exhaustion" => Scenario::LspAdversarialExhaustion,
         "protocol-state-machine-fuzz" => Scenario::ProtocolStateMachineFuzz,
         "subsystem-suite" => Scenario::SubsystemSuite,
+        "historical-p0" => Scenario::HistoricalP0Regressions,
         "hardening-split-write-hold-crash" => {
             Scenario::HardeningProbe(HardeningProbe::SplitWriteHoldCrash)
         }
@@ -341,8 +532,79 @@ pub fn parse_corpus(contents: &str) -> Result<Vec<CorpusEntry>> {
 mod tests {
     use anyhow::bail;
 
-    use super::{parse_corpus, shrink_with_predicate};
+    use super::{parse_corpus, shrink_sequence_ddmin, shrink_with_predicate};
     use crate::RandomFaultPolicy;
+
+    #[test]
+    fn ddmin_extracts_minimal_fault_interaction_without_signature_drift() {
+        // 16 fault actions; the target bug triggers iff BOTH fault #3 ("crash:B") and
+        // fault #11 ("sqlite:WriteIo:C") are present, while removing fault #0 triggers an
+        // unrelated telemetry error that ddmin must reject.
+        let schedule: Vec<String> = (0..16).map(|i| format!("fault-{i}")).collect();
+        let result = shrink_sequence_ddmin(&schedule, |subset| {
+            let has_3 = subset.iter().any(|s| s == "fault-3");
+            let has_11 = subset.iter().any(|s| s == "fault-11");
+            if has_3 && has_11 {
+                bail!("channel commitment divergence on 0x1122334455667788");
+            }
+            if subset.len() == 1 {
+                bail!("honesty telemetry gate failed: vacuous_faults=[fault-0]");
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(result.minimal, vec!["fault-3", "fault-11"]);
+        assert!(result.error.contains("channel commitment divergence"));
+        assert!(
+            result.attempts < 40,
+            "ddmin should shrink 16 items to 2 in O(log n) probes, took {}",
+            result.attempts
+        );
+    }
+
+    #[test]
+    fn shrink_uses_root_cause_when_wrapped_with_trace_context() {
+        use anyhow::Context;
+
+        // Simulate `run_with_report`'s `.with_context(|| trace.borrow().join("\n"))` wrapper:
+        // line 0 varies with `lsp`, `fault_policy`, `payments`, and `phases`, while the root
+        // cause identifies the real bug. Shrinker must drop `lsp`, simplify `fault_policy`,
+        // minimize `payments`/`phases`, and STILL reject unrelated root causes!
+        let shrunk = shrink_with_predicate(
+            77,
+            64,
+            4,
+            RandomFaultPolicy::Continuous,
+            true,
+            |payments, phases, policy, lsp| {
+                let trace_header = format!(
+                    "driver +00000ms fiber=test seed=77 scenario=Random {{ payments: {payments}, phases: {phases}, fault_policy: {policy:?}, lsp: {lsp} }}\nhost +00000ms A start 1"
+                );
+                if payments < 6 {
+                    return Err(anyhow::anyhow!(
+                        "honesty telemetry gate failed: vacuous_faults=[chaos:crash]"
+                    ))
+                    .with_context(|| trace_header);
+                }
+                if payments >= 10 && phases >= 2 {
+                    return Err(anyhow::anyhow!(
+                        "conservation violation: channel 0xdeadbeef balance mismatch"
+                    ))
+                    .with_context(|| trace_header);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            !shrunk.lsp,
+            "must drop LSP when root cause reproduces without LSP"
+        );
+        assert_eq!(shrunk.fault_policy, RandomFaultPolicy::Windows);
+        assert_eq!(shrunk.payments, 10);
+        assert_eq!(shrunk.phases, 2);
+        assert!(shrunk.error.contains("conservation violation"));
+    }
 
     #[test]
     fn shrink_binary_searches_to_minimal_reproducer() {
@@ -369,6 +631,26 @@ mod tests {
             shrunk.cli_command(),
             "fiber-dst random 999 --payments 13 --phases 3 --chaos-payments --no-lsp"
         );
+    }
+
+    #[test]
+    fn shrink_rejects_unrelated_error_signature_drift() {
+        let shrunk = shrink_with_predicate(
+            77,
+            32,
+            4,
+            RandomFaultPolicy::Continuous,
+            true,
+            |payments, _phases, _policy, _lsp| {
+                if payments >= 10 {
+                    bail!("balance conservation mismatch on 0xdeadbeef12345678");
+                }
+                bail!("honesty telemetry gate failed: vacuous_faults=[pause:ForwardFulfill(armed=1, fired=0)]");
+            },
+        )
+        .unwrap();
+        assert_eq!(shrunk.payments, 10);
+        assert!(shrunk.error.contains("balance conservation mismatch"));
     }
 
     #[test]

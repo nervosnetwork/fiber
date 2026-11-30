@@ -171,6 +171,21 @@ impl SimulatedChain {
             .sum()
     }
 
+    /// Sum the live UDT token balance held by `lock` for `udt_type` on the simulated chain.
+    pub fn lock_udt_balance(&self, lock: &Script, udt_type: &Script) -> u128 {
+        live_cells(&self.state.read().unwrap())
+            .into_iter()
+            .filter(|cell| {
+                cell.output.lock() == *lock
+                    && cell.output.type_().to_opt().as_ref() == Some(udt_type)
+            })
+            .filter_map(|cell| {
+                let bytes: [u8; 16] = cell.output_data.get(..16)?.try_into().ok()?;
+                Some(u128::from_le_bytes(bytes))
+            })
+            .sum()
+    }
+
     /// Return the first confirmed settlement spend of a commitment transaction.
     pub fn commitment_spend(&self, commitment: Hash256) -> Option<Hash256> {
         let outpoint = OutPoint::new(commitment.into(), 0);
@@ -305,6 +320,57 @@ impl SimulatedChain {
             .into_iter()
             .find(|cell| &cell.out_point == outpoint)
             .map(|cell| (cell.output, cell.output_data.to_vec()))
+    }
+
+    /// Look up any confirmed cell output (live or spent) created by a committed transaction.
+    pub fn cell_output(&self, outpoint: &OutPoint) -> Option<CellOutput> {
+        let state = self.state.read().unwrap();
+        let tx_hash = Hash256::from(outpoint.tx_hash());
+        let record = state.txs.get(&tx_hash)?;
+        if !matches!(record.tx_status, TxStatus::Committed(..)) {
+            return None;
+        }
+        let index: u32 = outpoint.index().unpack();
+        record.transaction.as_ref()?.output(index as usize)
+    }
+
+    /// Deterministic digest summary over all committed transactions and live UTXOs on chain.
+    pub fn digest_summary(&self) -> String {
+        let state = self.state.read().unwrap();
+        let mut out = String::new();
+        let mut committed: Vec<Hash256> = state
+            .txs
+            .iter()
+            .filter_map(|(hash, record)| {
+                matches!(record.tx_status, TxStatus::Committed(..)).then_some(*hash)
+            })
+            .collect();
+        committed.sort();
+        for hash in committed {
+            out.push_str(&format!("chain_tx:{hash:?}\n"));
+        }
+        let mut cells: Vec<(Hash256, u32, u64, Hash256, Option<Hash256>)> = live_cells(&state)
+            .into_iter()
+            .map(|cell| {
+                let tx_hash = Hash256::from(cell.out_point.tx_hash());
+                let idx: u32 = cell.out_point.index().unpack();
+                let cap: u64 = cell.output.capacity().unpack();
+                let lock = Hash256::from(cell.output.lock().calc_script_hash());
+                let ty = cell
+                    .output
+                    .type_()
+                    .to_opt()
+                    .map(|t| Hash256::from(t.calc_script_hash()));
+                (tx_hash, idx, cap, lock, ty)
+            })
+            .collect();
+        cells.sort();
+        for (tx_hash, idx, cap, lock, ty) in cells {
+            out.push_str(&format!(
+                "utxo:{tx_hash:?}:{idx} cap:{cap} lock:{lock:?} type:{ty:?}\n"
+            ));
+        }
+        out
     }
 
     /// Verify that `outpoint` is the source commitment or a confirmed settlement descendant.
@@ -521,6 +587,80 @@ impl SimulatedChain {
             .into_inner()
             .ok_or_else(|| anyhow::anyhow!("signed conflict tx absent"))?;
         self.submit_raw_transaction(signed)
+    }
+}
+
+#[async_trait::async_trait]
+impl fnn::ckb::SimulatedCkbTracingBackend for SimulatedChain {
+    async fn get_tip_block_number(&self) -> Result<u64, ckb_sdk::RpcError> {
+        use fnn::ckb::tests::test_utils::SimulatedChainDriver;
+        self.clock.activate();
+        let state = self.state.read().unwrap();
+        Ok(self.clock.current_tip(&state).number())
+    }
+
+    async fn get_transaction(
+        &self,
+        hash: ckb_types::H256,
+    ) -> Result<Option<ckb_jsonrpc_types::TransactionWithStatusResponse>, ckb_sdk::RpcError> {
+        let key = Hash256::from(hash);
+        let state = self.state.read().unwrap();
+        let Some(record) = state.txs.get(&key) else {
+            return Ok(None);
+        };
+        let tx_status = match &record.tx_status {
+            TxStatus::Pending => ckb_jsonrpc_types::TxStatus::pending(),
+            TxStatus::Proposed => ckb_jsonrpc_types::TxStatus::proposed(),
+            TxStatus::Committed(number, block_hash, tx_index) => {
+                ckb_jsonrpc_types::TxStatus::committed(
+                    (*number).into(),
+                    block_hash.clone(),
+                    (*tx_index).into(),
+                )
+            }
+            TxStatus::Unknown => ckb_jsonrpc_types::TxStatus::unknown(),
+            TxStatus::Rejected(reason) => ckb_jsonrpc_types::TxStatus::rejected(reason.clone()),
+        };
+        Ok(Some(ckb_jsonrpc_types::TransactionWithStatusResponse {
+            transaction: record.transaction.as_ref().map(|tx| {
+                ckb_jsonrpc_types::ResponseFormat::json(ckb_jsonrpc_types::TransactionView::from(
+                    tx.clone(),
+                ))
+            }),
+            cycles: None,
+            time_added_to_pool: None,
+            min_replace_fee: None,
+            fee: None,
+            tx_status,
+        }))
+    }
+
+    async fn get_live_cell(
+        &self,
+        out_point: ckb_jsonrpc_types::OutPoint,
+        with_data: bool,
+    ) -> Result<ckb_jsonrpc_types::CellWithStatus, ckb_sdk::RpcError> {
+        let out_point: OutPoint = out_point.into();
+        if let Some((output, data)) = self.live_cell(&out_point) {
+            let cell_data = with_data.then(|| ckb_jsonrpc_types::CellData {
+                content: ckb_jsonrpc_types::JsonBytes::from_vec(data.clone()),
+                hash: ckb_types::packed::CellOutput::calc_data_hash(&data).unpack(),
+            });
+            Ok(ckb_jsonrpc_types::CellWithStatus {
+                cell: Some(ckb_jsonrpc_types::CellInfo {
+                    output: output.into(),
+                    data: cell_data,
+                }),
+                status: "live".to_owned(),
+                block_hash: None,
+            })
+        } else {
+            Ok(ckb_jsonrpc_types::CellWithStatus {
+                cell: None,
+                status: "unknown".to_owned(),
+                block_hash: None,
+            })
+        }
     }
 }
 

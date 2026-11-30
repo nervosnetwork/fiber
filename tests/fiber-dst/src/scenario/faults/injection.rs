@@ -14,6 +14,7 @@ use crate::host::{
     InjectedWireAction, LinkControl, TcpFault,
 };
 use crate::sqlite_vfs::{BatchTarget, DiskFault};
+use crate::tower::TowerRpcFault;
 
 use crate::harness::Harness;
 
@@ -33,6 +34,14 @@ pub(in crate::scenario) enum Fault {
         node: usize,
         fault: DiskFault,
         batch: Option<BatchTarget>,
+    },
+    WatchtowerSqlite {
+        node: usize,
+        fault: DiskFault,
+    },
+    TowerRpc {
+        node: usize,
+        fault: TowerRpcFault,
     },
     Tcp {
         from: usize,
@@ -99,6 +108,9 @@ pub(in crate::scenario) enum Fault {
 pub(in crate::scenario) enum ProtocolPoint {
     CommitmentAck,
     ForwardFulfill,
+    ChannelFulfillPersistedBeforePaymentNotify,
+    AttemptPreimagePersistedBeforeSession,
+    PaymentSuccessPersistedBeforeRemoveAck,
     FundingPersisted,
     ChannelIdRewritten,
     RemoveConfirmedBeforeRelay,
@@ -109,6 +121,16 @@ pub(in crate::scenario) enum ProtocolPoint {
     LspInvoiceRegistered,
     ForwardRemoveFail,
     ClosingSignedPersisted,
+    CommitmentSignedPersisted,
+    ForceCloseBroadcastBeforePersist,
+    ShutdownPersistedBeforeSend,
+    CoopCloseBroadcastBeforePersist,
+    ReestablishBeforePersist,
+    WatchtowerTxSent,
+    LspDispatchBeforeInFlight,
+    InvoiceCancelledBeforeLspNotify,
+    HoldTlcSettledBeforeRelay,
+    OpenTenantChannelSplitWrite,
 }
 
 pub(in crate::scenario) enum MailboxTarget {
@@ -132,6 +154,14 @@ pub(in crate::scenario) enum Injection {
     Sqlite {
         node: usize,
         fault: DiskFault,
+    },
+    WatchtowerSqlite {
+        node: usize,
+        fault: DiskFault,
+    },
+    TowerRpc {
+        node: usize,
+        previously_hit: u64,
     },
     Tcp {
         control: LinkControl,
@@ -219,6 +249,22 @@ impl Fault {
                 }
                 Injection::Sqlite { node, fault }
             }
+            Self::WatchtowerSqlite { node, fault } => {
+                harness.watchtower_disks[node].arm(fault);
+                Injection::WatchtowerSqlite { node, fault }
+            }
+            Self::TowerRpc { node, ref fault } => {
+                let tower = &harness
+                    .watchtowers
+                    .as_ref()
+                    .context("watchtower controls")?[node];
+                let previously_hit = tower.rpc.hits();
+                tower.rpc.set_fault(Some(fault.clone()));
+                Injection::TowerRpc {
+                    node,
+                    previously_hit,
+                }
+            }
             Self::Tcp {
                 from,
                 to,
@@ -292,6 +338,27 @@ impl Fault {
                     ProtocolPoint::ForwardFulfill => {
                         pause_before_forwarding_fulfill(peer, channel, preceding_hits)
                     }
+                    ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify => {
+                        fnn::simulation::pause_after_channel_fulfill_persisted(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
+                    ProtocolPoint::AttemptPreimagePersistedBeforeSession => {
+                        fnn::simulation::pause_after_attempt_preimage_persisted(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
+                    ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck => {
+                        fnn::simulation::pause_after_payment_success_persisted(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
                     ProtocolPoint::FundingPersisted => {
                         fnn::simulation::pause_after_funding_state(peer, channel, preceding_hits)
                     }
@@ -341,6 +408,68 @@ impl Fault {
                     }
                     ProtocolPoint::ClosingSignedPersisted => {
                         fnn::simulation::pause_after_closing_signed_persisted(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
+                    ProtocolPoint::CommitmentSignedPersisted => {
+                        fnn::simulation::pause_after_commitment_signed_persisted(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
+                    ProtocolPoint::ForceCloseBroadcastBeforePersist => {
+                        fnn::simulation::pause_after_force_close_broadcast(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
+                    ProtocolPoint::ShutdownPersistedBeforeSend => {
+                        fnn::simulation::pause_after_shutdown_persisted(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
+                    ProtocolPoint::CoopCloseBroadcastBeforePersist => {
+                        fnn::simulation::pause_after_coop_close_broadcast(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
+                    ProtocolPoint::ReestablishBeforePersist => {
+                        fnn::simulation::pause_after_reestablish_sent(peer, channel, preceding_hits)
+                    }
+                    ProtocolPoint::WatchtowerTxSent => {
+                        fnn::simulation::pause_after_watchtower_tx_sent(channel, preceding_hits)
+                    }
+                    ProtocolPoint::LspDispatchBeforeInFlight => {
+                        fnn::simulation::pause_after_lsp_dispatch_before_inflight(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
+                    ProtocolPoint::InvoiceCancelledBeforeLspNotify => {
+                        fnn::simulation::pause_after_invoice_cancelled_before_lsp_notify(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
+                    ProtocolPoint::HoldTlcSettledBeforeRelay => {
+                        fnn::simulation::pause_after_hold_tlc_settled_before_relay(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
+                    ProtocolPoint::OpenTenantChannelSplitWrite => {
+                        fnn::simulation::pause_after_tenant_opening_persisted(
                             peer,
                             channel,
                             preceding_hits,
@@ -423,6 +552,17 @@ impl Injection {
             Self::Crash(..) | Self::Partition { .. } | Self::Disconnect => true,
             Self::Chain { .. } => self.chain_hit(harness, None),
             Self::Sqlite { node, fault } => harness.disks[*node].hit() == Some(*fault),
+            Self::WatchtowerSqlite { node, fault } => {
+                harness.watchtower_disks[*node].hit() == Some(*fault)
+            }
+            Self::TowerRpc {
+                node,
+                previously_hit,
+            } => harness
+                .watchtowers
+                .as_ref()
+                .and_then(|towers| towers.get(*node))
+                .is_some_and(|tower| tower.rpc.hits() > *previously_hit),
             Self::Tcp { control, fault } => control.hit(*fault),
             Self::DelayPeerFrame {
                 control,
@@ -510,11 +650,29 @@ impl Injection {
             }
             Self::Chain { node, .. } => harness.chain_access[node].set(ChainFault::Healthy),
             Self::Sqlite { node, .. } => {
-                if harness.disks[node].hit().is_some() {
+                if harness.disks[node].fatal_hit().is_some() {
                     self.stop_after_sqlite_fault(harness);
                     harness.restart(node);
                 } else {
                     harness.disks[node].clear();
+                }
+            }
+            Self::WatchtowerSqlite { node, .. } => {
+                if harness.watchtower_disks[node].fatal_hit().is_some() {
+                    harness.crash_watchtower(node);
+                    harness.watchtower_disks[node].clear();
+                    harness.restart_watchtower(node);
+                } else {
+                    harness.watchtower_disks[node].clear();
+                }
+            }
+            Self::TowerRpc { node, .. } => {
+                if let Some(tower) = harness
+                    .watchtowers
+                    .as_ref()
+                    .and_then(|towers| towers.get(node))
+                {
+                    tower.rpc.set_fault(None);
                 }
             }
             Self::Tcp { control, .. } => control.disarm(),

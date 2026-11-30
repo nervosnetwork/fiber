@@ -2,19 +2,22 @@
 fn main() -> anyhow::Result<()> {
     use anyhow::{bail, Context};
     use fiber_dst::{
-        load_corpus, run_with_report, shrink_random_seed, RandomFaultPolicy, Scenario,
+        load_corpus, parse_fixture_scenario, run_with_report, shrink_random_seed,
+        RandomFaultPolicy, Scenario,
     };
     use std::path::PathBuf;
 
     const USAGE: &str = "\
 usage:
   fiber-dst random [seed] [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--report-json PATH] [--assert-coverage]
+  fiber-dst fixture <name> [seed] [--report-json PATH] [--assert-coverage]
   fiber-dst shrink <seed> [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp]
   fiber-dst corpus [PATH] [--fixtures-only] [--assert-coverage]";
 
     let mut args = std::env::args().skip(1);
     let subcommand = match args.next().as_deref() {
         Some("random") => "random",
+        Some("fixture") => "fixture",
         Some("shrink") => "shrink",
         Some("corpus") => "corpus",
         Some("--help" | "-h") => {
@@ -23,6 +26,56 @@ usage:
         }
         _ => bail!("{USAGE}"),
     };
+
+    if subcommand == "fixture" {
+        let name = args.next().context("fixture requires a scenario <name>")?;
+        let scenario = parse_fixture_scenario(&name)?;
+        let mut seed: Option<u64> = None;
+        let mut report_json: Option<PathBuf> = None;
+        let mut assert_coverage = false;
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--report-json" => {
+                    report_json = Some(PathBuf::from(
+                        args.next().context("provide a path for --report-json")?,
+                    ));
+                }
+                "--assert-coverage" => {
+                    assert_coverage = true;
+                }
+                "--help" | "-h" => {
+                    println!("{USAGE}");
+                    return Ok(());
+                }
+                _ if !arg.starts_with('-') && seed.is_none() => {
+                    seed = Some(
+                        arg.parse::<u64>()
+                            .with_context(|| format!("invalid seed {arg}"))?,
+                    );
+                }
+                _ => bail!("unexpected argument {arg}\n{USAGE}"),
+            }
+        }
+        let seed = seed.unwrap_or(42);
+        let output = run_with_report(scenario, seed)?;
+        for event in &output.trace {
+            println!("{event}");
+        }
+        if let Some(path) = report_json {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("create report dir {}", parent.display()))?;
+                }
+            }
+            std::fs::write(&path, serde_json::to_string_pretty(&output.report)?)
+                .with_context(|| format!("write report JSON {}", path.display()))?;
+        }
+        if assert_coverage {
+            output.report.assert_coverage()?;
+        }
+        return Ok(());
+    }
 
     if subcommand == "corpus" {
         let mut path: Option<PathBuf> = None;

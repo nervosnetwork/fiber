@@ -1,60 +1,454 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
+use biscuit_auth::{macros::biscuit, Algorithm, KeyPair, PrivateKey};
 use ckb_sdk::rpc::ckb_indexer::{ScriptType, SearchKey, SearchMode};
 use ckb_types::core::tx_pool::TxStatus;
 use ckb_types::core::TransactionBuilder;
 use ckb_types::packed::{Bytes, CellOutput, OutPoint};
 use ckb_types::prelude::*;
+use fiber_store::migration::{LATEST_DB_VERSION, MIGRATION_VERSION_KEY};
 use fiber_store::StorageBackend;
-use fnn::cch::{CchError, CchOrderEvent, CchOrderStateMachine, CchOrderStore};
+use fnn::cch::{
+    CchActor, CchArgs, CchConfig, CchError, CchMessage, CchOrderEvent, CchOrderStateMachine,
+    CchOrderStore, CchTrackingEvent, InvoiceSource, ReceiveBTC, SimulatedLndBackend,
+};
+use fnn::ckb::{
+    CkbTxTracer, CkbTxTracingActor, CkbTxTracingArguments, CkbTxTracingMask, CkbTxTracingMessage,
+    LiveCellsExclusionMap,
+};
 use fnn::fiber::channel::ChannelActorStateStore;
 use fnn::fiber::gossip::GossipMessageStore;
-use fnn::fiber::network::get_chain_hash;
+use fnn::fiber::network::{get_chain_hash, PeerDisconnectReason, PublicNetworkCommand};
+use fnn::fiber::payment::SendPaymentCommand;
 use fnn::fiber::types::{BroadcastMessageWithTimestamp, Cursor};
-use fnn::fiber::{Hash256, PaymentStatus, Privkey};
+use fnn::fiber::{
+    ChannelState, FiberActorCommand, Hash256, NetworkActorMessage, PaymentStatus, Privkey, Pubkey,
+};
+use fnn::fiber_types::schema::{
+    payment_hash_channel_id_key, CHANNEL_PAYMENT_HASHES_PREFIX, PAYMENT_HASH_CHANNEL_ID_PREFIX,
+};
 use fnn::fiber_types::{
     AnnouncedNodeName, CchInvoice, CchOrder, CchOrderStatus, CchReceiveBtcOrderCreation,
-    FeatureVector, HashAlgorithm, NodeAnnouncement, UdtCfgInfos,
+    FeatureVector, HashAlgorithm, NodeAnnouncement, NodeId, UdtCfgInfos,
 };
-use fnn::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore, PreimageStore};
+use fnn::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
+use fnn::lsp::{LspServiceMessage, TenantId, TenantSubscriptionContext};
+use fnn::rpc::biscuit::{BiscuitAuth, TenantTokenEpochs};
+use fnn::rpc::middleware::RpcAuthorization;
+use fnn::rpc::pubsub::register_pub_sub_rpc;
+use fnn::rpc::subscription::SubscriptionRpcServerImpl;
 use fnn::simulation::{
-    self, ByteRateLimitConfig, ChannelUpdateLimiter, ChannelUpdateLimiterKey,
-    ChannelUpdateRateLimitConfig, GossipBanConfig, GossipPolicyConfig, GossipPolicyState,
-    GossipViolation,
+    self, build_simulated_bolt11_invoice, lnd_invoicesrpc, lnd_lnrpc, ByteRateLimitConfig,
+    CancellationToken, ChannelUpdateLimiter, ChannelUpdateLimiterKey, ChannelUpdateRateLimitConfig,
+    GetBroadcastMessagesResult, GossipBanConfig, GossipConfig, GossipMessage, GossipPolicyConfig,
+    GossipPolicyState, GossipService, GossipViolation, SimulatedGossipHandle,
+    SimulatedGossipTransport, TaskTracker, TentacleSessionId,
 };
 use fnn::store::actor::{StoreActor, StoreActorInitializationParameter, StoreActorMessage};
-use fnn::store::store_impl::StoreChange;
+use fnn::store::store_impl::{StoreChange, StoreChangePort};
 use fnn::store::{open_store_with_migration, Store};
-use ractor::Actor;
+use jsonrpsee::RpcModule;
+use ractor::{Actor, ActorProcessingErr, ActorRef, OutputPort};
 use secp256k1::SECP256K1;
 
 use crate::chain::SimulatedChain;
 use crate::sqlite_vfs::SimulatedDisk;
 
-use super::Driver;
+use super::{receive, Driver};
+
+struct NoopSupervisor;
+
+#[async_trait::async_trait]
+impl Actor for NoopSupervisor {
+    type Msg = ();
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        _args: Self::Arguments,
+    ) -> std::result::Result<Self::State, ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        _message: Self::Msg,
+        _state: &mut Self::State,
+    ) -> std::result::Result<(), ActorProcessingErr> {
+        Ok(())
+    }
+}
+
+struct DisconnectProbeActor {
+    disconnects: Arc<Mutex<Vec<(Pubkey, PeerDisconnectReason)>>>,
+}
+
+#[async_trait::async_trait]
+impl Actor for DisconnectProbeActor {
+    type Msg = NetworkActorMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        _args: Self::Arguments,
+    ) -> std::result::Result<Self::State, ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _state: &mut Self::State,
+    ) -> std::result::Result<(), ActorProcessingErr> {
+        if let NetworkActorMessage::PublicCommand(PublicNetworkCommand::DisconnectPeer(
+            peer,
+            reason,
+            reply,
+        )) = message
+        {
+            self.disconnects.lock().unwrap().push((peer, reason));
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(()));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct SimGossipTransport {
+    local: Pubkey,
+    routes: Arc<Mutex<BTreeMap<usize, (Pubkey, SimulatedGossipHandle)>>>,
+}
+
+impl SimulatedGossipTransport for SimGossipTransport {
+    fn send_gossip(
+        &self,
+        session_id: TentacleSessionId,
+        message: GossipMessage,
+    ) -> fnn::Result<()> {
+        let target = self
+            .routes
+            .lock()
+            .unwrap()
+            .get(&session_id.value())
+            .cloned();
+        if let Some((_remote_pk, handle)) = target {
+            let _ = handle.receive_message(self.local, message);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct SimLndInvoice {
+    hash: Hash256,
+    value_msat: i64,
+    cltv_expiry: u64,
+    payment_request: String,
+    state: lnd_lnrpc::invoice::InvoiceState,
+}
+
+#[derive(Default)]
+struct SimLndState {
+    invoices: BTreeMap<Hash256, SimLndInvoice>,
+    event_port: Option<Arc<OutputPort<CchTrackingEvent>>>,
+    settled_preimages: BTreeMap<Hash256, Hash256>,
+    cancelled: BTreeSet<Hash256>,
+    tracked_invoices: BTreeSet<Hash256>,
+    tracked_payments: BTreeSet<Hash256>,
+}
+
+struct SimLndBackend {
+    currency: Currency,
+    state: Mutex<SimLndState>,
+}
+
+impl SimLndBackend {
+    fn new(currency: Currency) -> Self {
+        Self {
+            currency,
+            state: Mutex::new(SimLndState::default()),
+        }
+    }
+
+    fn accept_invoice(&self, payment_hash: Hash256) {
+        let port = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(inv) = state.invoices.get_mut(&payment_hash) {
+                inv.state = lnd_lnrpc::invoice::InvoiceState::Accepted;
+            }
+            state.event_port.clone()
+        };
+        if let Some(port) = port {
+            port.send(CchTrackingEvent::InvoiceChanged {
+                payment_hash,
+                source: InvoiceSource::Lightning,
+                status: CkbInvoiceStatus::Received,
+                failure_reason: None,
+            });
+        }
+    }
+
+    fn settled_preimage(&self, payment_hash: &Hash256) -> Option<Hash256> {
+        self.state
+            .lock()
+            .unwrap()
+            .settled_preimages
+            .get(payment_hash)
+            .copied()
+    }
+
+    fn was_cancelled(&self, payment_hash: &Hash256) -> bool {
+        self.state.lock().unwrap().cancelled.contains(payment_hash)
+    }
+}
+
+#[async_trait::async_trait]
+impl SimulatedLndBackend for SimLndBackend {
+    async fn lookup_invoice(
+        &self,
+        payment_hash: Hash256,
+    ) -> std::result::Result<Option<lnd_lnrpc::Invoice>, CchError> {
+        let state = self.state.lock().unwrap();
+        Ok(state
+            .invoices
+            .get(&payment_hash)
+            .map(|inv| lnd_lnrpc::Invoice {
+                r_hash: inv.hash.as_ref().to_vec(),
+                value_msat: inv.value_msat,
+                cltv_expiry: inv.cltv_expiry,
+                payment_request: inv.payment_request.clone(),
+                state: inv.state as i32,
+                ..Default::default()
+            }))
+    }
+
+    async fn add_hold_invoice(
+        &self,
+        request: lnd_invoicesrpc::AddHoldInvoiceRequest,
+    ) -> std::result::Result<lnd_invoicesrpc::AddHoldInvoiceResp, CchError> {
+        let hash_bytes: [u8; 32] = request
+            .hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| CchError::LndRpcError("invalid payment hash length".to_owned()))?;
+        let payment_hash = Hash256::from(hash_bytes);
+        let now_secs = fnn::now_timestamp_as_millis_u64() / 1_000;
+        let payment_request = build_simulated_bolt11_invoice(
+            self.currency,
+            payment_hash,
+            request.value_msat as u64,
+            request.cltv_expiry,
+            request.expiry.max(60) as u64,
+            now_secs,
+        );
+        let mut state = self.state.lock().unwrap();
+        state.invoices.insert(
+            payment_hash,
+            SimLndInvoice {
+                hash: payment_hash,
+                value_msat: request.value_msat,
+                cltv_expiry: request.cltv_expiry,
+                payment_request: payment_request.clone(),
+                state: lnd_lnrpc::invoice::InvoiceState::Open,
+            },
+        );
+        Ok(lnd_invoicesrpc::AddHoldInvoiceResp {
+            payment_request,
+            ..Default::default()
+        })
+    }
+
+    async fn settle_invoice(&self, payment_hash: Hash256, preimage: Hash256) -> Result<()> {
+        let computed: Hash256 = HashAlgorithm::Sha256.hash(preimage).into();
+        ensure!(
+            computed == payment_hash,
+            "SimLndBackend preimage SHA-256 mismatch"
+        );
+        let port = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(inv) = state.invoices.get_mut(&payment_hash) {
+                inv.state = lnd_lnrpc::invoice::InvoiceState::Settled;
+            }
+            state.settled_preimages.insert(payment_hash, preimage);
+            state.event_port.clone()
+        };
+        if let Some(port) = port {
+            port.send(CchTrackingEvent::InvoiceChanged {
+                payment_hash,
+                source: InvoiceSource::Lightning,
+                status: CkbInvoiceStatus::Paid,
+                failure_reason: None,
+            });
+        }
+        Ok(())
+    }
+
+    async fn cancel_invoice(&self, payment_hash: Hash256) -> Result<()> {
+        let port = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(inv) = state.invoices.get_mut(&payment_hash) {
+                inv.state = lnd_lnrpc::invoice::InvoiceState::Canceled;
+            }
+            state.cancelled.insert(payment_hash);
+            state.event_port.clone()
+        };
+        if let Some(port) = port {
+            port.send(CchTrackingEvent::InvoiceChanged {
+                payment_hash,
+                source: InvoiceSource::Lightning,
+                status: CkbInvoiceStatus::Cancelled,
+                failure_reason: Some("cancelled by simulated LND".to_owned()),
+            });
+        }
+        Ok(())
+    }
+
+    async fn send_payment_v2(
+        &self,
+        _payment_hash: Hash256,
+        _outgoing_pay_req: String,
+        _cltv_limit: i32,
+        _fee_limit_sat: i64,
+        _cch_actor_ref: ActorRef<CchMessage>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn attach_event_port(&self, port: Arc<OutputPort<CchTrackingEvent>>) {
+        self.state.lock().unwrap().event_port = Some(port);
+    }
+
+    fn on_track_invoice(&self, payment_hash: Hash256) {
+        self.state
+            .lock()
+            .unwrap()
+            .tracked_invoices
+            .insert(payment_hash);
+    }
+
+    fn on_track_payment(&self, payment_hash: Hash256) {
+        self.state
+            .lock()
+            .unwrap()
+            .tracked_payments
+            .insert(payment_hash);
+    }
+}
+
+struct StubTenantLspActor {
+    expected_tenant: TenantId,
+    store: Store,
+    node_id: NodeId,
+}
+
+#[async_trait::async_trait]
+impl Actor for StubTenantLspActor {
+    type Msg = LspServiceMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        _args: Self::Arguments,
+    ) -> std::result::Result<Self::State, ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _state: &mut Self::State,
+    ) -> std::result::Result<(), ActorProcessingErr> {
+        if let LspServiceMessage::GetTenantSubscriptionContext(tenant_id, reply) = message {
+            if tenant_id == self.expected_tenant {
+                let _ = reply.send(Ok(TenantSubscriptionContext {
+                    store: self.store.clone(),
+                    watchtower_store: self.store.clone(),
+                    node_id: self.node_id.clone(),
+                }));
+            } else {
+                let _ = reply.send(Err(format!("unknown tenant {tenant_id}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn tick_rt(rt: &tokio::runtime::Runtime, advance: Duration) {
+    rt.block_on(async {
+        tokio::task::yield_now().await;
+        if !advance.is_zero() {
+            tokio::time::advance(advance).await;
+        }
+        tokio::task::yield_now().await;
+    });
+}
+
+fn signed_node_announcement(key: &Privkey, ts: u64, label: &str) -> NodeAnnouncement {
+    let mut name = [0u8; 32];
+    let bytes = label.as_bytes();
+    name[..bytes.len().min(32)].copy_from_slice(&bytes[..bytes.len().min(32)]);
+    NodeAnnouncement::new_signed(
+        AnnouncedNodeName(name),
+        FeatureVector::default(),
+        Vec::new(),
+        key,
+        get_chain_hash(),
+        ts,
+        0,
+        UdtCfgInfos(Vec::new()),
+        label.to_owned(),
+    )
+}
 
 impl Driver {
-    /// Deterministic subsystem suite exercising:
-    /// - A: `StoreActor` backup/restore, `StoreChange` watcher, and zero-cache channel mode
-    /// - B: `GossipPolicyState`, `ChannelUpdateLimiter`, and `GossipMessageStore` ordering/cursors
-    /// - C: `CchOrderStateMachine` & `CchOrderStore` crash recovery and invalid-transition guards
-    /// - D: CKB mempool lifecycle (`Pending -> Proposed -> Committed`), chain reorg, `-1111` tx-pool
-    ///   conflict, and paginated `get_cells` cursor walks
+    /// Deterministic subsystem suite exercising ALL FIVE live production subsystems:
+    /// - A: `StoreActor<Store>` scheduled/forced backup, real `restore::restore` + `mark_stale_channels`,
+    ///   non-empty `mig_20261121_payment_hash_index` migration, `PubSubServerActor` burst, and zero-cache mode
+    /// - B: Live `GossipService::start_simulated` (`GossipActor` + `GossipSyncingActor`) active/passive sync,
+    ///   oversized-response peer ban, stale pruning, plus #1495/#1507/#1460 policy & cursor checks
+    /// - C: Live `CchActor::with_simulated_lnd` + `CchOrderSchedulerActor` + `CchFiberAgent` end-to-end
+    ///   ReceiveBTC UDT swap, crash/restart `ContinueStartupRecovery` expiry/cancel, plus state-machine guards
+    /// - D: Live `CkbTxTracingActor::new_with_simulated_backend` confirmation/reorg/`-1111`/`WatchedInputSpent`,
+    ///   `LiveCellsExclusionMap`, `held_cells`, and paginated `get_cells` cursor walks
+    /// - E: Live `SubscriptionRpcServerImpl` + `BiscuitAuth` + `TenantTokenEpochs` + `RevocationWatch` +
+    ///   `validate_token_for_ws_upgrade`
     pub(super) fn subsystem_suite(&mut self, _seed: u64) -> Result<()> {
-        self.verify_subsystem_store_actor_and_zero_cache()?;
-        self.verify_subsystem_gossip_policy_and_cursors()?;
-        self.verify_subsystem_cch_state_machine_recovery()?;
-        self.verify_subsystem_ckb_mempool_reorg_and_pagination()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        rt.block_on(async {
+            tokio::time::pause();
+        });
+
+        self.verify_subsystem_store_actor_restore_migration_pubsub(&rt)?;
+        self.verify_subsystem_live_gossip_service(&rt)?;
+        self.verify_subsystem_live_cch_actor(&rt)?;
+        self.verify_subsystem_live_ckb_tx_tracing_actor(&rt)?;
+        self.verify_subsystem_live_signing_subscriptions(&rt)?;
+
         self.runtime.note("subsystem_suite passed");
         Ok(())
     }
 
-    fn verify_subsystem_store_actor_and_zero_cache(&mut self) -> Result<()> {
+    fn verify_subsystem_store_actor_restore_migration_pubsub(
+        &mut self,
+        rt: &tokio::runtime::Runtime,
+    ) -> Result<()> {
         let channel = self.open_channel()?;
-        // Verify zero-cache mode (`store_channel_cache_capacity = Some(0)`): every read/write hits
-        // SQLite directly with no published in-memory cache entry.
+        // 1. Verify zero-cache mode (`store_channel_cache_capacity = Some(0)`).
         let store_a = self.runtime.store(0)?;
         ensure!(
             simulation::cached_channel_matches_disk(&store_a, &channel).is_none(),
@@ -69,167 +463,324 @@ impl Driver {
         self.wait_online(0, 1, &channel)?;
         self.probe(&channel)?;
 
-        // Exercise StoreChange watcher callbacks on an isolated scratch store.
-        let watcher_dir = self.runtime.storage_root.join("subsystem-watcher-db");
-        let _watcher_disk = SimulatedDisk::new(&watcher_dir).map_err(|e| anyhow::anyhow!(e))?;
-        let mut watched_store =
-            open_store_with_migration(&watcher_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
-                .map_err(|e| anyhow::anyhow!(e))?;
-        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let events_cb = events.clone();
-        watched_store.set_watcher(Arc::new(move |change: StoreChange| {
-            let tag = match change {
-                StoreChange::PutPreimage { .. } => "PutPreimage",
-                StoreChange::PutCkbInvoiceStatus { .. } => "PutCkbInvoiceStatus",
-                StoreChange::PutPaymentSession { .. } => "PutPaymentSession",
-                StoreChange::PutAttempt { .. } => "PutAttempt",
-            };
-            events_cb.lock().unwrap().push(tag.to_owned());
-        }));
-        let preimage = Hash256::from([0x51; 32]);
-        let key = Privkey::from([0x52; 32]);
-        let invoice = InvoiceBuilder::new(Currency::Fibd)
-            .amount(Some(10_000))
-            .payment_preimage(preimage)
-            .payment_secret(Hash256::from([0x53; 32]))
-            .payee_pub_key(key.pubkey().into())
-            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &key.0))?;
-        let payment_hash = *invoice.payment_hash();
-        watched_store.insert_invoice(invoice, Some(preimage))?;
-        watched_store.update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)?;
-        watched_store.insert_preimage(payment_hash, preimage);
-        {
-            let recorded = events.lock().unwrap();
-            ensure!(
-                recorded.contains(&"PutCkbInvoiceStatus".to_owned())
-                    && recorded.contains(&"PutPreimage".to_owned()),
-                "StoreChange watcher missed expected events: {recorded:?}"
-            );
-        }
+        // 2. Put a real held TLC in flight on `0 -> 1` so node 0's live SQLite DB has both
+        //    an active channel at risk of penalty (`mark_stale_channels`) and a non-empty
+        //    pending payment hash set (`mig_20261121_payment_hash_index`).
+        let held_preimage = Hash256::from([0x59; 32]);
+        let held_hash: Hash256 = HashAlgorithm::CkbHash.hash(held_preimage).into();
+        let held_key = Privkey::from([2u8; 32]);
+        let held_invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(25_000))
+            .payment_hash(held_hash)
+            .payment_secret(Hash256::from([0x5a; 32]))
+            .payee_pub_key(held_key.pubkey().into())
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &held_key.0))?;
+        self.runtime
+            .store(1)?
+            .insert_invoice(held_invoice.clone(), None)?;
+        let sent_hash = self.pay(
+            0,
+            SendPaymentCommand {
+                invoice: Some(held_invoice.to_string()),
+                max_fee_rate: Some(20_000),
+                ..Default::default()
+            },
+        )?;
+        ensure!(sent_hash == held_hash);
+        self.until("subsystem A held TLC reaches Received on node 1", |s| {
+            Ok((s.runtime.store(1)?.get_invoice_status(&held_hash)
+                == Some(CkbInvoiceStatus::Received))
+            .then_some(()))
+        })?;
 
-        // Exercise real StoreActor ForceBackup + RequestBackup (using tokio::time::Instant) and
-        // Store::restore_db deterministic `.bak.<virtual_ts>` safety backup naming.
+        // 3. Live `StoreActor<fnn::store::Store>`: ForceBackup, RequestBackup + PeriodicCheck
+        //    (advancing Tokio virtual time >60s), sorted tenant key backup, and blocked-path error tolerance.
         let backup_root = self.runtime.storage_root.join("subsystem-backups");
         let key_dir = self.runtime.storage_root.join("subsystem-keys");
-        std::fs::create_dir_all(&key_dir)?;
+        let tenants_src = key_dir.join("tenants");
+        std::fs::create_dir_all(tenants_src.join("tenant-z"))?;
+        std::fs::create_dir_all(tenants_src.join("tenant-a"))?;
         let ckb_key = key_dir.join("key");
         let fiber_key = key_dir.join("sk");
-        std::fs::write(&ckb_key, b"sim-ckb-key")?;
-        std::fs::write(&fiber_key, b"sim-fiber-key")?;
+        std::fs::write(&ckb_key, b"sim-ckb-key-bytes")?;
+        std::fs::write(&fiber_key, b"sim-fiber-key-bytes")?;
+        std::fs::write(tenants_src.join("tenant-z").join("sk"), b"tenant-z-sk")?;
+        std::fs::write(tenants_src.join("tenant-a").join("sk"), b"tenant-a-sk")?;
 
-        let store_for_backup = self.runtime.store(0)?;
-        let ch_before_backup = store_for_backup
-            .get_channel_actor_state(&channel)
-            .context("node A missing channel before backup")?;
-
-        let backup_root_clone = backup_root.clone();
-        let ckb_key_clone = ckb_key.clone();
-        let fiber_key_clone = fiber_key.clone();
-        let raw_dir = self.runtime.storage_root.join("subsystem-backup-src");
-        let _raw_disk = SimulatedDisk::new(&raw_dir).map_err(|e| anyhow::anyhow!(e))?;
-        let raw_store = fiber_store::Store::open_db(&raw_dir).map_err(|e| anyhow::anyhow!(e))?;
-        raw_store.put(
-            b"channel/check",
-            ch_before_backup.get_local_balance().to_le_bytes(),
+        let live_store_0 = self.runtime.store(0)?;
+        let _backup_disk = SimulatedDisk::new(&backup_root).map_err(|e| anyhow::anyhow!(e))?;
+        let force_ts = self.clock_ms();
+        let (store_actor, store_handle) = rt.block_on(async {
+            Actor::spawn(
+                None,
+                StoreActor::<Store>::new(),
+                StoreActorInitializationParameter {
+                    store: live_store_0.clone(),
+                    backup_path: backup_root.clone(),
+                    ckb_key_path: ckb_key.clone(),
+                    fiber_key_path: fiber_key.clone(),
+                    tenant_store_root: Some(tenants_src.clone()),
+                    backup_interval_hours: 24,
+                },
+            )
+            .await
+        })?;
+        rt.block_on(async {
+            let force_res = ractor::call!(store_actor, StoreActorMessage::ForceBackup)?;
+            force_res.map_err(|e| anyhow::anyhow!(e))
+        })?;
+        let backup_dir = backup_root.join(force_ts.to_string());
+        ensure!(
+            backup_dir.join("data.sqlite").is_file()
+                && backup_dir.join("key").is_file()
+                && backup_dir.join("sk").is_file()
+                && backup_dir.join("tenants/tenant-a/sk").is_file()
+                && backup_dir.join("tenants/tenant-z/sk").is_file(),
+            "StoreActor ForceBackup missing expected DB/node/tenant files in {}",
+            backup_dir.display()
         );
 
-        // Advance virtual clock cleanly so backup timestamp is strictly deterministic.
-        let expected_ts = self.clock_ms();
-        let _backup_disk = SimulatedDisk::new(&backup_root).map_err(|e| anyhow::anyhow!(e))?;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?;
-        let backup_dir = rt.block_on(async {
-            tokio::time::pause();
-            let (actor, handle) = Actor::spawn(
+        // RequestBackup pulls deadline to now+60s; advancing >60s triggers PeriodicCheck backup.
+        store_actor.send_message(StoreActorMessage::RequestBackup)?;
+        tick_rt(rt, Duration::from_secs(1));
+        self.advance_clock_by(62_000);
+        let scheduled_ts = self.clock_ms();
+        tick_rt(rt, Duration::from_secs(62));
+        let scheduled_dir = backup_root.join(scheduled_ts.to_string());
+        ensure!(
+            scheduled_dir.join("data.sqlite").is_file(),
+            "StoreActor RequestBackup + PeriodicCheck did not produce scheduled backup at {}",
+            scheduled_dir.display()
+        );
+        store_actor.stop(None);
+        let _ = rt.block_on(store_handle);
+
+        // Blocked backup path error tolerance: ForceBackup returns Err, PeriodicCheck keeps actor alive.
+        let blocked_path = self.runtime.storage_root.join("subsystem-blocked-backup");
+        std::fs::write(&blocked_path, b"not-a-directory")?;
+        let (bad_actor, bad_handle) = rt.block_on(async {
+            Actor::spawn(
                 None,
-                StoreActor::<fiber_store::Store>::new(),
+                StoreActor::<Store>::new(),
                 StoreActorInitializationParameter {
-                    store: raw_store.clone(),
-                    backup_path: backup_root_clone.clone(),
-                    ckb_key_path: ckb_key_clone,
-                    fiber_key_path: fiber_key_clone,
+                    store: live_store_0.clone(),
+                    backup_path: blocked_path.clone(),
+                    ckb_key_path: ckb_key.clone(),
+                    fiber_key_path: fiber_key.clone(),
                     tenant_store_root: None,
                     backup_interval_hours: 24,
                 },
             )
-            .await?;
-            actor.send_message(StoreActorMessage::RequestBackup)?;
-            let force_res = ractor::call!(actor, StoreActorMessage::ForceBackup)?;
-            force_res.map_err(|e| anyhow::anyhow!(e))?;
-            actor.stop(None);
-            let _ = handle.await;
-            Ok::<_, anyhow::Error>(backup_root_clone.join(expected_ts.to_string()))
+            .await
+        })?;
+        let bad_res = rt.block_on(async {
+            let _ = bad_actor.send_message(StoreActorMessage::PeriodicCheck);
+            tokio::task::yield_now().await;
+            ractor::call!(bad_actor, StoreActorMessage::ForceBackup)
         })?;
         ensure!(
-            backup_dir.join("data.sqlite").is_file()
-                && backup_dir.join("key").is_file()
-                && backup_dir.join("sk").is_file(),
-            "StoreActor ForceBackup missing expected artifacts in {}",
-            backup_dir.display()
+            bad_res.is_err(),
+            "StoreActor unexpectedly succeeded writing into a blocked file path"
         );
+        bad_actor.stop(None);
+        let _ = rt.block_on(bad_handle);
 
-        // Restore over an existing DB directory and verify deterministic `.bak.<virtual_ts>` file.
+        // 4. Real `fnn::store::restore::restore`: `.bak.<virtual_ts>`, `ChannelState::Stale`, and tenant keys.
         let restore_target = self.runtime.storage_root.join("subsystem-restore-target");
         let _restore_disk = SimulatedDisk::new(&restore_target).map_err(|e| anyhow::anyhow!(e))?;
         {
-            let existing =
-                fiber_store::Store::open_db(&restore_target).map_err(|e| anyhow::anyhow!(e))?;
-            existing.put(b"channel/check", b"stale-data");
+            let existing = open_store_with_migration(
+                &restore_target,
+                true,
+                0,
+                Box::new(|_| true),
+                Box::new(|_| {}),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            existing.put(b"sentinel", b"pre-restore");
         }
+        let restored_keys = self.runtime.storage_root.join("subsystem-restored-keys");
+        let restored_fiber_key = restored_keys.join("sk");
+        let restored_ckb_key = restored_keys.join("key");
+        let restored_tenants_root = restored_keys.join("tenants");
         self.advance_clock_by(1_000);
         let restore_ts = self.clock_ms();
-        fiber_store::Store::restore_db(&backup_dir, &restore_target)
-            .map_err(|e| anyhow::anyhow!("restore_db failed: {e}"))?;
+        fnn::store::restore::restore(
+            &backup_dir,
+            &restore_target,
+            &restored_fiber_key,
+            &restored_ckb_key,
+            Some(&restored_tenants_root),
+        )
+        .context("fnn::store::restore::restore failed")?;
         let safety_bak = restore_target.join(format!("data.sqlite.bak.{restore_ts}"));
         ensure!(
             safety_bak.is_file(),
-            "restore_db did not create deterministic virtual-clock safety backup {}",
+            "restore did not create deterministic virtual-clock safety backup {}",
             safety_bak.display()
         );
-        let restored =
-            fiber_store::Store::open_db(&restore_target).map_err(|e| anyhow::anyhow!(e))?;
         ensure!(
-            restored.get(b"channel/check").as_deref()
-                == Some(
-                    ch_before_backup
-                        .get_local_balance()
-                        .to_le_bytes()
-                        .as_slice()
-                ),
-            "restored SQLite store value did not match backed-up balance"
+            std::fs::read(&restored_fiber_key)? == b"sim-fiber-key-bytes"
+                && std::fs::read(&restored_ckb_key)? == b"sim-ckb-key-bytes"
+                && std::fs::read(restored_tenants_root.join("tenant-a/sk"))? == b"tenant-a-sk"
+                && std::fs::read(restored_tenants_root.join("tenant-z/sk"))? == b"tenant-z-sk",
+            "restore did not restore node and sorted tenant keys faithfully"
         );
-        self.runtime
-            .note("subsystem A StoreActor backup/restore/watcher/zero-cache verified");
+        let restored_store = open_store_with_migration(
+            &restore_target,
+            true,
+            0,
+            Box::new(|_| true),
+            Box::new(|_| {}),
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+        let restored_ch = restored_store
+            .get_channel_actor_state(&channel)
+            .context("restored store missing backed-up channel")?;
+        ensure!(
+            restored_ch.state == ChannelState::Stale,
+            "restore::mark_stale_channels did not mark active channel Stale (got {:?})",
+            restored_ch.state
+        );
+        drop(restored_store);
+
+        // 5. Real non-empty `mig_20261121_payment_hash_index` migration from `20261113000001`.
+        let mig_dir = self.runtime.storage_root.join("subsystem-mig-20261121");
+        std::fs::create_dir_all(&mig_dir)?;
+        std::fs::copy(backup_dir.join("data.sqlite"), mig_dir.join("data.sqlite"))?;
+        let _mig_disk = SimulatedDisk::new(&mig_dir).map_err(|e| anyhow::anyhow!(e))?;
+        {
+            let raw = fiber_store::Store::open_db(&mig_dir).map_err(|e| anyhow::anyhow!(e))?;
+            raw.put(MIGRATION_VERSION_KEY, b"20261113000001");
+            for prefix in [
+                PAYMENT_HASH_CHANNEL_ID_PREFIX,
+                CHANNEL_PAYMENT_HASHES_PREFIX,
+            ] {
+                let keys: Vec<Vec<u8>> = raw
+                    .prefix_iterator(vec![prefix])
+                    .map(|(k, _)| k.to_vec())
+                    .collect();
+                for key in keys {
+                    raw.delete(key);
+                }
+            }
+        }
+        let migrated =
+            open_store_with_migration(&mig_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|e| anyhow::anyhow!("mig_20261121 migration failed: {e}"))?;
+        simulation::verify_payment_hash_index(&migrated)
+            .map_err(|e| anyhow::anyhow!("post-migration payment hash index mismatch: {e}"))?;
+        ensure!(
+            migrated.get(MIGRATION_VERSION_KEY).as_deref() == Some(LATEST_DB_VERSION.as_bytes()),
+            "migration did not advance db-version to LATEST_DB_VERSION"
+        );
+        let expected_index_key = payment_hash_channel_id_key(&held_hash, &channel);
+        ensure!(
+            migrated.get(expected_index_key).is_some(),
+            "mig_20261121 did not backfill held TLC payment hash index for {held_hash}"
+        );
+        drop(migrated);
+
+        // 6. Real `PubSubServerActor` + `StoreChangePort` with a 64-event burst (>32 Ractor buffer, bug-a374fd53).
+        rt.block_on(async {
+            let (sup, sup_handle) = Actor::spawn(None, NoopSupervisor, ()).await?;
+            let port = Arc::new(StoreChangePort::default());
+            let mut module = RpcModule::new(());
+            register_pub_sub_rpc(&mut module, &port, sup.get_cell()).await?;
+            let (resp, mut rx) = module
+                .raw_json_request(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"subscribe_store_changes","params":[]}"#,
+                    128,
+                )
+                .await?;
+            ensure!(
+                !resp.get().contains("\"error\""),
+                "subscribe_store_changes failed: {resp}"
+            );
+            tokio::task::yield_now().await;
+
+            for i in 0..64u8 {
+                let mut ph = [0u8; 32];
+                ph[0] = i;
+                ph[31] = 0xAA;
+                let mut pre = [0u8; 32];
+                pre[0] = i;
+                pre[31] = 0x55;
+                port.send(StoreChange::PutPreimage {
+                    payment_hash: Hash256::from(ph),
+                    payment_preimage: Hash256::from(pre),
+                });
+            }
+            let tail_hash = Hash256::from([0xFE; 32]);
+            port.send(StoreChange::PutCkbInvoiceStatus {
+                payment_hash: tail_hash,
+                invoice_status: CkbInvoiceStatus::Paid,
+            });
+            tokio::task::yield_now().await;
+
+            let mut received = 0usize;
+            for idx in 0..65usize {
+                let raw = rx
+                    .recv()
+                    .await
+                    .context("PubSubServerActor dropped StoreChange during 64-event burst")?;
+                let parsed: serde_json::Value = serde_json::from_str(raw.get())?;
+                let result = &parsed["params"]["result"];
+                if idx < 64 {
+                    let expected_prefix = format!("0x{:02x}", idx as u8);
+                    let ph_str = result["PutPreimage"]["payment_hash"]
+                        .as_str()
+                        .unwrap_or_default();
+                    ensure!(
+                        ph_str.starts_with(&expected_prefix),
+                        "PubSubServerActor event {idx} out of order: {result}"
+                    );
+                } else {
+                    ensure!(
+                        result["PutCkbInvoiceStatus"]["invoice_status"] == "Paid",
+                        "PubSubServerActor trailing status event mismatch: {result}"
+                    );
+                }
+                received += 1;
+            }
+            ensure!(received == 65);
+            sup.stop(None);
+            let _ = sup_handle.await;
+            Ok::<_, anyhow::Error>(())
+        })?;
+
+        // Settle the held TLC cleanly so the channel is idle for subsequent subsystems.
+        let mut settle_reply = self.runtime.request(1, |reply| {
+            FiberActorCommand::SettleInvoice(held_hash, held_preimage, reply)
+        })?;
+        self.until("settle subsystem A held TLC", |_| {
+            receive(&mut settle_reply)?.transpose().map_err(Into::into)
+        })?;
+        self.until("subsystem A held TLC reaches Paid", |s| {
+            Ok(
+                (s.runtime.payment_status(0, held_hash) == Some(PaymentStatus::Success)
+                    && s.runtime.store(1)?.get_invoice_status(&held_hash)
+                        == Some(CkbInvoiceStatus::Paid))
+                .then_some(()),
+            )
+        })?;
+        self.wait_payment_actor(0)?;
+
+        self.runtime.note(
+            "subsystem A live StoreActor/restore/mig_20261121/PubSubServerActor/zero-cache verified",
+        );
         Ok(())
     }
 
-    fn verify_subsystem_gossip_policy_and_cursors(&mut self) -> Result<()> {
+    fn verify_subsystem_live_gossip_service(&mut self, rt: &tokio::runtime::Runtime) -> Result<()> {
         let store = self.runtime.store(0)?;
-        let chain_hash = get_chain_hash();
         let base_ts = self.clock_ms();
 
         // 1. #1495 Timestamp ordering: newer NodeAnnouncement must not be overwritten by stale one.
         let node_key = Privkey::from([0x61; 32]);
         let node_pk = node_key.pubkey();
-        let make_ann = |key: &Privkey, ts: u64, label: &str| {
-            let mut name = [0u8; 32];
-            let bytes = label.as_bytes();
-            name[..bytes.len().min(32)].copy_from_slice(&bytes[..bytes.len().min(32)]);
-            NodeAnnouncement::new_signed(
-                AnnouncedNodeName(name),
-                FeatureVector::default(),
-                Vec::new(),
-                key,
-                chain_hash,
-                ts,
-                0,
-                UdtCfgInfos(Vec::new()),
-                label.to_owned(),
-            )
-        };
-        let newer = make_ann(&node_key, base_ts + 5_000, "newer-v2");
-        let stale = make_ann(&node_key, base_ts + 1_000, "stale-v1");
+        let newer = signed_node_announcement(&node_key, base_ts + 5_000, "newer-v2");
+        let stale = signed_node_announcement(&node_key, base_ts + 1_000, "stale-v1");
         store.save_node_announcement(newer);
         store.save_node_announcement(stale);
         ensure!(
@@ -242,7 +793,7 @@ impl Driver {
         for idx in 1..=12u8 {
             let k = Privkey::from([0x70 + idx; 32]);
             expected_pks.insert(k.pubkey());
-            store.save_node_announcement(make_ann(
+            store.save_node_announcement(signed_node_announcement(
                 &k,
                 base_ts + 10_000 + u64::from(idx) * 100,
                 &format!("peer-{idx}"),
@@ -276,7 +827,7 @@ impl Driver {
                 for extra in 13..=14u8 {
                     let k = Privkey::from([0x70 + extra; 32]);
                     expected_pks.insert(k.pubkey());
-                    store.save_node_announcement(make_ann(
+                    store.save_node_announcement(signed_node_announcement(
                         &k,
                         base_ts + 20_000 + u64::from(extra) * 100,
                         &format!("peer-{extra}"),
@@ -291,9 +842,8 @@ impl Driver {
             );
         }
 
-        // 3. #1460 GossipPolicyState ban threshold + virtual-clock unban + ChannelUpdateLimiter +
-        //    outbound byte token bucket enforcement.
-        let mut policy = GossipPolicyState::new(GossipPolicyConfig {
+        // 3. #1460 GossipPolicyState ban threshold + virtual-clock unban + ChannelUpdateLimiter.
+        let policy_cfg = GossipPolicyConfig {
             ban: GossipBanConfig {
                 threshold: 100,
                 duration_ms: 60_000,
@@ -311,66 +861,531 @@ impl Driver {
                 interval_ms: 10_000,
                 burst: 2,
             },
-        });
-        let attacker = Privkey::from([0x88; 32]).pubkey();
+        };
+        let mut policy = GossipPolicyState::new(policy_cfg);
+        let attacker_policy = Privkey::from([0x88; 32]).pubkey();
         let mut now_ms = self.clock_ms();
         for _ in 0..3 {
             ensure!(
-                !policy.record_violation(&attacker, GossipViolation::PolicyRejectedMessage, now_ms),
+                !policy.record_violation(
+                    &attacker_policy,
+                    GossipViolation::PolicyRejectedMessage,
+                    now_ms
+                ),
                 "peer banned prematurely before reaching threshold 100"
             );
         }
         ensure!(
-            policy.record_violation(&attacker, GossipViolation::PolicyRejectedMessage, now_ms),
+            policy.record_violation(
+                &attacker_policy,
+                GossipViolation::PolicyRejectedMessage,
+                now_ms
+            ),
             "peer was not banned on reaching threshold 100"
         );
-        ensure!(policy.is_banned(&attacker, now_ms + 30_000));
-        ensure!(!policy.is_banned(&attacker, now_ms + 61_000));
-
-        ensure!(policy.allow_outbound_message(&attacker, 1_000, now_ms));
-        ensure!(!policy.allow_outbound_message(&attacker, 500, now_ms));
+        ensure!(policy.is_banned(&attacker_policy, now_ms + 30_000));
+        ensure!(!policy.is_banned(&attacker_policy, now_ms + 61_000));
+        ensure!(policy.allow_outbound_message(&attacker_policy, 1_000, now_ms));
+        ensure!(!policy.allow_outbound_message(&attacker_policy, 500, now_ms));
         now_ms += 1_000;
-        ensure!(policy.allow_outbound_message(&attacker, 500, now_ms));
+        ensure!(policy.allow_outbound_message(&attacker_policy, 500, now_ms));
 
         let mut limiter = ChannelUpdateLimiter::new(ChannelUpdateRateLimitConfig {
             interval_ms: 10_000,
             burst: 2,
         });
-        let key = ChannelUpdateLimiterKey::new(attacker, OutPoint::default(), true);
+        let key = ChannelUpdateLimiterKey::new(attacker_policy, OutPoint::default(), true);
         ensure!(limiter.try_acquire(&key, now_ms));
         ensure!(limiter.try_acquire(&key, now_ms));
         ensure!(!limiter.try_acquire(&key, now_ms));
         ensure!(limiter.try_acquire(&key, now_ms + 10_000));
 
-        self.runtime
-            .note("subsystem B GossipPolicyState/timestamp-order/cursor-pagination verified");
+        // 4. TWO LIVE `GossipService::start_simulated` instances (`GossipActor` + `GossipSyncingActor`):
+        //    active sync, passive sync, oversized response ban -> DisconnectPeer(Banned), and stale pruning.
+        let dir_a = self.runtime.storage_root.join("subsystem-gossip-a");
+        let dir_b = self.runtime.storage_root.join("subsystem-gossip-b");
+        let _disk_a = SimulatedDisk::new(&dir_a).map_err(|e| anyhow::anyhow!(e))?;
+        let _disk_b = SimulatedDisk::new(&dir_b).map_err(|e| anyhow::anyhow!(e))?;
+        let store_a =
+            open_store_with_migration(&dir_a, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|e| anyhow::anyhow!(e))?;
+        let store_b =
+            open_store_with_migration(&dir_b, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|e| anyhow::anyhow!(e))?;
+
+        let pk_a = Privkey::from([0xa1; 32]).pubkey();
+        let pk_b = Privkey::from([0xa2; 32]).pubkey();
+        let attacker_pk = Privkey::from([0xa9; 32]).pubkey();
+        let chain_actor = self.runtime.chain_actor(0)?;
+        let chain_client = self.runtime.chain_client(0)?;
+
+        let routes_a = Arc::new(Mutex::new(BTreeMap::new()));
+        let routes_b = Arc::new(Mutex::new(BTreeMap::new()));
+        let transport_a: Arc<dyn SimulatedGossipTransport> = Arc::new(SimGossipTransport {
+            local: pk_a,
+            routes: routes_a.clone(),
+        });
+        let transport_b: Arc<dyn SimulatedGossipTransport> = Arc::new(SimGossipTransport {
+            local: pk_b,
+            routes: routes_b.clone(),
+        });
+        let disconnects = Arc::new(Mutex::new(Vec::new()));
+
+        let (
+            sup_a,
+            sup_a_h,
+            sup_b,
+            sup_b_h,
+            probe_actor,
+            probe_h,
+            _svc_a,
+            handle_a,
+            _svc_b,
+            handle_b,
+        ) = rt.block_on(async {
+            let (sup_a, sup_a_h) = Actor::spawn(None, NoopSupervisor, ()).await?;
+            let (sup_b, sup_b_h) = Actor::spawn(None, NoopSupervisor, ()).await?;
+            let (probe_actor, probe_h) = Actor::spawn(
+                None,
+                DisconnectProbeActor {
+                    disconnects: disconnects.clone(),
+                },
+                (),
+            )
+            .await?;
+            let cfg_a = GossipConfig::simulation(
+                pk_a,
+                Duration::from_millis(200),
+                GossipPolicyConfig::default(),
+            );
+            let cfg_b = GossipConfig::simulation(
+                pk_b,
+                Duration::from_millis(200),
+                GossipPolicyConfig::default(),
+            );
+            let (svc_a, handle_a) = GossipService::start_simulated(
+                cfg_a,
+                store_a.clone(),
+                chain_actor.clone(),
+                chain_client.clone(),
+                None,
+                sup_a.get_cell(),
+                transport_a,
+            )
+            .await;
+            let (svc_b, handle_b) = GossipService::start_simulated(
+                cfg_b,
+                store_b.clone(),
+                chain_actor,
+                chain_client,
+                Some(probe_actor.clone()),
+                sup_b.get_cell(),
+                transport_b,
+            )
+            .await;
+            Ok::<_, anyhow::Error>((
+                sup_a,
+                sup_a_h,
+                sup_b,
+                sup_b_h,
+                probe_actor,
+                probe_h,
+                svc_a,
+                handle_a,
+                svc_b,
+                handle_b,
+            ))
+        })?;
+
+        routes_a.lock().unwrap().insert(1, (pk_b, handle_b.clone()));
+        routes_b.lock().unwrap().insert(1, (pk_a, handle_a.clone()));
+
+        // Seed 6 signed NodeAnnouncements on A before connecting A <-> B.
+        let gossip_ts = self.clock_ms();
+        let mut active_pks = Vec::new();
+        for idx in 1..=6u8 {
+            let k = Privkey::from([0xb0 + idx; 32]);
+            active_pks.push(k.pubkey());
+            store_a.save_node_announcement(signed_node_announcement(
+                &k,
+                gossip_ts.saturating_sub(6_000) + u64::from(idx) * 500,
+                &format!("active-{idx}"),
+            ));
+        }
+
+        handle_a
+            .peer_connected(pk_b, TentacleSessionId::from(1), false)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        handle_b
+            .peer_connected(pk_a, TentacleSessionId::from(1), true)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        handle_b
+            .tick_maintenance()
+            .map_err(|e| anyhow::anyhow!(e))?;
+        handle_a
+            .tick_maintenance()
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        let mut synced_active = false;
+        for _ in 0..80 {
+            tick_rt(rt, Duration::from_millis(50));
+            if active_pks
+                .iter()
+                .all(|pk| store_b.get_latest_node_announcement_timestamp(pk).is_some())
+            {
+                synced_active = true;
+                break;
+            }
+        }
+        ensure!(
+            synced_active,
+            "live GossipService active sync failed to replicate all 6 announcements from A to B"
+        );
+
+        // Passive sync: ensure B transitions to passive filter after active sync, then broadcast 2 new announcements on A.
+        handle_b
+            .tick_maintenance()
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..10 {
+            tick_rt(rt, Duration::from_millis(50));
+        }
+        self.advance_clock_by(1_000);
+        let passive_ts = self.clock_ms();
+        let mut passive_pks = Vec::new();
+        let mut passive_msgs = Vec::new();
+        for idx in 7..=8u8 {
+            let k = Privkey::from([0xb0 + idx; 32]);
+            passive_pks.push(k.pubkey());
+            passive_msgs.push(BroadcastMessageWithTimestamp::NodeAnnouncement(
+                signed_node_announcement(&k, passive_ts, &format!("passive-{idx}")),
+            ));
+        }
+        handle_a
+            .try_broadcast(passive_msgs)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let mut synced_passive = false;
+        for _ in 0..80 {
+            handle_a
+                .tick_maintenance()
+                .map_err(|e| anyhow::anyhow!(e))?;
+            handle_b
+                .tick_maintenance()
+                .map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(rt, Duration::from_millis(50));
+            if passive_pks
+                .iter()
+                .all(|pk| store_b.get_latest_node_announcement_timestamp(pk).is_some())
+            {
+                synced_passive = true;
+                break;
+            }
+        }
+        ensure!(
+            synced_passive,
+            "live GossipService passive sync failed to replicate live broadcasts from A to B"
+        );
+
+        // Malicious peer sending >MAX_NUM_OF_BROADCAST_MESSAGES (1001) in GetBroadcastMessagesResult must be banned.
+        handle_b
+            .peer_connected(attacker_pk, TentacleSessionId::from(2), false)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        tick_rt(rt, Duration::from_millis(10));
+        let dummy_msg: fnn::fiber_types::BroadcastMessage =
+            BroadcastMessageWithTimestamp::NodeAnnouncement(signed_node_announcement(
+                &Privkey::from([0xc1; 32]),
+                passive_ts,
+                "spam",
+            ))
+            .into();
+        handle_b
+            .receive_message(
+                attacker_pk,
+                GossipMessage::GetBroadcastMessagesResult(GetBroadcastMessagesResult {
+                    id: 99,
+                    messages: vec![dummy_msg; 1001],
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..10 {
+            tick_rt(rt, Duration::from_millis(20));
+        }
+        {
+            let recorded = disconnects.lock().unwrap();
+            ensure!(
+                recorded.iter().any(|(pk, reason)| *pk == attacker_pk
+                    && matches!(reason, PeerDisconnectReason::Banned)),
+                "live GossipActor did not ban attacker on oversized GetBroadcastMessagesResult: {recorded:?}"
+            );
+        }
+
+        // Stale channel gossip pruning: stale ChannelAnnouncement is pruned while fresh one stays.
+        let stale_outpoint = OutPoint::new(Hash256::from([0xd1; 32]).into(), 0);
+        let fresh_outpoint = OutPoint::new(Hash256::from([0xd2; 32]).into(), 0);
+        let ckb_xonly = secp256k1::PublicKey::from(Privkey::from([0xd3; 32]).pubkey())
+            .x_only_public_key()
+            .0;
+        let stale_ca = fnn::fiber_types::ChannelAnnouncement {
+            node1_signature: None,
+            node2_signature: None,
+            ckb_signature: None,
+            features: 0,
+            chain_hash: get_chain_hash(),
+            channel_outpoint: stale_outpoint.clone(),
+            node1_id: pk_a,
+            node2_id: pk_b,
+            ckb_key: ckb_xonly,
+            capacity: 100_000,
+            udt_type_script: None,
+        };
+        let fresh_ca = fnn::fiber_types::ChannelAnnouncement {
+            channel_outpoint: fresh_outpoint.clone(),
+            ..stale_ca.clone()
+        };
+        store_b.save_channel_announcement(passive_ts.saturating_sub(10_000), stale_ca);
+        store_b.save_channel_announcement(passive_ts + 20_000, fresh_ca);
+        let has_channel = |op: &OutPoint| {
+            store_b
+                .get_channel_timestamps_iter()
+                .into_iter()
+                .any(|(o, _)| o == *op)
+        };
+        ensure!(has_channel(&stale_outpoint));
+        ensure!(has_channel(&fresh_outpoint));
+        handle_b
+            .prune_stale(passive_ts)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..10 {
+            tick_rt(rt, Duration::from_millis(20));
+        }
+        ensure!(
+            !has_channel(&stale_outpoint) && has_channel(&fresh_outpoint),
+            "live GossipActor prune_stale did not prune stale channel while keeping fresh channel"
+        );
+
+        sup_a.stop(None);
+        sup_b.stop(None);
+        probe_actor.stop(None);
+        rt.block_on(async {
+            let _ = sup_a_h.await;
+            let _ = sup_b_h.await;
+            let _ = probe_h.await;
+        });
+
+        self.runtime.note(
+            "subsystem B live GossipService active/passive sync, ban, prune, policy/cursors verified",
+        );
         Ok(())
     }
 
-    fn verify_subsystem_cch_state_machine_recovery(&mut self) -> Result<()> {
+    fn verify_subsystem_live_cch_actor(&mut self, rt: &tokio::runtime::Runtime) -> Result<()> {
+        // 1. Open a real SimpleUDT channel `0 -> 1` so live `CchActor` routes a real UDT Fiber payment.
+        let udt_script = fnn::ckb::contracts::get_script_by_contract(
+            fnn::ckb::contracts::Contract::SimpleUDT,
+            &[31u8; 32],
+        );
+        let _udt_ch = self.open_udt_channel(0, 1, 100_000, 0, udt_script.clone())?;
+        self.step()?;
+
         let cch_dir = self.runtime.storage_root.join("subsystem-cch-db");
         let _cch_disk = SimulatedDisk::new(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
-        let store =
+        let cch_store =
             open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
                 .map_err(|e| anyhow::anyhow!(e))?;
+        let sim_lnd = Arc::new(SimLndBackend::new(Currency::Fibd));
+        let wrapped_btc_json: ckb_jsonrpc_types::Script = udt_script.clone().into();
+        let cch_config = CchConfig {
+            wrapped_btc_type_script: Some(serde_json::to_string(&wrapped_btc_json)?),
+            order_expiry_delta_seconds: 36 * 3600,
+            btc_final_tlc_expiry_delta_blocks: 360,
+            min_outgoing_invoice_expiry_delta_seconds: 6 * 3600,
+            ..Default::default()
+        };
 
+        let token1 = CancellationToken::new();
+        let tracker1 = TaskTracker::new();
+        let node0_actor = self.runtime.actor(0)?;
+        let node0_port = self.runtime.store_change_port(0)?;
+
+        let (cch_actor, cch_handle) = rt.block_on(async {
+            Actor::spawn(
+                None,
+                CchActor::<Store>::with_simulated_lnd(sim_lnd.clone()),
+                CchArgs {
+                    config: cch_config.clone(),
+                    tracker: tracker1.clone(),
+                    token: token1.clone(),
+                    network_actor: Some(node0_actor.clone()),
+                    node_keypair: None,
+                    store: cch_store.clone(),
+                    currency: Currency::Fibd,
+                },
+            )
+            .await
+        })?;
+        node0_port.subscribe(cch_actor.clone());
+        // Let startup recovery finish cleanly (no spawn_blocking).
+        for _ in 0..5 {
+            tick_rt(rt, Duration::from_millis(10));
+        }
+
+        // Flow 1: Full end-to-end live `ReceiveBTC` swap over the real UDT channel `0 -> 1`!
+        let swap_preimage = Hash256::from([0xd1; 32]);
+        let swap_hash: Hash256 = HashAlgorithm::Sha256.hash(swap_preimage).into();
+        let payee_key = Privkey::from([2u8; 32]);
+        let fiber_invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(10_000))
+            .udt_type_script(udt_script.clone())
+            .payment_preimage(swap_preimage)
+            .hash_algorithm(HashAlgorithm::Sha256)
+            .payment_secret(Hash256::from([0xd2; 32]))
+            .expiry_time(Duration::from_secs(72 * 3600))
+            .final_expiry_delta(6 * 3600 * 1000)
+            .payee_pub_key(payee_key.pubkey().into())
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+        self.runtime
+            .store(1)?
+            .insert_invoice(fiber_invoice.clone(), Some(swap_preimage))?;
+
+        let (rx_tx, mut rx_recv) = tokio::sync::oneshot::channel();
+        cch_actor.send_message(CchMessage::ReceiveBTC(
+            ReceiveBTC {
+                fiber_pay_req: fiber_invoice.to_string(),
+            },
+            rx_tx.into(),
+        ))?;
+        let created_order = self.until("live CchActor ReceiveBTC completes", |s| {
+            tick_rt(rt, Duration::from_millis(20));
+            match rx_recv.try_recv() {
+                Ok(res) => Ok(Some(res.map_err(|e| anyhow::anyhow!("ReceiveBTC: {e}"))?)),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    let _ = s;
+                    Ok(None)
+                }
+                Err(e) => Err(anyhow::anyhow!("ReceiveBTC reply channel closed: {e}")),
+            }
+        })?;
+        ensure!(
+            created_order.status == CchOrderStatus::Pending
+                && matches!(created_order.incoming_invoice, CchInvoice::Lightning(_)),
+            "unexpected initial live CCH order: {created_order:?}"
+        );
+
+        // Simulate incoming Lightning hold invoice acceptance -> triggers real Fiber UDT payment -> LND settle!
+        sim_lnd.accept_invoice(swap_hash);
+        let settled_order = self.until("live CchActor ReceiveBTC reaches Success", |_| {
+            tick_rt(rt, Duration::from_millis(20));
+            let order = cch_store
+                .get_cch_order(&swap_hash)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            Ok((order.status == CchOrderStatus::Success).then_some(order))
+        })?;
+        ensure!(
+            settled_order.payment_preimage == Some(swap_preimage)
+                && sim_lnd.settled_preimage(&swap_hash) == Some(swap_preimage),
+            "live CCH ReceiveBTC did not settle LND with exact SHA-256 preimage"
+        );
+        self.wait_payment_actor(0)?;
+
+        // Flow 2: Crash while a second ReceiveBTC order is Pending -> restart CchActor ->
+        //         `ContinueStartupRecovery` recovers it without spawn_blocking and expires/cancels it!
+        let exp_preimage = Hash256::from([0xd5; 32]);
+        let exp_hash: Hash256 = HashAlgorithm::Sha256.hash(exp_preimage).into();
+        let exp_invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(5_000))
+            .udt_type_script(udt_script)
+            .payment_preimage(exp_preimage)
+            .hash_algorithm(HashAlgorithm::Sha256)
+            .payment_secret(Hash256::from([0xd6; 32]))
+            .expiry_time(Duration::from_secs(72 * 3600))
+            .final_expiry_delta(6 * 3600 * 1000)
+            .payee_pub_key(payee_key.pubkey().into())
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+        self.runtime
+            .store(1)?
+            .insert_invoice(exp_invoice.clone(), Some(exp_preimage))?;
+
+        let (rx2_tx, mut rx2_recv) = tokio::sync::oneshot::channel();
+        cch_actor.send_message(CchMessage::ReceiveBTC(
+            ReceiveBTC {
+                fiber_pay_req: exp_invoice.to_string(),
+            },
+            rx2_tx.into(),
+        ))?;
+        let pending_order = self.until("live CchActor second ReceiveBTC", |_| {
+            tick_rt(rt, Duration::from_millis(20));
+            match rx2_recv.try_recv() {
+                Ok(res) => Ok(Some(
+                    res.map_err(|e| anyhow::anyhow!("ReceiveBTC #2: {e}"))?,
+                )),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                Err(e) => Err(anyhow::anyhow!("ReceiveBTC #2 channel closed: {e}")),
+            }
+        })?;
+        ensure!(pending_order.status == CchOrderStatus::Pending);
+
+        // Simulate abrupt crash of CchActor while order #2 is Pending.
+        token1.cancel();
+        cch_actor.stop(None);
+        let _ = rt.block_on(cch_handle);
+        drop(cch_store);
+
+        // Advance virtual clock past the order's expiry window, reopen SQLite, and restart CchActor!
+        self.advance_clock_by((cch_config.order_expiry_delta_seconds + 10) * 1_000);
+        let reopened_cch =
+            open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|e| anyhow::anyhow!(e))?;
+        let token2 = CancellationToken::new();
+        let tracker2 = TaskTracker::new();
+        let (cch_actor2, cch_handle2) = rt.block_on(async {
+            Actor::spawn(
+                None,
+                CchActor::<Store>::with_simulated_lnd(sim_lnd.clone()),
+                CchArgs {
+                    config: cch_config,
+                    tracker: tracker2.clone(),
+                    token: token2.clone(),
+                    network_actor: Some(node0_actor),
+                    node_keypair: None,
+                    store: reopened_cch.clone(),
+                    currency: Currency::Fibd,
+                },
+            )
+            .await
+        })?;
+        let recovered_failed = self.until(
+            "restarted CchActor ContinueStartupRecovery expires & cancels pending order",
+            |_| {
+                tick_rt(rt, Duration::from_millis(50));
+                let order = reopened_cch
+                    .get_cch_order(&exp_hash)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                Ok(
+                    (order.status == CchOrderStatus::Failed && sim_lnd.was_cancelled(&exp_hash))
+                        .then_some(order),
+                )
+            },
+        )?;
+        ensure!(recovered_failed.status == CchOrderStatus::Failed);
+        token2.cancel();
+        cch_actor2.stop(None);
+        let _ = rt.block_on(cch_handle2);
+
+        // 2. Preserve direct state-machine edge guards (#1546, #1573/#1602, #1498).
         let preimage = Hash256::from([0x91; 32]);
         let wrong_preimage = Hash256::from([0x92; 32]);
         let payment_hash: Hash256 = HashAlgorithm::Sha256.hash(preimage).into();
         let invoice_key = Privkey::from([0x93; 32]);
-        let fiber_invoice = InvoiceBuilder::new(Currency::Fibd)
+        let sm_invoice = InvoiceBuilder::new(Currency::Fibd)
             .amount(Some(100_000))
             .payment_hash(payment_hash)
             .hash_algorithm(HashAlgorithm::Sha256)
             .payee_pub_key(invoice_key.pubkey().into())
             .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &invoice_key.0))?;
         let now_secs = self.clock_ms() / 1_000;
-
-        // 1. Durable intent persistence -> atomic promotion via `complete_receive_btc_order_creation`.
         let intent = CchReceiveBtcOrderCreation {
             created_at: now_secs,
             order_expiry_delta_seconds: 3_600,
-            fiber_pay_req: fiber_invoice.to_string(),
+            fiber_pay_req: sm_invoice.to_string(),
             payment_hash,
             amount_sats: 100_000,
             fee_sats: 500,
@@ -378,15 +1393,13 @@ impl Driver {
             btc_final_tlc_expiry_delta_blocks: 40,
             max_outgoing_fee_percentage: 50,
         };
-        store.insert_receive_btc_order_creation(intent)?;
-        ensure!(store.get_receive_btc_order_creation(&payment_hash).is_ok());
-
-        let order = CchOrder {
+        reopened_cch.insert_receive_btc_order_creation(intent)?;
+        let mut order = CchOrder {
             created_at: now_secs,
             expiry_delta_seconds: 3_600,
             wrapped_btc_type_script: ckb_types::packed::Script::default().into(),
             outgoing_pay_req: "lnbc-sim-dst".to_owned(),
-            incoming_invoice: CchInvoice::Fiber(fiber_invoice),
+            incoming_invoice: CchInvoice::Fiber(sm_invoice),
             payment_hash,
             payment_preimage: None,
             amount_sats: 100_000,
@@ -394,35 +1407,23 @@ impl Driver {
             status: CchOrderStatus::Pending,
             failure_reason: None,
         };
-        store.complete_receive_btc_order_creation(order)?;
-        ensure!(
-            store.get_receive_btc_order_creation(&payment_hash).is_err(),
-            "receive_btc creation intent was not atomically removed on completion"
-        );
-        drop(store);
-
-        // 2. Reopen SQLite from disk (simulating abrupt crash/restart) and drive state machine.
-        let store: Store =
-            open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
-                .map_err(|e| anyhow::anyhow!(e))?;
-        let mut order = store.get_cch_order(&payment_hash)?;
-        ensure!(order.status == CchOrderStatus::Pending);
+        reopened_cch.complete_receive_btc_order_creation(order.clone())?;
+        ensure!(reopened_cch
+            .get_receive_btc_order_creation(&payment_hash)
+            .is_err());
 
         // #1546: OutgoingPaymentChanged rejected while Pending.
-        let invalid = CchOrderStateMachine::apply(
-            &mut order,
-            CchOrderEvent::OutgoingPaymentChanged {
-                status: PaymentStatus::Inflight,
-                payment_preimage: None,
-                failure_reason: None,
-            },
-        );
-        ensure!(
-            matches!(invalid, Err(CchError::InvalidTransition(..))),
-            "CCH allowed outgoing transition while Pending: {invalid:?}"
-        );
-
-        // Pending -> IncomingAccepted -> OutgoingInFlight.
+        ensure!(matches!(
+            CchOrderStateMachine::apply(
+                &mut order,
+                CchOrderEvent::OutgoingPaymentChanged {
+                    status: PaymentStatus::Inflight,
+                    payment_preimage: None,
+                    failure_reason: None,
+                },
+            ),
+            Err(CchError::InvalidTransition(..))
+        ));
         ensure!(
             CchOrderStateMachine::apply(
                 &mut order,
@@ -442,8 +1443,7 @@ impl Driver {
                 },
             )? == Some(CchOrderStatus::OutgoingInFlight)
         );
-
-        // #1573/#1602: Late incoming failure and stale Created event must be ignored while OutgoingInFlight.
+        // #1573/#1602: Late cancel and stale Created ignored while OutgoingInFlight.
         ensure!(CchOrderStateMachine::apply(
             &mut order,
             CchOrderEvent::IncomingInvoiceChanged {
@@ -461,9 +1461,7 @@ impl Driver {
             },
         )?
         .is_none());
-        ensure!(order.status == CchOrderStatus::OutgoingInFlight);
-
-        // #1498: Missing preimage or mismatched SHA-256 preimage must be rejected.
+        // #1498: Missing or mismatched preimage rejected.
         ensure!(matches!(
             CchOrderStateMachine::apply(
                 &mut order,
@@ -487,45 +1485,31 @@ impl Driver {
             Err(CchError::PreimageHashMismatch)
         ));
 
-        // Valid SHA-256 preimage completes OutgoingInFlight -> OutgoingSuccess -> Success.
-        ensure!(
-            CchOrderStateMachine::apply(
-                &mut order,
-                CchOrderEvent::OutgoingPaymentChanged {
-                    status: PaymentStatus::Success,
-                    payment_preimage: Some(preimage),
-                    failure_reason: None,
-                },
-            )? == Some(CchOrderStatus::OutgoingSuccess)
+        self.runtime.note(
+            "subsystem C live CchActor ReceiveBTC UDT swap, crash recovery, and state-machine guards verified",
         );
-        ensure!(
-            CchOrderStateMachine::apply(
-                &mut order,
-                CchOrderEvent::IncomingInvoiceChanged {
-                    status: CkbInvoiceStatus::Paid,
-                    failure_reason: None,
-                },
-            )? == Some(CchOrderStatus::Success)
-        );
-        store.update_cch_order(order);
-        drop(store);
-
-        let reopened: Store =
-            open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
-                .map_err(|e| anyhow::anyhow!(e))?;
-        let reloaded = reopened.get_cch_order(&payment_hash)?;
-        ensure!(
-            reloaded.status == CchOrderStatus::Success
-                && reloaded.payment_preimage == Some(preimage),
-            "reloaded CCH order mismatch: {reloaded:?}"
-        );
-        self.runtime
-            .note("subsystem C CCH state-machine persistence & crash recovery verified");
         Ok(())
     }
 
-    fn verify_subsystem_ckb_mempool_reorg_and_pagination(&mut self) -> Result<()> {
-        let lock = SimulatedChain::wallet_lock_script(Privkey::from([0xa5; 32]));
+    fn verify_subsystem_live_ckb_tx_tracing_actor(
+        &mut self,
+        rt: &tokio::runtime::Runtime,
+    ) -> Result<()> {
+        let backend = Arc::new(self.runtime.chain.clone());
+        let (tracing_actor, tracing_handle) = rt.block_on(async {
+            Actor::spawn(
+                None,
+                CkbTxTracingActor::new_with_simulated_backend(backend),
+                CkbTxTracingArguments {
+                    rpc_url: "http://simulated.ckb.local".to_owned(),
+                    polling_interval: Duration::from_millis(50),
+                },
+            )
+            .await
+        })?;
+
+        let owner_key = Privkey::from([0xa5; 32]);
+        let lock = SimulatedChain::wallet_lock_script(owner_key.clone());
         let make_output = |cap: u64| {
             CellOutput::new_builder()
                 .capacity(cap)
@@ -542,17 +1526,34 @@ impl Driver {
             .build();
         let tx_hash: Hash256 = tx.hash().into();
 
-        // 1. Mempool lifecycle: Pending -> Proposed -> Committed.
+        // 1. Live `CkbTxTracingActor`: Pending -> Proposed -> Committed (0 confs) -> REORG ->
+        //    re-commit at higher block -> +2 block confirmations fires callback!
         self.runtime.chain.stage_pending_tx(tx);
-        ensure!(matches!(
-            self.runtime.chain.tx_status(tx_hash),
-            Some(TxStatus::Pending)
-        ));
+        let (commit_tx, mut commit_rx) = tokio::sync::oneshot::channel();
+        tracing_actor.send_message(CkbTxTracingMessage::CreateTracer(CkbTxTracer {
+            tx_hash,
+            confirmations: 2,
+            mask: CkbTxTracingMask::Committed,
+            watched_inputs: Vec::new(),
+            callback: commit_tx.into(),
+        }))?;
+        for _ in 0..4 {
+            tick_rt(rt, Duration::from_millis(60));
+        }
+        ensure!(
+            commit_rx.try_recv().is_err(),
+            "CkbTxTracingActor fired prematurely while tx was Pending"
+        );
+
         ensure!(self.runtime.chain.propose_staged_tx(tx_hash));
-        ensure!(matches!(
-            self.runtime.chain.tx_status(tx_hash),
-            Some(TxStatus::Proposed)
-        ));
+        for _ in 0..4 {
+            tick_rt(rt, Duration::from_millis(60));
+        }
+        ensure!(
+            commit_rx.try_recv().is_err(),
+            "CkbTxTracingActor fired prematurely while tx was Proposed"
+        );
+
         self.runtime
             .chain
             .commit_staged_tx(tx_hash)
@@ -561,14 +1562,24 @@ impl Driver {
         else {
             anyhow::bail!("staged tx did not reach Committed");
         };
+        for _ in 0..4 {
+            tick_rt(rt, Duration::from_millis(60));
+        }
+        ensure!(
+            commit_rx.try_recv().is_err(),
+            "CkbTxTracingActor fired before reaching confirmations=2"
+        );
 
-        // 2. Deterministic chain reorg reverting Committed -> Pending -> re-committed on new block.
+        // Reorg before reaching 2 confirmations, then re-commit on a distinct higher block.
         self.advance_clock_by(10_000);
         ensure!(self.runtime.chain.reorg_committed_tx(tx_hash));
-        ensure!(matches!(
-            self.runtime.chain.tx_status(tx_hash),
-            Some(TxStatus::Pending)
-        ));
+        for _ in 0..4 {
+            tick_rt(rt, Duration::from_millis(60));
+        }
+        ensure!(
+            commit_rx.try_recv().is_err(),
+            "CkbTxTracingActor fired after tx was reorged back to Pending"
+        );
         self.runtime
             .chain
             .commit_staged_tx(tx_hash)
@@ -577,34 +1588,126 @@ impl Driver {
         else {
             anyhow::bail!("reorged tx did not re-commit");
         };
+        ensure!(num2 > num1 && hash2 != hash1);
+
+        // Advance tip by 30s (>= 2 blocks) so confirmations >= 2 is satisfied.
+        self.advance_clock_by(30_000);
+        let mut commit_result = None;
+        for _ in 0..20 {
+            tick_rt(rt, Duration::from_millis(60));
+            if let Ok(res) = commit_rx.try_recv() {
+                commit_result = Some(res);
+                break;
+            }
+        }
+        let commit_result = commit_result
+            .context("CkbTxTracingActor did not fire after reorg + 2 confirmations")?;
         ensure!(
-            num2 > num1 && hash2 != hash1,
-            "reorg re-commit did not land on a distinct block (before={num1}/{hash1:?}, after={num2}/{hash2:?})"
+            matches!(commit_result.tx_status, TxStatus::Committed(n, ref h, _) if n == num2 && *h == hash2),
+            "CkbTxTracingActor returned unexpected committed status: {commit_result:?}"
         );
 
-        // 3. `-1111` tx-pool conflict injection and clean retry.
+        // 2. Live `ReportSendTxError` with `-1111` (`PoolRejectedRBF`) synthesizes `TxStatus::Rejected`.
         let tx2 = TransactionBuilder::default()
             .output(make_output(400 * 100_000_000))
             .output_data(Bytes::default())
             .build();
         let tx2_hash: Hash256 = tx2.hash().into();
+        let (rej_tx, mut rej_rx) = tokio::sync::oneshot::channel();
+        tracing_actor.send_message(CkbTxTracingMessage::CreateTracer(CkbTxTracer {
+            tx_hash: tx2_hash,
+            confirmations: 0,
+            mask: CkbTxTracingMask::Rejected,
+            watched_inputs: Vec::new(),
+            callback: rej_tx.into(),
+        }))?;
+        tick_rt(rt, Duration::from_millis(20));
         self.runtime.chain.arm_tx_pool_conflict(tx2_hash);
         let conflict_err = self
             .runtime
             .chain
             .submit_tx(tx2.clone())
             .expect_err("armed -1111 tx-pool conflict must fail");
+        tracing_actor.send_message(CkbTxTracingMessage::ReportSendTxError(
+            tx2_hash,
+            conflict_err,
+        ))?;
+        let mut rej_res = None;
+        for _ in 0..10 {
+            tick_rt(rt, Duration::from_millis(60));
+            if let Ok(res) = rej_rx.try_recv() {
+                rej_res = Some(res);
+                break;
+            }
+        }
+        let rej_res = rej_res.context("CkbTxTracingActor did not synthesize Rejected on -1111")?;
         ensure!(
-            conflict_err.to_string().contains("-1111")
-                || conflict_err.to_string().contains("PoolRejected"),
-            "unexpected tx-pool conflict error: {conflict_err}"
+            matches!(rej_res.tx_status, TxStatus::Rejected(_)),
+            "expected synthetic TxStatus::Rejected, got {:?}",
+            rej_res.tx_status
         );
+        // Clean retry after `-1111` succeeds.
         self.runtime
             .chain
             .submit_tx(tx2)
             .map_err(|e| anyhow::anyhow!("retry after -1111 failed: {e}"))?;
 
-        // 4. Paginated cell-search cursor stress (limit=1 across all 4 live cells).
+        // 3. Live `WatchedInputSpent`: spend a watched live cell via a real secp256k1 conflict tx!
+        let watched_outpoint = OutPoint::new(tx2_hash.into(), 0);
+        let unseen_tx_hash = Hash256::from([0xee; 32]);
+        let (spent_tx, mut spent_rx) = tokio::sync::oneshot::channel();
+        tracing_actor.send_message(CkbTxTracingMessage::CreateTracer(CkbTxTracer {
+            tx_hash: unseen_tx_hash,
+            confirmations: 0,
+            mask: CkbTxTracingMask::WatchedInputSpent,
+            watched_inputs: vec![watched_outpoint.clone()],
+            callback: spent_tx.into(),
+        }))?;
+        tick_rt(rt, Duration::from_millis(60));
+        ensure!(
+            spent_rx.try_recv().is_err(),
+            "WatchedInputSpent fired before watched input was spent"
+        );
+        let payout_lock = SimulatedChain::wallet_lock_script(Privkey::from([0xa6; 32]));
+        rt.block_on(self.runtime.chain.spend_outpoint_conflict(
+            watched_outpoint.clone(),
+            owner_key,
+            payout_lock,
+        ))?;
+        let mut spent_res = None;
+        for _ in 0..15 {
+            tick_rt(rt, Duration::from_millis(60));
+            if let Ok(res) = spent_rx.try_recv() {
+                spent_res = Some(res);
+                break;
+            }
+        }
+        let spent_res = spent_res.context("CkbTxTracingActor did not detect WatchedInputSpent")?;
+        ensure!(
+            spent_res.watched_input_spent && matches!(spent_res.tx_status, TxStatus::Rejected(_)),
+            "unexpected WatchedInputSpent result: {spent_res:?}"
+        );
+
+        // 4. `LiveCellsExclusionMap` lifecycle (`add_transaction_view`, `commit`, `truncate`, `remove`) + `held_cells`.
+        let mut exclusion = LiveCellsExclusionMap::new();
+        let ex_tx = TransactionBuilder::default()
+            .input(ckb_types::packed::CellInput::new(
+                OutPoint::new(tx_hash.into(), 0),
+                0,
+            ))
+            .build();
+        let ex_hash = ex_tx.hash();
+        exclusion.add_transaction_view(&ex_tx);
+        exclusion.commit(&ex_hash, 100);
+        exclusion.truncate(105);
+        exclusion.truncate(1_000);
+        exclusion.remove(&ex_hash);
+        ensure!(
+            simulation::held_funding_cells_count() == 0,
+            "unexpected leaked held funding cells"
+        );
+
+        // 5. Paginated cell-search cursor stress (limit=1 across remaining 3 live cells under `lock`).
         let search_key = SearchKey {
             script: lock.into(),
             script_type: ScriptType::Lock,
@@ -618,8 +1721,8 @@ impl Driver {
             .chain
             .query_cells_paginated(&search_key, 100, None);
         ensure!(
-            full.objects.len() == 4,
-            "expected 4 live cells under test lock, got {}",
+            full.objects.len() == 3,
+            "expected 3 live cells under test lock after spending tx2[0], got {}",
             full.objects.len()
         );
         let mut cursor = None;
@@ -645,12 +1748,150 @@ impl Driver {
             cursor = Some(page.last_cursor);
         }
         ensure!(
-            seen.len() == 4,
-            "paginated get_cells(limit=1) returned {} unique cells, expected 4",
+            seen.len() == 3,
+            "paginated get_cells(limit=1) returned {} unique cells, expected 3",
             seen.len()
         );
-        self.runtime
-            .note("subsystem D CKB mempool/reorg/-1111/pagination verified");
+
+        tracing_actor.stop(None);
+        let _ = rt.block_on(tracing_handle);
+        self.runtime.note(
+            "subsystem D live CkbTxTracingActor reorg/-1111/WatchedInputSpent/exclusion/pagination verified",
+        );
+        Ok(())
+    }
+
+    fn verify_subsystem_live_signing_subscriptions(
+        &mut self,
+        rt: &tokio::runtime::Runtime,
+    ) -> Result<()> {
+        let store_0 = self.runtime.store(0)?;
+        let signing_events = self.runtime.signing_events(0)?;
+
+        let priv_key = PrivateKey::from_bytes(&[0x3c; 32], Algorithm::Ed25519)
+            .map_err(|e| anyhow::anyhow!("biscuit privkey: {e}"))?;
+        let root_kp = KeyPair::from(&priv_key);
+        let pub_str = root_kp.public().to_string();
+        let epochs = TenantTokenEpochs::default();
+        let auth = Arc::new(
+            BiscuitAuth::from_pubkey(pub_str)?
+                .with_lsp_enabled(true)
+                .with_tenant_token_epochs(epochs.clone()),
+        );
+
+        let now_secs = self.clock_ms() / 1_000;
+        let future_time = std::time::UNIX_EPOCH + Duration::from_secs(now_secs + 3_600);
+        let past_time = std::time::UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(60));
+        let tenant_name = "tenant-sub";
+        let tenant_id = TenantId::new(tenant_name.to_owned()).map_err(|e| anyhow::anyhow!(e))?;
+
+        let valid_builder = biscuit!(
+            r#"
+                tenant({tenant_name});
+                token_epoch(0);
+                write("subscriptions");
+                read("channels");
+                read("watchtower");
+                check if time($t), $t <= {future_time};
+            "#
+        );
+        let valid_token = simulation::build_biscuit(valid_builder, &root_kp)
+            .map_err(|e| anyhow::anyhow!("valid biscuit: {e}"))?
+            .to_base64()
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        let expired_builder = biscuit!(
+            r#"
+                tenant({tenant_name});
+                token_epoch(0);
+                write("subscriptions");
+                read("channels");
+                check if time($t), $t <= {past_time};
+            "#
+        );
+        let expired_token = simulation::build_biscuit(expired_builder, &root_kp)
+            .map_err(|e| anyhow::anyhow!("expired biscuit: {e}"))?
+            .to_base64()
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        // 1. `validate_token_for_ws_upgrade` honors virtual clock expiry (authorizer_builder).
+        auth.validate_token_for_ws_upgrade(&valid_token)
+            .context("valid epoch-0 tenant token must pass WS upgrade validation")?;
+        ensure!(
+            auth.validate_token_for_ws_upgrade(&expired_token).is_err(),
+            "expired tenant token must fail WS upgrade validation under virtual clock"
+        );
+
+        // 2. Live `SubscriptionRpcServerImpl` tenant stream + `RevocationWatch` immediate termination!
+        let (stub_lsp, stub_lsp_handle) = rt.block_on(async {
+            Actor::spawn(
+                None,
+                StubTenantLspActor {
+                    expected_tenant: tenant_id.clone(),
+                    store: store_0.clone(),
+                    node_id: NodeId::local(),
+                },
+                (),
+            )
+            .await
+        })?;
+        let mut sub_module = RpcModule::new(());
+        sub_module.merge(SubscriptionRpcServerImpl::into_simulation_rpc_module(
+            signing_events,
+            store_0,
+            Some(stub_lsp.clone()),
+            true,
+            true,
+        ))?;
+        sub_module.extensions_mut().insert(RpcAuthorization {
+            auth: auth.clone(),
+            token: Some(valid_token.clone()),
+        });
+
+        let (resp, mut rx) = rt.block_on(async {
+            sub_module
+                .raw_json_request(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":["channel_signing"]}"#,
+                    16,
+                )
+                .await
+        })?;
+        ensure!(
+            !resp.get().contains("\"error\""),
+            "SubscriptionRpcServerImpl subscribe failed: {resp}"
+        );
+        tick_rt(rt, Duration::from_millis(20));
+
+        // Revoking tenant token epoch immediately tears down active subscription via RevocationWatch
+        // AND rejects subsequent WS upgrades!
+        epochs.set(tenant_id, 1);
+        ensure!(
+            auth.validate_token_for_ws_upgrade(&valid_token).is_err(),
+            "revoked epoch-0 token must fail WS upgrade validation after epoch bump"
+        );
+        let closed = rt.block_on(async {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+                match rx.try_recv() {
+                    Ok(_) => continue,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return true,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                        tokio::time::advance(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+            false
+        });
+        ensure!(
+            closed,
+            "RevocationWatch did not terminate active SubscriptionRpcServerImpl stream on epoch bump"
+        );
+
+        stub_lsp.stop(None);
+        let _ = rt.block_on(stub_lsp_handle);
+        self.runtime.note(
+            "subsystem E live SubscriptionRpcServerImpl, BiscuitAuth WS upgrade, and RevocationWatch verified",
+        );
         Ok(())
     }
 }

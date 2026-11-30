@@ -303,7 +303,7 @@ impl Driver {
 
     fn allow_open_faults(&mut self, a: usize, b: usize, channel: Hash256) -> Result<()> {
         if let Some(mut chaos) = self.chaos.take() {
-            let result = chaos.after_accept(&mut self.runtime, a, b, channel);
+            let result = chaos.after_accept(&mut self.runtime, &self.coverage, a, b, channel);
             self.chaos = Some(chaos);
             result?;
         }

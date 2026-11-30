@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -23,7 +24,7 @@ use crate::chain::SimulatedChain;
 use crate::chain_fault::{ChainFaultHit, SimulatedChainAccess};
 use crate::sqlite_vfs::SimulatedDisk;
 use fnn::store::{open_store_with_migration, Store};
-use ractor::RpcReplyPort;
+use ractor::{ActorRef, RpcReplyPort};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use tokio::sync::oneshot;
 
@@ -40,7 +41,7 @@ pub(crate) struct Harness {
     world: turmoil::Sim<'static>,
     pub(crate) nodes: Nodes,
     pub(crate) peers: Vec<Pubkey>,
-    trace: Trace,
+    pub(crate) trace: Trace,
     pub(crate) storage_root: PathBuf,
     snapshots: RefCell<BTreeMap<(usize, Hash256), ChannelSnapshot>>,
     pub(crate) links: BTreeMap<(usize, usize), LinkControl>,
@@ -54,6 +55,8 @@ pub(crate) struct Harness {
     pub(crate) lsp_node: Option<usize>,
     pub(crate) lsp_slot: LspSlot,
     pub(crate) wallets: Wallets,
+    pub(crate) wallet_dirs: Vec<PathBuf>,
+    pub(crate) secrets: Vec<(String, String)>,
     pub(crate) step_count: u64,
     gossip_history: Vec<BroadcastMessageWithTimestamp>,
 }
@@ -140,7 +143,13 @@ impl Harness {
             (0..wallet_count).map(|_| WalletSlot::default()).collect(),
         ));
         let mut disks = Vec::with_capacity(count);
+        let mut secrets: Vec<(String, String)> = Vec::new();
+        let mut wallet_dirs: Vec<PathBuf> = Vec::new();
         for (index, key) in keys.into_iter().enumerate() {
+            secrets.push((
+                format!("node_{}_privkey", NAMES[index]),
+                hex::encode([(index + 1) as u8; 32]),
+            ));
             let path = path.join(NAMES[index]);
             let disk = SimulatedDisk::new(&path).map_err(|error| anyhow!(error))?;
             disks.push(disk.clone());
@@ -152,6 +161,10 @@ impl Harness {
                     for (i, byte) in biscuit_seed.iter_mut().enumerate() {
                         *byte = ((seed.wrapping_add(i as u64).wrapping_mul(31)) ^ 0x5a) as u8;
                     }
+                    secrets.push((
+                        format!("lsp_{}_biscuit_seed", NAMES[index]),
+                        hex::encode(biscuit_seed),
+                    ));
                     LspHostConfig {
                         dir: path.join("lsp"),
                         biscuit_seed,
@@ -199,6 +212,13 @@ impl Harness {
                 let mut funding_bytes = [0u8; 32];
                 funding_bytes[0] = 0x90 + wallet_index as u8;
                 funding_bytes[1..9].copy_from_slice(&seed.to_le_bytes());
+                secrets.push((format!("{wallet_name}_root_key"), hex::encode(root_key)));
+                secrets.push((
+                    format!("{wallet_name}_funding_key"),
+                    hex::encode(funding_bytes),
+                ));
+                let wallet_dir = path.join(wallet_name);
+                wallet_dirs.push(wallet_dir.clone());
                 let wallet = WalletHost {
                     index: wallet_index,
                     root_key,
@@ -206,7 +226,7 @@ impl Harness {
                     lsp_index: setup.lsp_node,
                     lsp_pubkey: peers[setup.lsp_node],
                     lsp_slot: lsp_slot.clone(),
-                    path: path.join(wallet_name),
+                    path: wallet_dir,
                     chain: chain.clone(),
                     wallets: wallets.clone(),
                     trace: trace.clone(),
@@ -257,6 +277,8 @@ impl Harness {
             lsp_node,
             lsp_slot,
             wallets,
+            wallet_dirs,
+            secrets,
             step_count: 0,
             gossip_history: Vec::new(),
         })
@@ -356,7 +378,7 @@ impl Harness {
         let nodes = self.nodes.borrow();
         nodes[node].node.is_some()
             && !nodes[node].storage_failed
-            && self.disks[node].hit().is_none()
+            && self.disks[node].fatal_hit().is_none()
     }
 
     pub(crate) fn request<T>(
@@ -394,6 +416,82 @@ impl Harness {
             .clone())
     }
 
+    pub(crate) fn actor(&self, node: usize) -> Result<ActorRef<NetworkActorMessage>> {
+        ensure!(
+            self.node_available(node),
+            "{} actor unavailable",
+            NAMES[node]
+        );
+        Ok(self.nodes.borrow()[node]
+            .node
+            .as_ref()
+            .expect("available node")
+            .actor
+            .clone())
+    }
+
+    pub(crate) fn store_change_port(
+        &self,
+        node: usize,
+    ) -> Result<Arc<fnn::store::store_impl::StoreChangePort>> {
+        ensure!(
+            self.node_available(node),
+            "{} store_change_port unavailable",
+            NAMES[node]
+        );
+        Ok(self.nodes.borrow()[node]
+            .node
+            .as_ref()
+            .expect("available node")
+            .store_change_port
+            .clone())
+    }
+
+    pub(crate) fn chain_actor(&self, node: usize) -> Result<ActorRef<fnn::ckb::CkbChainMessage>> {
+        ensure!(
+            self.node_available(node),
+            "{} chain_actor unavailable",
+            NAMES[node]
+        );
+        Ok(self.nodes.borrow()[node]
+            .node
+            .as_ref()
+            .expect("available node")
+            .chain_actor
+            .clone())
+    }
+
+    pub(crate) fn chain_client(
+        &self,
+        node: usize,
+    ) -> Result<fnn::ckb::tests::test_utils::MockCkbChainClient> {
+        ensure!(
+            self.node_available(node),
+            "{} chain_client unavailable",
+            NAMES[node]
+        );
+        Ok(self.nodes.borrow()[node]
+            .node
+            .as_ref()
+            .expect("available node")
+            .chain_client
+            .clone())
+    }
+
+    pub(crate) fn signing_events(&self, node: usize) -> Result<fnn::simulation::SigningEvents> {
+        ensure!(
+            self.node_available(node),
+            "{} signing_events unavailable",
+            NAMES[node]
+        );
+        Ok(self.nodes.borrow()[node]
+            .node
+            .as_ref()
+            .expect("available node")
+            .signing_events
+            .clone())
+    }
+
     pub(crate) fn reopen_offline_store(&self, node: usize) -> Result<Store> {
         ensure!(
             self.nodes.borrow()[node].node.is_none(),
@@ -417,7 +515,7 @@ impl Harness {
 
     pub(crate) fn channel(&self, node: usize, channel: &Hash256) -> Option<Rc<ChannelActorState>> {
         let nodes = self.nodes.borrow();
-        if nodes[node].storage_failed || self.disks[node].hit().is_some() {
+        if nodes[node].storage_failed || self.disks[node].fatal_hit().is_some() {
             return None;
         }
         let store = &nodes[node].node.as_ref()?.store;
@@ -455,7 +553,7 @@ impl Harness {
 
     pub(crate) fn payment_status(&self, from: usize, hash: Hash256) -> Option<PaymentStatus> {
         let nodes = self.nodes.borrow();
-        if nodes[from].storage_failed || self.disks[from].hit().is_some() {
+        if nodes[from].storage_failed || self.disks[from].fatal_hit().is_some() {
             return None;
         }
         let node = nodes[from].node.as_ref()?;
@@ -503,6 +601,34 @@ impl Harness {
     pub(crate) fn restart(&mut self, node: usize) {
         self.note(format_args!("restart {}", NAMES[node]));
         self.world.bounce(NAMES[node]);
+    }
+
+    pub(crate) fn crash_watchtower(&mut self, node: usize) {
+        let Some(name) = self.watchtowers.as_ref().and_then(|towers| {
+            let tower = towers.get(node)?;
+            if tower.mode == TowerMode::External {
+                tower.actor.take();
+                tower.store.take();
+                Some(tower.name())
+            } else {
+                None
+            }
+        }) else {
+            return;
+        };
+        self.note(format_args!("crash watchtower {name}"));
+        self.world.crash(name);
+    }
+
+    pub(crate) fn restart_watchtower(&mut self, node: usize) {
+        let Some(name) = self.watchtowers.as_ref().and_then(|towers| {
+            let tower = towers.get(node)?;
+            (tower.mode == TowerMode::External).then_some(tower.name())
+        }) else {
+            return;
+        };
+        self.note(format_args!("restart watchtower {name}"));
+        self.world.bounce(name);
     }
 
     pub(crate) fn set_tower_partition(&self, node: usize, partition: bool) -> Result<()> {

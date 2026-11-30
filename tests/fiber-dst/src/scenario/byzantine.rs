@@ -285,6 +285,7 @@ impl Driver {
 
         let channel_tampers = [
             LspTamperKind::CommitmentBalance { delta: 1 },
+            LspTamperKind::ConsistentCommitmentBalance { delta: 1 },
             LspTamperKind::SettlementTlcAmount { delta: 1 },
             LspTamperKind::SettlementTlcExpiry { delta: 1_000 },
             LspTamperKind::DropFirstTlc,

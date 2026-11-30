@@ -56,6 +56,10 @@ pub(crate) struct Slot {
 pub(crate) struct Node {
     pub actor: ActorRef<NetworkActorMessage>,
     pub store: Store,
+    pub store_change_port: Arc<fnn::store::store_impl::StoreChangePort>,
+    pub chain_actor: ActorRef<fnn::ckb::CkbChainMessage>,
+    pub chain_client: fnn::ckb::tests::test_utils::MockCkbChainClient,
+    pub signing_events: fnn::simulation::SigningEvents,
 }
 
 pub(crate) const NAMES: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
@@ -559,7 +563,15 @@ pub(crate) struct Host {
 
 impl Host {
     pub async fn run(self) -> Result<()> {
-        let store = open_store_with_migration(
+        struct ClearHeldCellsOnDrop(tokio::runtime::Id);
+        impl Drop for ClearHeldCellsOnDrop {
+            fn drop(&mut self) {
+                fnn::simulation::clear_held_cells_for_runtime_id(self.0);
+            }
+        }
+        let _clear_held_cells = ClearHeldCellsOnDrop(tokio::runtime::Handle::current().id());
+        crate::scenario::register_host_runtime(self.index);
+        let mut store = open_store_with_migration(
             &self.path,
             true,
             self.store_channel_cache_capacity
@@ -568,6 +580,11 @@ impl Host {
             Box::new(|_| {}),
         )
         .map_err(|error| anyhow!(error))?;
+        let store_change_port = Arc::new(fnn::store::store_impl::StoreChangePort::default());
+        {
+            let port = store_change_port.clone();
+            store.set_watcher(Arc::new(move |change| port.send(change)));
+        }
         let mut config = FiberConfig::default();
         config.auto_accept_channel_ckb_funding_amount = Some(0);
         if let Some(timeout) = self.funding_timeout_seconds {
@@ -603,6 +620,10 @@ impl Host {
             slot.node = Some(Node {
                 actor: runtime.actor.clone(),
                 store: store.clone(),
+                store_change_port: store_change_port.clone(),
+                chain_actor: runtime.chain_actor.clone(),
+                chain_client: runtime.chain_client.clone(),
+                signing_events: runtime.signing_events.clone(),
             });
         }
         record(
@@ -693,7 +714,7 @@ impl Host {
                 biased;
                 result = &mut runtime.task => {
                     result.context("Fiber actor task failed")?;
-                    if let Some(fault) = self.disk.hit() {
+                    if let Some(fault) = self.disk.fatal_hit() {
                         let disconnected = {
                             let mut nodes = self.nodes.borrow_mut();
                             let slot = &mut nodes[self.index];
@@ -884,7 +905,7 @@ impl Host {
             })
             .await;
 
-            if self.disk.hit().is_some() {
+            if self.disk.fatal_hit().is_some() {
                 return std::future::pending().await;
             }
             peer_policy.on_disconnected(&peer.key);

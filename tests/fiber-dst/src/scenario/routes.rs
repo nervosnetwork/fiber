@@ -77,6 +77,7 @@ impl Driver {
         // Exercise ForwardRemoveFail dual-write boundary: pay an unknown payment hash to C so C
         // returns RemoveTlc(Fail), crash relay B right before forwarding fail upstream, and verify
         // B durably relays the failure to A after restart with zero balance drift.
+        self.coverage.arm("pause:ForwardRemoveFail");
         let fail_cut = Fault::ProtocolPause {
             node: 1,
             channel: edges[1].channel,
@@ -99,7 +100,6 @@ impl Driver {
         self.until("relay B hits ForwardRemoveFail dual-write boundary", |s| {
             Ok(fail_cut.hit(&s.runtime).then_some(()))
         })?;
-        self.coverage.arm("pause:ForwardRemoveFail");
         self.coverage.record_fired("pause:ForwardRemoveFail", 1);
         let crash_fail = Fault::Crash(1).inject(&mut self.runtime)?;
         fail_cut.heal(&mut self.runtime);
@@ -148,6 +148,7 @@ impl Driver {
         ));
 
         // Exercise ClosingSignedPersisted dual-write boundary on cooperative close of A-B.
+        self.coverage.arm("pause:ClosingSignedPersisted");
         let close_cut = Fault::ProtocolPause {
             node: 0,
             channel: edges[0].channel,
@@ -174,7 +175,6 @@ impl Driver {
         self.until("node A hits ClosingSignedPersisted boundary", |s| {
             Ok(close_cut.hit(&s.runtime).then_some(()))
         })?;
-        self.coverage.arm("pause:ClosingSignedPersisted");
         self.coverage
             .record_fired("pause:ClosingSignedPersisted", 1);
         let crash_close = Fault::Crash(0).inject(&mut self.runtime)?;

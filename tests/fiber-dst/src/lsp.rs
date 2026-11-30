@@ -91,14 +91,14 @@ pub(crate) async fn serve_lsp_rpc(
         tokio::select! {
             biased;
             Some(result) = requests.join_next() => {
-                if disk.hit().is_some() {
+                if disk.fatal_hit().is_some() {
                     drop(requests);
                     return std::future::pending().await;
                 }
                 result?;
             }
             result = listener.accept() => {
-                if disk.hit().is_some() {
+                if disk.fatal_hit().is_some() {
                     drop(requests);
                     return std::future::pending().await;
                 }
@@ -108,7 +108,7 @@ pub(crate) async fn serve_lsp_rpc(
                 requests.spawn_local(async move {
                     let _ = tokio::time::timeout(RPC_TIMEOUT * 4, async {
                         let raw = read_message(&mut socket).await?;
-                        if disk.hit().is_some() {
+                        if disk.fatal_hit().is_some() {
                             return Ok::<_, anyhow::Error>(());
                         }
                         let envelope: WireRpcEnvelope = serde_json::from_str(&raw)?;
@@ -422,8 +422,12 @@ pub(crate) enum RefusalTarget {
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LspTamperKind {
-    /// Mutate `settlement.remote_amount` by signed `delta`.
+    /// Mutate `settlement.remote_amount` by signed `delta` (tx-vs-settlement hash mismatch).
     CommitmentBalance { delta: i128 },
+    /// Shift `delta` shannons from local to remote AND recompute CommitmentLock args hash in the
+    /// unsigned commitment transaction so `settlement_matches_commitment_tx` and total capacity
+    /// checks pass, isolating the SDK's authorized-TLC balance transition check.
+    ConsistentCommitmentBalance { delta: u128 },
     /// Mutate `settlement.tlcs[0].payment_amount` by signed `delta`.
     SettlementTlcAmount { delta: i128 },
     /// Mutate `settlement.tlcs[0].expiry` by signed `delta`.
@@ -668,6 +672,11 @@ pub(crate) enum WalletCommand {
         raw_payload: String,
         reply: oneshot::Sender<Result<String>>,
     },
+    #[allow(dead_code)]
+    ExerciseSdkRecoveryApis {
+        channel_id: Hash256,
+        reply: oneshot::Sender<Result<()>>,
+    },
 }
 
 struct SimChainVerifier {
@@ -707,7 +716,7 @@ impl ChainVerifier for SimChainVerifier {
     }
 
     async fn median_time_ms(&self) -> Result<u64, fiber_lsp_sdk::SignerError> {
-        Ok(fnn::now_timestamp_as_millis_u64())
+        Ok(crate::scenario::unskewed_virtual_time_ms())
     }
 }
 
@@ -1053,6 +1062,7 @@ impl WalletHost {
             control: rpc_control,
         };
         let wallet_lock = SimulatedChain::wallet_lock_script(self.funding_key.clone());
+        let mut authorized_invoices: BTreeMap<Hash256, PaymentAuthorization> = BTreeMap::new();
         let mut poll_tick = tokio::time::interval(WALLET_POLL_INTERVAL);
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1090,7 +1100,24 @@ impl WalletHost {
                         }
                         WalletCommand::CreateHoldInvoice { amount, payment_hash, preimage, reply } => {
                             let res = async {
-                                let now = fnn::now_timestamp_as_millis_u64();
+                                let now = self.wallet_now_ms();
+                                let auth = authorized_invoices
+                                    .get(&payment_hash)
+                                    .filter(|existing| existing.amount == amount && existing.inbound)
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        let created = PaymentAuthorization {
+                                            payment_hash,
+                                            hash_algorithm: fnn::fiber_types::HashAlgorithm::CkbHash,
+                                            inbound: true,
+                                            amount,
+                                            expires_at_ms: now.saturating_add(7_200_000),
+                                            min_tlc_expiry_delta_ms: 1,
+                                            max_tlc_expiry_ms: now.saturating_add(30 * 86_400_000),
+                                        };
+                                        authorized_invoices.insert(payment_hash, created.clone());
+                                        created
+                                    });
                                 let channels = sorted_bindings(session.state());
                                 ensure!(!channels.is_empty(), "wallet has no bound channel for invoice");
                                 for bound_channel in channels {
@@ -1099,18 +1126,7 @@ impl WalletHost {
                                         .await
                                         .map_err(|err| anyhow!("channel_signer for invoice: {err}"))?;
                                     signer
-                                        .authorize_invoice(
-                                            PaymentAuthorization {
-                                                payment_hash,
-                                                hash_algorithm: fnn::fiber_types::HashAlgorithm::CkbHash,
-                                                inbound: true,
-                                                amount,
-                                                expires_at_ms: now.saturating_add(7_200_000),
-                                                min_tlc_expiry_delta_ms: 1,
-                                                max_tlc_expiry_ms: now.saturating_add(30 * 86_400_000),
-                                            },
-                                            preimage,
-                                        )
+                                        .authorize_invoice(auth.clone(), preimage)
                                         .await
                                         .map_err(|err| anyhow!("SDK authorize_invoice: {err}"))?;
                                 }
@@ -1147,7 +1163,7 @@ impl WalletHost {
                                 let verifier = SimChainVerifier {
                                     chain: self.chain.clone(),
                                 };
-                                let now_ms = fnn::now_timestamp_as_millis_u64();
+                                let now_ms = self.wallet_now_ms();
                                 let channels = sorted_bindings(session.state());
                                 let mut authorized = false;
                                 let mut last_err: Option<String> = None;
@@ -1280,14 +1296,14 @@ impl WalletHost {
                                         json!([make_params(true)]),
                                     )
                                     .await?;
-                                let now = fnn::now_timestamp_as_millis_u64();
+                                let now = self.wallet_now_ms();
                                 let _ = channel_id;
                                 for bound_channel in sorted_bindings(session.state()) {
                                     let signer = session
                                         .channel_signer(bound_channel)
                                         .await
                                         .map_err(|err| anyhow!("channel_signer for payment: {err}"))?;
-                                    signer
+                                    match signer
                                         .authorize_payment(PaymentAuthorization {
                                             payment_hash,
                                             hash_algorithm: fnn::fiber_types::HashAlgorithm::CkbHash,
@@ -1298,9 +1314,50 @@ impl WalletHost {
                                             max_tlc_expiry_ms: now.saturating_add(30 * 86_400_000),
                                         })
                                         .await
-                                        .map_err(|err| anyhow!("SDK authorize_payment: {err}"))?;
+                                    {
+                                        Ok(_) => {}
+                                        Err(err)
+                                            if err
+                                                .to_string()
+                                                .contains("payment authorization cannot be replaced") =>
+                                        {
+                                            // Torn dual-file recovery: `sdk_store.bin` already holds
+                                            // the durable payment authorization from before the crash
+                                            // while `session_state.json` lost `pending_outbound`.
+                                            record(
+                                                &self.trace,
+                                                format_args!(
+                                                    "SDK-{} recovered existing durable payment authorization for {payment_hash} after torn dual-file crash",
+                                                    self.index
+                                                ),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            return Err(anyhow!("SDK authorize_payment: {err}"));
+                                        }
+                                    }
                                 }
                                 pending_outbound.insert(payment_hash, channel_id);
+                                if self.wallets.borrow()[self.index].sdk_fault.get()
+                                    == Some(SdkSignerFault::CrashBetweenStoreAndSessionFile)
+                                {
+                                    self.wallets.borrow()[self.index].sdk_fault.set(None);
+                                    {
+                                        let mut wallets = self.wallets.borrow_mut();
+                                        let slot = &mut wallets[self.index];
+                                        slot.sdk_faults_hit += 1;
+                                        slot.online = false;
+                                    }
+                                    persist_store_only(&store, &store_file)?;
+                                    record(
+                                        &self.trace,
+                                        format_args!(
+                                            "SDK-{} CrashBetweenStoreAndSessionFile during SendPayment (sdk_store.bin has authorize_payment, session_state.json omits pending_outbound)",
+                                            self.index
+                                        ),
+                                    );
+                                    return Err(anyhow!("SDK crash between store and session file"));
+                                }
                                 persist_wallet_files(
                                     &store,
                                     &store_file,
@@ -1317,6 +1374,10 @@ impl WalletHost {
                                 .await
                             }.await;
                             rpc.control.flush_events(&self.trace);
+                            if !self.wallets.borrow()[self.index].online {
+                                drop(reply);
+                                return std::future::pending().await;
+                            }
                             let _ = reply.send(res);
                         }
                         WalletCommand::CooperativeClose { channel_id, fee_rate, reply } => {
@@ -1497,6 +1558,66 @@ impl WalletHost {
                         } => {
                             let res = rpc.send_once(bearer_token.as_deref(), &raw_payload).await;
                             rpc.control.flush_events(&self.trace);
+                            let _ = reply.send(res);
+                        }
+                        WalletCommand::ExerciseSdkRecoveryApis { channel_id, reply } => {
+                            let res = async {
+                                // 1. `has_verified_opening_exit` on a live bound channel.
+                                let signer = session
+                                    .channel_signer(channel_id)
+                                    .await
+                                    .map_err(|err| anyhow!("channel_signer: {err}"))?;
+                                let verified_exit = signer
+                                    .has_verified_opening_exit()
+                                    .await
+                                    .map_err(|err| anyhow!("has_verified_opening_exit: {err}"))?;
+                                ensure!(
+                                    verified_exit,
+                                    "bound channel {channel_id} missing verified opening exit"
+                                );
+                                // 2. `handle_watchtower_rpc_error` quota classification (tenant + global).
+                                let mut handler = NoopWatchtowerEventHandler;
+                                let tenant_action = session.handle_watchtower_rpc_error(
+                                    "watchtower tenant channel quota exceeded",
+                                    &mut handler,
+                                );
+                                let global_action = session.handle_watchtower_rpc_error(
+                                    "watchtower global preimage quota exceeded",
+                                    &mut handler,
+                                );
+                                ensure!(
+                                    tenant_action.is_some() && global_action.is_some(),
+                                    "handle_watchtower_rpc_error returned None for quota error"
+                                );
+                                // 3. `abandon_pending_channel_opening` on an unbound pending key slot
+                                // (verifying it cleans up pending state without touching existing bindings).
+                                let _material = session
+                                    .allocate_pending_channel()
+                                    .await
+                                    .map_err(|err| anyhow!("allocate_pending_channel: {err}"))?;
+                                let pending_key = session
+                                    .state()
+                                    .pending
+                                    .context("allocate_pending_channel did not set pending key")?;
+                                let abandoned = session
+                                    .abandon_pending_channel_opening()
+                                    .await
+                                    .map_err(|err| anyhow!("abandon_pending_channel_opening: {err}"))?;
+                                ensure!(
+                                    abandoned == pending_key && session.state().pending.is_none(),
+                                    "abandon_pending_channel_opening did not clear pending slot"
+                                );
+                                persist_wallet_files(
+                                    &store,
+                                    &store_file,
+                                    session.state(),
+                                    &pending_outbound,
+                                    &local_initiated_close,
+                                    &session_file,
+                                )?;
+                                Ok(())
+                            }
+                            .await;
                             let _ = reply.send(res);
                         }
                     }
@@ -2314,7 +2435,7 @@ impl WalletHost {
         let store_before = store
             .snapshot()
             .map_err(|err| anyhow!("snapshot signer store before handle_channel_status: {err}"))?;
-        let now_ms = fnn::now_timestamp_as_millis_u64();
+        let now_ms = self.wallet_now_ms();
         let outcome = match session
             .handle_channel_status(channel_id, status, now_ms)
             .await
@@ -2452,7 +2573,7 @@ impl WalletHost {
                 Ok(false)
             }
             ProcessOutcome::NeedConfirmation(pending) => {
-                let confirm_now_ms = fnn::now_timestamp_as_millis_u64();
+                let confirm_now_ms = self.wallet_now_ms();
                 let SubmitParams::Channel(params) = session
                     .confirm(pending, confirm_now_ms)
                     .await
@@ -2586,7 +2707,11 @@ impl WalletHost {
         {
             Ok(result) => result,
             Err(err) if err.to_string().contains("watched channel not found") => return Ok(false),
-            Err(err) => return Err(err),
+            Err(err) => {
+                let mut handler = NoopWatchtowerEventHandler;
+                let _ = session.handle_watchtower_rpc_error(&err.to_string(), &mut handler);
+                return Err(err);
+            }
         };
         match &result.status {
             WatchtowerSigningStatus::NoSignatureRequired => return Ok(false),
@@ -2706,7 +2831,7 @@ impl WalletHost {
         let store_before = store.snapshot().map_err(|err| {
             anyhow!("snapshot signer store before handle_watchtower_status_result: {err}")
         })?;
-        let now_ms = fnn::now_timestamp_as_millis_u64();
+        let now_ms = self.wallet_now_ms();
         let mut handler = NoopWatchtowerEventHandler;
         let (_health, outcome) = match session
             .handle_watchtower_status_result(
@@ -3044,6 +3169,14 @@ impl WalletHost {
                     .await;
                     match res {
                         Ok(Ok(body)) => match serde_json::from_str::<Value>(&body) {
+                            Ok(Value::Array(items))
+                                if !items.is_empty()
+                                    && items.iter().any(|item| {
+                                        item.get("error").is_none() && item.get("result").is_some()
+                                    }) =>
+                            {
+                                ReqOutcome::Ok
+                            }
                             Ok(val)
                                 if val.get("error").is_none() && val.get("result").is_some() =>
                             {
@@ -3074,6 +3207,14 @@ impl WalletHost {
                     .await;
                     match res {
                         Ok(Ok(body)) => match serde_json::from_str::<Value>(&body) {
+                            Ok(Value::Array(items))
+                                if !items.is_empty()
+                                    && items.iter().any(|item| {
+                                        item.get("error").is_none() && item.get("result").is_some()
+                                    }) =>
+                            {
+                                ReqOutcome::Ok
+                            }
                             Ok(val)
                                 if val.get("error").is_none() && val.get("result").is_some() =>
                             {
@@ -3164,6 +3305,65 @@ fn apply_channel_tamper(
                 next
             };
             Some("CommitmentBalance")
+        }
+        (
+            ChannelSigningStatus::SignatureRequired {
+                ref mut content,
+                settlement: Some(ref mut settlement),
+                ..
+            },
+            LspTamperKind::ConsistentCommitmentBalance { delta },
+        ) => {
+            let fiber_json_types::Musig2SignableContent::CommitmentTransaction {
+                ref mut transaction,
+            } = content.content
+            else {
+                return None;
+            };
+            let shift = delta.max(1);
+            // Shift from the larger side so both sides stay strictly above CKB reserves and pass
+            // `validate_total`, isolating the `local != snapshot.data.local_amount` check.
+            if settlement.remote_amount >= settlement.local_amount
+                && settlement.remote_amount >= shift
+            {
+                settlement.remote_amount -= shift;
+                settlement.local_amount = settlement.local_amount.checked_add(shift)?;
+            } else if settlement.local_amount >= shift {
+                settlement.local_amount -= shift;
+                settlement.remote_amount = settlement.remote_amount.checked_add(shift)?;
+            } else {
+                return None;
+            }
+            let (internal_data, local_key, remote_key, for_remote) =
+                fiber_lsp_sdk::json::settlement_from_rpc(settlement).ok()?;
+            let new_hash = fnn::fiber_types::settlement_witness_hash(
+                &internal_data,
+                for_remote,
+                local_key,
+                remote_key,
+            );
+            let tx: Transaction = transaction.clone().into();
+            let mut outputs: Vec<_> = tx.raw().outputs().into_iter().collect();
+            let first = outputs.first_mut()?;
+            let mut args = first.lock().args().raw_data().to_vec();
+            const COMMITMENT_LOCK_SETTLEMENT_HASH_OFFSET: usize = 36;
+            const COMMITMENT_LOCK_SETTLEMENT_HASH_LEN: usize = 20;
+            let start = COMMITMENT_LOCK_SETTLEMENT_HASH_OFFSET;
+            let end = start + COMMITMENT_LOCK_SETTLEMENT_HASH_LEN;
+            if args.len() < end {
+                return None;
+            }
+            args[start..end].copy_from_slice(&new_hash);
+            let new_lock = first.lock().as_builder().args(args.pack()).build();
+            *first = first.clone().as_builder().lock(new_lock).build();
+            let tampered = tx
+                .into_view()
+                .as_advanced_builder()
+                .set_outputs(outputs)
+                .build()
+                .data();
+            *transaction = tampered.into();
+            Some("ConsistentCommitmentBalance")
         }
         (
             ChannelSigningStatus::SignatureRequired {

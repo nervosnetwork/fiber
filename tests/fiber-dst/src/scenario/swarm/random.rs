@@ -99,11 +99,9 @@ impl Driver {
         }
         let continuous = fault_policy != RandomFaultPolicy::Windows;
         if fault_policy == RandomFaultPolicy::Continuous {
-            let chaos = if lsp {
-                Chaos::new(seed).with_adversarial(seed)
-            } else {
-                Chaos::new(seed)
-            };
+            let chaos = Chaos::new(seed)
+                .with_adversarial(seed)
+                .with_storage_chaos(seed);
             self.chaos = Some(chaos);
             self.runtime.note("chaos startup starts");
             self.until("peers recover during randomized startup", |s| {
@@ -206,6 +204,37 @@ impl Driver {
         } else {
             None
         };
+        // Exercise dynamic `UpdateChannel` fee mutation on one live core edge before constructing
+        // the workload `Ledger` so both channel announcements and ledger expectations stay in sync.
+        if continuous {
+            if let Some(edge) = edges.first_mut() {
+                if self
+                    .runtime
+                    .channel_online(edge.sender, edge.receiver, &edge.channel)
+                {
+                    let new_fee = edge.fee + 50;
+                    let reply = self.runtime.request(edge.sender, |reply| {
+                        fnn::fiber::FiberActorCommand::ControlFiberChannel(
+                            fnn::fiber::channel::ChannelCommandWithId {
+                                channel_id: edge.channel,
+                                command: fnn::fiber::channel::ChannelCommand::Update(
+                                    fnn::fiber::channel::UpdateCommand {
+                                        enabled: Some(true),
+                                        tlc_expiry_delta: None,
+                                        tlc_minimum_value: None,
+                                        tlc_fee_proportional_millionths: Some(new_fee),
+                                    },
+                                    reply,
+                                ),
+                            },
+                        )
+                    })?;
+                    self.reply("update channel fee", reply)?;
+                    edge.fee = new_fee;
+                    self.coverage.hit("chaos_dynamic_update_channel");
+                }
+            }
+        }
         let mut ledger = Ledger::new(&edges);
 
         let direct = topology.pairs(true);
@@ -225,13 +254,16 @@ impl Driver {
         let mut overlaps = 0;
         let mut peak = 0;
         if continuous {
-            let mut chaos = self.chaos.take().unwrap_or_else(|| {
-                if lsp {
-                    Chaos::new(seed).with_adversarial(seed)
-                } else {
-                    Chaos::new(seed)
-                }
-            });
+            // Inject asymmetric per-node clock skew on one non-LSP node and a backward NTP step
+            // while continuous payments & chaos are active, verifying TLC/reestablish safety.
+            let skew_node = (0..topology.nodes)
+                .find(|&n| Some(n) != self.runtime.lsp_node)
+                .unwrap_or(0);
+            let skew_ms = if seed & 1 == 0 { 25_000 } else { -25_000 };
+            self.set_node_clock_skew(skew_node, skew_ms);
+            self.step_clock_backward_by(2_000);
+            self.coverage.hit("chaos_per_node_clock_skew_and_ntp_step");
+
             let mut orders = Vec::with_capacity(payments);
             let mut start = 0;
             for phase in 0..phases {
@@ -252,21 +284,35 @@ impl Driver {
             let storage_order = if storage_rng.random_ratio(1, 8) {
                 orders
                     .iter()
-                    .filter(|order| order.tick <= 10 && matches!(order.kind, Kind::Direct))
+                    .filter(|order| {
+                        order.tick <= 10
+                            && matches!(order.kind, Kind::Direct)
+                            && edge_can_send(&edges, order.from, order.to, order.amount)
+                    })
                     .choose(&mut storage_rng)
                     .map(|order| (order.from, order.to))
             } else {
                 None
             };
             let mut batch = self.prepare_payments(orders, &mut invoices, &mut ledger)?;
+            let mut chaos = self.chaos.take().unwrap_or_else(|| {
+                Chaos::new(seed)
+                    .with_adversarial(seed)
+                    .with_storage_chaos(seed)
+            });
             let stop = self.runtime.elapsed() + TICK * u32::try_from(start + 20)?;
-            let edge = edges.choose(&mut faults).expect("funded topology");
-            let node = if faults.random() {
-                edge.sender
-            } else {
-                edge.receiver
-            };
-            chaos.arm_payment_cut(&mut self.runtime, edge.channel, node, true)?;
+            // Pick a node+edge actually traversed along routable liquidity paths of scheduled
+            // orders so the payment cut fires honestly instead of expiring on an idle/unroutable hop.
+            let (cut_channel, node, is_relay) =
+                select_payment_cut_target(topology.nodes, &edges, &batch, &mut faults);
+            chaos.arm_payment_cut(
+                &mut self.runtime,
+                &self.coverage,
+                cut_channel,
+                node,
+                is_relay,
+                stop + Duration::from_secs(5),
+            )?;
             if let Some((from, target)) = storage_order.filter(|(_, target)| *target != node) {
                 let channel = edges
                     .iter()
@@ -275,13 +321,14 @@ impl Driver {
                     .channel;
                 let fault = [DiskFault::WriteIo, DiskFault::DiskFull, DiskFault::SyncIo]
                     [storage_rng.random_range(0..3)];
-                let expires = self.runtime.elapsed() + Duration::from_millis(250);
+                let expires = stop + Duration::from_secs(2);
                 self.runtime.note(format_args!(
                     "chaos arm sqlite-batch {} {fault:?} channel={channel}",
                     NAMES[target]
                 ));
                 chaos.arm_sqlite_batch(
                     &mut self.runtime,
+                    &self.coverage,
                     target,
                     fault,
                     BatchTarget {
@@ -300,6 +347,7 @@ impl Driver {
             overlaps = usize::from(outcome.fault_overlapped_payment);
             peak = outcome.peak;
             self.chaos.take();
+            self.clear_node_clock_skews();
             self.runtime.note("chaos recovery probes start");
         } else {
             let mut delay_rng = long_delay_rng(seed);
@@ -351,6 +399,9 @@ impl Driver {
         }
 
         let mut lsp_summary = if let Some(lsp_state) = &random_lsp {
+            // Drain and audit all public TLC settlements strictly before starting the LSP
+            // workload so no stray public receipts are silently absorbed into LSP settlement checks.
+            ledger.check_consumed()?;
             let lsp_payments = (payments / 2).clamp(6, 20);
             let summary = self.run_random_lsp_workload(
                 seed,
@@ -362,7 +413,11 @@ impl Driver {
             // Audit hosted-channel TLC settlements and LSP<->tenant balance/commitment symmetry
             // before re-snapshotting live public edges for recovery probes.
             let lsp_settlements = simulation::take_tlc_settlements();
-            crate::oracle::HostedChannelConservationOracle::audit(&self.runtime, &lsp_settlements)?;
+            crate::oracle::HostedChannelConservationOracle::audit(
+                &self.runtime,
+                &lsp_settlements,
+                &self.coverage,
+            )?;
             let mut live_edges = Vec::new();
             for edge in &edges {
                 if self
@@ -633,7 +688,7 @@ impl Driver {
         ] {
             match kind {
                 Kind::Direct => {
-                    if bfs_distance(topology.nodes, &direct_live, from, to).is_some() {
+                    if is_direct_recovery_pair(&direct_live, from, to) {
                         used_direct.insert((from, to));
                         probes.push(order(0, from, to, Kind::Direct, PROBE_AMOUNT));
                     } else if let Some(&(u, v)) = direct_live
@@ -706,7 +761,15 @@ impl Driver {
     }
 }
 
-fn bfs_distance(
+pub(super) fn is_direct_recovery_pair(
+    direct_live: &BTreeSet<(usize, usize)>,
+    from: usize,
+    to: usize,
+) -> bool {
+    direct_live.contains(&(from, to))
+}
+
+pub(super) fn bfs_distance(
     nodes: usize,
     direct_live: &BTreeSet<(usize, usize)>,
     from: usize,
@@ -763,6 +826,107 @@ fn order(tick: usize, from: usize, to: usize, kind: Kind, amount: u128) -> Order
         kind,
         amount,
     }
+}
+
+fn edge_can_send(edges: &[Edge], from: usize, to: usize, amount: u128) -> bool {
+    edges.iter().any(|edge| {
+        (edge.sender == from && edge.receiver == to && edge.before[0] >= amount)
+            || (edge.receiver == from && edge.sender == to && edge.before[1] >= amount)
+    })
+}
+
+fn select_payment_cut_target(
+    nodes: usize,
+    edges: &[Edge],
+    batch: &[super::Payment],
+    rng: &mut StdRng,
+) -> (Hash256, usize, bool) {
+    let mut relay_counts: std::collections::BTreeMap<(usize, usize), usize> =
+        std::collections::BTreeMap::new();
+    let mut direct_counts: std::collections::BTreeMap<(usize, usize), usize> =
+        std::collections::BTreeMap::new();
+
+    for payment in batch {
+        let from = payment.order.from;
+        let to = payment.order.to;
+        let min_amt = payment.order.amount.max(1);
+        if matches!(payment.order.kind, Kind::Direct) {
+            if let Some((idx, _)) = edges.iter().enumerate().find(|(_, edge)| {
+                (edge.sender == from && edge.receiver == to && edge.before[0] >= min_amt)
+                    || (edge.receiver == from && edge.sender == to && edge.before[1] >= min_amt)
+            }) {
+                *direct_counts.entry((from, idx)).or_default() += 1;
+                *direct_counts.entry((to, idx)).or_default() += 1;
+            }
+            continue;
+        }
+        // Shortest directed path over edges with sufficient initial outbound liquidity.
+        let mut parent: Vec<Option<(usize, usize)>> = vec![None; nodes];
+        let mut visited = vec![false; nodes];
+        let mut queue = VecDeque::new();
+        visited[from] = true;
+        queue.push_back(from);
+        let mut found = false;
+        while let Some(u) = queue.pop_front() {
+            if u == to {
+                found = true;
+                break;
+            }
+            for (idx, edge) in edges.iter().enumerate() {
+                let next = if edge.sender == u && edge.before[0] >= min_amt {
+                    Some(edge.receiver)
+                } else if edge.receiver == u && edge.before[1] >= min_amt {
+                    Some(edge.sender)
+                } else {
+                    None
+                };
+                if let Some(v) = next {
+                    if !visited[v] {
+                        visited[v] = true;
+                        parent[v] = Some((u, idx));
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+        if found {
+            let mut cur = to;
+            while let Some((prev, idx)) = parent[cur] {
+                if prev != from {
+                    *relay_counts.entry((prev, idx)).or_default() += 1;
+                }
+                *direct_counts.entry((prev, idx)).or_default() += 1;
+                *direct_counts.entry((cur, idx)).or_default() += 1;
+                cur = prev;
+            }
+        }
+    }
+
+    if let Some(&max_hits) = relay_counts.values().max() {
+        let best: Vec<_> = relay_counts
+            .into_iter()
+            .filter(|&(_, count)| count == max_hits)
+            .map(|(key, _)| key)
+            .collect();
+        let &(node, edge_idx) = best.choose(rng).expect("nonempty relay candidates");
+        return (edges[edge_idx].channel, node, true);
+    }
+    if let Some(&max_hits) = direct_counts.values().max() {
+        let best: Vec<_> = direct_counts
+            .into_iter()
+            .filter(|&(_, count)| count == max_hits)
+            .map(|(key, _)| key)
+            .collect();
+        let &(node, edge_idx) = best.choose(rng).expect("nonempty direct candidates");
+        return (edges[edge_idx].channel, node, false);
+    }
+    let edge = edges.choose(rng).expect("funded topology");
+    let node = if rng.random() {
+        edge.sender
+    } else {
+        edge.receiver
+    };
+    (edge.channel, node, false)
 }
 
 fn link(a: usize, b: usize) -> (usize, usize) {

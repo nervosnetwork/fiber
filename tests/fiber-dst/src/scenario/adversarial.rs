@@ -157,6 +157,7 @@ impl Driver {
     /// - Probe B: Byzantine `TamperNextCommitmentBalance` from LSP rejected with zero store mutation.
     /// - Probe C: Mixed batch removing 1 fulfilled + 1 failed outbound TLC in a single commitment.
     pub(super) fn lsp_signer_adversarial(&mut self) -> Result<()> {
+        fnn::simulation::observe_tlc_settlements();
         let lsp_node = self.lsp_node()?;
         self.start_lsp_watchtower()?;
         let _public_edge =
@@ -376,6 +377,12 @@ impl Driver {
         )?;
         self.coverage.hit("sdk_mixed_batch_settled");
         self.wait_tenant_idle(&tenant_id)?;
+        let settlements = fnn::simulation::take_tlc_settlements();
+        crate::oracle::HostedChannelConservationOracle::audit(
+            &self.runtime,
+            &settlements,
+            &self.coverage,
+        )?;
         self.verify_lsp_indexes(&[0, lsp_node], &[tenant_id])?;
         self.runtime.note(format_args!(
             "lsp_signer_adversarial passed: {}",

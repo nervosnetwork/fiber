@@ -564,6 +564,48 @@ impl Driver {
         );
         self.coverage.hit("dos_lsp_oversized_batch");
 
+        // Activate previously-unused RpcFloodKind variants: OversizedFrame + ValidBurst.
+        let frame_report: RpcFloodReport =
+            self.wallet_call(0, |reply| WalletCommand::RpcFlood {
+                spec: RpcFloodSpec {
+                    concurrency: 2,
+                    total_requests: 4,
+                    kind: RpcFloodKind::OversizedFrame {
+                        declared_len: (32 * 1024 * 1024) as u32,
+                        payload_len: 128,
+                    },
+                },
+                reply,
+            })?;
+        ensure!(
+            frame_report.sent == 4 && frame_report.ok == 0 && frame_report.transport_errors == 4,
+            "oversized RPC frame flood unexpected report: {frame_report:?}"
+        );
+        self.coverage.hit("dos_lsp_oversized_wire_frame");
+
+        let valid_burst_report: RpcFloodReport =
+            self.wallet_call(0, |reply| WalletCommand::RpcFlood {
+                spec: RpcFloodSpec {
+                    concurrency: 8,
+                    total_requests: 24,
+                    kind: RpcFloodKind::ValidBurst {
+                        token: None,
+                        method: "list_channels",
+                        params: json!([ListChannelsParams {
+                            pubkey: None,
+                            include_closed: Some(true),
+                            only_pending: None,
+                        }]),
+                    },
+                },
+                reply,
+            })?;
+        ensure!(
+            valid_burst_report.sent == 24 && valid_burst_report.ok == 24,
+            "valid RPC burst unexpectedly failed: {valid_burst_report:?}"
+        );
+        self.coverage.hit("dos_lsp_valid_burst");
+
         ensure!(
             self.runtime.node_available(lsp_node) && self.runtime.lsp_slot.borrow().is_some(),
             "LSP went offline under malformed/oversized RPC flood"
@@ -609,7 +651,7 @@ impl Driver {
                     concurrency: 8,
                     total_requests: 40,
                     kind: RpcFloodKind::RevokedToken {
-                        token: revoked_token,
+                        token: revoked_token.clone(),
                         method: "list_channels",
                         params: json!([list_params]),
                     },
@@ -623,6 +665,38 @@ impl Driver {
                     == revoked_report.sent,
             "revoked Biscuit token storm unexpectedly succeeded: {revoked_report:?}"
         );
+        // Crash & restart LSP immediately after `lsp_revoke_tenant_tokens` and verify the
+        // revoked token epoch is durably enforced across restart (not merely in-memory!).
+        self.runtime.crash(lsp_node);
+        for _ in 0..4 {
+            self.step()?;
+        }
+        self.runtime.restart(lsp_node);
+        self.wait_lsp_ready()?;
+        self.start_lsp_watchtower()?;
+        self.until("Public A reconnects after token-revoke crash", |s| {
+            Ok(s.runtime.link(0, lsp_node).then_some(()))
+        })?;
+        let revoked_after_restart: serde_json::Value =
+            serde_json::from_str(&self.wallet_call(0, |reply| {
+                WalletCommand::RawRpc {
+                    bearer_token: Some(revoked_token),
+                    raw_payload: json!({
+                        "jsonrpc": "2.0",
+                        "id": 99,
+                        "method": "list_channels",
+                        "params": [list_params],
+                    })
+                    .to_string(),
+                    reply,
+                }
+            })?)?;
+        ensure!(
+            revoked_after_restart.get("error").is_some(),
+            "ORACLE VIOLATION: revoked Biscuit token was accepted after LSP restart: {revoked_after_restart}"
+        );
+        self.coverage
+            .hit("dos_lsp_revoked_token_durable_after_restart");
         self.coverage.hit("dos_lsp_revoked_token_storm");
 
         let replay_report: RpcFloodReport =
@@ -656,6 +730,22 @@ impl Driver {
             p_sdk0_recovered,
         ));
         tracked_deliveries.push(p_sdk0_recovered);
+
+        // Activate previously-unused `RpcFloodKind::ReplayedLastChannelSig` after a live payment!
+        let sig_replay_report: RpcFloodReport =
+            self.wallet_call(0, |reply| WalletCommand::RpcFlood {
+                spec: RpcFloodSpec {
+                    concurrency: 4,
+                    total_requests: 12,
+                    kind: RpcFloodKind::ReplayedLastChannelSig,
+                },
+                reply,
+            })?;
+        ensure!(
+            sig_replay_report.sent == 12 && sig_replay_report.transport_errors == 0,
+            "replayed channel signature flood unexpected report: {sig_replay_report:?}"
+        );
+        self.coverage.hit("dos_lsp_replayed_channel_sig_storm");
 
         // Attack 2b: Clock skew rejection, natural Biscuit TTL expiry (token_ttl_secs=60),
         // backward NTP step, and proactive near-expiry token refresh.
@@ -939,6 +1029,157 @@ impl Driver {
         );
         self.coverage.hit("dos_lsp_auth_bypass_matrix");
 
+        // Attack 2c-extra: Biscuit wrong-root token + attenuated check-false token + fiber-json-types
+        // boundary deserialization matrix (malformed hex, u128/u64 overflow, unknown enum tags, invalid pubkey).
+        let wrong_root_key =
+            biscuit_auth::PrivateKey::from_bytes(&[0xee; 32], biscuit_auth::Algorithm::Ed25519)
+                .map_err(|err| anyhow::anyhow!("wrong-root key: {err}"))?;
+        let wrong_root = biscuit_auth::KeyPair::from(&wrong_root_key);
+        let wrong_root_biscuit = fnn::simulation::build_biscuit(
+            biscuit_auth::macros::biscuit!(
+                r#"
+                role("tenant");
+                tenant("fake");
+                read("channels");
+                "#
+            ),
+            &wrong_root,
+        )
+        .map_err(|err| anyhow::anyhow!("build wrong-root biscuit: {err}"))?
+        .to_base64()
+        .map_err(|err| anyhow::anyhow!("encode wrong-root biscuit: {err}"))?;
+        let wrong_root_resp: serde_json::Value =
+            serde_json::from_str(&self.wallet_call(0, |reply| {
+                WalletCommand::RawRpc {
+                    bearer_token: Some(wrong_root_biscuit),
+                    raw_payload: json!({
+                        "jsonrpc": "2.0",
+                        "id": 201,
+                        "method": "list_channels",
+                        "params": [list_params],
+                    })
+                    .to_string(),
+                    reply,
+                }
+            })?)?;
+        ensure!(
+            wrong_root_resp.get("error").is_some(),
+            "ORACLE VIOLATION: wrong-root Biscuit token was accepted: {wrong_root_resp}"
+        );
+        // Attenuate a genuine SDK-0 token with an unsatisfiable `check if false` block!
+        let parsed_token = biscuit_auth::UnverifiedBiscuit::from_base64(&sdk0_token)
+            .map_err(|err| anyhow::anyhow!("parse sdk0 biscuit: {err}"))?;
+        let attenuated = parsed_token
+            .append(biscuit_auth::macros::block!(r#"check if false;"#))
+            .map_err(|err| anyhow::anyhow!("attenuate biscuit: {err}"))?
+            .to_base64()
+            .map_err(|err| anyhow::anyhow!("encode attenuated biscuit: {err}"))?;
+        let atten_resp: serde_json::Value =
+            serde_json::from_str(&self.wallet_call(0, |reply| {
+                WalletCommand::RawRpc {
+                    bearer_token: Some(attenuated),
+                    raw_payload: json!({
+                        "jsonrpc": "2.0",
+                        "id": 202,
+                        "method": "list_channels",
+                        "params": [list_params],
+                    })
+                    .to_string(),
+                    reply,
+                }
+            })?)?;
+        ensure!(
+            atten_resp.get("error").is_some(),
+            "ORACLE VIOLATION: attenuated check-false Biscuit token was accepted: {atten_resp}"
+        );
+        self.coverage
+            .hit("dos_lsp_biscuit_wrong_root_and_attenuation");
+
+        // Boundary deserialization matrix on `fiber-json-types` through live LSP JSON-RPC endpoints.
+        let malformed_rpc_cases = [
+            // u128 overflow (> 2^128 - 1) in new_invoice amount
+            json!({
+                "jsonrpc": "2.0",
+                "id": 301,
+                "method": "new_invoice",
+                "params": [{
+                    "amount": "0x100000000000000000000000000000000",
+                    "currency": "Fibd",
+                    "payment_hash": Hash256::from([0x11; 32]),
+                }]
+            }),
+            // unknown enum tag in currency
+            json!({
+                "jsonrpc": "2.0",
+                "id": 302,
+                "method": "new_invoice",
+                "params": [{
+                    "amount": "0x100",
+                    "currency": "UnknownCurrencyVariant",
+                    "payment_hash": Hash256::from([0x12; 32]),
+                }]
+            }),
+            // malformed hex in pubkey filter
+            json!({
+                "jsonrpc": "2.0",
+                "id": 303,
+                "method": "list_channels",
+                "params": [{"pubkey": "0xnot_hex_at_all"}]
+            }),
+            // u64 overflow in invoice expiry
+            json!({
+                "jsonrpc": "2.0",
+                "id": 304,
+                "method": "new_invoice",
+                "params": [{
+                    "amount": "0x100",
+                    "currency": "Fibd",
+                    "payment_hash": Hash256::from([0x13; 32]),
+                    "expiry": "0x10000000000000000",
+                }]
+            }),
+            // invalid Hash256 length in get_invoice
+            json!({
+                "jsonrpc": "2.0",
+                "id": 305,
+                "method": "get_invoice",
+                "params": [{"payment_hash": "0x1234"}]
+            }),
+        ];
+        for case in malformed_rpc_cases {
+            let resp: serde_json::Value =
+                serde_json::from_str(&self.wallet_call(0, |reply| WalletCommand::RawRpc {
+                    bearer_token: Some(sdk0_token.clone()),
+                    raw_payload: case.to_string(),
+                    reply,
+                })?)?;
+            ensure!(
+                resp.get("error").is_some(),
+                "ORACLE VIOLATION: malformed fiber-json-types RPC payload was accepted: case={case} resp={resp}"
+            );
+        }
+        // Direct fiber-json-types boundary checks for watchtower / payment / channel types.
+        ensure!(
+            serde_json::from_value::<fiber_json_types::NewInvoiceParams>(json!({
+                "amount": "0xzzzz",
+                "currency": "Fibd"
+            }))
+            .is_err()
+                && serde_json::from_value::<fiber_json_types::ListPaymentsParams>(json!({
+                    "limit": "0x10000000000000000"
+                }))
+                .is_err()
+                && serde_json::from_value::<fiber_json_types::SubmitChannelSignatureParams>(
+                    json!({
+                        "channel_id": "0xdeadbeef",
+                        "request_id": "0x1"
+                    })
+                )
+                .is_err(),
+            "fiber-json-types unexpectedly deserialized invalid boundary inputs"
+        );
+        self.coverage.hit("dos_fiber_json_types_boundary_matrix");
+
         // Attack 2d: Watchtower per-tenant quotas (max_watch_preimages_per_tenant=4, max_watch_channels_per_tenant=2).
         for idx in 0..4u8 {
             let pre = Hash256::from([0xc0 + idx; 32]);
@@ -1185,6 +1426,87 @@ impl Driver {
         self.wait_tenant_channel_online(&tenant_0, ch_0)?;
         self.wait_tenant_idle(&tenant_0)?;
         self.wait_tenant_idle(&tenant_1)?;
+
+        // Seed 3 real outbound payments from the LSP public node to Public A so `list_payments`
+        // cursor/effective-status pagination (`bug-9a276865`) spans multiple real pages!
+        let payer_a_key = fnn::fiber::Privkey::from([1u8; 32]);
+        for idx in 0..3u8 {
+            let pre = Hash256::from([0xe1 + idx; 32]);
+            let hash: Hash256 = HashAlgorithm::CkbHash.hash(pre).into();
+            let inv = InvoiceBuilder::new(Currency::Fibd)
+                .amount(Some(10_000 + u128::from(idx)))
+                .payment_preimage(pre)
+                .payment_secret(Hash256::from([0xe8 + idx; 32]))
+                .payee_pub_key(payer_a_key.pubkey().into())
+                .build_with_sign(|msg| {
+                    secp256k1::SECP256K1.sign_ecdsa_recoverable(msg, &payer_a_key.0)
+                })?;
+            self.runtime
+                .store(0)?
+                .insert_invoice(inv.clone(), Some(pre))?;
+            let sent = self.pay(
+                lsp_node,
+                SendPaymentCommand {
+                    invoice: Some(inv.to_string()),
+                    max_fee_rate: Some(20_000),
+                    ..Default::default()
+                },
+            )?;
+            ensure!(sent == hash);
+            self.until(
+                "seeded LSP outbound payment settles for list_payments pagination",
+                |s| {
+                    Ok(
+                        (s.runtime.payment_status(lsp_node, hash) == Some(PaymentStatus::Success))
+                            .then_some(()),
+                    )
+                },
+            )?;
+        }
+        self.wait_payment_actor(lsp_node)?;
+
+        // Exercise `list_payments` cursor/effective-status pagination (`bug-9a276865`) across
+        // public node payments via real `PaymentRpcServerImpl` on the LSP node.
+        let page1 = self.dos_admin_rpc("list_payments", json!([{"limit": "0x2"}]))?;
+        let p1_arr = page1
+            .get("payments")
+            .and_then(|v| v.as_array())
+            .context("list_payments missing payments array")?;
+        ensure!(
+            p1_arr.len() == 2,
+            "list_payments expected 2 entries on page 1, got {}: {page1}",
+            p1_arr.len()
+        );
+        let cursor = page1
+            .get("last_cursor")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .context("list_payments missing non-empty last_cursor")?;
+        let page2 =
+            self.dos_admin_rpc("list_payments", json!([{"limit": "0x2", "after": cursor}]))?;
+        let ids1: std::collections::BTreeSet<String> = p1_arr
+            .iter()
+            .filter_map(|p| {
+                p.get("payment_hash")
+                    .and_then(|h| h.as_str())
+                    .map(str::to_owned)
+            })
+            .collect();
+        let ids2: std::collections::BTreeSet<String> = page2["payments"]
+            .as_array()
+            .context("list_payments page2 missing payments array")?
+            .iter()
+            .filter_map(|p| {
+                p.get("payment_hash")
+                    .and_then(|h| h.as_str())
+                    .map(str::to_owned)
+            })
+            .collect();
+        ensure!(
+            ids1.is_disjoint(&ids2),
+            "list_payments pagination returned overlapping hashes: p1={ids1:?} p2={ids2:?}"
+        );
+        self.coverage.hit("dos_lsp_list_payments_paginated");
 
         let res_after = self.runtime.sample_resources_exact()?;
         ResourceLimits {

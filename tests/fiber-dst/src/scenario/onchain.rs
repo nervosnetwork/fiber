@@ -467,30 +467,113 @@ impl Driver {
                 NAMES[payee]
             ));
             self.runtime.set_tower_partition(payee, false)?;
-            // Production forwarding logs a failed RPC and proceeds to the next event.
-            // Inject a duplicate `create_preimage` RPC on recovery to verify idempotency.
-            tower.rpc.set_fault(Some(TowerRpcFault::DuplicateRequest {
+            // Exercise every external watchtower RPC fault & auth rejection probe + SQLite disk fault.
+            // 1. DropRequest
+            let hits_before = tower.rpc.hits();
+            tower.rpc.set_fault(Some(TowerRpcFault::DropRequest {
                 method: Some("create_preimage"),
-                copies: 2,
                 once: true,
             }));
             self.reveal_preimage(payee, payment, preimage)?;
+            self.until("external watchtower DropRequest fault hits", |_| {
+                Ok((tower.rpc.hits() > hits_before).then_some(()))
+            })?;
+            // 2. Fatal watchtower SQLite disk fault (`watchtower_disks[payee]`) BEFORE preimage
+            // is persisted so `create_preimage` performs a genuine SQLite write -> crash & restart!
+            if payee < self.runtime.watchtower_disks.len() {
+                self.coverage.arm("watchtower_sqlite_write_io");
+                let wt_disk = self.runtime.watchtower_disks[payee].clone();
+                wt_disk.arm(crate::sqlite_vfs::DiskFault::WriteIo);
+                self.reveal_preimage(payee, payment, preimage)?;
+                self.until("external watchtower hits WriteIo SQLite fault", |_| {
+                    Ok(wt_disk.fatal_hit().is_some().then_some(()))
+                })?;
+                self.coverage.record_fired("watchtower_sqlite_write_io", 1);
+                self.runtime.crash_watchtower(payee);
+                wt_disk.clear();
+                self.runtime.restart_watchtower(payee);
+                self.until(
+                    "external watchtower restarts cleanly after SQLite fault",
+                    |_| {
+                        Ok(
+                            (tower.actor.borrow().is_some() && tower.store.borrow().is_some())
+                                .then_some(()),
+                        )
+                    },
+                )?;
+                // Verify watch channel record persisted cleanly across SQLite crash/restart.
+                let restarted_store = tower
+                    .store
+                    .borrow()
+                    .clone()
+                    .context("restarted tower store")?;
+                ensure!(
+                    restarted_store
+                        .get_watch_channels_with_nodes()
+                        .iter()
+                        .any(|(_, ch)| ch.channel_id == channel),
+                    "external watchtower lost persisted watch channel across SQLite WriteIo crash"
+                );
+            }
+            // Refresh store handle after potential watchtower restart.
+            let tower_store = tower.store.borrow().clone().context("watchtower store")?;
+            // 3. AuthRejectionProbe + PartialFrameEof + DelayRequest + DropResponseAfterCommit
+            //    + ConcurrentDuplicateRequest + DuplicateRequest.
+            for fault in [
+                TowerRpcFault::AuthRejectionProbe {
+                    method: Some("create_preimage"),
+                    once: true,
+                },
+                TowerRpcFault::PartialFrameEof {
+                    method: Some("create_preimage"),
+                    once: true,
+                },
+                TowerRpcFault::DelayRequest {
+                    method: Some("create_preimage"),
+                    duration: Duration::from_millis(20),
+                    once: true,
+                },
+                TowerRpcFault::DropResponseAfterCommit {
+                    method: Some("create_preimage"),
+                    once: true,
+                },
+                TowerRpcFault::ConcurrentDuplicateRequest {
+                    method: Some("create_preimage"),
+                    copies: 2,
+                    once: true,
+                },
+                TowerRpcFault::DuplicateRequest {
+                    method: Some("create_preimage"),
+                    copies: 2,
+                    once: true,
+                },
+            ] {
+                let before = tower.rpc.hits();
+                tower.rpc.set_fault(Some(fault));
+                self.reveal_preimage(payee, payment, preimage)?;
+                self.until("external watchtower RPC fault hits", |_| {
+                    Ok((tower.rpc.hits() > before).then_some(()))
+                })?;
+            }
             self.until(
-                "external watchtower persists the preimage after network recovery",
+                "external watchtower persists the preimage after network & RPC fault recovery",
                 |_| {
                     Ok((tower_store.get_watch_preimage(&NodeId::local(), &payment)
                         == Some(preimage)
-                        && tower.rpc.duplicates_sent() >= 1)
+                        && tower.rpc.duplicates_sent() >= 2
+                        && tower.rpc.responses_dropped() >= 1)
                         .then_some(()))
                 },
             )?;
             self.runtime.note(format_args!(
-                "{} external watchtower RPC recovered with preimage",
+                "{} external watchtower RPC & SQLite recovery verified with preimage",
                 tower.name()
             ));
         }
 
         self.exercise_watchtower_faults(endpoints, payee, commitment)?;
+        // Refresh tower_store handle in case external watchtower restarted after SQLite fault.
+        let tower_store = tower.store.borrow().clone().context("watchtower store")?;
         if external {
             self.runtime.crash(payee);
             let receipt = self.until(
@@ -707,7 +790,7 @@ impl Driver {
         Ok(())
     }
 
-    fn tower(&self, node: usize) -> Result<&Tower> {
+    pub(super) fn tower(&self, node: usize) -> Result<&Tower> {
         Ok(&self
             .runtime
             .watchtowers
@@ -715,7 +798,7 @@ impl Driver {
             .context("watchtower controls")?[node])
     }
 
-    fn watchtower_check(&self, node: usize) -> Result<()> {
+    pub(super) fn watchtower_check(&self, node: usize) -> Result<()> {
         let tower = self.tower(node)?;
         let actor = tower.actor.borrow();
         crate::host::send(

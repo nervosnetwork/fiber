@@ -24,6 +24,8 @@ use super::{
 
 mod ledger;
 pub(super) mod random;
+#[cfg(test)]
+mod random_tests;
 use ledger::Ledger;
 
 const RELAY_FEE_PPM: u128 = 1_000;
@@ -139,39 +141,43 @@ impl Driver {
     }
 
     fn prepare_payments(
-        &self,
+        &mut self,
         orders: impl IntoIterator<Item = Order>,
         invoices: &mut StdRng,
         ledger: &mut Ledger<'_>,
     ) -> Result<Vec<Payment>> {
-        orders
-            .into_iter()
-            .map(|order| {
-                let preimage = Hash256::from(invoices.random::<[u8; 32]>());
-                let key = Privkey::from([(order.to + 1) as u8; 32]);
-                let invoice = InvoiceBuilder::new(Currency::Fibd)
-                    .amount(Some(order.amount))
-                    .payment_preimage(preimage)
-                    .payment_secret(Hash256::from(invoices.random::<[u8; 32]>()))
-                    .payee_pub_key(self.runtime.peers[order.to].into())
-                    .allow_mpp(order.kind == Kind::Mpp)
-                    .build_with_sign(|message| SECP256K1.sign_ecdsa_recoverable(message, &key.0))?;
-                let hash = *invoice.payment_hash();
-                self.runtime.nodes.borrow()[order.to]
-                    .node
-                    .as_ref()
-                    .context("payee offline while preparing workload")?
-                    .store
-                    .insert_invoice(invoice.clone(), Some(preimage))?;
-                ledger.register(hash, order.to, order.amount)?;
-                Ok(Payment {
-                    order,
-                    hash,
-                    invoice: invoice.to_string(),
-                    admission: Admission::Scheduled,
-                })
-            })
-            .collect()
+        let mut payments = Vec::new();
+        for order in orders {
+            if self.chaos.is_some() && !self.runtime.node_available(order.to) {
+                self.until("payee online while preparing workload", |s| {
+                    Ok(s.runtime.node_available(order.to).then_some(()))
+                })?;
+            }
+            let preimage = Hash256::from(invoices.random::<[u8; 32]>());
+            let key = Privkey::from([(order.to + 1) as u8; 32]);
+            let invoice = InvoiceBuilder::new(Currency::Fibd)
+                .amount(Some(order.amount))
+                .payment_preimage(preimage)
+                .payment_secret(Hash256::from(invoices.random::<[u8; 32]>()))
+                .payee_pub_key(self.runtime.peers[order.to].into())
+                .allow_mpp(order.kind == Kind::Mpp)
+                .build_with_sign(|message| SECP256K1.sign_ecdsa_recoverable(message, &key.0))?;
+            let hash = *invoice.payment_hash();
+            self.runtime.nodes.borrow()[order.to]
+                .node
+                .as_ref()
+                .context("payee offline while preparing workload")?
+                .store
+                .insert_invoice(invoice.clone(), Some(preimage))?;
+            ledger.register(hash, order.to, order.amount)?;
+            payments.push(Payment {
+                order,
+                hash,
+                invoice: invoice.to_string(),
+                admission: Admission::Scheduled,
+            });
+        }
+        Ok(payments)
     }
 
     fn drive_payment_wave(
@@ -211,7 +217,7 @@ impl Driver {
         let mut tick = 0;
         while tick < max_ticks {
             for window in faults.iter_mut() {
-                window.advance(tick, &mut self.runtime)?;
+                window.advance(tick, &mut self.runtime, &self.coverage)?;
             }
             for payment in payments.iter_mut() {
                 let order = &payment.order;

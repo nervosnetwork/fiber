@@ -71,8 +71,11 @@ impl Driver {
                 !self.runtime.nodes.borrow()[1].storage_failed,
                 "transient SQLite Busy unexpectedly crashed node B"
             );
-            // Clear the non-fatal Busy receipt so `Harness::node_available(1)` remains true.
-            self.runtime.disks[1].clear();
+            ensure!(
+                self.runtime.node_available(1),
+                "transient SQLite Busy must leave node B available without manual disk.clear()"
+            );
+            busy.heal(&mut self.runtime);
             let status = self.finish_payment(&channel, 0, payment, 100, before)?;
             ensure!(
                 status == PaymentStatus::Success,
@@ -81,13 +84,29 @@ impl Driver {
             self.runtime
                 .note("B absorbed transient SQLite Busy via busy handler without crash");
         }
-        // Verify hard power-loss WAL truncation leaves a synced SQLite node completely intact.
-        self.runtime.crash(1);
-        let discarded = self.runtime.disks[1]
-            .discard_unsynced_wal()
+        // Verify hard power-loss WAL truncation BEFORE dropping SQLite connection (suppressing
+        // graceful close-checkpoint) leaves a synchronous=FULL node completely intact.
+        let (wal_existed, pre_dirty) = self.runtime.disks[1]
+            .begin_power_loss()
             .map_err(|e| anyhow!(e))?;
+        ensure!(
+            wal_existed,
+            "expected live WAL file on node B before power-loss crash"
+        );
+        ensure!(
+            pre_dirty == 0,
+            "expected 0 unsynced bytes under synchronous=FULL, found {pre_dirty}"
+        );
+        self.runtime.crash(1);
+        let (_, discarded) = self.runtime.disks[1]
+            .complete_power_loss()
+            .map_err(|e| anyhow!(e))?;
+        ensure!(
+            discarded == 0,
+            "synchronous=FULL power-loss must discard 0 committed bytes, got {discarded}"
+        );
         self.runtime.note(format_args!(
-            "B power-loss WAL truncation discarded={discarded} bytes under synchronous=FULL"
+            "B power-loss WAL rollback wal_existed={wal_existed} discarded={discarded} bytes under synchronous=FULL"
         ));
         self.runtime.restart(1);
         self.wait_online(0, 1, &channel)?;

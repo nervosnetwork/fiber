@@ -6,7 +6,8 @@ use fiber_json_types::{
     GetPaymentCommandResult, InvoiceResult, PaymentStatus as JsonPaymentStatus,
 };
 use fnn::fiber::gossip::{GossipMessageStore, GossipMessageUpdates};
-use fnn::fiber::payment::SendPaymentCommand;
+use fnn::fiber::graph::NetworkGraphStateStore;
+use fnn::fiber::payment::{PaymentSessionExt, SendPaymentCommand};
 use fnn::fiber::types::BroadcastMessageWithTimestamp;
 use fnn::fiber::{
     ChannelState, FiberActorCommand, Hash256, NetworkActorMessage, PaymentStatus,
@@ -65,6 +66,7 @@ pub(super) struct RandomLspSummary {
 
 impl Driver {
     pub(super) fn lsp_offline_delivery(&mut self) -> Result<()> {
+        fnn::simulation::observe_tlc_settlements();
         let lsp_node = self.lsp_node()?;
         self.start_lsp_watchtower()?;
         let _public_edge = self.open_between(
@@ -270,10 +272,11 @@ impl Driver {
             "expired long-offline invoice was marked Paid"
         );
 
-        // Phase 3: Exercise LSP dual-write crash boundaries (LspDispatching and LspSettlingUpstream)
-        // plus LspInvoiceRegistered pause, proving durable recovery across abrupt LSP crashes.
+        // Phase 3: Exercise LSP dual-write crash boundaries (LspInvoiceRegistered,
+        // LspDispatching, and LspSettlingUpstream), proving durable recovery across abrupt crashes.
         let pre3 = Hash256::from([0x33; 32]);
         let hash3: Hash256 = HashAlgorithm::CkbHash.hash(pre3).into();
+        self.coverage.arm("pause:LspInvoiceRegistered");
         let inv_pause = super::faults::Fault::ProtocolPause {
             node: lsp_node,
             channel: hash3,
@@ -296,14 +299,53 @@ impl Driver {
         self.until("LSP hits LspInvoiceRegistered dual-write boundary", |s| {
             Ok(inv_pause.hit(&s.runtime).then_some(()))
         })?;
-        self.coverage.arm("pause:LspInvoiceRegistered");
         self.coverage.record_fired("pause:LspInvoiceRegistered", 1);
+        // Crash LSP strictly AFTER RegisterInvoice committed to lsp_metadata and BEFORE
+        // insert_built_invoice wrote the tenant invoice, creating the torn dual-write state.
+        self.runtime.crash(lsp_node);
         inv_pause.heal(&mut self.runtime);
-        let inv3 = self.until(
-            "hold invoice 3 finishes after LspInvoiceRegistered resume",
-            |_| receive(&mut inv3_rx)?.transpose(),
+        for _ in 0..4 {
+            self.step()?;
+        }
+        self.runtime.restart(lsp_node);
+        self.wait_lsp_ready()?;
+        self.start_lsp_watchtower()?;
+        self.until(
+            "Public A reconnects after LspInvoiceRegistered crash",
+            |s| Ok(s.runtime.link(PUBLIC_PAYER_A, lsp_node).then_some(())),
         )?;
+        // Wait for the interrupted first CreateHoldInvoice RPC to observe the crash failure.
+        let interrupted = self.until(
+            "interrupted CreateHoldInvoice reports LSP crash failure",
+            |_| match inv3_rx.try_recv() {
+                Ok(Ok(_)) => anyhow::bail!(
+                    "interrupted CreateHoldInvoice unexpectedly succeeded across crash"
+                ),
+                Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => Ok(Some(())),
+                Err(oneshot::error::TryRecvError::Empty) => Ok(None),
+            },
+        );
+        interrupted?;
+        ensure!(
+            self.wallet_invoice_status_from_store(&tenant_id, hash3)?
+                .is_none(),
+            "torn LspInvoiceRegistered crash should leave tenant store without hash3 before retry"
+        );
+        // Retry with identical terms: exercises LspInvoiceRegistration::matches_retry and finishes
+        // persisting the tenant invoice cleanly.
+        let inv3 = self.wallet_call(0, |reply| WalletCommand::CreateHoldInvoice {
+            amount: 600 * 100_000_000,
+            payment_hash: hash3,
+            preimage: pre3,
+            reply,
+        })?;
+        ensure!(
+            self.wallet_invoice_status_from_store(&tenant_id, hash3)?
+                == Some(CkbInvoiceStatus::Open),
+            "retried CreateHoldInvoice did not recover torn LspInvoiceRegistered state"
+        );
 
+        self.coverage.arm("pause:LspDispatching");
         let dispatch_pause = super::faults::Fault::ProtocolPause {
             node: lsp_node,
             channel: hash3,
@@ -322,7 +364,6 @@ impl Driver {
         self.until("LSP hits LspDispatching dual-write boundary", |s| {
             Ok(dispatch_pause.hit(&s.runtime).then_some(()))
         })?;
-        self.coverage.arm("pause:LspDispatching");
         self.coverage.record_fired("pause:LspDispatching", 1);
         self.runtime.crash(lsp_node);
         dispatch_pause.heal(&mut self.runtime);
@@ -347,6 +388,7 @@ impl Driver {
             },
         )?;
 
+        self.coverage.arm("pause:LspSettlingUpstream");
         let settle_pause = super::faults::Fault::ProtocolPause {
             node: lsp_node,
             channel: hash3,
@@ -354,15 +396,36 @@ impl Driver {
             preceding_hits: 0,
         }
         .inject(&mut self.runtime)?;
-        self.wallet_call(0, |reply| WalletCommand::SettleInvoice {
+        // Also inject 2 transient failures into `LspDeliveryPort::decide_payment_outcome`
+        // (dw-6e64ce074f) to verify the bounded retry loop recovers and reaches upstream settlement.
+        self.coverage.arm("failpoint:decide_payment_outcome");
+        let outcome_fail_hits =
+            fnn::simulation::fail_lsp_payment_outcome(self.runtime.peers[lsp_node], hash3, 2);
+        // Exercise `DropResponseAfterCommit` on sibling mutating RPC `settle_invoice`.
+        let drops_before_settle = self.wallet_rpc(0).responses_dropped();
+        self.wallet_rpc(0)
+            .set_fault(Some(LspRpcFault::DropResponseAfterCommit {
+                method: Some("settle_invoice"),
+                once: true,
+            }));
+        let settle_err = self.wallet_call(0, |reply| WalletCommand::SettleInvoice {
             payment_hash: hash3,
             preimage: pre3,
             reply,
-        })?;
+        });
+        ensure!(
+            settle_err.is_err() && self.wallet_rpc(0).responses_dropped() > drops_before_settle,
+            "DropResponseAfterCommit on settle_invoice did not fire"
+        );
         self.until("LSP hits LspSettlingUpstream dual-write boundary", |s| {
             Ok(settle_pause.hit(&s.runtime).then_some(()))
         })?;
-        self.coverage.arm("pause:LspSettlingUpstream");
+        ensure!(
+            outcome_fail_hits.load(std::sync::atomic::Ordering::Relaxed) == 2,
+            "decide_payment_outcome retry failpoint did not fire twice"
+        );
+        self.coverage
+            .record_fired("failpoint:decide_payment_outcome", 2);
         self.coverage.record_fired("pause:LspSettlingUpstream", 1);
         self.runtime.crash(lsp_node);
         settle_pause.heal(&mut self.runtime);
@@ -387,11 +450,145 @@ impl Driver {
             "LSP dual-write boundaries verified for {hash3}"
         ));
 
+        // Phase 3b: Exercise sibling dual-write crash boundaries (`LspDispatchBeforeInFlight` and
+        // `InvoiceCancelledBeforeLspNotify`) plus `DropResponseAfterCommit` on `new_invoice`.
+        let pre4 = Hash256::from([0x44; 32]);
+        let hash4: Hash256 = HashAlgorithm::CkbHash.hash(pre4).into();
+        let drops_before_new_inv = self.wallet_rpc(0).responses_dropped();
+        self.wallet_rpc(0)
+            .set_fault(Some(LspRpcFault::DropResponseAfterCommit {
+                method: Some("new_invoice"),
+                once: true,
+            }));
+        let new_inv_err = self.wallet_call(0, |reply| WalletCommand::CreateHoldInvoice {
+            amount: 550 * 100_000_000,
+            payment_hash: hash4,
+            preimage: pre4,
+            reply,
+        });
+        ensure!(
+            new_inv_err.is_err() && self.wallet_rpc(0).responses_dropped() > drops_before_new_inv,
+            "DropResponseAfterCommit on new_invoice did not fire"
+        );
+        let inv4_res: GetInvoiceResult =
+            self.wallet_call(0, |reply| WalletCommand::GetInvoice {
+                payment_hash: hash4,
+                reply,
+            })?;
+        self.coverage.arm("pause:LspDispatchBeforeInFlight");
+        let inflight_pause = super::faults::Fault::ProtocolPause {
+            node: lsp_node,
+            channel: hash4,
+            point: super::faults::ProtocolPoint::LspDispatchBeforeInFlight,
+            preceding_hits: 0,
+        }
+        .inject(&mut self.runtime)?;
+        let sent_hash4 = self.pay(
+            PUBLIC_PAYER_A,
+            SendPaymentCommand {
+                invoice: Some(inv4_res.invoice_address),
+                ..Default::default()
+            },
+        )?;
+        ensure!(sent_hash4 == hash4);
+        self.until(
+            "LSP hits LspDispatchBeforeInFlight dual-write boundary",
+            |s| Ok(inflight_pause.hit(&s.runtime).then_some(())),
+        )?;
+        self.coverage
+            .record_fired("pause:LspDispatchBeforeInFlight", 1);
+        self.runtime.crash(lsp_node);
+        inflight_pause.heal(&mut self.runtime);
+        for _ in 0..4 {
+            self.step()?;
+        }
+        self.runtime.restart(lsp_node);
+        self.wait_lsp_ready()?;
+        self.start_lsp_watchtower()?;
+        self.until(
+            "Public A reconnects after LspDispatchBeforeInFlight crash",
+            |s| Ok(s.runtime.link(PUBLIC_PAYER_A, lsp_node).then_some(())),
+        )?;
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_id.clone(), reply))?;
+        self.until(
+            "wallet receives hold invoice 4 after LspDispatchBeforeInFlight crash recovery",
+            |s| {
+                Ok((s
+                    .wallet_invoice_status_from_store(&tenant_id, hash4)
+                    .unwrap_or(None)
+                    == Some(CkbInvoiceStatus::Received))
+                .then_some(()))
+            },
+        )?;
+
+        self.coverage.arm("pause:InvoiceCancelledBeforeLspNotify");
+        let cancel_pause = super::faults::Fault::ProtocolPause {
+            node: lsp_node,
+            channel: hash4,
+            point: super::faults::ProtocolPoint::InvoiceCancelledBeforeLspNotify,
+            preceding_hits: 0,
+        }
+        .inject(&mut self.runtime)?;
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        self.runtime.wallets.borrow()[0]
+            .commands
+            .as_ref()
+            .context("SDK-0 offline")?
+            .send(WalletCommand::CancelInvoice {
+                payment_hash: hash4,
+                reply: cancel_tx,
+            })
+            .map_err(|_| anyhow!("SDK-0 closed"))?;
+        self.until(
+            "LSP hits InvoiceCancelledBeforeLspNotify dual-write boundary",
+            |s| Ok(cancel_pause.hit(&s.runtime).then_some(())),
+        )?;
+        self.coverage
+            .record_fired("pause:InvoiceCancelledBeforeLspNotify", 1);
+        self.runtime.crash(lsp_node);
+        cancel_pause.heal(&mut self.runtime);
+        for _ in 0..4 {
+            self.step()?;
+        }
+        self.runtime.restart(lsp_node);
+        self.wait_lsp_ready()?;
+        self.start_lsp_watchtower()?;
+        let _ = self.until(
+            "interrupted cancel_invoice completes or fails",
+            |_| match cancel_rx.try_recv() {
+                Ok(_) | Err(oneshot::error::TryRecvError::Closed) => Ok(Some(())),
+                Err(oneshot::error::TryRecvError::Empty) => Ok(None),
+            },
+        );
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_id.clone(), reply))?;
+        self.until(
+            "p4 fails cleanly upstream after InvoiceCancelledBeforeLspNotify crash recovery",
+            |s| {
+                let payer_failed =
+                    s.runtime.payment_status(PUBLIC_PAYER_A, hash4) == Some(PaymentStatus::Failed);
+                let delivery_failed = s
+                    .lsp_delivery_now(hash4)
+                    .is_some_and(|d| matches!(d.status, LspPaymentDeliveryStatus::Failed { .. }));
+                Ok((payer_failed && delivery_failed).then_some(()))
+            },
+        )?;
+        self.runtime.note(format_args!(
+            "LSP sibling dual-write boundaries verified for {hash4}"
+        ));
+
+        self.wait_tenant_idle(&tenant_id)?;
+        let settlements = fnn::simulation::take_tlc_settlements();
+        crate::oracle::HostedChannelConservationOracle::audit(
+            &self.runtime,
+            &settlements,
+            &self.coverage,
+        )?;
         self.verify_lsp_indexes(&[PUBLIC_PAYER_A, lsp_node], &[tenant_id])?;
         Ok(())
     }
 
     pub(super) fn lsp_signer_faults(&mut self) -> Result<()> {
+        fnn::simulation::observe_tlc_settlements();
         let lsp_node = self.lsp_node()?;
         self.start_lsp_watchtower()?;
         let _public_edge = self.open_between(
@@ -534,6 +731,76 @@ impl Driver {
             )
         })?;
 
+        // Exercise genuine torn dual-file crash (`sdk_store.bin` has `authorize_payment`,
+        // `session_state.json` omits `pending_outbound`) during outbound `SendPayment`, then
+        // restart Wallet 0 and verify clean retry and settlement!
+        let torn_pre = Hash256::from([0x49; 32]);
+        let torn_hash: Hash256 = HashAlgorithm::CkbHash.hash(torn_pre).into();
+        let torn_amount: u128 = 100 * 100_000_000;
+        let payer_a_key = fnn::fiber::Privkey::from([(PUBLIC_PAYER_A + 1) as u8; 32]);
+        let torn_invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(torn_amount))
+            .payment_preimage(torn_pre)
+            .payment_secret(Hash256::from([0x4a; 32]))
+            .payee_pub_key(payer_a_key.pubkey().into())
+            .build_with_sign(|msg| {
+                secp256k1::SECP256K1.sign_ecdsa_recoverable(msg, &payer_a_key.0)
+            })?;
+        self.runtime
+            .store(PUBLIC_PAYER_A)?
+            .insert_invoice(torn_invoice.clone(), Some(torn_pre))?;
+        let torn_inv = torn_invoice.to_string();
+        let torn_hits_before = self.runtime.wallets.borrow()[0].sdk_faults_hit;
+        self.coverage.arm("sdk_torn_dual_file_send_payment");
+        self.runtime.wallets.borrow()[0]
+            .sdk_fault
+            .set(Some(SdkSignerFault::CrashBetweenStoreAndSessionFile));
+        let torn_err = self.wallet_call(0, |reply| WalletCommand::SendPayment {
+            channel_id,
+            invoice: torn_inv.clone(),
+            amount: torn_amount,
+            payment_hash: torn_hash,
+            use_trampoline: true,
+            reply,
+        });
+        ensure!(
+            torn_err.is_err()
+                && !self.runtime.wallets.borrow()[0].online
+                && self.runtime.wallets.borrow()[0].sdk_faults_hit > torn_hits_before,
+            "SDK-0 did not hit CrashBetweenStoreAndSessionFile during SendPayment"
+        );
+        self.coverage
+            .record_fired("sdk_torn_dual_file_send_payment", 1);
+        self.runtime.restart_wallet(0);
+        self.wait_wallet_online(0)?;
+        let retry_res = self.wallet_call(0, |reply| WalletCommand::SendPayment {
+            channel_id,
+            invoice: torn_inv,
+            amount: torn_amount,
+            payment_hash: torn_hash,
+            use_trampoline: true,
+            reply,
+        })?;
+        ensure!(Hash256::from(retry_res.payment_hash) == torn_hash);
+        self.until(
+            "outbound payment settles after torn dual-file SendPayment crash recovery",
+            |s| {
+                Ok((s
+                    .runtime
+                    .store(PUBLIC_PAYER_A)?
+                    .get_invoice_status(&torn_hash)
+                    == Some(CkbInvoiceStatus::Paid))
+                .then_some(()))
+            },
+        )?;
+
+        // Exercise previously-uncovered fiber-lsp-sdk recovery APIs on the live wallet session.
+        self.wallet_call(0, |reply| WalletCommand::ExerciseSdkRecoveryApis {
+            channel_id,
+            reply,
+        })?;
+        self.coverage.hit("sdk_recovery_apis_verified");
+
         // Phase 2: Long offline with committed TLC -> LSP force-closes private channel
         // -> wallet returns online -> self-funded external watchtower settlement with duplicate RPC!
         let pre2 = Hash256::from([0x42; 32]);
@@ -603,7 +870,60 @@ impl Driver {
             preimage: pre2,
             reply,
         })?;
+        // Exercise all 4 watchtower SdkSignerFault branches (DismissNextConfirmation + 3 crash
+        // boundaries around watchtower persistence/submission) before allowing final submission!
+        let wt_dismiss_before = self.runtime.wallets.borrow()[0].sdk_confirmations_dismissed;
+        self.coverage.arm("watchtower_sdk_dismiss_confirmation");
+        self.runtime.wallets.borrow()[0]
+            .sdk_fault
+            .set(Some(SdkSignerFault::DismissNextConfirmation));
+        self.until(
+            "SDK-0 dismisses watchtower confirmation with zero store mutation",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([lsp_node])?;
+                }
+                Ok(
+                    (s.runtime.wallets.borrow()[0].sdk_confirmations_dismissed > wt_dismiss_before)
+                        .then_some(()),
+                )
+            },
+        )?;
+        self.coverage
+            .record_fired("watchtower_sdk_dismiss_confirmation", 1);
+
+        for (label, fault) in [
+            (
+                "watchtower_sdk_skip_persist_crash",
+                SdkSignerFault::SkipPersistAfterConfirmCrash,
+            ),
+            (
+                "watchtower_sdk_between_store_and_session_crash",
+                SdkSignerFault::CrashBetweenStoreAndSessionFile,
+            ),
+            (
+                "watchtower_sdk_after_persist_before_submit_crash",
+                SdkSignerFault::CrashAfterPersistBeforeSubmit,
+            ),
+        ] {
+            let hits_before = self.runtime.wallets.borrow()[0].sdk_faults_hit;
+            self.coverage.arm(label);
+            self.runtime.wallets.borrow()[0].sdk_fault.set(Some(fault));
+            self.until(label, |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([lsp_node])?;
+                }
+                Ok((!s.runtime.wallets.borrow()[0].online
+                    && s.runtime.wallets.borrow()[0].sdk_faults_hit > hits_before)
+                    .then_some(()))
+            })?;
+            self.coverage.record_fired(label, 1);
+            self.runtime.restart_wallet(0);
+            self.wait_wallet_online(0)?;
+        }
+
         let drops_before_wt = self.wallet_rpc(0).responses_dropped();
+        self.coverage.arm("lsp_rpc_drop_watchtower_sig");
         self.wallet_rpc(0)
             .set_fault(Some(LspRpcFault::DropResponseAfterCommit {
                 method: Some("submit_watchtower_signature"),
@@ -618,11 +938,15 @@ impl Driver {
                 Ok((s.wallet_rpc(0).responses_dropped() > drops_before_wt).then_some(()))
             },
         )?;
+        self.coverage.record_fired("lsp_rpc_drop_watchtower_sig", 1);
+        let tenant_ctx = self
+            .lsp_call(|reply| LspServiceMessage::GetTenantRpcContext(tenant_id.clone(), reply))?;
         self.until(
             "external SDK wallet self-funds and settles p2 TLC on-chain via watchtower",
             |s| {
                 if s.runtime.elapsed().as_millis().is_multiple_of(50) {
                     s.scan_onchain([lsp_node])?;
+                    tenant_ctx.check_channels_shutdown();
                 }
                 let settled = s.runtime.chain.commitment_settled(commitment);
                 let payer_ok =
@@ -631,7 +955,14 @@ impl Driver {
                     + s.runtime.wallets.borrow()[0].watchtower_sigs_already_applied
                     >= 1
                     || s.runtime.wallets.borrow()[0].last_watchtower_sig.is_some();
-                Ok((settled && payer_ok && signed).then_some(()))
+                let lsp_closed = s
+                    .runtime
+                    .channel(lsp_node, &channel_id)
+                    .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement());
+                let tenant_closed = s
+                    .tenant_channel_state(&tenant_id, channel_id)?
+                    .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement());
+                Ok((settled && payer_ok && signed && lsp_closed && tenant_closed).then_some(()))
             },
         )?;
         self.wallet_rpc(0)
@@ -659,6 +990,12 @@ impl Driver {
             self.runtime.wallets.borrow()[0].watchtower_sigs_applied
         ));
 
+        let settlements = fnn::simulation::take_tlc_settlements();
+        crate::oracle::HostedChannelConservationOracle::audit(
+            &self.runtime,
+            &settlements,
+            &self.coverage,
+        )?;
         self.verify_lsp_indexes(&[PUBLIC_PAYER_A, lsp_node], &[tenant_id])?;
         Ok(())
     }
@@ -1829,13 +2166,13 @@ impl Driver {
             })?;
         inflight.push((None, 1, t2t_hash, t2t_preimage, false));
 
-        // Overlap live public-mesh Chaos (non-LSP relay crashes, partitions, frame drops,
-        // disconnects, and adversarial P2P faults) with in-flight concurrent LSP/SDK signing,
-        // a short SDK refusal window, an LSP JSON-RPC flood, and Byzantine balance tampering!
+        // Overlap live public-mesh Chaos (including LSP node crashes/restarts, partitions,
+        // frame drops, SQLite faults, and adversarial P2P faults) with in-flight concurrent
+        // LSP/SDK signing, a short SDK refusal window, an LSP JSON-RPC flood, and Byzantine tampering!
         let mut lsp_chaos = super::faults::Chaos::new(seed ^ 0x6c73_7063_6861_6f73)
             .with_adversarial(seed ^ 0x6c73_7063_6861_6f73)
             .with_storage_chaos(seed ^ 0x6c73_7063_6861_6f73);
-        lsp_chaos.protect_node(Some(lsp_node));
+        let _ = lsp_node;
         lsp_chaos.stop_at(self.runtime.elapsed() + Duration::from_millis(220));
         self.chaos = Some(lsp_chaos);
         self.coverage.hit("public_chaos_during_lsp");
@@ -1950,15 +2287,36 @@ impl Driver {
                         .wallet_invoice_status_from_store(&tenant_ids[wallet], hash)
                         .unwrap_or(None)
                         == Some(CkbInvoiceStatus::Received);
-                    let failed_in_transit = payer.is_some_and(|p| {
-                        s.runtime.payment_status(p, hash) == Some(PaymentStatus::Failed)
-                    });
+                    let failed_in_transit = match payer {
+                        Some(p) => s.runtime.payment_status(p, hash) == Some(PaymentStatus::Failed),
+                        None => {
+                            s.runtime.store(lsp_node).ok().and_then(|store| {
+                                let tstore =
+                                    store.namespaced(fnn::store::NodeNamespace::hosted_tenant(
+                                        tenant_ids[0].as_str(),
+                                    ));
+                                tstore
+                                    .get_payment_session(hash)
+                                    .map(|sess| sess.effective_status(&tstore))
+                            }) == Some(PaymentStatus::Failed)
+                        }
+                    };
                     received || failed_in_transit
                 });
                 Ok((chaos_drained && all_ready).then_some(()))
             },
         )?;
         self.chaos.take();
+        // Because LSP node is no longer shielded from `lsp_chaos`, ensure LSP & tenants
+        // are back online before checking eviction and settling/cancelling held invoices.
+        self.wait_lsp_ready()?;
+        for wallet in 0..2 {
+            self.ensure_wallet_online(wallet)?;
+            let _ = self.lsp_call(|reply| {
+                LspServiceMessage::EnsureTenant(tenant_ids[wallet].clone(), reply)
+            })?;
+            self.wait_tenant_channel_online(&tenant_ids[wallet], tenant_channels[wallet])?;
+        }
         self.runtime.wallets.borrow()[1].sdk_fault.set(None);
         let tamper_after = self.runtime.wallets.borrow()[1].sdk_rejections_verified;
         self.coverage.add(
@@ -2010,7 +2368,7 @@ impl Driver {
                 settled_or_cancelled.push((payer, wallet, hash, false));
             }
         }
-        self.until("all concurrent LSP/SDK payments finalized", |s| {
+        let finalization = self.until("all concurrent LSP/SDK payments finalized", |s| {
             let all_done =
                 settled_or_cancelled
                     .iter()
@@ -2044,7 +2402,21 @@ impl Driver {
                         paid && payer_ok
                     });
             Ok(all_done.then_some(()))
-        })?;
+        });
+        if let Err(error) = finalization {
+            for &(payer, wallet, hash, expect_failed) in &settled_or_cancelled {
+                let invoice = self
+                    .wallet_invoice_status_from_store(&tenant_ids[wallet], hash)
+                    .unwrap_or(None);
+                let payer_status = payer.and_then(|node| self.runtime.payment_status(node, hash));
+                let wallet_status = self.wallet_payment_status_from_store(&tenant_ids[0], hash);
+                let delivery = self.lsp_delivery_now(hash).map(|delivery| delivery.status);
+                self.runtime.note(format_args!(
+                    "lsp-random finalization stuck hash={hash:?} payer={payer:?} wallet={wallet} expect_failed={expect_failed} invoice={invoice:?} payer_status={payer_status:?} wallet_status={wallet_status:?} delivery={delivery:?}"
+                ));
+            }
+            return Err(error);
+        }
 
         let count = inflight.len();
         let duplicates = ((0..2)
@@ -2378,6 +2750,8 @@ impl Driver {
             "send_transaction",
             ChainFault::Timeout(Duration::from_millis(20)),
         );
+        let tenant_ctx = self
+            .lsp_call(|reply| LspServiceMessage::GetTenantRpcContext(tenant_id.clone(), reply))?;
         let mut cleared_wt_fault = false;
         self.until(
             "random SDK-0 self-funds and settles multi-TLC hosted commitment on-chain via watchtower",
@@ -2396,6 +2770,7 @@ impl Driver {
                 }
                 if s.runtime.elapsed().as_millis().is_multiple_of(50) {
                     s.scan_onchain([lsp_node])?;
+                    tenant_ctx.check_channels_shutdown();
                 }
                 let settled = s.runtime.chain.commitment_settled(commitment);
                 let all_payers_ok = held_tlcs.iter().all(|&(payer, _, _, hash)| {
@@ -2403,7 +2778,14 @@ impl Driver {
                 });
                 let signed = s.runtime.wallets.borrow()[0].watchtower_sigs_applied
                     >= held_tlcs.len() as u64;
-                Ok((settled && all_payers_ok && signed).then_some(()))
+                let lsp_closed = s
+                    .runtime
+                    .channel(lsp_node, &channel_id)
+                    .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement());
+                let tenant_closed = s
+                    .tenant_channel_state(tenant_id, channel_id)?
+                    .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement());
+                Ok((settled && all_payers_ok && signed && lsp_closed && tenant_closed).then_some(()))
             },
         )?;
         self.clear_sdk_policies();
@@ -2419,7 +2801,11 @@ impl Driver {
         );
         self.wait_payment_actor(lsp_node)?;
         let wt_settlements = simulation::take_tlc_settlements();
-        crate::oracle::HostedChannelConservationOracle::audit(&self.runtime, &wt_settlements)?;
+        crate::oracle::HostedChannelConservationOracle::audit(
+            &self.runtime,
+            &wt_settlements,
+            &self.coverage,
+        )?;
         self.runtime.note(format_args!(
             "lsp-random self-funded watchtower settled commitment={commitment} tlcs={} backoff={} watchtower_sigs={}",
             held_tlcs.len(),
@@ -2566,7 +2952,7 @@ impl Driver {
         Ok(())
     }
 
-    fn wait_lsp_ready(&mut self) -> Result<()> {
+    pub(super) fn wait_lsp_ready(&mut self) -> Result<()> {
         self.until("LSP service online", |s| {
             Ok(s.runtime.lsp_slot.borrow().is_some().then_some(()))
         })

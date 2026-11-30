@@ -33,8 +33,12 @@ pub(super) struct UdtSummary {
 }
 
 impl Driver {
-    /// Standalone deterministic UDT multi-hop fixture on a 3-node chain `A - B - C`.
+    /// Standalone deterministic UDT multi-hop fixture on a 3-node chain `A - B - C`:
+    /// runs bidirectional multi-hop UDT payments + relay crash + hold cancel, then exercises
+    /// UDT channel force-close with an in-flight held UDT TLC settled on-chain by watchtowers
+    /// (verifying exact UDT payout conservation and terminal sweeps).
     pub(super) fn udt_multihop(&mut self, seed: u64) -> Result<()> {
+        self.start_all_watchtowers(3)?;
         let summary = self.run_udt_multihop_workload(seed, [0, 1, 2], true)?;
         ensure!(
             summary.channels == 2 && summary.succeeded >= 2 && summary.cancelled == 1,
@@ -43,6 +47,85 @@ impl Driver {
             summary.succeeded,
             summary.cancelled
         );
+        self.udt_force_close_watchtower_settlement(seed)?;
+        Ok(())
+    }
+
+    /// Force-close a live UDT channel with an in-flight held UDT TLC, reveal the preimage,
+    /// settle via built-in watchtowers (running real RISC-V SimpleUDT verification in ckb-vm),
+    /// and verify exact UDT token balance conservation on chain.
+    fn udt_force_close_watchtower_settlement(&mut self, seed: u64) -> Result<()> {
+        let udt_script = fnn::ckb::contracts::get_script_by_contract(
+            fnn::ckb::contracts::Contract::SimpleUDT,
+            &[31u8; 32],
+        );
+        let ch = self.open_udt_channel(0, 1, UDT_FUNDING_AMOUNT, 0, udt_script.clone())?;
+        self.step()?;
+
+        let udt_pay_amount: u128 = 12_500;
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x7564_745f_6663_0001);
+        let preimage = Hash256::from(rng.random::<[u8; 32]>());
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let inv = self.add_udt_invoice(1, udt_pay_amount, preimage, false, udt_script.clone())?;
+
+        let sent = self.pay(
+            0,
+            SendPaymentCommand {
+                invoice: Some(inv),
+                max_fee_rate: Some(20_000),
+                ..Default::default()
+            },
+        )?;
+        ensure!(sent == payment_hash);
+        self.until("UDT held TLC reaches Received on payee 1", |s| {
+            Ok((s.runtime.store(1)?.get_invoice_status(&payment_hash)
+                == Some(CkbInvoiceStatus::Received))
+            .then_some(()))
+        })?;
+
+        let lock0 = crate::chain::SimulatedChain::wallet_lock_script(Privkey::from([1u8; 32]));
+        let lock1 = crate::chain::SimulatedChain::wallet_lock_script(Privkey::from([2u8; 32]));
+        let udt_before_0 = self.runtime.chain.lock_udt_balance(&lock0, &udt_script);
+        let udt_before_1 = self.runtime.chain.lock_udt_balance(&lock1, &udt_script);
+        let expected_udt_0 = ch.before[0] - udt_pay_amount;
+        let expected_udt_1 = ch.before[1] + udt_pay_amount;
+
+        // Force-close while UDT TLC is in flight, then reveal preimage so watchtower claims it!
+        let commitment = self.confirm_force_close(ch.channel, 0, 1)?;
+        let mut settle_reply = self.runtime.request(1, |reply| {
+            FiberActorCommand::SettleInvoice(payment_hash, preimage, reply)
+        })?;
+        self.until("reveal UDT preimage on payee 1", |_| {
+            receive(&mut settle_reply)?.transpose().map_err(Into::into)
+        })?;
+        self.advance_clock_past(self.clock_ms());
+        let spend = self.finish_onchain_close([0, 1], ch.channel, commitment)?;
+
+        self.until("UDT on-chain payment reconciles on both endpoints", |s| {
+            let ok0 = s.runtime.payment_status(0, payment_hash) == Some(PaymentStatus::Success);
+            let ok1 = s.runtime.store(1)?.get_invoice_status(&payment_hash)
+                == Some(CkbInvoiceStatus::Paid);
+            Ok((ok0 && ok1).then_some(()))
+        })?;
+        self.wait_payment_actor(0)?;
+
+        let udt_after_0 = self.runtime.chain.lock_udt_balance(&lock0, &udt_script);
+        let udt_after_1 = self.runtime.chain.lock_udt_balance(&lock1, &udt_script);
+        let delta_udt_0 = udt_after_0.saturating_sub(udt_before_0);
+        let delta_udt_1 = udt_after_1.saturating_sub(udt_before_1);
+        if delta_udt_0 != expected_udt_0 || delta_udt_1 != expected_udt_1 {
+            self.coverage
+                .record_never_violation("never:balance_conservation_violation");
+            anyhow::bail!(
+                "UDT on-chain force-close conservation violation on {}: actual=[{delta_udt_0}, {delta_udt_1}] expected=[{expected_udt_0}, {expected_udt_1}]",
+                ch.channel
+            );
+        }
+        self.coverage.hit("udt_force_close_watchtower_settled");
+        self.runtime.note(format_args!(
+            "UDT force-close watchtower settled channel={} commitment={commitment} spend={spend} payouts=[{delta_udt_0}, {delta_udt_1}]",
+            ch.channel
+        ));
         Ok(())
     }
 
@@ -74,6 +157,40 @@ impl Driver {
         let mut net_bd: i128 = 0;
         let mut succeeded = 0usize;
         let mut cancelled = 0usize;
+        let mut udt_hw: [[(u64, u64, u64, u64); 2]; 2] = [[(0, 0, 0, 0); 2]; 2];
+        let check_udt_monotonicity = |driver: &Driver,
+                                      hw: &mut [[(u64, u64, u64, u64); 2]; 2]|
+         -> Result<()> {
+            for (ci, ch) in [&ch_ab, &ch_bd].into_iter().enumerate() {
+                for (si, node) in [ch.sender, ch.receiver].into_iter().enumerate() {
+                    if let Some(st) = driver.runtime.channel(node, &ch.channel) {
+                        let cn = st.get_current_commitment_numbers();
+                        let next_off = st.tlc_state.offered_tlcs.next_tlc_id;
+                        let next_rec = st.tlc_state.received_tlcs.next_tlc_id;
+                        let prev = hw[ci][si];
+                        if !(cn.local >= prev.0
+                            && cn.remote >= prev.1
+                            && next_off >= prev.2
+                            && next_rec >= prev.3)
+                        {
+                            driver
+                                .coverage
+                                .record_never_violation("never:monotonicity_regression");
+                            anyhow::bail!(
+                                "UDT monotonicity regression on {} node {}: prev={prev:?} now=({},{},{next_off},{next_rec})",
+                                ch.channel,
+                                NAMES[node],
+                                cn.local,
+                                cn.remote
+                            );
+                        }
+                        hw[ci][si] = (cn.local, cn.remote, next_off, next_rec);
+                    }
+                }
+            }
+            Ok(())
+        };
+        check_udt_monotonicity(self, &mut udt_hw)?;
 
         // 1. Forward multi-hop UDT payment A -> relay -> dst, crashing `relay` at ForwardFulfill!
         let fwd_amount: u128 = 10_000;
@@ -134,6 +251,7 @@ impl Driver {
         })?;
         self.wait_udt_channels_drained(&[&ch_ab, &ch_bd])?;
         self.wait_payment_actor(a)?;
+        check_udt_monotonicity(self, &mut udt_hw)?;
         let expected_fwd_fee = (fwd_amount * UDT_RELAY_FEE_PPM).div_ceil(1_000_000);
         let expected_fwd_debit = (fwd_amount + expected_fwd_fee) as i128;
         let actual_fwd_debit = self.udt_channel_delta(&ch_ab, net_ab)?;
@@ -173,6 +291,7 @@ impl Driver {
         })?;
         self.wait_udt_channels_drained(&[&ch_ab, &ch_bd])?;
         self.wait_payment_actor(dst)?;
+        check_udt_monotonicity(self, &mut udt_hw)?;
         // ch_ab was opened with fee = 0 ppm in both directions, so reverse relay fee is exactly 0.
         let expected_rev_debit = -(rev_amount as i128);
         let actual_rev_debit = self.udt_channel_delta(&ch_bd, net_bd)?;
@@ -218,6 +337,7 @@ impl Driver {
         })?;
         self.wait_udt_channels_drained(&[&ch_ab, &ch_bd])?;
         self.wait_payment_actor(a)?;
+        check_udt_monotonicity(self, &mut udt_hw)?;
         cancelled += 1;
         self.coverage.hit("udt_payments");
 
@@ -302,7 +422,7 @@ impl Driver {
         })
     }
 
-    fn open_udt_channel(
+    pub(super) fn open_udt_channel(
         &mut self,
         a: usize,
         b: usize,

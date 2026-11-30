@@ -1,6 +1,7 @@
 //! In-memory CKB watchtower chain backend and settlement clock driver for Fiber DST.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use ckb_jsonrpc_types::{
@@ -42,13 +43,19 @@ const FEE_CELL_CAPACITY: u64 = 10_000 * 100_000_000;
 #[derive(Debug, Default)]
 pub(crate) struct SimulatedChainClock {
     settlement_epoch_ms: OnceLock<u64>,
+    max_chain_ms: AtomicU64,
     watchtower_headers: RwLock<HashMap<H256, u64>>,
 }
 
 impl SimulatedChainClock {
+    fn monotonic_chain_ms(&self) -> u64 {
+        let raw = crate::scenario::unskewed_virtual_time_ms();
+        self.max_chain_ms.fetch_max(raw, Ordering::Relaxed).max(raw)
+    }
+
     pub(crate) fn activate(&self) {
         self.settlement_epoch_ms
-            .get_or_init(fnn::now_timestamp_as_millis_u64);
+            .get_or_init(|| self.monotonic_chain_ms());
     }
 
     fn header(&self, number: u64) -> ChainHeader {
@@ -77,7 +84,7 @@ impl SimulatedChainClock {
     }
 
     fn tip(&self) -> ChainHeader {
-        let elapsed = fnn::now_timestamp_as_millis_u64().saturating_sub(
+        let elapsed = self.monotonic_chain_ms().saturating_sub(
             *self
                 .settlement_epoch_ms
                 .get()
@@ -554,11 +561,22 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
         after: Option<JsonBytes>,
     ) -> Result<Pagination<Tx>, RpcError> {
         self.before("get_transactions").await?;
+        let mut effective_limit = limit.value();
+        if after.is_some() {
+            self.before("get_transactions_next_page").await?;
+        } else if self
+            .access
+            .has_targeted_fault(ChainEndpoint::Watchtower, "get_transactions_next_page")
+        {
+            // Force a multi-page cursor so WatchtowerActor genuinely enters its second-page
+            // pagination loop and hits the targeted mid-pagination RPC fault (a1550c68).
+            effective_limit = 1;
+        }
         Ok(simulated_transactions(
             &self.state.read().unwrap(),
             &key,
             order,
-            limit.value(),
+            effective_limit,
             after,
         ))
     }

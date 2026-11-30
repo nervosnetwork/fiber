@@ -1,4 +1,5 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -19,6 +20,7 @@ mod faults;
 mod funding;
 mod fuzz;
 mod hardening;
+mod historical;
 mod liveness;
 mod lsp;
 mod onchain;
@@ -31,8 +33,28 @@ mod udt;
 const PHASE_TICKS: usize = 6_000;
 
 thread_local! {
-    static CLOCK_OFFSET_MS: Cell<u64> = const { Cell::new(0) };
+    static CLOCK_OFFSET_MS: Cell<i64> = const { Cell::new(0) };
     static DRIVER_ELAPSED_MS: Cell<u64> = const { Cell::new(0) };
+    static RUNTIME_NODE_MAP: RefCell<HashMap<tokio::runtime::Id, usize>> = RefCell::new(HashMap::new());
+    static NODE_CLOCK_SKEW_MS: RefCell<BTreeMap<usize, i64>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Associate the active Turmoil host Tokio runtime with node `index` so per-node clock skew applies
+/// automatically to all `fnn::now_timestamp_as_millis_u64()` / `system_time_now()` calls on that node.
+pub(crate) fn register_host_runtime(node: usize) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        RUNTIME_NODE_MAP.with_borrow_mut(|map| {
+            map.insert(handle.id(), node);
+        });
+    }
+}
+
+/// Global unskewed virtual Unix clock in milliseconds (unaffected by per-node clock skew).
+pub(crate) fn unskewed_virtual_time_ms() -> u64 {
+    let base_ms = turmoil::since_epoch()
+        .map(|time| time.as_millis() as u64)
+        .unwrap_or_else(|| EPOCH.as_millis() as u64 + DRIVER_ELAPSED_MS.get());
+    base_ms.saturating_add_signed(CLOCK_OFFSET_MS.get())
 }
 const FUNDING_AMOUNT: u128 = 100_000 * 100_000_000;
 
@@ -150,6 +172,8 @@ pub enum Scenario {
     /// Exercise core subsystems (StoreActor backup/restore/zero-cache, GossipPolicyState/cursors,
     /// CCH state-machine persistence, and CKB mempool/reorg/-1111/pagination) under determinism.
     SubsystemSuite,
+    /// Exercise Track B P0 historical security & funds-at-risk regression probes on real actors.
+    HistoricalP0Regressions,
 }
 
 /// Exercise real Fiber actors and return the logical trace for cross-process replay.
@@ -163,6 +187,7 @@ pub fn run(scenario: Scenario, seed: u64) -> Result<Vec<String>> {
 pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::RunOutput> {
     let trace = Trace::default();
     let coverage = crate::oracle::CoverageTracker::default();
+    coverage.register_default_never_gates();
     let state_digest_cell = std::cell::RefCell::new(String::new());
     let disk_fault_hit_cell = std::cell::Cell::new(false);
     let result: Result<()> = crate::oracle::with_error_oracle(|error_oracle| {
@@ -173,8 +198,14 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     fn drop(&mut self) {
                         CLOCK_OFFSET_MS.set(0);
                         DRIVER_ELAPSED_MS.set(0);
+                        RUNTIME_NODE_MAP.with_borrow_mut(HashMap::clear);
+                        NODE_CLOCK_SKEW_MS.with_borrow_mut(BTreeMap::clear);
                     }
                 }
+                CLOCK_OFFSET_MS.set(0);
+                DRIVER_ELAPSED_MS.set(0);
+                RUNTIME_NODE_MAP.with_borrow_mut(HashMap::clear);
+                NODE_CLOCK_SKEW_MS.with_borrow_mut(BTreeMap::clear);
                 let _clock = ResetClock;
                 let directory = tempfile::tempdir()?;
                 let topology = if let Scenario::Random {
@@ -192,6 +223,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                 let edges: &[(usize, usize)] = match scenario {
                     Scenario::Multihop
                     | Scenario::UdtMultihop
+                    | Scenario::HistoricalP0Regressions
                     | Scenario::LivenessHangAndAutoForceClose
                     | Scenario::PeerProtocolDosAndFlood
                     | Scenario::ProtocolStateMachineFuzz => &[(0, 1), (1, 2)],
@@ -234,6 +266,8 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     || matches!(
                         scenario,
                         Scenario::ForceCloseAdversarial
+                            | Scenario::UdtMultihop
+                            | Scenario::HistoricalP0Regressions
                             | Scenario::LivenessHangAndAutoForceClose
                             | Scenario::PeerProtocolDosAndFlood
                             | Scenario::AdversarialExhaustionAndRaces
@@ -331,6 +365,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         lsp,
                     },
                 )?;
+                error_oracle.register_secrets(&runtime.secrets);
                 let mut driver = Driver {
                     runtime,
                     chaos: None,
@@ -398,6 +433,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     Scenario::ProtocolStateMachineFuzz => driver.protocol_state_machine_fuzz(seed),
                     Scenario::HardeningProbe(probe) => driver.run_hardening_probe(probe),
                     Scenario::SubsystemSuite => driver.subsystem_suite(seed),
+                    Scenario::HistoricalP0Regressions => driver.historical_p0_regressions(),
                     Scenario::CrashBeforeAck | Scenario::TwoNodeFaults => {
                         let channel = driver.open_channel()?;
                         match scenario {
@@ -411,18 +447,44 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                 };
                 scenario_result?;
                 driver.drain_external_watchtowers()?;
-                crate::oracle::StorageIntegrityOracle::audit(&driver.runtime)?;
-                crate::oracle::WatchtowerWatchSetOracle::audit(&driver.runtime)?;
-                if !matches!(scenario, Scenario::ProtocolStateMachineFuzz) {
-                    crate::oracle::OnionErrorOracle::audit(&driver.runtime)?;
+                if !matches!(
+                    scenario,
+                    Scenario::ProtocolStateMachineFuzz | Scenario::HardeningProbe(_)
+                ) {
+                    crate::oracle::LivenessOracle::audit_universal(&driver.runtime)?;
                 }
+                if let Err(err) = crate::oracle::StorageIntegrityOracle::audit(&driver.runtime) {
+                    driver
+                        .coverage
+                        .record_never_violation("never:storage_integrity_violation");
+                    return Err(err);
+                }
+                if let Err(err) = crate::oracle::WatchtowerWatchSetOracle::audit(&driver.runtime) {
+                    driver
+                        .coverage
+                        .record_never_violation("never:watchtower_watch_set_missing");
+                    return Err(err);
+                }
+                if !matches!(scenario, Scenario::ProtocolStateMachineFuzz) {
+                    if let Err(err) = crate::oracle::OnionErrorOracle::audit(&driver.runtime) {
+                        driver
+                            .coverage
+                            .record_never_violation("never:onion_error_violation");
+                        return Err(err);
+                    }
+                }
+                error_oracle.audit_secret_hygiene(
+                    &driver.runtime,
+                    &trace.borrow(),
+                    &driver.coverage,
+                )?;
                 disk_fault_hit_cell.set(
                     driver
                         .runtime
                         .disks
                         .iter()
                         .chain(driver.runtime.watchtower_disks.iter())
-                        .any(|disk| disk.total_fault_hits() > 0),
+                        .any(|disk| disk.fatal_fault_hits() > 0),
                 );
                 *state_digest_cell.borrow_mut() =
                     crate::oracle::compute_state_digest(&driver.runtime);
@@ -430,7 +492,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
             })
         });
         run_result?;
-        error_oracle.check(disk_fault_hit_cell.get())?;
+        error_oracle.check(disk_fault_hit_cell.get(), &coverage)?;
         Ok(())
     });
     result.with_context(|| trace.borrow().join("\n"))?;
@@ -452,10 +514,13 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
 }
 
 fn virtual_time() -> Option<u64> {
-    let base_ms = turmoil::since_epoch()
-        .map(|time| time.as_millis() as u64)
-        .unwrap_or_else(|| EPOCH.as_millis() as u64 + DRIVER_ELAPSED_MS.get());
-    Some(base_ms + CLOCK_OFFSET_MS.get())
+    let base_ms = unskewed_virtual_time_ms();
+    let skew_ms = tokio::runtime::Handle::try_current()
+        .ok()
+        .and_then(|handle| RUNTIME_NODE_MAP.with_borrow(|map| map.get(&handle.id()).copied()))
+        .and_then(|node| NODE_CLOCK_SKEW_MS.with_borrow(|skews| skews.get(&node).copied()))
+        .unwrap_or(0);
+    Some(base_ms.saturating_add_signed(skew_ms))
 }
 
 struct Driver {
@@ -466,7 +531,31 @@ struct Driver {
 
 impl Driver {
     fn clock_ms(&self) -> u64 {
-        (EPOCH + self.runtime.elapsed()).as_millis() as u64 + CLOCK_OFFSET_MS.get()
+        (EPOCH + self.runtime.elapsed())
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+            .saturating_add_signed(CLOCK_OFFSET_MS.get())
+    }
+
+    #[allow(dead_code)]
+    fn set_node_clock_skew(&self, node: usize, skew_ms: i64) {
+        NODE_CLOCK_SKEW_MS.with_borrow_mut(|skews| {
+            if skew_ms == 0 {
+                skews.remove(&node);
+            } else {
+                skews.insert(node, skew_ms);
+            }
+        });
+        self.runtime.note(format_args!(
+            "set node {} clock skew={skew_ms}ms",
+            crate::host::NAMES[node]
+        ));
+    }
+
+    #[allow(dead_code)]
+    fn clear_node_clock_skews(&self) {
+        NODE_CLOCK_SKEW_MS.with_borrow_mut(BTreeMap::clear);
     }
 
     fn drain_external_watchtowers(&mut self) -> Result<()> {
@@ -502,7 +591,11 @@ impl Driver {
         let delta = deadline
             .saturating_add(1_000)
             .saturating_sub(self.clock_ms());
-        CLOCK_OFFSET_MS.set(CLOCK_OFFSET_MS.get() + delta);
+        CLOCK_OFFSET_MS.set(
+            CLOCK_OFFSET_MS
+                .get()
+                .saturating_add(i64::try_from(delta).unwrap_or(i64::MAX)),
+        );
         self.runtime.note(format_args!(
             "advance virtual Unix clock by {delta}ms for on-chain TLC expiry={deadline}"
         ));
@@ -510,7 +603,11 @@ impl Driver {
 
     #[allow(dead_code)]
     fn advance_clock_by(&self, delta_ms: u64) {
-        CLOCK_OFFSET_MS.set(CLOCK_OFFSET_MS.get().saturating_add(delta_ms));
+        CLOCK_OFFSET_MS.set(
+            CLOCK_OFFSET_MS
+                .get()
+                .saturating_add(i64::try_from(delta_ms).unwrap_or(i64::MAX)),
+        );
         self.runtime.note(format_args!(
             "advance virtual Unix clock by {delta_ms}ms (now={})",
             self.clock_ms()
@@ -519,11 +616,10 @@ impl Driver {
 
     #[allow(dead_code)]
     fn step_clock_backward_by(&self, delta_ms: u64) {
-        let cur = CLOCK_OFFSET_MS.get();
-        let applied = delta_ms.min(cur);
-        CLOCK_OFFSET_MS.set(cur - applied);
+        let delta = i64::try_from(delta_ms).unwrap_or(i64::MAX);
+        CLOCK_OFFSET_MS.set(CLOCK_OFFSET_MS.get().saturating_sub(delta));
         self.runtime.note(format_args!(
-            "step virtual Unix clock backward by {applied}ms (now={})",
+            "step virtual Unix clock backward by {delta_ms}ms (now={})",
             self.clock_ms()
         ));
     }

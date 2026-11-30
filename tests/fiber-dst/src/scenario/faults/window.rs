@@ -79,10 +79,33 @@ impl FaultWindow {
         self.active.is_some()
     }
 
+    pub(in crate::scenario) fn label(&self) -> &'static str {
+        match self.fault {
+            Fault::Crash(..) => "crash",
+            Fault::Partition { .. } => "partition",
+            Fault::Mailbox { .. } => "mailbox",
+            Fault::DelayPeerFrame { .. } => "delay-frame",
+            Fault::DropPeerFrame { .. } => "drop-frame",
+            Fault::Disconnect(..) => "disconnect",
+            Fault::Sqlite { .. } => "sqlite",
+            Fault::WatchtowerSqlite { .. } => "watchtower-sqlite",
+            Fault::TowerRpc { .. } => "tower-rpc",
+            Fault::Chain { .. } => "chain",
+            Fault::Tcp { .. } => "tcp",
+            Fault::Writer { .. } => "writer",
+            Fault::ProtocolPause { .. } => "pause",
+            Fault::BlackholePeer { .. } => "blackhole",
+            Fault::DuplicatePeerFrame { .. } => "duplicate-frame",
+            Fault::AdversarialDelayPeerFrame { .. } => "adv-delay-ooo",
+            Fault::FloodWire { .. } => "protocol-fuzz",
+        }
+    }
+
     pub(in crate::scenario) fn advance(
         &mut self,
         tick: usize,
         harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
     ) -> Result<()> {
         if tick == self.start {
             match self.fault {
@@ -104,10 +127,15 @@ impl FaultWindow {
                 )),
                 _ => {}
             }
+            coverage.arm(format!("window:{}", self.label()));
             self.active = Some(self.fault.inject(harness)?);
         }
         if tick == self.end {
             let active = self.active.take().context("fault window was never armed")?;
+            let hit = active.hit(harness);
+            if hit {
+                coverage.record_fired(format!("window:{}", self.label()), 1);
+            }
             if let Fault::Mailbox {
                 target: MailboxTarget::Network(node),
                 ..
@@ -120,10 +148,7 @@ impl FaultWindow {
                 ));
             }
             if matches!(self.fault, Fault::DelayPeerFrame { .. }) {
-                harness.note(format_args!(
-                    "swarm end delay-frame hit={}",
-                    active.hit(harness)
-                ));
+                harness.note(format_args!("swarm end delay-frame hit={hit}"));
             }
             active.heal(harness);
             if let Fault::Partition { from, to, .. } = self.fault {
