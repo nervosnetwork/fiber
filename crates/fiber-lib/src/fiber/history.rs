@@ -630,15 +630,11 @@ where
     // with time passing, cannot_send return amount increasing, until it reach capacity
     // implies a channel marked with failed status will increasing it's probability gradually
     pub(crate) fn cannot_send(&self, fail_amount: u128, time: u64, capacity: u128) -> u128 {
-        let mut fail_amount = fail_amount;
-
-        if fail_amount > capacity {
-            fail_amount = capacity;
-        }
-
+        let fail_amount = fail_amount.min(capacity);
         let factor = self.time_factor(time);
-        let fail_amount = fail_amount.max(1);
-        (fail_amount.saturating_mul((1.0 / factor) as u128)).min(capacity)
+        let delta = capacity.saturating_sub(fail_amount);
+        let relaxed = ((delta as f64) * (1.0 - factor)) as u128;
+        fail_amount.saturating_add(relaxed).min(capacity)
     }
 
     // Get the probability of a payment success through a direct channel,
