@@ -1573,6 +1573,74 @@ fn test_store_watchtower_preimage_gc_isolated_between_tenants() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_store_watchtower_timeout_preserves_other_tenant_preregistered_preimage() {
+    let path = TempDir::new("test-watchtower-preimage-gc-preregistered-tenant");
+    let store = open_store(path).expect("created store failed");
+    let node_id_a = NodeId::from_bytes(PeerId::random().into_bytes());
+    let node_id_b = NodeId::from_bytes(PeerId::random().into_bytes());
+    let channel_id = gen_rand_sha256_hash();
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash = HashAlgorithm::CkbHash.hash(preimage).into();
+
+    // A's watched channel has this TLC. B has registered the same hash's preimage
+    // before sharing its invoice, but has not received any TLC for it yet.
+    assert!(store.insert_watch_channel(
+        node_id_a.clone(),
+        channel_id,
+        None,
+        WatchChannelKeys {
+            local_settlement: SettlementKey::local(Privkey::from(&[1; 32])),
+            remote_settlement: Privkey::from(&[2; 32]).pubkey(),
+            local_funding: Privkey::from(&[3; 32]).pubkey(),
+            remote_funding: Privkey::from(&[4; 32]).pubkey(),
+        },
+        SettlementData {
+            local_amount: 100,
+            remote_amount: 200,
+            tlcs: vec![SettlementTlc {
+                tlc_id: TLCId::Offered(0),
+                hash_algorithm: HashAlgorithm::CkbHash,
+                payment_amount: 42,
+                payment_hash,
+                expiry: now_timestamp_as_millis_u64() + 60_000,
+                local_key: Some(Privkey::from(&[5; 32])),
+                local_key_pubkey: None,
+                local_key_commitment_number: None,
+                remote_key: Privkey::from(&[6; 32]).pubkey(),
+            }],
+        },
+        fiber_types::ChannelFeatures::V2,
+    ));
+    store.insert_watch_preimage(node_id_a.clone(), payment_hash, preimage);
+    store.insert_watch_preimage(node_id_b.clone(), payment_hash, preimage);
+    assert_eq!(
+        store.get_watch_preimage(&node_id_b, &payment_hash),
+        Some(preimage)
+    );
+
+    store.insert_onchain_tlc_settlement(
+        &node_id_a,
+        &channel_id,
+        TLCId::Offered(0),
+        OnChainTlcSettlement {
+            payment_hash,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            preimage: None,
+            tx_hash: gen_rand_sha256_hash(),
+            tlc_index: 0,
+        },
+    );
+
+    assert_eq!(store.get_watch_preimage(&node_id_a, &payment_hash), None);
+    assert_eq!(
+        store.get_watch_preimage(&node_id_b, &payment_hash),
+        Some(preimage),
+        "A's timeout must not remove B's pre-registered preimage"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 fn test_store_watchtower_preimage_gc_ignores_ambiguous_legacy_settlement() {
