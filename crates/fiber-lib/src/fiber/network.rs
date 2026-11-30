@@ -10077,22 +10077,13 @@ where
                 let TLCId::Received(tlc_id) = tlc.tlc_id else {
                     continue;
                 };
-                // #1: Keep forwarded payments out of local invoice hold recovery.
+                // Fast path (pure in-memory): skip ordinary forwards and already-indexed hold rows
+                // before touching the store.
                 if tlc.forwarding_tlc.is_some()
                     || forwarded_upstream.contains(&(channel_id, tlc_id))
-                    || tlc.onion_packet.is_some()
                 {
                     continue;
                 }
-                if !matches!(
-                    self.store.get_invoice_status(&tlc.payment_hash),
-                    Some(CkbInvoiceStatus::Open | CkbInvoiceStatus::Received)
-                ) {
-                    continue;
-                }
-                let Some(invoice) = self.store.get_invoice(&tlc.payment_hash) else {
-                    continue;
-                };
                 let existing_rows = existing_holds.get(&tlc.payment_hash);
                 let already_indexed = existing_rows.is_some_and(|rows| {
                     rows.iter()
@@ -10101,6 +10092,28 @@ where
                 if already_indexed {
                     continue;
                 }
+                if !matches!(
+                    self.store.get_invoice_status(&tlc.payment_hash),
+                    Some(CkbInvoiceStatus::Open | CkbInvoiceStatus::Received)
+                ) {
+                    continue;
+                }
+                // #1: Only on an unindexed TLC matching a local Open/Received invoice, check
+                // trampoline and hosted-LSP ownership so forwarded TLCs never collide with local holds.
+                if self
+                    .store
+                    .has_trampoline_payment_for_tlc(tlc.payment_hash, channel_id, tlc_id)
+                    || self.store.has_active_hosted_delivery_for_tlc(
+                        tlc.payment_hash,
+                        channel_id,
+                        tlc_id,
+                    )
+                {
+                    continue;
+                }
+                let Some(invoice) = self.store.get_invoice(&tlc.payment_hash) else {
+                    continue;
+                };
                 // #3: For single-path invoices, preserve an already-selected durable winner.
                 if !invoice.allow_mpp()
                     && existing_rows.is_some_and(|rows| {
