@@ -393,6 +393,23 @@ fn hosted_tenant_activity_ignores_applied_removed_tlcs_and_settled_closed_channe
     // 6. Cooperatively closed channel is idle.
     channel.state = ChannelState::Closed(CloseFlags::COOPERATIVE);
     assert_eq!(count_active_hosted_tlcs(&channel), 0);
+
+    // 7. Retained confirmed/applied removal with undelivered `session.remove_effects` keeps the
+    //    hosted tenant active until result delivery finishes.
+    channel.state = ChannelState::ChannelReady;
+    channel.tlc_state.received_tlcs.tlcs.clear();
+    let pending_delivery_tlc = make_tlc(5, Some(1), AppliedFlags::REMOVE);
+    channel
+        .tlc_state
+        .received_tlcs
+        .tlcs
+        .push(pending_delivery_tlc.clone());
+    assert_eq!(count_active_hosted_tlcs(&channel), 0);
+    channel
+        .session
+        .remove_effects
+        .push((pending_delivery_tlc, None));
+    assert_eq!(count_active_hosted_tlcs(&channel), 1);
 }
 
 #[test]
@@ -595,6 +612,19 @@ fn onchain_upstream_relay_already_handled_accepts_closed_upstream_channel() {
     );
     assert!(onchain_upstream_relay_already_handled(
         &upstream, 1, &reason,
+    ));
+
+    // A force-closed upstream channel awaiting on-chain settlement must NOT discard a
+    // fulfillment relay until the upstream claim settles or settlement finishes.
+    let fulfill = RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+        payment_preimage: Hash256::from([0xAA; 32]),
+    });
+    assert!(!onchain_upstream_relay_already_handled(
+        &upstream, 1, &fulfill,
+    ));
+    upstream.state = ChannelState::Closed(CloseFlags::UNCOOPERATIVE_LOCAL);
+    assert!(onchain_upstream_relay_already_handled(
+        &upstream, 1, &fulfill,
     ));
 }
 

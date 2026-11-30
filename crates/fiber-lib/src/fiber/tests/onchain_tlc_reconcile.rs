@@ -5265,9 +5265,10 @@ async fn test_actorless_reconciliation_delivers_excluded_fulfilled_tlc_upstream(
 
 #[tokio::test]
 async fn test_excluded_peer_fail_preserves_invoice_cancelled_without_retrying() {
+    use fiber_types::{AttemptStatus, PaymentHopData, PaymentSession, PaymentStatus};
+
     use crate::fiber::graph::NetworkGraphStateStore;
     use crate::fiber::payment::SendPaymentDataBuilder;
-    use fiber_types::{AttemptStatus, PaymentHopData, PaymentSession, PaymentStatus};
 
     let mut node = NetworkNode::new().await;
     let channel_id = gen_rand_sha256_hash();

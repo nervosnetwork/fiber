@@ -4396,3 +4396,34 @@ async fn allows_inflight_inbound_tlc_after_cancellation_without_allowing_fulfill
     let (content, context) = f2.request(false, 1, diff).await;
     f2.assert_rejected(content, context, "replay").await;
 }
+
+#[tokio::test]
+async fn refundable_pending_outbound_tlcs_rejects_oversized_snapshot_before_scanning() {
+    let f = Fixture::new(false).await;
+    f.sign(true, 0, f.opening()).await;
+    f.signer.authorize_payment(f.terms(false)).await.unwrap();
+    let pending = SettlementData {
+        local_amount: 350,
+        remote_amount: 600,
+        tlcs: vec![f.tlc(false, true)],
+    };
+    f.sign(true, 1, pending).await;
+
+    let (content, mut context) = f.request(true, 2, f.opening()).await;
+    context.settlement.data.tlcs = vec![f.tlc(true, true); fiber_types::MAX_WITNESS_TLC_COUNT + 1];
+    let before = f.store.snapshot().unwrap();
+    let err = f
+        .signer
+        .prepare_commitment_allowing_outbound_refunds(content, context, 100)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("too many TLCs"),
+        "expected oversized snapshot rejection, got: {err}"
+    );
+    assert_eq!(
+        f.store.snapshot().unwrap(),
+        before,
+        "oversized snapshot rejection must not mutate persisted state"
+    );
+}

@@ -317,20 +317,22 @@ impl CommitmentState {
         snapshot: &OwnedSettlementBinding,
         for_remote: bool,
     ) -> Vec<Hash256> {
-        if snapshot.for_remote != Some(for_remote) {
+        if snapshot.for_remote != Some(for_remote)
+            || snapshot.data.tlcs.len() > fiber_types::MAX_WITNESS_TLC_COUNT
+        {
             return Vec::new();
         }
         let index = usize::from(for_remote);
         let Some(previous) = self.lanes[index].as_ref() else {
             return Vec::new();
         };
-        let new_tlcs: Vec<(u64, bool, u128)> = snapshot
+        let new_tlc_ids: std::collections::BTreeSet<(u64, bool)> = snapshot
             .data
             .tlcs
             .iter()
             .map(|tlc| {
                 let inbound = tlc.tlc_id.is_received() == for_remote;
-                (u64::from(tlc.tlc_id), inbound, tlc.payment_amount)
+                (u64::from(tlc.tlc_id), inbound)
             })
             .collect();
         let mut local = previous.local_amount;
@@ -338,10 +340,7 @@ impl CommitmentState {
         let mut pending_refunds = Vec::new();
 
         for old in &previous.tlcs {
-            if new_tlcs
-                .iter()
-                .any(|&(id, inbound, _)| id == old.id && inbound == old.inbound)
-            {
+            if new_tlc_ids.contains(&(old.id, old.inbound)) {
                 continue;
             }
             let Some(payment) = self
@@ -409,12 +408,16 @@ impl CommitmentState {
         if pending_refunds.is_empty() {
             return Vec::new();
         }
-        for &(id, inbound, amount) in &new_tlcs {
-            if previous
-                .tlcs
-                .iter()
-                .any(|old| old.id == id && old.inbound == inbound)
-            {
+        let previous_tlc_ids: std::collections::BTreeSet<(u64, bool)> = previous
+            .tlcs
+            .iter()
+            .map(|old| (old.id, old.inbound))
+            .collect();
+        for tlc in &snapshot.data.tlcs {
+            let id = u64::from(tlc.tlc_id);
+            let inbound = tlc.tlc_id.is_received() == for_remote;
+            let amount = tlc.payment_amount;
+            if previous_tlc_ids.contains(&(id, inbound)) {
                 continue;
             }
             if inbound {
