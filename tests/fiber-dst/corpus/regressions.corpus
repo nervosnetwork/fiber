@@ -23,14 +23,26 @@ random 601219 --payments 16 --phases 3 --chaos --no-lsp # excluded unapplied Rem
 random 710001 --payments 8 --phases 2 --chaos --no-lsp # payment success persisted before channel removal outbox acknowledgement
 random 710002 --payments 8 --phases 2 --chaos --no-lsp # channel fulfillment persisted before payment actor notification
 random 710009 --payments 8 --phases 2 --chaos --no-lsp # attempt preimage persisted before aggregate payment session success
+random 320009 --payments 24 --phases 3 --chaos --no-lsp # MPP sole attempt retry exhaustion must fail session instead of stalling in Created
 
 # Targeted Wave 1-4 Adversarial, Security, Dual-Write, and Subsystem Regressions
+fixture swarm 510069 # PaymentHistory::cannot_send zero fail_amount must relax exponentially instead of blackholing route for hours
 fixture faults 42 # WriteIo/TornWrite/DiskFull/SyncIo/Locked/Busy + WAL power-loss + MidFrameEof + chunked TCP + idle keepalive
 fixture multihop 42 # ForwardFulfill + ForwardRemoveFail + ClosingSignedPersisted dual-write crash recovery
 fixture lsp-offline-delivery 42 # LspInvoiceRegistered + LspDispatching + LspSettlingUpstream + offline buffering/expiry
 fixture lsp-signer-faults 42 # CrashBetweenStoreAndSessionFile + concurrent duplicate sigs + watchtower sig drop/replay
 fixture lsp-rpc-buffer-dos 42 # Biscuit TTL expiry + auth bypass matrix + delivery/watchtower quotas + clock skew + NTP backward step
 fixture hardening-offer-collision-watchtower 42 # OpenChannelV2 offer collision must not prune watchtower state
+fixture hardening-upstream-force-close-preimage-relay 42 # PR #1798: force-closed upstream channel awaiting settlement still receives preimage relay
+fixture hardening-coop-close-reorg-preserves-watch 42 # PR #1798: cooperative close confirmation goes through tracer and survives reorg
+fixture hardening-mpp-split-write-hold-recovery 42 # PR #1798: restart rebuilds missing hold index rows after split-write crash
+fixture hardening-independent-commit-shutdown-deadlines 42 # PR #1798: commit-ack and shutdown peer-response deadlines tracked independently
+fixture hardening-external-signer-resign-deadline 42 # PR #1798: external-signer reconnect resign preserves accrued peer-response wait
+fixture hardening-hosted-tenant-pending-delivery-eviction 42 # PR #1798: hosted tenant with pending TLC delivery is not evicted after close
+fixture hardening-orphan-hold-row-cleaned-restart 42 # PR #1798: stale orphan payment_hold_tlc rows cleaned on restart
+fixture hardening-single-close-notification 42 # PR #1798: ChannelClosed notification published at most once per (channel_id, tx_hash)
+fixture hardening-expired-offer-direct-accept 42 # PR #1798: AcceptChannel prunes expired to_be_accepted_channels before accepting
+fixture hardening-sdk-oversized-snapshot-refund 42 # PR #1798: SDK rejects oversized snapshot (> MAX_WITNESS_TLC_COUNT) before refund scan
 fixture udt-multihop 42 # Multi-hop UDT + real RISC-V SimpleUDT force-close watchtower settlement & token conservation
 fixture historical-p0 42 # 7 Track B P0 regressions (expiring TLC claim, omitted LocalAnnounced, underfunded TxUpdate, same-hash isolation + MPP HoldTlcSettledBeforeRelay crash, trampoline mismatch + upstream force-close, AnnouncementSignatures no-replay + 5-channel reestablish, mid-pagination watchtower timeout + WatchtowerTxSent crash)
 fixture subsystem-suite 42 # StoreActor backup/restore/zero-cache + GossipPolicyState/cursors + CCH state machine + CKB mempool/reorg/-1111

@@ -1431,6 +1431,15 @@ fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
                 session.payment_hash()
             );
         }
+        if session.status == PaymentStatus::Created {
+            let attempts = store.get_attempts(session.session_key());
+            ensure!(
+                attempts.is_empty() || !attempts.iter().all(|a| a.is_failed()),
+                "ConsistencyOracle: {label} zombie Created payment {} has {} attempt(s) all in Failed status",
+                session.payment_hash(),
+                attempts.len()
+            );
+        }
     }
     simulation::verify_payment_hash_index(store)
         .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} payment-hash index: {err}"))?;
