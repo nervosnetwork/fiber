@@ -1062,9 +1062,11 @@ impl Driver {
             if s.runtime.elapsed().as_millis().is_multiple_of(50) {
                 s.scan_onchain([closer, peer])?;
             }
-            let done = [closer, peer]
-                .into_iter()
-                .all(|n| s.runtime.channel(n, &ch).is_some_and(|st| st.is_closed()));
+            let done = [closer, peer].into_iter().all(|n| {
+                s.runtime
+                    .channel(n, &ch)
+                    .is_some_and(|st| matches!(st.state, fnn::fiber_types::ChannelState::Closed(_)))
+            });
             Ok(done.then_some(()))
         })?;
         self.coverage.hit("chaos_coop_close_reorg");
