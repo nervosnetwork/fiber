@@ -482,18 +482,6 @@ impl Driver {
             endpoints,
             Hash256::from(faults.random::<[u8; 32]>()),
         )?;
-        if continuous {
-            let mut post_rng = StdRng::seed_from_u64(seed ^ 0x0072_6576_6965_7731);
-            let mut excluded = vec![edge.channel];
-            self.run_random_manual_hold_and_relay_collision(&edges, &excluded, &mut post_rng)?;
-            self.run_random_abandon_channel_restart(topology.nodes, &mut post_rng)?;
-            if let Some(coop_ch) =
-                self.run_random_coop_close_reorg(&edges, &excluded, &mut post_rng)?
-            {
-                excluded.push(coop_ch);
-            }
-            self.run_random_double_adjacent_force_close(&edges, &excluded, &mut post_rng)?;
-        }
         if let Some(lsp_state) = &random_lsp {
             if continuous {
                 let settled_onchain =
@@ -507,6 +495,18 @@ impl Driver {
             }
             let public_nodes: Vec<usize> = (0..topology.nodes).collect();
             self.verify_lsp_indexes(&public_nodes, &lsp_state.tenant_ids)?;
+        }
+        if continuous {
+            let mut post_rng = StdRng::seed_from_u64(seed ^ 0x0072_6576_6965_7731);
+            let mut excluded = vec![edge.channel];
+            self.run_random_manual_hold_and_relay_collision(&edges, &excluded, &mut post_rng)?;
+            self.run_random_abandon_channel_restart(topology.nodes, &mut post_rng)?;
+            if let Some(coop_ch) =
+                self.run_random_coop_close_reorg(&edges, &excluded, &mut post_rng)?
+            {
+                excluded.push(coop_ch);
+            }
+            self.run_random_double_adjacent_force_close(&edges, &excluded, &mut post_rng)?;
         }
         ensure!(reconciled == payments);
         if let Some(lsp_summary) = lsp_summary {
@@ -1002,21 +1002,16 @@ impl Driver {
             )?;
             ensure!(sent == payment_hash);
             let committed = self.until("random manual-hold payee commits TLC", |s| {
+                use fnn::invoice::InvoiceStore;
                 if s.runtime
                     .payment_status(payer, payment_hash)
                     .is_some_and(|st| st == fnn::fiber::PaymentStatus::Failed)
                 {
                     return Ok(Some(false));
                 }
-                let has_tlc = s.runtime.channel(payee, &ch).is_some_and(|st| {
-                    st.tlc_state
-                        .received_tlcs
-                        .tlcs
-                        .iter()
-                        .any(|t| t.payment_hash == payment_hash)
-                        && !st.tlc_state.waiting_ack
-                });
-                Ok(has_tlc.then_some(true))
+                Ok((s.runtime.store(payee)?.get_invoice_status(&payment_hash)
+                    == Some(fnn::invoice::CkbInvoiceStatus::Received))
+                .then_some(true))
             })?;
             if committed {
                 self.runtime.crash(payee);
@@ -1233,7 +1228,9 @@ impl Driver {
                 .get_all_channel_states()
                 .into_iter()
                 .any(|st| {
-                    matches!(st.state, fnn::fiber::ChannelState::ChannelReady) && st.reestablishing
+                    matches!(st.state, fnn::fiber::ChannelState::ChannelReady)
+                        && st.reestablishing
+                        && s.runtime.peers.contains(&st.remote_pubkey)
                 });
             Ok((!stuck).then_some(()))
         })?;

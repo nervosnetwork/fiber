@@ -2374,9 +2374,15 @@ impl Driver {
                     .iter()
                     .all(|&(payer, wallet, hash, expect_failed)| {
                         if expect_failed {
-                            let payer_failed = payer.is_some_and(|p| {
-                                s.runtime.payment_status(p, hash) == Some(PaymentStatus::Failed)
-                            });
+                            let payer_failed = match payer {
+                                Some(p) => {
+                                    s.runtime.payment_status(p, hash) == Some(PaymentStatus::Failed)
+                                }
+                                None => {
+                                    s.wallet_payment_status_from_store(&tenant_ids[0], hash)
+                                        == Some(PaymentStatus::Failed)
+                                }
+                            };
                             let delivery_failed = s.lsp_delivery_now(hash).is_none_or(|d| {
                                 matches!(d.status, LspPaymentDeliveryStatus::Failed { .. })
                             });
