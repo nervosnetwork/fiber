@@ -505,6 +505,20 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         .record_never_violation("never:duplicate_channel_closed_event");
                     return Err(err);
                 }
+                if let Err(err) = crate::oracle::OpeningRecordOracle::audit(&driver.runtime) {
+                    driver
+                        .coverage
+                        .record_never_violation("never:stale_opening_record");
+                    return Err(err);
+                }
+                if let Err(err) =
+                    crate::oracle::HoldDeadlinePreservationOracle::audit(&driver.runtime)
+                {
+                    driver
+                        .coverage
+                        .record_never_violation("never:hold_deadline_regression");
+                    return Err(err);
+                }
                 if !matches!(scenario, Scenario::ProtocolStateMachineFuzz) {
                     if let Err(err) = crate::oracle::OnionErrorOracle::audit(&driver.runtime) {
                         driver

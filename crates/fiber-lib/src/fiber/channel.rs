@@ -13191,6 +13191,17 @@ where
         // Staging/signing is local; commit the accepted session before publishing its results.
         self.store.insert_channel_actor_state(state.clone());
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if state.tlc_state.received_tlcs.tlcs.iter().any(|tlc| {
+            matches!(tlc.status, TlcStatus::Inbound(InboundTlcStatus::Committed))
+                && !tlc.applied_flags.contains(AppliedFlags::ADD)
+        }) {
+            crate::simulation::after_inbound_committed_before_apply_add(
+                state.get_local_pubkey(),
+                state.id,
+            )
+            .await;
+        }
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
         if response.is_some() {
             if state.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
                 matches!(tlc.removed_reason, Some(RemoveTlcReason::RemoveTlcFail(_)))

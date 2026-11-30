@@ -509,6 +509,8 @@ impl CoverageTracker {
             "never:sdk_mutation_on_rejection",
             "never:duplicate_channel_closed_event",
             "never:orphan_hold_tlc_row",
+            "never:stale_opening_record",
+            "never:hold_deadline_regression",
         ] {
             self.register_never_gate(gate);
         }
@@ -1509,6 +1511,130 @@ impl ChannelCloseNotificationOracle {
                     "ChannelCloseNotificationOracle: node {} published duplicate NetworkServiceEvent::ChannelClosed for channel {channel_id} tx {tx_hash} (count={count})",
                     NAMES[node],
                 );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Global oracle verifying channel opening record durability & watchtower cleanup invariants:
+/// 1. A channel in `Closed(ABANDONED | FUNDING_ABORTED)` must not leave its opening record stuck
+///    in `WaitingForPeer`.
+/// 2. An expired inbound manual-accept opening record (`is_acceptor && WaitingForPeer`) must not
+///    linger in durable storage past its funding/accept deadline.
+/// 3. A failed/aborted/abandoned channel whose actor state was deleted must not leave a leaked
+///    watch entry consuming watchtower quota.
+pub(crate) struct OpeningRecordOracle;
+
+impl OpeningRecordOracle {
+    pub(crate) fn audit(harness: &Harness) -> Result<()> {
+        use fnn::fiber::channel::{ChannelActorStateStore, ChannelOpenRecordStore};
+        use fnn::fiber_types::{ChannelOpeningStatus, ChannelState, CloseFlags};
+        use fnn::watchtower::WatchtowerStore;
+
+        let now_ms = fnn::now_timestamp_as_millis_u64();
+        let expiry_ms = fnn::fiber::config::DEFAULT_FUNDING_TIMEOUT_SECONDS * 1_000;
+        let slots = harness.nodes.borrow();
+        for (node, slot) in slots.iter().enumerate().take(harness.peers.len()) {
+            if slot.storage_failed || harness.disks[node].fatal_hit().is_some() {
+                continue;
+            }
+            let Some(live) = slot.node.as_ref() else {
+                continue;
+            };
+            let wt_channels: BTreeSet<Hash256> = harness
+                .watchtowers
+                .as_ref()
+                .and_then(|towers| towers.get(node))
+                .and_then(|tower| tower.store.borrow().clone())
+                .map(|store| {
+                    store
+                        .get_watch_channels()
+                        .into_iter()
+                        .map(|item| item.channel_id)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            for record in live.store.get_channel_open_records() {
+                let actor_state = live.store.get_channel_actor_state(&record.channel_id);
+                if record.status == ChannelOpeningStatus::WaitingForPeer {
+                    if let Some(state) = actor_state.as_ref() {
+                        if let ChannelState::Closed(flags) = state.state {
+                            if flags.contains(CloseFlags::ABANDONED)
+                                || flags.contains(CloseFlags::FUNDING_ABORTED)
+                            {
+                                bail!(
+                                    "OpeningRecordOracle: node {} channel {} is Closed({flags:?}) yet opening record is stuck in WaitingForPeer",
+                                    NAMES[node],
+                                    record.channel_id
+                                );
+                            }
+                        }
+                    } else if record.is_acceptor
+                        && now_ms.saturating_sub(record.created_at) > expiry_ms
+                    {
+                        bail!(
+                            "OpeningRecordOracle: node {} expired inbound opening record {} lingered in WaitingForPeer (age={}ms > {}ms)",
+                            NAMES[node],
+                            record.channel_id,
+                            now_ms.saturating_sub(record.created_at),
+                            expiry_ms
+                        );
+                    }
+                }
+                if record.status == ChannelOpeningStatus::Failed
+                    && actor_state.is_none()
+                    && wt_channels.contains(&record.channel_id)
+                {
+                    bail!(
+                        "OpeningRecordOracle: node {} aborted/abandoned channel {} leaked watch in external watchtower store",
+                        NAMES[node],
+                        record.channel_id
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Global oracle verifying that surviving `payment_hold_tlc` rows preserve their original
+/// `hold_expire_at` across node crashes and restarts (instead of shrinking to a default timer).
+pub(crate) struct HoldDeadlinePreservationOracle;
+
+impl HoldDeadlinePreservationOracle {
+    pub(crate) fn audit(harness: &Harness) -> Result<()> {
+        use fnn::fiber::channel::ChannelActorStateStore;
+
+        let recorded = harness.recorded_hold_deadlines.borrow();
+        if recorded.is_empty() {
+            return Ok(());
+        }
+        let slots = harness.nodes.borrow();
+        for (node, slot) in slots.iter().enumerate().take(harness.peers.len()) {
+            if slot.storage_failed || harness.disks[node].fatal_hit().is_some() {
+                continue;
+            }
+            let Some(live) = slot.node.as_ref() else {
+                continue;
+            };
+            for (payment_hash, hold_tlcs) in live.store.get_node_hold_tlcs() {
+                for hold in hold_tlcs {
+                    let key = (node, payment_hash, hold.channel_id, hold.tlc_id);
+                    if let Some(&orig_deadline) = recorded.get(&key) {
+                        ensure!(
+                            hold.hold_expire_at == orig_deadline,
+                            "HoldDeadlinePreservationOracle: node {} hold TLC (payment={}, ch={}, tlc={}) deadline changed across restart: original={} current={}",
+                            NAMES[node],
+                            payment_hash,
+                            hold.channel_id,
+                            hold.tlc_id,
+                            orig_deadline,
+                            hold.hold_expire_at
+                        );
+                    }
+                }
             }
         }
         Ok(())

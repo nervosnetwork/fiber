@@ -485,6 +485,8 @@ impl Driver {
         if continuous {
             let mut post_rng = StdRng::seed_from_u64(seed ^ 0x0072_6576_6965_7731);
             let mut excluded = vec![edge.channel];
+            self.run_random_manual_hold_and_relay_collision(&edges, &excluded, &mut post_rng)?;
+            self.run_random_abandon_channel_restart(topology.nodes, &mut post_rng)?;
             if let Some(coop_ch) =
                 self.run_random_coop_close_reorg(&edges, &excluded, &mut post_rng)?
             {
@@ -943,6 +945,301 @@ fn select_payment_cut_target(
 }
 
 impl Driver {
+    /// Generalized manual-hold restart & same-hash relay collision probe for `random --chaos`:
+    /// 1. Sends a manual hold invoice (no preimage) over a random surviving channel, crashes and
+    ///    restarts the payee after commit, asserts `HoldDeadlinePreservationOracle` (#5), and
+    ///    settles via `SettleInvoice` (#4).
+    /// 2. Sends a 2-hop hold payment while the relay node ALSO holds an open local invoice with
+    ///    the EXACT SAME `payment_hash`, crashes and restarts the relay, and asserts the relay
+    ///    does NOT index the forwarded upstream TLC as a local invoice hold (#1).
+    fn run_random_manual_hold_and_relay_collision(
+        &mut self,
+        edges: &[Edge],
+        excluded: &[Hash256],
+        rng: &mut StdRng,
+    ) -> Result<()> {
+        let amount: u128 = 50_000;
+        let min_bal: u128 = 500_000;
+        let live: Vec<&Edge> = edges
+            .iter()
+            .filter(|edge| {
+                !excluded.contains(&edge.channel)
+                    && self
+                        .runtime
+                        .channel_online(edge.sender, edge.receiver, &edge.channel)
+            })
+            .collect();
+
+        // Part 1: Manual hold invoice -> payee crash/restart -> SettleInvoice (#4, #5)
+        let mut direct_candidates: Vec<(usize, usize, Hash256)> = Vec::new();
+        for e in &live {
+            for (u, v) in [(e.sender, e.receiver), (e.receiver, e.sender)] {
+                if self
+                    .runtime
+                    .channel(u, &e.channel)
+                    .is_some_and(|st| st.get_local_balance() >= min_bal)
+                {
+                    direct_candidates.push((u, v, e.channel));
+                }
+            }
+        }
+        if let Some(&(payer, payee, ch)) = direct_candidates.choose(rng) {
+            let preimage = Hash256::from(rng.random::<[u8; 32]>());
+            let payment_hash: Hash256 = fnn::fiber_types::HashAlgorithm::CkbHash
+                .hash(preimage)
+                .into();
+            let invoice = self.create_public_hold_invoice(payee, amount, payment_hash)?;
+            self.runtime.note(format_args!(
+                "random manual-hold-restart {}->{} ch={ch}",
+                NAMES[payer], NAMES[payee]
+            ));
+            let sent = self.pay(
+                payer,
+                fnn::fiber::payment::SendPaymentCommand {
+                    invoice: Some(invoice),
+                    ..Default::default()
+                },
+            )?;
+            ensure!(sent == payment_hash);
+            let committed = self.until("random manual-hold payee commits TLC", |s| {
+                if s.runtime
+                    .payment_status(payer, payment_hash)
+                    .is_some_and(|st| st == fnn::fiber::PaymentStatus::Failed)
+                {
+                    return Ok(Some(false));
+                }
+                let has_tlc = s.runtime.channel(payee, &ch).is_some_and(|st| {
+                    st.tlc_state
+                        .received_tlcs
+                        .tlcs
+                        .iter()
+                        .any(|t| t.payment_hash == payment_hash)
+                        && !st.tlc_state.waiting_ack
+                });
+                Ok(has_tlc.then_some(true))
+            })?;
+            if committed {
+                self.runtime.crash(payee);
+                self.step()?;
+                self.runtime.restart(payee);
+                self.until("random manual-hold payee online after restart", |s| {
+                    Ok(s.runtime.channel_online(payer, payee, &ch).then_some(()))
+                })?;
+                crate::oracle::HoldDeadlinePreservationOracle::audit(&self.runtime)?;
+                let mut settle_reply = self.runtime.request(payee, |reply| {
+                    fnn::fiber::FiberActorCommand::SettleInvoice(payment_hash, preimage, reply)
+                })?;
+                self.until("random manual-hold settle after restart", |_| {
+                    crate::scenario::receive(&mut settle_reply)?
+                        .transpose()
+                        .map_err(|e| anyhow::anyhow!("settle manual hold after restart: {e:?}"))
+                })?;
+                self.until("random manual-hold payment succeeds", |s| {
+                    Ok((s.runtime.payment_status(payer, payment_hash)
+                        == Some(fnn::fiber::PaymentStatus::Success))
+                    .then_some(()))
+                })?;
+                self.coverage.hit("chaos_manual_hold_restart_settle");
+            }
+        }
+
+        // Part 2: Same-hash open local invoice on relay + restart (#1)
+        let mut two_hop_candidates: Vec<(usize, usize, usize)> = Vec::new();
+        for (i, e1) in live.iter().enumerate() {
+            for (j, e2) in live.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                for (u1, v1) in [(e1.sender, e1.receiver), (e1.receiver, e1.sender)] {
+                    for (u2, v2) in [(e2.sender, e2.receiver), (e2.receiver, e2.sender)] {
+                        if v1 == u2
+                            && u1 != v2
+                            && !live.iter().any(|e| {
+                                (e.sender == u1 && e.receiver == v2)
+                                    || (e.sender == v2 && e.receiver == u1)
+                            })
+                            && self
+                                .runtime
+                                .channel(u1, &e1.channel)
+                                .is_some_and(|st| st.get_local_balance() >= min_bal)
+                            && self
+                                .runtime
+                                .channel(v1, &e2.channel)
+                                .is_some_and(|st| st.get_local_balance() >= min_bal)
+                        {
+                            two_hop_candidates.push((u1, v1, v2));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(&(payer, _hint_relay, payee)) = two_hop_candidates.choose(rng) {
+            let preimage = Hash256::from(rng.random::<[u8; 32]>());
+            let payment_hash: Hash256 = fnn::fiber_types::HashAlgorithm::CkbHash
+                .hash(preimage)
+                .into();
+            let invoice = self.create_public_hold_invoice(payee, amount, payment_hash)?;
+            let sent = self.pay(
+                payer,
+                fnn::fiber::payment::SendPaymentCommand {
+                    invoice: Some(invoice),
+                    ..Default::default()
+                },
+            )?;
+            ensure!(sent == payment_hash);
+            let received = self.until("random same-hash-relay payee receives hold TLC", |s| {
+                use fnn::invoice::InvoiceStore;
+                if s.runtime.store(payee)?.get_invoice_status(&payment_hash)
+                    == Some(fnn::invoice::CkbInvoiceStatus::Received)
+                {
+                    return Ok(Some(true));
+                }
+                if s.runtime
+                    .payment_status(payer, payment_hash)
+                    .is_some_and(|st| st == fnn::fiber::PaymentStatus::Failed)
+                {
+                    return Ok(Some(false));
+                }
+                Ok(None)
+            })?;
+            if received {
+                // Find the actual relay node forwarding this payment_hash.
+                let actual_relay = (0..self.runtime.peers.len()).find(|&n| {
+                    n != payer
+                        && n != payee
+                        && live.iter().any(|e| {
+                            (e.sender == n || e.receiver == n)
+                                && self.runtime.channel(n, &e.channel).is_some_and(|st| {
+                                    st.tlc_state
+                                        .received_tlcs
+                                        .tlcs
+                                        .iter()
+                                        .any(|t| t.payment_hash == payment_hash)
+                                })
+                        })
+                });
+                if let Some(relay) = actual_relay {
+                    // Register an open local invoice with the EXACT SAME payment_hash on relay!
+                    let _ = self.create_public_hold_invoice(relay, amount, payment_hash)?;
+                    self.runtime.note(format_args!(
+                        "random same-hash-relay-restart {}->{}->{} hash={payment_hash}",
+                        NAMES[payer], NAMES[relay], NAMES[payee]
+                    ));
+                    self.runtime.crash(relay);
+                    self.step()?;
+                    self.runtime.restart(relay);
+                    self.until("random same-hash-relay online after restart", |s| {
+                        Ok(s.runtime.node_available(relay).then_some(()))
+                    })?;
+                    for _ in 0..5 {
+                        self.step()?;
+                    }
+                    // #1 invariant: relay must NOT index its forwarded upstream TLC as a local invoice hold!
+                    use fnn::fiber::channel::ChannelActorStateStore;
+                    let relay_holds = self
+                        .runtime
+                        .store(relay)?
+                        .get_node_hold_tlcs()
+                        .remove(&payment_hash)
+                        .unwrap_or_default();
+                    ensure!(
+                        relay_holds.is_empty(),
+                        "PR #1798 Review #1 REPRODUCED: relay {} indexed {} forwarded upstream TLC(s) as local invoice hold for same-hash payment {payment_hash}",
+                        NAMES[relay],
+                        relay_holds.len()
+                    );
+                    self.coverage.hit("chaos_same_hash_relay_restart");
+                }
+                // Settle cleanly at payee so the payment finishes.
+                let mut settle_reply = self.runtime.request(payee, |reply| {
+                    fnn::fiber::FiberActorCommand::SettleInvoice(payment_hash, preimage, reply)
+                })?;
+                self.until("random same-hash-relay settle payee", |_| {
+                    crate::scenario::receive(&mut settle_reply)?
+                        .transpose()
+                        .map_err(|e| anyhow::anyhow!("settle same-hash-relay payee: {e:?}"))
+                })?;
+                self.until("random same-hash-relay payment succeeds", |s| {
+                    Ok((s.runtime.payment_status(payer, payment_hash)
+                        == Some(fnn::fiber::PaymentStatus::Success))
+                    .then_some(()))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Generalized `AbandonChannel` + restart probe for `random --chaos` (#8, #7):
+    /// opens a channel while dropping `AcceptChannel` so it stays in `WaitingForPeer`, calls
+    /// `AbandonChannel`, immediately crashes and restarts the initiator, and lets the global
+    /// `OpeningRecordOracle` verify the opening record does not remain stuck in `WaitingForPeer`.
+    fn run_random_abandon_channel_restart(&mut self, nodes: usize, rng: &mut StdRng) -> Result<()> {
+        if nodes < 2 {
+            return Ok(());
+        }
+        let initiator = rng.random_range(0..nodes);
+        let mut peer = rng.random_range(0..nodes - 1);
+        if peer >= initiator {
+            peer += 1;
+        }
+        if !self.runtime.node_available(initiator) || !self.runtime.node_available(peer) {
+            return Ok(());
+        }
+        // Hold peer's replies so the outbound channel stays in `WaitingForPeer`.
+        self.runtime.partition(initiator, peer, false);
+        let open_reply = self.runtime.request(initiator, |reply| {
+            fnn::fiber::FiberActorCommand::OpenChannel(
+                fnn::fiber::network::OpenChannelCommand {
+                    pubkey: self.runtime.peers[peer],
+                    funding_amount: FUNDING_AMOUNT / 10,
+                    public: true,
+                    one_way: false,
+                    shutdown_script: None,
+                    funding_udt_type_script: None,
+                    commitment_fee_rate: None,
+                    commitment_delay_epoch: None,
+                    funding_fee_rate: None,
+                    tlc_expiry_delta: None,
+                    tlc_min_value: None,
+                    tlc_fee_proportional_millionths: None,
+                    max_tlc_value_in_flight: None,
+                    max_tlc_number_in_flight: None,
+                },
+                reply,
+            )
+        })?;
+        let Ok(open_res) = self.reply("random abandon open channel", open_reply) else {
+            self.runtime.repair(initiator, peer, false);
+            return Ok(());
+        };
+        let temp_id = open_res.channel_id;
+        for _ in 0..4 {
+            self.step()?;
+        }
+        self.runtime.note(format_args!(
+            "random abandon-channel-restart {}->{} ch={temp_id}",
+            NAMES[initiator], NAMES[peer]
+        ));
+        let abandon_reply = self.runtime.request(initiator, |reply| {
+            fnn::fiber::FiberActorCommand::AbandonChannel(temp_id, reply)
+        })?;
+        let _ = self.reply("random abandon channel RPC", abandon_reply);
+        // Crash & restart initiator immediately to exercise abandoned-channel startup replay (#8).
+        self.runtime.crash(initiator);
+        self.step()?;
+        self.runtime.repair(initiator, peer, false);
+        self.runtime.restart(initiator);
+        self.until("random abandon initiator online after restart", |s| {
+            Ok(s.runtime.node_available(initiator).then_some(()))
+        })?;
+        for _ in 0..8 {
+            self.step()?;
+        }
+        crate::oracle::OpeningRecordOracle::audit(&self.runtime)?;
+        self.coverage.hit("chaos_abandon_channel_restart");
+        Ok(())
+    }
+
     /// Generalized cooperative-close shallow-reorg probe for `random --chaos`:
     /// picks a random surviving channel, forces first-inclusion observation while
     /// `CreateTxTracer` is offline, injects a 1-block reorg, verifies watchtower

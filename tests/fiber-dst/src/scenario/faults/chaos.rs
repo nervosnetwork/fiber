@@ -171,22 +171,24 @@ impl Chaos {
     ) -> Result<()> {
         if self.cuts.is_empty() {
             let point = if relay {
-                match self.rng.random_range(0..7) {
+                match self.rng.random_range(0..8) {
                     0 => ProtocolPoint::ForwardFulfill,
                     1 => ProtocolPoint::CommitmentAck,
                     2 => ProtocolPoint::CommitmentSignedPersisted,
                     3 => ProtocolPoint::RemoveConfirmedBeforeRelay,
                     4 => ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify,
                     5 => ProtocolPoint::AttemptPreimagePersistedBeforeSession,
+                    6 => ProtocolPoint::InboundCommittedBeforeApplyAdd,
                     _ => ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck,
                 }
             } else {
-                match self.rng.random_range(0..6) {
+                match self.rng.random_range(0..7) {
                     0 => ProtocolPoint::CommitmentAck,
                     1 => ProtocolPoint::CommitmentSignedPersisted,
                     2 => ProtocolPoint::RemoveConfirmedBeforeRelay,
                     3 => ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify,
                     4 => ProtocolPoint::AttemptPreimagePersistedBeforeSession,
+                    5 => ProtocolPoint::InboundCommittedBeforeApplyAdd,
                     _ => ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck,
                 }
             };
@@ -355,7 +357,8 @@ impl Chaos {
                         ProtocolPoint::ForwardFulfill => find_inflight_relay_hop(harness),
                         ProtocolPoint::CommitmentAck
                         | ProtocolPoint::CommitmentSignedPersisted
-                        | ProtocolPoint::RemoveConfirmedBeforeRelay => {
+                        | ProtocolPoint::RemoveConfirmedBeforeRelay
+                        | ProtocolPoint::InboundCommittedBeforeApplyAdd => {
                             find_inflight_tlc_channel(harness)
                         }
                         ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify
@@ -389,7 +392,8 @@ impl Chaos {
                     }),
                 ProtocolPoint::CommitmentAck
                 | ProtocolPoint::CommitmentSignedPersisted
-                | ProtocolPoint::RemoveConfirmedBeforeRelay => harness
+                | ProtocolPoint::RemoveConfirmedBeforeRelay
+                | ProtocolPoint::InboundCommittedBeforeApplyAdd => harness
                     .channel(self.cuts[cut_idx].node, &self.cuts[cut_idx].channel)
                     .is_some_and(|state| state.any_tlc_pending() || state.tlc_state.waiting_ack),
                 ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify

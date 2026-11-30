@@ -44,6 +44,7 @@ pub(crate) struct Harness {
     pub(crate) trace: Trace,
     pub(crate) storage_root: PathBuf,
     snapshots: RefCell<BTreeMap<(usize, Hash256), ChannelSnapshot>>,
+    pub(crate) recorded_hold_deadlines: RefCell<BTreeMap<(usize, Hash256, Hash256, u64), u64>>,
     pub(crate) links: BTreeMap<(usize, usize), LinkControl>,
     pub(crate) chain: SimulatedChain,
     pub(crate) chain_access: Vec<SimulatedChainAccess>,
@@ -266,6 +267,7 @@ impl Harness {
             trace,
             storage_root: path.to_path_buf(),
             snapshots: RefCell::default(),
+            recorded_hold_deadlines: RefCell::default(),
             links,
             chain,
             chain_access,
@@ -564,6 +566,21 @@ impl Harness {
 
     pub(crate) fn crash(&mut self, node: usize) {
         self.note(format_args!("crash {}", NAMES[node]));
+        // Snapshot active hold-TLC deadlines before tearing down the node so
+        // `HoldDeadlinePreservationOracle` can verify restart preserves original deadlines.
+        if !self.nodes.borrow()[node].storage_failed && self.disks[node].fatal_hit().is_none() {
+            if let Some(live) = self.nodes.borrow()[node].node.as_ref() {
+                use fnn::fiber::channel::ChannelActorStateStore;
+                let mut deadlines = self.recorded_hold_deadlines.borrow_mut();
+                for (payment_hash, hold_tlcs) in live.store.get_node_hold_tlcs() {
+                    for hold in hold_tlcs {
+                        deadlines
+                            .entry((node, payment_hash, hold.channel_id, hold.tlc_id))
+                            .or_insert(hold.hold_expire_at);
+                    }
+                }
+            }
+        }
         self.snapshots
             .get_mut()
             .retain(|(owner, _), _| *owner != node);

@@ -10262,6 +10262,12 @@ where
                 let signing_update = self.signing_events.prepare_removed(channel_id);
                 self.store.delete_channel_actor_state(&channel_id);
                 signing_update.publish();
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                crate::simulation::after_funding_abort_deleted_before_watchtower_notify(
+                    self.get_public_key(),
+                    channel_id,
+                )
+                .await;
             }
             // notify event observers, such as remove from watchtower
             self.network

@@ -740,6 +740,35 @@ pub fn pause_after_tenant_opening_persisted(
     )
 }
 
+/// Pause after `handle_commitment_signed_v2` persists a committed inbound TLC and before applying its ADD.
+pub fn pause_after_inbound_committed_before_apply_add(
+    node: Pubkey,
+    channel: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::InboundCommittedBeforeApplyAdd,
+        Some(node),
+        channel,
+        preceding_hits,
+    )
+}
+
+/// Pause after `on_channel_actor_stopped` deletes an aborted/abandoned channel's actor state and before
+/// notifying watchtower observers (`ChannelFundingAborted` / `ChannelAbandon`).
+pub fn pause_after_funding_abort_deleted_before_watchtower_notify(
+    node: Pubkey,
+    channel: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::FundingAbortDeletedBeforeWatchtowerNotify,
+        Some(node),
+        channel,
+        preceding_hits,
+    )
+}
+
 /// Inject `failures` transient failures into `LspDeliveryPort::decide_payment_outcome` for `(node, payment_hash)`.
 /// Returns a counter incremented each time a simulated failure is injected.
 pub fn fail_lsp_payment_outcome(
@@ -806,6 +835,8 @@ enum PausePoint {
     InvoiceCancelledBeforeLspNotify,
     HoldTlcSettledBeforeRelay,
     OpenTenantChannelSplitWrite,
+    InboundCommittedBeforeApplyAdd,
+    FundingAbortDeletedBeforeWatchtowerNotify,
 }
 
 fn arm(
@@ -987,6 +1018,27 @@ pub(crate) async fn after_tenant_opening_persisted(node: Pubkey, temp_channel_id
         PausePoint::OpenTenantChannelSplitWrite,
         Some(node),
         temp_channel_id,
+    )
+    .await;
+}
+
+pub(crate) async fn after_inbound_committed_before_apply_add(node: Pubkey, channel: Hash256) {
+    pause_at(
+        PausePoint::InboundCommittedBeforeApplyAdd,
+        Some(node),
+        channel,
+    )
+    .await;
+}
+
+pub(crate) async fn after_funding_abort_deleted_before_watchtower_notify(
+    node: Pubkey,
+    channel: Hash256,
+) {
+    pause_at(
+        PausePoint::FundingAbortDeletedBeforeWatchtowerNotify,
+        Some(node),
+        channel,
     )
     .await;
 }

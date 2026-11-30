@@ -131,6 +131,8 @@ pub(in crate::scenario) enum ProtocolPoint {
     InvoiceCancelledBeforeLspNotify,
     HoldTlcSettledBeforeRelay,
     OpenTenantChannelSplitWrite,
+    InboundCommittedBeforeApplyAdd,
+    FundingAbortDeletedBeforeWatchtowerNotify,
 }
 
 pub(in crate::scenario) enum MailboxTarget {
@@ -470,6 +472,20 @@ impl Fault {
                     }
                     ProtocolPoint::OpenTenantChannelSplitWrite => {
                         fnn::simulation::pause_after_tenant_opening_persisted(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
+                    ProtocolPoint::InboundCommittedBeforeApplyAdd => {
+                        fnn::simulation::pause_after_inbound_committed_before_apply_add(
+                            peer,
+                            channel,
+                            preceding_hits,
+                        )
+                    }
+                    ProtocolPoint::FundingAbortDeletedBeforeWatchtowerNotify => {
+                        fnn::simulation::pause_after_funding_abort_deleted_before_watchtower_notify(
                             peer,
                             channel,
                             preceding_hits,
