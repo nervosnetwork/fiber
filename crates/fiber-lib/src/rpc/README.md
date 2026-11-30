@@ -841,7 +841,10 @@ Retrieves an invoice.
 <a id="invoice-cancel_invoice"></a>
 #### Method `cancel_invoice`
 
-Cancels an invoice, only when invoice is in status `Open` can be canceled.
+Cancels an `Open` or `Expired` invoice. A `Received` invoice can also be cancelled
+ if the node has not stored its payment preimage. `Paid` and `Cancelled` invoices
+ cannot be cancelled. On success, the invoice status is `Cancelled`. Pending TLCs
+ are failed asynchronously.
 
 ##### Params
 
