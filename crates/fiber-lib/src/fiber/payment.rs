@@ -2107,13 +2107,16 @@ where
         error: &str,
         retryable: bool,
     ) {
-        if !retryable && !session.active_attempts().iter().any(|a| a.id != attempt.id) {
-            self.set_payment_fail_with_error(session, error, error_code);
-        }
-
-        attempt.set_failed_status(error, retryable && session.can_retry());
+        let should_retry = retryable && session.can_retry();
+        attempt.set_failed_status(error, should_retry);
         if !session.is_dry_run() {
             self.store.insert_attempt(attempt.clone());
+        }
+        if attempt.is_failed()
+            && !session.status.is_final()
+            && !session.active_attempts().iter().any(|a| a.id != attempt.id)
+        {
+            self.set_payment_fail_with_error(session, error, error_code);
         }
     }
 
