@@ -1232,7 +1232,9 @@ where
                             state.state
                         )
                     };
-                    state.funding_abort_detail = Some(detail);
+                    state.funding_abort_detail = Some(detail.clone());
+                    self.store
+                        .persist_channel_open_failure_detail(&state.get_id(), detail);
                     state.update_state(ChannelState::Closed(CloseFlags::FUNDING_ABORTED));
                     myself.stop(Some("Funding abort".to_string()));
                 }
@@ -4383,6 +4385,10 @@ where
                         }
                         _ => "Funding aborted",
                     };
+                    if let Some(detail) = state.funding_abort_detail.clone() {
+                        self.store
+                            .persist_channel_open_failure_detail(&state.get_id(), detail);
+                    }
                     state.update_state(ChannelState::Closed(CloseFlags::FUNDING_ABORTED));
                     let abort_message = FiberMessageWithTarget {
                         target: state.get_remote_pubkey(),
@@ -10847,6 +10853,9 @@ pub trait ChannelActorStateStore {
 
     /// Atomically move a channel state (and any opening records keyed by `old_id`) to `state.id`.
     fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState);
+    /// Persist a failure detail on an existing `ChannelOpenRecord` when funding aborts, so
+    /// startup replay of `Closed(FUNDING_ABORTED)` preserves the original diagnostic reason.
+    fn persist_channel_open_failure_detail(&self, _channel_id: &Hash256, _detail: String) {}
     fn delete_channel_actor_state(&self, id: &Hash256);
     fn get_channel_ids_by_pubkey(&self, pubkey: &Pubkey) -> Vec<Hash256>;
     fn get_active_channel_ids_by_pubkey(&self, pubkey: &Pubkey) -> Vec<Hash256> {

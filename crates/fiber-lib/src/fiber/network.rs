@@ -5125,82 +5125,49 @@ where
         SettleOnChainFulfilledInvoiceCommand::new(payment_hash, &self.store).run();
     }
 
-    fn rebuild_missing_hold_tlc_rows(&self) {
-        let existing_holds = self.store.get_node_hold_tlcs();
-        let now = now_timestamp_as_millis_u64();
-        let default_expire_at = now.saturating_add(crate::fiber::config::DEFAULT_HOLD_TLC_TIMEOUT);
-
-        for channel in self.store.get_all_channel_states() {
-            if channel.is_closed() {
-                continue;
-            }
-            let channel_id = channel.get_id();
-            for tlc in &channel.tlc_state.received_tlcs.tlcs {
-                if tlc.removed_reason.is_some()
-                    || tlc.status
-                        != fiber_types::TlcStatus::Inbound(fiber_types::InboundTlcStatus::Committed)
-                {
-                    continue;
-                }
-                let TLCId::Received(tlc_id) = tlc.tlc_id else {
-                    continue;
-                };
-                if !matches!(
-                    self.store.get_invoice_status(&tlc.payment_hash),
-                    Some(CkbInvoiceStatus::Open | CkbInvoiceStatus::Received)
-                ) {
-                    continue;
-                }
-                let already_indexed = existing_holds.get(&tlc.payment_hash).is_some_and(|rows| {
-                    rows.iter()
-                        .any(|row| row.channel_id == channel_id && row.tlc_id == tlc_id)
-                });
-                if already_indexed {
-                    continue;
-                }
-                let hold_expire_at = existing_holds
-                    .get(&tlc.payment_hash)
-                    .and_then(|rows| rows.iter().map(|row| row.hold_expire_at).max())
-                    .unwrap_or(default_expire_at);
-                self.store.insert_payment_hold_tlc(
-                    tlc.payment_hash,
-                    crate::fiber::types::HoldTlc {
-                        channel_id,
-                        tlc_id,
-                        hold_expire_at,
-                    },
-                );
-            }
-        }
-    }
-
-    fn is_hold_tlc_row_stale(&self, hold_tlc: &crate::fiber::types::HoldTlc) -> bool {
-        let Some(channel) = self.store.get_channel_actor_state(&hold_tlc.channel_id) else {
+    fn is_hold_tlc_row_stale_in_channel(
+        channel: Option<&ChannelActorState>,
+        hold_tlc: &crate::fiber::types::HoldTlc,
+    ) -> bool {
+        let Some(channel) = channel else {
             return true;
         };
         match channel.tlc_state.get(&TLCId::Received(hold_tlc.tlc_id)) {
             None => true,
             Some(tlc) => {
-                tlc.removed_reason.is_some() && tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                tlc.forwarding_tlc.is_some()
+                    || (tlc.removed_reason.is_some()
+                        && tlc.applied_flags.contains(AppliedFlags::REMOVE))
             }
         }
     }
 
     fn retry_hold_tlc_sets(&self, myself: &FiberActorRef, rearm_timeouts: bool) {
-        if rearm_timeouts {
-            // Rebuild any hold index entries lost if the node crashed between persisting an
-            // applied committed shard in channel state and calling `insert_payment_hold_tlc`.
-            self.rebuild_missing_hold_tlc_rows();
-        }
         let mut hold_sets: Vec<_> = self.store.get_node_hold_tlcs().into_iter().collect();
         hold_sets.sort_unstable_by_key(|(payment_hash, _)| *payment_hash);
+        if hold_sets.is_empty() {
+            return;
+        }
+
+        // Load each referenced channel at most once per sweep (#14).
+        let mut channel_cache: HashMap<Hash256, Option<ChannelActorState>> = HashMap::new();
+        for (_, hold_tlcs) in &hold_sets {
+            for hold_tlc in hold_tlcs {
+                channel_cache
+                    .entry(hold_tlc.channel_id)
+                    .or_insert_with(|| self.store.get_channel_actor_state(&hold_tlc.channel_id));
+            }
+        }
 
         for (payment_hash, hold_tlcs) in hold_sets {
             // Reconcile stale hold rows left behind by a crash between saving a failed removal
             // and deleting the hold row, even when the invoice is `Received` without a preimage.
             let mut live_hold_tlcs = Vec::with_capacity(hold_tlcs.len());
             for hold_tlc in hold_tlcs {
-                if self.is_hold_tlc_row_stale(&hold_tlc) {
+                let channel = channel_cache
+                    .get(&hold_tlc.channel_id)
+                    .and_then(|c| c.as_ref());
+                if Self::is_hold_tlc_row_stale_in_channel(channel, &hold_tlc) {
                     self.store.remove_payment_hold_tlc(
                         &payment_hash,
                         &hold_tlc.channel_id,
@@ -5215,6 +5182,7 @@ where
             }
 
             let has_preimage = self.store.get_preimage(&payment_hash).is_some();
+            let invoice_status = self.store.get_invoice_status(&payment_hash);
             if has_preimage {
                 // Give a complete set the chance to enter Received before handling timeouts.
                 // An incomplete MPP set can also have a preimage while its invoice is Open.
@@ -5224,7 +5192,7 @@ where
                     ))
                     .expect(ASSUME_NETWORK_MYSELF_ALIVE);
             }
-            if self.store.get_invoice_status(&payment_hash) == Some(CkbInvoiceStatus::Received) {
+            if invoice_status == Some(CkbInvoiceStatus::Received) {
                 continue;
             }
 
@@ -5234,6 +5202,17 @@ where
                 && live_hold_tlcs
                     .iter()
                     .any(|hold_tlc| check_now >= hold_tlc.hold_expire_at);
+
+            // Recover receipt of a complete, unexpired manual hold invoice (Open -> Received)
+            // after a crash between persisting the final shard and processing its notification (#4).
+            if !has_preimage && !hold_set_expired && invoice_status == Some(CkbInvoiceStatus::Open)
+            {
+                myself
+                    .send_message(FiberActorMessage::new_command(
+                        FiberActorCommand::SettleHoldTlcSet(payment_hash),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            }
             for hold_tlc in live_hold_tlcs {
                 let timeout = move || {
                     FiberActorMessage::new_command(FiberActorCommand::TimeoutHoldTlc(
@@ -5353,6 +5332,12 @@ where
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc_id);
             return;
         };
+        // Never time out an upstream TLC that belongs to an active downstream forward (#1).
+        if tlc.forwarding_tlc.is_some() {
+            self.store
+                .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc_id);
+            return;
+        }
 
         debug!(
             "Removing timeout hold tlc: payment_hash={:?} channel_id={:?} tlc_id={:?}",
@@ -9626,6 +9611,7 @@ where
             }
         }
         let mut payment_hashes = self.store.reconcile_attempts_channel_index();
+        let mut live_open_channels: Vec<ChannelActorState> = Vec::new();
         for (pubkey, channel_id, _channel_state) in self.store.get_channel_states(None) {
             let Some(channel_actor_state) = self.store.get_channel_actor_state(&channel_id) else {
                 continue;
@@ -9640,8 +9626,25 @@ where
                     .expect(ASSUME_NETWORK_ACTOR_ALIVE);
                 continue;
             }
+            if channel_actor_state.state == ChannelState::Closed(CloseFlags::ABANDONED) {
+                // Replay abandonment cleanup if a crash interrupted between persisting
+                // `Closed(ABANDONED)` and updating the opening record / deleting actor state (#8).
+                self.network
+                    .send_message(FiberActorMessage::new_event(
+                        FiberActorEvent::ChannelActorStopped(channel_id, StopReason::Abandon),
+                    ))
+                    .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                continue;
+            }
             // Recover final outcomes from live upstream TLCs, not completed payment history.
             if !channel_actor_state.is_closed() {
+                if channel_actor_state
+                    .tlc_state
+                    .all_tlcs()
+                    .any(|tlc| tlc.removed_reason.is_none())
+                {
+                    live_open_channels.push(channel_actor_state.clone());
+                }
                 for tlc in channel_actor_state
                     .tlc_state
                     .received_tlcs
@@ -9766,7 +9769,146 @@ where
                 );
             }
         }
+        // Repair any missing validated final-hop hold rows using the already-loaded open channels
+        // without reloading closed channel history (#1, #2, #3, #5, #13).
+        self.rebuild_missing_hold_tlc_rows(&live_open_channels);
+        // Reconcile durable opening records on startup:
+        // - Re-emit idempotent `ChannelFundingAborted` for failed openings whose actor state was
+        //   already deleted so watchtower cleanup survives crashes between delete and notify (#7).
+        // - Expire durable inbound offers left in `WaitingForPeer` past deadline across restart (#10).
+        let now_ms = now_timestamp_as_millis_u64();
+        let offer_ttl_ms = self.to_be_accepted_channels.ttl_ms;
+        for record in self.store.get_channel_open_records() {
+            if self
+                .store
+                .get_channel_actor_state(&record.channel_id)
+                .is_some()
+            {
+                continue;
+            }
+            if record.status == ChannelOpeningStatus::Failed {
+                self.network
+                    .send_message(FiberActorMessage::new_notification(
+                        NetworkServiceEvent::ChannelFundingAborted(record.channel_id),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            } else if record.is_acceptor
+                && record.status == ChannelOpeningStatus::WaitingForPeer
+                && now_ms.saturating_sub(record.created_at) >= offer_ttl_ms
+            {
+                self.store.delete_channel_open_record(&record.channel_id);
+                self.network
+                    .send_message(FiberActorMessage::new_notification(
+                        NetworkServiceEvent::PendingChannelOfferExpired(record.channel_id),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            }
+        }
         payment_hashes
+    }
+
+    fn rebuild_missing_hold_tlc_rows(&self, open_channels: &[ChannelActorState]) {
+        if open_channels.is_empty() {
+            return;
+        }
+        let existing_holds = self.store.get_node_hold_tlcs();
+        let now = now_timestamp_as_millis_u64();
+        let default_expire_at = now.saturating_add(crate::fiber::config::DEFAULT_HOLD_TLC_TIMEOUT);
+
+        // Collect all upstream (channel_id, tlc_id) pairs that are actively forwarded downstream (#1).
+        let mut forwarded_upstream: HashSet<(Hash256, u64)> = HashSet::new();
+        for channel in open_channels {
+            for offered in &channel.tlc_state.offered_tlcs.tlcs {
+                if let Some((up_ch, up_tlc)) = offered.forwarding_tlc {
+                    forwarded_upstream.insert((up_ch, up_tlc));
+                }
+            }
+        }
+
+        let channel_map: HashMap<Hash256, &ChannelActorState> =
+            open_channels.iter().map(|ch| (ch.get_id(), ch)).collect();
+
+        for channel in open_channels {
+            let channel_id = channel.get_id();
+            for tlc in &channel.tlc_state.received_tlcs.tlcs {
+                if tlc.removed_reason.is_some()
+                    || tlc.status
+                        != fiber_types::TlcStatus::Inbound(fiber_types::InboundTlcStatus::Committed)
+                {
+                    continue;
+                }
+                // #2: Wait for final-hop validation (AppliedFlags::ADD) before recovering settlement.
+                if !tlc.applied_flags.contains(AppliedFlags::ADD) {
+                    continue;
+                }
+                let TLCId::Received(tlc_id) = tlc.tlc_id else {
+                    continue;
+                };
+                // #1: Keep forwarded payments out of local invoice hold recovery.
+                if tlc.forwarding_tlc.is_some()
+                    || forwarded_upstream.contains(&(channel_id, tlc_id))
+                    || tlc.onion_packet.is_some()
+                {
+                    continue;
+                }
+                if !matches!(
+                    self.store.get_invoice_status(&tlc.payment_hash),
+                    Some(CkbInvoiceStatus::Open | CkbInvoiceStatus::Received)
+                ) {
+                    continue;
+                }
+                let Some(invoice) = self.store.get_invoice(&tlc.payment_hash) else {
+                    continue;
+                };
+                let existing_rows = existing_holds.get(&tlc.payment_hash);
+                let already_indexed = existing_rows.is_some_and(|rows| {
+                    rows.iter()
+                        .any(|row| row.channel_id == channel_id && row.tlc_id == tlc_id)
+                });
+                if already_indexed {
+                    continue;
+                }
+                // #3: For single-path invoices, preserve an already-selected durable winner.
+                if !invoice.allow_mpp()
+                    && existing_rows.is_some_and(|rows| {
+                        rows.iter().any(|row| {
+                            !FiberActorCore::<S, C>::is_hold_tlc_row_stale_in_channel(
+                                channel_map.get(&row.channel_id).copied(),
+                                row,
+                            )
+                        })
+                    })
+                {
+                    continue;
+                }
+                // #5: Restore the original hold deadline (exact invoice/tlc bound for manual holds).
+                let has_preimage = self.store.get_preimage(&tlc.payment_hash).is_some();
+                let hold_expire_at = if !has_preimage {
+                    match invoice.expiry_time() {
+                        Some(invoice_expiry) => u64::try_from(
+                            invoice_expiry
+                                .as_millis()
+                                .saturating_add(invoice.data.timestamp)
+                                .min(tlc.expiry.into()),
+                        )
+                        .unwrap_or(u64::MAX),
+                        None => tlc.expiry,
+                    }
+                } else {
+                    existing_rows
+                        .and_then(|rows| rows.iter().map(|row| row.hold_expire_at).max())
+                        .unwrap_or(default_expire_at)
+                };
+                self.store.insert_payment_hold_tlc(
+                    tlc.payment_hash,
+                    crate::fiber::types::HoldTlc {
+                        channel_id,
+                        tlc_id,
+                        hold_expire_at,
+                    },
+                );
+            }
+        }
     }
 
     fn disconnect_in_process_peer(&mut self, pubkey: Pubkey) {
@@ -9793,9 +9935,8 @@ where
     }
 
     fn prune_expired_to_be_accepted_channels(&mut self) {
-        let expired = self
-            .to_be_accepted_channels
-            .prune_expired(now_timestamp_as_millis_u64());
+        let now_ms = now_timestamp_as_millis_u64();
+        let expired = self.to_be_accepted_channels.prune_expired(now_ms);
         for channel_id in expired {
             self.store.delete_channel_open_record(&channel_id);
             self.network
@@ -9803,6 +9944,29 @@ where
                     NetworkServiceEvent::PendingChannelOfferExpired(channel_id),
                 ))
                 .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+        }
+        // Also prune durable inbound offers orphaned across restart (#10).
+        let offer_ttl_ms = self.to_be_accepted_channels.ttl_ms;
+        for record in self.store.get_channel_open_records() {
+            if record.is_acceptor
+                && record.status == ChannelOpeningStatus::WaitingForPeer
+                && !self
+                    .to_be_accepted_channels
+                    .map
+                    .contains_key(&record.channel_id)
+                && self
+                    .store
+                    .get_channel_actor_state(&record.channel_id)
+                    .is_none()
+                && now_ms.saturating_sub(record.created_at) >= offer_ttl_ms
+            {
+                self.store.delete_channel_open_record(&record.channel_id);
+                self.network
+                    .send_message(FiberActorMessage::new_notification(
+                        NetworkServiceEvent::PendingChannelOfferExpired(record.channel_id),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            }
         }
     }
 
@@ -9926,17 +10090,30 @@ where
         }
 
         self.peer_channel_index.remove_channel(pubkey, channel_id);
-        if !force
-            && self
+        if !force {
+            // Bound deduplication set by retiring entries whose channels are durably closed
+            // and no longer have an active actor (#15).
+            if self.published_channel_closed.len() >= 256 {
+                let store = &self.store;
+                let channels = &self.channels;
+                self.published_channel_closed.retain(|(cid, _)| {
+                    channels.contains_key(cid)
+                        || !store
+                            .get_channel_actor_state(cid)
+                            .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)))
+                });
+            }
+            if self
                 .published_channel_closed
                 .insert((*channel_id, tx_hash.clone()))
-        {
-            // Notify outside observers at most once per (channel_id, tx_hash).
-            self.network
-                .send_message(FiberActorMessage::new_notification(
-                    NetworkServiceEvent::ChannelClosed(*pubkey, *channel_id, tx_hash.clone()),
-                ))
-                .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            {
+                // Notify outside observers at most once per (channel_id, tx_hash).
+                self.network
+                    .send_message(FiberActorMessage::new_notification(
+                        NetworkServiceEvent::ChannelClosed(*pubkey, *channel_id, tx_hash.clone()),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            }
         }
     }
 

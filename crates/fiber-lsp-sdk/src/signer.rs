@@ -63,10 +63,10 @@ impl Drop for StoredNonce {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-struct StoredSigningState {
+pub(crate) struct StoredSigningState {
     format_version: u16,
     opening_binding: Option<ChannelBinding>,
-    commitment: Option<crate::commitment::CommitmentState>,
+    pub(crate) commitment: Option<crate::commitment::CommitmentState>,
     revision: u64,
     nonces: Vec<StoredNonce>,
     signed_requests: Vec<StoredSignedRequest>,
@@ -1425,7 +1425,7 @@ impl<S: SignerStore> ChannelSigner<S> {
         }
     }
 
-    async fn load_signing_state(
+    pub(crate) async fn load_signing_state(
         &self,
     ) -> Result<(Option<zeroize::Zeroizing<Vec<u8>>>, StoredSigningState), SignerError> {
         let encoded = self
