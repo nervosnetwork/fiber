@@ -131,10 +131,11 @@ pub struct PaymentCustomRecords {
 
 impl From<PaymentCustomRecords> for molecule_fiber::CustomRecords {
     fn from(custom_records: PaymentCustomRecords) -> Self {
+        let mut entries: Vec<_> = custom_records.data.into_iter().collect();
+        entries.sort_unstable_by_key(|(key, _)| *key);
         molecule_fiber::CustomRecords::new_builder()
             .data(
-                custom_records
-                    .data
+                entries
                     .into_iter()
                     .map(|(key, val)| {
                         molecule_fiber::CustomRecordDataPairBuilder::default()

@@ -107,8 +107,12 @@ async fn test_review_queued_add_owner_release_notifies_once() {
             );
         }
         assert!(state.retryable_tlc_operations.is_empty());
-        actor.persist_state_and_publish_pending_effects(&mut state);
-        actor.persist_state_and_publish_pending_effects(&mut state);
+        actor
+            .persist_state_and_publish_pending_effects(&mut state)
+            .await;
+        actor
+            .persist_state_and_publish_pending_effects(&mut state)
+            .await;
         let count = ractor::call_t!(
             network,
             |reply| FiberActorMessage::new_command(FiberActorCommand::GetInflightPaymentCount(
@@ -150,7 +154,9 @@ async fn test_review_unchanged_tlc_does_not_republish_payment() {
     );
     state.pending_payment_notifications.insert(hash.into());
     for _ in 0..3 {
-        actor.persist_state_and_publish_pending_effects(&mut state);
+        actor
+            .persist_state_and_publish_pending_effects(&mut state)
+            .await;
     }
     let count = ractor::call_t!(
         network,
@@ -995,7 +1001,9 @@ async fn test_onchain_tlc_relay_confirmed_notifies_scoped_trampoline_session_key
         )
         .await
         .unwrap();
-    actor.persist_state_and_publish_pending_effects(&mut state);
+    actor
+        .persist_state_and_publish_pending_effects(&mut state)
+        .await;
     let _ = ractor::call_t!(
         network,
         |reply| FiberActorMessage::new_command(FiberActorCommand::GetInflightPaymentCount(reply)),
@@ -1860,7 +1868,9 @@ async fn test_remove_tlc_update_keeps_invoice_hold_until_channel_state_is_persis
     assert_eq!(state.pending_removed_hold_tlcs, vec![(payment_hash, 0)]);
 
     // Once channel state persistence succeeds, the hold record is cleared.
-    actor.persist_state_and_publish_pending_effects(&mut state);
+    actor
+        .persist_state_and_publish_pending_effects(&mut state)
+        .await;
     assert!(
         store.get_payment_hold_tlcs(payment_hash).is_empty(),
         "invoice hold must be cleared after durable channel state save"

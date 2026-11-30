@@ -68,6 +68,103 @@ async fn get_payment_stored_preimage_respects_status_and_namespace() {
     assert_eq!(response.payment_preimage, Some(preimage));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn get_payment_recovers_exact_persisted_attempt_preimage_before_actor_wakeup() {
+    use ckb_types::core::TransactionBuilder;
+
+    use crate::{
+        fiber::payment::SendPaymentDataBuilder,
+        fiber::tests::create_test_channel_state_with_tlc,
+        fiber_types::{
+            HashAlgorithm, OutboundTlcStatus, PaymentHopData, RemoveTlcFulfill, RemoveTlcReason,
+            TLCId, TlcStatus,
+        },
+        tests::NetworkNode,
+    };
+
+    let node = NetworkNode::new_with_node_name("get-payment-persisted-fulfill").await;
+    let store = node.store.clone();
+    let core = FiberActorCore::new(
+        mpsc::channel(1).0,
+        node.chain_actor.clone(),
+        store.clone(),
+        None,
+        node.network_graph.clone(),
+        node.chain_client.clone(),
+    );
+    let preimage = Hash256::from([43; 32]);
+    let payment_hash = HashAlgorithm::CkbHash.hash(preimage.as_ref()).into();
+    let funding_tx = TransactionBuilder::default().build().data();
+    let request = SendPaymentDataBuilder::new(node.pubkey, 1_000, payment_hash)
+        .max_fee_amount(Some(0))
+        .build()
+        .unwrap();
+    let mut session = PaymentSession::new_session(&store, request, 1);
+    session.set_inflight_status();
+    let mut attempt = session.new_attempt(
+        7,
+        node.pubkey,
+        node.pubkey,
+        vec![PaymentHopData {
+            amount: 1_000,
+            expiry: u64::MAX,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            funding_tx_hash: funding_tx.calc_tx_hash().into(),
+            next_hop: Some(node.pubkey),
+            ..Default::default()
+        }],
+    );
+    attempt.set_inflight_status();
+    session.append_attempt(attempt.clone());
+    store.insert_attempt(attempt);
+    store.insert_payment_session(session);
+
+    let channel_id = Hash256::from([44; 32]);
+    let mut channel = create_test_channel_state_with_tlc(channel_id, 0, 1_000, payment_hash, None);
+    channel.funding_tx = Some(funding_tx);
+    let mut tlc = channel.tlc_state.received_tlcs.tlcs.pop().unwrap();
+    tlc.tlc_id = TLCId::Offered(0);
+    tlc.status = TlcStatus::Outbound(OutboundTlcStatus::RemoteRemoved);
+    tlc.attempt_id = Some(7);
+    tlc.removed_reason = Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+        payment_preimage: preimage,
+    }));
+    channel.tlc_state.offered_tlcs.tlcs.push(tlc);
+    store.insert_channel_actor_state_for_test(channel);
+
+    let response = core.on_get_payment(&payment_hash.into()).unwrap();
+    assert_eq!(response.status, PaymentStatus::Inflight);
+    assert_eq!(response.payment_preimage, Some(preimage));
+    assert_eq!(
+        store.get_payment_session(payment_hash).unwrap().status,
+        PaymentStatus::Inflight,
+        "the read-side recovery must not rewrite payment state"
+    );
+
+    let response = ractor::call_t!(
+        node.network_actor,
+        |reply| NetworkActorMessage::new_command(FiberActorCommand::GetPayment(
+            payment_hash.into(),
+            reply
+        )),
+        5_000
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(response.payment_preimage, Some(preimage));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if store.get_payment_session(payment_hash).unwrap().status == PaymentStatus::Success {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("get_payment must wake fulfillment reconciliation");
+}
+
 fn expect_admitted(admission: InboundFiberAdmission) -> FiberIngressPermit {
     match admission {
         InboundFiberAdmission::Admitted(permit) => permit,

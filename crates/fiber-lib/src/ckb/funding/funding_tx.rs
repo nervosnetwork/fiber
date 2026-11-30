@@ -612,11 +612,14 @@ impl FundingTxBuilder {
             None => packed::Transaction::default().as_advanced_builder(),
         };
 
+        let mut sorted_cell_deps: Vec<packed::CellDep> = cell_deps.into_iter().collect();
+        sorted_cell_deps.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
+
         let tx_builder = builder
             .set_inputs(inputs)
             .set_outputs(outputs)
             .set_outputs_data(outputs_data)
-            .set_cell_deps(cell_deps.into_iter().collect())
+            .set_cell_deps(sorted_cell_deps)
             .set_witnesses(witnesses);
         let built = tx_builder.build();
         debug!(

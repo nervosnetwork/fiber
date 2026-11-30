@@ -293,11 +293,12 @@ impl GossipBanTracker {
             let Some(evicted_peer) = self
                 .peers
                 .iter()
-                .min_by_key(|(_, entry)| {
+                .min_by_key(|(peer, entry)| {
                     (
                         entry.is_currently_banned(now_ms),
                         entry.score,
                         entry.last_updated_ms,
+                        **peer,
                     )
                 })
                 .map(|(peer, _)| *peer)

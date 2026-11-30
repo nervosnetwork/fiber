@@ -755,6 +755,32 @@ impl Store {
             .collect()
     }
 
+    pub(crate) fn simulation_all_invoice_statuses(&self) -> Vec<(Hash256, CkbInvoiceStatus)> {
+        let mut out: Vec<(Hash256, CkbInvoiceStatus)> = self
+            .collect_by_prefix(&[CKB_INVOICE_STATUS_PREFIX])
+            .into_iter()
+            .filter_map(|kv| {
+                let raw: [u8; 32] = kv.key.get(1..)?.try_into().ok()?;
+                let status: CkbInvoiceStatus = deserialize_from(&kv.value, "CkbInvoiceStatus");
+                Some((Hash256::from(raw), status))
+            })
+            .collect();
+        out.sort_by_key(|(hash, _)| *hash);
+        out
+    }
+
+    pub(crate) fn simulation_unpaid_invoice_preimages(&self) -> Vec<(Hash256, Hash256)> {
+        let mut out = Vec::new();
+        for (hash, status) in self.simulation_all_invoice_statuses() {
+            if status != CkbInvoiceStatus::Paid {
+                if let Some(preimage) = self.get_preimage(&hash) {
+                    out.push((hash, preimage));
+                }
+            }
+        }
+        out
+    }
+
     pub(crate) fn simulation_verify_payment_hash_index(&self) -> Result<(), String> {
         use std::collections::{BTreeMap, BTreeSet};
 
@@ -2416,8 +2442,10 @@ impl NetworkGraphStateStore for Store {
 
     fn reconcile_attempts_channel_index(&self) -> HashSet<PaymentSessionKey> {
         // Enumerate only recovery keys, never the payment/attempt tables. Group by
-        // payment so completion checks load its attempts and channel work once.
-        let mut indexed = HashMap::<PaymentSessionKey, Vec<(Vec<u8>, u64)>>::new();
+        // payment in deterministic BTreeMap order so completion checks and SQLite batch
+        // commits do not depend on HashMap RandomState.
+        let mut indexed =
+            std::collections::BTreeMap::<PaymentSessionKey, Vec<(Vec<u8>, u64)>>::new();
         for (key, _) in self.prefix_iterator([ATTEMPT_CHANNEL_INDEX_PREFIX]) {
             if !matches!(key.len(), 77 | 117) {
                 continue;

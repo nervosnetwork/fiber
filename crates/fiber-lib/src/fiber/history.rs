@@ -7,6 +7,7 @@ use super::graph::NetworkGraphStateStore;
 use crate::mock_timestamp_as_millis_u64;
 use crate::now_timestamp_as_millis_u64;
 use ckb_types::packed::OutPoint;
+use ckb_types::prelude::Entity;
 use fiber_types::{ChannelUpdate, Pubkey, SessionRouteNode, TlcErr, TlcErrData, TlcErrorCode};
 pub use fiber_types::{Direction, TimedResult};
 use serde::{Deserialize, Serialize};
@@ -534,7 +535,11 @@ where
             fail_node,
             nodes_to_channel_map,
         } = result;
-        for ((channel, direction), pair_result) in pairs.into_iter() {
+        let mut sorted_pairs: Vec<_> = pairs.into_iter().collect();
+        sorted_pairs.sort_by(|((a_out, a_dir), _), ((b_out, b_dir), _)| {
+            (a_out.as_slice(), *a_dir as u8).cmp(&(b_out.as_slice(), *b_dir as u8))
+        });
+        for ((channel, direction), pair_result) in sorted_pairs {
             self.apply_pair_result(
                 channel,
                 direction,
@@ -554,7 +559,7 @@ where
                 .nodes_to_channel_map
                 .get(&fail_node)
                 .expect("channels not found");
-            let pairs: Vec<(OutPoint, Direction)> = self
+            let mut pairs: Vec<(OutPoint, Direction)> = self
                 .inner
                 .iter()
                 .flat_map(|((outpoint, direction), _)| {
@@ -565,6 +570,9 @@ where
                     }
                 })
                 .collect();
+            pairs.sort_by(|(a_out, a_dir), (b_out, b_dir)| {
+                (a_out.as_slice(), *a_dir as u8).cmp(&(b_out.as_slice(), *b_dir as u8))
+            });
 
             for (channel, direction) in pairs.into_iter() {
                 self.apply_pair_result(channel, direction, 0, false, now_timestamp_as_millis_u64());
@@ -682,6 +690,13 @@ where
 
         let fail_amount = fail_amount.min(capacity);
         let success_amount = success_amount.min(capacity);
+
+        // The learned lower bound is authoritative. Besides matching the routing-history
+        // contract, this avoids asking f64 integration to distinguish adjacent shannons at
+        // large CKB channel capacities, where the normalization interval can round to zero.
+        if amount <= success_amount {
+            return 1.0;
+        }
 
         if fail_amount == success_amount {
             // if the graph has latest information

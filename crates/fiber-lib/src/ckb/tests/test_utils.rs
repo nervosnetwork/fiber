@@ -175,12 +175,44 @@ impl MockContext {
             script_cell_deps.insert(contract, cell_deps);
         }
 
-        let mock_udt_infos = UdtCfgInfos(vec![UdtArgInfo {
-            name: "Mock UDT".to_string(),
-            script: UdtScript::default(),
-            auto_accept_amount: None,
-            cell_deps: vec![],
-        }]);
+        let simple_udt_script = contract_default_scripts
+            .get(&Contract::SimpleUDT)
+            .expect("SimpleUDT script");
+        let simple_udt_cell_deps: Vec<crate::fiber::UdtDep> = script_cell_deps
+            .get(&Contract::SimpleUDT)
+            .into_iter()
+            .flatten()
+            .filter_map(|dep| match dep {
+                ScriptCellDep::CellDep(cell_dep) => Some(crate::fiber::UdtDep::with_cell_dep(
+                    crate::fiber::UdtCellDep {
+                        dep_type: DepType::try_from(cell_dep.dep_type()).unwrap_or(DepType::Code),
+                        out_point: cell_dep.out_point().into(),
+                    },
+                )),
+                ScriptCellDep::TypeID(_) => None,
+            })
+            .collect();
+        let mock_udt_infos = UdtCfgInfos(vec![
+            UdtArgInfo {
+                name: "Mock UDT".to_string(),
+                script: UdtScript::default(),
+                auto_accept_amount: None,
+                cell_deps: vec![],
+            },
+            UdtArgInfo {
+                name: "SimpleUDT".to_string(),
+                script: UdtScript {
+                    code_hash: simple_udt_script.code_hash().unpack(),
+                    hash_type: ckb_types::core::ScriptHashType::try_from(
+                        simple_udt_script.hash_type(),
+                    )
+                    .expect("valid SimpleUDT hash type"),
+                    args: "0x.*".to_string(),
+                },
+                auto_accept_amount: None,
+                cell_deps: simple_udt_cell_deps,
+            },
+        ]);
 
         let contracts = ContractsInfo {
             contract_default_scripts,
@@ -511,7 +543,7 @@ impl MockChainState {
                 .into_iter()
                 .zip(tx.outputs().into_iter().zip(tx.outputs_data()))
             {
-                context.create_cell_with_out_point(outpoint, output, data.as_bytes());
+                context.create_cell_with_out_point(outpoint, output, data.raw_data());
             }
             for input in &inputs {
                 self.cell_status.insert(input.clone(), CellStatus::Consumed);

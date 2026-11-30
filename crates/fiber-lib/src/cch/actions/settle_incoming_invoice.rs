@@ -73,12 +73,20 @@ pub struct SettleLightningIncomingInvoiceExecutor {
     payment_hash: Hash256,
     payment_preimage: Hash256,
     lnd_connection: LndConnectionInfo,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulated_lnd: Option<std::sync::Arc<dyn crate::cch::SimulatedLndBackend>>,
     cch_actor_ref: ActorRef<CchMessage>,
 }
 
 #[async_trait::async_trait]
 impl ActionExecutor for SettleLightningIncomingInvoiceExecutor {
     async fn execute(self: Box<Self>) -> Result<()> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(backend) = self.simulated_lnd {
+            return backend
+                .settle_invoice(self.payment_hash, self.payment_preimage)
+                .await;
+        }
         // settle the lnd invoice
         let req = invoicesrpc::SettleInvoiceMsg {
             preimage: self.payment_preimage.into(),
@@ -155,6 +163,8 @@ impl SettleIncomingInvoiceDispatcher {
                     payment_preimage,
                     payment_hash: order.payment_hash,
                     lnd_connection: state.lnd_connection.clone(),
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    simulated_lnd: state.simulated_lnd.clone(),
                     cch_actor_ref: cch_actor_ref.clone(),
                 }))
             }

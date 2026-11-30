@@ -241,13 +241,14 @@ fn perform_key_backup_inner(
 
     if let Some(tenants_root) = tenant_store_root {
         if tenants_root.is_dir() {
-            let entries = std::fs::read_dir(tenants_root).map_err(|e| {
-                format!("Failed to read tenant store root {:?}: {}", tenants_root, e)
-            })?;
+            let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(tenants_root)
+                .map_err(|e| format!("Failed to read tenant store root {:?}: {}", tenants_root, e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to read tenant entry: {}", e))?;
+            entries.sort_by_key(|entry| entry.file_name());
             let dest_tenants_root = target_dir.join("tenants");
             let mut backed_up_tenants = 0usize;
             for entry in entries {
-                let entry = entry.map_err(|e| format!("Failed to read tenant entry: {}", e))?;
                 let file_type = entry.file_type().map_err(|e| {
                     format!("Failed to inspect tenant entry {:?}: {}", entry.path(), e)
                 })?;

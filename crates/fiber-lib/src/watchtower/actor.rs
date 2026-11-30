@@ -581,6 +581,8 @@ async fn check_watch_channel_on_chain<S: WatchtowerStore>(
                                                             {
                                                                 Ok(tx_hash) => {
                                                                     info!("Revocation tx: {:?} sent, tx_hash: {:?}", tx, tx_hash);
+                                                                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                                                                    crate::simulation::after_watchtower_tx_sent(channel_data.channel_id).await;
                                                                     hold_sent(&tx, cell_collector);
                                                                 }
                                                                 Err(err) => {
@@ -1539,6 +1541,14 @@ async fn try_settle_commitment_tx<S: WatchtowerStore>(
                             match ckb_client.send_transaction(tx.data().into(), None).await {
                                 Ok(tx_hash) => {
                                     info!("Settlement tx: {:?} sent, tx_hash: {:#x}", tx, tx_hash);
+                                    #[cfg(all(
+                                        feature = "simulation",
+                                        not(target_arch = "wasm32")
+                                    ))]
+                                    crate::simulation::after_watchtower_tx_sent(
+                                        channel_data.channel_id,
+                                    )
+                                    .await;
                                     if is_local_signer {
                                         hold_sent(&tx, cell_collector);
                                     } else {

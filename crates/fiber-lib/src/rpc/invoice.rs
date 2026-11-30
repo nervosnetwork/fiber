@@ -332,11 +332,18 @@ where
         let scope = self.backend.resolve(extensions).await?;
         #[cfg(feature = "lsp")]
         let tenant_id = scope.tenant().map(|tenant| tenant.tenant_id.clone());
+        #[cfg(all(feature = "lsp", feature = "simulation", not(target_arch = "wasm32")))]
+        let sim_public_node_id = scope.tenant().map(|tenant| tenant.public_node_id);
         #[cfg(feature = "lsp")]
         let hash = payment_hash.payment_hash.into();
         let result = self.for_scope(&scope).cancel_invoice(payment_hash).await?;
         #[cfg(feature = "lsp")]
         if let (Some(tenant_id), Some(lsp_actor)) = (tenant_id, self.backend.lsp().as_ref()) {
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            if let Some(public_node_id) = sim_public_node_id {
+                crate::simulation::after_invoice_cancelled_before_lsp_notify(public_node_id, hash)
+                    .await;
+            }
             // Cancellation is already durable; recovery also checks the tenant store
             // if this best-effort wakeup cannot reach the LSP actor.
             if let Err(error) =

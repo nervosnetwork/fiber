@@ -211,11 +211,172 @@ impl From<StoreChange> for CchMessage {
     }
 }
 
-pub struct CchActor<S>(std::marker::PhantomData<S>);
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[async_trait::async_trait]
+pub trait SimulatedLndBackend: Send + Sync {
+    async fn lookup_invoice(
+        &self,
+        payment_hash: Hash256,
+    ) -> Result<Option<lnrpc::Invoice>, CchError>;
+
+    async fn add_hold_invoice(
+        &self,
+        request: invoicesrpc::AddHoldInvoiceRequest,
+    ) -> Result<invoicesrpc::AddHoldInvoiceResp, CchError>;
+
+    async fn settle_invoice(&self, payment_hash: Hash256, preimage: Hash256) -> Result<()>;
+
+    async fn cancel_invoice(&self, payment_hash: Hash256) -> Result<()>;
+
+    async fn send_payment_v2(
+        &self,
+        payment_hash: Hash256,
+        outgoing_pay_req: String,
+        cltv_limit: i32,
+        fee_limit_sat: i64,
+        cch_actor_ref: ActorRef<CchMessage>,
+    ) -> Result<()>;
+
+    fn attach_event_port(&self, port: Arc<OutputPort<CchTrackingEvent>>);
+
+    fn on_track_invoice(&self, payment_hash: Hash256);
+
+    fn on_track_payment(&self, payment_hash: Hash256);
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+struct SimulatedLndInvoiceClient {
+    backend: Arc<dyn SimulatedLndBackend>,
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[async_trait::async_trait]
+impl LndInvoiceClient for SimulatedLndInvoiceClient {
+    async fn lookup_invoice(
+        &self,
+        payment_hash: Hash256,
+    ) -> Result<Option<lnrpc::Invoice>, CchError> {
+        self.backend.lookup_invoice(payment_hash).await
+    }
+
+    async fn add_hold_invoice(
+        &self,
+        request: invoicesrpc::AddHoldInvoiceRequest,
+    ) -> Result<invoicesrpc::AddHoldInvoiceResp, CchError> {
+        self.backend.add_hold_invoice(request).await
+    }
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+struct SimulatedLndTrackerActor {
+    backend: Arc<dyn SimulatedLndBackend>,
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+struct SimulatedLndTrackerState {
+    tracked_invoices: HashSet<Hash256>,
+    tracked_payments: HashSet<Hash256>,
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[async_trait::async_trait]
+impl Actor for SimulatedLndTrackerActor {
+    type Msg = LndTrackerMessage;
+    type State = SimulatedLndTrackerState;
+    type Arguments = Arc<OutputPort<CchTrackingEvent>>;
+
+    async fn pre_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        port: Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        self.backend.attach_event_port(port);
+        Ok(SimulatedLndTrackerState {
+            tracked_invoices: HashSet::new(),
+            tracked_payments: HashSet::new(),
+        })
+    }
+
+    async fn handle(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        match message {
+            LndTrackerMessage::ReserveInvoiceTracking(hash, reply) => {
+                let res = if state.tracked_invoices.contains(&hash) {
+                    InvoiceTrackingReservationResult::AlreadyTracked
+                } else if state.tracked_invoices.len() >= MAX_TRACKED_INVOICES {
+                    InvoiceTrackingReservationResult::CapacityExceeded
+                } else {
+                    state.tracked_invoices.insert(hash);
+                    InvoiceTrackingReservationResult::Reserved
+                };
+                let _ = reply.send(res);
+            }
+            LndTrackerMessage::TrackInvoice(hash) => {
+                state.tracked_invoices.insert(hash);
+                self.backend.on_track_invoice(hash);
+            }
+            LndTrackerMessage::StopTracking(hash) => {
+                state.tracked_invoices.remove(&hash);
+            }
+            LndTrackerMessage::ReservePaymentTracking(hash, reply) => {
+                let res = if state.tracked_payments.contains(&hash) {
+                    PaymentTrackingReservationResult::AlreadyTracked
+                } else if state.tracked_payments.len() >= MAX_TRACKED_PAYMENTS {
+                    PaymentTrackingReservationResult::CapacityExceeded
+                } else {
+                    state.tracked_payments.insert(hash);
+                    PaymentTrackingReservationResult::Reserved
+                };
+                let _ = reply.send(res);
+            }
+            LndTrackerMessage::RestorePaymentTracking(hash)
+            | LndTrackerMessage::TrackPayment(hash) => {
+                state.tracked_payments.insert(hash);
+                self.backend.on_track_payment(hash);
+            }
+            LndTrackerMessage::StopTrackingPayment(hash) => {
+                state.tracked_payments.remove(&hash);
+            }
+            LndTrackerMessage::InvoiceTrackerCompleted { payment_hash, .. } => {
+                state.tracked_invoices.remove(&payment_hash);
+            }
+            LndTrackerMessage::PaymentTrackerCompleted { payment_hash, .. } => {
+                state.tracked_payments.remove(&payment_hash);
+            }
+            #[cfg(test)]
+            LndTrackerMessage::GetState(_) => {}
+        }
+        Ok(())
+    }
+}
+
+pub struct CchActor<S> {
+    _marker: std::marker::PhantomData<S>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulated_lnd: Option<Arc<dyn SimulatedLndBackend>>,
+}
 
 impl<S> Default for CchActor<S> {
     fn default() -> Self {
-        Self(std::marker::PhantomData)
+        Self {
+            _marker: std::marker::PhantomData,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulated_lnd: None,
+        }
+    }
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+impl<S> CchActor<S> {
+    pub fn with_simulated_lnd(backend: Arc<dyn SimulatedLndBackend>) -> Self {
+        Self {
+            _marker: std::marker::PhantomData,
+            simulated_lnd: Some(backend),
+        }
     }
 }
 
@@ -253,6 +414,8 @@ pub struct CchState<S> {
     pub(super) fiber_agent_ref: CchFiberAgentRef,
     pub(super) node_keypair: Option<(PublicKey, SecretKey)>,
     pub(super) lnd_connection: LndConnectionInfo,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub(super) simulated_lnd: Option<Arc<dyn SimulatedLndBackend>>,
     lnd_invoice_client: Arc<dyn LndInvoiceClient>,
     pub(super) lnd_tracker: ActorRef<LndTrackerMessage>,
     pub(super) scheduler: ActorRef<SchedulerMessage>,
@@ -311,16 +474,34 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
             None => None,
         };
         let lnd_connection = LndConnectionInfo::new(lnd_rpc_url, cert, macaroon);
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let simulated_lnd = self.simulated_lnd.clone();
         #[cfg(test)]
-        let lnd_invoice_client = args.lnd_invoice_client.unwrap_or_else(|| {
+        let lnd_invoice_client: Arc<dyn LndInvoiceClient> =
+            args.lnd_invoice_client.unwrap_or_else(|| {
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if let Some(backend) = simulated_lnd.clone() {
+                    return Arc::new(SimulatedLndInvoiceClient { backend });
+                }
+                Arc::new(TonicLndInvoiceClient {
+                    connection: lnd_connection.clone(),
+                })
+            });
+        #[cfg(not(test))]
+        let lnd_invoice_client: Arc<dyn LndInvoiceClient> = {
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            if let Some(backend) = simulated_lnd.clone() {
+                Arc::new(SimulatedLndInvoiceClient { backend })
+            } else {
+                Arc::new(TonicLndInvoiceClient {
+                    connection: lnd_connection.clone(),
+                })
+            }
+            #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
             Arc::new(TonicLndInvoiceClient {
                 connection: lnd_connection.clone(),
             })
-        });
-        #[cfg(not(test))]
-        let lnd_invoice_client: Arc<dyn LndInvoiceClient> = Arc::new(TonicLndInvoiceClient {
-            connection: lnd_connection.clone(),
-        });
+        };
 
         let node_keypair = args.node_keypair.map(|kp| {
             let private_key: Privkey = <[u8; 32]>::try_from(kp.as_ref())
@@ -335,6 +516,29 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
 
         // Create LND tracker port and subscribe
         let lnd_port = Arc::new(OutputPort::default());
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let lnd_tracker = if let Some(backend) = simulated_lnd.clone() {
+            Actor::spawn_linked(
+                None,
+                SimulatedLndTrackerActor { backend },
+                lnd_port.clone(),
+                myself.get_cell(),
+            )
+            .await?
+            .0
+        } else {
+            LndTrackerActor::start(
+                LndTrackerArgs {
+                    port: lnd_port.clone(),
+                    lnd_connection: lnd_connection.clone(),
+                    tracker: args.tracker.clone(),
+                    token: args.token.clone(),
+                },
+                myself.get_cell(),
+            )
+            .await?
+        };
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
         let lnd_tracker = LndTrackerActor::start(
             LndTrackerArgs {
                 port: lnd_port.clone(),
@@ -390,6 +594,8 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
             store: args.store,
             node_keypair,
             lnd_connection,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulated_lnd,
             lnd_invoice_client,
             lnd_tracker,
             scheduler,
@@ -437,7 +643,14 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
         };
 
         #[cfg(not(target_family = "wasm"))]
-        state.task_tracker.spawn_blocking(load_snapshot);
+        {
+            #[cfg(feature = "simulation")]
+            if crate::simulation::is_running() {
+                state.task_tracker.spawn(async move { load_snapshot() });
+                return Ok(());
+            }
+            state.task_tracker.spawn_blocking(load_snapshot);
+        }
         #[cfg(target_family = "wasm")]
         state.task_tracker.spawn(async move { load_snapshot() });
 

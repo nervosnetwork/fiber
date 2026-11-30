@@ -3,13 +3,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fiber_types::{Hash256, Pubkey, TlcInfo};
 use ractor::{ActorCell, ActorId};
-use rand::{rngs::StdRng, SeedableRng};
+use rand::{rngs::StdRng, RngCore, SeedableRng};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::fiber::types::FiberMessage;
@@ -32,9 +32,11 @@ thread_local! {
 struct Environment {
     seed: u64,
     random: StdRng,
-    pauses: BTreeMap<(PausePoint, Pubkey, Hash256), Pause>,
+    pauses: BTreeMap<(PausePoint, Option<Pubkey>, Hash256), Pause>,
     mailbox_delays: BTreeMap<ActorId, MailboxRule>,
     settlements: Option<Vec<TlcSettlement>>,
+    nonce_rotations: BTreeMap<(Hash256, Pubkey, u64, u8), u64>,
+    lsp_outcome_failures: BTreeMap<(Pubkey, Hash256), (usize, Arc<AtomicUsize>)>,
 }
 
 struct Pause {
@@ -63,6 +65,8 @@ pub fn run<T>(seed: u64, clock: fn() -> Option<u64>, run: impl FnOnce() -> T) ->
             pauses: BTreeMap::new(),
             mailbox_delays: BTreeMap::new(),
             settlements: None,
+            nonce_rotations: BTreeMap::new(),
+            lsp_outcome_failures: BTreeMap::new(),
         });
     });
     let _reset = Reset;
@@ -125,6 +129,18 @@ pub fn fill_random(dest: &mut [u8]) {
     with_random(|rng| rng.fill_bytes(dest));
 }
 
+/// Fill `dest` from the active deterministic simulation RNG if a simulation is running.
+pub fn try_fill_random(dest: &mut [u8]) -> bool {
+    ENVIRONMENT.with_borrow_mut(|environment| {
+        if let Some(env) = environment.as_mut() {
+            env.random.fill_bytes(dest);
+            true
+        } else {
+            false
+        }
+    })
+}
+
 /// Derive simulation entropy from a logical owner rather than task scheduling order.
 pub(crate) fn keyed_random(domain: &[u8], context: &[u8]) -> [u8; 32] {
     ENVIRONMENT.with_borrow(|environment| {
@@ -134,6 +150,28 @@ pub(crate) fn keyed_random(domain: &[u8], context: &[u8]) -> [u8; 32] {
         material.extend_from_slice(domain);
         material.extend_from_slice(context);
         ckb_hash::blake2b_256(&material)
+    })
+}
+
+/// Return a deterministic per-key rotation sequence so reconnect nonce refreshes generate
+/// distinct nonces instead of colliding with the initial allocation.
+pub(crate) fn next_nonce_rotation(
+    channel_id: Hash256,
+    owner: Pubkey,
+    number: u64,
+    purpose: u8,
+) -> u64 {
+    ENVIRONMENT.with_borrow_mut(|environment| {
+        let rotations = &mut environment
+            .as_mut()
+            .expect("active simulation")
+            .nonce_rotations;
+        let entry = rotations
+            .entry((channel_id, owner, number, purpose))
+            .or_insert(0);
+        let current = *entry;
+        *entry = current.saturating_add(1);
+        current
     })
 }
 
@@ -159,6 +197,16 @@ pub fn indexed_funding_outpoints(
 /// Verify that the raw pending payment-hash secondary indexes match persisted channel states.
 pub fn verify_payment_hash_index(store: &Store) -> Result<(), String> {
     store.simulation_verify_payment_hash_index()
+}
+
+/// Return all persisted invoice statuses sorted by payment hash.
+pub fn all_invoice_statuses(store: &Store) -> Vec<(Hash256, crate::invoice::CkbInvoiceStatus)> {
+    store.simulation_all_invoice_statuses()
+}
+
+/// Return `(payment_hash, preimage)` pairs for invoices that are not `Paid` (unrevealed secrets).
+pub fn unpaid_invoice_preimages(store: &Store) -> Vec<(Hash256, Hash256)> {
+    store.simulation_unpaid_invoice_preimages()
 }
 
 /// One endpoint's durable balance change from fulfilling a TLC.
@@ -357,7 +405,12 @@ pub fn pause_before_commitment_ack(
     channel: Hash256,
     preceding_hits: usize,
 ) -> CommitmentPause {
-    arm(PausePoint::CommitmentAck, node, channel, preceding_hits)
+    arm(
+        PausePoint::CommitmentAck,
+        Some(node),
+        channel,
+        preceding_hits,
+    )
 }
 
 /// Pause a relay after it persists downstream fulfillment and before sending it upstream.
@@ -366,7 +419,54 @@ pub fn pause_before_forwarding_fulfill(
     downstream: Hash256,
     preceding_hits: usize,
 ) -> CommitmentPause {
-    arm(PausePoint::ForwardFulfill, node, downstream, preceding_hits)
+    arm(
+        PausePoint::ForwardFulfill,
+        Some(node),
+        downstream,
+        preceding_hits,
+    )
+}
+
+/// Pause after a payer channel persists a valid fulfillment and before waking its payment actor.
+pub fn pause_after_channel_fulfill_persisted(
+    node: Pubkey,
+    channel: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::ChannelFulfillPersistedBeforePaymentNotify,
+        Some(node),
+        channel,
+        preceding_hits,
+    )
+}
+
+/// Pause after an attempt persists its fulfillment proof and before its aggregate session does.
+pub fn pause_after_attempt_preimage_persisted(
+    node: Pubkey,
+    channel: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::AttemptPreimagePersistedBeforeSession,
+        Some(node),
+        channel,
+        preceding_hits,
+    )
+}
+
+/// Pause after payment success is durable and before acknowledging the channel removal outbox.
+pub fn pause_after_payment_success_persisted(
+    node: Pubkey,
+    channel: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::PaymentSuccessPersistedBeforeRemoveAck,
+        Some(node),
+        channel,
+        preceding_hits,
+    )
 }
 
 /// Pause a funding channel after a resulting state is durably written.
@@ -375,7 +475,12 @@ pub fn pause_after_funding_state(
     channel: Hash256,
     preceding_hits: usize,
 ) -> CommitmentPause {
-    arm(PausePoint::FundingPersisted, node, channel, preceding_hits)
+    arm(
+        PausePoint::FundingPersisted,
+        Some(node),
+        channel,
+        preceding_hits,
+    )
 }
 
 /// Pause after a durable channel ID rewrite before notifying the network actor.
@@ -384,7 +489,12 @@ pub fn pause_after_channel_id_rewrite(
     old_id: Hash256,
     preceding_hits: usize,
 ) -> CommitmentPause {
-    arm(PausePoint::ChannelIdRewritten, node, old_id, preceding_hits)
+    arm(
+        PausePoint::ChannelIdRewritten,
+        Some(node),
+        old_id,
+        preceding_hits,
+    )
 }
 
 /// Pause after `receive_ack_v2` persists `removed_confirmed_at` and before relaying removal effects.
@@ -395,7 +505,7 @@ pub fn pause_after_remove_confirmed(
 ) -> CommitmentPause {
     arm(
         PausePoint::RemoveConfirmedBeforeRelay,
-        node,
+        Some(node),
         channel,
         preceding_hits,
     )
@@ -409,7 +519,7 @@ pub fn pause_after_peer_fail_recorded(
 ) -> CommitmentPause {
     arm(
         PausePoint::PeerFailRecordedBeforeAck,
-        node,
+        Some(node),
         channel,
         preceding_hits,
     )
@@ -423,7 +533,7 @@ pub fn pause_after_invoice_marked_received(
 ) -> CommitmentPause {
     arm(
         PausePoint::InvoiceMarkedReceived,
-        node,
+        Some(node),
         payment_hash,
         preceding_hits,
     )
@@ -437,7 +547,7 @@ pub fn pause_after_lsp_dispatching(
 ) -> CommitmentPause {
     arm(
         PausePoint::LspDispatching,
-        node,
+        Some(node),
         payment_hash,
         preceding_hits,
     )
@@ -451,7 +561,7 @@ pub fn pause_before_lsp_settling_upstream(
 ) -> CommitmentPause {
     arm(
         PausePoint::LspSettlingUpstream,
-        node,
+        Some(node),
         payment_hash,
         preceding_hits,
     )
@@ -465,7 +575,7 @@ pub fn pause_after_lsp_invoice_registered(
 ) -> CommitmentPause {
     arm(
         PausePoint::LspInvoiceRegistered,
-        node,
+        Some(node),
         payment_hash,
         preceding_hits,
     )
@@ -479,7 +589,7 @@ pub fn pause_before_forwarding_fail(
 ) -> CommitmentPause {
     arm(
         PausePoint::ForwardRemoveFail,
-        node,
+        Some(node),
         downstream,
         preceding_hits,
     )
@@ -493,16 +603,189 @@ pub fn pause_after_closing_signed_persisted(
 ) -> CommitmentPause {
     arm(
         PausePoint::ClosingSignedPersisted,
-        node,
+        Some(node),
         channel,
         preceding_hits,
     )
+}
+
+/// Pause after `handle_commitment_signed_command` persists outgoing updates/CS and before sending them.
+pub fn pause_after_commitment_signed_persisted(
+    node: Pubkey,
+    channel: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::CommitmentSignedPersisted,
+        Some(node),
+        channel,
+        preceding_hits,
+    )
+}
+
+/// Pause after force-close sends `ClosingTransactionPending` and before persisting `WAITING_COMMITMENT_CONFIRMATION`.
+pub fn pause_after_force_close_broadcast(
+    node: Pubkey,
+    channel: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::ForceCloseBroadcastBeforePersist,
+        Some(node),
+        channel,
+        preceding_hits,
+    )
+}
+
+/// Pause after cooperative close persists `ShutdownV2` and before sending it to the peer.
+pub fn pause_after_shutdown_persisted(
+    node: Pubkey,
+    channel: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::ShutdownPersistedBeforeSend,
+        Some(node),
+        channel,
+        preceding_hits,
+    )
+}
+
+/// Pause after cooperative close sends `ClosingTransactionPending` and before the actor returns.
+pub fn pause_after_coop_close_broadcast(
+    node: Pubkey,
+    channel: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::CoopCloseBroadcastBeforePersist,
+        Some(node),
+        channel,
+        preceding_hits,
+    )
+}
+
+/// Pause after `on_peer_reconnected` rotates nonces and queues `ReestablishChannelV2`, before persisting state.
+pub fn pause_after_reestablish_sent(
+    node: Pubkey,
+    channel: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::ReestablishBeforePersist,
+        Some(node),
+        channel,
+        preceding_hits,
+    )
+}
+
+/// Pause after `WatchtowerActor` broadcasts a revocation or settlement tx and before updating local tracking/backoff.
+pub fn pause_after_watchtower_tx_sent(channel: Hash256, preceding_hits: usize) -> CommitmentPause {
+    arm(PausePoint::WatchtowerTxSent, None, channel, preceding_hits)
+}
+
+/// Pause after `LspService` receives `Ok(())` from `DispatchBufferedTrampoline` and before persisting `InFlight`.
+pub fn pause_after_lsp_dispatch_before_inflight(
+    node: Pubkey,
+    payment_hash: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::LspDispatchBeforeInFlight,
+        Some(node),
+        payment_hash,
+        preceding_hits,
+    )
+}
+
+/// Pause after `InvoiceRpcServerImpl::cancel_invoice` persists cancellation and before notifying `LspService`.
+pub fn pause_after_invoice_cancelled_before_lsp_notify(
+    node: Pubkey,
+    payment_hash: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::InvoiceCancelledBeforeLspNotify,
+        Some(node),
+        payment_hash,
+        preceding_hits,
+    )
+}
+
+/// Pause after `SettleHoldTlcSet` persists invoice/hold transitions and before relaying `RemoveTlc(Fulfill)`.
+pub fn pause_after_hold_tlc_settled_before_relay(
+    node: Pubkey,
+    payment_hash: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::HoldTlcSettledBeforeRelay,
+        Some(node),
+        payment_hash,
+        preceding_hits,
+    )
+}
+
+/// Pause after `OpenTenantChannel` persists the tenant opening record and before creating the outbound channel.
+pub fn pause_after_tenant_opening_persisted(
+    node: Pubkey,
+    temp_channel_id: Hash256,
+    preceding_hits: usize,
+) -> CommitmentPause {
+    arm(
+        PausePoint::OpenTenantChannelSplitWrite,
+        Some(node),
+        temp_channel_id,
+        preceding_hits,
+    )
+}
+
+/// Inject `failures` transient failures into `LspDeliveryPort::decide_payment_outcome` for `(node, payment_hash)`.
+/// Returns a counter incremented each time a simulated failure is injected.
+pub fn fail_lsp_payment_outcome(
+    node: Pubkey,
+    payment_hash: Hash256,
+    failures: usize,
+) -> Arc<AtomicUsize> {
+    let hits = Arc::new(AtomicUsize::new(0));
+    ENVIRONMENT.with_borrow_mut(|environment| {
+        environment
+            .as_mut()
+            .expect("active simulation")
+            .lsp_outcome_failures
+            .insert((node, payment_hash), (failures, hits.clone()));
+    });
+    hits
+}
+
+pub(crate) fn maybe_fail_lsp_payment_outcome(
+    node: Pubkey,
+    payment_hash: Hash256,
+) -> Option<&'static str> {
+    ENVIRONMENT.with_borrow_mut(|environment| {
+        let map = &mut environment.as_mut()?.lsp_outcome_failures;
+        let key = (node, payment_hash);
+        let entry = map.get_mut(&key)?;
+        if entry.0 == 0 {
+            map.remove(&key);
+            return None;
+        }
+        entry.0 -= 1;
+        entry.1.fetch_add(1, Ordering::Relaxed);
+        if entry.0 == 0 {
+            map.remove(&key);
+        }
+        Some("simulated transient decide_payment_outcome failure")
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PausePoint {
     CommitmentAck,
     ForwardFulfill,
+    ChannelFulfillPersistedBeforePaymentNotify,
+    AttemptPreimagePersistedBeforeSession,
+    PaymentSuccessPersistedBeforeRemoveAck,
     FundingPersisted,
     ChannelIdRewritten,
     RemoveConfirmedBeforeRelay,
@@ -513,11 +796,21 @@ enum PausePoint {
     LspInvoiceRegistered,
     ForwardRemoveFail,
     ClosingSignedPersisted,
+    CommitmentSignedPersisted,
+    ForceCloseBroadcastBeforePersist,
+    ShutdownPersistedBeforeSend,
+    CoopCloseBroadcastBeforePersist,
+    ReestablishBeforePersist,
+    WatchtowerTxSent,
+    LspDispatchBeforeInFlight,
+    InvoiceCancelledBeforeLspNotify,
+    HoldTlcSettledBeforeRelay,
+    OpenTenantChannelSplitWrite,
 }
 
 fn arm(
     point: PausePoint,
-    node: Pubkey,
+    node: Option<Pubkey>,
     channel: Hash256,
     preceding_hits: usize,
 ) -> CommitmentPause {
@@ -549,56 +842,156 @@ fn arm(
 }
 
 pub(crate) async fn after_commit_before_ack(node: Pubkey, channel: Hash256) {
-    pause_at(PausePoint::CommitmentAck, node, channel).await;
+    pause_at(PausePoint::CommitmentAck, Some(node), channel).await;
 }
 
 pub(crate) async fn before_forwarding_fulfill(node: Pubkey, channel: Hash256) {
-    pause_at(PausePoint::ForwardFulfill, node, channel).await;
+    pause_at(PausePoint::ForwardFulfill, Some(node), channel).await;
+}
+
+pub(crate) async fn after_channel_fulfill_persisted(node: Pubkey, channel: Hash256) {
+    pause_at(
+        PausePoint::ChannelFulfillPersistedBeforePaymentNotify,
+        Some(node),
+        channel,
+    )
+    .await;
+}
+
+pub(crate) async fn after_attempt_preimage_persisted(node: Pubkey, channel: Hash256) {
+    pause_at(
+        PausePoint::AttemptPreimagePersistedBeforeSession,
+        Some(node),
+        channel,
+    )
+    .await;
+}
+
+pub(crate) async fn after_payment_success_persisted(node: Pubkey, channel: Hash256) {
+    pause_at(
+        PausePoint::PaymentSuccessPersistedBeforeRemoveAck,
+        Some(node),
+        channel,
+    )
+    .await;
 }
 
 pub(crate) async fn after_funding_state(node: Pubkey, channel: Hash256) {
-    pause_at(PausePoint::FundingPersisted, node, channel).await;
+    pause_at(PausePoint::FundingPersisted, Some(node), channel).await;
 }
 
 pub(crate) async fn after_channel_id_rewrite(node: Pubkey, old_id: Hash256) {
-    pause_at(PausePoint::ChannelIdRewritten, node, old_id).await;
+    pause_at(PausePoint::ChannelIdRewritten, Some(node), old_id).await;
 }
 
 pub(crate) async fn after_remove_confirmed_before_relay(node: Pubkey, channel: Hash256) {
-    pause_at(PausePoint::RemoveConfirmedBeforeRelay, node, channel).await;
+    pause_at(PausePoint::RemoveConfirmedBeforeRelay, Some(node), channel).await;
 }
 
 pub(crate) async fn after_peer_fail_recorded(node: Pubkey, channel: Hash256) {
-    pause_at(PausePoint::PeerFailRecordedBeforeAck, node, channel).await;
+    pause_at(PausePoint::PeerFailRecordedBeforeAck, Some(node), channel).await;
 }
 
 pub(crate) async fn after_invoice_marked_received(node: Pubkey, payment_hash: Hash256) {
-    pause_at(PausePoint::InvoiceMarkedReceived, node, payment_hash).await;
+    pause_at(PausePoint::InvoiceMarkedReceived, Some(node), payment_hash).await;
 }
 
 #[cfg(feature = "lsp")]
 pub(crate) async fn after_lsp_dispatching(node: Pubkey, payment_hash: Hash256) {
-    pause_at(PausePoint::LspDispatching, node, payment_hash).await;
+    pause_at(PausePoint::LspDispatching, Some(node), payment_hash).await;
 }
 
 pub(crate) async fn before_lsp_settling_upstream(node: Pubkey, payment_hash: Hash256) {
-    pause_at(PausePoint::LspSettlingUpstream, node, payment_hash).await;
+    pause_at(PausePoint::LspSettlingUpstream, Some(node), payment_hash).await;
 }
 
 #[cfg(feature = "lsp")]
 pub(crate) async fn after_lsp_invoice_registered(node: Pubkey, payment_hash: Hash256) {
-    pause_at(PausePoint::LspInvoiceRegistered, node, payment_hash).await;
+    pause_at(PausePoint::LspInvoiceRegistered, Some(node), payment_hash).await;
 }
 
 pub(crate) async fn before_forwarding_fail(node: Pubkey, channel: Hash256) {
-    pause_at(PausePoint::ForwardRemoveFail, node, channel).await;
+    pause_at(PausePoint::ForwardRemoveFail, Some(node), channel).await;
 }
 
 pub(crate) async fn after_closing_signed_persisted(node: Pubkey, channel: Hash256) {
-    pause_at(PausePoint::ClosingSignedPersisted, node, channel).await;
+    pause_at(PausePoint::ClosingSignedPersisted, Some(node), channel).await;
 }
 
-async fn pause_at(point: PausePoint, node: Pubkey, channel: Hash256) {
+pub(crate) async fn after_commitment_signed_persisted(node: Pubkey, channel: Hash256) {
+    pause_at(PausePoint::CommitmentSignedPersisted, Some(node), channel).await;
+}
+
+pub(crate) async fn after_force_close_broadcast(node: Pubkey, channel: Hash256) {
+    pause_at(
+        PausePoint::ForceCloseBroadcastBeforePersist,
+        Some(node),
+        channel,
+    )
+    .await;
+}
+
+pub(crate) async fn after_shutdown_persisted(node: Pubkey, channel: Hash256) {
+    pause_at(PausePoint::ShutdownPersistedBeforeSend, Some(node), channel).await;
+}
+
+pub(crate) async fn after_coop_close_broadcast(node: Pubkey, channel: Hash256) {
+    pause_at(
+        PausePoint::CoopCloseBroadcastBeforePersist,
+        Some(node),
+        channel,
+    )
+    .await;
+}
+
+pub(crate) async fn after_reestablish_sent(node: Pubkey, channel: Hash256) {
+    pause_at(PausePoint::ReestablishBeforePersist, Some(node), channel).await;
+}
+
+#[cfg(feature = "watchtower")]
+pub(crate) async fn after_watchtower_tx_sent(channel: Hash256) {
+    pause_at(PausePoint::WatchtowerTxSent, None, channel).await;
+}
+
+#[cfg(feature = "lsp")]
+pub(crate) async fn after_lsp_dispatch_before_inflight(node: Pubkey, payment_hash: Hash256) {
+    pause_at(
+        PausePoint::LspDispatchBeforeInFlight,
+        Some(node),
+        payment_hash,
+    )
+    .await;
+}
+
+#[cfg(feature = "lsp")]
+pub(crate) async fn after_invoice_cancelled_before_lsp_notify(node: Pubkey, payment_hash: Hash256) {
+    pause_at(
+        PausePoint::InvoiceCancelledBeforeLspNotify,
+        Some(node),
+        payment_hash,
+    )
+    .await;
+}
+
+pub(crate) async fn after_hold_tlc_settled_before_relay(node: Pubkey, payment_hash: Hash256) {
+    pause_at(
+        PausePoint::HoldTlcSettledBeforeRelay,
+        Some(node),
+        payment_hash,
+    )
+    .await;
+}
+
+pub(crate) async fn after_tenant_opening_persisted(node: Pubkey, temp_channel_id: Hash256) {
+    pause_at(
+        PausePoint::OpenTenantChannelSplitWrite,
+        Some(node),
+        temp_channel_id,
+    )
+    .await;
+}
+
+async fn pause_at(point: PausePoint, node: Option<Pubkey>, channel: Hash256) {
     let pause = ENVIRONMENT.with_borrow_mut(|environment| {
         let pauses = &mut environment.as_mut()?.pauses;
         let key = (point, node, channel);
@@ -617,4 +1010,58 @@ async fn pause_at(point: PausePoint, node: Pubkey, channel: Hash256) {
         let _ = pause.reached.send(());
         let _ = pause.resume.await;
     }
+}
+
+pub use crate::fiber::gossip::{
+    GossipConfig, GossipService, SimulatedGossipHandle, SimulatedGossipTransport,
+};
+pub use crate::fiber::types::{GetBroadcastMessagesResult, GossipMessage};
+pub use crate::signing::SigningEvents;
+pub use lnd_grpc_tonic_client::{invoicesrpc as lnd_invoicesrpc, lnrpc as lnd_lnrpc};
+pub use tentacle::{service::SessionType as TentacleSessionType, SessionId as TentacleSessionId};
+pub use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+/// Build a deterministically signed BOLT11 hold invoice for simulated LND backends.
+pub fn build_simulated_bolt11_invoice(
+    currency: crate::invoice::Currency,
+    payment_hash: Hash256,
+    value_msat: u64,
+    cltv_expiry: u64,
+    expiry_secs: u64,
+    timestamp_secs: u64,
+) -> String {
+    use bitcoin::hashes::Hash as _;
+    use lightning_invoice::{Currency as LnCurrency, InvoiceBuilder as LnInvoiceBuilder};
+
+    let ln_currency = match currency {
+        crate::invoice::Currency::Fibb => LnCurrency::Bitcoin,
+        crate::invoice::Currency::Fibt => LnCurrency::BitcoinTestnet,
+        crate::invoice::Currency::Fibd => LnCurrency::Regtest,
+    };
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let private_key =
+        bitcoin::secp256k1::SecretKey::from_slice(&[0x44u8; 32]).expect("valid lnd key");
+    let hash =
+        bitcoin::hashes::sha256::Hash::from_slice(payment_hash.as_ref()).expect("32-byte hash");
+    LnInvoiceBuilder::new(ln_currency)
+        .description("sim CCH hold invoice".to_string())
+        .payment_hash(hash)
+        .payment_secret(lightning_invoice::PaymentSecret([0x45u8; 32]))
+        .duration_since_epoch(std::time::Duration::from_secs(timestamp_secs))
+        .min_final_cltv_expiry_delta(cltv_expiry)
+        .expiry_time(std::time::Duration::from_secs(expiry_secs))
+        .amount_milli_satoshis(value_msat)
+        .build_signed(|digest| secp.sign_ecdsa_recoverable(digest, &private_key))
+        .expect("signed simulated BOLT11 invoice")
+        .to_string()
+}
+
+/// Return the number of funding cells still held in `ckb::held_cells`.
+pub fn held_funding_cells_count() -> usize {
+    crate::ckb::held_cells::held_funding_count()
+}
+
+/// Clear held cell reservations owned by a crashed simulated host runtime.
+pub fn clear_held_cells_for_runtime_id(runtime_id: tokio::runtime::Id) {
+    crate::ckb::held_cells::clear_for_runtime_id(runtime_id);
 }

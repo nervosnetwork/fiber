@@ -793,7 +793,9 @@ async fn test_v2_remove_effects_wait_for_message_tail_even_after_partial_lookup_
         assert_eq!(actor.store.channel_state_writes.get(), 0);
         assert!(actor.store.preimage_removal_writes.borrow().is_empty());
         captured.lock().unwrap().clear();
-        actor.persist_state_and_publish_pending_effects(&mut state);
+        actor
+            .persist_state_and_publish_pending_effects(&mut state)
+            .await;
         assert_eq!(actor.store.channel_state_writes.get(), 1);
         let stored = actor.store.get_channel_actor_state(&id).unwrap();
         assert_eq!(
@@ -828,7 +830,9 @@ async fn test_v2_remove_effects_wait_for_message_tail_even_after_partial_lookup_
                 ]
             }
         );
-        actor.persist_state_and_publish_pending_effects(&mut state);
+        actor
+            .persist_state_and_publish_pending_effects(&mut state)
+            .await;
         capture_barrier(&network, id).await;
         assert_eq!(
             captured
@@ -865,7 +869,9 @@ async fn test_v2_remove_effects_wait_for_message_tail_even_after_partial_lookup_
                     .count(),
                 applied
             );
-            actor.persist_state_and_publish_pending_effects(&mut state);
+            actor
+                .persist_state_and_publish_pending_effects(&mut state)
+                .await;
             capture_barrier(&network, id).await;
             assert_eq!(
                 captured
@@ -918,7 +924,9 @@ async fn test_v2_remove_effects_precede_force_close_without_publishing_failed_re
     actor
         .apply_settled_remove_tlcs(&myself, &mut state, false)
         .await;
-    actor.persist_state_and_publish_pending_effects(&mut state);
+    actor
+        .persist_state_and_publish_pending_effects(&mut state)
+        .await;
     assert_eq!(
         (state.to_local_amount, state.to_remote_amount),
         (balances.0 - 2000, balances.1 + 2000)
@@ -1085,7 +1093,9 @@ async fn test_v2_lost_ack_handshakes_keep_restorable_sessions_and_fresh_nonce() 
             request.commitment_number
         );
         sender.validate_session().unwrap();
-        actor.persist_state_and_publish_pending_effects(&mut sender);
+        actor
+            .persist_state_and_publish_pending_effects(&mut sender)
+            .await;
         let stored = actor.store.get_channel_actor_state(&id).unwrap();
         let core = bincode::deserialize::<fiber_types::ChannelActorData>(
             &bincode::serialize(&stored.core).unwrap(),
@@ -1741,7 +1751,9 @@ async fn test_closed_channel_keeps_undelivered_outbox_recoverable() {
         )
         .await
         .unwrap();
-    actor.persist_state_and_publish_pending_effects(&mut state);
+    actor
+        .persist_state_and_publish_pending_effects(&mut state)
+        .await;
     let durable = a.store.get_channel_actor_state(&id).unwrap();
     durable.validate_session().unwrap();
     assert_eq!(durable.session.remove_effects.len(), 1);
@@ -1809,7 +1821,9 @@ async fn test_closed_channel_keeps_undelivered_outbox_recoverable() {
         )
         .await
         .unwrap();
-    actor.persist_state_and_publish_pending_effects(&mut completed);
+    actor
+        .persist_state_and_publish_pending_effects(&mut completed)
+        .await;
     assert_eq!(
         bincode::serialize(&a.get_channel_actor_state(id).core).unwrap(),
         before
@@ -2503,7 +2517,9 @@ async fn test_v2_receipt_only_saves_early_before_preimage_cleanup() {
         assert_eq!(captured.lock().unwrap().iter().filter(|message| matches!(message,
             FiberActorMessage::Notification(NetworkServiceEvent::PreimageRemoved(hash)) if *hash == add.payment_hash)).count(), if fulfill && !retain { 1 } else { 0 });
         captured.lock().unwrap().clear();
-        actor.persist_state_and_publish_pending_effects(&mut state);
+        actor
+            .persist_state_and_publish_pending_effects(&mut state)
+            .await;
         assert_eq!(actor.store.channel_state_writes.get(), early_writes + 1);
         assert_eq!(
             actor
@@ -2741,7 +2757,9 @@ async fn assert_closed_v2_retry_queue_hands_off_adds_and_keeps_chain_obligations
         "retain the signed history, do not fabricate an ACK"
     );
     state.validate_session().unwrap();
-    actor.persist_state_and_publish_pending_effects(&mut state);
+    actor
+        .persist_state_and_publish_pending_effects(&mut state)
+        .await;
     let mut restored = ChannelActorState::from(a.store.get_channel_actor_state(&id).unwrap().core);
     restored.network = Some(network.clone().into());
     restored.validate_session().unwrap();
@@ -3978,7 +3996,9 @@ async fn assert_v2_force_closing_removal_is_committed_and_published_without_cs()
             capture_barrier(&network, id).await;
             assert!(take_wire_messages(&captured).is_empty());
             assert_eq!(actor.store.channel_state_writes.get(), 0);
-            actor.persist_state_and_publish_pending_effects(&mut state);
+            actor
+                .persist_state_and_publish_pending_effects(&mut state)
+                .await;
         }
         capture_barrier(&network, id).await;
         let wire = take_wire_messages(&captured);
@@ -4033,7 +4053,9 @@ async fn assert_v2_force_closing_removal_is_committed_and_published_without_cs()
                 .outbound_status(),
             fiber_types::OutboundTlcStatus::RemoteRemoved
         );
-        actor.persist_state_and_publish_pending_effects(&mut state);
+        actor
+            .persist_state_and_publish_pending_effects(&mut state)
+            .await;
         capture_barrier(&network, id).await;
         assert!(
             take_wire_messages(&captured).is_empty(),
@@ -4041,7 +4063,9 @@ async fn assert_v2_force_closing_removal_is_committed_and_published_without_cs()
         );
         let mut restored = ChannelActorState::from(durable.core);
         restored.network = Some(network.clone().into());
-        actor.persist_state_and_publish_pending_effects(&mut restored);
+        actor
+            .persist_state_and_publish_pending_effects(&mut restored)
+            .await;
         capture_barrier(&network, id).await;
         let replayed = take_wire_messages(&captured);
         assert_eq!(replayed.len(), 1);
@@ -4082,7 +4106,9 @@ async fn test_v2_preparation_failure_keeps_pending_updates_unpublished() {
         .handle_commitment_signed_command(&myself, &mut state)
         .await
         .is_err());
-    actor.persist_state_and_publish_pending_effects(&mut state);
+    actor
+        .persist_state_and_publish_pending_effects(&mut state)
+        .await;
     capture_barrier(&network, id).await;
     assert!(take_wire_messages(&captured).is_empty());
     assert_eq!(actor.store.channel_state_writes.get(), 1);
@@ -6249,7 +6275,9 @@ async fn test_v2_onchain_relay_confirmation_drops_matching_remove_effect() {
         state.session.remove_effects.is_empty(),
         "the matching remove effect must be dropped"
     );
-    actor.persist_state_and_publish_pending_effects(&mut state);
+    actor
+        .persist_state_and_publish_pending_effects(&mut state)
+        .await;
     assert!(
         a.store
             .get_channel_actor_state(&id)
@@ -6611,7 +6639,9 @@ async fn test_v2_committed_batch_recovers_every_publication_cut_without_id_reuse
             assert_eq!(sender.state, ChannelState::ChannelReady);
             assert_eq!(receiver.state, ChannelState::ChannelReady);
             assert_eq!(sender.replayed_tlc_updates_v2, 0);
-            actor.persist_state_and_publish_pending_effects(&mut sender);
+            actor
+                .persist_state_and_publish_pending_effects(&mut sender)
+                .await;
             for tlc_id in 1763..=if next_payment { 1765 } else { 1764 } {
                 let offered = sender
                     .tlc_state

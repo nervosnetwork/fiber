@@ -70,10 +70,14 @@ pub(super) fn allocate_nonce(
             NoncePurposeV2::Closing => 2,
             NoncePurposeV2::ChannelAnnouncement => 3,
         };
+        let rotation = crate::simulation::next_nonce_rotation(channel_id, owner, number, purpose);
         let mut context = channel_id.as_ref().to_vec();
         context.extend_from_slice(&owner.serialize());
         context.extend_from_slice(&number.to_le_bytes());
         context.push(purpose);
+        if rotation > 0 {
+            context.extend_from_slice(&rotation.to_le_bytes());
+        }
         crate::simulation::keyed_random(b"channel-signing-nonce", &context)
     } else {
         crate::with_random(|rng| rng.random::<[u8; 32]>())

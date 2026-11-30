@@ -3199,11 +3199,13 @@ where
                     }
                 }
             }
-            FiberActorCommand::SettleHoldTlcSet(payment_hash) => {
-                self.settle_hold_tlc_set(myself, state, payment_hash);
+            FiberActorCommand::SettleHoldTlcSet(_) => {
+                unreachable!("SettleHoldTlcSet is dispatched asynchronously in handle_command")
             }
-            FiberActorCommand::SettleReceivedHoldTlcSet(payment_hash) => {
-                self.settle_received_hold_tlc_set(myself, state, payment_hash);
+            FiberActorCommand::SettleReceivedHoldTlcSet(_) => {
+                unreachable!(
+                    "SettleReceivedHoldTlcSet is dispatched asynchronously in handle_command"
+                )
             }
             FiberActorCommand::SettleOnChainFulfilledInvoice(payment_hash) => {
                 self.settle_onchain_fulfilled_invoice(payment_hash);
@@ -3346,7 +3348,17 @@ where
             FiberActorCommand::GetPayment(payment_hash, reply) => {
                 match self.on_get_payment(&payment_hash) {
                     Ok(payment) => {
+                        let reconcile_fulfillment = payment.payment_preimage.is_some()
+                            && self.store.get_persisted_payment_status(payment_hash)
+                                != Some(PaymentStatus::Success);
                         let _ = reply.send(Ok(payment));
+                        if reconcile_fulfillment {
+                            myself
+                                .send_message(FiberActorMessage::new_command(
+                                    FiberActorCommand::PaymentTlcUpdated(payment_hash),
+                                ))
+                                .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+                        }
                     }
                     Err(e) => {
                         let _ = reply.send(Err(e.to_string()));
@@ -3452,6 +3464,15 @@ where
             | FiberActorCommand::RemoteForceShutdownChannel(..)) => {
                 Box::pin(self.handle_channel_lifecycle_command(myself, state, command))
             }
+            FiberActorCommand::SettleHoldTlcSet(payment_hash) => Box::pin(async move {
+                self.settle_hold_tlc_set(myself, state, payment_hash).await;
+                Ok(())
+            }),
+            FiberActorCommand::SettleReceivedHoldTlcSet(payment_hash) => Box::pin(async move {
+                self.settle_received_hold_tlc_set(myself, state, payment_hash)
+                    .await;
+                Ok(())
+            }),
             command @ (FiberActorCommand::PaymentTlcUpdated(..)
             | FiberActorCommand::ReconcileOnChainPayerTlc { .. }
             | FiberActorCommand::CompleteClosedLocalAdd { .. }
@@ -3525,16 +3546,19 @@ where
                 let result = if !state.in_process_peers.contains_key(&pubkey) {
                     Err(format!("in-process peer {pubkey:?} is not registered"))
                 } else {
-                    if let Some(channel_ids) = state.peer_channel_index.get_channels(&pubkey) {
-                        for channel_id in channel_ids {
-                            if let Err(error) =
-                                Box::pin(state.reestablish_channel(channel_id)).await
-                            {
-                                error!(
-                                    "Failed to reestablish in-process channel {:x}: {:?}",
-                                    channel_id, error
-                                );
-                            }
+                    let mut channel_ids: Vec<_> = state
+                        .peer_channel_index
+                        .get_channels(&pubkey)
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    channel_ids.sort();
+                    for channel_id in channel_ids {
+                        if let Err(error) = Box::pin(state.reestablish_channel(channel_id)).await {
+                            error!(
+                                "Failed to reestablish in-process channel {:x}: {:?}",
+                                channel_id, error
+                            );
                         }
                     }
                     Ok(())
@@ -4426,6 +4450,8 @@ where
                 result: None,
                 terminated: false,
             });
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::after_tenant_opening_persisted(state.get_public_key(), temp_id).await;
         match Box::pin(state.create_outbound_channel_with_external_funding(command)).await {
             Ok((_, id)) => {
                 let (sender, _receiver) = tokio::sync::oneshot::channel();
@@ -5152,6 +5178,8 @@ where
             }
             settlement_state_changed = false;
         }
+        let mut invoice_hashes: Vec<_> = invoice_hashes.into_iter().collect();
+        invoice_hashes.sort_unstable();
         for payment_hash in invoice_hashes {
             self.settle_onchain_fulfilled_invoice(payment_hash);
         }
@@ -5201,6 +5229,8 @@ where
         }
         // As in the live-channel path, wake the payer only after ownership changes
         // are durable. Its reconciliation reply preceded this channel write.
+        let mut updated_payments: Vec<_> = updated_payments.into_iter().collect();
+        updated_payments.sort_unstable();
         for session_key in updated_payments {
             let _ = state.network.send_message(FiberActorMessage::new_command(
                 FiberActorCommand::PaymentTlcUpdated(session_key),
@@ -5410,7 +5440,7 @@ where
         }
     }
 
-    fn settle_hold_tlc_set(
+    async fn settle_hold_tlc_set(
         &self,
         myself: FiberActorRef,
         state: &mut FiberActorState<S, C>,
@@ -5430,10 +5460,18 @@ where
             &in_flight_fails,
         )
         .run();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if !settlements.is_empty() {
+            crate::simulation::after_hold_tlc_settled_before_relay(
+                state.get_public_key(),
+                payment_hash,
+            )
+            .await;
+        }
         self.apply_tlc_settlements(myself, state, settlements, Some(payment_hash));
     }
 
-    fn settle_received_hold_tlc_set(
+    async fn settle_received_hold_tlc_set(
         &self,
         myself: FiberActorRef,
         state: &mut FiberActorState<S, C>,
@@ -5457,6 +5495,14 @@ where
             &in_flight_fails,
         )
         .run();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if !settlements.is_empty() {
+            crate::simulation::after_hold_tlc_settled_before_relay(
+                state.get_public_key(),
+                payment_hash,
+            )
+            .await;
+        }
         self.apply_tlc_settlements(myself, state, settlements, Some(payment_hash));
     }
 
@@ -7438,8 +7484,11 @@ where
             #[cfg(not(target_arch = "wasm32"))]
             PublicNetworkCommand::SetDeliveryPort(port) => {
                 state.fiber.delivery_port = Some(port);
-                let deferred =
-                    std::mem::take(&mut state.fiber.deferred_hosted_trampoline_settlements);
+                let mut deferred: Vec<_> =
+                    std::mem::take(&mut state.fiber.deferred_hosted_trampoline_settlements)
+                        .into_iter()
+                        .collect();
+                deferred.sort_unstable();
                 for session_key in deferred {
                     state
                         .fiber
@@ -8215,13 +8264,20 @@ pub trait NetworkActorStateStore {
 static CHANNEL_ACTOR_NAME_PREFIX: AtomicU64 = AtomicU64::new(0u64);
 
 // ractor requires that the actor name is unique, so we add a prefix to the actor name.
-fn generate_channel_actor_name(local_pubkey: &Pubkey, remote_pubkey: &Pubkey) -> String {
-    format!(
+// Under simulation, omit global registry enrollment (matching PaymentActor and NetworkActor)
+// so crashed/dropped simulation runtimes never leak entries into ractor's process-global registry
+// or depend on cross-run counter values.
+fn generate_channel_actor_name(local_pubkey: &Pubkey, remote_pubkey: &Pubkey) -> Option<String> {
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    if crate::simulation::is_running() {
+        return None;
+    }
+    Some(format!(
         "Channel-{} {:?} <-> {:?}",
         CHANNEL_ACTOR_NAME_PREFIX.fetch_add(1, Ordering::AcqRel),
         local_pubkey,
         remote_pubkey
-    )
+    ))
 }
 
 impl<S, C> FiberActorState<S, C>
@@ -8695,10 +8751,7 @@ where
         ));
         let (tx, rx) = oneshot::channel::<Hash256>();
         let channel = Actor::spawn_linked(
-            Some(generate_channel_actor_name(
-                &self.get_public_key(),
-                &remote_pubkey,
-            )),
+            generate_channel_actor_name(&self.get_public_key(), &remote_pubkey),
             ChannelActor::new(
                 self.get_public_key(),
                 remote_pubkey,
@@ -8846,10 +8899,7 @@ where
         };
         let (tx, rx) = oneshot::channel::<Hash256>();
         let channel = Actor::spawn_linked(
-            Some(generate_channel_actor_name(
-                &self.get_public_key(),
-                &remote_pubkey,
-            )),
+            generate_channel_actor_name(&self.get_public_key(), &remote_pubkey),
             ChannelActor::new(
                 self.get_public_key(),
                 remote_pubkey,
@@ -8969,10 +9019,7 @@ where
         ));
         let (tx, rx) = oneshot::channel::<Hash256>();
         let channel = Actor::spawn_linked(
-            Some(generate_channel_actor_name(
-                &self.get_public_key(),
-                &remote_pubkey,
-            )),
+            generate_channel_actor_name(&self.get_public_key(), &remote_pubkey),
             ChannelActor::new(
                 self.get_public_key(),
                 remote_pubkey,
@@ -9619,10 +9666,7 @@ where
 
         debug!("Restoring persisted channel actor {:x}", &channel_id);
         let (channel, _) = Actor::spawn_linked(
-            Some(generate_channel_actor_name(
-                &self.get_public_key(),
-                &remote_pubkey,
-            )),
+            generate_channel_actor_name(&self.get_public_key(), &remote_pubkey),
             ChannelActor::new(
                 self.get_public_key(),
                 remote_pubkey,
@@ -9916,7 +9960,9 @@ where
     }
 
     fn persist_live_channels_offline_for_shutdown(&self) {
-        for channel_id in self.channels.keys().copied().collect::<Vec<_>>() {
+        let mut channel_ids: Vec<_> = self.channels.keys().copied().collect();
+        channel_ids.sort_unstable();
+        for channel_id in channel_ids {
             let Some(mut channel_state) = self.store.get_channel_actor_state(&channel_id) else {
                 continue;
             };
@@ -10340,7 +10386,19 @@ where
                     const MAX_ATTEMPTS: usize = 5;
                     let mut backoff = Duration::from_millis(500);
                     for attempt in 1..=MAX_ATTEMPTS {
-                        match port.decide_payment_outcome(request.clone()).await {
+                        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                        let decision_res = if let Some(sim_err) =
+                            crate::simulation::maybe_fail_lsp_payment_outcome(
+                                sim_node_pubkey,
+                                session_key.payment_hash,
+                            ) {
+                            Err(sim_err.to_string())
+                        } else {
+                            port.decide_payment_outcome(request.clone()).await
+                        };
+                        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+                        let decision_res = port.decide_payment_outcome(request.clone()).await;
+                        match decision_res {
                             Ok(PaymentOutcomeDecision::SettleUpstream) => {
                                 #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
                                 crate::simulation::before_lsp_settling_upstream(
@@ -10544,6 +10602,8 @@ where
         let Some(payment_hashes) = self.pending_trampoline_settlements.remove(&channel_id) else {
             return;
         };
+        let mut payment_hashes: Vec<_> = payment_hashes.into_iter().collect();
+        payment_hashes.sort_unstable();
         for payment_hash in payment_hashes {
             let Some(session) = self.store.get_payment_session(payment_hash) else {
                 continue;
@@ -10782,6 +10842,8 @@ where
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::before_actor_message(myself.get_id()).await;
         match message {
             FiberActorMessage::Event(event) => {
                 if let Err(error) = self
@@ -11791,15 +11853,15 @@ pub(crate) async fn start_hosted_tenant_actor<
     let pubkey = config
         .try_public_key()
         .map_err(|error| format!("failed to read hosted tenant key: {error}"))?;
-    #[cfg(feature = "simulation")]
-    let actor_name = {
-        static HOSTED_TENANT_ACTOR_SEQ: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
-        let seq = HOSTED_TENANT_ACTOR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        format!("HostedTenant {pubkey:?} #{seq}")
-    };
-    #[cfg(not(feature = "simulation"))]
     let actor_name = format!("HostedTenant {pubkey:?}");
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    let actor_name = if crate::simulation::is_running() {
+        // Simulated host crashes replace the runtime but share Ractor's process registry.
+        // The host's root actor identifies one boot, including across repeated seed runs.
+        format!("sim-{}-{actor_name}", root_actor.get_id())
+    } else {
+        actor_name
+    };
     Actor::spawn_linked(
         Some(actor_name),
         HostedTenantActor::new(
