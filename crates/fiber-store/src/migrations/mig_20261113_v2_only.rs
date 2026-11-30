@@ -401,6 +401,9 @@ pub struct V1ChannelArchiveSummary {
     pub archived_keys: usize,
     /// Watchtower keys included in [`Self::archived_keys`].
     pub watchtower_keys: usize,
+    /// Exact local watchtower keys to delete without archiving (operator-selected orphans only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deleted_watchtower_keys: Vec<String>,
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -423,6 +426,24 @@ pub fn archive_v1_channels(
     channel_ids: &[Hash256],
     apply: bool,
 ) -> Result<Vec<V1ChannelArchiveSummary>, String> {
+    process_selected_channels(store, channel_ids, apply, false)
+}
+
+/// Archive selected V1 channels, or permanently delete their orphan local watchtower rows.
+pub fn drop_v1_channels(
+    store: &dyn MigrationStore,
+    channel_ids: &[Hash256],
+    apply: bool,
+) -> Result<Vec<V1ChannelArchiveSummary>, String> {
+    process_selected_channels(store, channel_ids, apply, true)
+}
+
+fn process_selected_channels(
+    store: &dyn MigrationStore,
+    channel_ids: &[Hash256],
+    apply: bool,
+    allow_orphan_deletion: bool,
+) -> Result<Vec<V1ChannelArchiveSummary>, String> {
     let version = store
         .get(MIGRATION_VERSION_KEY)
         .ok_or_else(|| "database has no version; refusing to archive V1 channels".to_owned())?;
@@ -434,6 +455,7 @@ pub fn archive_v1_channels(
         ));
     }
 
+    let mut orphan_ids = Vec::new();
     let mut all_keys: Vec<Vec<u8>> = Vec::new();
     let mut seen = HashSet::new();
     let mut summaries = Vec::with_capacity(channel_ids.len());
@@ -441,6 +463,10 @@ pub fn archive_v1_channels(
     for channel_id in channel_ids {
         let actor = actor_key(channel_id);
         let Some(record) = read_channel_record(store, &actor, version)? else {
+            if allow_orphan_deletion {
+                orphan_ids.push(*channel_id);
+                continue;
+            }
             return Err(format!("V1 channel {channel_id} not found"));
         };
         let ChannelRecord::Legacy(channel) = record else {
@@ -525,10 +551,140 @@ pub fn archive_v1_channels(
             }),
             archived_keys,
             watchtower_keys,
+            deleted_watchtower_keys: Vec::new(),
         });
     }
 
-    archive(store, &all_keys, apply)?;
+    let mut deletes = Vec::new();
+    if !orphan_ids.is_empty() {
+        summaries.extend(plan_orphan_removal(store, &orphan_ids, &mut deletes)?);
+    }
+    apply_selected_records(store, &all_keys, deletes, apply)?;
+    Ok(summaries)
+}
+
+fn plan_orphan_removal(
+    store: &dyn MigrationStore,
+    channel_ids: &[Hash256],
+    keys: &mut Vec<Vec<u8>>,
+) -> Result<Vec<V1ChannelArchiveSummary>, String> {
+    let mut summaries = Vec::new();
+    let mut seen = HashSet::new();
+    for id in channel_ids {
+        if !seen.insert(*id) {
+            continue;
+        }
+        let actor = actor_key(id);
+        for key in [
+            immutable_key(&actor)?,
+            archive_key(&actor),
+            [&[CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX], id.as_ref()].concat(),
+        ] {
+            if store.get(&key).is_some() {
+                return Err(format!("Channel {id} has channel or settlement state; refusing orphan watchtower deletion"));
+            }
+        }
+        let watch = [&[WATCHTOWER_CHANNEL_PREFIX], id.as_ref()].concat();
+        let bytes = store
+            .get(&watch)
+            .ok_or_else(|| format!("Local watchtower entry for {id} not found"))?;
+        let record: OldChannelData = decode_exact(&bytes)
+            .map_err(|_| format!("Watchtower entry for {id} is not in the released 0.10 layout"))?;
+        check_id(&watch, &record.channel_id)?;
+        if record.commitment_contract_features.bits() != 0 {
+            return Err(format!("Watchtower entry for {id} is not V1"));
+        }
+        let opening = [&[CHANNEL_OPEN_RECORD_PREFIX], id.as_ref()].concat();
+        let failed_open = if let Some(bytes) = store.get(&opening) {
+            let open: OldChannelOpenRecord = decode_exact(&bytes)?;
+            check_id(&opening, &open.channel_id)?;
+            if open.status != OldChannelOpeningStatus::Failed
+                || open.commitment_contract_features.bits() != 0
+            {
+                return Err(format!(
+                    "Channel {id} has an unfinished or non-V1 opening record"
+                ));
+            }
+            true
+        } else {
+            false
+        };
+        // A failed opening can leave a replay template after its actor disappears.
+        // Use its commitment input for inspection only; never retire replay data here.
+        let diff_key = [&[PENDING_COMMIT_DIFF_PREFIX], id.as_ref()].concat();
+        let funding = if let Some(bytes) = store.get(&diff_key) {
+            let diff: fiber_types_0100::CommitDiff = decode_exact(&bytes)?;
+            check_id(&diff_key, &diff.channel_id)?;
+            let inputs = diff.commit_tx.raw().inputs();
+            if !failed_open
+                || diff.version != fiber_types_0100::CURRENT_COMMIT_DIFF_VERSION
+                || !diff.replay_updates.is_empty()
+                || inputs.len() != 1
+            {
+                return Err(format!(
+                    "Channel {id} has unresolved commitment replay data"
+                ));
+            }
+            inputs.get(0).map(|input| input.previous_output())
+        } else {
+            None
+        };
+        let start = keys.len();
+        keys.push(watch);
+        let superseded = [&[WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX], id.as_ref()].concat();
+        if let Some(bytes) = store.get(&superseded) {
+            decode_exact::<Vec<fiber_types_0100::SettlementData>>(&bytes)
+                .map_err(|_| format!("Invalid local superseded settlements for {id}"))?;
+            keys.push(superseded);
+        }
+        let opening = if failed_open { "Failed (retained)" } else { "absent" };
+        let replay = if funding.is_some() { "retained" } else { "absent" };
+        let local = hex_bytes(&record.local_funding_pubkey.serialize());
+        let remote = hex_bytes(&record.remote_funding_pubkey.serialize());
+        summaries.push(V1ChannelArchiveSummary {
+            channel_id: *id,
+            state: format!("Orphan local V1 watchtower; on-chain settlement UNKNOWN. Opening: {opening}; commitment replay: {replay}. Local/remote funding pubkeys: {local}/{remote}"),
+            funding_tx_hash: funding.as_ref().map(|out| format!("0x{}", hex_bytes(out.tx_hash().as_slice()))),
+            funding_outpoint: funding.as_ref().map(|out| {
+                let index: u32 = out.index().unpack();
+                format!("0x{}:{index}", hex_bytes(out.tx_hash().as_slice()))
+            }),
+            archived_keys: 0,
+            watchtower_keys: 0,
+            deleted_watchtower_keys: keys[start..]
+                .iter()
+                .map(|key| format!("0x{}", hex_bytes(key)))
+                .collect(),
+        });
+    }
+    // These indexes are not keyed by channel id. Check them once per batch.
+    for (key, _) in store.iter_prefix(&[PUBKEY_CHANNEL_ID_PREFIX]) {
+        if let Some(id) = key.last_chunk::<32>().map(|id| Hash256::from(*id)) {
+            if seen.contains(&id) {
+                return Err(format!("Channel {id} still has a peer index"));
+            }
+        }
+    }
+    let mut by_id: std::collections::HashMap<_, _> =
+        summaries.iter_mut().map(|s| (s.channel_id, s)).collect();
+    for (key, bytes) in store.iter_prefix(&[CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX]) {
+        let id: Hash256 = decode_exact(&bytes)?;
+        if let Some(summary) = by_id.get_mut(&id) {
+            let out = OutPoint::from_slice(&key[1..])
+                .map_err(|_| format!("Invalid funding outpoint index for {id}"))?;
+            let hash = format!("0x{}", hex_bytes(out.tx_hash().as_slice()));
+            let index: u32 = out.index().unpack();
+            let funding = format!("{hash}:{index}");
+            if let Some(existing) = &summary.funding_outpoint {
+                if existing != &funding {
+                    return Err(format!("Conflicting funding outpoints for {id}: previously found {existing}, funding index {funding}. Verify both on chain; refusing deletion."));
+                }
+            }
+            summary.funding_tx_hash = Some(hash);
+            summary.funding_outpoint = Some(funding);
+            summary.state.push_str("; funding outpoint index retained");
+        }
+    }
     Ok(summaries)
 }
 
@@ -581,9 +737,17 @@ fn archived_or_closed_channel(
 }
 
 fn archive(store: &dyn MigrationStore, keys: &[Vec<u8>], apply: bool) -> Result<(), String> {
+    apply_selected_records(store, keys, Vec::new(), apply)
+}
+
+fn apply_selected_records(
+    store: &dyn MigrationStore,
+    archive_keys: &[Vec<u8>],
+    mut deletes: Vec<Vec<u8>>,
+    apply: bool,
+) -> Result<(), String> {
     let mut puts = Vec::new();
-    let mut deletes = Vec::new();
-    for key in keys {
+    for key in archive_keys {
         let Some(value) = store.get(key) else {
             continue;
         };
@@ -594,7 +758,7 @@ fn archive(store: &dyn MigrationStore, keys: &[Vec<u8>], apply: bool) -> Result<
         puts.push((target, value));
         deletes.push(key.clone());
     }
-    if apply && !puts.is_empty() {
+    if apply && !deletes.is_empty() {
         store.write_batch(&puts, &deletes);
     }
     Ok(())
@@ -630,6 +794,21 @@ fn scan(store: &dyn MigrationStore, apply: bool) -> Result<(), String> {
         ));
     }
     let upgrading = version != MIGRATION_DB_VERSION;
+    let rows = |prefix, table: &'static str| {
+        let phase = if apply { "apply" } else { "preflight" };
+        if upgrading {
+            tracing::info!(target: "fnn::migration", version = MIGRATION_DB_VERSION, phase, table, prefix, "Scanning database records");
+        }
+        let mut scanned = 0usize;
+        store.iter_prefix(&[prefix]).inspect(move |_| {
+            if upgrading {
+                scanned += 1;
+                if scanned.is_multiple_of(10_000) {
+                    tracing::info!(target: "fnn::migration", phase, table, prefix, scanned, "Database scan in progress");
+                }
+            }
+        })
+    };
     let mut blocked = Vec::new();
     let mut blocked_count = 0;
     let mut block = |id: String, state: String| {
@@ -640,7 +819,7 @@ fn scan(store: &dyn MigrationStore, apply: bool) -> Result<(), String> {
     };
     let mut mutable_records: HashSet<Hash256> = HashSet::new();
     let mut retired_v1_channels: HashSet<Hash256> = HashSet::new();
-    for (key, value) in store.iter_prefix(&[CHANNEL_ACTOR_STATE_PREFIX]) {
+    for (key, value) in rows(CHANNEL_ACTOR_STATE_PREFIX, "channel actors") {
         let immutable_key = immutable_key(&key)?;
         // Remembered for the reverse check below, without reading the mutable record again.
         if let Ok(id) = stored_channel_id(&key) {
@@ -731,7 +910,7 @@ fn scan(store: &dyn MigrationStore, apply: bool) -> Result<(), String> {
     // A missing actor is not enough: retain orphan openings backed by funding/watch data.
     let mut funded_channels = HashSet::new();
     if upgrading {
-        for (_, value) in store.iter_prefix(&[CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX]) {
+        for (_, value) in rows(CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX, "funding outpoints") {
             funded_channels.insert(decode_exact::<OldHash256>(&value)?);
         }
         for prefix in [
@@ -739,7 +918,7 @@ fn scan(store: &dyn MigrationStore, apply: bool) -> Result<(), String> {
             WATCHTOWER_CHANNEL_PREFIX,
             WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX,
         ] {
-            for (key, _) in store.iter_prefix(&[prefix]) {
+            for (key, _) in rows(prefix, "funding evidence indexes") {
                 if key.len() < 33 {
                     return Err("Invalid channel/watchtower index key".to_owned());
                 }
@@ -751,7 +930,7 @@ fn scan(store: &dyn MigrationStore, apply: bool) -> Result<(), String> {
     }
     // A fixed record nobody can read a channel from, or one that does not decode, never reaches a
     // getter (they iterate prefix 0), so check the other direction here.
-    for (key, value) in store.iter_prefix(&[CHANNEL_IMMUTABLE_STATE_PREFIX]) {
+    for (key, value) in rows(CHANNEL_IMMUTABLE_STATE_PREFIX, "immutable channels") {
         let id = stored_channel_id(&key)?;
         let _: ChannelImmutableData = decode_exact(&value)
             .map_err(|error| format!("Invalid fixed record of channel {id}: {error}"))?;
@@ -761,7 +940,7 @@ fn scan(store: &dyn MigrationStore, apply: bool) -> Result<(), String> {
             ));
         }
     }
-    for (key, value) in store.iter_prefix(&[CHANNEL_OPEN_RECORD_PREFIX]) {
+    for (key, value) in rows(CHANNEL_OPEN_RECORD_PREFIX, "channel openings") {
         if !upgrading {
             let record: ChannelOpenRecord = decode_exact(&value)?;
             check_id(&key, &record.channel_id)?;
@@ -804,7 +983,7 @@ fn scan(store: &dyn MigrationStore, apply: bool) -> Result<(), String> {
         }
     }
     // Watchtower protection is relevant even when this binary disables its runtime feature.
-    for (key, value) in store.iter_prefix(&[WATCHTOWER_CHANNEL_PREFIX]) {
+    for (key, value) in rows(WATCHTOWER_CHANNEL_PREFIX, "watchtower channels") {
         if !upgrading {
             let record: ChannelData = decode_exact(&value)?;
             if key.len() < 33 || key[key.len() - 32..] != record.channel_id.as_ref()[..] {
@@ -861,7 +1040,7 @@ fn scan(store: &dyn MigrationStore, apply: bool) -> Result<(), String> {
                 if !local_closed {
                     block(
                         record.channel_id.to_string(),
-                        "Local V1 watchtower entry has no safely closed matching local channel and funding keys".to_owned(),
+                        "Local V1 watchtower entry has no safely closed matching local channel and funding keys; if the actor is missing, inspect with drop-v1-channel --channel-id <id> --dry-run".to_owned(),
                     );
                 } else {
                     archive(
@@ -884,7 +1063,7 @@ fn scan(store: &dyn MigrationStore, apply: bool) -> Result<(), String> {
     if upgrading {
         // Released records have no hosted execution scope. Convert fields by name
         // so adding optional local metadata cannot shift bincode's nested layout.
-        for (key, value) in store.iter_prefix(&[PAYMENT_SESSION_PREFIX]) {
+        for (key, value) in rows(PAYMENT_SESSION_PREFIX, "payment sessions") {
             let old: fiber_types_0100::PaymentSession = match decode_exact(&value) {
                 Ok(old) => old,
                 Err(old_error) => match decode_exact::<fiber_types::PaymentSession>(&value) {
@@ -921,7 +1100,7 @@ fn scan(store: &dyn MigrationStore, apply: bool) -> Result<(), String> {
                 );
             }
         }
-        for (key, value) in store.iter_prefix(&[ATTEMPT_PREFIX]) {
+        for (key, value) in rows(ATTEMPT_PREFIX, "payment attempts") {
             let old: fiber_types_0100::Attempt = match decode_exact(&value) {
                 Ok(old) => old,
                 Err(old_error) => match decode_exact::<fiber_types::Attempt>(&value) {
@@ -960,7 +1139,10 @@ fn scan(store: &dyn MigrationStore, apply: bool) -> Result<(), String> {
                 );
             }
         }
-        for (key, value) in store.iter_prefix(&[WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX]) {
+        for (key, value) in rows(
+            WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX,
+            "superseded settlements",
+        ) {
             let snapshots: Vec<fiber_types_0100::SettlementData> = match decode_exact(&value) {
                 Ok(old) => old,
                 Err(old_error) => match decode_exact::<Vec<fiber_types::SettlementData>>(&value) {
@@ -980,7 +1162,7 @@ fn scan(store: &dyn MigrationStore, apply: bool) -> Result<(), String> {
             }
         }
     }
-    for (key, value) in store.iter_prefix(&[CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX]) {
+    for (key, value) in rows(CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX, "shutdown settlements") {
         let id = stored_channel_id(&key)?;
         if !upgrading {
             let _: ShutdownSettlementRecord = decode_exact(&value)

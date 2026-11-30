@@ -7,7 +7,8 @@ no usable local commitment transaction.
 
 `fnn drop-v1-channel` is an offline, pre-migration tool for that case. It copies
 the selected V1 channel records under the archived-V1 prefix and removes them
-from the active store, so the normal migration can proceed.
+from the active store. If the selected channel has no actor, it checks for orphan
+local V1 watchtower records and offers to **delete them without archiving**.
 
 ## Warning
 
@@ -35,7 +36,8 @@ fnn drop-v1-channel \
 ```
 
 `--dry-run` validates the selected channels and prints their state, funding
-transaction/outpoint, and the number of keys that would be archived. It does not
+transaction/outpoint, and either the number of keys to archive or the exact
+orphan watchtower keys to delete. It does not
 change any records.
 
 After reviewing the output, run the same command without `--dry-run` and confirm
@@ -51,7 +53,38 @@ fnn drop-v1-channel \
 Start the node afterwards to run the normal migration. The database version is
 not changed by this tool.
 
-## What is archived
+## Missing actor but local V1 watchtower entry exists
+
+Do **not** infer that a channel settled because its actor is missing or its
+opening status is `Failed`. With the node stopped and a backup available,
+inspect **one ID at a time**:
+
+```text
+fnn drop-v1-channel --store-path <base>/fiber/store \
+  --channel-id 0x<channel-id> --dry-run
+```
+
+If no actor exists, the tool checks the released 0.10 layout and the exact local key and decoded
+channel ID. It reports the public funding keys and any funding outpoint found
+in the index or a failed opening's replay template. It refuses live channel
+state, pending settlement/replay work, and conflicting funding outpoints. A
+conflict reports both outpoints for investigation; `--yes` cannot override it.
+
+On the **correct CKB network**, independently verify the funding transaction
+and its spends, including all commitment/TLC settlements. A spent funding
+output alone is not proof. If anything is unknown, keep the backup and the
+0.10 watchtower protection; do not apply. Only after verification, repeat the
+command without `--dry-run` and confirm to abandon that protection. Only the
+local V1 watchtower row and its local superseded settlement history are
+permanently deleted. No archive copy is created. Client rows, funding indexes, opening/replay evidence and the
+database version are untouched. One invalid ID rejects the entire batch.
+Startup migration never performs this deletion.
+
+During upgrade, the V2-only scan precedes P2P and RPC startup. Enable
+`RUST_LOG=fnn::migration=info` (or add that directive to your existing filter)
+to see the preflight/apply phase, table and progress every 10,000 rows.
+
+## What is archived when the actor exists
 
 - the V1 actor record;
 - the pubkey and funding-outpoint indexes;
@@ -69,7 +102,7 @@ image include it. It uses the store backend the binary was built with: RocksDB
 by default, or SQLite when the binary is built with the `sqlite` feature.
 
 The native CLI cannot open the browser store used by the WASM build. For WASM,
-`fiber-wasm` exposes the same operation as:
+`fiber-wasm` exposes the archive-only operation (no orphan deletion) as:
 
 ```text
 archive_v1_channels(config, database_prefix, channel_ids, apply)

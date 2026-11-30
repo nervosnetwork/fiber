@@ -19,6 +19,8 @@ use crate::backend::StorageBackend;
 use crate::db_migrate::DbMigrate;
 use crate::migration::MIGRATION_VERSION_KEY;
 
+#[path = "orphan_watchtower_tests.rs"]
+mod orphan_watchtower_tests;
 #[path = "payment_tests.rs"]
 mod payment_tests;
 #[path = "test_utils.rs"]

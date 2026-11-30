@@ -108,6 +108,43 @@ fn dry_run_does_not_prompt_or_write() {
 }
 
 #[test]
+fn orphan_watchtower_is_previewed_and_only_deleted_after_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_db(dir.path()).unwrap();
+    store.put(MIGRATION_VERSION_KEY, RELEASED_VERSION);
+    let mut watch = fiber_types_0100::ChannelData::samples(1).remove(0);
+    watch.commitment_contract_features = fiber_types_0100::CommitmentContractFeatures::LEGACY;
+    let key = [
+        &[fiber_types_0100::schema::WATCHTOWER_CHANNEL_PREFIX],
+        watch.channel_id.as_ref(),
+    ]
+    .concat();
+    let value = bincode::serialize(&watch).unwrap();
+    store.put(&key, &value);
+    drop(store);
+    let id = hex(watch.channel_id.as_ref());
+    let mut args = vec![
+        "--store-path",
+        dir.path().to_str().unwrap(),
+        "--channel-id",
+        &id,
+    ];
+    assert!(!run_tool(&args, Stdio::null()).status.success());
+    args.push("--dry-run");
+    let output = run_tool(&args, Stdio::null());
+    assert!(output.status.success(), "{output:?}");
+    let preview = String::from_utf8_lossy(&output.stderr);
+    assert!(preview.contains("on-chain settlement UNKNOWN"));
+    assert!(preview.contains(&format!("delete without archiving: {}", hex(&key))));
+    assert_eq!(Store::open_db(dir.path()).unwrap().get(&key), Some(value));
+    *args.last_mut().unwrap() = "--yes";
+    assert!(run_tool(&args, Stdio::null()).status.success());
+    let store = Store::open_db(dir.path()).unwrap();
+    assert!(store.get(&key).is_none());
+    assert!(store.get([&[240u8][..], &key].concat()).is_none());
+}
+
+#[test]
 fn confirmation_gate_and_apply_archive_the_channel() {
     let (dir, id) = create_v1_store();
     let mut child = Command::new(env!("CARGO_BIN_EXE_fnn"))
