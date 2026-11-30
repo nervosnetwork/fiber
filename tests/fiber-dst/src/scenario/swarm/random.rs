@@ -207,6 +207,7 @@ impl Driver {
         // Exercise dynamic `UpdateChannel` fee mutation on one live core edge before constructing
         // the workload `Ledger` so both channel announcements and ledger expectations stay in sync.
         if continuous {
+            let saved_chaos = self.chaos.take();
             if let Some(edge) = edges.first_mut() {
                 if self
                     .runtime
@@ -234,6 +235,7 @@ impl Driver {
                     self.coverage.hit("chaos_dynamic_update_channel");
                 }
             }
+            self.chaos = saved_chaos;
         }
         let mut ledger = Ledger::new(&edges);
 
@@ -440,8 +442,9 @@ impl Driver {
         };
 
         // Sync missed historical gossip announcements to nodes that crashed during funding
-        // before running healthy recovery probes.
+        // and advance past PaymentHistory's 60s failure-relaxation cooldown before healthy probes.
         self.runtime.sync_gossip()?;
+        self.advance_clock_by(61_000);
         let probes = self.select_recovery_probes(topology, &edges);
         let mut recovery = self.prepare_payments(probes, &mut invoices, &mut ledger)?;
         if !recovery.is_empty() {

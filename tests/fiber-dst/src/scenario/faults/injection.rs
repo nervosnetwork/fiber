@@ -632,6 +632,16 @@ impl Injection {
         }
     }
 
+    pub(in crate::scenario) fn fatal_sqlite_hit(&self, harness: &Harness) -> bool {
+        match *self {
+            Self::Sqlite { node, .. } => harness.disks[node].fatal_hit().is_some(),
+            Self::WatchtowerSqlite { node, .. } => {
+                harness.watchtower_disks[node].fatal_hit().is_some()
+            }
+            _ => false,
+        }
+    }
+
     pub(in crate::scenario) fn stop_after_sqlite_fault(self, harness: &mut Harness) {
         let Self::Sqlite { node, .. } = self else {
             unreachable!("expected SQLite injection");

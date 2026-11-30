@@ -713,7 +713,6 @@ impl Host {
             tokio::select! {
                 biased;
                 result = &mut runtime.task => {
-                    result.context("Fiber actor task failed")?;
                     if let Some(fault) = self.disk.fatal_hit() {
                         let disconnected = {
                             let mut nodes = self.nodes.borrow_mut();
@@ -734,6 +733,7 @@ impl Host {
                         drop(tasks);
                         return std::future::pending().await;
                     }
+                    result.context("Fiber actor task failed")?;
                     bail!("{} Fiber actor exited", NAMES[self.index]);
                 }
                 Some(result) = tasks.join_next() => {

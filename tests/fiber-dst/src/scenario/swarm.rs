@@ -125,6 +125,9 @@ impl Driver {
         );
         ledger.check_payments(self, &stress, false)?;
 
+        // Advance past PaymentHistory's 60s DEFAULT_MIN_FAIL_RELAX_INTERVAL so routes
+        // penalized during the fault wave are eligible again for healthy recovery probes.
+        self.advance_clock_by(61_000);
         let probes = [
             order(0, 0, Kind::Direct, 10_000),
             order(0, 3, Kind::Direct, 10_000),

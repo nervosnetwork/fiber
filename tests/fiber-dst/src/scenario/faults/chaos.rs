@@ -307,7 +307,8 @@ impl Chaos {
         let now = harness.elapsed();
         let mut index = 0;
         while index < self.active.len() {
-            if self.active[index].ends <= now {
+            if self.active[index].ends <= now || self.active[index].fault.fatal_sqlite_hit(harness)
+            {
                 let active = self.active.remove(index);
                 let hit = active.fault.hit(harness);
                 active.fault.heal(harness);
