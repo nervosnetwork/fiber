@@ -1660,7 +1660,7 @@ async fn test_periodic_reconnect_preserves_peer_response_wait_budget() {
 
     state.on_peer_disconnected();
     assert!(
-        state.ephemeral_config.paused_peer_response_wait_ms >= prior_elapsed,
+        state.ephemeral_config.paused_close_peer_response_wait_ms >= prior_elapsed,
         "disconnect must preserve elapsed online peer-response wait"
     );
 
@@ -1674,7 +1674,7 @@ async fn test_periodic_reconnect_preserves_peer_response_wait_budget() {
 
     state.session.closing = None;
     state.refresh_peer_response_wait_v2_after_reestablish();
-    assert_eq!(state.ephemeral_config.paused_peer_response_wait_ms, 0);
+    assert_eq!(state.ephemeral_config.paused_close_peer_response_wait_ms, 0);
 
     network.stop(None);
     net_task.await.unwrap();
@@ -1716,7 +1716,7 @@ async fn test_second_disconnect_during_syncing_excludes_offline_time_from_paused
 
     // Disconnect #1 while Online: records ~5s online wait.
     state.on_peer_disconnected();
-    let paused_after_first = state.ephemeral_config.paused_peer_response_wait_ms;
+    let paused_after_first = state.ephemeral_config.paused_close_peer_response_wait_ms;
     assert!(paused_after_first >= initial_online_wait && paused_after_first < 10_000);
 
     // Simulate a long offline interval (> PEER_CHANNEL_RESPONSE_TIMEOUT) followed by a reconnect
@@ -1727,7 +1727,7 @@ async fn test_second_disconnect_during_syncing_excludes_offline_time_from_paused
     state.on_peer_disconnected();
 
     assert_eq!(
-        state.ephemeral_config.paused_peer_response_wait_ms, paused_after_first,
+        state.ephemeral_config.paused_close_peer_response_wait_ms, paused_after_first,
         "disconnect during Syncing must preserve paused wait and exclude offline downtime"
     );
 
@@ -1764,7 +1764,7 @@ async fn test_prepare_outgoing_v2_replace_same_commitment_preserves_resumed_dead
 
     // Disconnect, refresh after reestablish, and re-sign the SAME unacknowledged commitment number.
     state.on_peer_disconnected();
-    assert!(state.ephemeral_config.paused_peer_response_wait_ms >= accrued_ms);
+    assert!(state.ephemeral_config.paused_ack_peer_response_wait_ms >= accrued_ms);
     state.refresh_peer_response_wait_v2_after_reestablish();
 
     let (replaced_cs, _) = state.prepare_outgoing_v2_with_replace(false, true).unwrap();
@@ -1787,8 +1787,9 @@ async fn test_prepare_outgoing_v2_replace_same_commitment_preserves_resumed_dead
 
 #[tokio::test]
 async fn test_remove_tlc_update_keeps_invoice_hold_until_channel_state_is_persisted() {
-    use crate::invoice::{Currency, InvoiceBuilder};
     use tokio::sync::mpsc;
+
+    use crate::invoice::{Currency, InvoiceBuilder};
 
     struct SettleCaptureActor {
         tx: mpsc::UnboundedSender<Hash256>,

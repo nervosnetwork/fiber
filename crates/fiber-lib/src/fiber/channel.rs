@@ -472,9 +472,12 @@ pub struct ChannelEphemeralConfig {
     pub is_internal_channel: bool,
     // Runtime state for external funding flow; this is intentionally not persisted.
     pub external_funding: ExternalFundingRuntime,
-    /// Online peer-response wait already accrued before disconnecting, so repeated
+    /// Online commitment-ack peer-response wait already accrued before disconnecting, so repeated
     /// disconnect/reconnect cycles cannot infinitely reset `PEER_CHANNEL_RESPONSE_TIMEOUT`.
-    pub paused_peer_response_wait_ms: u64,
+    pub paused_ack_peer_response_wait_ms: u64,
+    /// Online shutdown/closing peer-response wait already accrued before disconnecting, tracked
+    /// independently from commitment-ack wait.
+    pub paused_close_peer_response_wait_ms: u64,
 }
 
 impl Default for ChannelEphemeralConfig {
@@ -484,7 +487,8 @@ impl Default for ChannelEphemeralConfig {
             external_funding_timeout_seconds: DEFAULT_EXTERNAL_FUNDING_TIMEOUT_SECONDS,
             is_internal_channel: false,
             external_funding: Default::default(),
-            paused_peer_response_wait_ms: 0,
+            paused_ack_peer_response_wait_ms: 0,
+            paused_close_peer_response_wait_ms: 0,
         }
     }
 }
@@ -7051,7 +7055,8 @@ impl ChannelActorState {
         self.recovery_peer_v2 = None;
         self.replayed_tlc_updates_v2 = 0;
         self.resigning_outgoing_v2 = false;
-        self.ephemeral_config.paused_peer_response_wait_ms = 0;
+        self.ephemeral_config.paused_ack_peer_response_wait_ms = 0;
+        self.ephemeral_config.paused_close_peer_response_wait_ms = 0;
         self.clear_waiting_peer_response();
     }
 
@@ -7068,21 +7073,36 @@ impl ChannelActorState {
     }
 
     fn on_peer_disconnected(&mut self) {
-        // Accumulate online peer-response wait only while the channel was actually Online so a
-        // second disconnect during `Syncing` (or while already `Offline`) keeps the previously
-        // paused wait instead of charging the intervening offline period.
+        // Accumulate online peer-response wait independently for commitment ack and shutdown only
+        // while the channel was actually Online, so a second disconnect during `Syncing` (or while
+        // already `Offline`) keeps each previously paused wait instead of charging offline time.
         if self.connectivity_state == ChannelConnectivityState::Online {
-            if let Some(started) = self.peer_response_wait_v2() {
-                let elapsed = now_timestamp_as_millis_u64().saturating_sub(started);
-                self.ephemeral_config.paused_peer_response_wait_ms = self
+            let now = now_timestamp_as_millis_u64();
+            if let Some(started) = self.ack_peer_wait_v2() {
+                let elapsed = now.saturating_sub(started);
+                self.ephemeral_config.paused_ack_peer_response_wait_ms = self
                     .ephemeral_config
-                    .paused_peer_response_wait_ms
+                    .paused_ack_peer_response_wait_ms
                     .max(elapsed);
             } else {
-                self.ephemeral_config.paused_peer_response_wait_ms = 0;
+                self.ephemeral_config.paused_ack_peer_response_wait_ms = 0;
             }
-        } else if self.peer_response_wait_v2().is_none() {
-            self.ephemeral_config.paused_peer_response_wait_ms = 0;
+            if let Some(started) = self.close_peer_wait_v2() {
+                let elapsed = now.saturating_sub(started);
+                self.ephemeral_config.paused_close_peer_response_wait_ms = self
+                    .ephemeral_config
+                    .paused_close_peer_response_wait_ms
+                    .max(elapsed);
+            } else {
+                self.ephemeral_config.paused_close_peer_response_wait_ms = 0;
+            }
+        } else {
+            if self.ack_peer_wait_v2().is_none() {
+                self.ephemeral_config.paused_ack_peer_response_wait_ms = 0;
+            }
+            if self.close_peer_wait_v2().is_none() {
+                self.ephemeral_config.paused_close_peer_response_wait_ms = 0;
+            }
         }
         // Queued traffic is uncommitted; the peer replays its durable updates
         // after the next authenticated handshake. Keep the immutable signing
@@ -11022,22 +11042,29 @@ impl ChannelActorState {
         self.clear_waiting_peer_response();
         let ack_pending = self.ack_peer_wait_v2().is_some();
         let close_pending = self.close_peer_wait_v2().is_some();
+        if !ack_pending {
+            self.ephemeral_config.paused_ack_peer_response_wait_ms = 0;
+        }
+        if !close_pending {
+            self.ephemeral_config.paused_close_peer_response_wait_ms = 0;
+        }
         if !ack_pending && !close_pending {
-            self.ephemeral_config.paused_peer_response_wait_ms = 0;
             return;
         }
         let now = crate::now_timestamp_as_millis_u64();
-        let resumed_started_at =
-            now.saturating_sub(self.ephemeral_config.paused_peer_response_wait_ms);
+        let resumed_ack_started_at =
+            now.saturating_sub(self.ephemeral_config.paused_ack_peer_response_wait_ms);
+        let resumed_close_started_at =
+            now.saturating_sub(self.ephemeral_config.paused_close_peer_response_wait_ms);
         let session = &mut self.session;
         if ack_pending {
             if let Some(outgoing) = session.outgoing.as_mut() {
-                outgoing.peer_wait_started_at = resumed_started_at;
+                outgoing.peer_wait_started_at = resumed_ack_started_at;
             }
         }
         if close_pending {
             if let Some(closing) = session.closing.as_mut() {
-                closing.peer_wait_started_at = resumed_started_at;
+                closing.peer_wait_started_at = resumed_close_started_at;
             }
         }
     }
@@ -11422,13 +11449,13 @@ impl ChannelActorState {
         let peer_wait_started_at = if let Some(previous_started_at) = preserved_wait_started_at {
             // Re-signing the same unacknowledged commitment round (for example on reconnect) must
             // carry that round's resumed deadline instead of resetting PEER_CHANNEL_RESPONSE_TIMEOUT.
-            if self.ephemeral_config.paused_peer_response_wait_ms > 0 {
-                now.saturating_sub(self.ephemeral_config.paused_peer_response_wait_ms)
+            if self.ephemeral_config.paused_ack_peer_response_wait_ms > 0 {
+                now.saturating_sub(self.ephemeral_config.paused_ack_peer_response_wait_ms)
             } else {
                 previous_started_at
             }
         } else {
-            self.ephemeral_config.paused_peer_response_wait_ms = 0;
+            self.ephemeral_config.paused_ack_peer_response_wait_ms = 0;
             now
         };
         session.outgoing = Some(OutgoingCommitmentV2 {
@@ -11904,7 +11931,7 @@ where
         if let Some(info) = remote_shutdown_info {
             state.remote_shutdown_info = Some(info);
         }
-        state.ephemeral_config.paused_peer_response_wait_ms = 0;
+        state.ephemeral_config.paused_close_peer_response_wait_ms = 0;
         state.session.closing = Some(fiber_types::ClosingSessionV2 {
             peer_wait_started_at: crate::now_timestamp_as_millis_u64(),
             superseded_by_force_close: false,
@@ -13835,7 +13862,10 @@ where
             && state.ensure_v2_not_quarantined().is_ok()
             && state.peer_response_wait_v2().is_some()
         {
-            state.refresh_peer_response_wait_v2();
+            // Preserve any resumed online wait accrued before reconnect (e.g. when re-signing the
+            // same unacknowledged commitment round on an external-signer channel), while still
+            // starting fresh rounds from `now` when the corresponding paused wait is 0.
+            state.refresh_peer_response_wait_v2_after_reestablish();
             self.store.insert_channel_actor_state(state.clone());
             self.arm_peer_response_v2(state);
         }

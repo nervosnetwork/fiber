@@ -435,30 +435,41 @@ fn onchain_upstream_relay_already_handled(
     forwarding_tlc_id: u64,
     reason: &RemoveTlcReason,
 ) -> bool {
-    onchain_upstream_removed_reason_matches(channel_state, forwarding_tlc_id, reason)
-        || channel_state.is_closed()
+    if onchain_upstream_removed_reason_matches(channel_state, forwarding_tlc_id, reason) {
+        return true;
+    }
+    if !channel_state.is_closed() {
+        return false;
+    }
+    // A force-closed upstream channel that is still waiting for on-chain settlement still needs
+    // the preimage to claim its incoming TLC. Never discard a fulfillment relay until either the
+    // upstream TLC settled on-chain (matched above) or the upstream channel finished settlement.
+    !(matches!(reason, RemoveTlcReason::RemoveTlcFulfill(_))
+        && channel_state.is_waiting_onchain_settlement())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn count_active_hosted_tlcs(channel: &ChannelActorState) -> usize {
+    let pending_delivery = usize::from(channel.has_pending_tlc_delivery());
     // Cooperative close cannot settle TLCs on-chain, and any closed channel that is no longer
     // waiting for on-chain settlement has already completed reconciliation (even if a settled TLC
     // record remains after finalization deletes `shutdown_settlement_record`).
     if let ChannelState::Closed(flags) = channel.state {
         if flags.contains(CloseFlags::COOPERATIVE) || !channel.is_waiting_onchain_settlement() {
-            return 0;
+            return pending_delivery;
         }
     }
     // Failed/cancelled TLCs remain in `tlc_state` with `removed_confirmed_at` and
     // `AppliedFlags::REMOVE` until the next commitment calls `clean_up_failed_tlcs`.
-    channel
+    let active_tlcs = channel
         .tlc_state
         .all_tlcs()
         .filter(|tlc| {
             !(tlc.removed_confirmed_at.is_some()
                 && tlc.applied_flags.contains(AppliedFlags::REMOVE))
         })
-        .count()
+        .count();
+    active_tlcs.max(pending_delivery)
 }
 
 #[cfg(test)]
@@ -1895,7 +1906,8 @@ where
                 external_funding_timeout_seconds: config.external_funding_timeout_seconds,
                 external_funding: Default::default(),
                 is_internal_channel: false,
-                paused_peer_response_wait_ms: 0,
+                paused_ack_peer_response_wait_ms: 0,
+                paused_close_peer_response_wait_ms: 0,
             },
             inflight_payments: Default::default(),
             pending_trampoline_settlements: Default::default(),
@@ -1914,6 +1926,7 @@ where
             pending_channel_ready_retry_scans: Default::default(),
             pending_remove_tlcs: Default::default(),
             inflight_tracers: Default::default(),
+            published_channel_closed: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             delivery_port: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -3794,17 +3807,40 @@ where
                         match result {
                             Ok(()) | Err(ProcessingChannelError::WaitingTlcAck) => true,
                             Err(err) => {
-                                let already_handled_upstream = self
-                                    .store
-                                    .get_channel_actor_state(&forwarding_channel_id)
-                                    .is_some_and(|channel_state| {
+                                let upstream_state =
+                                    self.store.get_channel_actor_state(&forwarding_channel_id);
+                                let already_handled_upstream =
+                                    upstream_state.as_ref().is_some_and(|channel_state| {
                                         onchain_upstream_relay_already_handled(
-                                            &channel_state,
+                                            channel_state,
                                             forwarding_tlc_id,
                                             &reason,
                                         )
                                     });
                                 if !already_handled_upstream {
+                                    // If the upstream channel is force-closed and still waiting
+                                    // for on-chain settlement, durably record the preimage and
+                                    // re-notify the watchtower on each retry until the upstream
+                                    // claim settles.
+                                    if let RemoveTlcReason::RemoveTlcFulfill(fulfill) = &reason {
+                                        if upstream_state
+                                            .as_ref()
+                                            .is_some_and(|st| st.is_waiting_onchain_settlement())
+                                        {
+                                            self.store.insert_preimage(
+                                                payment_hash,
+                                                fulfill.payment_preimage,
+                                            );
+                                            myself
+                                                .send_message(FiberActorMessage::new_notification(
+                                                    NetworkServiceEvent::PreimageCreated(
+                                                        payment_hash,
+                                                        fulfill.payment_preimage,
+                                                    ),
+                                                ))
+                                                .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+                                        }
+                                    }
                                     error!(
                                         "Failed to relay on-chain resolved tlc {:?} upstream to channel {:?}: {}; will retry on next maintenance tick",
                                         forwarding_tlc_id, forwarding_channel_id, err
@@ -5089,11 +5125,95 @@ where
         SettleOnChainFulfilledInvoiceCommand::new(payment_hash, &self.store).run();
     }
 
+    fn rebuild_missing_hold_tlc_rows(&self) {
+        let existing_holds = self.store.get_node_hold_tlcs();
+        let now = now_timestamp_as_millis_u64();
+        let default_expire_at = now.saturating_add(crate::fiber::config::DEFAULT_HOLD_TLC_TIMEOUT);
+
+        for channel in self.store.get_all_channel_states() {
+            if channel.is_closed() {
+                continue;
+            }
+            let channel_id = channel.get_id();
+            for tlc in &channel.tlc_state.received_tlcs.tlcs {
+                if tlc.removed_reason.is_some()
+                    || tlc.status
+                        != fiber_types::TlcStatus::Inbound(fiber_types::InboundTlcStatus::Committed)
+                {
+                    continue;
+                }
+                let TLCId::Received(tlc_id) = tlc.tlc_id else {
+                    continue;
+                };
+                if !matches!(
+                    self.store.get_invoice_status(&tlc.payment_hash),
+                    Some(CkbInvoiceStatus::Open | CkbInvoiceStatus::Received)
+                ) {
+                    continue;
+                }
+                let already_indexed = existing_holds.get(&tlc.payment_hash).is_some_and(|rows| {
+                    rows.iter()
+                        .any(|row| row.channel_id == channel_id && row.tlc_id == tlc_id)
+                });
+                if already_indexed {
+                    continue;
+                }
+                let hold_expire_at = existing_holds
+                    .get(&tlc.payment_hash)
+                    .and_then(|rows| rows.iter().map(|row| row.hold_expire_at).max())
+                    .unwrap_or(default_expire_at);
+                self.store.insert_payment_hold_tlc(
+                    tlc.payment_hash,
+                    crate::fiber::types::HoldTlc {
+                        channel_id,
+                        tlc_id,
+                        hold_expire_at,
+                    },
+                );
+            }
+        }
+    }
+
+    fn is_hold_tlc_row_stale(&self, hold_tlc: &crate::fiber::types::HoldTlc) -> bool {
+        let Some(channel) = self.store.get_channel_actor_state(&hold_tlc.channel_id) else {
+            return true;
+        };
+        match channel.tlc_state.get(&TLCId::Received(hold_tlc.tlc_id)) {
+            None => true,
+            Some(tlc) => {
+                tlc.removed_reason.is_some() && tlc.applied_flags.contains(AppliedFlags::REMOVE)
+            }
+        }
+    }
+
     fn retry_hold_tlc_sets(&self, myself: &FiberActorRef, rearm_timeouts: bool) {
+        if rearm_timeouts {
+            // Rebuild any hold index entries lost if the node crashed between persisting an
+            // applied committed shard in channel state and calling `insert_payment_hold_tlc`.
+            self.rebuild_missing_hold_tlc_rows();
+        }
         let mut hold_sets: Vec<_> = self.store.get_node_hold_tlcs().into_iter().collect();
         hold_sets.sort_unstable_by_key(|(payment_hash, _)| *payment_hash);
 
         for (payment_hash, hold_tlcs) in hold_sets {
+            // Reconcile stale hold rows left behind by a crash between saving a failed removal
+            // and deleting the hold row, even when the invoice is `Received` without a preimage.
+            let mut live_hold_tlcs = Vec::with_capacity(hold_tlcs.len());
+            for hold_tlc in hold_tlcs {
+                if self.is_hold_tlc_row_stale(&hold_tlc) {
+                    self.store.remove_payment_hold_tlc(
+                        &payment_hash,
+                        &hold_tlc.channel_id,
+                        hold_tlc.tlc_id,
+                    );
+                } else {
+                    live_hold_tlcs.push(hold_tlc);
+                }
+            }
+            if live_hold_tlcs.is_empty() {
+                continue;
+            }
+
             let has_preimage = self.store.get_preimage(&payment_hash).is_some();
             if has_preimage {
                 // Give a complete set the chance to enter Received before handling timeouts.
@@ -5111,10 +5231,10 @@ where
             // Preserve set-wide expiry for hold invoices that don't have a preimage yet.
             let check_now = now_timestamp_as_millis_u64();
             let hold_set_expired = !has_preimage
-                && hold_tlcs
+                && live_hold_tlcs
                     .iter()
                     .any(|hold_tlc| check_now >= hold_tlc.hold_expire_at);
-            for hold_tlc in hold_tlcs {
+            for hold_tlc in live_hold_tlcs {
                 let timeout = move || {
                     FiberActorMessage::new_command(FiberActorCommand::TimeoutHoldTlc(
                         payment_hash,
@@ -5626,13 +5746,11 @@ where
                 let pubkey = state.get_remote_pubkey();
                 let tx_hash = tx.hash();
                 tracing::debug!(
-                    "channel {channel_id:?} cooperative close tx {tx_hash:?} confirmed on chain"
+                    "channel {channel_id:?} cooperative close tx {tx_hash:?} observed committed on chain; routing through confirmation tracer"
                 );
                 myself
                     .send_message(FiberActorMessage::Event(
-                        FiberActorEvent::ClosingTransactionConfirmed(
-                            pubkey, channel_id, tx_hash, false, false,
-                        ),
+                        FiberActorEvent::ClosingTransactionPending(channel_id, pubkey, tx, false),
                     ))
                     .expect(ASSUME_NETWORK_ACTOR_ALIVE);
                 return;
@@ -7478,6 +7596,8 @@ pub struct FiberActorState<S, C> {
     // Active in-flight CKB tx tracers by tx_hash. Stores actor refs so
     // send_tx can upgrade a trace-only actor with the actual transaction.
     inflight_tracers: HashMap<Hash256, ActorRef<InFlightCkbTxActorMessage>>,
+    // Deduplicate cooperative `NetworkServiceEvent::ChannelClosed` publications per (channel, tx).
+    published_channel_closed: HashSet<(Hash256, Byte32)>,
     // Optional trampoline-delivery policy. This is data-plane behavior rather than
     // public P2P runtime state, and is absent for ordinary nodes and hosted tenants.
     #[cfg(not(target_arch = "wasm32"))]
@@ -8742,6 +8862,7 @@ where
                 "hosted tenants do not accept inbound channels".into(),
             ));
         }
+        self.prune_expired_to_be_accepted_channels();
         let store = self.store.clone();
         let AcceptChannelCommand {
             temp_channel_id,
@@ -9805,8 +9926,12 @@ where
         }
 
         self.peer_channel_index.remove_channel(pubkey, channel_id);
-        if !force {
-            // Notify outside observers.
+        if !force
+            && self
+                .published_channel_closed
+                .insert((*channel_id, tx_hash.clone()))
+        {
+            // Notify outside observers at most once per (channel_id, tx_hash).
             self.network
                 .send_message(FiberActorMessage::new_notification(
                     NetworkServiceEvent::ChannelClosed(*pubkey, *channel_id, tx_hash.clone()),
