@@ -20,6 +20,7 @@ mod faults;
 mod funding;
 mod fuzz;
 mod hardening;
+mod hardening_review;
 mod historical;
 mod liveness;
 mod lsp;
@@ -86,6 +87,26 @@ pub enum HardeningProbe {
     SameNumberResignPreservesDeadline,
     /// Finalized force-closed hosted tenant channel with retained TLC must become evictable.
     FinalizedForceCloseHostedTenantIdle,
+    /// Upstream force-closed channel must keep preimage relay recoverable until watchtower receives it.
+    UpstreamForceClosePreimageRelay,
+    /// Cooperative close first inclusion must preserve watchtower watch until confirmation depth.
+    CoopCloseReorgPreservesWatch,
+    /// Crash between saving a committed MPP shard and indexing its hold row must recover all shards.
+    MppSplitWriteHoldRecovery,
+    /// Commitment ack and shutdown deadlines must resume independently across reconnects.
+    IndependentCommitAndShutdownDeadlines,
+    /// Re-signing an unacknowledged commitment via external signer must preserve the resumed deadline.
+    ExternalSignerResignPreservesDeadline,
+    /// Hosted tenant with undelivered `session.remove_effects` must remain active against eviction.
+    HostedTenantPendingDeliveryBlocksEviction,
+    /// Restart must reconcile and delete stale hold rows left under a `Received` invoice without preimage.
+    OrphanHoldRowCleanedAfterRestart,
+    /// Dual observation of a cooperative close by scanner and tracer must emit one `ChannelClosed` event.
+    SingleCloseNotificationOnDualObservation,
+    /// Direct `AcceptChannel` by temp ID must reject an offer past its expiry TTL before maintenance sweep.
+    ExpiredOfferRejectedOnDirectAccept,
+    /// SDK refund inference must reject snapshots exceeding `MAX_WITNESS_TLC_COUNT` before scanning.
+    SdkOversizedSnapshotBoundedBeforeRefundScan,
 }
 
 /// The scenario whose execution the seed controls.
@@ -226,7 +247,10 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     | Scenario::HistoricalP0Regressions
                     | Scenario::LivenessHangAndAutoForceClose
                     | Scenario::PeerProtocolDosAndFlood
-                    | Scenario::ProtocolStateMachineFuzz => &[(0, 1), (1, 2)],
+                    | Scenario::ProtocolStateMachineFuzz
+                    | Scenario::HardeningProbe(HardeningProbe::UpstreamForceClosePreimageRelay) => {
+                        &[(0, 1), (1, 2)]
+                    }
                     Scenario::AdversarialExhaustionAndRaces => {
                         &[(0, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1)]
                     }
@@ -250,6 +274,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         | Scenario::LspAdversarialExhaustion
                         | Scenario::HardeningProbe(
                             HardeningProbe::FinalizedForceCloseHostedTenantIdle
+                                | HardeningProbe::HostedTenantPendingDeliveryBlocksEviction
                         )
                 );
                 let random_has_lsp = matches!(scenario, Scenario::Random { lsp: true, .. });
@@ -274,12 +299,19 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                             | Scenario::ProtocolStateMachineFuzz
                             | Scenario::HardeningProbe(
                                 HardeningProbe::SameNumberResignPreservesDeadline
+                                    | HardeningProbe::IndependentCommitAndShutdownDeadlines
+                                    | HardeningProbe::ExternalSignerResignPreservesDeadline
                             )
                     ) {
                     Some(TowerMode::BuiltIn)
                 } else if matches!(
                     scenario,
-                    Scenario::HardeningProbe(HardeningProbe::OfferCollisionWatchtower)
+                    Scenario::HardeningProbe(
+                        HardeningProbe::OfferCollisionWatchtower
+                            | HardeningProbe::UpstreamForceClosePreimageRelay
+                            | HardeningProbe::CoopCloseReorgPreservesWatch
+                            | HardeningProbe::SingleCloseNotificationOnDualObservation
+                    )
                 ) {
                     Some(TowerMode::External)
                 } else {
@@ -463,6 +495,14 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     driver
                         .coverage
                         .record_never_violation("never:watchtower_watch_set_missing");
+                    return Err(err);
+                }
+                if let Err(err) =
+                    crate::oracle::ChannelCloseNotificationOracle::audit(&driver.runtime)
+                {
+                    driver
+                        .coverage
+                        .record_never_violation("never:duplicate_channel_closed_event");
                     return Err(err);
                 }
                 if !matches!(scenario, Scenario::ProtocolStateMachineFuzz) {

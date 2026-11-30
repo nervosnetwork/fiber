@@ -57,6 +57,34 @@ impl Driver {
             HardeningProbe::FinalizedForceCloseHostedTenantIdle => {
                 self.probe_finalized_force_close_hosted_tenant_idle()
             }
+            HardeningProbe::UpstreamForceClosePreimageRelay => {
+                self.probe_upstream_force_close_preimage_relay()
+            }
+            HardeningProbe::CoopCloseReorgPreservesWatch => {
+                self.probe_coop_close_reorg_preserves_watch()
+            }
+            HardeningProbe::MppSplitWriteHoldRecovery => self.probe_mpp_split_write_hold_recovery(),
+            HardeningProbe::IndependentCommitAndShutdownDeadlines => {
+                self.probe_independent_commit_and_shutdown_deadlines()
+            }
+            HardeningProbe::ExternalSignerResignPreservesDeadline => {
+                self.probe_external_signer_resign_preserves_deadline()
+            }
+            HardeningProbe::HostedTenantPendingDeliveryBlocksEviction => {
+                self.probe_hosted_tenant_pending_delivery_blocks_eviction()
+            }
+            HardeningProbe::OrphanHoldRowCleanedAfterRestart => {
+                self.probe_orphan_hold_row_cleaned_after_restart()
+            }
+            HardeningProbe::SingleCloseNotificationOnDualObservation => {
+                self.probe_single_close_notification_on_dual_observation()
+            }
+            HardeningProbe::ExpiredOfferRejectedOnDirectAccept => {
+                self.probe_expired_offer_rejected_on_direct_accept()
+            }
+            HardeningProbe::SdkOversizedSnapshotBoundedBeforeRefundScan => {
+                self.probe_sdk_oversized_snapshot_bounded_before_refund_scan()
+            }
         }
     }
 

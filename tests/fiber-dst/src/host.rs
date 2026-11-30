@@ -49,6 +49,7 @@ pub(crate) struct Slot {
     pub pending_channels: BTreeSet<Hash256>,
     pub expired_pending_offers: BTreeSet<Hash256>,
     pub aborted_channels: BTreeSet<Hash256>,
+    pub closed_events: Vec<(Hash256, Hash256)>,
     pub storage_failed: bool,
     pub broadcasts: Vec<BroadcastMessageWithTimestamp>,
 }
@@ -816,6 +817,16 @@ impl Host {
                             record(
                                 &self.trace,
                                 format_args!("{} funding aborted {id}", NAMES[self.index]),
+                            );
+                        }
+                        NetworkServiceEvent::ChannelClosed(_, id, tx_hash) => {
+                            let tx: Hash256 = tx_hash.into();
+                            self.nodes.borrow_mut()[self.index]
+                                .closed_events
+                                .push((id, tx));
+                            record(
+                                &self.trace,
+                                format_args!("{} channel closed {id} tx={tx}", NAMES[self.index]),
                             );
                         }
                         _ => {}

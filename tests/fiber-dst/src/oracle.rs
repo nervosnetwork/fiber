@@ -500,6 +500,8 @@ impl CoverageTracker {
             "never:monotonicity_regression",
             "never:secret_hygiene_violation",
             "never:sdk_mutation_on_rejection",
+            "never:duplicate_channel_closed_event",
+            "never:orphan_hold_tlc_row",
         ] {
             self.register_never_gate(gate);
         }
@@ -1426,7 +1428,75 @@ fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
     simulation::verify_payment_hash_index(store)
         .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} payment-hash index: {err}"))?;
     audit_payment_sessions_no_invalid_onion(store, label)?;
+    audit_no_orphan_hold_tlcs(store, &all_channels, label)?;
     Ok(())
+}
+
+/// Assert that every persisted `payment_hold_tlc` row still corresponds to an active,
+/// unremoved received TLC in durable channel state.
+pub(crate) fn audit_no_orphan_hold_tlcs(
+    store: &fnn::store::Store,
+    all_channels: &[fnn::fiber::channel::ChannelActorState],
+    label: &str,
+) -> Result<()> {
+    let channels: BTreeMap<Hash256, &fnn::fiber::channel::ChannelActorState> = all_channels
+        .iter()
+        .map(|state| (state.get_id(), state))
+        .collect();
+    for (payment_hash, hold_tlcs) in store.get_node_hold_tlcs() {
+        for hold in hold_tlcs {
+            let Some(channel) = channels.get(&hold.channel_id) else {
+                bail!(
+                    "StorageIntegrityOracle: {label} orphan payment_hold_tlc for payment {payment_hash} referencing missing channel {}",
+                    hold.channel_id
+                );
+            };
+            let tlc = channel
+                .tlc_state
+                .get(&fnn::fiber_types::TLCId::Received(hold.tlc_id));
+            let stale = match tlc {
+                None => true,
+                Some(info) => {
+                    info.removed_reason.is_some()
+                        && info
+                            .applied_flags
+                            .contains(fnn::fiber_types::AppliedFlags::REMOVE)
+                }
+            };
+            ensure!(
+                !stale,
+                "StorageIntegrityOracle: {label} orphan payment_hold_tlc for payment {payment_hash} on channel {} tlc_id={} (tlc_present={}, removed_reason={:?})",
+                hold.channel_id,
+                hold.tlc_id,
+                tlc.is_some(),
+                tlc.and_then(|t| t.removed_reason.as_ref()),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Global observer oracle asserting that `NetworkServiceEvent::ChannelClosed` is published at most
+/// once per `(channel_id, tx_hash)` on each node.
+pub(crate) struct ChannelCloseNotificationOracle;
+
+impl ChannelCloseNotificationOracle {
+    pub(crate) fn audit(harness: &Harness) -> Result<()> {
+        let slots = harness.nodes.borrow();
+        for (node, slot) in slots.iter().enumerate().take(harness.peers.len()) {
+            let mut seen: BTreeMap<(Hash256, Hash256), usize> = BTreeMap::new();
+            for &(channel_id, tx_hash) in &slot.closed_events {
+                let count = seen.entry((channel_id, tx_hash)).or_insert(0);
+                *count += 1;
+                ensure!(
+                    *count <= 1,
+                    "ChannelCloseNotificationOracle: node {} published duplicate NetworkServiceEvent::ChannelClosed for channel {channel_id} tx {tx_hash} (count={count})",
+                    NAMES[node],
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 fn check_sqlite_integrity(db_path: &std::path::Path, label: &str) -> Result<()> {

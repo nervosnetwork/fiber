@@ -425,6 +425,36 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "hardening-finalized-hosted-tenant-idle" => {
             Scenario::HardeningProbe(HardeningProbe::FinalizedForceCloseHostedTenantIdle)
         }
+        "hardening-upstream-force-close-preimage-relay" => {
+            Scenario::HardeningProbe(HardeningProbe::UpstreamForceClosePreimageRelay)
+        }
+        "hardening-coop-close-reorg-preserves-watch" => {
+            Scenario::HardeningProbe(HardeningProbe::CoopCloseReorgPreservesWatch)
+        }
+        "hardening-mpp-split-write-hold-recovery" => {
+            Scenario::HardeningProbe(HardeningProbe::MppSplitWriteHoldRecovery)
+        }
+        "hardening-independent-commit-shutdown-deadlines" => {
+            Scenario::HardeningProbe(HardeningProbe::IndependentCommitAndShutdownDeadlines)
+        }
+        "hardening-external-signer-resign-deadline" => {
+            Scenario::HardeningProbe(HardeningProbe::ExternalSignerResignPreservesDeadline)
+        }
+        "hardening-hosted-tenant-pending-delivery-eviction" => {
+            Scenario::HardeningProbe(HardeningProbe::HostedTenantPendingDeliveryBlocksEviction)
+        }
+        "hardening-orphan-hold-row-cleaned-restart" => {
+            Scenario::HardeningProbe(HardeningProbe::OrphanHoldRowCleanedAfterRestart)
+        }
+        "hardening-single-close-notification" => {
+            Scenario::HardeningProbe(HardeningProbe::SingleCloseNotificationOnDualObservation)
+        }
+        "hardening-expired-offer-direct-accept" => {
+            Scenario::HardeningProbe(HardeningProbe::ExpiredOfferRejectedOnDirectAccept)
+        }
+        "hardening-sdk-oversized-snapshot-refund" => {
+            Scenario::HardeningProbe(HardeningProbe::SdkOversizedSnapshotBoundedBeforeRefundScan)
+        }
         other => bail!("unknown corpus fixture scenario: {other}"),
     })
 }
