@@ -634,9 +634,9 @@ impl Injection {
 
     pub(in crate::scenario) fn fatal_sqlite_hit(&self, harness: &Harness) -> bool {
         match *self {
-            Self::Sqlite { node, .. } => harness.disks[node].fatal_hit().is_some(),
-            Self::WatchtowerSqlite { node, .. } => {
-                harness.watchtower_disks[node].fatal_hit().is_some()
+            Self::Sqlite { node, fault } => harness.disks[node].fatal_hit() == Some(fault),
+            Self::WatchtowerSqlite { node, fault } => {
+                harness.watchtower_disks[node].fatal_hit() == Some(fault)
             }
             _ => false,
         }
@@ -659,20 +659,20 @@ impl Injection {
                 harness.reset_link(from, to);
             }
             Self::Chain { node, .. } => harness.chain_access[node].set(ChainFault::Healthy),
-            Self::Sqlite { node, .. } => {
-                if harness.disks[node].fatal_hit().is_some() {
+            Self::Sqlite { node, fault } => {
+                if harness.disks[node].fatal_hit() == Some(fault) {
                     self.stop_after_sqlite_fault(harness);
                     harness.restart(node);
-                } else {
+                } else if harness.disks[node].fatal_hit().is_none() {
                     harness.disks[node].clear();
                 }
             }
-            Self::WatchtowerSqlite { node, .. } => {
-                if harness.watchtower_disks[node].fatal_hit().is_some() {
+            Self::WatchtowerSqlite { node, fault } => {
+                if harness.watchtower_disks[node].fatal_hit() == Some(fault) {
                     harness.crash_watchtower(node);
                     harness.watchtower_disks[node].clear();
                     harness.restart_watchtower(node);
-                } else {
+                } else if harness.watchtower_disks[node].fatal_hit().is_none() {
                     harness.watchtower_disks[node].clear();
                 }
             }

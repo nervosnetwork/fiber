@@ -123,8 +123,14 @@ impl ErrorOracle {
         drop(leaks);
         let errors = self.errors.lock().expect("error oracle lock");
         for entry in errors.iter() {
+            let is_injected_sqlite_poison_cascade = disk_fault_actually_hit
+                && entry.target.starts_with("fnn::actors")
+                && entry.message.contains("Actor unexpectedly panicked")
+                && entry.message.contains("lock poisoned");
             for &(pattern, reason) in FORBIDDEN_ERROR_PATTERNS {
-                if entry.message.contains(pattern) {
+                if entry.message.contains(pattern)
+                    && !(pattern == "lock poisoned" && is_injected_sqlite_poison_cascade)
+                {
                     coverage.record_never_violation("never:forbidden_error_log");
                     bail!(
                         "ErrorOracle caught forbidden error ({reason}): [{}] {}",
@@ -140,7 +146,8 @@ impl ErrorOracle {
                     || entry.message.contains("database table is locked")
                     || entry.message.contains("SQLITE_IOERR")
                     || entry.message.contains("SQLITE_FULL")
-                    || entry.message.contains("SQLITE_LOCKED");
+                    || entry.message.contains("SQLITE_LOCKED")
+                    || is_injected_sqlite_poison_cascade;
                 if !(disk_fault_actually_hit && is_injected_disk_error) {
                     coverage.record_never_violation("never:unexpected_actor_panic");
                     bail!(
