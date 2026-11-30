@@ -16,7 +16,8 @@ fn usage() -> &'static str {
      --store-path   Fiber store directory (the node's <base>/fiber/store).\n\
      --channel-id   Archive this V1 channel, or delete its orphan local watchtower rows. Repeatable.\n\
      --dry-run      Show what would be archived or permanently deleted without writing.\n\
-     --yes          Skip the interactive confirmation.\n\
+     --yes          Apply without a prompt or orphan evidence checks. Run --dry-run first.\n\
+                    --dry-run takes precedence over --yes and never writes.\n\
      \n\
      WARNING: this does not close the funding transaction. If the funding output is\n\
      already on chain, the funds can remain locked or be lost. Back up the store first."
@@ -103,18 +104,27 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
         ));
     }
 
-    let summaries = drop_v1_channels(&store_path, &channel_ids, false)?;
-    print_summaries(&summaries);
-    if dry_run {
-        eprintln!("\nDry run: no records were changed.");
-        return Ok(());
-    }
-
-    if !yes {
+    if dry_run || !yes {
+        let summaries = drop_v1_channels(&store_path, &channel_ids, false)?;
+        print_summaries(&summaries);
+        if dry_run {
+            eprintln!("\nDry run: no records were changed.");
+            return Ok(());
+        }
         confirm()?;
+    } else {
+        eprintln!("WARNING: --yes skips orphan evidence checks. Deleting local V1 watchtower rows permanently disables their protection, even if funding outpoints conflict. Back up the store and verify settlement on chain first.");
     }
 
     let applied = drop_v1_channels(&store_path, &channel_ids, true)?;
+    for summary in &applied {
+        for key in &summary.deleted_watchtower_keys {
+            eprintln!(
+                "channel {}: deleted local watchtower key {key} without archiving",
+                summary.channel_id
+            );
+        }
+    }
     eprintln!(
         "\nRemoved selected active V1 records for {} channel(s). The database version was not changed; start the node to run the normal migration.",
         applied.len()

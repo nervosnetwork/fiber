@@ -136,9 +136,31 @@ fn orphan_watchtower_is_previewed_and_only_deleted_after_confirmation() {
     let preview = String::from_utf8_lossy(&output.stderr);
     assert!(preview.contains("on-chain settlement UNKNOWN"));
     assert!(preview.contains(&format!("delete without archiving: {}", hex(&key))));
+    let store = Store::open_db(dir.path()).unwrap();
+    assert_eq!(store.get(&key), Some(value.clone()));
+    for hash in [[0x11; 32], [0x22; 32]] {
+        let index_key = [
+            &[fiber_types_0100::schema::CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX],
+            hash.as_slice(),
+            &0u32.to_le_bytes(),
+        ]
+        .concat();
+        store.put(index_key, bincode::serialize(&watch.channel_id).unwrap());
+    }
+    drop(store);
+
+    args.push("--yes");
+    let conflict = run_tool(&args, Stdio::null());
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("Conflicting funding outpoints"));
     assert_eq!(Store::open_db(dir.path()).unwrap().get(&key), Some(value));
-    *args.last_mut().unwrap() = "--yes";
-    assert!(run_tool(&args, Stdio::null()).status.success());
+
+    args.retain(|arg| *arg != "--dry-run");
+    let applied = run_tool(&args, Stdio::null());
+    assert!(applied.status.success(), "{applied:?}");
+    let log = String::from_utf8_lossy(&applied.stderr);
+    assert!(log.contains("--yes skips orphan evidence checks"));
+    assert!(log.contains(&format!("deleted local watchtower key {}", hex(&key))));
     let store = Store::open_db(dir.path()).unwrap();
     assert!(store.get(&key).is_none());
     assert!(store.get([&[240u8][..], &key].concat()).is_none());

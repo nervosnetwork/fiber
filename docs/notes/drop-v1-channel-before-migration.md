@@ -40,8 +40,9 @@ transaction/outpoint, and either the number of keys to archive or the exact
 orphan watchtower keys to delete. It does not
 change any records.
 
-After reviewing the output, run the same command without `--dry-run` and confirm
-the interactive prompt, or pass `--yes` for non-interactive use:
+Without flags, the command runs the preview and asks for confirmation only if
+the checks pass. With `--yes`, it applies directly without a preview or prompt;
+for orphan watchtower records this skips the evidence checks described below:
 
 ```text
 fnn drop-v1-channel \
@@ -64,17 +65,22 @@ fnn drop-v1-channel --store-path <base>/fiber/store \
   --channel-id 0x<channel-id> --dry-run
 ```
 
-If no actor exists, the tool checks the released 0.10 layout and the exact local key and decoded
-channel ID. It reports the public funding keys and any funding outpoint found
-in the index or a failed opening's replay template. It refuses live channel
-state, pending settlement/replay work, and conflicting funding outpoints. A
-conflict reports both outpoints for investigation; `--yes` cannot override it.
+The preview checks for opening, settlement, replay and peer-index state, and
+compares the funding outpoints in the index and replay template. If they
+conflict, it reports both and stops. `--dry-run --yes` is still a checked,
+read-only preview.
+
+**`--yes` without `--dry-run` skips these evidence checks**, even after a
+failed preview. It does not verify on-chain settlement. It still requires the
+released database version, absence of an active, immutable or archived actor
+record, and an exact local V1 watchtower row matching the specified ID.
+It does not force removal of a non-V1 channel or client-owned watchtower row.
 
 On the **correct CKB network**, independently verify the funding transaction
 and its spends, including all commitment/TLC settlements. A spent funding
 output alone is not proof. If anything is unknown, keep the backup and the
 0.10 watchtower protection; do not apply. Only after verification, repeat the
-command without `--dry-run` and confirm to abandon that protection. Only the
+command with `--yes` to abandon that protection despite a failed evidence check. Only the
 local V1 watchtower row and its local superseded settlement history are
 permanently deleted. No archive copy is created. Client rows, funding indexes, opening/replay evidence and the
 database version are untouched. One invalid ID rejects the entire batch.

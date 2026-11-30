@@ -430,6 +430,8 @@ pub fn archive_v1_channels(
 }
 
 /// Archive selected V1 channels, or permanently delete their orphan local watchtower rows.
+/// A preview inspects ancillary channel and funding evidence. Applying is an explicit
+/// abandonment: it checks the target's identity, not whether its funds are settled.
 pub fn drop_v1_channels(
     store: &dyn MigrationStore,
     channel_ids: &[Hash256],
@@ -557,7 +559,7 @@ fn process_selected_channels(
 
     let mut deletes = Vec::new();
     if !orphan_ids.is_empty() {
-        summaries.extend(plan_orphan_removal(store, &orphan_ids, &mut deletes)?);
+        summaries.extend(plan_orphan_removal(store, &orphan_ids, &mut deletes, !apply)?);
     }
     apply_selected_records(store, &all_keys, deletes, apply)?;
     Ok(summaries)
@@ -567,6 +569,7 @@ fn plan_orphan_removal(
     store: &dyn MigrationStore,
     channel_ids: &[Hash256],
     keys: &mut Vec<Vec<u8>>,
+    inspect_evidence: bool,
 ) -> Result<Vec<V1ChannelArchiveSummary>, String> {
     let mut summaries = Vec::new();
     let mut seen = HashSet::new();
@@ -575,13 +578,9 @@ fn plan_orphan_removal(
             continue;
         }
         let actor = actor_key(id);
-        for key in [
-            immutable_key(&actor)?,
-            archive_key(&actor),
-            [&[CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX], id.as_ref()].concat(),
-        ] {
+        for key in [immutable_key(&actor)?, archive_key(&actor)] {
             if store.get(&key).is_some() {
-                return Err(format!("Channel {id} has channel or settlement state; refusing orphan watchtower deletion"));
+                return Err(format!("Channel {id} has channel state; refusing orphan watchtower deletion"));
             }
         }
         let watch = [&[WATCHTOWER_CHANNEL_PREFIX], id.as_ref()].concat();
@@ -593,6 +592,32 @@ fn plan_orphan_removal(
         check_id(&watch, &record.channel_id)?;
         if record.commitment_contract_features.bits() != 0 {
             return Err(format!("Watchtower entry for {id} is not V1"));
+        }
+        let start = keys.len();
+        keys.push(watch);
+        let superseded = [&[WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX], id.as_ref()].concat();
+        if let Some(bytes) = store.get(&superseded) {
+            if inspect_evidence {
+                decode_exact::<Vec<fiber_types_0100::SettlementData>>(&bytes)
+                    .map_err(|_| format!("Invalid local superseded settlements for {id}"))?;
+            }
+            keys.push(superseded);
+        }
+        let mut summary = V1ChannelArchiveSummary {
+            channel_id: *id,
+            state: "Orphan local V1 watchtower; on-chain settlement UNKNOWN".into(),
+            funding_tx_hash: None,
+            funding_outpoint: None,
+            archived_keys: 0,
+            watchtower_keys: 0,
+            deleted_watchtower_keys: keys[start..].iter().map(|key| format!("0x{}", hex_bytes(key))).collect(),
+        };
+        if !inspect_evidence {
+            summaries.push(summary);
+            continue;
+        }
+        if store.get(&[&[CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX], id.as_ref()].concat()).is_some() {
+            return Err(format!("Channel {id} has settlement state; refusing orphan watchtower deletion"));
         }
         let opening = [&[CHANNEL_OPEN_RECORD_PREFIX], id.as_ref()].concat();
         let failed_open = if let Some(bytes) = store.get(&opening) {
@@ -629,33 +654,21 @@ fn plan_orphan_removal(
         } else {
             None
         };
-        let start = keys.len();
-        keys.push(watch);
-        let superseded = [&[WATCHTOWER_SUPERSEDED_SETTLEMENT_PREFIX], id.as_ref()].concat();
-        if let Some(bytes) = store.get(&superseded) {
-            decode_exact::<Vec<fiber_types_0100::SettlementData>>(&bytes)
-                .map_err(|_| format!("Invalid local superseded settlements for {id}"))?;
-            keys.push(superseded);
-        }
         let opening = if failed_open { "Failed (retained)" } else { "absent" };
         let replay = if funding.is_some() { "retained" } else { "absent" };
         let local = hex_bytes(&record.local_funding_pubkey.serialize());
         let remote = hex_bytes(&record.remote_funding_pubkey.serialize());
-        summaries.push(V1ChannelArchiveSummary {
-            channel_id: *id,
-            state: format!("Orphan local V1 watchtower; on-chain settlement UNKNOWN. Opening: {opening}; commitment replay: {replay}. Local/remote funding pubkeys: {local}/{remote}"),
-            funding_tx_hash: funding.as_ref().map(|out| format!("0x{}", hex_bytes(out.tx_hash().as_slice()))),
-            funding_outpoint: funding.as_ref().map(|out| {
-                let index: u32 = out.index().unpack();
-                format!("0x{}:{index}", hex_bytes(out.tx_hash().as_slice()))
-            }),
-            archived_keys: 0,
-            watchtower_keys: 0,
-            deleted_watchtower_keys: keys[start..]
-                .iter()
-                .map(|key| format!("0x{}", hex_bytes(key)))
-                .collect(),
-        });
+        summary.state.push_str(&format!(". Opening: {opening}; commitment replay: {replay}. Local/remote funding pubkeys: {local}/{remote}"));
+        if let Some(out) = funding {
+            let hash = format!("0x{}", hex_bytes(out.tx_hash().as_slice()));
+            let index: u32 = out.index().unpack();
+            summary.funding_outpoint = Some(format!("{hash}:{index}"));
+            summary.funding_tx_hash = Some(hash);
+        }
+        summaries.push(summary);
+    }
+    if !inspect_evidence {
+        return Ok(summaries);
     }
     // These indexes are not keyed by channel id. Check them once per batch.
     for (key, _) in store.iter_prefix(&[PUBKEY_CHANNEL_ID_PREFIX]) {
@@ -677,7 +690,7 @@ fn plan_orphan_removal(
             let funding = format!("{hash}:{index}");
             if let Some(existing) = &summary.funding_outpoint {
                 if existing != &funding {
-                    return Err(format!("Conflicting funding outpoints for {id}: previously found {existing}, funding index {funding}. Verify both on chain; refusing deletion."));
+                    return Err(format!("Conflicting funding outpoints for {id}: previously found {existing}, funding index {funding}. Dry-run check failed. Verify both on chain before using --yes to abandon protection."));
                 }
             }
             summary.funding_tx_hash = Some(hash);

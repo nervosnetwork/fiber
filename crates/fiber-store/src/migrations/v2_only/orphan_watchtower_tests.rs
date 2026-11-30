@@ -75,26 +75,28 @@ fn reject_non_v1_mismatched_and_still_linked_watchtowers() {
     let (channel, mut watch) = local_watchtower_pair(156);
     let id = archive_id(&channel);
     let key = [&[WATCHTOWER_CHANNEL_PREFIX], id.as_ref()].concat();
-    let check = || {
+    let check = |apply| {
         let before = snapshot(&store);
-        assert!(drop_v1_channels(&store, &[id], true).is_err());
+        assert!(drop_v1_channels(&store, &[id], apply).is_err());
         assert_eq!(snapshot(&store), before);
     };
     watch.commitment_contract_features = CommitmentContractFeatures::ONCHAIN_FULL_PAYMENT_HASH;
     store.put(&key, bincode::serialize(&watch).unwrap());
-    check();
+    check(true);
     watch.commitment_contract_features = CommitmentContractFeatures::LEGACY;
     watch.channel_id = [42; 32].into();
     store.put(&key, bincode::serialize(&watch).unwrap());
-    check();
+    check(true);
     watch.channel_id = channel.id;
     store.put(&key, bincode::serialize(&watch).unwrap());
-    for (linked, value) in [
+    for (apply, linked, value) in [
         (
+            true,
             archive_key(&actor_key(&id)),
             bincode::serialize(&channel).unwrap(),
         ),
         (
+            false,
             [
                 &[PUBKEY_CHANNEL_ID_PREFIX],
                 channel.remote_pubkey.serialize().as_slice(),
@@ -105,7 +107,7 @@ fn reject_non_v1_mismatched_and_still_linked_watchtowers() {
         ),
     ] {
         store.put(&linked, value);
-        check();
+        check(apply);
         store.delete(linked);
     }
 }
@@ -138,7 +140,7 @@ fn failed_open_replay_is_evidence_not_an_archive_target() {
     };
     let diff_bytes = bincode::serialize(&diff).unwrap();
     store.put(&diff_key, &diff_bytes);
-    assert!(drop_v1_channels(&store, &[id], true)
+    assert!(drop_v1_channels(&store, &[id], false)
         .unwrap_err()
         .contains("unresolved commitment"));
     let open_key = [&[CHANNEL_OPEN_RECORD_PREFIX], id.as_ref()].concat();
@@ -147,7 +149,7 @@ fn failed_open_replay_is_evidence_not_an_archive_target() {
     opening.commitment_contract_features = CommitmentContractFeatures::LEGACY;
     opening.status = OldChannelOpeningStatus::ChannelReady;
     store.put(&open_key, bincode::serialize(&opening).unwrap());
-    assert!(drop_v1_channels(&store, &[id], true)
+    assert!(drop_v1_channels(&store, &[id], false)
         .unwrap_err()
         .contains("unfinished"));
     opening.status = OldChannelOpeningStatus::Failed;
@@ -159,19 +161,23 @@ fn failed_open_replay_is_evidence_not_an_archive_target() {
     ]
     .concat();
     store.put(&other_index, bincode::serialize(&channel.id).unwrap());
-    assert!(drop_v1_channels(&store, &[id], true)
+    assert!(drop_v1_channels(&store, &[id], false)
         .unwrap_err()
         .contains("Conflicting funding outpoints"));
-    store.delete(other_index);
+    store.delete(&other_index);
     store.put(&index_key, bincode::serialize(&channel.id).unwrap());
+    let preview = drop_v1_channels(&store, &[id], false).unwrap().remove(0);
+    assert_eq!(
+        preview.funding_outpoint,
+        Some(format!("0x{}:0", "33".repeat(32)))
+    );
+    store.put(&other_index, bincode::serialize(&channel.id).unwrap());
     let summary = drop_v1_channels(&store, &[id], true).unwrap().remove(0);
+    assert!(store.get(other_index).is_some());
     assert!(store.get(index_key).is_some());
     assert_eq!(summary.archived_keys, 0);
     assert_eq!(summary.deleted_watchtower_keys.len(), 1);
-    assert_eq!(
-        summary.funding_outpoint,
-        Some(format!("0x{}:0", "33".repeat(32)))
-    );
+    assert!(summary.funding_outpoint.is_none());
     assert_eq!(store.get(open_key), Some(open_bytes));
     assert_eq!(store.get(diff_key), Some(diff_bytes));
     migrate(&store).unwrap();

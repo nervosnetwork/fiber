@@ -34,6 +34,7 @@ pub fn archive_v1_channels(
 }
 
 /// Archive operator-selected V1 channels or delete their orphan local watchtower records.
+/// A preview inspects orphan funding and settlement evidence; apply skips that inspection.
 pub fn drop_v1_channels(
     store_path: &std::path::Path,
     channel_ids: &[fiber_types::Hash256],
