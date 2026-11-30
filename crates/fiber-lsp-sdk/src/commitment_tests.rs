@@ -4410,6 +4410,24 @@ async fn refundable_pending_outbound_tlcs_rejects_oversized_snapshot_before_scan
     f.sign(true, 1, pending).await;
 
     let (content, mut context) = f.request(true, 2, f.opening()).await;
+    // Build an oversized snapshot that WOULD otherwise yield a refund of the removed outbound TLC
+    // (local_amount restored by 100 while tlcs.len() == MAX_WITNESS_TLC_COUNT + 1), proving the
+    // length guard in `refundable_pending_outbound_tlcs` itself rejects before refund scanning.
+    let mut oversized = context.settlement.clone();
+    oversized.data.local_amount = f.opening().local_amount;
+    oversized.data.remote_amount = f.opening().remote_amount;
+    oversized.data.tlcs = vec![f.tlc(true, true); fiber_types::MAX_WITNESS_TLC_COUNT + 1];
+    let (_, signing_state) = f.signer.load_signing_state().await.unwrap();
+    let commitment = signing_state
+        .commitment
+        .expect("persisted commitment state");
+    assert!(
+        commitment
+            .refundable_pending_outbound_tlcs(&oversized, true)
+            .is_empty(),
+        "oversized snapshot must be rejected by refundable_pending_outbound_tlcs before inferring refunds"
+    );
+
     context.settlement.data.tlcs = vec![f.tlc(true, true); fiber_types::MAX_WITNESS_TLC_COUNT + 1];
     let before = f.store.snapshot().unwrap();
     let err = f

@@ -557,8 +557,11 @@ fn verified_non_revoked_shutdown_record(
     }
     // A missing or mismatched shutdown snapshot cannot prove exclusion.
     let record = state.load_shutdown_settlement_record(store)?;
-    // Zero amounts identify the synthetic revocation scope, not a real snapshot.
-    if (record.settlement_data.local_amount == 0 && record.settlement_data.remote_amount == 0)
+    // Zero amounts AND empty TLC list identify the synthetic revocation scope, not a real snapshot.
+    // A verified UDT commitment can have both balances locked in listed TLCs (0/0) with non-empty `tlcs`.
+    if (record.settlement_data.local_amount == 0
+        && record.settlement_data.remote_amount == 0
+        && record.settlement_data.tlcs.is_empty())
         // Revocation data describes the peer's commitments, never our local commitment.
         || (record.for_remote && store
             .get_local_watch_channel(&state.get_id())

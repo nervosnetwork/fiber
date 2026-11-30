@@ -4561,10 +4561,9 @@ async fn test_restart_rearms_incomplete_mpp_hold_timer_at_persisted_deadline() {
         .expect("build MPP invoice");
     node_1.insert_invoice(invoice, Some(preimage));
 
-    // Use a generous future deadline well beyond stop()+restart() latency on slow CI runners,
-    // while still far shorter than the 60s periodic hold sweep so we deterministically verify
-    // startup `send_after` timer rearming.
-    let hold_expire_at = crate::now_timestamp_as_millis_u64() + 10_000;
+    // Use a short future deadline strictly under the 3s debug maintenance sweep so the test
+    // deterministically requires startup `send_after` timer rearming (deleting `send_after` fails).
+    let hold_expire_at = crate::now_timestamp_as_millis_u64() + 1_200;
     let mut channel_state = node_1.get_channel_actor_state(channel_id);
     channel_state
         .tlc_state
@@ -4613,7 +4612,8 @@ async fn test_restart_rearms_incomplete_mpp_hold_timer_at_persisted_deadline() {
         "future hold deadline must not expire immediately during startup recovery"
     );
 
-    wait_until_timeout(15_000, || {
+    // Wait strictly less than the 3s debug maintenance sweep interval so only `send_after` can satisfy it.
+    wait_until_timeout(2_500, || {
         node_1.store.get_payment_hold_tlcs(payment_hash).is_empty()
             && node_1
                 .get_channel_actor_state(channel_id)
