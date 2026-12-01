@@ -60,3 +60,4 @@ fixture lsp-active-tenant-lru-eviction 42 # LSP-02: idle active tenants must be 
 fixture hardening-pre-validation-store-writes-hold-preimage 42 # CH-02: wrong-asset TLC must not poison custom_records & onion preimage must not bypass hold invoice
 fixture hardening-unbounded-commitment-fee-rate-blocks-shutdown 42 # CH-03: excessive commitment_fee_rate in OpenChannelV2 must be rejected before blocking shutdown
 fixture hardening-oversized-peer-close-script-inflates-fee 42 # CH-04: oversized peer close_script in ShutdownV2 must not inflate initiator fee past local budget
+fixture network-types-security-regressions 42 # NET-06, NET-07, TM-03: inbound eviction order & p2p_peers leak, Sybil unaccepted offer cap, and 2^64 fee rate rejection/saturation

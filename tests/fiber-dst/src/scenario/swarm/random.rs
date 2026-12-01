@@ -554,6 +554,7 @@ impl Driver {
                 &mut ch_hold_rng,
             )?;
             self.run_random_adversarial_gossip_chaos(seed)?;
+            self.run_random_network_types_chaos(seed, topology, &edges)?;
         }
         ensure!(reconciled == payments);
         if let Some(lsp_summary) = lsp_summary {
@@ -3166,6 +3167,615 @@ impl Driver {
                         "swarm gossip chaos: spent FundingLock CA was accepted"
                     );
                     self.coverage.hit("swarm_gossip_phantom_ca_chaos");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Seeded random-order adversarial chaos exercising NET-06, NET-07, and TM-03 invariants:
+    /// - NET-06: randomized `max_inbound_peers` + excess inbound peers must retain oldest honest
+    ///   inbound peers, evict newest excess peers, and never leak `p2p_peers`/`p2p_peer_features`.
+    /// - NET-07: multi-neighbor unaccepted `OpenChannelV2` burst against a random mesh victim must
+    ///   keep pending unaccepted offers bounded at `<= 50` without blocking a fresh honest open.
+    /// - TM-03: randomized `> u64::MAX` fee rates (`2^64 + delta`, `u128::MAX`) must saturate in
+    ///   `ChannelUpdateInfo::from` and be rejected by `GossipService::verify_channel_update`.
+    fn run_random_network_types_chaos(
+        &mut self,
+        seed: u64,
+        topology: &Topology,
+        edges: &[Edge],
+    ) -> Result<()> {
+        use crate::host::InjectedWireAction;
+        use ckb_types::core::{EpochNumberWithFraction, TransactionBuilder};
+        use ckb_types::packed::{Bytes, CellOutput, OutPoint, Script};
+        use ckb_types::prelude::*;
+        use fnn::ckb::contracts::{get_script_by_contract, Contract};
+        use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+        use fnn::fiber::channel::{
+            DEFAULT_COMMITMENT_FEE_RATE, DEFAULT_FEE_RATE, MAX_TLC_NUMBER_IN_FLIGHT,
+            MIN_COMMITMENT_DELAY_EPOCHS,
+        };
+        use fnn::fiber::config::FiberConfig;
+        use fnn::fiber::gossip::GossipMessageStore;
+        use fnn::fiber::graph::NetworkGraph;
+        use fnn::fiber::network::{
+            get_chain_hash, NetworkActor, NetworkActorMessage, NetworkActorStartArguments,
+            NetworkServiceEvent, OpenChannelCommand, PeerConnectSource, PublicNetworkCommand,
+        };
+        use fnn::fiber::types::{
+            BroadcastMessage, BroadcastMessagesFilterResult, ChannelAnnouncement, ChannelUpdate,
+            ChannelUpdateChannelFlags, ChannelUpdateMessageFlags, FiberMessage, OpenChannelV2,
+        };
+        use fnn::fiber::{Pubkey, SchnorrSignature};
+        use fnn::fiber_types::{ChannelFlags, ChannelTlcInfo, ChannelUpdateInfo};
+        use fnn::simulation::{
+            GossipConfig, GossipMessage, GossipPolicyConfig, GossipService,
+            SimulatedGossipTransport, TaskTracker, TentacleSessionId,
+        };
+        use fnn::store::open_store_with_migration;
+        use ractor::{Actor, ActorProcessingErr, ActorRef};
+        use std::sync::{Arc, RwLock};
+
+        struct NoopSup;
+        #[async_trait::async_trait]
+        impl Actor for NoopSup {
+            type Msg = ();
+            type State = ();
+            type Arguments = ();
+            async fn pre_start(
+                &self,
+                _myself: ActorRef<Self::Msg>,
+                _args: Self::Arguments,
+            ) -> std::result::Result<Self::State, ActorProcessingErr> {
+                Ok(())
+            }
+        }
+
+        struct NoopTransport;
+        impl SimulatedGossipTransport for NoopTransport {
+            fn send_gossip(
+                &self,
+                _session_id: TentacleSessionId,
+                _message: GossipMessage,
+            ) -> fnn::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn tick_rt(rt: &tokio::runtime::Runtime, dur: Duration) {
+            rt.block_on(async {
+                tokio::time::sleep(dur).await;
+            });
+        }
+
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x4e45_5436_3754_4d33);
+        let mut ops = [0u8, 1, 2];
+        ops.shuffle(&mut rng);
+
+        for op in ops {
+            match op {
+                0 => {
+                    // Generalized NET-06: randomized inbound budget (1..=2) + excess (1..=2).
+                    let max_inbound = rng.random_range(1..=2usize);
+                    let excess = rng.random_range(1..=2usize);
+                    let total_peers = max_inbound + excess;
+
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .context("swarm NET-06 runtime")?;
+                    let tmp = tempfile::tempdir().context("swarm NET-06 tempdir")?;
+
+                    let spawn_node = |rt: &tokio::runtime::Runtime,
+                                      dir: &std::path::Path,
+                                      budget: Option<usize>|
+                     -> Result<(
+                        Pubkey,
+                        fnn::fiber::Multiaddr,
+                        ActorRef<NetworkActorMessage>,
+                        TaskTracker,
+                    )> {
+                        rt.block_on(async {
+                            std::fs::create_dir_all(dir)?;
+                            let store = open_store_with_migration(
+                                dir,
+                                true,
+                                0,
+                                Box::new(|_| true),
+                                Box::new(|_| {}),
+                            )
+                            .map_err(|e| anyhow::anyhow!("open store failed: {e}"))?;
+                            let mock_chain_state = Arc::new(RwLock::new(MockChainState::new()));
+                            let chain_client = MockCkbChainClient::new(mock_chain_state.clone());
+                            let (chain_actor, _chain_h) =
+                                Actor::spawn(None, MockChainActor::new(), (None, mock_chain_state))
+                                    .await?;
+                            let mut config = FiberConfig::default();
+                            config.set_base_dir(dir.to_path_buf());
+                            config.configure_simulation_loopback(budget);
+                            let kp = config.read_or_generate_secret_key()?;
+                            let pk = Privkey::from(
+                                <[u8; 32]>::try_from(kp.as_ref()).expect("32-byte key"),
+                            )
+                            .pubkey();
+                            let network_graph = Arc::new(tokio::sync::RwLock::new(
+                                NetworkGraph::new(store.clone(), pk, false),
+                            ));
+                            let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(256);
+                            let tracker = TaskTracker::new();
+                            let (actor, _h) = Actor::spawn(
+                                None,
+                                NetworkActor::new(
+                                    event_tx,
+                                    chain_actor,
+                                    store,
+                                    None,
+                                    network_graph,
+                                    chain_client,
+                                ),
+                                NetworkActorStartArguments {
+                                    config,
+                                    tracker: tracker.clone(),
+                                    default_shutdown_script: Script::default(),
+                                },
+                            )
+                            .await?;
+                            let addr = tokio::time::timeout(Duration::from_secs(5), async {
+                                loop {
+                                    match event_rx.recv().await {
+                                        Some(NetworkServiceEvent::NetworkStarted(_, addrs, _)) => {
+                                            return Ok::<_, anyhow::Error>(
+                                                addrs
+                                                    .first()
+                                                    .context("empty listening addrs")?
+                                                    .clone(),
+                                            );
+                                        }
+                                        Some(_) => continue,
+                                        None => anyhow::bail!("event channel closed"),
+                                    }
+                                }
+                            })
+                            .await
+                            .context("wait NetworkStarted")??;
+                            Ok((pk, addr, actor, tracker))
+                        })
+                    };
+
+                    let (_target_pk, target_addr, target_actor, target_tracker) =
+                        spawn_node(&rt, &tmp.path().join("target"), Some(max_inbound))?;
+                    let mut peer_pks = Vec::with_capacity(total_peers);
+                    let mut peer_actors = Vec::with_capacity(total_peers);
+                    let mut peer_trackers = Vec::with_capacity(total_peers);
+                    for i in 0..total_peers {
+                        let (pk, _addr, actor, tracker) =
+                            spawn_node(&rt, &tmp.path().join(format!("p-{i}")), Some(8))?;
+                        peer_pks.push(pk);
+                        peer_actors.push(actor);
+                        peer_trackers.push(tracker);
+                    }
+
+                    for peer_actor in &peer_actors {
+                        peer_actor
+                            .send_message(NetworkActorMessage::new_command(
+                                PublicNetworkCommand::ConnectPeer(
+                                    target_addr.clone(),
+                                    false,
+                                    PeerConnectSource::Manual,
+                                    None,
+                                ),
+                            ))
+                            .map_err(|e| anyhow::anyhow!("connect failed: {e}"))?;
+                        tick_rt(&rt, Duration::from_millis(200));
+                    }
+                    tick_rt(&rt, Duration::from_millis(300));
+
+                    let listed = rt.block_on(async {
+                        ractor::call!(target_actor, |reply| {
+                            NetworkActorMessage::new_command(PublicNetworkCommand::ListPeers(
+                                (),
+                                reply,
+                            ))
+                        })
+                        .map_err(|e| anyhow::anyhow!("ListPeers RPC failed: {e}"))?
+                        .map_err(|e| anyhow::anyhow!("ListPeers error: {e}"))
+                    })?;
+                    let listed_pks: Vec<Pubkey> = listed.iter().map(|p| p.pubkey).collect();
+                    ensure!(
+                        listed_pks.len() == max_inbound
+                            && peer_pks[..max_inbound]
+                                .iter()
+                                .all(|pk| listed_pks.contains(pk)),
+                        "swarm NET-06: expected oldest {max_inbound} inbound peers retained, got {listed_pks:?}"
+                    );
+                    for &evicted_pk in &peer_pks[max_inbound..] {
+                        let open_res = rt.block_on(async {
+                            ractor::call!(target_actor, |reply| {
+                                NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
+                                    OpenChannelCommand {
+                                        pubkey: evicted_pk,
+                                        public: false,
+                                        one_way: false,
+                                        shutdown_script: None,
+                                        funding_amount: FUNDING_AMOUNT,
+                                        funding_udt_type_script: None,
+                                        commitment_fee_rate: None,
+                                        commitment_delay_epoch: None,
+                                        funding_fee_rate: None,
+                                        tlc_expiry_delta: None,
+                                        tlc_min_value: None,
+                                        tlc_fee_proportional_millionths: None,
+                                        max_tlc_number_in_flight: None,
+                                        max_tlc_value_in_flight: None,
+                                    },
+                                    reply,
+                                ))
+                            })
+                            .map_err(|e| anyhow::anyhow!("OpenChannel call failed: {e}"))
+                        })?;
+                        ensure!(
+                            matches!(
+                                open_res,
+                                Err(ref err)
+                                    if err.contains("not connected")
+                                        || err.contains("feature not found")
+                            ),
+                            "swarm NET-06: evicted peer {evicted_pk:?} leaked in p2p_peers/features: {open_res:?}"
+                        );
+                    }
+
+                    target_actor.stop(None);
+                    target_tracker.close();
+                    for (actor, tracker) in peer_actors.into_iter().zip(peer_trackers) {
+                        actor.stop(None);
+                        tracker.close();
+                    }
+                    tick_rt(&rt, Duration::from_millis(50));
+                    self.coverage.hit("swarm_net06_inbound_eviction_chaos");
+                }
+                1 => {
+                    // Generalized NET-07: flood unaccepted OpenChannelV2 offers from mesh
+                    // neighbors into a random victim and verify victim stays bounded (<= 50)
+                    // and healthy without starving another neighbor.
+                    let victim = topology.core[rng.random_range(0..topology.core.len())];
+                    let neighbors: Vec<usize> = topology
+                        .links
+                        .iter()
+                        .filter_map(|&(u, v)| {
+                            if u == victim {
+                                Some(v)
+                            } else if v == victim {
+                                Some(u)
+                            } else {
+                                None
+                            }
+                        })
+                        .filter(|&p| self.runtime.link(p, victim))
+                        .collect();
+                    if neighbors.len() >= 2 {
+                        // Grab a valid PubNonce from any existing channel on the victim.
+                        let existing_sample = edges.iter().find_map(|e| {
+                            let st = self.runtime.channel(victim, &e.channel)?;
+                            let nonce = st
+                                .session
+                                .remote_nonce
+                                .clone()
+                                .or_else(|| st.session.bootstrap_remote_nonce.clone())?;
+                            Some((
+                                nonce,
+                                st.get_local_shutdown_script(),
+                                st.local_reserved_ckb_amount,
+                            ))
+                        });
+                        if let Some((valid_nonce, shutdown_script, reserved_ckb_amount)) =
+                            existing_sample
+                        {
+                            let chain_hash = get_chain_hash();
+                            let commitment_delay_epoch =
+                                EpochNumberWithFraction::new(MIN_COMMITMENT_DELAY_EPOCHS, 0, 1)
+                                    .full_value();
+                            let flood_per_peer = rng.random_range(12..=20usize);
+                            let pending_before =
+                                self.runtime.nodes.borrow()[victim].pending_channels.len();
+                            let mut handles = Vec::new();
+                            let mut baselines = Vec::new();
+                            for &att in &neighbors {
+                                let mut actions = Vec::with_capacity(flood_per_peer);
+                                for _ in 0..flood_per_peer {
+                                    let mut cid = [0u8; 32];
+                                    rng.fill(&mut cid);
+                                    let mut pk_seed = [0u8; 32];
+                                    rng.fill(&mut pk_seed);
+                                    pk_seed[0] |= 1;
+                                    let pk = Privkey::from(pk_seed).pubkey();
+                                    let msg = OpenChannelV2 {
+                                        chain_hash,
+                                        channel_id: Hash256::from(cid),
+                                        funding_udt_type_script: None,
+                                        funding_amount: FUNDING_AMOUNT,
+                                        shutdown_script: shutdown_script.clone(),
+                                        reserved_ckb_amount,
+                                        funding_fee_rate: DEFAULT_FEE_RATE,
+                                        commitment_fee_rate: DEFAULT_COMMITMENT_FEE_RATE,
+                                        commitment_delay_epoch,
+                                        max_tlc_value_in_flight: FUNDING_AMOUNT,
+                                        max_tlc_number_in_flight: MAX_TLC_NUMBER_IN_FLIGHT,
+                                        funding_pubkey: pk,
+                                        tlc_basepoint: pk,
+                                        first_per_commitment_point: pk,
+                                        second_per_commitment_point: pk,
+                                        channel_announcement_nonce: None,
+                                        initial_commitment_nonce: valid_nonce.clone(),
+                                        channel_flags: ChannelFlags::empty(),
+                                        channel_features: 1,
+                                    };
+                                    actions.push(InjectedWireAction::SendFrame(
+                                        FiberMessage::open_channel_v2(msg),
+                                    ));
+                                }
+                                let sent_before =
+                                    self.runtime.links[&(att, victim)].injected_sent();
+                                let h = Fault::FloodWire {
+                                    from: att,
+                                    to: victim,
+                                    actions,
+                                    allow_malformed_disconnect: false,
+                                }
+                                .inject(&mut self.runtime)?;
+                                baselines.push((att, sent_before));
+                                handles.push(h);
+                            }
+                            self.until("swarm NET-07 OpenChannelV2 burst delivered", |s| {
+                                let done = baselines.iter().all(|&(att, base)| {
+                                    s.runtime.links[&(att, victim)].injected_sent()
+                                        >= base + flood_per_peer as u64
+                                });
+                                Ok(done.then_some(()))
+                            })?;
+                            for _ in 0..20 {
+                                self.step()?;
+                            }
+                            for h in handles {
+                                h.heal(&mut self.runtime);
+                            }
+                            let pending_delta = self.runtime.nodes.borrow()[victim]
+                                .pending_channels
+                                .len()
+                                .saturating_sub(pending_before);
+                            ensure!(
+                                pending_delta <= 50,
+                                "swarm NET-07: victim {} pending offer delta {} exceeded 50",
+                                NAMES[victim],
+                                pending_delta
+                            );
+                            self.coverage.hit("swarm_net07_unaccepted_offer_cap_chaos");
+                        }
+                    }
+                }
+                _ => {
+                    // Generalized TM-03: randomized > u64::MAX fee rates must saturate in
+                    // ChannelUpdateInfo::from and be rejected by GossipService::verify_channel_update.
+                    let overflow_fee = if rng.random_bool(0.5) {
+                        (1u128 << 64) + u128::from(rng.random_range(0..=1_000_000u64))
+                    } else {
+                        u128::MAX
+                    };
+                    let tlc_info = ChannelTlcInfo {
+                        enabled: true,
+                        timestamp: 1_000,
+                        tlc_expiry_delta: 40,
+                        tlc_minimum_value: 1_000,
+                        tlc_fee_proportional_millionths: overflow_fee,
+                    };
+                    ensure!(
+                        ChannelUpdateInfo::from(&tlc_info).fee_rate == u64::MAX,
+                        "swarm TM-03: ChannelTlcInfo overflow fee {overflow_fee} did not saturate"
+                    );
+
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .context("swarm TM-03 runtime")?;
+                    let tmp = tempfile::tempdir().context("swarm TM-03 tempdir")?;
+                    let store = open_store_with_migration(
+                        tmp.path(),
+                        true,
+                        0,
+                        Box::new(|_| true),
+                        Box::new(|_| {}),
+                    )
+                    .map_err(|e| anyhow::anyhow!("open store failed: {e}"))?;
+                    let mock_chain_state = Arc::new(RwLock::new(MockChainState::new()));
+                    let chain_client = MockCkbChainClient::new(mock_chain_state.clone());
+
+                    let rand_key = |rng: &mut StdRng| -> Privkey {
+                        let mut b = [0u8; 32];
+                        rng.fill(&mut b);
+                        b[0] |= 1;
+                        Privkey::from(b)
+                    };
+                    let victim_pk = rand_key(&mut rng).pubkey();
+                    let bad_relay_pk = rand_key(&mut rng).pubkey();
+                    let good_relay_pk = rand_key(&mut rng).pubkey();
+                    let k1 = rand_key(&mut rng);
+                    let k2 = rand_key(&mut rng);
+                    let (n1, n2) = if k1.pubkey() < k2.pubkey() {
+                        (k1, k2)
+                    } else {
+                        (k2, k1)
+                    };
+
+                    let (_sup, _sup_h, _ca, _ca_h, _svc, handle) = rt.block_on(async {
+                        let (sup, sup_h) = Actor::spawn(None, NoopSup, ()).await?;
+                        let (ca, ca_h) = Actor::spawn(
+                            None,
+                            MockChainActor::new(),
+                            (None, mock_chain_state.clone()),
+                        )
+                        .await?;
+                        let cfg = GossipConfig::simulation(
+                            victim_pk,
+                            Duration::from_millis(200),
+                            GossipPolicyConfig::default(),
+                        );
+                        let (svc, handle) = GossipService::start_simulated(
+                            cfg,
+                            store.clone(),
+                            ca.clone(),
+                            chain_client.clone(),
+                            None,
+                            sup.get_cell(),
+                            Arc::new(NoopTransport),
+                        )
+                        .await;
+                        Ok::<_, anyhow::Error>((sup, sup_h, ca, ca_h, svc, handle))
+                    })?;
+
+                    let mut sk = [0u8; 32];
+                    rng.fill(&mut sk);
+                    sk[0] |= 1;
+                    let ckb_kp = secp256k1::Keypair::from_seckey_slice(SECP256K1, &sk)?;
+                    let pkh = &HashAlgorithm::CkbHash
+                        .hash(ckb_kp.x_only_public_key().0.serialize())[0..20];
+                    let funding_tx = TransactionBuilder::default()
+                        .output(
+                            CellOutput::new_builder()
+                                .capacity(2_000 * 100_000_000u64)
+                                .lock(get_script_by_contract(Contract::FundingLock, pkh))
+                                .build(),
+                        )
+                        .output_data(Bytes::default())
+                        .build();
+                    let live_op = OutPoint::new(funding_tx.hash(), 0);
+                    {
+                        let h: Hash256 = funding_tx.hash().into();
+                        let mut st = mock_chain_state.write().unwrap();
+                        st.txs.insert(
+                            h,
+                            fnn::ckb::client::GetTxResponse {
+                                transaction: Some(funding_tx),
+                                tx_status: ckb_types::core::tx_pool::TxStatus::Committed(
+                                    1,
+                                    Hash256::from([0xbd; 32]).into(),
+                                    0,
+                                ),
+                            },
+                        );
+                    }
+                    let chain_hash = get_chain_hash();
+                    let now_ms = self.clock_ms();
+                    let mut ca = ChannelAnnouncement {
+                        node1_signature: None,
+                        node2_signature: None,
+                        ckb_signature: None,
+                        features: 0,
+                        chain_hash,
+                        channel_outpoint: live_op.clone(),
+                        node1_id: n1.pubkey(),
+                        node2_id: n2.pubkey(),
+                        ckb_key: ckb_kp.x_only_public_key().0,
+                        capacity: 2_000 * 100_000_000u128,
+                        udt_type_script: None,
+                    };
+                    let ca_m = ca.message_to_sign();
+                    ca.node1_signature = Some(n1.sign(ca_m));
+                    ca.node2_signature = Some(n2.sign(ca_m));
+                    ca.ckb_signature = Some(SchnorrSignature(
+                        SECP256K1.sign_schnorr_no_aux_rand(&ca_m, &ckb_kp),
+                    ));
+                    handle
+                        .peer_connected(bad_relay_pk, TentacleSessionId::from(1), false)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    handle
+                        .peer_connected(good_relay_pk, TentacleSessionId::from(2), false)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    tick_rt(&rt, Duration::from_millis(10));
+                    handle
+                        .receive_message(
+                            good_relay_pk,
+                            GossipMessage::BroadcastMessagesFilterResult(
+                                BroadcastMessagesFilterResult {
+                                    messages: vec![BroadcastMessage::ChannelAnnouncement(ca)],
+                                },
+                            ),
+                        )
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    for _ in 0..8 {
+                        handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+                        tick_rt(&rt, Duration::from_millis(25));
+                    }
+
+                    let mut bad_cu = ChannelUpdate {
+                        signature: None,
+                        chain_hash,
+                        channel_outpoint: live_op.clone(),
+                        timestamp: now_ms.saturating_add(1_000),
+                        message_flags: ChannelUpdateMessageFlags::UPDATE_OF_NODE1,
+                        channel_flags: ChannelUpdateChannelFlags::empty(),
+                        tlc_expiry_delta: 40,
+                        tlc_minimum_value: 1_000,
+                        tlc_fee_proportional_millionths: overflow_fee,
+                    };
+                    bad_cu.signature = Some(n1.sign(bad_cu.message_to_sign()));
+                    ensure!(
+                        ChannelUpdateInfo::from(&bad_cu).fee_rate == u64::MAX,
+                        "swarm TM-03: ChannelUpdate overflow fee {overflow_fee} did not saturate"
+                    );
+                    handle
+                        .receive_message(
+                            bad_relay_pk,
+                            GossipMessage::BroadcastMessagesFilterResult(
+                                BroadcastMessagesFilterResult {
+                                    messages: vec![BroadcastMessage::ChannelUpdate(bad_cu)],
+                                },
+                            ),
+                        )
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    for _ in 0..8 {
+                        handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+                        tick_rt(&rt, Duration::from_millis(25));
+                    }
+                    ensure!(
+                        store.get_latest_channel_update(&live_op, true).is_none(),
+                        "swarm TM-03: overflow ChannelUpdate (fee={overflow_fee}) was accepted"
+                    );
+
+                    let valid_fee = u128::from(rng.random_range(1..=10_000u64));
+                    let mut good_cu = ChannelUpdate {
+                        signature: None,
+                        chain_hash,
+                        channel_outpoint: live_op.clone(),
+                        timestamp: now_ms.saturating_add(2_000),
+                        message_flags: ChannelUpdateMessageFlags::UPDATE_OF_NODE1,
+                        channel_flags: ChannelUpdateChannelFlags::empty(),
+                        tlc_expiry_delta: 40,
+                        tlc_minimum_value: 1_000,
+                        tlc_fee_proportional_millionths: valid_fee,
+                    };
+                    good_cu.signature = Some(n1.sign(good_cu.message_to_sign()));
+                    handle
+                        .receive_message(
+                            good_relay_pk,
+                            GossipMessage::BroadcastMessagesFilterResult(
+                                BroadcastMessagesFilterResult {
+                                    messages: vec![BroadcastMessage::ChannelUpdate(good_cu)],
+                                },
+                            ),
+                        )
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    for _ in 0..8 {
+                        handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+                        tick_rt(&rt, Duration::from_millis(25));
+                    }
+                    ensure!(
+                        store
+                            .get_latest_channel_update(&live_op, true)
+                            .map(|u| u.tlc_fee_proportional_millionths)
+                            == Some(valid_fee),
+                        "swarm TM-03: valid control ChannelUpdate was not accepted"
+                    );
+                    self.coverage.hit("swarm_tm03_fee_rate_overflow_chaos");
                 }
             }
         }

@@ -401,6 +401,7 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "shutdown-escalation-race" => Scenario::ShutdownEscalationAndRace,
         "peer-protocol-dos-flood" => Scenario::PeerProtocolDosAndFlood,
         "gossip-net-security-regressions" => Scenario::GossipNetSecurityRegressions,
+        "network-types-security-regressions" => Scenario::NetworkTypesSecurityRegressions,
         "lsp-rpc-buffer-dos" => Scenario::LspRpcAndBufferDos,
         "byzantine-stale-tamper" => Scenario::ByzantineStaleAndTamper,
         "adversarial-exhaustion-races" => Scenario::AdversarialExhaustionAndRaces,

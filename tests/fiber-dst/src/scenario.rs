@@ -191,6 +191,9 @@ pub enum Scenario {
     /// Exercise NET-01..NET-05 regressions (gossip limiter exhaustion, Cursor::max ban bypass,
     /// unauthenticated CKB RPC / unbounded backlog, phantom channel injection, shutdown short-args panic).
     GossipNetSecurityRegressions,
+    /// Exercise NET-06, NET-07, and TM-03 regressions (inbound peer eviction order & p2p_peers leak,
+    /// Sybil unaccepted OpenChannelV2 flood isolation, and 2^64 fee rate truncation/rejection).
+    NetworkTypesSecurityRegressions,
     /// Exercise LSP JSON-RPC floods (malformed, oversized, revoked Biscuit, replayed) and offline buffer DoS with non-starvation.
     LspRpcAndBufferDos,
     /// Exercise revoked stale commitment broadcast (watchtower penalty sweep) and full Byzantine LSP/watchtower tampering.
@@ -280,7 +283,8 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     | Scenario::HardeningProbe(HardeningProbe::UpstreamForceClosePreimageRelay) => {
                         &[(0, 1), (1, 2)]
                     }
-                    Scenario::AdversarialExhaustionAndRaces => {
+                    Scenario::AdversarialExhaustionAndRaces
+                    | Scenario::NetworkTypesSecurityRegressions => {
                         &[(0, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1)]
                     }
                     Scenario::SinglePathDoublePay => &[(0, 2), (1, 2)],
@@ -418,6 +422,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                             Scenario::PeerProtocolDosAndFlood
                                 | Scenario::LspRpcAndBufferDos
                                 | Scenario::AdversarialExhaustionAndRaces
+                                | Scenario::NetworkTypesSecurityRegressions
                                 | Scenario::LspAdversarialExhaustion
                                 | Scenario::ProtocolStateMachineFuzz
                         ) {
@@ -502,6 +507,9 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     Scenario::PeerProtocolDosAndFlood => driver.peer_protocol_dos_and_flood(),
                     Scenario::GossipNetSecurityRegressions => {
                         driver.gossip_net_security_regressions()
+                    }
+                    Scenario::NetworkTypesSecurityRegressions => {
+                        driver.network_types_security_regressions()
                     }
                     Scenario::LspRpcAndBufferDos => driver.lsp_rpc_and_buffer_dos(),
                     Scenario::ByzantineStaleAndTamper => driver.byzantine_stale_and_tamper(),

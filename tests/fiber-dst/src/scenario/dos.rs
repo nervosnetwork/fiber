@@ -2420,4 +2420,631 @@ impl Driver {
             .note("gossip_net_security_regressions (NET-01..NET-05) passed");
         Ok(())
     }
+
+    /// Deterministic DST regression scenario for NET-06, NET-07, and TM-03:
+    /// - Probe 1 (NET-06): Inbound peer budget must evict newest/least-established inbound
+    ///   no-channel peers (preserving older honest inbound peers) and clean up `p2p_peers` /
+    ///   `p2p_peer_features` without leaking on `PeerDisconnected`.
+    /// - Probe 2 (NET-07): 5 Sybil peers flooding 20 unaccepted zero-fund `OpenChannelV2` offers
+    ///   each (100 total) must stay bounded below half of `pending_channels_number_limit` and must
+    ///   not block an honest peer from immediately opening a legitimate channel (no TTL wait).
+    /// - Probe 3 (TM-03): Signed `ChannelUpdate` with `tlc_fee_proportional_millionths = 2^64`
+    ///   must be rejected by `verify_channel_update` and `ChannelUpdateInfo::from` must saturate
+    ///   to `u64::MAX` rather than truncating to `0`.
+    pub(super) fn network_types_security_regressions(&mut self) -> Result<()> {
+        use ckb_types::core::TransactionBuilder;
+        use ckb_types::packed::{Bytes, CellOutput, OutPoint, Script};
+        use ckb_types::prelude::*;
+        use fnn::ckb::contracts::{get_script_by_contract, Contract};
+        use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+        use fnn::fiber::config::FiberConfig;
+        use fnn::fiber::gossip::GossipMessageStore;
+        use fnn::fiber::graph::NetworkGraph;
+        use fnn::fiber::network::{
+            NetworkActor, NetworkActorMessage, NetworkActorStartArguments, NetworkServiceEvent,
+            OpenChannelCommand, PeerConnectSource, PublicNetworkCommand,
+        };
+        use fnn::fiber::types::{
+            BroadcastMessage, BroadcastMessagesFilterResult, ChannelAnnouncement, ChannelUpdate,
+            ChannelUpdateChannelFlags, ChannelUpdateMessageFlags,
+        };
+        use fnn::fiber::{Pubkey, SchnorrSignature};
+        use fnn::fiber_types::ChannelUpdateInfo;
+        use fnn::simulation::{
+            GossipConfig, GossipMessage, GossipPolicyConfig, GossipService,
+            SimulatedGossipTransport, TaskTracker, TentacleSessionId,
+        };
+        use fnn::store::open_store_with_migration;
+        use ractor::{Actor, ActorProcessingErr, ActorRef};
+        use std::sync::{Arc, RwLock};
+        use std::time::Duration;
+
+        struct NoopSupervisor;
+        #[async_trait::async_trait]
+        impl Actor for NoopSupervisor {
+            type Msg = ();
+            type State = ();
+            type Arguments = ();
+            async fn pre_start(
+                &self,
+                _myself: ActorRef<Self::Msg>,
+                _args: Self::Arguments,
+            ) -> std::result::Result<Self::State, ActorProcessingErr> {
+                Ok(())
+            }
+        }
+
+        struct NoopGossipTransport;
+        impl SimulatedGossipTransport for NoopGossipTransport {
+            fn send_gossip(
+                &self,
+                _session_id: TentacleSessionId,
+                _message: GossipMessage,
+            ) -> fnn::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn tick_rt(rt: &tokio::runtime::Runtime, dur: Duration) {
+            rt.block_on(async {
+                tokio::time::sleep(dur).await;
+            });
+        }
+
+        let mut failures: Vec<String> = Vec::new();
+
+        // =====================================================================
+        // Probe 1 (NET-06): Inbound peer eviction order + no p2p_peers leak.
+        // =====================================================================
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build current_thread runtime for NET-06")?;
+            let tmp = tempfile::tempdir().context("NET-06 tempdir")?;
+
+            struct LoopbackNode {
+                pubkey: Pubkey,
+                addr: fnn::fiber::Multiaddr,
+                actor: ActorRef<NetworkActorMessage>,
+                _rx: tokio::sync::mpsc::Receiver<NetworkServiceEvent>,
+                tracker: TaskTracker,
+            }
+
+            let spawn_node = |rt: &tokio::runtime::Runtime,
+                              dir: &std::path::Path,
+                              max_inbound: Option<usize>|
+             -> Result<LoopbackNode> {
+                rt.block_on(async {
+                    std::fs::create_dir_all(dir)?;
+                    let store = open_store_with_migration(
+                        dir,
+                        true,
+                        0,
+                        Box::new(|_| true),
+                        Box::new(|_| {}),
+                    )
+                    .map_err(|e| anyhow::anyhow!("open store failed: {e}"))?;
+                    let mock_chain_state = Arc::new(RwLock::new(MockChainState::new()));
+                    let chain_client = MockCkbChainClient::new(mock_chain_state.clone());
+                    let (chain_actor, _chain_h) =
+                        Actor::spawn(None, MockChainActor::new(), (None, mock_chain_state)).await?;
+                    let mut config = FiberConfig::default();
+                    config.set_base_dir(dir.to_path_buf());
+                    config.configure_simulation_loopback(max_inbound);
+                    let kp = config.read_or_generate_secret_key()?;
+                    let pubkey: Pubkey =
+                        Privkey::from(<[u8; 32]>::try_from(kp.as_ref()).expect("32-byte key"))
+                            .pubkey();
+                    let network_graph = Arc::new(tokio::sync::RwLock::new(NetworkGraph::new(
+                        store.clone(),
+                        pubkey,
+                        false,
+                    )));
+                    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(256);
+                    let tracker = TaskTracker::new();
+                    let (actor, _handle) = Actor::spawn(
+                        None,
+                        NetworkActor::new(
+                            event_tx,
+                            chain_actor,
+                            store,
+                            None,
+                            network_graph,
+                            chain_client,
+                        ),
+                        NetworkActorStartArguments {
+                            config,
+                            tracker: tracker.clone(),
+                            default_shutdown_script: Script::default(),
+                        },
+                    )
+                    .await?;
+                    let listening_addr = tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            match event_rx.recv().await {
+                                Some(NetworkServiceEvent::NetworkStarted(_, addrs, _)) => {
+                                    let first = addrs
+                                        .first()
+                                        .context("NetworkStarted had empty listening_addrs")?;
+                                    return Ok::<_, anyhow::Error>(first.clone());
+                                }
+                                Some(_) => continue,
+                                None => anyhow::bail!("event channel closed before NetworkStarted"),
+                            }
+                        }
+                    })
+                    .await
+                    .context("timed out waiting for NetworkStarted")??;
+                    Ok(LoopbackNode {
+                        pubkey,
+                        addr: listening_addr,
+                        actor,
+                        _rx: event_rx,
+                        tracker,
+                    })
+                })
+            };
+
+            let target = spawn_node(&rt, &tmp.path().join("target"), Some(2))?;
+            let target_pk = target.pubkey;
+            let target_addr = target.addr;
+            let target_actor = target.actor;
+            let target_tracker = target.tracker;
+            let mut peer_pks = Vec::with_capacity(4);
+            let mut peer_actors = Vec::with_capacity(4);
+            let mut peer_trackers = Vec::with_capacity(4);
+            for i in 0..4usize {
+                let peer = spawn_node(&rt, &tmp.path().join(format!("peer-{i}")), Some(10))?;
+                peer_pks.push(peer.pubkey);
+                peer_actors.push(peer.actor);
+                peer_trackers.push(peer.tracker);
+            }
+
+            // Connect peers 0, 1, 2, 3 sequentially to target (max_inbound_peers = 2).
+            for (idx, peer_actor) in peer_actors.iter().enumerate() {
+                peer_actor
+                    .send_message(NetworkActorMessage::new_command(
+                        PublicNetworkCommand::ConnectPeer(
+                            target_addr.clone(),
+                            false,
+                            PeerConnectSource::Manual,
+                            None,
+                        ),
+                    ))
+                    .map_err(|e| anyhow::anyhow!("connect peer {idx} failed: {e}"))?;
+                tick_rt(&rt, Duration::from_millis(250));
+            }
+            tick_rt(&rt, Duration::from_millis(400));
+
+            let connected_peers = rt.block_on(async {
+                ractor::call!(target_actor, |reply| {
+                    NetworkActorMessage::new_command(PublicNetworkCommand::ListPeers((), reply))
+                })
+                .map_err(|e| anyhow::anyhow!("ListPeers RPC failed: {e}"))?
+                .map_err(|e| anyhow::anyhow!("ListPeers returned error: {e}"))
+            })?;
+            let connected_pks: Vec<Pubkey> = connected_peers.iter().map(|p| p.pubkey).collect();
+            if connected_pks.len() != 2
+                || !connected_pks.contains(&peer_pks[0])
+                || !connected_pks.contains(&peer_pks[1])
+            {
+                failures.push(format!(
+                    "NET-06 eviction order: expected oldest inbound peers [peer0={:?}, peer1={:?}] retained, got {:?}",
+                    peer_pks[0], peer_pks[1], connected_pks
+                ));
+            }
+
+            // For EVERY peer NOT currently in ListPeers (evicted), target's OpenChannel MUST fail
+            // with "not connected" — if p2p_peers leaked, is_peer_connected stays true!
+            for (idx, &evicted_pk) in peer_pks.iter().enumerate() {
+                if connected_pks.contains(&evicted_pk) {
+                    continue;
+                }
+                let open_res = rt.block_on(async {
+                    ractor::call!(target_actor, |reply| {
+                        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
+                            OpenChannelCommand {
+                                pubkey: evicted_pk,
+                                public: false,
+                                one_way: false,
+                                shutdown_script: None,
+                                funding_amount: FUNDING_AMOUNT,
+                                funding_udt_type_script: None,
+                                commitment_fee_rate: None,
+                                commitment_delay_epoch: None,
+                                funding_fee_rate: None,
+                                tlc_expiry_delta: None,
+                                tlc_min_value: None,
+                                tlc_fee_proportional_millionths: None,
+                                max_tlc_number_in_flight: None,
+                                max_tlc_value_in_flight: None,
+                            },
+                            reply,
+                        ))
+                    })
+                    .map_err(|e| anyhow::anyhow!("OpenChannel call failed: {e}"))
+                })?;
+                match open_res {
+                    Err(err)
+                        if err.contains("not connected") || err.contains("feature not found") => {}
+                    other => {
+                        failures.push(format!(
+                            "NET-06 p2p_peers/features leak: evicted peer{idx} ({evicted_pk:?}) still appeared connected to target {target_pk:?}: {other:?}"
+                        ));
+                    }
+                }
+            }
+
+            target_actor.stop(None);
+            target_tracker.close();
+            for (actor, tracker) in peer_actors.into_iter().zip(peer_trackers) {
+                actor.stop(None);
+                tracker.close();
+            }
+            tick_rt(&rt, Duration::from_millis(50));
+            if failures.is_empty() {
+                self.coverage.hit("dos_net06_inbound_eviction_no_leak");
+            }
+        }
+
+        // =====================================================================
+        // Probe 2 (NET-07): 5 Sybil peers flooding 20 unaccepted OpenChannelV2
+        // offers each (100 total) must NOT exhaust the global pending limit or
+        // block an honest peer from immediately opening a channel (NO TTL wait).
+        // =====================================================================
+        {
+            let attackers = [0usize, 2, 3, 4, 5];
+            let seed_edge =
+                self.open_between(0, 1, FUNDING_AMOUNT, 0, false, OpeningFault::None)?;
+            self.wait_online(0, 1, &seed_edge.channel)?;
+            let pending_before_flood = self.runtime.nodes.borrow()[1].pending_channels.len();
+            let seed_state = self
+                .runtime
+                .channel(0, &seed_edge.channel)
+                .context("NET-07 missing seed channel state")?;
+            let valid_nonce = seed_state
+                .session
+                .remote_nonce
+                .clone()
+                .or_else(|| seed_state.session.bootstrap_remote_nonce.clone())
+                .context("NET-07 missing valid PubNonce")?;
+            let shutdown_script = seed_state.get_local_shutdown_script();
+            let reserved_ckb_amount = seed_state.local_reserved_ckb_amount;
+
+            self.until(
+                "NET-07 all 5 Sybil attackers and honest peer 6 connected to victim 1",
+                |s| {
+                    let connected = attackers
+                        .into_iter()
+                        .chain(std::iter::once(6usize))
+                        .all(|peer| s.runtime.link(peer, 1));
+                    Ok(connected.then_some(()))
+                },
+            )?;
+
+            let chain_hash = get_chain_hash();
+            let commitment_delay_epoch =
+                EpochNumberWithFraction::new(MIN_COMMITMENT_DELAY_EPOCHS, 0, 1).full_value();
+            let mut flood_handles = Vec::with_capacity(attackers.len());
+            let mut sent_baselines = Vec::with_capacity(attackers.len());
+            let synth_pk = |salt: u8, attacker: usize, idx: usize| -> Pubkey {
+                let mut key = [0u8; 32];
+                key[0] = salt;
+                key[1] = (attacker as u8).wrapping_add(1);
+                key[2] = (idx as u8).wrapping_add(1);
+                Privkey::from(key).pubkey()
+            };
+
+            for &attacker in &attackers {
+                let mut open_actions = Vec::with_capacity(OPEN_CHANNEL_PER_PEER_CAP);
+                for i in 0..OPEN_CHANNEL_PER_PEER_CAP {
+                    let mut cid_bytes = [0u8; 32];
+                    cid_bytes[0] = 0xf7;
+                    cid_bytes[1] = attacker as u8;
+                    cid_bytes[2] = i as u8;
+                    let open_msg = OpenChannelV2 {
+                        chain_hash,
+                        channel_id: Hash256::from(cid_bytes),
+                        funding_udt_type_script: None,
+                        funding_amount: FUNDING_AMOUNT,
+                        shutdown_script: shutdown_script.clone(),
+                        reserved_ckb_amount,
+                        funding_fee_rate: DEFAULT_FEE_RATE,
+                        commitment_fee_rate: DEFAULT_COMMITMENT_FEE_RATE,
+                        commitment_delay_epoch,
+                        max_tlc_value_in_flight: FUNDING_AMOUNT,
+                        max_tlc_number_in_flight: MAX_TLC_NUMBER_IN_FLIGHT,
+                        funding_pubkey: synth_pk(0x11, attacker, i),
+                        tlc_basepoint: synth_pk(0x22, attacker, i),
+                        first_per_commitment_point: synth_pk(0x33, attacker, i),
+                        second_per_commitment_point: synth_pk(0x44, attacker, i),
+                        channel_announcement_nonce: None,
+                        initial_commitment_nonce: valid_nonce.clone(),
+                        channel_flags: ChannelFlags::empty(),
+                        channel_features: 1,
+                    };
+                    open_actions.push(InjectedWireAction::SendFrame(
+                        FiberMessage::open_channel_v2(open_msg),
+                    ));
+                }
+                let sent_before = self.runtime.links[&(attacker, 1)].injected_sent();
+                let flood = Fault::FloodWire {
+                    from: attacker,
+                    to: 1,
+                    actions: open_actions,
+                    allow_malformed_disconnect: false,
+                }
+                .inject(&mut self.runtime)?;
+                sent_baselines.push((attacker, sent_before));
+                flood_handles.push(flood);
+            }
+
+            self.until(
+                "NET-07 all 100 Sybil OpenChannelV2 frames delivered to victim 1",
+                |s| {
+                    let all_sent = sent_baselines.iter().all(|&(attacker, baseline)| {
+                        s.runtime.links[&(attacker, 1)].injected_sent()
+                            >= baseline + OPEN_CHANNEL_PER_PEER_CAP as u64
+                    });
+                    Ok(all_sent.then_some(()))
+                },
+            )?;
+            for _ in 0..30 {
+                self.step()?;
+            }
+            for flood in flood_handles {
+                flood.heal(&mut self.runtime);
+            }
+
+            let pending_after_flood = self.runtime.nodes.borrow()[1]
+                .pending_channels
+                .len()
+                .saturating_sub(pending_before_flood);
+            if pending_after_flood > 50 {
+                failures.push(format!(
+                    "NET-07 unaccepted offer cap: expected victim pending_channels <= 50 (half of 100), got {pending_after_flood}"
+                ));
+            }
+
+            // Do NOT advance clock — honest peer 6 MUST be able to open immediately!
+            match self.open_between(6, 1, FUNDING_AMOUNT, 0, false, OpeningFault::None) {
+                Ok(honest_edge) => {
+                    self.wait_online(6, 1, &honest_edge.channel)?;
+                    self.coverage.hit("dos_net07_sybil_open_channel_isolation");
+                }
+                Err(err) => {
+                    failures.push(format!(
+                        "NET-07 honest open blocked: 5 Sybil peers (pending={pending_after_flood}) blocked honest peer 6 without TTL wait: {err}"
+                    ));
+                }
+            }
+        }
+
+        // =====================================================================
+        // Probe 3 (TM-03): 2^64 tlc_fee_proportional_millionths must be rejected
+        // by verify_channel_update and never truncated to 0 by ChannelUpdateInfo::from.
+        // =====================================================================
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build current_thread runtime for TM-03")?;
+            let tmp = tempfile::tempdir().context("TM-03 tempdir")?;
+            let store = open_store_with_migration(
+                tmp.path(),
+                true,
+                0,
+                Box::new(|_| true),
+                Box::new(|_| {}),
+            )
+            .map_err(|e| anyhow::anyhow!("open store failed: {e}"))?;
+            let mock_chain_state = Arc::new(RwLock::new(MockChainState::new()));
+            let chain_client = MockCkbChainClient::new(mock_chain_state.clone());
+
+            let victim_pk = Privkey::from([0x61; 32]).pubkey();
+            let relay_pk = Privkey::from([0x62; 32]).pubkey();
+            let node1_key = Privkey::from([0x63; 32]);
+            let node2_key = Privkey::from([0x64; 32]);
+            let (n1_key, n2_key) = if node1_key.pubkey() < node2_key.pubkey() {
+                (node1_key, node2_key)
+            } else {
+                (node2_key, node1_key)
+            };
+
+            let (_sup, _sup_h, _chain_actor, _chain_h, _svc, handle) = rt.block_on(async {
+                let (sup, sup_h) = Actor::spawn(None, NoopSupervisor, ()).await?;
+                let (chain_actor, chain_h) = Actor::spawn(
+                    None,
+                    MockChainActor::new(),
+                    (None, mock_chain_state.clone()),
+                )
+                .await?;
+                let cfg = GossipConfig::simulation(
+                    victim_pk,
+                    Duration::from_millis(200),
+                    GossipPolicyConfig::default(),
+                );
+                let (svc, handle) = GossipService::start_simulated(
+                    cfg,
+                    store.clone(),
+                    chain_actor.clone(),
+                    chain_client.clone(),
+                    None,
+                    sup.get_cell(),
+                    Arc::new(NoopGossipTransport),
+                )
+                .await;
+                Ok::<_, anyhow::Error>((sup, sup_h, chain_actor, chain_h, svc, handle))
+            })?;
+
+            let chain_hash = get_chain_hash();
+            let now_ms = self.clock_ms();
+            let ckb_kp = secp256k1::Keypair::from_seckey_slice(SECP256K1, &[0x65; 32])?;
+            let pubkey_hash =
+                &HashAlgorithm::CkbHash.hash(ckb_kp.x_only_public_key().0.serialize())[0..20];
+            let funding_lock = get_script_by_contract(Contract::FundingLock, pubkey_hash);
+            let funding_tx = TransactionBuilder::default()
+                .output(
+                    CellOutput::new_builder()
+                        .capacity(2_000 * 100_000_000u64)
+                        .lock(funding_lock)
+                        .build(),
+                )
+                .output_data(Bytes::default())
+                .build();
+            let live_outpoint = OutPoint::new(funding_tx.hash(), 0);
+            {
+                let hash: Hash256 = funding_tx.hash().into();
+                let mut st = mock_chain_state.write().unwrap();
+                st.txs.insert(
+                    hash,
+                    fnn::ckb::client::GetTxResponse {
+                        transaction: Some(funding_tx),
+                        tx_status: ckb_types::core::tx_pool::TxStatus::Committed(
+                            1,
+                            Hash256::from([0xbb; 32]).into(),
+                            0,
+                        ),
+                    },
+                );
+            }
+
+            let mut ca = ChannelAnnouncement {
+                node1_signature: None,
+                node2_signature: None,
+                ckb_signature: None,
+                features: 0,
+                chain_hash,
+                channel_outpoint: live_outpoint.clone(),
+                node1_id: n1_key.pubkey(),
+                node2_id: n2_key.pubkey(),
+                ckb_key: ckb_kp.x_only_public_key().0,
+                capacity: 2_000 * 100_000_000u128,
+                udt_type_script: None,
+            };
+            let ca_msg = ca.message_to_sign();
+            ca.node1_signature = Some(n1_key.sign(ca_msg));
+            ca.node2_signature = Some(n2_key.sign(ca_msg));
+            ca.ckb_signature = Some(SchnorrSignature(
+                SECP256K1.sign_schnorr_no_aux_rand(&ca_msg, &ckb_kp),
+            ));
+
+            handle
+                .peer_connected(relay_pk, TentacleSessionId::from(1), false)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(10));
+            handle
+                .receive_message(
+                    relay_pk,
+                    GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
+                        messages: vec![BroadcastMessage::ChannelAnnouncement(ca)],
+                    }),
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+            for _ in 0..10 {
+                handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+                tick_rt(&rt, Duration::from_millis(25));
+            }
+            ensure!(
+                store
+                    .get_latest_channel_announcement(&live_outpoint)
+                    .is_some(),
+                "TM-03 setup: live ChannelAnnouncement was not saved"
+            );
+
+            // Send validly signed ChannelUpdate with tlc_fee_proportional_millionths = 2^64.
+            let mut overflow_cu = ChannelUpdate {
+                signature: None,
+                chain_hash,
+                channel_outpoint: live_outpoint.clone(),
+                timestamp: now_ms.saturating_add(1_000),
+                message_flags: ChannelUpdateMessageFlags::UPDATE_OF_NODE1,
+                channel_flags: ChannelUpdateChannelFlags::empty(),
+                tlc_expiry_delta: 40,
+                tlc_minimum_value: 1_000,
+                tlc_fee_proportional_millionths: 1u128 << 64,
+            };
+            overflow_cu.signature = Some(n1_key.sign(overflow_cu.message_to_sign()));
+
+            let converted_info = ChannelUpdateInfo::from(&overflow_cu);
+            if converted_info.fee_rate != u64::MAX {
+                failures.push(format!(
+                    "TM-03 truncation: ChannelUpdateInfo::from(2^64) yielded fee_rate={} (expected u64::MAX)",
+                    converted_info.fee_rate
+                ));
+            }
+
+            handle
+                .receive_message(
+                    relay_pk,
+                    GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
+                        messages: vec![BroadcastMessage::ChannelUpdate(overflow_cu)],
+                    }),
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+            for _ in 0..10 {
+                handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+                tick_rt(&rt, Duration::from_millis(25));
+            }
+            if let Some(saved) = store.get_latest_channel_update(&live_outpoint, true) {
+                failures.push(format!(
+                    "TM-03 gossip acceptance: ChannelUpdate with 2^64 fee rate was saved to store: fee={}",
+                    saved.tlc_fee_proportional_millionths
+                ));
+            }
+
+            // Control: valid ChannelUpdate with fee_rate = 1_000 from a fresh honest relay MUST be accepted.
+            let honest_relay_pk = Privkey::from([0x66; 32]).pubkey();
+            handle
+                .peer_connected(honest_relay_pk, TentacleSessionId::from(2), false)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(10));
+            let mut valid_cu = ChannelUpdate {
+                signature: None,
+                chain_hash,
+                channel_outpoint: live_outpoint.clone(),
+                timestamp: now_ms.saturating_add(2_000),
+                message_flags: ChannelUpdateMessageFlags::UPDATE_OF_NODE1,
+                channel_flags: ChannelUpdateChannelFlags::empty(),
+                tlc_expiry_delta: 40,
+                tlc_minimum_value: 1_000,
+                tlc_fee_proportional_millionths: 1_000,
+            };
+            valid_cu.signature = Some(n1_key.sign(valid_cu.message_to_sign()));
+            handle
+                .receive_message(
+                    honest_relay_pk,
+                    GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
+                        messages: vec![BroadcastMessage::ChannelUpdate(valid_cu)],
+                    }),
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+            for _ in 0..10 {
+                handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+                tick_rt(&rt, Duration::from_millis(25));
+            }
+            if store
+                .get_latest_channel_update(&live_outpoint, true)
+                .map(|u| u.tlc_fee_proportional_millionths)
+                != Some(1_000)
+            {
+                failures.push(
+                    "TM-03 control: valid ChannelUpdate (fee_rate=1000) was not saved".to_owned(),
+                );
+            } else if failures.is_empty() {
+                self.coverage.hit("dos_tm03_fee_rate_overflow_rejected");
+            }
+        }
+
+        ensure!(
+            failures.is_empty(),
+            "network_types_security_regressions failed ({} issue(s)):\n- {}",
+            failures.len(),
+            failures.join("\n- ")
+        );
+        self.runtime
+            .note("network_types_security_regressions (NET-06, NET-07, TM-03) passed");
+        Ok(())
+    }
 }
