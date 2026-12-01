@@ -1277,6 +1277,20 @@ impl Driver {
                             bh_ack.heal(&mut self.runtime);
                             let _ = crate::scenario::faults::Fault::Disconnect(relay, payee)
                                 .inject(&mut self.runtime)?;
+                            // Wait until both `d_hash` and `q_hash` reach `Received` (or fail) on payee
+                            // before settling them so `SettleInvoice` is never called prematurely.
+                            let _ = self.until("random queued-forward payee receives both", |s| {
+                                use fnn::invoice::InvoiceStore;
+                                let d_ready = s.runtime.store(payee)?.get_invoice_status(&d_hash)
+                                    == Some(fnn::invoice::CkbInvoiceStatus::Received)
+                                    || s.runtime.payment_status(relay, d_hash)
+                                        == Some(fnn::fiber::PaymentStatus::Failed);
+                                let q_ready = s.runtime.store(payee)?.get_invoice_status(&q_hash)
+                                    == Some(fnn::invoice::CkbInvoiceStatus::Received)
+                                    || s.runtime.payment_status(payer, q_hash)
+                                        == Some(fnn::fiber::PaymentStatus::Failed);
+                                Ok((d_ready && q_ready).then_some(()))
+                            });
                             let _ = self.runtime.request(payee, |reply| {
                                 fnn::fiber::FiberActorCommand::SettleInvoice(
                                     d_hash, d_preimage, reply,
