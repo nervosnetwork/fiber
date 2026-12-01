@@ -457,6 +457,12 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "hardening-sdk-oversized-snapshot-refund" => {
             Scenario::HardeningProbe(HardeningProbe::SdkOversizedSnapshotBoundedBeforeRefundScan)
         }
+        "hardening-cross-asset-force-close-mpp-settlement" => {
+            Scenario::HardeningProbe(HardeningProbe::CrossAssetForceCloseMppSettlement)
+        }
+        "hardening-shutdown-hold-invoice-expired-settle" => {
+            Scenario::HardeningProbe(HardeningProbe::ShutdownHoldInvoiceExpiredSettle)
+        }
         other => bail!("unknown corpus fixture scenario: {other}"),
     })
 }

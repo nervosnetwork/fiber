@@ -539,6 +539,9 @@ impl Driver {
             }
             self.run_random_double_adjacent_force_close(&edges, &excluded, &mut post_rng)?;
             self.run_random_staggered_mpp_deadline_probe(topology.core, &mut post_rng)?;
+            let mut ch_hold_rng = StdRng::seed_from_u64(seed ^ 0x4348_3031_4449_4631);
+            self.run_random_peer_shutdown_during_hold_tlc(topology.core, &mut ch_hold_rng)?;
+            self.run_random_cross_asset_tlc_probe(topology.core, &mut ch_hold_rng)?;
         }
         ensure!(reconciled == payments);
         if let Some(lsp_summary) = lsp_summary {
@@ -2361,6 +2364,250 @@ impl Driver {
         self.wait_tenant_idle(&attacker_id)?;
         self.wait_tenant_idle(&victim_id)?;
         self.coverage.hit("chaos_lsp_cross_tenant_duplicate_hash");
+        Ok(())
+    }
+
+    /// Generalized DIFF-01 chaos op (`peer_shutdown_during_hold_tlc`):
+    /// Opens a fresh channel between a seeded core pair, commits a manual hold TLC, has the
+    /// payer send cooperative `ShutdownV2` (entering `ShuttingDown(AWAITING_PENDING_TLCS)`),
+    /// advances the clock past `tlc.expiry`, asserts `SettleInvoice` rejects and expires the
+    /// invoice without persisting the preimage, and verifies `maintain_expiring_received_tlcs`
+    /// removes the expired received TLC off-chain.
+    fn run_random_peer_shutdown_during_hold_tlc(
+        &mut self,
+        core: [usize; 4],
+        rng: &mut StdRng,
+    ) -> Result<()> {
+        use fnn::fiber::channel::{
+            ChannelCommand, ChannelCommandWithId, ShutdownCommand, DEFAULT_COMMITMENT_FEE_RATE,
+        };
+        use fnn::fiber::ChannelState;
+        use fnn::fiber_types::{InboundTlcStatus, ShuttingDownFlags, TlcStatus};
+        use fnn::invoice::PreimageStore;
+
+        let pairs = [(core[0], core[1]), (core[1], core[3]), (core[0], core[2])];
+        let &(payer, payee) = pairs.choose(rng).expect("non-empty core pairs");
+        if !self.runtime.node_available(payer) || !self.runtime.node_available(payee) {
+            return Ok(());
+        }
+        let ch = self
+            .open_between(payer, payee, FUNDING_AMOUNT, 0, false, OpeningFault::None)?
+            .channel;
+        let funding = self
+            .runtime
+            .channel(payer, &ch)
+            .context("missing payer channel for peer_shutdown_during_hold_tlc")?
+            .get_funding_transaction_outpoint()
+            .context("missing funding outpoint")?;
+
+        let preimage = Hash256::from(rng.random::<[u8; 32]>());
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let amount = rng.random_range(100..=400) * 100_000_000;
+        let invoice = self.create_public_hold_invoice(payee, amount, payment_hash)?;
+        self.send_direct_routed_payment(payer, payee, funding, invoice, amount, payment_hash)?;
+
+        self.until(
+            "chaos peer_shutdown_during_hold_tlc reaches Received",
+            |s| {
+                let received = s.runtime.store(payee)?.get_invoice_status(&payment_hash)
+                    == Some(CkbInvoiceStatus::Received);
+                let committed = s.runtime.channel(payee, &ch).is_some_and(|st| {
+                    st.tlc_state.received_tlcs.tlcs.iter().any(|t| {
+                        t.payment_hash == payment_hash
+                            && matches!(t.status, TlcStatus::Inbound(InboundTlcStatus::Committed))
+                    })
+                });
+                Ok((received && committed).then_some(()))
+            },
+        )?;
+
+        let tlc_expiry = self
+            .runtime
+            .channel(payee, &ch)
+            .and_then(|st| {
+                st.tlc_state
+                    .received_tlcs
+                    .tlcs
+                    .iter()
+                    .find(|t| t.payment_hash == payment_hash)
+                    .map(|t| t.expiry)
+            })
+            .context("missing hold TLC on payee")?;
+
+        let mut shutdown_reply = self.runtime.request(payer, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: ch,
+                command: ChannelCommand::Shutdown(
+                    ShutdownCommand {
+                        close_script: None,
+                        fee_rate: Some(ckb_types::core::FeeRate(DEFAULT_COMMITMENT_FEE_RATE)),
+                        force: false,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        self.until(
+            "chaos peer_shutdown_during_hold_tlc shutdown accepted",
+            |_| {
+                crate::scenario::receive(&mut shutdown_reply)?
+                    .transpose()
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            },
+        )?;
+
+        self.until("chaos payee enters ShuttingDown(AWAITING_PENDING_TLCS)", |s| {
+            Ok(s.runtime
+                .channel(payee, &ch)
+                .is_some_and(|st| {
+                    matches!(
+                        st.state,
+                        ChannelState::ShuttingDown(flags)
+                            if flags.contains(ShuttingDownFlags::AWAITING_PENDING_TLCS)
+                                && !flags.contains(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION)
+                    )
+                })
+                .then_some(()))
+        })?;
+
+        self.advance_clock_past(tlc_expiry + 10_000);
+        let mut settle_reply = self.runtime.request(payee, |reply| {
+            FiberActorCommand::SettleInvoice(payment_hash, preimage, reply)
+        })?;
+        let settle_res = self.until("chaos SettleInvoice reply after tlc.expiry", |_| {
+            crate::scenario::receive(&mut settle_reply)
+        })?;
+        ensure!(
+            settle_res.is_err(),
+            "peer_shutdown_during_hold_tlc: SettleInvoice succeeded after tlc.expiry on ShuttingDown channel {ch}"
+        );
+        ensure!(
+            self.runtime.store(payee)?.get_invoice_status(&payment_hash)
+                == Some(CkbInvoiceStatus::Expired),
+            "peer_shutdown_during_hold_tlc: expected Expired invoice status"
+        );
+        ensure!(
+            self.runtime
+                .store(payee)?
+                .get_preimage(&payment_hash)
+                .is_none(),
+            "peer_shutdown_during_hold_tlc: preimage persisted for expired hold invoice"
+        );
+
+        self.until("chaos payee removes expired TLC during ShuttingDown", |s| {
+            let cleared = s.runtime.channel(payee, &ch).is_some_and(|st| {
+                st.tlc_state
+                    .received_tlcs
+                    .tlcs
+                    .iter()
+                    .all(|t| t.payment_hash != payment_hash || t.removed_reason.is_some())
+            });
+            Ok(cleared.then_some(()))
+        })?;
+
+        // Finish closing the channel (cooperatively or via watchtower if the payer's expiry
+        // check escalated to force-close) so LivenessOracle/ConsistencyOracle see steady state.
+        self.start_watchtowers([payer, payee])?;
+        self.advance_clock_by(2 * 4 * 60 * 60 * 1_000);
+        self.until(
+            "chaos peer_shutdown_during_hold_tlc channel finishes closing",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(25) {
+                    for n in [payer, payee] {
+                        let _ = s.watchtower_check(n);
+                    }
+                    s.scan_onchain([payer, payee])?;
+                }
+                let done = [payer, payee].into_iter().all(|n| {
+                    s.runtime
+                        .channel(n, &ch)
+                        .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement())
+                });
+                Ok(done.then_some(()))
+            },
+        )?;
+        self.coverage.hit("peer_shutdown_during_hold_tlc");
+        Ok(())
+    }
+
+    /// Generalized CH-01 chaos op (`cross_asset_tlc_probe`):
+    /// Opens a fresh CKB channel between a seeded core pair, creates a UDT invoice on the payee,
+    /// and probes the payee with a matching-hash CKB TLC over the CKB channel. Verifies the
+    /// payee rejects the wrong-asset TLC and never transitions the UDT invoice out of `Open`.
+    fn run_random_cross_asset_tlc_probe(
+        &mut self,
+        core: [usize; 4],
+        rng: &mut StdRng,
+    ) -> Result<()> {
+        let pairs = [(core[0], core[1]), (core[1], core[3]), (core[0], core[2])];
+        let &(payer, payee) = pairs.choose(rng).expect("non-empty core pairs");
+        if !self.runtime.node_available(payer) || !self.runtime.node_available(payee) {
+            return Ok(());
+        }
+        let ch_ckb = self
+            .open_between(payer, payee, FUNDING_AMOUNT, 0, false, OpeningFault::None)?
+            .channel;
+        let ckb_funding = self
+            .runtime
+            .channel(payer, &ch_ckb)
+            .context("missing CKB channel for cross_asset_tlc_probe")?
+            .get_funding_transaction_outpoint()
+            .context("missing CKB funding outpoint")?;
+
+        let udt_script = ckb_types::packed::Script::default();
+        let preimage = Hash256::from(rng.random::<[u8; 32]>());
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let payment_secret = Hash256::from(rng.random::<[u8; 32]>());
+        let amount: u128 = rng.random_range(5_000..=15_000);
+        let payee_key = Privkey::from([(payee + 1) as u8; 32]);
+        let udt_invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(amount))
+            .payment_hash(payment_hash)
+            .payment_secret(payment_secret)
+            .allow_mpp(true)
+            .udt_type_script(udt_script)
+            .payee_pub_key(self.runtime.peers[payee].into())
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+        let mut add_reply = self.runtime.request(payee, |reply| {
+            FiberActorCommand::AddInvoice(udt_invoice, Some(preimage), reply)
+        })?;
+        self.until("chaos cross_asset_tlc_probe UDT invoice added", |_| {
+            crate::scenario::receive(&mut add_reply)?
+                .transpose()
+                .map_err(Into::into)
+        })?;
+
+        let decoy_ckb_invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(amount))
+            .payment_hash(payment_hash)
+            .payment_secret(payment_secret)
+            .allow_mpp(true)
+            .payee_pub_key(self.runtime.peers[payee].into())
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+        self.send_direct_routed_payment(
+            payer,
+            payee,
+            ckb_funding,
+            decoy_ckb_invoice.to_string(),
+            amount,
+            payment_hash,
+        )?;
+
+        self.until(
+            "chaos cross_asset_tlc_probe wrong-asset CKB payment fails",
+            |s| {
+                Ok(
+                    (s.runtime.payment_status(payer, payment_hash) == Some(PaymentStatus::Failed))
+                        .then_some(()),
+                )
+            },
+        )?;
+        ensure!(
+            self.runtime.store(payee)?.get_invoice_status(&payment_hash)
+                == Some(CkbInvoiceStatus::Open),
+            "cross_asset_tlc_probe: UDT invoice unexpectedly settled by CKB TLC"
+        );
+        self.coverage.hit("cross_asset_tlc_probe");
         Ok(())
     }
 }

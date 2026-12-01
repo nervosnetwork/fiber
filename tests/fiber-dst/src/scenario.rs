@@ -107,6 +107,10 @@ pub enum HardeningProbe {
     ExpiredOfferRejectedOnDirectAccept,
     /// SDK refund inference must reject snapshots exceeding `MAX_WITNESS_TLC_COUNT` before scanning.
     SdkOversizedSnapshotBoundedBeforeRefundScan,
+    /// CH-01: Wrong-asset CKB TLC on a force-closed channel must not count toward a UDT MPP invoice.
+    CrossAssetForceCloseMppSettlement,
+    /// DIFF-01: Peer `ShutdownV2` during an active hold TLC must not allow `settle_invoice` after expiry.
+    ShutdownHoldInvoiceExpiredSettle,
 }
 
 /// The scenario whose execution the seed controls.
@@ -259,9 +263,10 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         &[(0, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1)]
                     }
                     Scenario::SinglePathDoublePay => &[(0, 2), (1, 2)],
-                    Scenario::HardeningProbe(HardeningProbe::MppSplitWriteHoldRecovery) => {
-                        &[(0, 1), (0, 2), (2, 1)]
-                    }
+                    Scenario::HardeningProbe(
+                        HardeningProbe::MppSplitWriteHoldRecovery
+                        | HardeningProbe::CrossAssetForceCloseMppSettlement,
+                    ) => &[(0, 1), (0, 2), (2, 1)],
                     Scenario::ByzantineStaleAndTamper => &[(0, 1), (0, 2)],
                     Scenario::LspCrossTenantDeliveryIsolation => &[(0, 1), (2, 1)],
                     Scenario::Mpp | Scenario::Swarm | Scenario::ForceCloseAdversarial => {
@@ -311,6 +316,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                                 HardeningProbe::SameNumberResignPreservesDeadline
                                     | HardeningProbe::IndependentCommitAndShutdownDeadlines
                                     | HardeningProbe::ExternalSignerResignPreservesDeadline
+                                    | HardeningProbe::CrossAssetForceCloseMppSettlement
                             )
                     ) {
                     Some(TowerMode::BuiltIn)

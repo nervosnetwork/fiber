@@ -27,11 +27,11 @@ use std::task::{Context as TaskContext, Poll, RawWaker, RawWakerVTable, Waker};
 
 use anyhow::{bail, ensure, Context, Result};
 use ckb_types::core::tx_pool::TxStatus;
-use ckb_types::packed::Transaction;
+use ckb_types::packed::{Script, Transaction};
 use ckb_types::prelude::AsTransactionBuilder;
 use fnn::fiber::channel::{
     ChannelActorState, ChannelActorStateStore, ChannelCommand, ChannelCommandWithId,
-    PEER_CHANNEL_RESPONSE_TIMEOUT,
+    ShutdownCommand, DEFAULT_COMMITMENT_FEE_RATE, PEER_CHANNEL_RESPONSE_TIMEOUT,
 };
 use fnn::fiber::channel_signer::SubmitChannelSignatureCommand;
 use fnn::fiber::config::{DEFAULT_FUNDING_TIMEOUT_SECONDS, MILLI_SECONDS_PER_EPOCH};
@@ -42,7 +42,10 @@ use fnn::fiber::{
     PaymentStatus, Privkey,
 };
 use fnn::fiber_types::schema::HOLD_TLC_PREFIX;
-use fnn::fiber_types::{AppliedFlags, CloseFlags, NodeId, RemoveTlcReason};
+use fnn::fiber_types::{
+    AppliedFlags, CloseFlags, InboundTlcStatus, NodeId, RemoveTlcReason, ShuttingDownFlags,
+    TlcStatus,
+};
 use fnn::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore, PreimageStore};
 use fnn::lsp::LspServiceMessage;
 use fnn::watchtower::WatchtowerStore;
@@ -54,7 +57,7 @@ use crate::lsp::WalletCommand;
 use crate::oracle::ChannelCloseNotificationOracle;
 use crate::sqlite_vfs::{BatchTarget, DiskFault};
 
-use super::faults::Fault;
+use super::faults::{Fault, ProtocolPoint};
 use super::funding::OpeningFault;
 use super::{receive, Driver, FUNDING_AMOUNT};
 
@@ -1696,6 +1699,352 @@ impl Driver {
         let _signer = poll_ready(root.create_channel()).map_err(|e| anyhow::anyhow!("{e}"))?;
         self.runtime
             .note("Probe SdkOversizedSnapshotBoundedBeforeRefundScan initialized");
+        Ok(())
+    }
+
+    /// CH-01: A wrong-asset CKB TLC on a force-closed channel (whose queued `RemoveTlcFail` was
+    /// pending when the channel closed) must NOT count toward a UDT MPP/hold invoice in
+    /// `counted_external_received_tlcs` / `SettleTlcSetCommand`.
+    pub(super) fn probe_cross_asset_force_close_mpp_settlement(&mut self) -> Result<()> {
+        self.start_all_watchtowers(3)?;
+        let udt_script = Script::default();
+        let ch_ckb = self
+            .open_between(0, 1, FUNDING_AMOUNT, 0, false, OpeningFault::None)?
+            .channel;
+        let ch_udt1 = self
+            .open_udt_channel(2, 1, 4_000, 0, udt_script.clone())?
+            .channel;
+        let ch_udt2 = self
+            .open_udt_channel(2, 1, 8_000, 0, udt_script.clone())?
+            .channel;
+
+        let ckb_funding = self
+            .runtime
+            .channel(0, &ch_ckb)
+            .context("missing CKB channel state")?
+            .get_funding_transaction_outpoint()
+            .context("missing CKB funding outpoint")?;
+
+        // Victim (Node 1) creates a 10,000-unit UDT MPP invoice with a known preimage.
+        let preimage = Hash256::from([0xC1; 32]);
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let payment_secret = Hash256::from([0xC2; 32]);
+        let invoice_amount: u128 = 10_000;
+        let payee_key = Privkey::from([2u8; 32]);
+        let udt_invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(invoice_amount))
+            .payment_hash(payment_hash)
+            .payment_secret(payment_secret)
+            .allow_mpp(true)
+            .udt_type_script(udt_script.clone())
+            .payee_pub_key(self.runtime.peers[1].into())
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+        let udt_invoice_str = udt_invoice.to_string();
+        let mut add_reply = self.runtime.request(1, |reply| {
+            FiberActorCommand::AddInvoice(udt_invoice, Some(preimage), reply)
+        })?;
+        self.until("Node 1 adds UDT MPP invoice", |_| {
+            receive(&mut add_reply)?.transpose().map_err(Into::into)
+        })?;
+
+        // Pause Node 1 right after `accept_ack_v2` persists `InboundTlcStatus::Committed`
+        // (with `applied_flags = empty`) before `update_tlc_status_on_ack` runs, then crash Node 1
+        // and force-close ch_ckb. This tests BOTH CH-01 Path B (restart window in
+        // `maintain_ready_channel_tlcs`) and Path A (force-closed wrong-asset TLC in
+        // `counted_external_received_tlcs`).
+        let pause = Fault::ProtocolPause {
+            node: 1,
+            channel: ch_ckb,
+            point: ProtocolPoint::InboundCommittedBeforeApplyAdd,
+            preceding_hits: 0,
+        }
+        .inject(&mut self.runtime)?;
+
+        // Attacker (Node 0) constructs a decoy CKB invoice sharing the same payment_hash &
+        // payment_secret and routes 10,000 shannons over the CKB channel.
+        let decoy_ckb_invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(invoice_amount))
+            .payment_hash(payment_hash)
+            .payment_secret(payment_secret)
+            .allow_mpp(true)
+            .payee_pub_key(self.runtime.peers[1].into())
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+        self.send_direct_routed_payment(
+            0,
+            1,
+            ckb_funding,
+            decoy_ckb_invoice.to_string(),
+            invoice_amount,
+            payment_hash,
+        )?;
+
+        self.until(
+            "Node 1 pauses at InboundCommittedBeforeApplyAdd on ch_ckb",
+            |s| {
+                let hit = s.runtime.channel(1, &ch_ckb).is_some_and(|st| {
+                    st.tlc_state.received_tlcs.tlcs.iter().any(|t| {
+                        t.payment_hash == payment_hash
+                            && matches!(t.status, TlcStatus::Inbound(InboundTlcStatus::Committed))
+                            && !t.applied_flags.contains(AppliedFlags::ADD)
+                    })
+                });
+                Ok(hit.then_some(()))
+            },
+        )?;
+
+        // Crash Node 1 while the wrong-asset CKB TLC is persisted as Committed with empty
+        // applied_flags, force-close ch_ckb from Node 0 on-chain, then restart Node 1.
+        let crash1 = Fault::Crash(1).inject(&mut self.runtime)?;
+        pause.heal(&mut self.runtime);
+        let mut fc_reply = self.runtime.request(0, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: ch_ckb,
+                command: ChannelCommand::Shutdown(
+                    ShutdownCommand {
+                        close_script: None,
+                        fee_rate: None,
+                        force: true,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        self.until("Node 0 force-closes ch_ckb while Node 1 is crashed", |_| {
+            receive(&mut fc_reply)?
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        })?;
+        let commitment = self.until("Node 0 ch_ckb closes on-chain", |s| {
+            Ok(s.runtime.channel(0, &ch_ckb).and_then(|st| {
+                st.is_closed()
+                    .then(|| st.shutdown_transaction_hash.clone())
+                    .flatten()
+                    .map(Hash256::from)
+            }))
+        })?;
+        crash1.heal(&mut self.runtime);
+        self.until("Node 1 restarts", |s| {
+            Ok(s.runtime.node_available(1).then_some(()))
+        })?;
+        let check = self.runtime.request(1, |reply| {
+            FiberActorCommand::CheckChannelShutdown(ch_ckb, reply)
+        })?;
+        self.reply("Node 1 queries ch_ckb force close on chain", check)?;
+        self.until("Node 1 ch_ckb enters Closed(WAITING_ONCHAIN_SETTLEMENT)", |s| {
+            Ok(s.runtime
+                .channel(1, &ch_ckb)
+                .is_some_and(|st| {
+                    matches!(st.state, ChannelState::Closed(flags) if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT))
+                })
+                .then_some(()))
+        })?;
+
+        self.until("Node 2 reconnects UDT channels to Node 1", |s| {
+            let online = s.runtime.link(2, 1)
+                && [ch_udt1, ch_udt2].into_iter().all(|ch| {
+                    s.runtime.channel(2, &ch).is_some_and(|st| {
+                        st.state == ChannelState::ChannelReady
+                            && st.connectivity_state == ChannelConnectivityState::Online
+                    })
+                });
+            Ok(online.then_some(()))
+        })?;
+
+        // Now Node 2 sends an MPP payment for the 10,000-unit UDT invoice across ch_udt1 (4,000)
+        // and ch_udt2 (8,000), while blackholing ch_udt2 so only the <=4,000 UDT shard arrives.
+        let _bh_udt2 = Fault::BlackholePeer {
+            from: 2,
+            to: 1,
+            matcher: FrameMatcher::channel(FrameKindFilter::AddTlc, ch_udt2),
+        }
+        .inject(&mut self.runtime)?;
+        let sent = self.pay(
+            2,
+            SendPaymentCommand {
+                invoice: Some(udt_invoice_str),
+                max_parts: Some(2),
+                ..Default::default()
+            },
+        )?;
+        ensure!(sent == payment_hash);
+        self.until("Node 1 processes partial UDT shard on ch_udt1", |s| {
+            let committed = s.runtime.channel(1, &ch_udt1).is_some_and(|st| {
+                st.tlc_state.received_tlcs.tlcs.iter().any(|t| {
+                    t.payment_hash == payment_hash
+                        && matches!(t.status, TlcStatus::Inbound(InboundTlcStatus::Committed))
+                })
+            });
+            let settled_prematurely = s.runtime.store(1)?.get_invoice_status(&payment_hash)
+                != Some(CkbInvoiceStatus::Open);
+            Ok((committed || settled_prematurely).then_some(()))
+        })?;
+
+        // Step so SettleTlcSetCommand processes the partial UDT shard.
+        for _ in 0..30 {
+            self.step()?;
+        }
+
+        let status = self
+            .runtime
+            .store(1)?
+            .get_invoice_status(&payment_hash)
+            .context("missing UDT invoice status")?;
+        ensure!(
+            status == CkbInvoiceStatus::Open,
+            "BUG REPRODUCED (CH-01): 10,000-unit UDT invoice transitioned to {status:?} after 10,000 shannons on force-closed CKB channel + <=4,000 UDT partial shard!"
+        );
+
+        // Clean up on-chain settlement of ch_ckb so global ConsistencyOracle sees clean finalized
+        // channels.
+        let tlc_expiry = self
+            .runtime
+            .channel(1, &ch_ckb)
+            .and_then(|st| {
+                st.tlc_state
+                    .received_tlcs
+                    .tlcs
+                    .iter()
+                    .find(|t| t.payment_hash == payment_hash)
+                    .map(|t| t.expiry)
+            })
+            .unwrap_or_else(|| self.clock_ms());
+        self.advance_clock_past(tlc_expiry + 60_000);
+        let _ = self.finish_onchain_close([0, 1], ch_ckb, commitment)?;
+        self.runtime
+            .note("Probe CrossAssetForceCloseMppSettlement passed");
+        Ok(())
+    }
+
+    /// DIFF-01: Peer-initiated `ShutdownV2` while a manual hold TLC is `Committed` transitions
+    /// the channel to `ShuttingDown(AWAITING_PENDING_TLCS)`. Once the clock passes `tlc.expiry`,
+    /// `settle_invoice` must reject and expire the invoice (never revealing the preimage), and
+    /// `maintain_expiring_received_tlcs` must still remove the expired received TLC off-chain.
+    pub(super) fn probe_shutdown_hold_invoice_expired_settle(&mut self) -> Result<()> {
+        let ch = self
+            .open_between(0, 1, FUNDING_AMOUNT, 0, false, OpeningFault::None)?
+            .channel;
+        let funding = self
+            .runtime
+            .channel(0, &ch)
+            .context("missing opener channel state")?
+            .get_funding_transaction_outpoint()
+            .context("missing funding outpoint")?;
+
+        let preimage = Hash256::from([0xD1; 32]);
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let amount = 500 * 100_000_000;
+        let invoice = self.create_public_hold_invoice(1, amount, payment_hash)?;
+        self.send_direct_routed_payment(0, 1, funding, invoice, amount, payment_hash)?;
+
+        self.until(
+            "Node 1 marks hold invoice Received with committed TLC",
+            |s| {
+                let received = s.runtime.store(1)?.get_invoice_status(&payment_hash)
+                    == Some(CkbInvoiceStatus::Received);
+                let committed = s.runtime.channel(1, &ch).is_some_and(|st| {
+                    st.tlc_state.received_tlcs.tlcs.iter().any(|t| {
+                        t.payment_hash == payment_hash
+                            && matches!(t.status, TlcStatus::Inbound(InboundTlcStatus::Committed))
+                    })
+                });
+                Ok((received && committed).then_some(()))
+            },
+        )?;
+
+        let tlc_expiry = self
+            .runtime
+            .channel(1, &ch)
+            .and_then(|st| {
+                st.tlc_state
+                    .received_tlcs
+                    .tlcs
+                    .iter()
+                    .find(|t| t.payment_hash == payment_hash)
+                    .map(|t| t.expiry)
+            })
+            .context("missing committed hold TLC on Node 1")?;
+
+        // Attacker (Node 0) sends cooperative ShutdownV2, moving Node 1 to
+        // ShuttingDown(AWAITING_PENDING_TLCS).
+        let mut shutdown_reply = self.runtime.request(0, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: ch,
+                command: ChannelCommand::Shutdown(
+                    ShutdownCommand {
+                        close_script: None,
+                        fee_rate: Some(ckb_types::core::FeeRate(DEFAULT_COMMITMENT_FEE_RATE)),
+                        force: false,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        self.until("Node 0 accepts cooperative Shutdown command", |_| {
+            receive(&mut shutdown_reply)?
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        })?;
+
+        self.until(
+            "Node 1 enters ShuttingDown(AWAITING_PENDING_TLCS)",
+            |s| {
+                Ok(s.runtime
+                    .channel(1, &ch)
+                    .is_some_and(|st| {
+                        matches!(
+                            st.state,
+                            ChannelState::ShuttingDown(flags)
+                                if flags.contains(ShuttingDownFlags::AWAITING_PENDING_TLCS)
+                                    && !flags.contains(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION)
+                        )
+                    })
+                    .then_some(()))
+            },
+        )?;
+
+        // Part 1: Advance clock past `tlc.expiry` and immediately call `SettleInvoice`.
+        // `expire_received_invoice_if_unfulfillable` must reject and expire the invoice instead of
+        // revealing `payment_preimage`.
+        self.advance_clock_past(tlc_expiry + 10_000);
+        let mut settle_reply = self.runtime.request(1, |reply| {
+            FiberActorCommand::SettleInvoice(payment_hash, preimage, reply)
+        })?;
+        let settle_res = self.until("Node 1 replies to SettleInvoice after tlc.expiry", |_| {
+            receive(&mut settle_reply)
+        })?;
+        ensure!(
+            settle_res.is_err(),
+            "BUG REPRODUCED (DIFF-01): SettleInvoice succeeded after tlc.expiry on ShuttingDown(AWAITING_PENDING_TLCS) channel!"
+        );
+        ensure!(
+            self.runtime.store(1)?.get_invoice_status(&payment_hash)
+                == Some(CkbInvoiceStatus::Expired),
+            "expected invoice to transition to Expired after SettleInvoice rejection"
+        );
+        ensure!(
+            self.runtime.store(1)?.get_preimage(&payment_hash).is_none(),
+            "BUG REPRODUCED (DIFF-01): preimage was persisted for expired hold invoice!"
+        );
+
+        // Part 2: `maintain_expiring_received_tlcs` must still fail the expired received TLC on
+        // the `ShuttingDown(AWAITING_PENDING_TLCS)` channel instead of returning early on
+        // `!state.is_ready()`.
+        self.until(
+            "Node 1 removes expired received TLC while ShuttingDown(AWAITING_PENDING_TLCS)",
+            |s| {
+                let no_active_received_tlc = s.runtime.channel(1, &ch).is_some_and(|st| {
+                    st.tlc_state
+                        .received_tlcs
+                        .tlcs
+                        .iter()
+                        .all(|t| t.payment_hash != payment_hash || t.removed_reason.is_some())
+                });
+                Ok(no_active_received_tlc.then_some(()))
+            },
+        )?;
+
+        self.runtime
+            .note("Probe ShutdownHoldInvoiceExpiredSettle passed");
         Ok(())
     }
 }

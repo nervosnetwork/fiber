@@ -85,6 +85,12 @@ impl Driver {
             HardeningProbe::SdkOversizedSnapshotBoundedBeforeRefundScan => {
                 self.probe_sdk_oversized_snapshot_bounded_before_refund_scan()
             }
+            HardeningProbe::CrossAssetForceCloseMppSettlement => {
+                self.probe_cross_asset_force_close_mpp_settlement()
+            }
+            HardeningProbe::ShutdownHoldInvoiceExpiredSettle => {
+                self.probe_shutdown_hold_invoice_expired_settle()
+            }
         }
     }
 

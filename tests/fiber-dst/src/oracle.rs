@@ -1447,6 +1447,96 @@ fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
         .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} payment-hash index: {err}"))?;
     audit_payment_sessions_no_invalid_onion(store, label)?;
     audit_no_orphan_hold_tlcs(store, &all_channels, label)?;
+    audit_invoice_settlement_integrity(store, &all_channels, label)?;
+    Ok(())
+}
+
+/// Assert two universal invoice-settlement invariants across every channel in `store`:
+/// 1. (CH-01) No fulfilled received TLC (`RemoveTlcFulfill`) for an invoice in `store` may have
+///    a mismatched `funding_udt_type_script`, mismatched `hash_algorithm`, or missing
+///    `AppliedFlags::ADD`.
+/// 2. (DIFF-01) No `Received` manual hold invoice (without a revealed preimage) may retain a
+///    `payment_hold_tlc` row on a non-closed channel whose `tlc.expiry` has already passed.
+pub(crate) fn audit_invoice_settlement_integrity(
+    store: &fnn::store::Store,
+    all_channels: &[fnn::fiber::channel::ChannelActorState],
+    label: &str,
+) -> Result<()> {
+    use fnn::invoice::PreimageStore;
+
+    let now = fnn::now_timestamp_as_millis_u64();
+    let channels: BTreeMap<Hash256, &fnn::fiber::channel::ChannelActorState> = all_channels
+        .iter()
+        .map(|state| (state.get_id(), state))
+        .collect();
+
+    for state in all_channels {
+        let channel_id = state.get_id();
+        for tlc in &state.core.tlc_state.received_tlcs.tlcs {
+            if !matches!(
+                tlc.removed_reason,
+                Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFulfill(_))
+            ) {
+                continue;
+            }
+            let Some(invoice) = store.get_invoice(&tlc.payment_hash) else {
+                continue;
+            };
+            let expected_hash_alg = invoice.hash_algorithm().copied().unwrap_or_default();
+            ensure!(
+                tlc.applied_flags
+                    .contains(fnn::fiber_types::AppliedFlags::ADD),
+                "ConsistencyOracle: {label} channel {channel_id} fulfilled TLC {} for invoice {} without AppliedFlags::ADD",
+                tlc.id(),
+                tlc.payment_hash
+            );
+            ensure!(
+                state.funding_udt_type_script.as_ref() == invoice.udt_type_script(),
+                "ConsistencyOracle: {label} channel {channel_id} fulfilled TLC {} for invoice {} with mismatched asset",
+                tlc.id(),
+                tlc.payment_hash
+            );
+            ensure!(
+                tlc.hash_algorithm == expected_hash_alg,
+                "ConsistencyOracle: {label} channel {channel_id} fulfilled TLC {} for invoice {} with mismatched hash_algorithm ({:?} != {:?})",
+                tlc.id(),
+                tlc.payment_hash,
+                tlc.hash_algorithm,
+                expected_hash_alg
+            );
+        }
+    }
+
+    for (payment_hash, hold_tlcs) in store.get_node_hold_tlcs() {
+        if store.get_invoice_status(&payment_hash) != Some(CkbInvoiceStatus::Received)
+            || store.get_preimage(&payment_hash).is_some()
+        {
+            continue;
+        }
+        for hold in hold_tlcs {
+            let Some(channel) = channels.get(&hold.channel_id) else {
+                continue;
+            };
+            if channel.is_closed() {
+                continue;
+            }
+            if let Some(tlc) = channel
+                .tlc_state
+                .get(&fnn::fiber_types::TLCId::Received(hold.tlc_id))
+            {
+                if tlc.removed_reason.is_none() {
+                    ensure!(
+                        tlc.expiry > now,
+                        "ConsistencyOracle: {label} Received hold invoice {payment_hash} retains expired non-closed hold TLC {} on channel {} (expiry={} <= now={now})",
+                        hold.tlc_id,
+                        hold.channel_id,
+                        tlc.expiry
+                    );
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 

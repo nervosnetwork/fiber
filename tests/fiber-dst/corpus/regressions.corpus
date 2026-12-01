@@ -45,6 +45,8 @@ fixture hardening-orphan-hold-row-cleaned-restart 42 # PR #1798: stale orphan pa
 fixture hardening-single-close-notification 42 # PR #1798: ChannelClosed notification published at most once per (channel_id, tx_hash)
 fixture hardening-expired-offer-direct-accept 42 # PR #1798: AcceptChannel prunes expired to_be_accepted_channels before accepting
 fixture hardening-sdk-oversized-snapshot-refund 42 # PR #1798: SDK rejects oversized snapshot (> MAX_WITNESS_TLC_COUNT) before refund scan
+fixture hardening-cross-asset-force-close-mpp-settlement 42 # CH-01: wrong-asset/unapplied CKB TLC on force-closed channel must not settle UDT MPP invoice
+fixture hardening-shutdown-hold-invoice-expired-settle 42 # DIFF-01: peer ShutdownV2 during hold TLC must not allow settle_invoice after expiry
 fixture udt-multihop 42 # Multi-hop UDT + real RISC-V SimpleUDT force-close watchtower settlement & token conservation
 fixture historical-p0 42 # 7 Track B P0 regressions (expiring TLC claim, omitted LocalAnnounced, underfunded TxUpdate, same-hash isolation + MPP HoldTlcSettledBeforeRelay crash, trampoline mismatch + upstream force-close, AnnouncementSignatures no-replay + 5-channel reestablish, mid-pagination watchtower timeout + WatchtowerTxSent crash)
 fixture subsystem-suite 42 # StoreActor backup/restore/zero-cache + GossipPolicyState/cursors + CCH state machine + CKB mempool/reorg/-1111
