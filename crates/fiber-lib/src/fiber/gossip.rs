@@ -3967,6 +3967,12 @@ fn verify_channel_update<S: GossipMessageStore>(
     channel_update: &ChannelUpdate,
     store: &S,
 ) -> Result<bool, VerifyBroadcastMessageError> {
+    if channel_update.tlc_fee_proportional_millionths > u64::MAX as u128 {
+        return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
+            "Channel update fee rate exceeds u64::MAX: {}, channel update: {:?}",
+            channel_update.tlc_fee_proportional_millionths, &channel_update
+        )));
+    }
     if let Some(BroadcastMessageWithTimestamp::ChannelUpdate(existing)) =
         store.get_broadcast_message_with_cursor(&channel_update.cursor())
     {

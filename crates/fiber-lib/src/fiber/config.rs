@@ -656,6 +656,16 @@ impl FiberConfig {
         self.announce_node_interval_seconds = Some(interval_seconds);
     }
 
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn configure_simulation_loopback(&mut self, max_inbound_peers: Option<usize>) {
+        self.listening_addr = Some("/ip4/127.0.0.1/tcp/0".to_owned());
+        self.max_inbound_peers = max_inbound_peers;
+        self.min_outbound_peers = Some(0);
+        self.announce_listening_addr = Some(false);
+        self.auto_announce_node = Some(false);
+        self.announce_node_interval_seconds = Some(0);
+    }
+
     /// Reads or creates the node key and returns its public key.
     pub fn try_public_key(&self) -> Result<PublicKey> {
         let secio_kp: SecioKeyPair = self.read_or_generate_secret_key()?.into();

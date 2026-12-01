@@ -847,6 +847,15 @@ where
             );
             return None;
         }
+        if channel_update.tlc_fee_proportional_millionths > u64::MAX as u128 {
+            error!(
+                "Channel update has too large fee rate: {} > {}, channel update: {:?}",
+                channel_update.tlc_fee_proportional_millionths,
+                u64::MAX,
+                &channel_update
+            );
+            return None;
+        }
         match self.get_channel(&channel_update.channel_outpoint) {
             Some(channel)
                 if !self
