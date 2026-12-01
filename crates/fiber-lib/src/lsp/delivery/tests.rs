@@ -195,6 +195,85 @@ fn list_pending_uses_pending_index_without_decoding_final_deliveries() {
     assert!(reopened.list_pending().unwrap().is_empty());
 }
 
+#[test]
+fn cross_tenant_same_payment_hash_deliveries_do_not_block_each_other() {
+    let (store, _dir) = generate_store();
+    let manager = LspPaymentDeliveryManager::new(store.clone());
+    let payment_hash = gen_rand_sha256_hash();
+    let pubkey_a = gen_rand_fiber_public_key();
+    let pubkey_b = gen_rand_fiber_public_key();
+
+    let make_delivery =
+        |tenant_name: &str,
+         tenant_pubkey: Pubkey,
+         channel_id: Hash256,
+         tlc_id: u64,
+         status: LspPaymentDeliveryStatus| LspPaymentDelivery {
+            payment_hash,
+            tenant_id: TenantId::new(tenant_name).unwrap(),
+            private_channel_id: gen_rand_sha256_hash(),
+            status,
+            request: TrampolineForwardingRequest {
+                next_node_id: tenant_pubkey,
+                amount_to_forward: 100,
+                payment_hash,
+                tlc_expiry_delta: 3600,
+                tlc_expiry_limit: 7200,
+                build_max_fee_amount: 10,
+                max_parts: None,
+                udt_type_script: None,
+                remaining_trampoline_onion: vec![],
+                previous_tlc: PrevTlcInfo::new_with_shared_secret(
+                    channel_id, tlc_id, 10, [0u8; 32],
+                ),
+                hash_algorithm: HashAlgorithm::CkbHash,
+                max_outgoing_tlc_expiry: 100_000,
+            },
+            buffer_deadline: 10_000,
+            created_at: 5_000,
+            updated_at: 5_000,
+            attempt_count: 0,
+            last_error: None,
+            last_error_code: None,
+        };
+
+    let delivery_a = make_delivery(
+        "tenant-a",
+        pubkey_a,
+        Hash256::from([1u8; 32]),
+        1,
+        LspPaymentDeliveryStatus::Deferred,
+    );
+    let delivery_b = make_delivery(
+        "tenant-b",
+        pubkey_b,
+        Hash256::from([2u8; 32]),
+        2,
+        LspPaymentDeliveryStatus::Deferred,
+    );
+    store.put_lsp_payment_delivery(&delivery_a).unwrap();
+    store.put_lsp_payment_delivery(&delivery_b).unwrap();
+
+    // Tenant-scoped lookups see only their own delivery.
+    let active_a = manager
+        .get_active_by_tenant_and_payment_hash(&pubkey_a, &payment_hash)
+        .unwrap()
+        .expect("tenant A active delivery");
+    assert_eq!(active_a.tenant_id, delivery_a.tenant_id);
+
+    let active_b = manager
+        .get_active_by_tenant_and_payment_hash(&pubkey_b, &payment_hash)
+        .unwrap()
+        .expect("tenant B active delivery");
+    assert_eq!(active_b.tenant_id, delivery_b.tenant_id);
+
+    // Unscoped list_by_payment_hash still returns both deliveries for oracle/diagnostics.
+    assert_eq!(
+        manager.list_by_payment_hash(&payment_hash).unwrap().len(),
+        2
+    );
+}
+
 impl<S: LspPaymentDeliveryStore> LspPaymentDeliveryManager<S> {
     /// Test convenience for the common CKB single-channel case.
     #[cfg(test)]

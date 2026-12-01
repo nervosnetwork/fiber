@@ -2,7 +2,7 @@ use bincode::{deserialize, serialize};
 use fiber_store::backend::{BatchWriter, StorageBackend};
 use serde::{Deserialize, Serialize};
 
-use crate::fiber_types::{Hash256, PaymentStatus, TlcErrorCode};
+use crate::fiber_types::{Hash256, PaymentStatus, Pubkey, TlcErrorCode};
 use crate::store::{FiberStore, Store};
 
 use crate::fiber::delivery::TrampolineForwardingRequest;
@@ -194,6 +194,17 @@ pub trait LspPaymentDeliveryStore: Clone + Send + Sync + 'static {
         &self,
         payment_hash: &Hash256,
     ) -> Result<Vec<LspPaymentDelivery>, String>;
+    fn list_lsp_payment_deliveries_by_tenant_and_payment_hash(
+        &self,
+        tenant_pubkey: &Pubkey,
+        payment_hash: &Hash256,
+    ) -> Result<Vec<LspPaymentDelivery>, String> {
+        Ok(self
+            .list_lsp_payment_deliveries_by_payment_hash(payment_hash)?
+            .into_iter()
+            .filter(|delivery| delivery.request.next_node_id == *tenant_pubkey)
+            .collect())
+    }
 }
 
 fn append_upstream_tlc_key(bytes: &mut Vec<u8>, key: &LspPaymentDeliveryKey) {
@@ -212,8 +223,21 @@ fn payment_hash_index_prefix(payment_hash: &Hash256) -> Vec<u8> {
     [PAYMENT_DELIVERY_HASH_INDEX_PREFIX, payment_hash.as_ref()].concat()
 }
 
-fn payment_hash_index_key(payment_hash: &Hash256, key: &LspPaymentDeliveryKey) -> Vec<u8> {
-    let mut bytes = payment_hash_index_prefix(payment_hash);
+fn tenant_payment_hash_index_prefix(tenant_pubkey: &Pubkey, payment_hash: &Hash256) -> Vec<u8> {
+    [
+        PAYMENT_DELIVERY_HASH_INDEX_PREFIX,
+        payment_hash.as_ref(),
+        tenant_pubkey.serialize().as_slice(),
+    ]
+    .concat()
+}
+
+fn payment_hash_index_key(
+    tenant_pubkey: &Pubkey,
+    payment_hash: &Hash256,
+    key: &LspPaymentDeliveryKey,
+) -> Vec<u8> {
+    let mut bytes = tenant_payment_hash_index_prefix(tenant_pubkey, payment_hash);
     append_upstream_tlc_key(&mut bytes, key);
     bytes
 }
@@ -249,7 +273,7 @@ fn parse_upstream_tlc_key_at(
 }
 
 fn parse_indexed_upstream_tlc_key(bytes: &[u8]) -> Result<LspPaymentDeliveryKey, String> {
-    parse_upstream_tlc_key_at(bytes, PAYMENT_DELIVERY_HASH_INDEX_PREFIX.len() + 32)
+    parse_upstream_tlc_key_at(bytes, PAYMENT_DELIVERY_HASH_INDEX_PREFIX.len() + 32 + 33)
 }
 
 fn parse_pending_upstream_tlc_key(bytes: &[u8]) -> Result<LspPaymentDeliveryKey, String> {
@@ -271,7 +295,10 @@ impl LspPaymentDeliveryStore for Store {
         let key = delivery.key();
         let mut batch = self.batch();
         batch.put(delivery_key(&key), bytes);
-        batch.put(payment_hash_index_key(&delivery.payment_hash, &key), []);
+        batch.put(
+            payment_hash_index_key(&delivery.request.next_node_id, &delivery.payment_hash, &key),
+            [],
+        );
         if delivery.status.is_final() {
             batch.delete(pending_index_key(&key));
         } else {
@@ -320,6 +347,28 @@ impl LspPaymentDeliveryStore for Store {
             })
             .collect()
     }
+
+    fn list_lsp_payment_deliveries_by_tenant_and_payment_hash(
+        &self,
+        tenant_pubkey: &Pubkey,
+        payment_hash: &Hash256,
+    ) -> Result<Vec<LspPaymentDelivery>, String> {
+        self.collect_by_prefix(&tenant_payment_hash_index_prefix(
+            tenant_pubkey,
+            payment_hash,
+        ))
+        .into_iter()
+        .map(|pair| {
+            let key = parse_indexed_upstream_tlc_key(&pair.key)?;
+            self.get_lsp_payment_delivery(&key)?.ok_or_else(|| {
+                format!(
+                    "hosted payment delivery index points to missing execution {:?}",
+                    key
+                )
+            })
+        })
+        .collect()
+    }
 }
 
 /// State transition and validation layer used by the LSP service actor.
@@ -351,6 +400,63 @@ impl<S: LspPaymentDeliveryStore> LspPaymentDeliveryManager<S> {
     ) -> Result<Vec<LspPaymentDelivery>, String> {
         self.store
             .list_lsp_payment_deliveries_by_payment_hash(payment_hash)
+    }
+
+    pub fn list_by_tenant_and_payment_hash(
+        &self,
+        tenant_pubkey: &Pubkey,
+        payment_hash: &Hash256,
+    ) -> Result<Vec<LspPaymentDelivery>, String> {
+        self.store
+            .list_lsp_payment_deliveries_by_tenant_and_payment_hash(tenant_pubkey, payment_hash)
+    }
+
+    pub fn get_active_by_tenant_and_payment_hash(
+        &self,
+        tenant_pubkey: &Pubkey,
+        payment_hash: &Hash256,
+    ) -> Result<Option<LspPaymentDelivery>, String> {
+        let mut active = self
+            .list_by_tenant_and_payment_hash(tenant_pubkey, payment_hash)?
+            .into_iter()
+            .filter(|delivery| !delivery.status.is_final());
+        let delivery = active.next();
+        if active.next().is_some() {
+            return Err(format!(
+                "multiple active hosted payment deliveries found for {payment_hash}"
+            ));
+        }
+        Ok(delivery)
+    }
+
+    pub fn get_by_tenant_and_payment_hash(
+        &self,
+        tenant_pubkey: &Pubkey,
+        payment_hash: &Hash256,
+    ) -> Result<Option<LspPaymentDelivery>, String> {
+        let deliveries = self.list_by_tenant_and_payment_hash(tenant_pubkey, payment_hash)?;
+        let mut active = deliveries
+            .iter()
+            .filter(|delivery| !delivery.status.is_final());
+        if let Some(delivery) = active.next() {
+            if active.next().is_some() {
+                return Err(format!(
+                    "multiple active hosted payment deliveries found for {payment_hash}"
+                ));
+            }
+            return Ok(Some(delivery.clone()));
+        }
+        Ok(deliveries.into_iter().max_by_key(|delivery| {
+            let key = delivery.key();
+            (
+                delivery.updated_at,
+                delivery.created_at,
+                delivery.status == LspPaymentDeliveryStatus::Succeeded,
+                delivery.attempt_count,
+                key.incoming_channel_id,
+                key.incoming_tlc_id,
+            )
+        }))
     }
 
     pub fn get_active_by_payment_hash(
@@ -518,7 +624,9 @@ impl<S: LspPaymentDeliveryStore> LspPaymentDeliveryManager<S> {
         if let Some(existing) = self.existing_request(tenant, &request)? {
             return Ok(existing);
         }
-        if let Some(existing) = self.get_active_by_payment_hash(&request.payment_hash)? {
+        if let Some(existing) = self
+            .get_active_by_tenant_and_payment_hash(&tenant.tenant_pubkey, &request.payment_hash)?
+        {
             return Err(format!(
                 "hosted payment {} already has active execution {:?}; multiple active incoming TLCs per payment hash are not supported",
                 request.payment_hash,
@@ -526,7 +634,7 @@ impl<S: LspPaymentDeliveryStore> LspPaymentDeliveryManager<S> {
             ));
         }
         if self
-            .list_by_payment_hash(&request.payment_hash)?
+            .list_by_tenant_and_payment_hash(&tenant.tenant_pubkey, &request.payment_hash)?
             .iter()
             .any(|delivery| delivery.status == LspPaymentDeliveryStatus::Succeeded)
         {
