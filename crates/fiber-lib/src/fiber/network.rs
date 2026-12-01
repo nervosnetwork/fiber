@@ -5847,7 +5847,11 @@ where
 
         // Allow only settling Received invoice
         match self.store.get_invoice_status(&payment_hash) {
-            Some(CkbInvoiceStatus::Received) => {}
+            Some(CkbInvoiceStatus::Received) => {
+                if expire_received_invoice_if_unfulfillable(&self.store, payment_hash) {
+                    return Err(SettleInvoiceError::InvoiceAlreadyExpired);
+                }
+            }
             Some(CkbInvoiceStatus::Open) => {
                 if invoice.is_expired() {
                     return Err(SettleInvoiceError::InvoiceAlreadyExpired);
