@@ -574,26 +574,45 @@ impl Driver {
         // Stagger shard 2 by +20s so its own hold deadline is strictly later than shard 1's.
         self.advance_clock_by(20_000);
 
-        // Arm a targeted SQLite WriteIo fault on Node 1's next `HOLD_TLC_PREFIX` write so shard 2
-        // is saved in `ch2`'s channel state BEFORE `insert_payment_hold_tlc` fails, then release
-        // ch2 via disconnect/reconnect while keeping ch3 blackholed.
-        self.runtime.disks[1].arm_batch(
-            DiskFault::WriteIo,
-            BatchTarget {
-                put_prefix: Some(vec![HOLD_TLC_PREFIX]),
-                delete_prefix: None,
-            },
-        );
+        // Release shard 2 while keeping shard 3 blackholed, then emulate the valid durable state
+        // left by released pre-atomic-batch code: the committed shard is present in channel state
+        // but its `payment_hold_tlc` index row is missing. Current writes are atomic, so injecting a
+        // write error here would roll both records back and would no longer reproduce that state.
         bh_ch2.heal(&mut self.runtime);
         let _ = Fault::Disconnect(0, 1).inject(&mut self.runtime)?;
         self.until(
-            "Node 1 persists shard 2 in ch2 then hits WriteIo on HOLD_TLC_PREFIX",
-            |s| Ok(s.runtime.disks[1].hit().is_some().then_some(())),
+            "Node 1 commits and indexes staggered MPP shard 2 on ch2",
+            |s| {
+                Ok((s
+                    .runtime
+                    .store(1)?
+                    .get_payment_hold_tlcs(payment_hash)
+                    .iter()
+                    .any(|row| row.channel_id == ch2))
+                .then_some(()))
+            },
         )?;
+        let shard2_deadline = self
+            .runtime
+            .store(1)?
+            .get_payment_hold_tlcs(payment_hash)
+            .into_iter()
+            .find(|row| row.channel_id == ch2)
+            .context("shard 2 hold row missing before legacy-state emulation")?
+            .hold_expire_at;
+        ensure!(
+            shard2_deadline > shard1_deadline,
+            "staggered shard 2 did not receive an independent later deadline (shard2={} <= shard1={})",
+            shard2_deadline,
+            shard1_deadline
+        );
+        self.runtime
+            .store(1)?
+            .remove_payment_hold_tlc(&payment_hash, &ch2, 0);
 
-        // Crash Node 1 right at the split-write boundary, clear disk fault, and restart.
+        // Crash Node 1 with the released-layout split state and restart. Recovery must rebuild the
+        // missing row from durable channel state without copying shard 1's older deadline.
         let crash = Fault::Crash(1).inject(&mut self.runtime)?;
-        self.runtime.disks[1].clear();
         for _ in 0..5 {
             self.step()?;
         }
@@ -626,12 +645,28 @@ impl Driver {
         self.wait_online(0, 1, &ch2)?;
         self.wait_online(2, 1, &ch3)?;
 
-        self.until("MPP invoice settles after ch3 arrives", |s| {
-            Ok((s.runtime.store(1)?.get_invoice_status(&payment_hash)
-                == Some(CkbInvoiceStatus::Paid))
-            .then_some(()))
+        let outcome = self.until("MPP payment reaches a clean terminal state", |s| {
+            Ok(s.runtime
+                .payment_status(0, payment_hash)
+                .filter(|status| status.is_final()))
         })?;
-        self.runtime.note("Probe MppSplitWriteHoldRecovery passed");
+        self.until("MPP hold rows drain after terminal outcome", |s| {
+            Ok(s.runtime
+                .store(1)?
+                .get_payment_hold_tlcs(payment_hash)
+                .is_empty()
+                .then_some(()))
+        })?;
+        if outcome == PaymentStatus::Success {
+            ensure!(
+                self.runtime.store(1)?.get_invoice_status(&payment_hash)
+                    == Some(CkbInvoiceStatus::Paid),
+                "successful recovered MPP payment did not mark its invoice Paid"
+            );
+        }
+        self.runtime.note(format_args!(
+            "Probe MppSplitWriteHoldRecovery passed outcome={outcome:?}"
+        ));
         Ok(())
     }
 

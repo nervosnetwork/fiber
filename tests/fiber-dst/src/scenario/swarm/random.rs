@@ -2,12 +2,16 @@ use std::collections::{BTreeSet, VecDeque};
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
-use fnn::fiber::Hash256;
+use fnn::fiber::channel::ChannelActorStateStore;
+use fnn::fiber::payment::SendPaymentCommand;
+use fnn::fiber::{FiberActorCommand, Hash256, HashAlgorithm, PaymentStatus, Privkey};
+use fnn::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
 use fnn::simulation;
 
 use crate::sqlite_vfs::{BatchTarget, DiskFault};
 use rand::seq::{IndexedRandom, IteratorRandom, SliceRandom};
 use rand::{rngs::StdRng, Rng, SeedableRng};
+use secp256k1::SECP256K1;
 
 use crate::host::{TcpFault, NAMES};
 
@@ -17,7 +21,10 @@ use crate::scenario::faults::{
 use crate::scenario::funding::{mutable_key, BatchFault, FundingOrder, OpeningFault};
 use crate::scenario::{RandomFaultPolicy, TICK};
 
-use super::{Driver, Edge, Kind, Ledger, Order, FUNDING_AMOUNT, MPP_AMOUNT, RELAY_FEE_PPM};
+use super::{
+    Driver, Edge, HoldAction, HoldPlan, Kind, Ledger, Order, FUNDING_AMOUNT, MPP_AMOUNT,
+    RELAY_FEE_PPM,
+};
 
 /// The seeded peer graph contains a two-path core and two peers for each added node.
 pub(crate) struct Topology {
@@ -282,6 +289,25 @@ impl Driver {
                 }
                 start = orders.last().expect("nonempty wave").tick + workload.random_range(4..=12);
             }
+            let mut hold_rng = StdRng::seed_from_u64(seed ^ 0x686f_6c64_7761_7665);
+            if fault_policy == RandomFaultPolicy::Continuous {
+                for order in &mut orders {
+                    // Mix ~15% manual hold invoices (Settle / Cancel / Expire) directly into
+                    // the live continuous chaos wave so crashes, partitions, SQLite faults,
+                    // clock skew, and PausePoints compose with hold-invoice recovery organically.
+                    if hold_rng.random_ratio(3, 20) {
+                        let action = match hold_rng.random_range(0..5) {
+                            0..=2 => HoldAction::Settle,
+                            3 => HoldAction::Cancel,
+                            _ => HoldAction::Expire,
+                        };
+                        order.hold = Some(HoldPlan {
+                            action,
+                            delay_ticks: hold_rng.random_range(2..=15),
+                        });
+                    }
+                }
+            }
             let mut storage_rng = StdRng::seed_from_u64(seed ^ 0x0073_746f_7261_6765);
             let storage_order = if storage_rng.random_ratio(1, 8) {
                 orders
@@ -507,6 +533,7 @@ impl Driver {
                 excluded.push(coop_ch);
             }
             self.run_random_double_adjacent_force_close(&edges, &excluded, &mut post_rng)?;
+            self.run_random_staggered_mpp_deadline_probe(topology.core, &mut post_rng)?;
         }
         ensure!(reconciled == payments);
         if let Some(lsp_summary) = lsp_summary {
@@ -840,6 +867,7 @@ fn order(tick: usize, from: usize, to: usize, kind: Kind, amount: u128) -> Order
         to,
         kind,
         amount,
+        hold: None,
     }
 }
 
@@ -945,6 +973,216 @@ fn select_payment_cut_target(
 }
 
 impl Driver {
+    /// Seeded three-path MPP recovery probe for `random --chaos`.
+    ///
+    /// The seed chooses which core relay carries two parallel paths, the two delayed paths, and the
+    /// inter-shard clock gap. After two shards commit with distinct deadlines, the probe removes
+    /// the later shard's index row to emulate a durable state produced by released pre-atomic-batch
+    /// code, restarts the payee, and verifies recovery rebuilds that row without copying the first
+    /// shard's older deadline.
+    fn run_random_staggered_mpp_deadline_probe(
+        &mut self,
+        core: [usize; 4],
+        rng: &mut StdRng,
+    ) -> Result<()> {
+        let [payer, left, right, payee] = core;
+        let relays = if rng.random() {
+            [left, left, right]
+        } else {
+            [right, right, left]
+        };
+        let capacity = FUNDING_AMOUNT * 10;
+        let amount = capacity * 5 / 2;
+
+        self.until("random staggered MPP core links connected", |s| {
+            Ok(
+                [(payer, left), (payer, right), (left, payee), (right, payee)]
+                    .iter()
+                    .all(|&(a, b)| s.runtime.link(a, b))
+                    .then_some(()),
+            )
+        })?;
+        let mut final_channels = Vec::with_capacity(relays.len());
+        let mut probe_channels = Vec::with_capacity(relays.len() * 2);
+        for relay in relays {
+            let first_hop = self.public_edge(payer, relay, capacity, 0)?.channel;
+            let final_hop = self.public_edge(relay, payee, capacity, 0)?.channel;
+            probe_channels.push((payer, relay, first_hop));
+            probe_channels.push((relay, payee, final_hop));
+            final_channels.push(final_hop);
+        }
+        self.step()?;
+
+        let preimage = Hash256::from(rng.random::<[u8; 32]>());
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let payment_secret = Hash256::from(rng.random::<[u8; 32]>());
+        let payee_key = Privkey::from([(payee + 1) as u8; 32]);
+        let invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(amount))
+            .payment_hash(payment_hash)
+            .payee_pub_key(self.runtime.peers[payee].into())
+            .allow_mpp(true)
+            .payment_secret(payment_secret)
+            .build_with_sign(|message| SECP256K1.sign_ecdsa_recoverable(message, &payee_key.0))?;
+        let invoice_string = invoice.to_string();
+        let mut add_reply = self.runtime.request(payee, |reply| {
+            FiberActorCommand::AddInvoice(invoice, Some(preimage), reply)
+        })?;
+        self.until("random staggered MPP invoice recorded", |_| {
+            crate::scenario::receive(&mut add_reply)?
+                .transpose()
+                .map_err(Into::into)
+        })?;
+
+        // Two routes share one relay. Keep one of those routes unblocked and delay the other
+        // alongside the unique-relay route, because the peer fault registry has one active
+        // blackhole slot per directed peer pair even when the channel matchers differ.
+        let first = rng.random_range(0..2);
+        let repeated_delayed = 1 - first;
+        let (delayed_second, delayed_third) = if rng.random() {
+            (repeated_delayed, 2)
+        } else {
+            (2, repeated_delayed)
+        };
+        let second_blackhole = Fault::BlackholePeer {
+            from: relays[delayed_second],
+            to: payee,
+            matcher: crate::host::FrameMatcher::channel(
+                crate::host::FrameKindFilter::AddTlc,
+                final_channels[delayed_second],
+            ),
+        }
+        .inject(&mut self.runtime)?;
+        let third_blackhole = Fault::BlackholePeer {
+            from: relays[delayed_third],
+            to: payee,
+            matcher: crate::host::FrameMatcher::channel(
+                crate::host::FrameKindFilter::AddTlc,
+                final_channels[delayed_third],
+            ),
+        }
+        .inject(&mut self.runtime)?;
+
+        self.runtime.note(format_args!(
+            "random staggered-mpp-deadline {}->{} relays={:?} delayed=[{},{}]",
+            NAMES[payer],
+            NAMES[payee],
+            relays.map(|node| NAMES[node]),
+            NAMES[relays[delayed_second]],
+            NAMES[relays[delayed_third]],
+        ));
+        let sent = self.pay(
+            payer,
+            SendPaymentCommand {
+                invoice: Some(invoice_string),
+                max_parts: Some(3),
+                ..Default::default()
+            },
+        )?;
+        ensure!(sent == payment_hash);
+        let first_row = self.until("random staggered MPP first shard committed", |s| {
+            let rows = s.runtime.store(payee)?.get_payment_hold_tlcs(payment_hash);
+            if rows.len() == 1 {
+                return Ok(rows.into_iter().next());
+            }
+            if s.runtime.payment_status(payer, payment_hash) == Some(PaymentStatus::Failed) {
+                anyhow::bail!("staggered MPP payment failed before its first shard committed");
+            }
+            Ok(None)
+        })?;
+
+        let clock_gap_ms = rng.random_range(2_000..=8_000);
+        self.advance_clock_by(clock_gap_ms);
+        second_blackhole.heal(&mut self.runtime);
+        let _ = Fault::Disconnect(relays[delayed_second], payee).inject(&mut self.runtime)?;
+        let two_rows = self.until("random staggered MPP second shard committed", |s| {
+            let rows = s.runtime.store(payee)?.get_payment_hold_tlcs(payment_hash);
+            Ok((rows.len() == 2).then_some(rows))
+        })?;
+        let second_row = two_rows
+            .iter()
+            .find(|row| row.channel_id != first_row.channel_id || row.tlc_id != first_row.tlc_id)
+            .context("staggered MPP second hold row missing")?;
+        ensure!(
+            second_row.hold_expire_at > first_row.hold_expire_at,
+            "staggered MPP shard inherited the first deadline (second={} <= first={})",
+            second_row.hold_expire_at,
+            first_row.hold_expire_at
+        );
+        let missing_key = (second_row.channel_id, second_row.tlc_id);
+        self.runtime.store(payee)?.remove_payment_hold_tlc(
+            &payment_hash,
+            &missing_key.0,
+            missing_key.1,
+        );
+
+        self.runtime.crash(payee);
+        self.step()?;
+        self.runtime.restart(payee);
+        self.until("random staggered MPP payee restarted", |s| {
+            Ok((s.runtime.node_available(payee)
+                && relays.iter().all(|&relay| s.runtime.link(relay, payee)))
+            .then_some(()))
+        })?;
+        for (relay, channel) in relays.into_iter().zip(final_channels.iter()) {
+            self.wait_online(relay, payee, channel)?;
+        }
+        crate::oracle::HoldDeadlinePreservationOracle::audit(&self.runtime)?;
+        let recovered = self
+            .runtime
+            .store(payee)?
+            .get_payment_hold_tlcs(payment_hash);
+        let recovered_row = recovered
+            .iter()
+            .find(|row| row.channel_id == missing_key.0 && row.tlc_id == missing_key.1)
+            .context("restart did not rebuild the missing staggered MPP hold row")?;
+        ensure!(
+            recovered_row.hold_expire_at > first_row.hold_expire_at,
+            "recovered staggered MPP shard copied the first deadline (recovered={} <= first={})",
+            recovered_row.hold_expire_at,
+            first_row.hold_expire_at
+        );
+
+        third_blackhole.heal(&mut self.runtime);
+        let _ = Fault::Disconnect(relays[delayed_third], payee).inject(&mut self.runtime)?;
+        let outcome = self.until("random staggered MPP payment reaches terminal", |s| {
+            Ok(s.runtime
+                .payment_status(payer, payment_hash)
+                .filter(|status| status.is_final()))
+        })?;
+        self.until("random staggered MPP hold rows drain", |s| {
+            Ok(s.runtime
+                .store(payee)?
+                .get_payment_hold_tlcs(payment_hash)
+                .is_empty()
+                .then_some(()))
+        })?;
+        self.until("random staggered MPP channel TLCs drain", |s| {
+            Ok(probe_channels
+                .iter()
+                .all(|(left, right, channel)| {
+                    [*left, *right].iter().all(|node| {
+                        s.runtime
+                            .channel(*node, channel)
+                            .is_some_and(|state| !state.any_tlc_pending())
+                    })
+                })
+                .then_some(()))
+        })?;
+        if outcome == PaymentStatus::Success {
+            ensure!(
+                self.runtime.store(payee)?.get_invoice_status(&payment_hash)
+                    == Some(CkbInvoiceStatus::Paid),
+                "successful random staggered MPP payment did not mark its invoice Paid"
+            );
+        }
+        self.runtime.note(format_args!(
+            "random staggered-mpp-deadline terminal={outcome:?} gap_ms={clock_gap_ms}"
+        ));
+        self.coverage.hit("chaos_staggered_mpp_deadline_restart");
+        Ok(())
+    }
+
     /// Generalized manual-hold restart & same-hash relay collision probe for `random --chaos`:
     /// 1. Sends a manual hold invoice (no preimage) over a random surviving channel, crashes and
     ///    restarts the payee after commit, asserts `HoldDeadlinePreservationOracle` (#5), and
@@ -1165,7 +1403,7 @@ impl Driver {
                 // `forwarding_tlc` yet) while holding a same-hash Open local invoice, then
                 // crash & restart relay and verify recovery leaves the queued forward alone.
                 if let Some(relay) = actual_relay {
-                    if let Some(down_edge) = live.iter().find(|e| {
+                    if live.iter().any(|e| {
                         (e.sender == relay && e.receiver == payee)
                             || (e.sender == payee && e.receiver == relay)
                     }) {
@@ -1181,9 +1419,8 @@ impl Driver {
                         let bh_ack = crate::scenario::faults::Fault::BlackholePeer {
                             from: payee,
                             to: relay,
-                            matcher: crate::host::FrameMatcher::channel(
+                            matcher: crate::host::FrameMatcher::kind(
                                 crate::host::FrameKindFilter::RevokeAndAckV2,
-                                down_edge.channel,
                             ),
                         }
                         .inject(&mut self.runtime)?;
@@ -1196,16 +1433,23 @@ impl Driver {
                         )?;
                         let down_waiting =
                             self.until("random downstream channel enters waiting_ack", |s| {
+                                use fnn::invoice::InvoiceStore;
                                 if s.runtime
                                     .payment_status(relay, d_hash)
                                     .is_some_and(|st| st == fnn::fiber::PaymentStatus::Failed)
+                                    || s.runtime.store(payee)?.get_invoice_status(&d_hash)
+                                        == Some(fnn::invoice::CkbInvoiceStatus::Received)
                                 {
                                     return Ok(Some(false));
                                 }
-                                Ok(s.runtime
-                                    .channel(relay, &down_edge.channel)
-                                    .is_some_and(|st| st.tlc_state.waiting_ack)
-                                    .then_some(true))
+                                let any_waiting = live.iter().any(|e| {
+                                    ((e.sender == relay && e.receiver == payee)
+                                        || (e.sender == payee && e.receiver == relay))
+                                        && s.runtime
+                                            .channel(relay, &e.channel)
+                                            .is_some_and(|st| st.tlc_state.waiting_ack)
+                                });
+                                Ok(any_waiting.then_some(true))
                             })?;
                         if down_waiting {
                             let q_preimage = Hash256::from(rng.random::<[u8; 32]>());
@@ -1222,29 +1466,54 @@ impl Driver {
                                     ..Default::default()
                                 },
                             )?;
-                            let queued = self.until("random queued-forward reaches relay", |s| {
-                                if s.runtime
-                                    .payment_status(payer, q_hash)
-                                    .is_some_and(|st| st == fnn::fiber::PaymentStatus::Failed)
-                                {
-                                    return Ok(Some(false));
-                                }
-                                let is_waiting = live.iter().any(|e| {
-                                    (e.sender == relay || e.receiver == relay)
-                                        && s.runtime.channel(relay, &e.channel).is_some_and(|st| {
-                                            st.tlc_state.received_tlcs.tlcs.iter().any(|t| {
-                                                t.payment_hash == q_hash
-                                                    && t.applied_flags
-                                                        .contains(fnn::fiber::AppliedFlags::ADD)
-                                                    && t.forwarding_tlc.is_none()
-                                                    && st
-                                                        .waiting_forward_tlc_tasks
-                                                        .contains_key(&t.tlc_id)
-                                            })
-                                        })
-                                });
-                                Ok(is_waiting.then_some(true))
-                            })?;
+                            let queued =
+                                self.until("random queued-forward reaches relay", |s| {
+                                    use fnn::invoice::InvoiceStore;
+                                    if s.runtime
+                                        .payment_status(payer, q_hash)
+                                        .is_some_and(|st| st == fnn::fiber::PaymentStatus::Failed)
+                                        || s.runtime.store(payee)?.get_invoice_status(&q_hash)
+                                            == Some(fnn::invoice::CkbInvoiceStatus::Received)
+                                    {
+                                        return Ok(Some(false));
+                                    }
+                                    let already_forwarded = live.iter().any(|e| {
+                                        (e.sender == relay || e.receiver == relay)
+                                            && s.runtime.channel(relay, &e.channel).is_some_and(
+                                                |st| {
+                                                    st.tlc_state.received_tlcs.tlcs.iter().any(
+                                                        |t| {
+                                                            t.payment_hash == q_hash
+                                                                && t.forwarding_tlc.is_some()
+                                                        },
+                                                    )
+                                                },
+                                            )
+                                    });
+                                    if already_forwarded {
+                                        return Ok(Some(false));
+                                    }
+                                    let is_waiting = live.iter().any(|e| {
+                                        (e.sender == relay || e.receiver == relay)
+                                            && s.runtime.channel(relay, &e.channel).is_some_and(
+                                                |st| {
+                                                    st.tlc_state.received_tlcs.tlcs.iter().any(
+                                                        |t| {
+                                                            t.payment_hash == q_hash
+                                                                && t.applied_flags.contains(
+                                                                    fnn::fiber::AppliedFlags::ADD,
+                                                                )
+                                                                && t.forwarding_tlc.is_none()
+                                                                && st
+                                                                    .waiting_forward_tlc_tasks
+                                                                    .contains_key(&t.tlc_id)
+                                                        },
+                                                    )
+                                                },
+                                            )
+                                    });
+                                    Ok(is_waiting.then_some(true))
+                                })?;
                             if queued {
                                 self.runtime.note(format_args!(
                                     "random queued-forward-same-hash-restart {}->{}->{} hash={q_hash}",
@@ -1323,6 +1592,24 @@ impl Driver {
                             }
                         } else {
                             bh_ack.heal(&mut self.runtime);
+                            let _ = self.runtime.request(payee, |reply| {
+                                fnn::fiber::FiberActorCommand::SettleInvoice(
+                                    d_hash, d_preimage, reply,
+                                )
+                            });
+                            let _ = self.until("random dummy hold finalized", |s| {
+                                Ok(matches!(
+                                    s.runtime.payment_status(relay, d_hash),
+                                    Some(
+                                        fnn::fiber::PaymentStatus::Success
+                                            | fnn::fiber::PaymentStatus::Failed
+                                    )
+                                )
+                                .then_some(()))
+                            });
+                            for _ in 0..10 {
+                                self.step()?;
+                            }
                         }
                     }
                 }
@@ -1757,6 +2044,21 @@ impl Driver {
             Ok((up_ok && down_ok).then_some(()))
         })?;
 
+        // Crash the relay's external watchtower before preimage reveal so the preimage lands
+        // while the relay watchtower is offline, then restart it to exercise preimage-relay retry.
+        let relay_has_ext_tower = self
+            .runtime
+            .watchtowers
+            .as_ref()
+            .and_then(|towers| towers.get(actual_relay))
+            .is_some_and(|t| t.mode == crate::tower::TowerMode::External && *t.enabled.borrow());
+        if relay_has_ext_tower {
+            self.runtime.crash_watchtower(actual_relay);
+            for _ in 0..3 {
+                self.step()?;
+            }
+        }
+
         let mut settle_reply = self.runtime.request(payee, |reply| {
             fnn::fiber::FiberActorCommand::SettleInvoice(payment_hash, preimage, reply)
         })?;
@@ -1765,6 +2067,15 @@ impl Driver {
                 .transpose()
                 .map_err(|e| anyhow::anyhow!("settle invoice: {e:?}"))
         })?;
+
+        if relay_has_ext_tower {
+            for _ in 0..5 {
+                self.step()?;
+            }
+            self.runtime.restart_watchtower(actual_relay);
+            self.coverage
+                .hit("chaos_double_adjacent_fc_watchtower_restart");
+        }
 
         // Advance past commitment_delay_epoch (~2 CKB epochs = 8h) so watchtowers claim on-chain.
         self.advance_clock_by(2 * 4 * 60 * 60 * 1_000);

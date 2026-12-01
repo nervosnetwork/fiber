@@ -7,8 +7,10 @@ use fnn::fiber::config::DEFAULT_HOLD_TLC_TIMEOUT;
 use fnn::fiber::graph::NetworkGraphStateStore;
 use fnn::fiber::network::SendPaymentResponse;
 use fnn::fiber::payment::{PaymentSessionExt, SendPaymentCommand};
-use fnn::fiber::{FiberActorCommand, Hash256, PaymentSession, PaymentStatus, Privkey};
-use fnn::invoice::{Currency, InvoiceBuilder, InvoiceStore};
+use fnn::fiber::{
+    FiberActorCommand, Hash256, HashAlgorithm, PaymentSession, PaymentStatus, Privkey,
+};
+use fnn::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
 use fnn::simulation;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use secp256k1::SECP256K1;
@@ -39,19 +41,43 @@ enum Kind {
     Mpp,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldAction {
+    Settle,
+    Cancel,
+    Expire,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HoldPlan {
+    action: HoldAction,
+    delay_ticks: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldState {
+    None,
+    WaitingReceived,
+    TriggeredAt(usize),
+    Dispatched(usize),
+}
+
 struct Order {
     tick: usize,
     from: usize,
     to: usize,
     kind: Kind,
     amount: u128,
+    hold: Option<HoldPlan>,
 }
 
 struct Payment {
     order: Order,
     hash: Hash256,
+    preimage: Option<Hash256>,
     invoice: String,
     admission: Admission,
+    hold_state: HoldState,
 }
 
 enum Admission {
@@ -158,12 +184,19 @@ impl Driver {
             }
             let preimage = Hash256::from(invoices.random::<[u8; 32]>());
             let key = Privkey::from([(order.to + 1) as u8; 32]);
-            let invoice = InvoiceBuilder::new(Currency::Fibd)
+            let is_manual_hold = order.hold.is_some();
+            let mut builder = InvoiceBuilder::new(Currency::Fibd)
                 .amount(Some(order.amount))
-                .payment_preimage(preimage)
                 .payment_secret(Hash256::from(invoices.random::<[u8; 32]>()))
                 .payee_pub_key(self.runtime.peers[order.to].into())
-                .allow_mpp(order.kind == Kind::Mpp)
+                .allow_mpp(order.kind == Kind::Mpp);
+            builder = if is_manual_hold {
+                let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+                builder.payment_hash(payment_hash)
+            } else {
+                builder.payment_preimage(preimage)
+            };
+            let invoice = builder
                 .build_with_sign(|message| SECP256K1.sign_ecdsa_recoverable(message, &key.0))?;
             let hash = *invoice.payment_hash();
             self.runtime.nodes.borrow()[order.to]
@@ -171,13 +204,19 @@ impl Driver {
                 .as_ref()
                 .context("payee offline while preparing workload")?
                 .store
-                .insert_invoice(invoice.clone(), Some(preimage))?;
+                .insert_invoice(invoice.clone(), (!is_manual_hold).then_some(preimage))?;
             ledger.register(hash, order.to, order.amount)?;
             payments.push(Payment {
                 order,
                 hash,
+                preimage: is_manual_hold.then_some(preimage),
                 invoice: invoice.to_string(),
                 admission: Admission::Scheduled,
+                hold_state: if is_manual_hold {
+                    HoldState::WaitingReceived
+                } else {
+                    HoldState::None
+                },
             });
         }
         Ok(payments)
@@ -196,11 +235,12 @@ impl Driver {
             .map(|window| window.end)
             .max()
             .unwrap_or_default();
-        // A partial MPP may legitimately hold funds until the protocol timer expires,
-        // even in a wave with zero injected fault windows if one shard fails on liquidity.
+        // A partial MPP or expiring manual hold may legitimately hold funds until the
+        // protocol timer expires, even in a wave with zero injected fault windows.
         let has_mpp = payments.iter().any(|p| p.order.kind == Kind::Mpp);
+        let has_hold = payments.iter().any(|p| p.order.hold.is_some());
         let budget = TICK * PHASE_TICKS as u32
-            + if faults.is_empty() && self.chaos.is_none() && !has_mpp {
+            + if faults.is_empty() && self.chaos.is_none() && !has_mpp && !has_hold {
                 Duration::ZERO
             } else {
                 Duration::from_millis(DEFAULT_HOLD_TLC_TIMEOUT)
@@ -241,9 +281,90 @@ impl Driver {
                     })?;
                     payment.admission = Admission::Submitted(reply);
                     self.runtime.note(format_args!(
-                        "swarm submit {:?} {}->{} amount={} hash={}",
-                        order.kind, NAMES[order.from], NAMES[order.to], order.amount, payment.hash
+                        "swarm submit {:?} {}->{} amount={} hash={} hold={:?}",
+                        order.kind,
+                        NAMES[order.from],
+                        NAMES[order.to],
+                        order.amount,
+                        payment.hash,
+                        order.hold.map(|h| h.action)
                     ));
+                }
+                if let Some(plan) = order.hold {
+                    if self.runtime.node_available(order.to) {
+                        let inv_status = self
+                            .runtime
+                            .store(order.to)
+                            .ok()
+                            .and_then(|store| store.get_invoice_status(&payment.hash));
+                        if inv_status == Some(CkbInvoiceStatus::Received) {
+                            match payment.hold_state {
+                                HoldState::WaitingReceived => {
+                                    payment.hold_state =
+                                        HoldState::TriggeredAt(tick + plan.delay_ticks);
+                                }
+                                HoldState::TriggeredAt(target) if tick >= target => {
+                                    match plan.action {
+                                        HoldAction::Settle => {
+                                            if let Some(preimage) = payment.preimage {
+                                                let _ = self.runtime.request(order.to, |reply| {
+                                                    FiberActorCommand::SettleInvoice(
+                                                        payment.hash,
+                                                        preimage,
+                                                        reply,
+                                                    )
+                                                });
+                                                self.coverage.hit("chaos_wave_manual_hold_settle");
+                                            }
+                                        }
+                                        HoldAction::Cancel => {
+                                            let _ = self.runtime.request(order.to, |reply| {
+                                                FiberActorCommand::CancelInvoice(
+                                                    payment.hash,
+                                                    reply,
+                                                )
+                                            });
+                                            self.coverage.hit("chaos_wave_manual_hold_cancel");
+                                        }
+                                        HoldAction::Expire => {
+                                            self.coverage.hit("chaos_wave_manual_hold_expire");
+                                        }
+                                    }
+                                    payment.hold_state = HoldState::Dispatched(tick);
+                                }
+                                HoldState::Dispatched(sent_at)
+                                    if plan.action != HoldAction::Expire
+                                        && tick >= sent_at + 40 =>
+                                {
+                                    // Retry if the payee crashed while the command was in flight.
+                                    match plan.action {
+                                        HoldAction::Settle => {
+                                            if let Some(preimage) = payment.preimage {
+                                                let _ = self.runtime.request(order.to, |reply| {
+                                                    FiberActorCommand::SettleInvoice(
+                                                        payment.hash,
+                                                        preimage,
+                                                        reply,
+                                                    )
+                                                });
+                                            }
+                                        }
+                                        HoldAction::Cancel => {
+                                            let _ = self.runtime.request(order.to, |reply| {
+                                                FiberActorCommand::CancelInvoice(
+                                                    payment.hash,
+                                                    reply,
+                                                )
+                                            });
+                                        }
+                                        HoldAction::Expire => {}
+                                    }
+                                    payment.hold_state = HoldState::Dispatched(tick);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
             }
             self.step()?;
@@ -344,33 +465,46 @@ impl Driver {
             if tick == max_ticks
                 && tick >= last_fault
                 && chaos_drained
-                && self.runtime.watchtowers.is_some()
                 && max_ticks < hard_max_ticks
             {
-                if let Some(expiry) = ledger.next_onchain_expiry(self) {
-                    // The fault schedule uses Turmoil elapsed time. Only the Unix clock
-                    // shared by Fiber and the synthetic CKB advances between faults.
-                    last_onchain_state = self.onchain_drain_state();
-                    nudged_final_delay = false;
-                    self.advance_clock_past(expiry);
+                if let Some(target_ms) = self.next_pending_hold_expire_at(payments) {
+                    self.advance_clock_past(target_ms);
                     max_ticks = (max_ticks + PHASE_TICKS).min(hard_max_ticks);
-                } else {
-                    let current = self.onchain_drain_state();
-                    if current.0 > last_onchain_state.0
-                        || (current.2 && current.1 < last_onchain_state.1)
-                    {
-                        last_onchain_state = current;
+                    self.runtime.note(format_args!(
+                        "swarm {phase} fast-forwarding virtual clock to {target_ms} for pending hold TLC timeout"
+                    ));
+                } else if let Some(target_ms) = self.next_expiring_hold_tlc_target(payments) {
+                    self.advance_clock_past(target_ms);
+                    max_ticks = (max_ticks + PHASE_TICKS).min(hard_max_ticks);
+                    self.runtime.note(format_args!(
+                        "swarm {phase} fast-forwarding virtual clock to {target_ms} for HoldAction::Expire"
+                    ));
+                } else if self.runtime.watchtowers.is_some() {
+                    if let Some(expiry) = ledger.next_onchain_expiry(self) {
+                        // The fault schedule uses Turmoil elapsed time. Only the Unix clock
+                        // shared by Fiber and the synthetic CKB advances between faults.
+                        last_onchain_state = self.onchain_drain_state();
                         nudged_final_delay = false;
+                        self.advance_clock_past(expiry);
                         max_ticks = (max_ticks + PHASE_TICKS).min(hard_max_ticks);
-                        self.runtime.note(format_args!(
-                            "swarm {phase} extending drain budget on on-chain progress settlements={} unresolved_tlcs={}",
-                            current.0, current.1
-                        ));
-                    } else if current.2 && !nudged_final_delay {
-                        last_onchain_state = current;
-                        nudged_final_delay = true;
-                        self.advance_clock_past(self.clock_ms());
-                        max_ticks = (max_ticks + PHASE_TICKS).min(hard_max_ticks);
+                    } else {
+                        let current = self.onchain_drain_state();
+                        if current.0 > last_onchain_state.0
+                            || (current.2 && current.1 < last_onchain_state.1)
+                        {
+                            last_onchain_state = current;
+                            nudged_final_delay = false;
+                            max_ticks = (max_ticks + PHASE_TICKS).min(hard_max_ticks);
+                            self.runtime.note(format_args!(
+                                "swarm {phase} extending drain budget on on-chain progress settlements={} unresolved_tlcs={}",
+                                current.0, current.1
+                            ));
+                        } else if current.2 && !nudged_final_delay {
+                            last_onchain_state = current;
+                            nudged_final_delay = true;
+                            self.advance_clock_past(self.clock_ms());
+                            max_ticks = (max_ticks + PHASE_TICKS).min(hard_max_ticks);
+                        }
                     }
                 }
             }
@@ -420,6 +554,68 @@ impl Driver {
 
     /// Snapshot on-chain drain progress across all online nodes:
     /// `(confirmed_settlement_txs, unresolved_onchain_tlcs, any_waiting_onchain_settlement)`.
+    fn next_pending_hold_expire_at(&self, payments: &[Payment]) -> Option<u64> {
+        let now = self.clock_ms();
+        let mut target: Option<u64> = None;
+        for payment in payments {
+            let Ok(store) = self.runtime.store(payment.order.to) else {
+                continue;
+            };
+            // Only fast-forward `DEFAULT_HOLD_TLC_TIMEOUT` for holds on non-Received invoices
+            // (e.g. late-arriving partial MPP shards). Received manual holds ignore
+            // `hold.expire_at` and are handled by `next_expiring_hold_tlc_target`.
+            if store.get_invoice_status(&payment.hash) == Some(CkbInvoiceStatus::Received) {
+                continue;
+            }
+            for hold in store.get_payment_hold_tlcs(payment.hash) {
+                if hold.hold_expire_at > now {
+                    target = Some(
+                        target.map_or(hold.hold_expire_at, |cur| cur.max(hold.hold_expire_at)),
+                    );
+                }
+            }
+        }
+        target
+    }
+
+    fn next_expiring_hold_tlc_target(&self, payments: &[Payment]) -> Option<u64> {
+        let now = self.clock_ms();
+        let mut target: Option<u64> = None;
+        for payment in payments {
+            if !matches!(
+                payment.order.hold,
+                Some(HoldPlan {
+                    action: HoldAction::Expire,
+                    ..
+                })
+            ) {
+                continue;
+            }
+            let Ok(store) = self.runtime.store(payment.order.to) else {
+                continue;
+            };
+            for state in store.get_all_channel_states() {
+                if !state.is_ready() {
+                    continue;
+                }
+                // `2/3 * commitment_delay_epoch > MIN_TLC_EXPIRY_DELTA` (see `fiber/config.rs`),
+                // so `tlc.expiry - MIN_TLC_EXPIRY_DELTA / 2` lands strictly inside the receiver's
+                // off-chain `ExpiryTooSoon` maintenance window without crossing `tlc.expiry`
+                // (where the sender would force-close).
+                let half_safety = fnn::fiber::config::MIN_TLC_EXPIRY_DELTA / 2;
+                for tlc in state.tlc_state.get_committed_received_tlcs() {
+                    if tlc.payment_hash == payment.hash && tlc.forwarding_tlc.is_none() {
+                        let wake_at = tlc.expiry.saturating_sub(half_safety);
+                        if wake_at > now {
+                            target = Some(target.map_or(wake_at, |cur| cur.max(wake_at)));
+                        }
+                    }
+                }
+            }
+        }
+        target
+    }
+
     fn onchain_drain_state(&self) -> (usize, usize, bool) {
         let mut settled_txs = 0usize;
         let mut unresolved_tlcs = 0usize;
@@ -488,5 +684,6 @@ fn order(tick: usize, from: usize, kind: Kind, amount: u128) -> Order {
         to,
         kind,
         amount,
+        hold: None,
     }
 }

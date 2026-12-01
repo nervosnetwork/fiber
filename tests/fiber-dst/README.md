@@ -145,14 +145,22 @@ until the next commitment.
 `fiber-lsp-sdk` wallet hosts (`SDK-0`, `SDK-1`), funds both the public mesh and
 the private hosted channels, and runs a mix of direct, multihop, MPP, and
 trampoline/hosted-tenant payments. The default is 128 public orders over eight
-waves plus interleaved LSP/SDK rounds, followed by four recovery probes and an
-on-chain settlement probe. The default CLI policy also runs four baseline
+waves plus interleaved LSP/SDK rounds, followed by seeded recovery probes and
+an on-chain settlement probe. The default CLI policy also runs four baseline
 payments on the core, covering bidirectional multihop and MPP before expansion.
 
 | Policy | When and where it injects faults |
 | --- | --- |
 | `random` without a flag | Directed boot and funding faults, followed by per-wave node crashes, link partitions, and network mailbox delays. A seed picks a 25%, 50%, or 75% chance for each candidate window. The fixed diamond test keeps all three candidates. |
 | `random --chaos` | The continuous scheduler starts at boot and continues through funding, overlapping payment waves, and the hosted LSP/SDK workload (long-offline buffer expiries, abrupt wallet crashes mid-signing, LSP crashes during `Deferred` delivery, SDK-LSP partitions, dropped requests, dropped responses after commit, delays, and duplicate RPCs). This is the policy used by `make dst`. |
+
+Every continuous-chaos seed also builds a three-path MPP payment on parallel
+core channels, staggers two shard arrivals, removes one compatible legacy hold
+index row, and restarts the payee. Recovery must rebuild that shard with its
+own later deadline before all channel TLCs drain. When LSP is enabled, the
+first hosted inbound round additionally forces an oversized SDK witness/TLC
+snapshot through the live protocol path and requires rejection with zero SDK
+store mutation; both probes emit armed/fired coverage telemetry.
 
 The continuous scheduler samples node crashes, link partitions, TCP
 disconnects, and whole peer-frame drops or delays. It can select an in-flight

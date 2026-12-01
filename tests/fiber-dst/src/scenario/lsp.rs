@@ -1147,6 +1147,8 @@ impl Driver {
         let mut sdk_faults_injected = 0usize;
         let dups_before: u64 = (0..2).map(|w| self.wallet_rpc(w).duplicates_sent()).sum();
         let drops_before: u64 = (0..2).map(|w| self.wallet_rpc(w).responses_dropped()).sum();
+        let forced_oversized_wallet = (seed as usize) % 2;
+        let mut forced_oversized_pending = chaos;
 
         for seq in 0..payments {
             if let Some((start, end, slow_wallet)) = slow_window {
@@ -1178,14 +1180,38 @@ impl Driver {
             rng.fill(&mut pre_bytes);
             let preimage = Hash256::from(pre_bytes);
             let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
-            let kind = rng.random_range(0..4);
+            let force_oversized = forced_oversized_pending;
+            let kind = if force_oversized {
+                0
+            } else {
+                rng.random_range(0..4)
+            };
 
             match kind {
                 // 0 or 1: Any reachable public peer (direct or multi-hop!) -> Hosted SDK wallet
                 0 | 1 => {
-                    let wallet = rng.random_range(0..2);
+                    let wallet = if force_oversized {
+                        forced_oversized_wallet
+                    } else {
+                        rng.random_range(0..2)
+                    };
                     let tenant_id = &tenant_ids[wallet];
                     self.ensure_wallet_online(wallet)?;
+                    let oversized_rejections_before = if force_oversized {
+                        forced_oversized_pending = false;
+                        self.runtime.wallets.borrow()[wallet]
+                            .sdk_policy
+                            .borrow_mut()
+                            .lsp_tamper = Some(LspTamperKind::ExcessWitnessTlcCount);
+                        self.coverage.arm("lsp_oversized_snapshot_rejected");
+                        self.runtime.note(format_args!(
+                            "lsp-random #{seq} armed ExcessWitnessTlcCount for {}",
+                            WALLET_HOSTS[wallet]
+                        ));
+                        Some(self.runtime.wallets.borrow()[wallet].sdk_rejections_verified)
+                    } else {
+                        None
+                    };
                     let inv: InvoiceResult =
                         self.wallet_call(wallet, |reply| WalletCommand::CreateHoldInvoice {
                             amount,
@@ -1195,8 +1221,14 @@ impl Driver {
                         })?;
                     let mut candidates = public_peers.clone();
                     candidates.shuffle(&mut rng);
-                    let Some(payer) = self.pick_public_payer(&candidates, &inv.invoice_address)?
-                    else {
+                    let payer = self.pick_public_payer(&candidates, &inv.invoice_address)?;
+                    if force_oversized {
+                        ensure!(
+                            payer.is_some(),
+                            "forced oversized SDK snapshot probe has no reachable public payer"
+                        );
+                    }
+                    let Some(payer) = payer else {
                         self.run_tenant_to_tenant_payment(
                             seq,
                             1 - wallet,
@@ -1214,7 +1246,15 @@ impl Driver {
                         continue;
                     };
 
-                    let fault_roll = if chaos { rng.random_range(0..13) } else { 99 };
+                    let fault_roll = if force_oversized {
+                        // Compose ExcessWitnessTlcCount with signing-compatible RPC chaos
+                        // (duplicate / drop-response / delay / clean) rather than disabling chaos.
+                        [2, 3, 4, 99][adv_rng.random_range(0..4)]
+                    } else if chaos {
+                        rng.random_range(0..13)
+                    } else {
+                        99
+                    };
                     match fault_roll {
                         // Long offline past buffer_deadline!
                         0 => {
@@ -1294,6 +1334,15 @@ impl Driver {
                                     .set(false);
                                 continue;
                             }
+                            // Verify EvictTenant refuses to evict a tenant with a pending delivery.
+                            let busy_evict = self.lsp_call_raw(|reply| {
+                                LspServiceMessage::EvictTenant(tenant_id.clone(), reply)
+                            })?;
+                            ensure!(
+                                busy_evict.is_err(),
+                                "EvictTenant unexpectedly evicted tenant {tenant_id} during pending delivery"
+                            );
+                            self.coverage.hit("lsp_pending_delivery_evict_guarded");
                             self.runtime.crash_wallet(wallet);
                             crashes_injected += 1;
                             for _ in 0..rng.random_range(3..=8) {
@@ -1307,7 +1356,7 @@ impl Driver {
                         }
                         // Duplicate submit_channel_signature!
                         2 => {
-                            if adv_rng.random_ratio(1, 3) {
+                            if !force_oversized && adv_rng.random_ratio(1, 3) {
                                 self.arm_random_channel_tamper(wallet, &mut adv_rng);
                             }
                             self.wallet_rpc(wallet).set_fault(Some(
@@ -1328,7 +1377,7 @@ impl Driver {
                         }
                         // Drop response after commit on submit_channel_signature!
                         3 => {
-                            if adv_rng.random_ratio(1, 3) {
+                            if !force_oversized && adv_rng.random_ratio(1, 3) {
                                 self.arm_random_channel_tamper(wallet, &mut adv_rng);
                             }
                             self.wallet_rpc(wallet).set_fault(Some(
@@ -1777,6 +1826,15 @@ impl Driver {
                     })?;
                     if !received {
                         continue;
+                    }
+                    if let Some(before) = oversized_rejections_before {
+                        let after = self.runtime.wallets.borrow()[wallet].sdk_rejections_verified;
+                        ensure!(
+                            after > before,
+                            "SDK oversized snapshot tamper was armed but never rejected"
+                        );
+                        self.coverage
+                            .record_fired("lsp_oversized_snapshot_rejected", after - before);
                     }
                     if chaos && rng.random_ratio(1, 3) {
                         self.wallet_rpc(wallet)
@@ -2253,14 +2311,26 @@ impl Driver {
             malformed_report.sent == 12 && malformed_report.ok == 0,
             "unexpected MalformedJson RpcFlood outcome during random chaos: {malformed_report:?}"
         );
-        let replay_report = self.wallet_call(2, |reply| WalletCommand::RpcFlood {
-            spec: RpcFloodSpec {
-                concurrency: 4,
-                total_requests: 8,
-                kind: RpcFloodKind::ReplayedLastRegistration,
-            },
-            reply,
-        })?;
+        let replay_report = loop {
+            match self.wallet_call(2, |reply| WalletCommand::RpcFlood {
+                spec: RpcFloodSpec {
+                    concurrency: 4,
+                    total_requests: 8,
+                    kind: RpcFloodKind::ReplayedLastRegistration,
+                },
+                reply,
+            }) {
+                Ok(report) => break report,
+                Err(err)
+                    if self.chaos.is_some() && err.to_string().contains("LSP host is offline") =>
+                {
+                    self.until("LSP host online before replay RpcFlood retry", |s| {
+                        Ok(s.runtime.lsp_actor().is_ok().then_some(()))
+                    })?;
+                }
+                Err(err) => return Err(err),
+            }
+        };
         ensure!(
             replay_report.sent == 8 && replay_report.ok == 0,
             "unexpected ReplayedLastRegistration RpcFlood outcome during random chaos: {replay_report:?}"
@@ -2806,6 +2876,15 @@ impl Driver {
             "duplicate submit_watchtower_signature did not fire in random LSP probe"
         );
         self.wait_payment_actor(lsp_node)?;
+        // After force-close finalization with all TLCs settled on-chain, the tenant must be
+        // idle and evictable (PR #1798: count_active_hosted_tlcs skips finalized force-close).
+        let post_fc_evict =
+            self.lsp_call_raw(|reply| LspServiceMessage::EvictTenant(tenant_id.clone(), reply))?;
+        ensure!(
+            post_fc_evict.is_ok(),
+            "EvictTenant failed after finalized force-close for {tenant_id}: {post_fc_evict:?}"
+        );
+        self.coverage.hit("lsp_finalized_force_close_evicted");
         let wt_settlements = simulation::take_tlc_settlements();
         crate::oracle::HostedChannelConservationOracle::audit(
             &self.runtime,
@@ -2998,6 +3077,11 @@ impl Driver {
         wallet: usize,
         command: impl FnOnce(oneshot::Sender<Result<T>>) -> WalletCommand,
     ) -> Result<T> {
+        if self.chaos.is_some() && self.runtime.lsp_actor().is_err() {
+            self.until("LSP host online before wallet command", |s| {
+                Ok(s.runtime.lsp_actor().is_ok().then_some(()))
+            })?;
+        }
         let mut rx = self.runtime.wallet_request(wallet, command)?;
         self.until("external SDK wallet command", |_| {
             receive(&mut rx)?.transpose()
@@ -3015,6 +3099,11 @@ impl Driver {
         &mut self,
         command: impl FnOnce(ractor::RpcReplyPort<Result<T, String>>) -> LspServiceMessage,
     ) -> Result<Result<T, String>> {
+        if self.chaos.is_some() && self.runtime.lsp_actor().is_err() {
+            self.until("LSP host online after chaos crash", |s| {
+                Ok(s.runtime.lsp_actor().is_ok().then_some(()))
+            })?;
+        }
         let actor = self.runtime.lsp_actor()?;
         let (tx, mut rx) = oneshot::channel();
         actor
