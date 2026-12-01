@@ -1100,7 +1100,7 @@ async fn test_maintain_ready_channel_tlcs_recovers_only_persisted_received_selec
         created_at: CommitmentNumbers::default(),
         removed_reason: None,
         removed_confirmed_at: None,
-        applied_flags: AppliedFlags::empty(),
+        applied_flags: AppliedFlags::ADD,
         forwarding_tlc: None,
     });
     store.insert_channel_actor_state_for_test(state.clone());
