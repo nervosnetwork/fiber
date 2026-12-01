@@ -2240,3 +2240,88 @@ fn test_immediate_received_invoice_crash_recovery_and_no_double_settlement() {
         Some(CkbInvoiceStatus::Received)
     );
 }
+
+#[test]
+fn test_expire_received_invoice_after_hold_tlc_removed() {
+    use crate::fiber::settle_tlc_set_command::expire_received_invoice_if_unfulfillable;
+
+    // 1. Single-path manual hold invoice (no preimage) with removed hold TLC expires.
+    let payment_hash = gen_rand_sha256_hash();
+    let invoice = create_test_invoice(payment_hash, Some(1000), false);
+    let ch1 = gen_rand_sha256_hash();
+    let store = MockStore::new()
+        .with_invoice(invoice, CkbInvoiceStatus::Received)
+        .with_channel_state(create_test_channel_state_with_tlc(
+            ch1,
+            0,
+            1000,
+            payment_hash,
+            None,
+        ));
+    // Hold row was already deleted (e.g. after ExpiryTooSoon or on-chain timeout).
+    assert!(expire_received_invoice_if_unfulfillable(
+        &store,
+        payment_hash
+    ));
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Expired)
+    );
+
+    // 2. MPP manual hold invoice with one remaining shard below required amount expires.
+    let mpp_hash = gen_rand_sha256_hash();
+    let mpp_invoice = create_test_invoice(mpp_hash, Some(1000), true);
+    let ch2 = gen_rand_sha256_hash();
+    let mpp_store = MockStore::new()
+        .with_invoice(mpp_invoice, CkbInvoiceStatus::Received)
+        .with_hold_tlc(mpp_hash, ch2, 0)
+        .with_channel_state(create_test_channel_state_with_tlc(
+            ch2,
+            0,
+            600,
+            mpp_hash,
+            Some(1000),
+        ));
+    assert!(expire_received_invoice_if_unfulfillable(
+        &mpp_store, mpp_hash
+    ));
+    assert_eq!(
+        mpp_store.get_invoice_status(&mpp_hash),
+        Some(CkbInvoiceStatus::Expired)
+    );
+
+    // 3. Invoice with already-revealed preimage is NEVER expired by this helper.
+    let preimage = gen_rand_sha256_hash();
+    let revealed_hash = Hash256::from(ckb_hash::blake2b_256(preimage));
+    let revealed_invoice = create_test_invoice(revealed_hash, Some(1000), false);
+    let revealed_store = MockStore::new()
+        .with_invoice(revealed_invoice, CkbInvoiceStatus::Received)
+        .with_preimage(revealed_hash, preimage);
+    assert!(!expire_received_invoice_if_unfulfillable(
+        &revealed_store,
+        revealed_hash
+    ));
+    assert_eq!(
+        revealed_store.get_invoice_status(&revealed_hash),
+        Some(CkbInvoiceStatus::Received)
+    );
+
+    // 4. Manual hold invoice with a live claimable hold TLC meeting the amount stays Received.
+    let live_hash = gen_rand_sha256_hash();
+    let live_invoice = create_test_invoice(live_hash, Some(1000), false);
+    let ch3 = gen_rand_sha256_hash();
+    let live_store = MockStore::new()
+        .with_invoice(live_invoice, CkbInvoiceStatus::Received)
+        .with_hold_tlc(live_hash, ch3, 0)
+        .with_channel_state(create_test_channel_state_with_tlc(
+            ch3, 0, 1000, live_hash, None,
+        ));
+    assert!(!expire_received_invoice_if_unfulfillable(
+        &live_store,
+        live_hash
+    ));
+    assert_eq!(
+        live_store.get_invoice_status(&live_hash),
+        Some(CkbInvoiceStatus::Received)
+    );
+}

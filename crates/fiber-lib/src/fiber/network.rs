@@ -118,7 +118,10 @@ use crate::fiber::types::{
     TxSignatures,
 };
 use crate::fiber::{
-    settle_tlc_set_command::{SettleOnChainFulfilledInvoiceCommand, TlcSettlement},
+    settle_tlc_set_command::{
+        expire_received_invoice_if_unfulfillable, SettleOnChainFulfilledInvoiceCommand,
+        TlcSettlement,
+    },
     SettleTlcSetCommand,
 };
 use crate::invoice::{
@@ -4998,7 +5001,8 @@ where
         invoice_hashes.extend(self.already_fulfilled_onchain_invoice_hashes(actor_state));
 
         // Received TLCs that timed out on chain are terminal for the payee side: remove the hold
-        // record and keep invoice settlement untouched.
+        // record and advance any unfulfillable Received manual hold invoice to Expired.
+        let mut timed_out_received_hashes = HashSet::new();
         for tlc in collect_onchain_received_timeout_settled_tlcs(actor_state, &self.store) {
             let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
                 TlcErr::new(TlcErrorCode::ExpiryTooSoon),
@@ -5009,6 +5013,7 @@ where
                 .set_received_tlc_removed(tlc.tlc_id, reason);
             self.store
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc.tlc_id);
+            timed_out_received_hashes.insert(payment_hash);
             actor_state_changed = true;
         }
 
@@ -5068,6 +5073,17 @@ where
         }
         for payment_hash in invoice_hashes {
             self.settle_onchain_fulfilled_invoice(payment_hash);
+        }
+        let mut timed_out_received_hashes: Vec<_> = timed_out_received_hashes.into_iter().collect();
+        timed_out_received_hashes.sort_unstable();
+        for payment_hash in timed_out_received_hashes {
+            if expire_received_invoice_if_unfulfillable(&self.store, payment_hash)
+                && !self.store.get_payment_hold_tlcs(payment_hash).is_empty()
+            {
+                let _ = state.network.send_message(FiberActorMessage::new_command(
+                    FiberActorCommand::SettleHoldTlcSet(payment_hash),
+                ));
+            }
         }
 
         // Keep waiting while any TLC outcome is still unknown. Once the settlement was confirmed
@@ -5813,10 +5829,19 @@ where
             return Err(SettleInvoiceError::HashMismatch);
         }
 
-        // Allow only settling Received invoice. When the invoice is Received, it's safe to notify
-        // that the preimage can be revealed.
+        // Allow only settling Received invoice. When the invoice is Received, verify that
+        // claimable received TLCs can still fulfill it before revealing the preimage.
         match self.store.get_invoice_status(&payment_hash) {
-            Some(CkbInvoiceStatus::Received) => {}
+            Some(CkbInvoiceStatus::Received) => {
+                if expire_received_invoice_if_unfulfillable(&self.store, payment_hash) {
+                    if !self.store.get_payment_hold_tlcs(payment_hash).is_empty() {
+                        let _ = myself.send_message(FiberActorMessage::new_command(
+                            FiberActorCommand::SettleHoldTlcSet(payment_hash),
+                        ));
+                    }
+                    return Err(SettleInvoiceError::InvoiceAlreadyExpired);
+                }
+            }
             Some(CkbInvoiceStatus::Open) => {
                 if invoice.is_expired() {
                     return Err(SettleInvoiceError::InvoiceAlreadyExpired);
