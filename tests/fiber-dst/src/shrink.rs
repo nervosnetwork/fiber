@@ -400,6 +400,7 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "sdk-permanent-refusal-escape" => Scenario::SdkPermanentRefusalAndEscape,
         "shutdown-escalation-race" => Scenario::ShutdownEscalationAndRace,
         "peer-protocol-dos-flood" => Scenario::PeerProtocolDosAndFlood,
+        "gossip-net-security-regressions" => Scenario::GossipNetSecurityRegressions,
         "lsp-rpc-buffer-dos" => Scenario::LspRpcAndBufferDos,
         "byzantine-stale-tamper" => Scenario::ByzantineStaleAndTamper,
         "adversarial-exhaustion-races" => Scenario::AdversarialExhaustionAndRaces,

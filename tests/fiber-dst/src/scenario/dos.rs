@@ -1700,4 +1700,714 @@ impl Driver {
         }
         anyhow::bail!("timed out evicting hosted tenant {tenant_id}")
     }
+
+    /// Deterministic RED->GREEN regression suite for NET-01, NET-02, NET-03, NET-04, and NET-05:
+    /// - NET-01: Global ChannelUpdateLimiter exhaustion must not drop honest peer updates or ban honest peers.
+    /// - NET-02: BroadcastMessagesFilter(Cursor::max()) must not bypass ban disconnection, and banned peers'
+    ///   gossip messages must be dropped at GossipMessageReceived ingress.
+    /// - NET-03: ChannelAnnouncement signatures must be verified before CKB RPC calls, and messages_to_be_saved
+    ///   must be bounded across all broadcast message types.
+    /// - NET-04: ChannelAnnouncement verification must enforce FundingLock code_hash/hash_type and live-cell status.
+    /// - NET-05: handle_remote_channel_shutdown must not panic on a 1-output closing tx with < 20-byte lock args.
+    pub(super) fn gossip_net_security_regressions(&mut self) -> Result<()> {
+        use ckb_types::core::{ScriptHashType, TransactionBuilder};
+        use ckb_types::packed::{Bytes, CellInput, CellOutput, OutPoint, Script};
+        use ckb_types::prelude::*;
+        use fnn::ckb::contracts::{get_script_by_contract, Contract};
+        use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+        use fnn::fiber::gossip::GossipMessageStore;
+        use fnn::fiber::network::{
+            NetworkActorMessage, PeerDisconnectReason, PublicNetworkCommand,
+        };
+        use fnn::fiber::types::{
+            BroadcastMessage, BroadcastMessagesFilter, BroadcastMessagesFilterResult,
+            ChannelAnnouncement, ChannelUpdate, ChannelUpdateChannelFlags,
+            ChannelUpdateMessageFlags, Cursor,
+        };
+        use fnn::fiber::{Pubkey, SchnorrSignature};
+        use fnn::simulation::{
+            GossipConfig, GossipMessage, GossipPolicyConfig, GossipService,
+            SimulatedChainClientHook, SimulatedGossipTransport, TentacleSessionId,
+        };
+        use fnn::store::open_store_with_migration;
+        use ractor::{Actor, ActorProcessingErr, ActorRef};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, RwLock};
+        use std::time::Duration;
+
+        struct NoopSupervisor;
+        #[async_trait::async_trait]
+        impl Actor for NoopSupervisor {
+            type Msg = ();
+            type State = ();
+            type Arguments = ();
+
+            async fn pre_start(
+                &self,
+                _myself: ActorRef<Self::Msg>,
+                _args: Self::Arguments,
+            ) -> std::result::Result<Self::State, ActorProcessingErr> {
+                Ok(())
+            }
+        }
+
+        struct NoopGossipTransport;
+        impl SimulatedGossipTransport for NoopGossipTransport {
+            fn send_gossip(
+                &self,
+                _session_id: TentacleSessionId,
+                _message: GossipMessage,
+            ) -> fnn::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct DisconnectCollector {
+            disconnects: Arc<Mutex<Vec<(Pubkey, PeerDisconnectReason)>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Actor for DisconnectCollector {
+            type Msg = NetworkActorMessage;
+            type State = ();
+            type Arguments = ();
+
+            async fn pre_start(
+                &self,
+                _myself: ActorRef<Self::Msg>,
+                _args: Self::Arguments,
+            ) -> std::result::Result<Self::State, ActorProcessingErr> {
+                Ok(())
+            }
+
+            async fn handle(
+                &self,
+                _myself: ActorRef<Self::Msg>,
+                message: Self::Msg,
+                _state: &mut Self::State,
+            ) -> std::result::Result<(), ActorProcessingErr> {
+                if let NetworkActorMessage::PublicCommand(PublicNetworkCommand::DisconnectPeer(
+                    peer,
+                    reason,
+                    reply,
+                )) = message
+                {
+                    self.disconnects.lock().unwrap().push((peer, reason));
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        #[derive(Debug)]
+        struct CountingChainHook {
+            get_tx_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl SimulatedChainClientHook for CountingChainHook {
+            async fn before_client_request(&self, request: &'static str) -> anyhow::Result<()> {
+                if request == "get_transaction" {
+                    self.get_tx_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()?;
+        let tick_rt = |rt: &tokio::runtime::Runtime, dur: Duration| {
+            rt.block_on(async {
+                tokio::task::yield_now().await;
+                tokio::time::sleep(dur).await;
+                tokio::task::yield_now().await;
+            });
+        };
+
+        let gossip_dir = self.runtime.storage_root.join("gossip-net-sec");
+        std::fs::create_dir_all(&gossip_dir).context("create gossip_dir")?;
+        let _disk =
+            crate::sqlite_vfs::SimulatedDisk::new(&gossip_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let store =
+            open_store_with_migration(&gossip_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|e| anyhow::anyhow!("open_store_with_migration failed: {e}"))?;
+        let mock_chain_state = Arc::new(RwLock::new(MockChainState::new()));
+        let get_tx_calls = Arc::new(AtomicUsize::new(0));
+        let mut chain_client = MockCkbChainClient::new(mock_chain_state.clone());
+        chain_client.simulation_hook = Some(Arc::new(CountingChainHook {
+            get_tx_calls: get_tx_calls.clone(),
+        }));
+        let disconnects = Arc::new(Mutex::new(Vec::new()));
+
+        let victim_key = Privkey::from([0x11; 32]);
+        let victim_pk = victim_key.pubkey();
+        let attacker_pk = Privkey::from([0x22; 32]).pubkey();
+        let honest_pk = Privkey::from([0x33; 32]).pubkey();
+        let bypass_attacker_pk = Privkey::from([0x44; 32]).pubkey();
+        let rpc_attacker_pk = Privkey::from([0x55; 32]).pubkey();
+
+        let (_sup, _sup_h, _probe, _probe_h, _chain_actor, _chain_h, _svc, handle) =
+            rt.block_on(async {
+                let (sup, sup_h) = Actor::spawn(None, NoopSupervisor, ()).await?;
+                let (probe, probe_h) = Actor::spawn(
+                    None,
+                    DisconnectCollector {
+                        disconnects: disconnects.clone(),
+                    },
+                    (),
+                )
+                .await?;
+                let (chain_actor, chain_h) = Actor::spawn(
+                    None,
+                    MockChainActor::new(),
+                    (None, mock_chain_state.clone()),
+                )
+                .await?;
+                let cfg = GossipConfig::simulation(
+                    victim_pk,
+                    Duration::from_millis(200),
+                    GossipPolicyConfig::default(),
+                );
+                let (svc, handle) = GossipService::start_simulated(
+                    cfg,
+                    store.clone(),
+                    chain_actor.clone(),
+                    chain_client.clone(),
+                    Some(probe.clone()),
+                    sup.get_cell(),
+                    Arc::new(NoopGossipTransport),
+                )
+                .await;
+                Ok::<_, anyhow::Error>((
+                    sup,
+                    sup_h,
+                    probe,
+                    probe_h,
+                    chain_actor,
+                    chain_h,
+                    svc,
+                    handle,
+                ))
+            })?;
+
+        let chain_hash = get_chain_hash();
+        let now_ms = self.clock_ms();
+
+        // =====================================================================
+        // Probe 1 (NET-01): Global ChannelUpdateLimiter flood must not drop
+        // honest peer's valid ChannelUpdates or ban the honest peer.
+        // =====================================================================
+        handle
+            .peer_connected(attacker_pk, TentacleSessionId::from(10), false)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        handle
+            .peer_connected(honest_pk, TentacleSessionId::from(11), false)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        tick_rt(&rt, Duration::from_millis(10));
+
+        // Seed a known ChannelAnnouncement for honest_outpoint in victim's store.
+        let ch_node1_key = Privkey::from([0x61; 32]);
+        let ch_node2_key = Privkey::from([0x62; 32]);
+        let ch_ckb_key = secp256k1::Keypair::from_seckey_slice(SECP256K1, &[0x63; 32])?;
+        let honest_outpoint = OutPoint::new(Hash256::from([0x71; 32]).into(), 0);
+        let mut honest_ca = ChannelAnnouncement {
+            node1_signature: None,
+            node2_signature: None,
+            ckb_signature: None,
+            features: 0,
+            chain_hash,
+            channel_outpoint: honest_outpoint.clone(),
+            node1_id: ch_node1_key.pubkey(),
+            node2_id: ch_node2_key.pubkey(),
+            ckb_key: ch_ckb_key.x_only_public_key().0,
+            capacity: FUNDING_AMOUNT,
+            udt_type_script: None,
+        };
+        let ca_msg = honest_ca.message_to_sign();
+        honest_ca.node1_signature = Some(ch_node1_key.sign(ca_msg));
+        honest_ca.node2_signature = Some(ch_node2_key.sign(ca_msg));
+        honest_ca.ckb_signature = Some(SchnorrSignature(
+            SECP256K1.sign_schnorr(&ca_msg, &ch_ckb_key),
+        ));
+        store.save_channel_announcement(now_ms.saturating_sub(1_000), honest_ca);
+
+        // Attacker floods 51_000 fabricated ChannelUpdates with distinct unknown outpoints
+        // (exceeding DEFAULT_GOSSIP_CHANNEL_UPDATE_MAX_TRACKED_KEYS = 50_000).
+        for batch in 0..51u32 {
+            let mut msgs = Vec::with_capacity(1000);
+            for i in 0..1000u32 {
+                let id = batch * 1000 + i;
+                let mut tx_bytes = [0u8; 32];
+                tx_bytes[0] = 0xfa;
+                tx_bytes[1..5].copy_from_slice(&id.to_le_bytes());
+                let fake_cu = ChannelUpdate {
+                    signature: None,
+                    chain_hash,
+                    channel_outpoint: OutPoint::new(Hash256::from(tx_bytes).into(), 0),
+                    timestamp: now_ms.saturating_add(1),
+                    message_flags: ChannelUpdateMessageFlags::UPDATE_OF_NODE1,
+                    channel_flags: ChannelUpdateChannelFlags::empty(),
+                    tlc_expiry_delta: 3600,
+                    tlc_minimum_value: 1000,
+                    tlc_fee_proportional_millionths: 100,
+                };
+                msgs.push(BroadcastMessage::ChannelUpdate(fake_cu));
+            }
+            handle
+                .receive_message(
+                    attacker_pk,
+                    GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
+                        messages: msgs,
+                    }),
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+        }
+        tick_rt(&rt, Duration::from_millis(50));
+
+        // Honest peer now relays 5 valid ChannelUpdates for honest_outpoint.
+        let mut last_honest_ts = 0u64;
+        for step in 1..=5u64 {
+            let ts = now_ms.saturating_add(step * 10);
+            last_honest_ts = ts;
+            let mut cu = ChannelUpdate {
+                signature: None,
+                chain_hash,
+                channel_outpoint: honest_outpoint.clone(),
+                timestamp: ts,
+                message_flags: ChannelUpdateMessageFlags::UPDATE_OF_NODE1,
+                channel_flags: ChannelUpdateChannelFlags::empty(),
+                tlc_expiry_delta: 3600,
+                tlc_minimum_value: 1000,
+                tlc_fee_proportional_millionths: 100 + step as u128,
+            };
+            cu.signature = Some(ch_node1_key.sign(cu.message_to_sign()));
+            handle
+                .receive_message(
+                    honest_pk,
+                    GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
+                        messages: vec![BroadcastMessage::ChannelUpdate(cu)],
+                    }),
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+        }
+        for _ in 0..20 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+
+        {
+            let recorded = disconnects.lock().unwrap();
+            ensure!(
+                !recorded.iter().any(|(pk, _)| *pk == honest_pk),
+                "NET-01: honest peer was wrongfully banned/disconnected after attacker limiter flood: {recorded:?}"
+            );
+        }
+        let saved_cu = store.get_latest_channel_update(&honest_outpoint, true);
+        ensure!(
+            saved_cu.as_ref().is_some_and(|cu| cu.timestamp == last_honest_ts),
+            "NET-01: honest peer's valid ChannelUpdate was dropped after attacker limiter flood (saved={saved_cu:?})"
+        );
+        self.coverage.hit("dos_gossip_net01_limiter_isolation");
+
+        // =====================================================================
+        // Probe 2 (NET-02): BroadcastMessagesFilter(Cursor::max()) must not
+        // bypass ban disconnection, and banned peer's gossip must be dropped.
+        // =====================================================================
+        handle
+            .peer_connected(bypass_attacker_pk, TentacleSessionId::from(12), false)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        tick_rt(&rt, Duration::from_millis(10));
+
+        // Attacker sends Cursor::max() to try to evict itself from peer_states.
+        handle
+            .receive_message(
+                bypass_attacker_pk,
+                GossipMessage::BroadcastMessagesFilter(BroadcastMessagesFilter {
+                    chain_hash,
+                    after_cursor: Cursor::max(),
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        tick_rt(&rt, Duration::from_millis(10));
+
+        // Attacker now sends an oversized BroadcastMessagesFilterResult (1001 msgs -> immediate ban).
+        let dummy_key = Privkey::from([0x77; 32]);
+        let mut dummy_name = [0u8; 32];
+        dummy_name[..5].copy_from_slice(b"net02");
+        let dummy_na = BroadcastMessage::NodeAnnouncement(NodeAnnouncement::new_signed(
+            AnnouncedNodeName(dummy_name),
+            FeatureVector::default(),
+            Vec::new(),
+            &dummy_key,
+            chain_hash,
+            now_ms.saturating_add(50),
+            0,
+            UdtCfgInfos(Vec::new()),
+            "0.0.0-net02".to_owned(),
+        ));
+        handle
+            .receive_message(
+                bypass_attacker_pk,
+                GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
+                    messages: vec![dummy_na; 1001],
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..10 {
+            tick_rt(&rt, Duration::from_millis(20));
+        }
+
+        {
+            let recorded = disconnects.lock().unwrap();
+            ensure!(
+                recorded.iter().any(|(pk, reason)| *pk == bypass_attacker_pk
+                    && matches!(reason, PeerDisconnectReason::Banned)),
+                "NET-02: BroadcastMessagesFilter(Cursor::max()) bypassed ban disconnection: {recorded:?}"
+            );
+        }
+
+        // Even if banned peer continues sending a valid NodeAnnouncement, ingress ban gate must drop it.
+        let post_ban_key = Privkey::from([0x78; 32]);
+        let mut post_ban_name = [0u8; 32];
+        post_ban_name[..7].copy_from_slice(b"postban");
+        let post_ban_na = NodeAnnouncement::new_signed(
+            AnnouncedNodeName(post_ban_name),
+            FeatureVector::default(),
+            Vec::new(),
+            &post_ban_key,
+            chain_hash,
+            now_ms.saturating_add(60),
+            0,
+            UdtCfgInfos(Vec::new()),
+            "0.0.0-postban".to_owned(),
+        );
+        handle
+            .receive_message(
+                bypass_attacker_pk,
+                GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
+                    messages: vec![BroadcastMessage::NodeAnnouncement(post_ban_na)],
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..20 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+        ensure!(
+            store
+                .get_latest_node_announcement_timestamp(&post_ban_key.pubkey())
+                .is_none(),
+            "NET-02: banned peer's post-ban NodeAnnouncement was accepted instead of dropped at ingress"
+        );
+        self.coverage.hit("dos_gossip_net02_ban_gate");
+
+        // =====================================================================
+        // Probe 3 (NET-03 & NET-04):
+        //  - NET-03a: Unauthenticated ChannelAnnouncement must NOT trigger CKB RPC.
+        //  - NET-03b: messages_to_be_saved must be capped for NodeAnnouncement floods.
+        //  - NET-04a: Wrong lock code_hash/hash_type ChannelAnnouncement must be rejected.
+        //  - NET-04b: Spent/dead funding cell ChannelAnnouncement must be rejected.
+        //  - Control: Valid live FundingLock ChannelAnnouncement must be accepted.
+        // =====================================================================
+        handle
+            .peer_connected(rpc_attacker_pk, TentacleSessionId::from(13), false)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        tick_rt(&rt, Duration::from_millis(10));
+
+        // NET-03a: unsigned ChannelAnnouncement -> 0 get_transaction RPC calls.
+        let unsigned_outpoint = OutPoint::new(Hash256::from([0x81; 32]).into(), 0);
+        let unsigned_ca = ChannelAnnouncement {
+            node1_signature: None,
+            node2_signature: None,
+            ckb_signature: None,
+            features: 0,
+            chain_hash,
+            channel_outpoint: unsigned_outpoint,
+            node1_id: ch_node1_key.pubkey(),
+            node2_id: ch_node2_key.pubkey(),
+            ckb_key: ch_ckb_key.x_only_public_key().0,
+            capacity: FUNDING_AMOUNT,
+            udt_type_script: None,
+        };
+        let rpc_before = get_tx_calls.load(Ordering::SeqCst);
+        handle
+            .receive_message(
+                rpc_attacker_pk,
+                GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
+                    messages: vec![BroadcastMessage::ChannelAnnouncement(unsigned_ca)],
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..5 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(20));
+        }
+        let rpc_after = get_tx_calls.load(Ordering::SeqCst);
+        ensure!(
+            rpc_after == rpc_before,
+            "NET-03: unsigned ChannelAnnouncement triggered {} CKB get_transaction RPC call(s) before signature verification",
+            rpc_after - rpc_before
+        );
+        self.coverage.hit("dos_gossip_net03_pre_rpc_sig_check");
+
+        // Helper to build a fully signed ChannelAnnouncement for an outpoint.
+        let make_signed_ca = |outpoint: OutPoint, ckb_kp: &secp256k1::Keypair| {
+            let mut ca = ChannelAnnouncement {
+                node1_signature: None,
+                node2_signature: None,
+                ckb_signature: None,
+                features: 0,
+                chain_hash,
+                channel_outpoint: outpoint,
+                node1_id: ch_node1_key.pubkey(),
+                node2_id: ch_node2_key.pubkey(),
+                ckb_key: ckb_kp.x_only_public_key().0,
+                capacity: 1_000 * 100_000_000,
+                udt_type_script: None,
+            };
+            let msg = ca.message_to_sign();
+            ca.node1_signature = Some(ch_node1_key.sign(msg));
+            ca.node2_signature = Some(ch_node2_key.sign(msg));
+            ca.ckb_signature = Some(SchnorrSignature(SECP256K1.sign_schnorr(&msg, ckb_kp)));
+            ca
+        };
+
+        // Helper to insert a committed tx on MockChainState (bypassing script verification
+        // for synthetic FundingLock / spent-cell test fixtures).
+        let commit_mock_tx = |tx: ckb_types::core::TransactionView| {
+            let hash: Hash256 = tx.hash().into();
+            let mut st = mock_chain_state.write().unwrap();
+            let block_num = st.txs.len() as u64 + 1;
+            st.txs.insert(
+                hash,
+                fnn::ckb::client::GetTxResponse {
+                    transaction: Some(tx),
+                    tx_status: ckb_types::core::tx_pool::TxStatus::Committed(
+                        block_num,
+                        Hash256::from([0xbb; 32]).into(),
+                        0,
+                    ),
+                },
+            );
+        };
+
+        // NET-04a: Committed tx with matching pubkey_hash in lock.args, but WRONG code_hash.
+        let ckb_kp_wrong = secp256k1::Keypair::from_seckey_slice(SECP256K1, &[0x82; 32])?;
+        let wrong_pubkey_hash =
+            &HashAlgorithm::CkbHash.hash(ckb_kp_wrong.x_only_public_key().0.serialize())[0..20];
+        let wrong_lock = Script::new_builder()
+            .code_hash(Hash256::from([0x99; 32]))
+            .hash_type(ScriptHashType::Type)
+            .args(wrong_pubkey_hash.pack())
+            .build();
+        let wrong_lock_tx = TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(2_000 * 100_000_000u64)
+                    .lock(wrong_lock)
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        let wrong_lock_outpoint = OutPoint::new(wrong_lock_tx.hash(), 0);
+        commit_mock_tx(wrong_lock_tx);
+
+        // NET-04b: Committed tx with valid FundingLock, immediately SPENT by a second committed tx.
+        let ckb_kp_spent = secp256k1::Keypair::from_seckey_slice(SECP256K1, &[0x83; 32])?;
+        let spent_pubkey_hash =
+            &HashAlgorithm::CkbHash.hash(ckb_kp_spent.x_only_public_key().0.serialize())[0..20];
+        let spent_lock = get_script_by_contract(Contract::FundingLock, spent_pubkey_hash);
+        let spent_funding_tx = TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(2_000 * 100_000_000u64)
+                    .lock(spent_lock)
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        let spent_outpoint = OutPoint::new(spent_funding_tx.hash(), 0);
+        commit_mock_tx(spent_funding_tx);
+        let spend_tx = TransactionBuilder::default()
+            .input(CellInput::new(spent_outpoint.clone(), 0))
+            .output(
+                CellOutput::new_builder()
+                    .capacity(1_999 * 100_000_000u64)
+                    .lock(Script::default())
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        commit_mock_tx(spend_tx);
+
+        // Control: Committed tx with valid FundingLock that remains LIVE.
+        let ckb_kp_live = secp256k1::Keypair::from_seckey_slice(SECP256K1, &[0x84; 32])?;
+        let live_pubkey_hash =
+            &HashAlgorithm::CkbHash.hash(ckb_kp_live.x_only_public_key().0.serialize())[0..20];
+        let live_lock = get_script_by_contract(Contract::FundingLock, live_pubkey_hash);
+        let live_funding_tx = TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(2_000 * 100_000_000u64)
+                    .lock(live_lock)
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        let live_outpoint = OutPoint::new(live_funding_tx.hash(), 0);
+        commit_mock_tx(live_funding_tx);
+
+        let ca_wrong_lock = make_signed_ca(wrong_lock_outpoint.clone(), &ckb_kp_wrong);
+        let ca_spent = make_signed_ca(spent_outpoint.clone(), &ckb_kp_spent);
+        let ca_live = make_signed_ca(live_outpoint.clone(), &ckb_kp_live);
+
+        handle
+            .receive_message(
+                honest_pk,
+                GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
+                    messages: vec![
+                        BroadcastMessage::ChannelAnnouncement(ca_wrong_lock),
+                        BroadcastMessage::ChannelAnnouncement(ca_spent),
+                        BroadcastMessage::ChannelAnnouncement(ca_live),
+                    ],
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..20 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+
+        ensure!(
+            store
+                .get_latest_channel_announcement(&wrong_lock_outpoint)
+                .is_none(),
+            "NET-04: phantom ChannelAnnouncement with wrong FundingLock code_hash was accepted"
+        );
+        ensure!(
+            store
+                .get_latest_channel_announcement(&spent_outpoint)
+                .is_none(),
+            "NET-04: phantom ChannelAnnouncement referencing spent/dead cell was accepted"
+        );
+        ensure!(
+            store
+                .get_latest_channel_announcement(&live_outpoint)
+                .is_some(),
+            "NET-04 control: valid live FundingLock ChannelAnnouncement was rejected"
+        );
+        self.coverage.hit("dos_gossip_net04_funding_lock_live_cell");
+
+        // NET-03b: Unbounded messages_to_be_saved cap for NodeAnnouncement flood.
+        // Flood 3000 distinct NodeAnnouncements from a fresh peer without ticking maintenance;
+        // per-peer cap must reject overflow and ban the flooding peer.
+        let backlog_attacker_pk = Privkey::from([0x56; 32]).pubkey();
+        handle
+            .peer_connected(backlog_attacker_pk, TentacleSessionId::from(14), false)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        tick_rt(&rt, Duration::from_millis(10));
+        for batch in 0..3u32 {
+            let mut msgs = Vec::with_capacity(1000);
+            for i in 0..1000u32 {
+                let id = batch * 1000 + i + 1;
+                let mut kb = [0u8; 32];
+                kb[0] = 0xc0;
+                kb[1..5].copy_from_slice(&id.to_le_bytes());
+                let k = Privkey::from(kb);
+                let mut nm = [0u8; 32];
+                nm[..4].copy_from_slice(b"blk-");
+                let na = NodeAnnouncement::new_signed(
+                    AnnouncedNodeName(nm),
+                    FeatureVector::default(),
+                    Vec::new(),
+                    &k,
+                    chain_hash,
+                    now_ms.saturating_add(100 + u64::from(id)),
+                    0,
+                    UdtCfgInfos(Vec::new()),
+                    "0.0.0-blk".to_owned(),
+                );
+                msgs.push(BroadcastMessage::NodeAnnouncement(na));
+            }
+            handle
+                .receive_message(
+                    backlog_attacker_pk,
+                    GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
+                        messages: msgs,
+                    }),
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+        }
+        for _ in 0..10 {
+            tick_rt(&rt, Duration::from_millis(20));
+        }
+        {
+            let recorded = disconnects.lock().unwrap();
+            ensure!(
+                recorded.iter().any(|(pk, reason)| *pk == backlog_attacker_pk
+                    && matches!(reason, PeerDisconnectReason::Banned)),
+                "NET-03: NodeAnnouncement backlog flood (3000 pending messages) was not capped/banned: {recorded:?}"
+            );
+        }
+        self.coverage.hit("dos_gossip_net03_pending_backlog_cap");
+
+        // =====================================================================
+        // Probe 4 (NET-05): handle_remote_channel_shutdown must not panic on a
+        // 1-output committed tx spending the funding outpoint with <20-byte lock args.
+        // =====================================================================
+        let edge = self.public_edge(0, 1, FUNDING_AMOUNT, 0)?;
+        let channel_id = edge.channel;
+        let state_1 = self
+            .runtime
+            .channel(1, &channel_id)
+            .context("missing channel state on node 1")?;
+        let funding_outpoint = state_1
+            .get_funding_transaction_outpoint()
+            .context("missing funding outpoint on node 1")?;
+
+        // Craft a 1-output tx spending funding_outpoint whose lock args has length 0 (< 20 bytes).
+        let short_args_lock = Script::new_builder()
+            .code_hash(Hash256::from([0xaa; 32]))
+            .hash_type(ScriptHashType::Type)
+            .args(Bytes::default())
+            .build();
+        let short_args_close_tx = TransactionBuilder::default()
+            .input(CellInput::new(funding_outpoint, 0))
+            .output(
+                CellOutput::new_builder()
+                    .capacity(FUNDING_AMOUNT as u64)
+                    .lock(short_args_lock)
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        self.runtime
+            .chain
+            .inject_committed_tx_unchecked(short_args_close_tx);
+
+        // Trigger CheckChannelsShutdown on node 1 so handle_remote_channel_shutdown inspects the tx.
+        {
+            let slots = self.runtime.nodes.borrow();
+            let actor = &slots[1].node.as_ref().expect("node 1 alive").actor;
+            crate::host::send(
+                actor,
+                NetworkActorMessage::new_command(FiberActorCommand::CheckChannelsShutdown),
+            )?;
+        }
+        for _ in 0..20 {
+            self.step()?;
+        }
+        ensure!(
+            self.runtime.node_available(1),
+            "NET-05: node 1 NetworkActor crashed/panicked on short-args remote shutdown tx"
+        );
+        self.coverage.hit("dos_net05_short_args_shutdown_no_panic");
+        self.runtime
+            .note("gossip_net_security_regressions (NET-01..NET-05) passed");
+        Ok(())
+    }
 }

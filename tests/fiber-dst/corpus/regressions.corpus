@@ -52,3 +52,4 @@ fixture historical-p0 42 # 7 Track B P0 regressions (expiring TLC claim, omitted
 fixture subsystem-suite 42 # StoreActor backup/restore/zero-cache + GossipPolicyState/cursors + CCH state machine + CKB mempool/reorg/-1111
 fixture lsp-cross-tenant-delivery-isolation 42 # LSP-01: cross-tenant duplicate payment_hash must not block victim deliveries
 fixture rpc-watchtower-notify-spoofing 42 # RPC-01: watchtower JSON-RPC notifications (standalone & batch) must not spoof RpcContext
+fixture gossip-net-security-regressions 42 # NET-01..NET-05: gossip limiter isolation, Cursor::max ban gate, pre-RPC CA sig check & backlog cap, FundingLock/live-cell CA check, shutdown short-args no-panic

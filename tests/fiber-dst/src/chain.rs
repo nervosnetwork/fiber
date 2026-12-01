@@ -112,6 +112,22 @@ impl SimulatedChain {
         self.state.write().unwrap().commit_staged_tx(hash)
     }
 
+    /// Insert a synthetic committed transaction directly into mock chain state
+    /// (bypassing script verification) for adversarial on-chain observation tests.
+    pub fn inject_committed_tx_unchecked(&self, tx: TransactionView) {
+        self.clock.activate();
+        let hash: Hash256 = tx.hash().into();
+        let mut state = self.state.write().unwrap();
+        let block_num = state.txs.len() as u64 + 1;
+        state.txs.insert(
+            hash,
+            fnn::ckb::client::GetTxResponse {
+                transaction: Some(tx),
+                tx_status: TxStatus::Committed(block_num, Hash256::from([0xee; 32]).into(), 0),
+            },
+        );
+    }
+
     /// Simulate a 1-block chain reorg rolling a committed transaction back to `Pending`.
     pub fn reorg_committed_tx(&self, hash: Hash256) -> bool {
         self.state.write().unwrap().reorg_committed_tx(hash)

@@ -182,6 +182,9 @@ pub enum Scenario {
     ShutdownEscalationAndRace,
     /// Exercise P2P frame/DoS floods (oversized, malformed, duplicate, OpenChannelV2, TLC/gossip) with sibling non-starvation.
     PeerProtocolDosAndFlood,
+    /// Exercise NET-01..NET-05 regressions (gossip limiter exhaustion, Cursor::max ban bypass,
+    /// unauthenticated CKB RPC / unbounded backlog, phantom channel injection, shutdown short-args panic).
+    GossipNetSecurityRegressions,
     /// Exercise LSP JSON-RPC floods (malformed, oversized, revoked Biscuit, replayed) and offline buffer DoS with non-starvation.
     LspRpcAndBufferDos,
     /// Exercise revoked stale commitment broadcast (watchtower penalty sweep) and full Byzantine LSP/watchtower tampering.
@@ -475,6 +478,9 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     }
                     Scenario::ShutdownEscalationAndRace => driver.shutdown_escalation_and_race(),
                     Scenario::PeerProtocolDosAndFlood => driver.peer_protocol_dos_and_flood(),
+                    Scenario::GossipNetSecurityRegressions => {
+                        driver.gossip_net_security_regressions()
+                    }
                     Scenario::LspRpcAndBufferDos => driver.lsp_rpc_and_buffer_dos(),
                     Scenario::ByzantineStaleAndTamper => driver.byzantine_stale_and_tamper(),
                     Scenario::AdversarialExhaustionAndRaces => {
