@@ -496,14 +496,16 @@ impl Driver {
     /// indexing it in `payment_hold_tlcs` must still recover all committed shards on restart
     /// instead of expiring the single indexed shard.
     pub(super) fn probe_mpp_split_write_hold_recovery(&mut self) -> Result<()> {
-        let cap = 2_000 * 100_000_000;
+        let cap = 1_500 * 100_000_000;
         let ch1 = self.public_edge(0, 1, cap, 0)?.channel;
         let ch2 = self.public_edge(0, 1, cap, 0)?.channel;
+        let _ch02 = self.public_edge(0, 2, cap, 0)?.channel;
+        let ch3 = self.public_edge(2, 1, cap, 0)?.channel;
 
         let preimage = Hash256::from([0xB3; 32]);
         let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
         let payment_secret = Hash256::from([0x33; 32]);
-        let total_amount = 2_500 * 100_000_000;
+        let total_amount = 3_200 * 100_000_000;
 
         let payee_key = Privkey::from([2u8; 32]);
         let invoice = InvoiceBuilder::new(Currency::Fibd)
@@ -521,11 +523,17 @@ impl Driver {
             receive(&mut add_reply)?.transpose().map_err(Into::into)
         })?;
 
-        // Hold back ch2's AddTlc so shard 1 on ch1 commits and indexes into HOLD_TLC_PREFIX first.
+        // Hold back ch2 (on link 0->1) and ch3 (on link 2->1) so shard 1 on ch1 commits first.
         let bh_ch2 = Fault::BlackholePeer {
             from: 0,
             to: 1,
             matcher: FrameMatcher::channel(FrameKindFilter::AddTlc, ch2),
+        }
+        .inject(&mut self.runtime)?;
+        let bh_ch3 = Fault::BlackholePeer {
+            from: 2,
+            to: 1,
+            matcher: FrameMatcher::channel(FrameKindFilter::AddTlc, ch3),
         }
         .inject(&mut self.runtime)?;
 
@@ -533,7 +541,7 @@ impl Driver {
             0,
             SendPaymentCommand {
                 invoice: Some(invoice_str),
-                max_parts: Some(2),
+                max_parts: Some(3),
                 ..Default::default()
             },
         )?;
@@ -554,10 +562,21 @@ impl Driver {
             });
             Ok((indexed && ch1_ready).then_some(()))
         })?;
+        let shard1_deadline = self
+            .runtime
+            .store(1)?
+            .get_payment_hold_tlcs(payment_hash)
+            .into_iter()
+            .find(|row| row.channel_id == ch1)
+            .context("shard 1 hold row missing")?
+            .hold_expire_at;
+
+        // Stagger shard 2 by +20s so its own hold deadline is strictly later than shard 1's.
+        self.advance_clock_by(20_000);
 
         // Arm a targeted SQLite WriteIo fault on Node 1's next `HOLD_TLC_PREFIX` write so shard 2
-        // is saved in `ch2`'s channel state (channel.rs:5596) BEFORE `insert_payment_hold_tlc`
-        // (channel.rs:5622) fails, then release ch2 via disconnect/reconnect.
+        // is saved in `ch2`'s channel state BEFORE `insert_payment_hold_tlc` fails, then release
+        // ch2 via disconnect/reconnect while keeping ch3 blackholed.
         self.runtime.disks[1].arm_batch(
             DiskFault::WriteIo,
             BatchTarget {
@@ -584,22 +603,34 @@ impl Driver {
         })?;
         self.wait_online(0, 1, &ch1)?;
         self.wait_online(0, 1, &ch2)?;
+        self.wait_online(2, 1, &ch3)?;
 
-        // Advance past the MPP hold timeout (60s + margin): if recovery failed to rebuild shard 2's
-        // missing hold entry before arming timers, shard 1's rearmed timer will FAIL shard 1!
-        self.advance_clock_by(70_000);
-        for _ in 0..40 {
-            if self.runtime.elapsed().as_millis().is_multiple_of(50) {
-                self.trigger_channel_maintenance([0, 1])?;
-            }
-            self.step()?;
-        }
-
-        let inv_status = self.runtime.store(1)?.get_invoice_status(&payment_hash);
+        // Verify staggered shard 2 was rebuilt with its OWN later deadline rather than copying
+        // shard 1's older deadline (PR #1798 Review #2).
+        let holds_after_restart = self.runtime.store(1)?.get_payment_hold_tlcs(payment_hash);
+        let shard2_row = holds_after_restart
+            .iter()
+            .find(|row| row.channel_id == ch2)
+            .context("BUG REPRODUCED (Review #3): shard 2 hold row was not rebuilt on restart")?;
         ensure!(
-            inv_status == Some(CkbInvoiceStatus::Paid),
-            "BUG REPRODUCED (Review #3): after split-write crash between saving MPP shard 2 and indexing HOLD_TLC_PREFIX, restart recovery saw only shard 1 and failed to settle invoice (status={inv_status:?})"
+            shard2_row.hold_expire_at > shard1_deadline,
+            "BUG REPRODUCED (PR #1798 Review #2): staggered shard 2 rebuilt with shard 1's older deadline (shard2={} <= shard1={})",
+            shard2_row.hold_expire_at,
+            shard1_deadline
         );
+
+        // Now release ch3 so all 3 shards complete and settle the MPP invoice.
+        bh_ch3.heal(&mut self.runtime);
+        let _ = Fault::Disconnect(2, 1).inject(&mut self.runtime)?;
+        self.wait_online(0, 1, &ch1)?;
+        self.wait_online(0, 1, &ch2)?;
+        self.wait_online(2, 1, &ch3)?;
+
+        self.until("MPP invoice settles after ch3 arrives", |s| {
+            Ok((s.runtime.store(1)?.get_invoice_status(&payment_hash)
+                == Some(CkbInvoiceStatus::Paid))
+            .then_some(()))
+        })?;
         self.runtime.note("Probe MppSplitWriteHoldRecovery passed");
         Ok(())
     }

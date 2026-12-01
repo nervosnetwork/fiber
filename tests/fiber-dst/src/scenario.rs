@@ -255,6 +255,9 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         &[(0, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1)]
                     }
                     Scenario::SinglePathDoublePay => &[(0, 2), (1, 2)],
+                    Scenario::HardeningProbe(HardeningProbe::MppSplitWriteHoldRecovery) => {
+                        &[(0, 1), (0, 2), (2, 1)]
+                    }
                     Scenario::ByzantineStaleAndTamper => &[(0, 1), (0, 2)],
                     Scenario::Mpp | Scenario::Swarm | Scenario::ForceCloseAdversarial => {
                         &[(0, 1), (0, 2), (1, 3), (2, 3)]

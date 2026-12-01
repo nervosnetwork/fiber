@@ -1159,6 +1159,159 @@ impl Driver {
                         == Some(fnn::fiber::PaymentStatus::Success))
                     .then_some(()))
                 })?;
+                // Also exercise the queued-forward window (PR #1798 Review #1 follow-up):
+                // hold downstream AddTlc on the relay's outgoing channel so the relay has a
+                // queued forward (`is_waiting_forward_result_for_received_tlc` with no
+                // `forwarding_tlc` yet) while holding a same-hash Open local invoice, then
+                // crash & restart relay and verify recovery leaves the queued forward alone.
+                if let Some(relay) = actual_relay {
+                    if let Some(down_edge) = live.iter().find(|e| {
+                        (e.sender == relay && e.receiver == payee)
+                            || (e.sender == payee && e.receiver == relay)
+                    }) {
+                        // Put `relay -> payee` into `waiting_ack == true` by blackholing
+                        // `RevokeAndAckV2` from `payee -> relay` during a tiny dummy hold probe,
+                        // so the subsequent `q_hash` forward from `payer -> relay -> payee` gets
+                        // queued in `retryable_tlc_operations` (no `forwarding_tlc` yet!).
+                        let d_preimage = Hash256::from(rng.random::<[u8; 32]>());
+                        let d_hash: Hash256 = fnn::fiber_types::HashAlgorithm::CkbHash
+                            .hash(d_preimage)
+                            .into();
+                        let d_invoice = self.create_public_hold_invoice(payee, 10_000, d_hash)?;
+                        let bh_ack = crate::scenario::faults::Fault::BlackholePeer {
+                            from: payee,
+                            to: relay,
+                            matcher: crate::host::FrameMatcher::channel(
+                                crate::host::FrameKindFilter::RevokeAndAckV2,
+                                down_edge.channel,
+                            ),
+                        }
+                        .inject(&mut self.runtime)?;
+                        let _ = self.pay(
+                            relay,
+                            fnn::fiber::payment::SendPaymentCommand {
+                                invoice: Some(d_invoice),
+                                ..Default::default()
+                            },
+                        )?;
+                        let down_waiting =
+                            self.until("random downstream channel enters waiting_ack", |s| {
+                                if s.runtime
+                                    .payment_status(relay, d_hash)
+                                    .is_some_and(|st| st == fnn::fiber::PaymentStatus::Failed)
+                                {
+                                    return Ok(Some(false));
+                                }
+                                Ok(s.runtime
+                                    .channel(relay, &down_edge.channel)
+                                    .is_some_and(|st| st.tlc_state.waiting_ack)
+                                    .then_some(true))
+                            })?;
+                        if down_waiting {
+                            let q_preimage = Hash256::from(rng.random::<[u8; 32]>());
+                            let q_hash: Hash256 = fnn::fiber_types::HashAlgorithm::CkbHash
+                                .hash(q_preimage)
+                                .into();
+                            let q_invoice =
+                                self.create_public_hold_invoice(payee, amount, q_hash)?;
+                            let _ = self.create_public_hold_invoice(relay, amount, q_hash)?;
+                            let _ = self.pay(
+                                payer,
+                                fnn::fiber::payment::SendPaymentCommand {
+                                    invoice: Some(q_invoice),
+                                    ..Default::default()
+                                },
+                            )?;
+                            let queued = self.until("random queued-forward reaches relay", |s| {
+                                if s.runtime
+                                    .payment_status(payer, q_hash)
+                                    .is_some_and(|st| st == fnn::fiber::PaymentStatus::Failed)
+                                {
+                                    return Ok(Some(false));
+                                }
+                                let is_waiting = live.iter().any(|e| {
+                                    (e.sender == relay || e.receiver == relay)
+                                        && s.runtime.channel(relay, &e.channel).is_some_and(|st| {
+                                            st.tlc_state.received_tlcs.tlcs.iter().any(|t| {
+                                                t.payment_hash == q_hash
+                                                    && t.applied_flags
+                                                        .contains(fnn::fiber::AppliedFlags::ADD)
+                                                    && t.forwarding_tlc.is_none()
+                                                    && st
+                                                        .waiting_forward_tlc_tasks
+                                                        .contains_key(&t.tlc_id)
+                                            })
+                                        })
+                                });
+                                Ok(is_waiting.then_some(true))
+                            })?;
+                            if queued {
+                                self.runtime.note(format_args!(
+                                    "random queued-forward-same-hash-restart {}->{}->{} hash={q_hash}",
+                                    NAMES[payer], NAMES[relay], NAMES[payee]
+                                ));
+                                self.runtime.crash(relay);
+                                self.step()?;
+                                self.runtime.restart(relay);
+                                self.until("random queued-forward relay online", |s| {
+                                    Ok(s.runtime.node_available(relay).then_some(()))
+                                })?;
+                                for _ in 0..5 {
+                                    self.step()?;
+                                }
+                                use fnn::fiber::channel::ChannelActorStateStore;
+                                let relay_holds = self
+                                    .runtime
+                                    .store(relay)?
+                                    .get_node_hold_tlcs()
+                                    .remove(&q_hash)
+                                    .unwrap_or_default();
+                                ensure!(
+                                    relay_holds.is_empty(),
+                                    "PR #1798 Review #1 (queued forward) REPRODUCED: relay {} indexed {} queued-forward TLC(s) as local invoice hold for {q_hash}",
+                                    NAMES[relay],
+                                    relay_holds.len()
+                                );
+                                self.coverage.hit("chaos_queued_forward_same_hash_restart");
+                            }
+                            bh_ack.heal(&mut self.runtime);
+                            let _ = crate::scenario::faults::Fault::Disconnect(relay, payee)
+                                .inject(&mut self.runtime)?;
+                            let _ = self.runtime.request(payee, |reply| {
+                                fnn::fiber::FiberActorCommand::SettleInvoice(
+                                    d_hash, d_preimage, reply,
+                                )
+                            });
+                            let _ = self.runtime.request(payee, |reply| {
+                                fnn::fiber::FiberActorCommand::SettleInvoice(
+                                    q_hash, q_preimage, reply,
+                                )
+                            });
+                            self.until("random queued-forward payment finalized", |s| {
+                                let q_done = matches!(
+                                    s.runtime.payment_status(payer, q_hash),
+                                    Some(
+                                        fnn::fiber::PaymentStatus::Success
+                                            | fnn::fiber::PaymentStatus::Failed
+                                    )
+                                );
+                                let d_done = matches!(
+                                    s.runtime.payment_status(relay, d_hash),
+                                    Some(
+                                        fnn::fiber::PaymentStatus::Success
+                                            | fnn::fiber::PaymentStatus::Failed
+                                    )
+                                );
+                                Ok((q_done && d_done).then_some(()))
+                            })?;
+                            for _ in 0..10 {
+                                self.step()?;
+                            }
+                        } else {
+                            bh_ack.heal(&mut self.runtime);
+                        }
+                    }
+                }
             }
         }
         Ok(())
