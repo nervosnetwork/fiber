@@ -166,6 +166,8 @@ struct SimLndState {
     tracked_invoices: BTreeSet<Hash256>,
     tracked_payments: BTreeSet<Hash256>,
     sent_payments: Vec<(Hash256, i32, i64)>,
+    add_hold_invoice_gate: Option<Arc<tokio::sync::Notify>>,
+    add_hold_invoice_entered: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct SimLndBackend {
@@ -215,6 +217,16 @@ impl SimLndBackend {
     fn sent_payments(&self) -> Vec<(Hash256, i32, i64)> {
         self.state.lock().unwrap().sent_payments.clone()
     }
+
+    fn set_add_hold_invoice_gate(
+        &self,
+        gate: Option<Arc<tokio::sync::Notify>>,
+        entered: Option<Arc<tokio::sync::Notify>>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        state.add_hold_invoice_gate = gate;
+        state.add_hold_invoice_entered = entered;
+    }
 }
 
 #[async_trait::async_trait]
@@ -241,6 +253,19 @@ impl SimulatedLndBackend for SimLndBackend {
         &self,
         request: lnd_invoicesrpc::AddHoldInvoiceRequest,
     ) -> std::result::Result<lnd_invoicesrpc::AddHoldInvoiceResp, CchError> {
+        let (gate, entered) = {
+            let state = self.state.lock().unwrap();
+            (
+                state.add_hold_invoice_gate.clone(),
+                state.add_hold_invoice_entered.clone(),
+            )
+        };
+        if let Some(entered) = entered {
+            entered.notify_waiters();
+        }
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         let hash_bytes: [u8; 32] = request
             .hash
             .as_slice()
@@ -2056,6 +2081,630 @@ impl Driver {
         self.runtime.note(format_args!(
             "CCH-01 verified: SendBTC with 305s remaining rejected safely without LND cltv_limit=0 payment={payment_hash}"
         ));
+        Ok(())
+    }
+
+    /// CCH-02 regression: A Fiber `StoreChange::PutPaymentSession(Failed)` carrying the same
+    /// `payment_hash` on a shared Fiber node must NOT transition an active `SendBTC` order
+    /// (whose outgoing backend is Lightning) to `Failed` or cancel its incoming Fiber hold invoice.
+    pub(super) fn cch_payment_source_isolation(&mut self) -> Result<()> {
+        let node0_actor = self.until("CCH-02: node 0 booted", |s| Ok(s.runtime.actor(0).ok()))?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()?;
+        let root = tempfile::tempdir()?;
+        let cch_dir = root.path().join("cch_payment_source_isolation");
+        let _cch_disk = SimulatedDisk::new(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let cch_store =
+            open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|e| anyhow::anyhow!(e))?;
+
+        let udt_script = fnn::ckb::contracts::get_script_by_contract(
+            fnn::ckb::contracts::Contract::SimpleUDT,
+            &[31u8; 32],
+        );
+        let wrapped_btc_json: ckb_jsonrpc_types::Script = udt_script.into();
+        let sim_lnd = Arc::new(SimLndBackend::new(Currency::Fibd));
+        let cch_config = CchConfig {
+            wrapped_btc_type_script: Some(serde_json::to_string(&wrapped_btc_json)?),
+            order_expiry_delta_seconds: 36 * 3600,
+            ckb_final_tlc_expiry_delta_seconds: 60 * 3600,
+            min_outgoing_invoice_expiry_delta_seconds: 6 * 3600,
+            ..Default::default()
+        };
+
+        let token = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let node0_keypair = fnn::fiber::KeyPair::try_from([1u8; 32].as_slice())
+            .map_err(|e| anyhow::anyhow!("node0 keypair: {e}"))?;
+
+        let (cch_actor, cch_handle) = rt.block_on(async {
+            Actor::spawn(
+                None,
+                CchActor::<Store>::with_simulated_lnd(sim_lnd.clone()),
+                CchArgs {
+                    config: cch_config,
+                    tracker: tracker.clone(),
+                    token: token.clone(),
+                    network_actor: Some(node0_actor),
+                    node_keypair: Some(node0_keypair),
+                    store: cch_store.clone(),
+                    currency: Currency::Fibd,
+                },
+            )
+            .await
+        })?;
+        for _ in 0..5 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+
+        let preimage = Hash256::from([0xC2; 32]);
+        let payment_hash: Hash256 = HashAlgorithm::Sha256.hash(preimage).into();
+        let now_secs = fnn::now_timestamp_as_millis_u64() / 1_000;
+        let btc_pay_req = build_simulated_bolt11_invoice(
+            Currency::Fibd,
+            payment_hash,
+            10_000_000,
+            24,
+            72 * 3600,
+            now_secs,
+        );
+
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        cch_actor.send_message(CchMessage::SendBTC(
+            SendBTC {
+                btc_pay_req,
+                currency: Currency::Fibd,
+            },
+            tx.into(),
+        ))?;
+        let order = self.until("CCH-02: SendBTC order created", |_| {
+            tick_rt(&rt, Duration::from_millis(20));
+            match rx.try_recv() {
+                Ok(res) => Ok(Some(res.map_err(|e| anyhow::anyhow!("SendBTC: {e}"))?)),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                Err(e) => Err(anyhow::anyhow!("SendBTC reply channel closed: {e}")),
+            }
+        })?;
+        ensure!(order.status == CchOrderStatus::Pending);
+
+        // Incoming Fiber hold invoice is received -> SendBTC dispatches outgoing LND payment.
+        cch_actor.send_message(CchMessage::TrackingEvent(
+            CchTrackingEvent::InvoiceChanged {
+                payment_hash,
+                source: InvoiceSource::Fiber,
+                status: CkbInvoiceStatus::Received,
+                failure_reason: None,
+            },
+        ))?;
+        self.until("CCH-02: LND send_payment_v2 dispatched", |_| {
+            tick_rt(&rt, Duration::from_millis(20));
+            Ok((!sim_lnd.sent_payments().is_empty()).then_some(()))
+        })?;
+
+        // Now an unrelated Fiber payment attempt on the shared Fiber node fails with the
+        // SAME payment_hash and emits StoreChange::PutPaymentSession(Failed).
+        let failed_fiber_session = fnn::fiber_types::PaymentSession {
+            request: fnn::fiber_types::SendPaymentData {
+                target_pubkey: Privkey::from([9u8; 32]).pubkey(),
+                amount: 10_000,
+                payment_hash,
+                invoice: None,
+                final_tlc_expiry_delta: 6 * 3600 * 1000,
+                tlc_expiry_limit: 24 * 3600 * 1000,
+                timeout: None,
+                max_fee_amount: None,
+                max_parts: None,
+                keysend: false,
+                udt_type_script: None,
+                preimage: None,
+                custom_records: None,
+                allow_self_payment: false,
+                hop_hints: vec![],
+                router: vec![],
+                allow_mpp: false,
+                dry_run: false,
+                trampoline_hops: None,
+                trampoline_context: None,
+                upstream_tlc_key: None,
+            },
+            last_error: Some("shared-node decoy Fiber payment failed".to_string()),
+            last_error_code: None,
+            try_limit: 1,
+            status: PaymentStatus::Failed,
+            created_at: now_secs * 1000,
+            last_updated_at: now_secs * 1000,
+            cached_attempts: vec![],
+        };
+        cch_actor.send_message(CchMessage::StoreChangeEvent(
+            StoreChange::PutPaymentSession {
+                payment_hash,
+                payment_session: failed_fiber_session,
+                payment_preimage: None,
+            },
+        ))?;
+        for _ in 0..10 {
+            tick_rt(&rt, Duration::from_millis(20));
+            self.step()?;
+        }
+
+        let after_order = cch_store
+            .get_cch_order(&payment_hash)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        ensure!(
+            after_order.status != CchOrderStatus::Failed,
+            "CCH-02: Fiber PaymentChanged(Failed) wrongly transitioned SendBTC order to Failed!"
+        );
+        let fiber_invoice_status = self.runtime.store(0)?.get_invoice_status(&payment_hash);
+        ensure!(
+            fiber_invoice_status != Some(CkbInvoiceStatus::Cancelled),
+            "CCH-02: Fiber PaymentChanged(Failed) wrongly cancelled active SendBTC hold invoice!"
+        );
+
+        token.cancel();
+        cch_actor.stop(None);
+        for _ in 0..5 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+        drop(cch_handle);
+        self.runtime.note(format_args!(
+            "CCH-02 verified: Fiber PaymentChanged(Failed) ignored for SendBTC order payment={payment_hash} status={:?}",
+            after_order.status
+        ));
+        Ok(())
+    }
+
+    /// CCH-03 regression:
+    /// 1. 100 unpaid `Pending` orders must NOT starve subsequent valid orders for 36 hours (stale
+    ///    unpaid reservations are evicted after the short unpaid reservation TTL).
+    /// 2. `CchMessage::ReceiveBTC` must NOT block `CchActor::handle` inline while awaiting
+    ///    external network I/O (concurrent `GetCchOrder` must respond immediately).
+    pub(super) fn cch_tracker_starvation_and_receive_nonblocking(&mut self) -> Result<()> {
+        let udt_script = fnn::ckb::contracts::get_script_by_contract(
+            fnn::ckb::contracts::Contract::SimpleUDT,
+            &[31u8; 32],
+        );
+        let _udt_ch = self.open_udt_channel(0, 1, 100_000, 0, udt_script.clone())?;
+        self.step()?;
+
+        let node0_actor = self.runtime.actor(0)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()?;
+        let root = tempfile::tempdir()?;
+        let cch_dir = root.path().join("cch_tracker_starvation");
+        let _cch_disk = SimulatedDisk::new(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let cch_store =
+            open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|e| anyhow::anyhow!(e))?;
+
+        let wrapped_btc_json: ckb_jsonrpc_types::Script = udt_script.clone().into();
+        let sim_lnd = Arc::new(SimLndBackend::new(Currency::Fibd));
+        let cch_config = CchConfig {
+            wrapped_btc_type_script: Some(serde_json::to_string(&wrapped_btc_json)?),
+            order_expiry_delta_seconds: 36 * 3600,
+            ckb_final_tlc_expiry_delta_seconds: 60 * 3600,
+            btc_final_tlc_expiry_delta_blocks: 360,
+            min_outgoing_invoice_expiry_delta_seconds: 6 * 3600,
+            ..Default::default()
+        };
+
+        let token = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let node0_keypair = fnn::fiber::KeyPair::try_from([1u8; 32].as_slice())
+            .map_err(|e| anyhow::anyhow!("node0 keypair: {e}"))?;
+
+        let (cch_actor, cch_handle) = rt.block_on(async {
+            Actor::spawn(
+                None,
+                CchActor::<Store>::with_simulated_lnd(sim_lnd.clone()),
+                CchArgs {
+                    config: cch_config,
+                    tracker: tracker.clone(),
+                    token: token.clone(),
+                    network_actor: Some(node0_actor),
+                    node_keypair: Some(node0_keypair),
+                    store: cch_store.clone(),
+                    currency: Currency::Fibd,
+                },
+            )
+            .await
+        })?;
+        for _ in 0..5 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+
+        // Part 1: Flood 100 unpaid SendBTC orders at t=0.
+        let now_secs = fnn::now_timestamp_as_millis_u64() / 1_000;
+        let mut first_hash = Hash256::default();
+        for idx in 0u16..100 {
+            let mut preimage_bytes = [0xD3; 32];
+            preimage_bytes[0] = (idx & 0xff) as u8;
+            preimage_bytes[1] = (idx >> 8) as u8;
+            let preimage = Hash256::from(preimage_bytes);
+            let payment_hash: Hash256 = HashAlgorithm::Sha256.hash(preimage).into();
+            if idx == 0 {
+                first_hash = payment_hash;
+            }
+            let btc_pay_req = build_simulated_bolt11_invoice(
+                Currency::Fibd,
+                payment_hash,
+                10_000_000,
+                24,
+                72 * 3600,
+                now_secs,
+            );
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            cch_actor.send_message(CchMessage::SendBTC(
+                SendBTC {
+                    btc_pay_req,
+                    currency: Currency::Fibd,
+                },
+                tx.into(),
+            ))?;
+            let order = self.until("CCH-03: unpaid SendBTC flood order created", |_| {
+                tick_rt(&rt, Duration::from_millis(10));
+                match rx.try_recv() {
+                    Ok(res) => Ok(Some(
+                        res.map_err(|e| anyhow::anyhow!("SendBTC #{idx}: {e}"))?,
+                    )),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                    Err(e) => Err(anyhow::anyhow!("SendBTC #{idx} reply channel closed: {e}")),
+                }
+            })?;
+            ensure!(order.status == CchOrderStatus::Pending);
+        }
+
+        // Advance virtual clock by 20 minutes (well past the unpaid reservation TTL,
+        // yet 35h40m before the 36h order expiry). A legitimate 101st order must succeed!
+        self.advance_clock_by(20 * 60 * 1_000);
+        let valid_preimage = Hash256::from([0xE1; 32]);
+        let valid_hash: Hash256 = HashAlgorithm::Sha256.hash(valid_preimage).into();
+        let valid_now = fnn::now_timestamp_as_millis_u64() / 1_000;
+        let valid_btc_pay_req = build_simulated_bolt11_invoice(
+            Currency::Fibd,
+            valid_hash,
+            10_000_000,
+            24,
+            72 * 3600,
+            valid_now,
+        );
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        cch_actor.send_message(CchMessage::SendBTC(
+            SendBTC {
+                btc_pay_req: valid_btc_pay_req,
+                currency: Currency::Fibd,
+            },
+            tx.into(),
+        ))?;
+        let valid_order = self.until("CCH-03: 101st valid SendBTC order admitted", |_| {
+            tick_rt(&rt, Duration::from_millis(10));
+            match rx.try_recv() {
+                Ok(res) => Ok(Some(res.map_err(|e| {
+                    anyhow::anyhow!("CCH-03: 101st valid SendBTC starved by unpaid orders: {e}")
+                })?)),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                Err(e) => Err(anyhow::anyhow!("SendBTC #101 reply channel closed: {e}")),
+            }
+        })?;
+        ensure!(valid_order.status == CchOrderStatus::Pending);
+
+        // Part 2: Stall ReceiveBTC's LND add_hold_invoice behind a Notify gate and verify
+        // CchActor::handle does NOT block inline (GetCchOrder must reply immediately!).
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        sim_lnd.set_add_hold_invoice_gate(Some(gate.clone()), Some(entered.clone()));
+
+        let recv_preimage = Hash256::from([0xE2; 32]);
+        let payee_key = Privkey::from([2u8; 32]);
+        let fiber_invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(10_000))
+            .udt_type_script(udt_script)
+            .payment_preimage(recv_preimage)
+            .hash_algorithm(HashAlgorithm::Sha256)
+            .payment_secret(Hash256::from([0xE3; 32]))
+            .expiry_time(Duration::from_secs(72 * 3600))
+            .final_expiry_delta(6 * 3600 * 1000)
+            .payee_pub_key(payee_key.pubkey().into())
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+        self.runtime
+            .store(1)?
+            .insert_invoice(fiber_invoice.clone(), Some(recv_preimage))?;
+
+        let (recv_tx, mut recv_rx) = tokio::sync::oneshot::channel();
+        cch_actor.send_message(CchMessage::ReceiveBTC(
+            ReceiveBTC {
+                fiber_pay_req: fiber_invoice.to_string(),
+            },
+            recv_tx.into(),
+        ))?;
+
+        // Drive simulation until ReceiveBTC reaches the paused add_hold_invoice call.
+        for _ in 0..10 {
+            tick_rt(&rt, Duration::from_millis(20));
+            self.step()?;
+        }
+        ensure!(
+            recv_rx.try_recv().is_err(),
+            "ReceiveBTC should still be paused on add_hold_invoice gate"
+        );
+
+        // Send GetCchOrder while ReceiveBTC is paused on I/O: CchActor mailbox must answer!
+        let (get_tx, mut get_rx) = tokio::sync::oneshot::channel();
+        cch_actor.send_message(CchMessage::GetCchOrder(first_hash, get_tx.into()))?;
+        let mut got_order = None;
+        for _ in 0..15 {
+            tick_rt(&rt, Duration::from_millis(10));
+            if let Ok(res) = get_rx.try_recv() {
+                got_order = Some(res.map_err(|e| anyhow::anyhow!("GetCchOrder: {e}"))?);
+                break;
+            }
+        }
+        ensure!(
+            got_order.is_some(),
+            "CCH-03: CchActor::handle blocked inline on ReceiveBTC I/O; GetCchOrder stalled!"
+        );
+
+        // Release the gate and confirm ReceiveBTC completes cleanly.
+        sim_lnd.set_add_hold_invoice_gate(None, None);
+        gate.notify_waiters();
+        let recv_order = self.until("CCH-03: ReceiveBTC completes after gate release", |_| {
+            tick_rt(&rt, Duration::from_millis(20));
+            match recv_rx.try_recv() {
+                Ok(res) => Ok(Some(res.map_err(|e| anyhow::anyhow!("ReceiveBTC: {e}"))?)),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                Err(e) => Err(anyhow::anyhow!("ReceiveBTC reply channel closed: {e}")),
+            }
+        })?;
+        ensure!(recv_order.status == CchOrderStatus::Pending);
+
+        token.cancel();
+        cch_actor.stop(None);
+        for _ in 0..5 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+        drop(cch_handle);
+        self.runtime.note(
+            "CCH-03 verified: 100 unpaid orders evicted after TTL and ReceiveBTC does not block CchActor::handle",
+        );
+        Ok(())
+    }
+
+    /// Seeded Swarm chaos probe exercising CCH-02 (cross-backend `PaymentChanged` source isolation)
+    /// and CCH-03 (eviction of stale unpaid tracker reservations so 100 unpaid orders cannot starve
+    /// legitimate swaps for 36h).
+    pub(super) fn run_seeded_cch_chaos_probe(&mut self, seed: u64) -> Result<()> {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x4343_4832_4343_4833);
+
+        // CCH-02 & CCH-03 chaos probe on live node 0.
+        let node0_actor = self.runtime.actor(0)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()?;
+        let root = tempfile::tempdir()?;
+        let cch_dir = root.path().join("cch_chaos_probe");
+        let _cch_disk = SimulatedDisk::new(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let cch_store =
+            open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|e| anyhow::anyhow!(e))?;
+
+        let udt_script = fnn::ckb::contracts::get_script_by_contract(
+            fnn::ckb::contracts::Contract::SimpleUDT,
+            &[31u8; 32],
+        );
+        let wrapped_btc_json: ckb_jsonrpc_types::Script = udt_script.into();
+        let sim_lnd = Arc::new(SimLndBackend::new(Currency::Fibd));
+        let cch_config = CchConfig {
+            wrapped_btc_type_script: Some(serde_json::to_string(&wrapped_btc_json)?),
+            order_expiry_delta_seconds: 36 * 3600,
+            ckb_final_tlc_expiry_delta_seconds: 60 * 3600,
+            min_outgoing_invoice_expiry_delta_seconds: 6 * 3600,
+            ..Default::default()
+        };
+        let token = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let node0_keypair = fnn::fiber::KeyPair::try_from([1u8; 32].as_slice())
+            .map_err(|e| anyhow::anyhow!("node0 keypair: {e}"))?;
+
+        let (cch_actor, cch_handle) = rt.block_on(async {
+            Actor::spawn(
+                None,
+                CchActor::<Store>::with_simulated_lnd(sim_lnd.clone()),
+                CchArgs {
+                    config: cch_config,
+                    tracker: tracker.clone(),
+                    token: token.clone(),
+                    network_actor: Some(node0_actor),
+                    node_keypair: Some(node0_keypair),
+                    store: cch_store.clone(),
+                    currency: Currency::Fibd,
+                },
+            )
+            .await
+        })?;
+        for _ in 0..5 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+
+        // CCH-02: Create a SendBTC order, accept incoming Fiber hold invoice, then inject a
+        // conflicting Fiber PaymentSession(Failed) with the same payment_hash.
+        let mut active_preimage = [0u8; 32];
+        rng.fill(&mut active_preimage);
+        let active_hash: Hash256 = HashAlgorithm::Sha256
+            .hash(Hash256::from(active_preimage))
+            .into();
+        let now_secs = fnn::now_timestamp_as_millis_u64() / 1_000;
+        let btc_pay_req = build_simulated_bolt11_invoice(
+            Currency::Fibd,
+            active_hash,
+            10_000_000,
+            24,
+            72 * 3600,
+            now_secs,
+        );
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        cch_actor.send_message(CchMessage::SendBTC(
+            SendBTC {
+                btc_pay_req,
+                currency: Currency::Fibd,
+            },
+            tx.into(),
+        ))?;
+        let active_order = self.until("chaos CCH-02: SendBTC created", |_| {
+            tick_rt(&rt, Duration::from_millis(10));
+            match rx.try_recv() {
+                Ok(res) => Ok(Some(res.map_err(|e| anyhow::anyhow!("SendBTC: {e}"))?)),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                Err(e) => Err(anyhow::anyhow!("SendBTC channel closed: {e}")),
+            }
+        })?;
+        ensure!(active_order.status == CchOrderStatus::Pending);
+
+        cch_actor.send_message(CchMessage::TrackingEvent(
+            CchTrackingEvent::InvoiceChanged {
+                payment_hash: active_hash,
+                source: InvoiceSource::Fiber,
+                status: CkbInvoiceStatus::Received,
+                failure_reason: None,
+            },
+        ))?;
+        self.until("chaos CCH-02: LND send_payment_v2 dispatched", |_| {
+            tick_rt(&rt, Duration::from_millis(10));
+            Ok((!sim_lnd.sent_payments().is_empty()).then_some(()))
+        })?;
+
+        let bogus_session = fnn::fiber_types::PaymentSession {
+            request: fnn::fiber_types::SendPaymentData {
+                target_pubkey: Privkey::from([8u8; 32]).pubkey(),
+                amount: 10_000,
+                payment_hash: active_hash,
+                invoice: None,
+                final_tlc_expiry_delta: 6 * 3600 * 1000,
+                tlc_expiry_limit: 24 * 3600 * 1000,
+                timeout: None,
+                max_fee_amount: None,
+                max_parts: None,
+                keysend: false,
+                udt_type_script: None,
+                preimage: None,
+                custom_records: None,
+                allow_self_payment: false,
+                hop_hints: vec![],
+                router: vec![],
+                allow_mpp: false,
+                dry_run: false,
+                trampoline_hops: None,
+                trampoline_context: None,
+                upstream_tlc_key: None,
+            },
+            last_error: Some("chaos cross-backend Fiber failure".to_string()),
+            last_error_code: None,
+            try_limit: 1,
+            status: PaymentStatus::Failed,
+            created_at: now_secs * 1000,
+            last_updated_at: now_secs * 1000,
+            cached_attempts: vec![],
+        };
+        cch_actor.send_message(CchMessage::StoreChangeEvent(
+            StoreChange::PutPaymentSession {
+                payment_hash: active_hash,
+                payment_session: bogus_session,
+                payment_preimage: None,
+            },
+        ))?;
+        for _ in 0..6 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+        let checked_order = cch_store
+            .get_cch_order(&active_hash)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        ensure!(
+            checked_order.status != CchOrderStatus::Failed,
+            "chaos CCH-02: Fiber PaymentChanged(Failed) wrongly failed SendBTC order"
+        );
+
+        // CCH-03: Fill the remaining 99 tracker slots with unpaid SendBTC orders, advance
+        // virtual clock past the 15-minute unpaid TTL, and verify a 101st valid order succeeds.
+        for idx in 0u16..99 {
+            let mut preimage = [0u8; 32];
+            rng.fill(&mut preimage);
+            let hash: Hash256 = HashAlgorithm::Sha256.hash(Hash256::from(preimage)).into();
+            let pay_req = build_simulated_bolt11_invoice(
+                Currency::Fibd,
+                hash,
+                10_000_000,
+                24,
+                72 * 3600,
+                now_secs,
+            );
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            cch_actor.send_message(CchMessage::SendBTC(
+                SendBTC {
+                    btc_pay_req: pay_req,
+                    currency: Currency::Fibd,
+                },
+                tx.into(),
+            ))?;
+            self.until("chaos CCH-03: unpaid flood SendBTC created", |_| {
+                tick_rt(&rt, Duration::from_millis(5));
+                match rx.try_recv() {
+                    Ok(res) => Ok(Some(
+                        res.map_err(|e| anyhow::anyhow!("SendBTC #{idx}: {e}"))?,
+                    )),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                    Err(e) => Err(anyhow::anyhow!("SendBTC #{idx} closed: {e}")),
+                }
+            })?;
+        }
+
+        let extra_mins: u64 = rng.random_range(16..=25);
+        self.advance_clock_by(extra_mins * 60 * 1_000);
+        let mut valid_preimage = [0u8; 32];
+        rng.fill(&mut valid_preimage);
+        let valid_hash: Hash256 = HashAlgorithm::Sha256
+            .hash(Hash256::from(valid_preimage))
+            .into();
+        let valid_now = fnn::now_timestamp_as_millis_u64() / 1_000;
+        let valid_pay_req = build_simulated_bolt11_invoice(
+            Currency::Fibd,
+            valid_hash,
+            10_000_000,
+            24,
+            72 * 3600,
+            valid_now,
+        );
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        cch_actor.send_message(CchMessage::SendBTC(
+            SendBTC {
+                btc_pay_req: valid_pay_req,
+                currency: Currency::Fibd,
+            },
+            tx.into(),
+        ))?;
+        let admitted = self.until("chaos CCH-03: 101st valid SendBTC admitted", |_| {
+            tick_rt(&rt, Duration::from_millis(10));
+            match rx.try_recv() {
+                Ok(res) => Ok(Some(res.map_err(|e| {
+                    anyhow::anyhow!("chaos CCH-03: 101st valid SendBTC starved: {e}")
+                })?)),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                Err(e) => Err(anyhow::anyhow!("SendBTC #101 closed: {e}")),
+            }
+        })?;
+        ensure!(admitted.status == CchOrderStatus::Pending);
+
+        token.cancel();
+        cch_actor.stop(None);
+        for _ in 0..5 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+        drop(cch_handle);
+        self.coverage.hit("chaos_cch_source_and_tracker_eviction");
         Ok(())
     }
 }

@@ -415,6 +415,10 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "watchtower-terminal-sweep-pending-htlc" => Scenario::WatchtowerTerminalSweepPendingHtlc,
         "watchtower-combined-terminal-witness" => Scenario::WatchtowerCombinedTerminalWitness,
         "cch-zero-cltv-limit" => Scenario::CchZeroCltvLimit,
+        "cch-payment-source-isolation" => Scenario::CchPaymentSourceIsolation,
+        "cch-tracker-starvation-and-receive-nonblocking" => {
+            Scenario::CchTrackerStarvationAndReceiveNonblocking
+        }
         "hardening-split-write-hold-crash" => {
             Scenario::HardeningProbe(HardeningProbe::SplitWriteHoldCrash)
         }

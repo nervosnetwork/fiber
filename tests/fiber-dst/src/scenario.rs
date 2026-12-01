@@ -227,6 +227,12 @@ pub enum Scenario {
     /// CCH-01: Outgoing LND payment with 1..=599s remaining expiry must be rejected instead of
     /// truncating cltv_limit to 0 (unbounded CLTV in LND).
     CchZeroCltvLimit,
+    /// CCH-02: Fiber `PaymentChanged(Failed)` for the same `payment_hash` must not cancel an
+    /// active `SendBTC` hold invoice whose outgoing backend is Lightning.
+    CchPaymentSourceIsolation,
+    /// CCH-03: 100 unpaid orders must not starve subsequent valid orders for 36h, and
+    /// `CchMessage::ReceiveBTC` must not block `CchActor::handle` inline on I/O.
+    CchTrackerStarvationAndReceiveNonblocking,
 }
 
 /// Exercise real Fiber actors and return the logical trace for cross-process replay.
@@ -535,6 +541,10 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         driver.watchtower_combined_terminal_witness()
                     }
                     Scenario::CchZeroCltvLimit => driver.cch_zero_cltv_limit(),
+                    Scenario::CchPaymentSourceIsolation => driver.cch_payment_source_isolation(),
+                    Scenario::CchTrackerStarvationAndReceiveNonblocking => {
+                        driver.cch_tracker_starvation_and_receive_nonblocking()
+                    }
                     Scenario::CrashBeforeAck | Scenario::TwoNodeFaults => {
                         let channel = driver.open_channel()?;
                         match scenario {
