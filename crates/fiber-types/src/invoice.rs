@@ -954,13 +954,18 @@ impl CkbInvoice {
         }
         let (currency, amount) = parse_hrp(&hrp)?;
         let is_signed = data[0].to_u8() == 1;
+        if is_signed && data.len() <= SIGNATURE_U5_SIZE {
+            return Err(InvoiceError::TooShortDataPart);
+        }
         let data_end = if is_signed {
             data.len() - SIGNATURE_U5_SIZE
         } else {
             data.len()
         };
-        let data_part =
-            Vec::<u8>::from_base32(&data[1..data_end]).map_err(InvoiceError::Bech32Error)?;
+        let data_slice = data
+            .get(1..data_end)
+            .ok_or(InvoiceError::TooShortDataPart)?;
+        let data_part = Vec::<u8>::from_base32(data_slice).map_err(InvoiceError::Bech32Error)?;
         let data_part = ar_decompress_with_limit(&data_part, MAX_INVOICE_DATA_LENGTH)?;
         let invoice_data = gen_invoice::RawInvoiceData::from_slice(&data_part)
             .map_err(|err| InvoiceError::MoleculeError(VerificationError(err)))?;
