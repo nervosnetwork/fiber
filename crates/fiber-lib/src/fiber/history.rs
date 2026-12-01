@@ -681,6 +681,10 @@ where
         let fail_amount = fail_amount.min(capacity);
         let success_amount = success_amount.min(capacity);
 
+        if fail_amount == 0 {
+            return 0.0;
+        }
+
         if fail_amount == success_amount {
             // if the graph has latest information
             // we don't continue to calculate the probability

@@ -1888,6 +1888,7 @@ where
             channels_funding_lock_script_cache: Default::default(),
             outpoint_channel_map: Default::default(),
             to_be_accepted_channels: ToBeAcceptedChannels::new_with_config(config),
+            orphaned_inbound_offers: Default::default(),
             pending_channels: Default::default(),
             chain_actor: self.chain_actor.clone(),
             chain_client: self.chain_client.clone(),
@@ -5332,8 +5333,12 @@ where
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc_id);
             return;
         };
-        // Never time out an upstream TLC that belongs to an active downstream forward (#1).
-        if tlc.forwarding_tlc.is_some() {
+        // Never time out an upstream TLC that belongs to an active or queued downstream forward (#1).
+        if tlc.forwarding_tlc.is_some()
+            || channel_actor_state
+                .as_ref()
+                .is_some_and(|st| st.is_waiting_forward_result_for_received_tlc(tlc.tlc_id))
+        {
             self.store
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc_id);
             return;
@@ -7539,6 +7544,9 @@ pub struct FiberActorState<S, C> {
     // Channels in this hashmap are pending for acceptance. The user needs to
     // issue an AcceptChannelCommand with the amount of funding to accept the channel.
     to_be_accepted_channels: ToBeAcceptedChannels,
+    // Durable inbound WaitingForPeer opening records left orphaned across restart (id -> created_at),
+    // tracked in memory so pruning them stays O(pending) rather than rescanning all open records.
+    orphaned_inbound_offers: HashMap<Hash256, u64>,
     // Channels in this hashmap are pending for funding transaction confirmation.
     pending_channels: HashMap<OutPoint, Hash256>,
     // Used to broadcast and query network info.
@@ -8008,6 +8016,7 @@ where
         for channel_id in failed_channels {
             self.fiber.store.delete_channel_open_record(&channel_id);
             self.fiber.to_be_accepted_channels.remove(&channel_id);
+            self.fiber.orphaned_inbound_offers.remove(&channel_id);
         }
         let peer_id = PeerId::from_public_key(&super::types::pubkey_to_tentacle(pubkey));
         if self.public.requested_disconnect_peers.contains(&pubkey) {
@@ -9792,16 +9801,18 @@ where
                         NetworkServiceEvent::ChannelFundingAborted(record.channel_id),
                     ))
                     .expect(ASSUME_NETWORK_MYSELF_ALIVE);
-            } else if record.is_acceptor
-                && record.status == ChannelOpeningStatus::WaitingForPeer
-                && now_ms.saturating_sub(record.created_at) >= offer_ttl_ms
-            {
-                self.store.delete_channel_open_record(&record.channel_id);
-                self.network
-                    .send_message(FiberActorMessage::new_notification(
-                        NetworkServiceEvent::PendingChannelOfferExpired(record.channel_id),
-                    ))
-                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            } else if record.is_acceptor && record.status == ChannelOpeningStatus::WaitingForPeer {
+                if now_ms.saturating_sub(record.created_at) >= offer_ttl_ms {
+                    self.store.delete_channel_open_record(&record.channel_id);
+                    self.network
+                        .send_message(FiberActorMessage::new_notification(
+                            NetworkServiceEvent::PendingChannelOfferExpired(record.channel_id),
+                        ))
+                        .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+                } else {
+                    self.orphaned_inbound_offers
+                        .insert(record.channel_id, record.created_at);
+                }
             }
         }
         payment_hashes
@@ -9844,10 +9855,11 @@ where
                 let TLCId::Received(tlc_id) = tlc.tlc_id else {
                     continue;
                 };
-                // Fast path (pure in-memory): skip ordinary forwards and already-indexed hold rows
-                // before touching the store.
+                // Fast path (pure in-memory): skip active/queued forwards and already-indexed
+                // hold rows before touching the store.
                 if tlc.forwarding_tlc.is_some()
                     || forwarded_upstream.contains(&(channel_id, tlc_id))
+                    || channel.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
                 {
                     continue;
                 }
@@ -9895,6 +9907,8 @@ where
                     continue;
                 }
                 // #5: Restore the original hold deadline (exact invoice/tlc bound for manual holds).
+                // For known-preimage MPP shards, always use this node's own fresh hold window
+                // (`default_expire_at`) instead of copying an earlier shard's deadline.
                 let has_preimage = self.store.get_preimage(&tlc.payment_hash).is_some();
                 let hold_expire_at = if !has_preimage {
                     match invoice.expiry_time() {
@@ -9908,9 +9922,7 @@ where
                         None => tlc.expiry,
                     }
                 } else {
-                    existing_rows
-                        .and_then(|rows| rows.iter().map(|row| row.hold_expire_at).max())
-                        .unwrap_or(default_expire_at)
+                    default_expire_at
                 };
                 self.store.insert_payment_hold_tlc(
                     tlc.payment_hash,
@@ -9958,25 +9970,29 @@ where
                 ))
                 .expect(ASSUME_NETWORK_MYSELF_ALIVE);
         }
-        // Also prune durable inbound offers orphaned across restart (#10).
+        // Also prune durable inbound offers orphaned across restart (#10) in O(pending).
         let offer_ttl_ms = self.to_be_accepted_channels.ttl_ms;
-        for record in self.store.get_channel_open_records() {
+        let orphaned_expired: Vec<Hash256> = self
+            .orphaned_inbound_offers
+            .iter()
+            .filter_map(|(&channel_id, &created_at)| {
+                (now_ms.saturating_sub(created_at) >= offer_ttl_ms).then_some(channel_id)
+            })
+            .collect();
+        for channel_id in orphaned_expired {
+            self.orphaned_inbound_offers.remove(&channel_id);
+            let Some(record) = self.store.get_channel_open_record(&channel_id) else {
+                continue;
+            };
             if record.is_acceptor
                 && record.status == ChannelOpeningStatus::WaitingForPeer
-                && !self
-                    .to_be_accepted_channels
-                    .map
-                    .contains_key(&record.channel_id)
-                && self
-                    .store
-                    .get_channel_actor_state(&record.channel_id)
-                    .is_none()
-                && now_ms.saturating_sub(record.created_at) >= offer_ttl_ms
+                && !self.to_be_accepted_channels.map.contains_key(&channel_id)
+                && self.store.get_channel_actor_state(&channel_id).is_none()
             {
-                self.store.delete_channel_open_record(&record.channel_id);
+                self.store.delete_channel_open_record(&channel_id);
                 self.network
                     .send_message(FiberActorMessage::new_notification(
-                        NetworkServiceEvent::PendingChannelOfferExpired(record.channel_id),
+                        NetworkServiceEvent::PendingChannelOfferExpired(channel_id),
                     ))
                     .expect(ASSUME_NETWORK_MYSELF_ALIVE);
             }
@@ -10190,6 +10206,7 @@ where
         }
 
         self.to_be_accepted_channels.remove(&channel_id);
+        self.orphaned_inbound_offers.remove(&channel_id);
         if let Some((outpoint, _)) = self
             .outpoint_channel_map
             .iter()
