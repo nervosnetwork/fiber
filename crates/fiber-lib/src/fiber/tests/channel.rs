@@ -15,7 +15,9 @@ use crate::fiber::config::{
     MAX_PAYMENT_TLC_EXPIRY_LIMIT, MILLI_SECONDS_PER_EPOCH, MIN_TLC_EXPIRY_DELTA,
 };
 
-use crate::fiber::fee::{check_open_channel_parameters, MAX_FUNDING_FEE_RATE};
+use crate::fiber::fee::{
+    check_open_channel_parameters, MAX_COMMITMENT_FEE_RATE, MAX_FUNDING_FEE_RATE,
+};
 use crate::fiber::graph::ChannelInfo;
 use crate::fiber::network::{
     DebugEvent, FiberMessageWithTarget, OpenChannelWithExternalFundingCommand, PeerConnectSource,
@@ -14221,6 +14223,7 @@ fn check_accept_channel_parameters_rejects_total_reserved_overflow() {
             DEFAULT_COMMITMENT_FEE_RATE,
             &None,
             &Script::default(),
+            &Script::default(),
             MAX_TLC_NUMBER_IN_FLIGHT,
             MAX_TLC_NUMBER_IN_FLIGHT,
         ),
@@ -14240,6 +14243,7 @@ fn check_accept_channel_parameters_rejects_commitment_fee_overflow() {
             u64::MAX,
             &udt_type_script,
             &Script::default(),
+            &Script::default(),
             MAX_TLC_NUMBER_IN_FLIGHT,
             MAX_TLC_NUMBER_IN_FLIGHT,
         ),
@@ -14258,10 +14262,36 @@ fn check_accept_channel_parameters_rejects_non_udt_total_capacity_overflow() {
             DEFAULT_COMMITMENT_FEE_RATE,
             &None,
             &Script::default(),
+            &Script::default(),
             MAX_TLC_NUMBER_IN_FLIGHT,
             MAX_TLC_NUMBER_IN_FLIGHT,
         ),
         "The total funding amount",
+    );
+}
+
+#[test]
+fn check_accept_channel_parameters_rejects_insufficient_local_reserved_fee() {
+    let local_occupied = crate::fiber::channel::occupied_capacity(&Script::default(), &None)
+        .expect("occupied capacity")
+        .as_u64();
+    let remote_reserved = local_occupied + 100_000_000;
+    // Local reserved fee is 10 shannons, which is less than 2 * commitment_fee at
+    // DEFAULT_COMMITMENT_FEE_RATE even though remote_reserved is ample.
+    expect_invalid_parameter(
+        ChannelActorState::check_accept_channel_parameters_for_values(
+            0,
+            0,
+            local_occupied + 10,
+            remote_reserved,
+            DEFAULT_COMMITMENT_FEE_RATE,
+            &None,
+            &Script::default(),
+            &Script::default(),
+            MAX_TLC_NUMBER_IN_FLIGHT,
+            MAX_TLC_NUMBER_IN_FLIGHT,
+        ),
+        "Commitment fee",
     );
 }
 
@@ -14336,6 +14366,39 @@ fn check_open_channel_parameters_accepts_max_funding_fee_rate() {
         MAX_TLC_NUMBER_IN_FLIGHT,
     )
     .expect("the maximum allowed funding fee rate must still be accepted");
+}
+
+#[test]
+fn check_open_channel_parameters_rejects_excessive_commitment_fee_rate() {
+    let err = check_open_channel_parameters(
+        &None,
+        &Script::default(),
+        100_000_000_000,
+        DEFAULT_FEE_RATE,
+        MAX_COMMITMENT_FEE_RATE + 1,
+        EpochNumberWithFraction::new(MIN_COMMITMENT_DELAY_EPOCHS, 0, 1).full_value(),
+        MAX_TLC_NUMBER_IN_FLIGHT,
+    )
+    .expect_err("a peer-supplied commitment fee rate above the local maximum must be rejected");
+
+    assert!(
+        err.to_string().contains("Commitment fee rate"),
+        "expected commitment fee rate rejection, got {err}"
+    );
+}
+
+#[test]
+fn check_open_channel_parameters_accepts_max_commitment_fee_rate() {
+    check_open_channel_parameters(
+        &None,
+        &Script::default(),
+        100_000_000_000,
+        DEFAULT_FEE_RATE,
+        MAX_COMMITMENT_FEE_RATE,
+        EpochNumberWithFraction::new(MIN_COMMITMENT_DELAY_EPOCHS, 0, 1).full_value(),
+        MAX_TLC_NUMBER_IN_FLIGHT,
+    )
+    .expect("the maximum allowed commitment fee rate must still be accepted");
 }
 
 /// UDT collaborative funding: peer-supplied funding cell CKB capacity must match negotiated totals.
