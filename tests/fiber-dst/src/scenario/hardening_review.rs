@@ -307,6 +307,29 @@ impl Driver {
             self.step()?;
         }
 
+        // Also simulate the Review #1 crash window: `removed_reason = RemoveTlcFulfill(preimage)`
+        // was already persisted on force-closed upstream `ch01` before `PreimageCreated` reached
+        // external watchtower W-B (which is currently crashed). On restart, Node 1 MUST still
+        // keep retrying the preimage relay until on-chain settlement completes or W-B receives it.
+        if let Some(mut ch01_st) = self.runtime.store(1)?.get_channel_actor_state(&ch01) {
+            if let Some(tlc_id) = ch01_st
+                .tlc_state
+                .received_tlcs
+                .tlcs
+                .iter()
+                .find(|t| t.payment_hash == payment_hash)
+                .map(|t| t.tlc_id)
+            {
+                ch01_st.tlc_state.set_received_tlc_removed(
+                    tlc_id.into(),
+                    RemoveTlcReason::RemoveTlcFulfill(fnn::fiber_types::RemoveTlcFulfill {
+                        payment_preimage: preimage,
+                    }),
+                );
+                self.runtime.store(1)?.insert_channel_actor_state(ch01_st);
+            }
+        }
+
         // Crash Node 1 BEFORE restarting W-B so any in-memory watchtower forward queue entry
         // that was undelivered while W-B was down is lost across Node 1's restart.
         let crash1 = Fault::Crash(1).inject(&mut self.runtime)?;
@@ -658,11 +681,14 @@ impl Driver {
                 .then_some(()))
         })?;
         if outcome == PaymentStatus::Success {
-            ensure!(
-                self.runtime.store(1)?.get_invoice_status(&payment_hash)
-                    == Some(CkbInvoiceStatus::Paid),
-                "successful recovered MPP payment did not mark its invoice Paid"
-            );
+            self.until(
+                "successful recovered MPP payment marks its invoice Paid",
+                |s| {
+                    Ok((s.runtime.store(1)?.get_invoice_status(&payment_hash)
+                        == Some(CkbInvoiceStatus::Paid))
+                    .then_some(()))
+                },
+            )?;
         }
         self.runtime.note(format_args!(
             "Probe MppSplitWriteHoldRecovery passed outcome={outcome:?}"
@@ -1434,6 +1460,84 @@ impl Driver {
             remaining_holds.is_empty(),
             "BUG REPRODUCED (Review #7): orphan payment_hold_tlc rows remained after restart under Received invoice without preimage: {remaining_holds:?}"
         );
+
+        // Part 2 (Review #6): A `Committed + ADD` received TLC that already has a queued
+        // `RemoveTlcFail` in `retryable_tlc_operations` (and whose hold row was removed) must NOT
+        // have its hold row rebuilt on restart.
+        let qfail_hash = Hash256::from([0x66u8; 32]);
+        let qfail_invoice = self.create_public_hold_invoice(1, 50_000, qfail_hash)?;
+        let _ = self.pay(
+            0,
+            SendPaymentCommand {
+                invoice: Some(qfail_invoice),
+                ..Default::default()
+            },
+        )?;
+        self.until("Node 1 commits second manual hold TLC", |s| {
+            Ok(s.runtime
+                .channel(1, &ch)
+                .is_some_and(|st| {
+                    st.tlc_state.received_tlcs.tlcs.iter().any(|t| {
+                        t.payment_hash == qfail_hash && t.applied_flags.contains(AppliedFlags::ADD)
+                    })
+                })
+                .then_some(()))
+        })?;
+        // Queue `RemoveTlcFail` in `retryable_tlc_operations` and remove the hold row
+        // (simulating offline/waiting_ack fail queuing), then crash & restart Node 1 while
+        // peer 0 is down so the queued removal cannot flush immediately during startup.
+        let crash_peer0 = Fault::Crash(0).inject(&mut self.runtime)?;
+        {
+            let store1 = self.runtime.store(1)?;
+            let mut st = store1
+                .get_channel_actor_state(&ch)
+                .context("missing ch state on Node 1")?;
+            let (tlc_id, shared_secret) = st
+                .tlc_state
+                .received_tlcs
+                .tlcs
+                .iter()
+                .find(|t| t.payment_hash == qfail_hash)
+                .map(|t| (t.tlc_id, t.shared_secret))
+                .context("missing qfail TLC on Node 1")?;
+            st.retryable_tlc_operations.push_back(
+                fnn::fiber_types::RetryableTlcOperation::RemoveTlc(
+                    tlc_id,
+                    RemoveTlcReason::RemoveTlcFail(fnn::fiber_types::TlcErrPacket::new(
+                        fnn::fiber_types::TlcErr::new(
+                            fnn::fiber_types::TlcErrorCode::HoldTlcTimeout,
+                        ),
+                        &shared_secret,
+                    )),
+                ),
+            );
+            store1.insert_channel_actor_state(st);
+            if let fnn::fiber_types::TLCId::Received(raw_id) = tlc_id {
+                store1.remove_payment_hold_tlc(&qfail_hash, &ch, raw_id);
+            }
+        }
+        let crash_qfail = Fault::Crash(1).inject(&mut self.runtime)?;
+        for _ in 0..3 {
+            self.step()?;
+        }
+        crash_qfail.heal(&mut self.runtime);
+        self.until("Node 1 restarts with queued RemoveTlcFail", |s| {
+            Ok(s.runtime.node_available(1).then_some(()))
+        })?;
+        for _ in 0..10 {
+            self.step()?;
+        }
+        let rebuilt_qfail = self.runtime.store(1)?.get_payment_hold_tlcs(qfail_hash);
+        ensure!(
+            rebuilt_qfail.is_empty(),
+            "BUG REPRODUCED (Review #6): rebuild_missing_hold_tlc_rows recreated hold row for TLC with queued RemoveTlcFail: {rebuilt_qfail:?}"
+        );
+        crash_peer0.heal(&mut self.runtime);
+        self.until("Node 0 restarts and qfail payment finishes", |s| {
+            Ok((s.runtime.node_available(0)
+                && s.runtime.payment_status(0, qfail_hash) == Some(PaymentStatus::Failed))
+            .then_some(()))
+        })?;
         self.runtime
             .note("Probe OrphanHoldRowCleanedAfterRestart passed");
         Ok(())
@@ -1499,6 +1603,50 @@ impl Driver {
             },
         )?;
         for _ in 0..20 {
+            self.step()?;
+        }
+        ChannelCloseNotificationOracle::audit(&self.runtime)?;
+
+        // Part 2 (Review #11): Restart Node 0 (clearing in-memory `published_channel_closed`,
+        // equivalent to post-256 eviction) and deliver a late duplicate `ClosingTransactionConfirmed`
+        // for the already durably closed channel. It MUST NOT publish a second `ChannelClosed`!
+        let close_tx_hash = self
+            .runtime
+            .channel(0, &ch)
+            .and_then(|st| st.shutdown_transaction_hash.clone())
+            .context("missing persisted shutdown_transaction_hash on closed channel")?;
+        let crash0 = Fault::Crash(0).inject(&mut self.runtime)?;
+        for _ in 0..3 {
+            self.step()?;
+        }
+        crash0.heal(&mut self.runtime);
+        self.until("Node 0 restarts after cooperative close", |s| {
+            Ok(s.runtime.node_available(0).then_some(()))
+        })?;
+        let peer1 = self.runtime.peers[1];
+        {
+            let slots = self.runtime.nodes.borrow();
+            let net = &slots[0]
+                .node
+                .as_ref()
+                .context("Node 0 offline before late duplicate ClosingTransactionConfirmed")?
+                .actor;
+            net.send_message(fnn::fiber::NetworkActorMessage::Fiber(
+                fnn::fiber::FiberActorMessage::new_event(
+                    fnn::fiber::FiberActorEvent::ClosingTransactionConfirmed(
+                        peer1,
+                        ch,
+                        close_tx_hash.into(),
+                        false,
+                        true,
+                    ),
+                ),
+            ))
+            .map_err(|e| {
+                anyhow::anyhow!("inject late duplicate ClosingTransactionConfirmed: {e}")
+            })?;
+        }
+        for _ in 0..15 {
             self.step()?;
         }
         ChannelCloseNotificationOracle::audit(&self.runtime)?;
