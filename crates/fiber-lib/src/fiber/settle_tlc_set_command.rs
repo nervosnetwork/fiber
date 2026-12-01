@@ -576,6 +576,103 @@ where
     }
 }
 
+/// Reconcile a `Received` manual hold invoice (with no revealed preimage yet) after one of its
+/// received TLCs is removed due to timeout/failure (on-chain or off-chain), or before accepting
+/// `settle_invoice`.
+///
+/// `CkbInvoiceStatus` is strictly monotonic (`Open -> Received -> Expired | Cancelled | Paid`),
+/// so when remaining claimable received TLCs can no longer fulfill the invoice, the status
+/// advances to `Expired` rather than reverting to `Open`. Returns `true` if transitioned.
+pub fn expire_received_invoice_if_unfulfillable<S>(store: &S, payment_hash: Hash256) -> bool
+where
+    S: InvoiceStore + PreimageStore + ChannelActorStateStore,
+{
+    if store.get_invoice_status(&payment_hash) != Some(CkbInvoiceStatus::Received)
+        || store.get_preimage(&payment_hash).is_some()
+    {
+        return false;
+    }
+    let Some(invoice) = store.get_invoice(&payment_hash) else {
+        return false;
+    };
+    let required_amount = invoice.amount().unwrap_or(0);
+    let now = crate::now_timestamp_as_millis_u64();
+
+    let mut claimable_amount: u128 = 0;
+    let mut has_single_path_claimable = false;
+    let mut seen = HashSet::new();
+
+    for hold in store.get_payment_hold_tlcs(payment_hash) {
+        if let Some(ctx) = make_sttlement_context(hold.channel_id, hold.tlc_id, store) {
+            if seen.insert((ctx.channel_id, ctx.id)) {
+                claimable_amount = claimable_amount.saturating_add(ctx.amount);
+                if ctx.amount >= required_amount {
+                    has_single_path_claimable = true;
+                }
+            }
+        }
+    }
+
+    for channel_id in store.get_channel_ids_by_payment_hash(&payment_hash) {
+        let Some(state) = store.get_channel_actor_state(&channel_id) else {
+            continue;
+        };
+        if !is_closed_awaiting_onchain_settlement(&state) {
+            continue;
+        }
+        for tlc in &state.core.tlc_state.received_tlcs.tlcs {
+            if tlc.payment_hash != payment_hash
+                || tlc.forwarding_tlc.is_some()
+                || state.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
+                || is_tlc_failed_or_queued_fail(&state, tlc)
+                || !matches!(
+                    tlc.status,
+                    TlcStatus::Inbound(
+                        InboundTlcStatus::Committed | InboundTlcStatus::LocalRemoved
+                    )
+                )
+            {
+                continue;
+            }
+            let claimable = match resolve_onchain_tlc(
+                &channel_id,
+                store,
+                tlc.tlc_id,
+                tlc.payment_hash,
+                tlc.hash_algorithm,
+            ) {
+                OnChainTlcResolution::Fulfilled(_) => true,
+                OnChainTlcResolution::Unknown => tlc.expiry > now,
+                OnChainTlcResolution::SettledWithoutPreimage
+                | OnChainTlcResolution::SettledWithInvalidPreimage => false,
+            };
+            if claimable && seen.insert((channel_id, tlc.id())) {
+                claimable_amount = claimable_amount.saturating_add(tlc.amount);
+                if tlc.amount >= required_amount {
+                    has_single_path_claimable = true;
+                }
+            }
+        }
+    }
+
+    let still_fulfillable = if invoice.allow_mpp() {
+        !seen.is_empty() && claimable_amount >= required_amount
+    } else {
+        has_single_path_claimable
+    };
+    if still_fulfillable {
+        return false;
+    }
+
+    if let Err(err) = store.update_invoice_status(&payment_hash, CkbInvoiceStatus::Expired) {
+        tracing::error!(
+            "Failed to expire Received invoice {payment_hash} after TLC timeout/removal: {err}"
+        );
+        return false;
+    }
+    true
+}
+
 fn collect_onchain_fulfilled_received_tlcs(
     store: &impl ChannelActorStateStore,
     payment_hash: Hash256,
