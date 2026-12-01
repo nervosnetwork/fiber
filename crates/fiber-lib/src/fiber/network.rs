@@ -6015,19 +6015,9 @@ where
             return Err(SettleInvoiceError::HashMismatch);
         }
 
-        // Allow only settling Received invoice. When the invoice is Received, verify that
-        // claimable received TLCs can still fulfill it before revealing the preimage.
+        // Allow only settling Received invoice
         match self.store.get_invoice_status(&payment_hash) {
-            Some(CkbInvoiceStatus::Received) => {
-                if expire_received_invoice_if_unfulfillable(&self.store, payment_hash) {
-                    if !self.store.get_payment_hold_tlcs(payment_hash).is_empty() {
-                        let _ = myself.send_message(FiberActorMessage::new_command(
-                            FiberActorCommand::SettleHoldTlcSet(payment_hash),
-                        ));
-                    }
-                    return Err(SettleInvoiceError::InvoiceAlreadyExpired);
-                }
-            }
+            Some(CkbInvoiceStatus::Received) => {}
             Some(CkbInvoiceStatus::Open) => {
                 if invoice.is_expired() {
                     return Err(SettleInvoiceError::InvoiceAlreadyExpired);
@@ -10436,7 +10426,7 @@ where
             && self
                 .store
                 .get_channel_actor_state(channel_id)
-                .is_some_and(|st| st.is_closed());
+                .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)));
         match self.channels.get(channel_id) {
             Some(channel_actor) => {
                 let _ = channel_actor.send_message(ChannelActorMessage::Event(
