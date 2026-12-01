@@ -1903,6 +1903,16 @@ where
                 return Err(ProcessingChannelError::FinalInvoiceInvalid(invoice_status));
             }
 
+            if state.funding_udt_type_script.as_ref() != invoice.udt_type_script() {
+                error!(
+                    "UDT type script mismatch for invoice payment: {:?}, channel: {:?}, invoice: {:?}",
+                    payment_hash, state.funding_udt_type_script, invoice.udt_type_script()
+                );
+                return Err(ProcessingChannelError::InvalidParameter(
+                    "UDT type script not match".to_string(),
+                ));
+            }
+
             let invoice_hash_algorithm = invoice.hash_algorithm().copied().unwrap_or_default();
             if hash_algorithm != invoice_hash_algorithm {
                 error!(
@@ -1989,8 +1999,19 @@ where
             }
         }
 
-        let preimage =
-            final_payment_preimage.or_else(|| self.store.get_preimage(&add_tlc.payment_hash));
+        if invoice.is_some() && final_payment_preimage.is_some() {
+            error!(
+                "onion-supplied preimage is not allowed for invoice payment: {:?}",
+                payment_hash
+            );
+            return Err(ProcessingChannelError::FinalIncorrectPreimage);
+        }
+
+        let preimage = if invoice.is_some() {
+            self.store.get_preimage(&add_tlc.payment_hash)
+        } else {
+            final_payment_preimage.or_else(|| self.store.get_preimage(&add_tlc.payment_hash))
+        };
         if let Some(preimage) = preimage {
             let filled_payment_hash: Hash256 = hash_algorithm.hash(preimage).into();
             if add_tlc.payment_hash != filled_payment_hash {
@@ -2008,8 +2029,10 @@ where
                     .insert_payment_custom_records(&payment_hash, custom_records);
             }
 
-            // Don't call self.store_preimage here, because it will reveal the preimage to watchtower.
-            self.store.insert_preimage(payment_hash, preimage);
+            if invoice.is_none() {
+                // Don't call self.store_preimage here, because it will reveal the preimage to watchtower.
+                self.store.insert_preimage(payment_hash, preimage);
+            }
         } else if invoice.is_none() {
             // Preimage is required for TLC without associated invoice.
             error!("preimage is not found for payment hash: {:?}", payment_hash);
@@ -5037,6 +5060,7 @@ where
             *reserved_ckb_amount,
             *commitment_fee_rate,
             funding_udt_type_script,
+            &local_shutdown_script,
             shutdown_script,
             max_tlc_number_in_flight,
             *remote_max_tlc_number_in_flight,
@@ -7680,6 +7704,7 @@ impl ChannelActorState {
         remote_reserved_ckb_amount: u64,
         commitment_fee_rate: u64,
         udt_type_script: &Option<Script>,
+        local_shutdown_script: &Script,
         remote_shutdown_script: &Script,
         local_max_tlc_number_in_flight: u64,
         remote_max_tlc_number_in_flight: u64,
@@ -7762,6 +7787,20 @@ impl ChannelActorState {
             })?;
         check_commitment_reserved_fee(commitment_fee_rate, udt_type_script, reserved_fee)?;
 
+        crate::rpc::channel::validate_packed_script_hash_type(local_shutdown_script)
+            .map_err(ProcessingChannelError::InvalidParameter)?;
+        let local_occupied_capacity =
+            self::occupied_capacity(local_shutdown_script, udt_type_script)?.as_u64();
+        let local_reserved_fee = local_reserved_ckb_amount
+            .checked_sub(local_occupied_capacity)
+            .ok_or_else(|| {
+                ProcessingChannelError::InvalidParameter(format!(
+                    "Local reserved CKB amount {} is less than {}",
+                    local_reserved_ckb_amount, local_occupied_capacity,
+                ))
+            })?;
+        check_commitment_reserved_fee(commitment_fee_rate, udt_type_script, local_reserved_fee)?;
+
         Ok(())
     }
 
@@ -7773,6 +7812,7 @@ impl ChannelActorState {
             self.remote_reserved_ckb_amount,
             self.commitment_fee_rate,
             &self.funding_udt_type_script,
+            &self.get_local_shutdown_script(),
             &self.get_remote_shutdown_script(),
             self.local_constraints.max_tlc_number_in_flight,
             self.remote_constraints.max_tlc_number_in_flight,
@@ -7784,6 +7824,19 @@ impl ChannelActorState {
         fee_rate: FeeRate,
         close_script: &Script,
     ) -> ProcessingChannelResult {
+        self.check_shutdown_fee_rate_with_remote_script(
+            fee_rate,
+            close_script,
+            &self.get_remote_shutdown_script(),
+        )
+    }
+
+    fn check_shutdown_fee_rate_with_remote_script(
+        &self,
+        fee_rate: FeeRate,
+        close_script: &Script,
+        remote_close_script: &Script,
+    ) -> ProcessingChannelResult {
         if fee_rate.as_u64() < self.commitment_fee_rate {
             return Err(ProcessingChannelError::InvalidParameter(format!(
                 "Fee rate {} is less than commitment fee rate {}",
@@ -7794,7 +7847,7 @@ impl ChannelActorState {
         let fee = checked_calculate_shutdown_tx_fee(
             fee_rate.as_u64(),
             &self.funding_udt_type_script,
-            (self.get_remote_shutdown_script(), close_script.clone()),
+            (remote_close_script.clone(), close_script.clone()),
         )?;
 
         let occupied_capacity =
@@ -9184,6 +9237,7 @@ impl ChannelActorState {
             accept_channel.reserved_ckb_amount,
             self.commitment_fee_rate,
             &self.funding_udt_type_script,
+            &self.get_local_shutdown_script(),
             &accept_channel.shutdown_script,
             self.local_constraints.max_tlc_number_in_flight,
             accept_channel.max_tlc_number_in_flight,
@@ -12131,6 +12185,13 @@ where
             || !state.check_shutdown_fee_valid(&message.close_script, message.fee_rate)
         {
             return Err(invalid("Invalid V2 shutdown state or fee"));
+        }
+        if let Some(local_shutdown_info) = state.local_shutdown_info.as_ref() {
+            state.check_shutdown_fee_rate_with_remote_script(
+                FeeRate::from_u64(local_shutdown_info.fee_rate),
+                &local_shutdown_info.close_script,
+                &message.close_script,
+            )?;
         }
         if state.tlc_state.all_tlcs().any(|tlc| {
             matches!(
