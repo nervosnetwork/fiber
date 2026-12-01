@@ -1040,6 +1040,7 @@ impl LivenessOracle {
             for (inv_hash, inv_status) in simulation::all_invoice_statuses(&store) {
                 check_invoice_liveness(&store, &label, inv_hash, inv_status)?;
             }
+            audit_watchtower_preimage_preservation(harness, &store, &label)?;
         }
 
         if let Some(lsp_node) = harness.lsp_node {
@@ -2287,6 +2288,64 @@ fn audit_watchtower_channel_parity(
             settled_total == expected_total,
             "WatchtowerWatchSetOracle: {scope} channel {channel_id} pending_remote_settlement total {settled_total} != live channel total {expected_total}"
         );
+    }
+    Ok(())
+}
+
+/// Universal preimage-preservation oracle (WT-02): for every closed channel's on-chain TLC
+/// settlement record, verify that:
+/// 1. Any recorded `Some(preimage)` hashes to `tlc.payment_hash` under `tlc.hash_algorithm`.
+/// 2. If the confirmed settlement transaction's witness contains a valid preimage unlock for that
+///    TLC, `OnChainTlcSettlement.preimage` MUST be `Some(preimage)` (never dropped or overwritten
+///    with `None` by a combined terminal settlement).
+fn audit_watchtower_preimage_preservation(
+    harness: &Harness,
+    store: &Store,
+    scope: &str,
+) -> Result<()> {
+    for state in store.get_all_channel_states() {
+        if !state.is_closed() {
+            continue;
+        }
+        let channel_id = state.get_id();
+        for tlc in state.tlc_state.all_tlcs() {
+            let Some(receipt) = WatchtowerStore::get_onchain_tlc_settlement(
+                store,
+                &NodeId::local(),
+                &channel_id,
+                tlc.tlc_id,
+                &tlc.payment_hash,
+            ) else {
+                continue;
+            };
+            if let Some(preimage) = receipt.preimage {
+                let derived: Hash256 = receipt.hash_algorithm.hash(preimage).into();
+                ensure!(
+                    derived == tlc.payment_hash,
+                    "WatchtowerPreimagePreservationOracle: {scope} channel {channel_id} tlc {:?} recorded invalid preimage (derived {derived} != {})",
+                    tlc.tlc_id,
+                    tlc.payment_hash
+                );
+            } else if let Some(watch_preimage) =
+                store.get_watch_preimage(&NodeId::local(), &tlc.payment_hash)
+            {
+                // If the on-chain settlement tx itself revealed `watch_preimage` in its witness,
+                // recording `preimage: None` indicates a dropped/overwritten preimage proof!
+                if let Some(tx) = harness.chain.confirmed_transaction(receipt.tx_hash) {
+                    if let Some(w0) = tx.witnesses().get(0) {
+                        let raw = w0.raw_data();
+                        let needle: &[u8] = watch_preimage.as_ref();
+                        let witness_has_preimage = raw.windows(needle.len()).any(|w| w == needle);
+                        ensure!(
+                            !witness_has_preimage,
+                            "WatchtowerPreimagePreservationOracle: {scope} channel {channel_id} tlc {:?} settlement tx {} contains preimage in witness but receipt recorded preimage=None",
+                            tlc.tlc_id,
+                            receipt.tx_hash
+                        );
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

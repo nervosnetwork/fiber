@@ -538,6 +538,11 @@ impl Driver {
                 excluded.push(coop_ch);
             }
             self.run_random_double_adjacent_force_close(&edges, &excluded, &mut post_rng)?;
+            self.run_random_watchtower_early_sweep_and_combined_terminal(
+                &edges,
+                &excluded,
+                &mut post_rng,
+            )?;
             self.run_random_staggered_mpp_deadline_probe(topology.core, &mut post_rng)?;
             let mut ch_hold_rng = StdRng::seed_from_u64(seed ^ 0x4348_3031_4449_4631);
             self.run_random_peer_shutdown_during_hold_tlc(topology.core, &mut ch_hold_rng)?;
@@ -3123,6 +3128,168 @@ impl Driver {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Generalized WT-01 / WT-02 Swarm chaos op: on an eligible open CKB channel with BuiltIn
+    /// watchtowers, commits an in-flight held HTLC, force-closes from the payer, submits an early
+    /// counterparty balance sweep (`0xFE`) leaving the HTLC pending, and then randomly exercises
+    /// either:
+    /// - WT-01: reveal preimage and verify watchtower claims the pending HTLC before terminal sweep;
+    /// - WT-02: submit a combined terminal settlement (`[0x00(preimage), 0xFF]`) and verify the
+    ///   payer's watchtower preserves `preimage: Some(P)` and reconciles the payment to `Success`.
+    fn run_random_watchtower_early_sweep_and_combined_terminal(
+        &mut self,
+        edges: &[Edge],
+        excluded: &[Hash256],
+        rng: &mut StdRng,
+    ) -> Result<()> {
+        use crate::scenario::receive;
+        use fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
+        use fnn::fiber::payment::SendPaymentWithRouterCommand;
+        use fnn::fiber_types::RouterHop;
+        use rand::RngCore;
+
+        let Some(wt) = self.runtime.watchtowers.as_ref() else {
+            return Ok(());
+        };
+        if wt
+            .first()
+            .is_none_or(|t| t.mode != crate::tower::TowerMode::BuiltIn)
+        {
+            return Ok(());
+        }
+        let Some(candidate) = edges.iter().find(|e| {
+            !excluded.contains(&e.channel)
+                && self
+                    .runtime
+                    .channel(e.sender, &e.channel)
+                    .is_some_and(|st| {
+                        st.is_ready()
+                            && st.funding_udt_type_script.is_none()
+                            && st.get_local_balance() >= 1_000 * 100_000_000
+                    })
+                && self
+                    .runtime
+                    .channel(e.receiver, &e.channel)
+                    .is_some_and(|st| st.is_ready())
+        }) else {
+            return Ok(());
+        };
+        let (payer, payee, channel) = (candidate.sender, candidate.receiver, candidate.channel);
+        self.start_watchtowers([payer, payee])?;
+
+        let from = self
+            .runtime
+            .channel(payer, &channel)
+            .context("wt chaos payer channel")?;
+        let funding = from
+            .get_funding_transaction_outpoint()
+            .context("wt chaos funding outpoint")?;
+        let amount = (1_000 * 100_000_000).min(from.get_local_balance());
+        let mut preimage_bytes = [0u8; 32];
+        rng.fill_bytes(&mut preimage_bytes);
+        let preimage = Hash256::from(preimage_bytes);
+        let payment: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let payee_key = fnn::fiber::Privkey::from([(payee + 1) as u8; 32]);
+        let invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(amount))
+            .payment_hash(payment)
+            .payee_pub_key(self.runtime.peers[payee].into())
+            .build_with_sign(|message| {
+                secp256k1::SECP256K1.sign_ecdsa_recoverable(message, &payee_key.0)
+            })?;
+        let invoice_string = invoice.to_string();
+        let mut add_reply = self.runtime.request(payee, |reply| {
+            FiberActorCommand::AddInvoice(invoice, None, reply)
+        })?;
+        self.until("wt chaos hold invoice recorded", |_| {
+            receive(&mut add_reply)?.transpose().map_err(Into::into)
+        })?;
+        let pay_reply = self.runtime.request(payer, |reply| {
+            FiberActorCommand::SendPaymentWithRouter(
+                SendPaymentWithRouterCommand {
+                    invoice: Some(invoice_string),
+                    router: vec![RouterHop {
+                        target: self.runtime.peers[payee],
+                        channel_outpoint: funding.clone(),
+                        amount_received: amount,
+                        incoming_tlc_expiry: DEFAULT_FINAL_TLC_EXPIRY_DELTA,
+                    }],
+                    ..Default::default()
+                },
+                reply,
+            )
+        })?;
+        ensure!(self.reply("wt chaos send payment", pay_reply)?.payment_hash == payment);
+
+        self.until("wt chaos held TLC committed", |s| {
+            let received = s.runtime.nodes.borrow()[payee]
+                .node
+                .as_ref()
+                .and_then(|n| n.store.get_invoice_status(&payment))
+                == Some(CkbInvoiceStatus::Received);
+            let ready = [payer, payee].into_iter().all(|n| {
+                s.runtime
+                    .channel(n, &channel)
+                    .is_some_and(|st| !st.tlc_state.waiting_ack)
+            });
+            Ok((received && ready).then_some(()))
+        })?;
+
+        let commitment = self.confirm_force_close(channel, payer, payee)?;
+        let do_combined_terminal = rng.random_bool(0.5);
+        self.tower(payer)?.enabled.send_replace(false);
+        self.tower(payee)?.enabled.send_replace(false);
+        self.advance_clock_by(10_000);
+
+        let (step1_tx, updated_witness) =
+            self.submit_counterparty_early_balance_sweep(channel, payer, commitment)?;
+        if do_combined_terminal {
+            let _step2_tx = self.submit_combined_terminal_settlement(
+                channel,
+                payee,
+                step1_tx,
+                &updated_witness,
+                preimage,
+                false,
+            )?;
+        }
+        self.tower(payer)?.enabled.send_replace(true);
+        self.tower(payee)?.enabled.send_replace(true);
+        self.until("wt chaos watchtowers restarted", |s| {
+            Ok((s.tower(payer)?.actor.borrow().is_some()
+                && s.tower(payee)?.actor.borrow().is_some())
+            .then_some(()))
+        })?;
+        if !do_combined_terminal {
+            let mut settle_reply = self.runtime.request(payee, |reply| {
+                FiberActorCommand::SettleInvoice(payment, preimage, reply)
+            })?;
+            self.until("wt chaos preimage revealed", |_| {
+                receive(&mut settle_reply)?.transpose().map_err(Into::into)
+            })?;
+        }
+
+        self.until(
+            "wt chaos early-sweep/combined-terminal settles and reconciles",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([payer, payee])?;
+                }
+                let settled = s.runtime.chain.commitment_settled(commitment);
+                let payer_ok =
+                    s.runtime.payment_status(payer, payment) == Some(PaymentStatus::Success);
+                let closed = [payer, payee].into_iter().all(|n| {
+                    s.runtime
+                        .channel(n, &channel)
+                        .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement())
+                });
+                Ok((settled && payer_ok && closed).then_some(()))
+            },
+        )?;
+        self.coverage
+            .hit("chaos_watchtower_early_sweep_or_combined_terminal");
         Ok(())
     }
 }

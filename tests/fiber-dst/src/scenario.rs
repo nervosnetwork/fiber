@@ -206,6 +206,15 @@ pub enum Scenario {
     LspCrossTenantDeliveryIsolation,
     /// Regression for RPC-01: watchtower JSON-RPC notifications (standalone & batch) must not spoof RpcContext.
     RpcWatchtowerNotifySpoofing,
+    /// WT-01: Counterparty settles balance slot first while unexpired HTLC remains in pending_htlcs;
+    /// watchtower must claim the HTLC with preimage instead of looping on an invalid terminal sweep.
+    WatchtowerTerminalSweepPendingHtlc,
+    /// WT-02: Counterparty submits a combined terminal settlement witness containing both 0xFE/0xFF
+    /// and an HTLC preimage unlock (in both orders); watchtower must preserve the preimage proof.
+    WatchtowerCombinedTerminalWitness,
+    /// CCH-01: Outgoing LND payment with 1..=599s remaining expiry must be rejected instead of
+    /// truncating cltv_limit to 0 (unbounded CLTV in LND).
+    CchZeroCltvLimit,
 }
 
 /// Exercise real Fiber actors and return the logical trace for cross-process replay.
@@ -315,6 +324,8 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                             | Scenario::PeerProtocolDosAndFlood
                             | Scenario::AdversarialExhaustionAndRaces
                             | Scenario::ProtocolStateMachineFuzz
+                            | Scenario::WatchtowerTerminalSweepPendingHtlc
+                            | Scenario::WatchtowerCombinedTerminalWitness
                             | Scenario::HardeningProbe(
                                 HardeningProbe::SameNumberResignPreservesDeadline
                                     | HardeningProbe::IndependentCommitAndShutdownDeadlines
@@ -497,6 +508,13 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     Scenario::RpcWatchtowerNotifySpoofing => {
                         driver.rpc_watchtower_notify_spoofing()
                     }
+                    Scenario::WatchtowerTerminalSweepPendingHtlc => {
+                        driver.watchtower_terminal_sweep_pending_htlc()
+                    }
+                    Scenario::WatchtowerCombinedTerminalWitness => {
+                        driver.watchtower_combined_terminal_witness()
+                    }
+                    Scenario::CchZeroCltvLimit => driver.cch_zero_cltv_limit(),
                     Scenario::CrashBeforeAck | Scenario::TwoNodeFaults => {
                         let channel = driver.open_channel()?;
                         match scenario {

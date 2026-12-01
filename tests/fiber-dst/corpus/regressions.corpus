@@ -53,3 +53,6 @@ fixture subsystem-suite 42 # StoreActor backup/restore/zero-cache + GossipPolicy
 fixture lsp-cross-tenant-delivery-isolation 42 # LSP-01: cross-tenant duplicate payment_hash must not block victim deliveries
 fixture rpc-watchtower-notify-spoofing 42 # RPC-01: watchtower JSON-RPC notifications (standalone & batch) must not spoof RpcContext
 fixture gossip-net-security-regressions 42 # NET-01..NET-05: gossip limiter isolation, Cursor::max ban gate, pre-RPC CA sig check & backlog cap, FundingLock/live-cell CA check, shutdown short-args no-panic
+fixture watchtower-terminal-sweep-pending-htlc 42 # WT-01: counterparty early balance sweep must not trigger terminal sweep while pending_htlcs non-empty
+fixture watchtower-combined-terminal-witness 42 # WT-02: combined terminal settlement witness must preserve HTLC preimage proof
+fixture cch-zero-cltv-limit 42 # CCH-01: outgoing LND payment with 1..=599s remaining expiry must fail safely instead of cltv_limit=0

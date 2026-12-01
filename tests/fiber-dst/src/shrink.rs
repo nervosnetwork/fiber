@@ -410,6 +410,9 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "historical-p0" => Scenario::HistoricalP0Regressions,
         "lsp-cross-tenant-delivery-isolation" => Scenario::LspCrossTenantDeliveryIsolation,
         "rpc-watchtower-notify-spoofing" => Scenario::RpcWatchtowerNotifySpoofing,
+        "watchtower-terminal-sweep-pending-htlc" => Scenario::WatchtowerTerminalSweepPendingHtlc,
+        "watchtower-combined-terminal-witness" => Scenario::WatchtowerCombinedTerminalWitness,
+        "cch-zero-cltv-limit" => Scenario::CchZeroCltvLimit,
         "hardening-split-write-hold-crash" => {
             Scenario::HardeningProbe(HardeningProbe::SplitWriteHoldCrash)
         }

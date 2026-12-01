@@ -13,7 +13,7 @@ use fiber_store::migration::{LATEST_DB_VERSION, MIGRATION_VERSION_KEY};
 use fiber_store::StorageBackend;
 use fnn::cch::{
     CchActor, CchArgs, CchConfig, CchError, CchMessage, CchOrderEvent, CchOrderStateMachine,
-    CchOrderStore, CchTrackingEvent, InvoiceSource, ReceiveBTC, SimulatedLndBackend,
+    CchOrderStore, CchTrackingEvent, InvoiceSource, ReceiveBTC, SendBTC, SimulatedLndBackend,
 };
 use fnn::ckb::{
     CkbTxTracer, CkbTxTracingActor, CkbTxTracingArguments, CkbTxTracingMask, CkbTxTracingMessage,
@@ -165,6 +165,7 @@ struct SimLndState {
     cancelled: BTreeSet<Hash256>,
     tracked_invoices: BTreeSet<Hash256>,
     tracked_payments: BTreeSet<Hash256>,
+    sent_payments: Vec<(Hash256, i32, i64)>,
 }
 
 struct SimLndBackend {
@@ -209,6 +210,10 @@ impl SimLndBackend {
 
     fn was_cancelled(&self, payment_hash: &Hash256) -> bool {
         self.state.lock().unwrap().cancelled.contains(payment_hash)
+    }
+
+    fn sent_payments(&self) -> Vec<(Hash256, i32, i64)> {
+        self.state.lock().unwrap().sent_payments.clone()
     }
 }
 
@@ -315,12 +320,17 @@ impl SimulatedLndBackend for SimLndBackend {
 
     async fn send_payment_v2(
         &self,
-        _payment_hash: Hash256,
+        payment_hash: Hash256,
         _outgoing_pay_req: String,
-        _cltv_limit: i32,
-        _fee_limit_sat: i64,
+        cltv_limit: i32,
+        fee_limit_sat: i64,
         _cch_actor_ref: ActorRef<CchMessage>,
     ) -> Result<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .sent_payments
+            .push((payment_hash, cltv_limit, fee_limit_sat));
         Ok(())
     }
 
@@ -1892,6 +1902,160 @@ impl Driver {
         self.runtime.note(
             "subsystem E live SubscriptionRpcServerImpl, BiscuitAuth WS upgrade, and RevocationWatch verified",
         );
+        Ok(())
+    }
+
+    /// CCH-01 regression: A `SendBTC` order whose remaining incoming TLC expiry yields
+    /// `1 <= max_outgoing_seconds <= 599` must NOT dispatch an outgoing LND `SendPaymentV2`
+    /// with `cltv_limit = 0` (which disables LND's CLTV cap). It must fail the order safely.
+    pub(super) fn cch_zero_cltv_limit(&mut self) -> Result<()> {
+        let node0_actor = self.until("CCH-01: node 0 booted", |s| Ok(s.runtime.actor(0).ok()))?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()?;
+        let root = tempfile::tempdir()?;
+        let cch_dir = root.path().join("cch_zero_cltv");
+        let _cch_disk = SimulatedDisk::new(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let cch_store =
+            open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|e| anyhow::anyhow!(e))?;
+
+        let udt_script = fnn::ckb::contracts::get_script_by_contract(
+            fnn::ckb::contracts::Contract::SimpleUDT,
+            &[31u8; 32],
+        );
+        let wrapped_btc_json: ckb_jsonrpc_types::Script = udt_script.into();
+        let sim_lnd = Arc::new(SimLndBackend::new(Currency::Fibd));
+        // Configure order_expiry_delta_seconds near ckb_final_tlc_expiry_delta_seconds so an
+        // incoming Fiber hold invoice accepted near order expiry leaves remaining in 2..=1198s
+        // -> max_outgoing_seconds = remaining / 2 in 1..=599s!
+        let order_expiry = 36 * 3600u64;
+        let ckb_final_tlc = order_expiry + 600;
+        let cch_config = CchConfig {
+            wrapped_btc_type_script: Some(serde_json::to_string(&wrapped_btc_json)?),
+            order_expiry_delta_seconds: order_expiry,
+            ckb_final_tlc_expiry_delta_seconds: ckb_final_tlc,
+            min_outgoing_invoice_expiry_delta_seconds: 6 * 3600,
+            ..Default::default()
+        };
+
+        let token = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let node0_keypair = fnn::fiber::KeyPair::try_from([1u8; 32].as_slice())
+            .map_err(|e| anyhow::anyhow!("node0 keypair: {e}"))?;
+
+        let (cch_actor, cch_handle) = rt.block_on(async {
+            Actor::spawn(
+                None,
+                CchActor::<Store>::with_simulated_lnd(sim_lnd.clone()),
+                CchArgs {
+                    config: cch_config,
+                    tracker: tracker.clone(),
+                    token: token.clone(),
+                    network_actor: Some(node0_actor),
+                    node_keypair: Some(node0_keypair),
+                    store: cch_store.clone(),
+                    currency: Currency::Fibd,
+                },
+            )
+            .await
+        })?;
+        for _ in 0..5 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+
+        // Build an outgoing BTC BOLT11 invoice with min_final_cltv_expiry_delta = 0.
+        let preimage = Hash256::from([0xC1; 32]);
+        let payment_hash: Hash256 = HashAlgorithm::Sha256.hash(preimage).into();
+        let now_secs = fnn::now_timestamp_as_millis_u64() / 1_000;
+        let btc_pay_req = build_simulated_bolt11_invoice(
+            Currency::Fibd,
+            payment_hash,
+            10_000_000,
+            0, // min_final_cltv_expiry_delta = 0
+            72 * 3600,
+            now_secs,
+        );
+
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        cch_actor.send_message(CchMessage::SendBTC(
+            SendBTC {
+                btc_pay_req,
+                currency: Currency::Fibd,
+            },
+            tx.into(),
+        ))?;
+        let order = self.until("CCH-01: SendBTC order created", |_| {
+            tick_rt(&rt, Duration::from_millis(20));
+            match rx.try_recv() {
+                Ok(res) => Ok(Some(res.map_err(|e| anyhow::anyhow!("SendBTC: {e}"))?)),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                Err(e) => Err(anyhow::anyhow!("SendBTC reply channel closed: {e}")),
+            }
+        })?;
+        ensure!(
+            order.status == CchOrderStatus::Pending,
+            "expected Pending SendBTC order, got {:?}",
+            order.status
+        );
+
+        // Advance virtual clock so remaining = ckb_final_tlc - elapsed = 610s
+        // -> max_outgoing_seconds = 610 / 2 = 305s (in 1..=599s, so 305 / 600 == 0 blocks!).
+        self.advance_clock_by((order_expiry - 10) * 1_000);
+
+        // Deliver incoming Fiber hold invoice acceptance -> triggers SendOutgoingPaymentDispatcher.
+        cch_actor.send_message(CchMessage::TrackingEvent(
+            CchTrackingEvent::InvoiceChanged {
+                payment_hash,
+                source: InvoiceSource::Fiber,
+                status: CkbInvoiceStatus::Received,
+                failure_reason: None,
+            },
+        ))?;
+
+        let final_order = self.until(
+            "CCH-01: order transitions to Failed and cancels incoming Fiber hold invoice",
+            |s| {
+                tick_rt(&rt, Duration::from_millis(20));
+                let sent = sim_lnd.sent_payments();
+                if let Some((h, cltv_limit, _)) = sent.first() {
+                    anyhow::bail!(
+                        "CCH-01: LND send_payment_v2 was dispatched with cltv_limit={cltv_limit} for payment {h} (zero CLTV disables LND cap!)"
+                    );
+                }
+                let ord = cch_store
+                    .get_cch_order(&payment_hash)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let inv_cancelled = s
+                    .runtime
+                    .store(0)
+                    .ok()
+                    .and_then(|st| st.get_invoice_status(&payment_hash))
+                    == Some(CkbInvoiceStatus::Cancelled);
+                Ok((ord.status == CchOrderStatus::Failed && inv_cancelled).then_some(ord))
+            },
+        )?;
+        ensure!(
+            sim_lnd.sent_payments().is_empty(),
+            "CCH-01: expected zero LND send_payment_v2 calls, got {:?}",
+            sim_lnd.sent_payments()
+        );
+        ensure!(
+            final_order.status == CchOrderStatus::Failed,
+            "CCH-01: expected Failed order status, got {:?}",
+            final_order.status
+        );
+
+        token.cancel();
+        cch_actor.stop(None);
+        for _ in 0..5 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+        drop(cch_handle);
+        self.runtime.note(format_args!(
+            "CCH-01 verified: SendBTC with 305s remaining rejected safely without LND cltv_limit=0 payment={payment_hash}"
+        ));
         Ok(())
     }
 }
