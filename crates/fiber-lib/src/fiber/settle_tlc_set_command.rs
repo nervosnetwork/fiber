@@ -589,12 +589,13 @@ where
 }
 
 /// Reconcile a `Received` manual hold invoice (with no revealed preimage yet) after one of its
-/// received TLCs is removed due to timeout/failure (on-chain or off-chain), or before accepting
-/// `settle_invoice`.
+/// received TLCs is removed due to timeout/failure (on-chain or off-chain).
 ///
 /// `CkbInvoiceStatus` is strictly monotonic (`Open -> Received -> Expired | Cancelled | Paid`),
-/// so when remaining claimable received TLCs can no longer fulfill the invoice, the status
-/// advances to `Expired` rather than reverting to `Open`. Returns `true` if transitioned.
+/// so once no claimable received TLCs remain, the status advances to `Expired` rather than
+/// reverting to `Open`. If at least one claimable received TLC is still held (for example, a
+/// partial MPP shard that CCH/trampoline settlement can still fulfill), keep the invoice
+/// `Received`. Returns `true` if transitioned.
 pub fn expire_received_invoice_if_unfulfillable<S>(store: &S, payment_hash: Hash256) -> bool
 where
     S: InvoiceStore + PreimageStore + ChannelActorStateStore,
@@ -604,24 +605,14 @@ where
     {
         return false;
     }
-    let Some(invoice) = store.get_invoice(&payment_hash) else {
+    if store.get_invoice(&payment_hash).is_none() {
         return false;
-    };
-    let required_amount = invoice.amount().unwrap_or(0);
+    }
     let now = crate::now_timestamp_as_millis_u64();
 
-    let mut claimable_amount: u128 = 0;
-    let mut has_single_path_claimable = false;
-    let mut seen = HashSet::new();
-
     for hold in store.get_payment_hold_tlcs(payment_hash) {
-        if let Some(ctx) = make_sttlement_context(hold.channel_id, hold.tlc_id, store) {
-            if seen.insert((ctx.channel_id, ctx.id)) {
-                claimable_amount = claimable_amount.saturating_add(ctx.amount);
-                if ctx.amount >= required_amount {
-                    has_single_path_claimable = true;
-                }
-            }
+        if make_sttlement_context(hold.channel_id, hold.tlc_id, store).is_some() {
+            return false;
         }
     }
 
@@ -658,22 +649,10 @@ where
                 OnChainTlcResolution::SettledWithoutPreimage
                 | OnChainTlcResolution::SettledWithInvalidPreimage => false,
             };
-            if claimable && seen.insert((channel_id, tlc.id())) {
-                claimable_amount = claimable_amount.saturating_add(tlc.amount);
-                if tlc.amount >= required_amount {
-                    has_single_path_claimable = true;
-                }
+            if claimable {
+                return false;
             }
         }
-    }
-
-    let still_fulfillable = if invoice.allow_mpp() {
-        !seen.is_empty() && claimable_amount >= required_amount
-    } else {
-        has_single_path_claimable
-    };
-    if still_fulfillable {
-        return false;
     }
 
     if let Err(err) = store.update_invoice_status(&payment_hash, CkbInvoiceStatus::Expired) {

@@ -2268,7 +2268,8 @@ fn test_expire_received_invoice_after_hold_tlc_removed() {
         Some(CkbInvoiceStatus::Expired)
     );
 
-    // 2. MPP manual hold invoice with one remaining shard below required amount expires.
+    // 2. MPP manual hold invoice with a remaining live shard stays Received (partial MPP
+    // settlement in CCH/trampoline can still fulfill the surviving shard).
     let mpp_hash = gen_rand_sha256_hash();
     let mpp_invoice = create_test_invoice(mpp_hash, Some(1000), true);
     let ch2 = gen_rand_sha256_hash();
@@ -2282,12 +2283,12 @@ fn test_expire_received_invoice_after_hold_tlc_removed() {
             mpp_hash,
             Some(1000),
         ));
-    assert!(expire_received_invoice_if_unfulfillable(
+    assert!(!expire_received_invoice_if_unfulfillable(
         &mpp_store, mpp_hash
     ));
     assert_eq!(
         mpp_store.get_invoice_status(&mpp_hash),
-        Some(CkbInvoiceStatus::Expired)
+        Some(CkbInvoiceStatus::Received)
     );
 
     // 3. Invoice with already-revealed preimage is NEVER expired by this helper.
