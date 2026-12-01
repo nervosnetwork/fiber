@@ -17,7 +17,7 @@ use crate::cch::{
         DEFAULT_BTC_FINAL_TLC_EXPIRY_DELTA_BLOCKS, DEFAULT_CKB_FINAL_TLC_EXPIRY_DELTA_SECONDS,
     },
     order::CchOrderStore,
-    trackers::{CchTrackingEvent, InvoiceSource, MAX_TRACKED_PAYMENTS},
+    trackers::{CchTrackingEvent, InvoiceSource, PaymentSource, MAX_TRACKED_PAYMENTS},
     CchConfig, CchError, CchStoreError,
 };
 use crate::fiber::{
@@ -1133,6 +1133,7 @@ impl TestHarness {
         );
         self.event_port.send(CchTrackingEvent::PaymentChanged {
             payment_hash,
+            source: PaymentSource::Fiber,
             status: PaymentStatus::Success,
             payment_preimage: Some(preimage),
             failure_reason: None,
@@ -1146,6 +1147,7 @@ impl TestHarness {
         // First send Inflight event (simulating what SendLightningOutgoingPaymentExecutor would do)
         self.event_port.send(CchTrackingEvent::PaymentChanged {
             payment_hash,
+            source: PaymentSource::Lightning,
             status: PaymentStatus::Inflight,
             payment_preimage: None,
             failure_reason: None,
@@ -1153,6 +1155,7 @@ impl TestHarness {
         // Then send Success event (simulating LND tracking detecting payment completion)
         self.event_port.send(CchTrackingEvent::PaymentChanged {
             payment_hash,
+            source: PaymentSource::Lightning,
             status: PaymentStatus::Success,
             payment_preimage: Some(preimage),
             failure_reason: None,

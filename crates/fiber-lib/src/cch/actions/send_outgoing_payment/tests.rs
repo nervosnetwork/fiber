@@ -11,11 +11,13 @@ fn test_lnd_permanent_payment_error_returns_failed_event() {
     match event {
         CchTrackingEvent::PaymentChanged {
             payment_hash: event_payment_hash,
+            source,
             payment_preimage,
             status,
             failure_reason,
         } => {
             assert_eq!(event_payment_hash, payment_hash);
+            assert_eq!(source, PaymentSource::Lightning);
             assert_eq!(payment_preimage, None);
             assert_eq!(status, PaymentStatus::Failed);
             assert!(failure_reason
@@ -39,11 +41,13 @@ fn test_lnd_already_exists_payment_error_returns_inflight_event() {
     match event {
         CchTrackingEvent::PaymentChanged {
             payment_hash: event_payment_hash,
+            source,
             payment_preimage,
             status,
             failure_reason,
         } => {
             assert_eq!(event_payment_hash, payment_hash);
+            assert_eq!(source, PaymentSource::Lightning);
             assert_eq!(payment_preimage, None);
             assert_eq!(status, PaymentStatus::Inflight);
             assert_eq!(failure_reason, None);

@@ -1,5 +1,5 @@
 mod event;
-pub use event::{CchTrackingEvent, InvoiceSource, RedactedCchTrackingEvent};
+pub use event::{CchTrackingEvent, InvoiceSource, PaymentSource, RedactedCchTrackingEvent};
 
 mod lnd_trackers;
 pub use lnd_trackers::{
