@@ -2155,15 +2155,7 @@ where
                     .await
                 {
                     Ok(()) => {
-                        let auto_accept = if let Some(udt_type_script) =
-                            open_channel.funding_udt_type_script.as_ref()
-                        {
-                            is_udt_type_auto_accept(udt_type_script, open_channel.funding_amount)
-                        } else {
-                            state.auto_accept_channel_ckb_funding_amount > 0
-                                && open_channel.funding_amount
-                                    >= state.open_channel_auto_accept_min_ckb_funding_amount as u128
-                        };
+                        let auto_accept = state.will_auto_accept_open_channel(&open_channel);
                         if auto_accept {
                             let accept_channel = AcceptChannelCommand {
                                 temp_channel_id,
@@ -7765,10 +7757,13 @@ where
     }
 
     async fn enforce_inbound_peer_budget(&mut self) {
-        let peers = self.inbound_no_channel_peers_in_connected_order();
+        let mut peers = self.inbound_no_channel_peers_in_connected_order();
         if peers.len() <= self.public.max_inbound_peers {
             return;
         }
+        // Evict newest/least-established inbound no-channel peers first so a burst of new
+        // inbound connections cannot displace established honest inbound peers.
+        peers.sort_by_key(|(_, session_id)| std::cmp::Reverse(*session_id));
         let excess = peers.len() - self.public.max_inbound_peers;
         for (pubkey, session_id) in peers.into_iter().take(excess) {
             debug!(
@@ -7777,12 +7772,10 @@ where
             );
             match self.public.control.disconnect(session_id).await {
                 Ok(()) => {
-                    if matches!(
-                        self.public.peer_session_map.get(&pubkey),
-                        Some(peer) if peer.session_id == session_id
-                    ) {
-                        self.public.peer_session_map.remove(&pubkey);
-                    }
+                    // Run full disconnect cleanup immediately so `p2p_peers`, `p2p_peer_features`,
+                    // `peer_message_policy`, and `to_be_accepted_channels` do not leak when
+                    // Tentacle's async `PeerDisconnected` event arrives later.
+                    self.on_peer_disconnected(pubkey, session_id);
                 }
                 Err(err) => error!(
                     "Failed to disconnect inbound no-channel peer {:?} on session {:?}: {}",
@@ -9016,17 +9009,25 @@ where
         self.p2p_peers.contains_key(pubkey) || self.in_process_peers.contains_key(pubkey)
     }
 
-    fn check_pending_channel_limit(&self, peer_pubkey: Pubkey) -> ProcessingChannelResult {
-        let global_limit = self.pending_channels_number_limit;
-        let total_count = self.peer_channel_index.opening_channel_count()
-            + self.to_be_accepted_channels.map.len();
-
-        if total_count.saturating_add(1) > global_limit {
-            return Err(ProcessingChannelError::ToBeAcceptedChannelsExceedLimit(
-                format!("Global pending channel count exceeds the limit {global_limit}"),
-            ));
+    fn will_auto_accept_open_channel(&self, open_channel: &OpenChannelV2) -> bool {
+        if let Some(udt_type_script) = open_channel.funding_udt_type_script.as_ref() {
+            is_udt_type_auto_accept(udt_type_script, open_channel.funding_amount)
+        } else {
+            self.auto_accept_channel_ckb_funding_amount > 0
+                && open_channel.funding_amount
+                    >= self.open_channel_auto_accept_min_ckb_funding_amount as u128
         }
+    }
 
+    fn unaccepted_channel_global_limit(&self) -> usize {
+        if self.pending_channels_number_limit == 0 {
+            0
+        } else {
+            (self.pending_channels_number_limit / 2).max(1)
+        }
+    }
+
+    fn check_peer_pending_channel_limit(&self, peer_pubkey: Pubkey) -> ProcessingChannelResult {
         let peer_limit = self.to_be_accepted_channels.total_number_limit;
         let peer_count = self
             .peer_channel_index
@@ -9040,8 +9041,36 @@ where
                 format!("Peer pending channel count exceeds the limit {peer_limit}"),
             ));
         }
-
         Ok(())
+    }
+
+    fn check_pending_channel_limit(
+        &self,
+        peer_pubkey: Pubkey,
+        auto_accept: bool,
+    ) -> ProcessingChannelResult {
+        let global_limit = self.pending_channels_number_limit;
+        let total_count = self.peer_channel_index.opening_channel_count()
+            + self.to_be_accepted_channels.map.len();
+
+        if total_count.saturating_add(1) > global_limit {
+            return Err(ProcessingChannelError::ToBeAcceptedChannelsExceedLimit(
+                format!("Global pending channel count exceeds the limit {global_limit}"),
+            ));
+        }
+
+        if !auto_accept {
+            let unaccepted_limit = self.unaccepted_channel_global_limit();
+            if self.to_be_accepted_channels.map.len().saturating_add(1) > unaccepted_limit {
+                return Err(ProcessingChannelError::ToBeAcceptedChannelsExceedLimit(
+                    format!(
+                        "Global unaccepted channel offer count exceeds the limit {unaccepted_limit}"
+                    ),
+                ));
+            }
+        }
+
+        self.check_peer_pending_channel_limit(peer_pubkey)
     }
 
     fn check_feature_compatibility(&self, pubkey: &Pubkey) -> ProcessingChannelResult {
@@ -10352,7 +10381,24 @@ where
             })
             .and_then(|_| {
                 if !self.to_be_accepted_channels.map.contains_key(&id) {
-                    self.check_pending_channel_limit(peer_pubkey)?;
+                    let auto_accept = self.will_auto_accept_open_channel(&open_channel);
+                    if !auto_accept {
+                        self.check_peer_pending_channel_limit(peer_pubkey)?;
+                        let unaccepted_limit = self.unaccepted_channel_global_limit();
+                        if let Some(evicted_id) = self
+                            .to_be_accepted_channels
+                            .evict_oldest_from_heaviest_peer(&peer_pubkey, unaccepted_limit)
+                        {
+                            self.store.delete_channel_open_record(&evicted_id);
+                            self.orphaned_inbound_offers.remove(&evicted_id);
+                            let _ = self
+                                .network
+                                .send_message(FiberActorMessage::new_notification(
+                                    NetworkServiceEvent::ChannelAbandon(evicted_id),
+                                ));
+                        }
+                    }
+                    self.check_pending_channel_limit(peer_pubkey, auto_accept)?;
                 }
                 self.to_be_accepted_channels
                     .try_insert(id, peer_pubkey, open_channel)
@@ -12026,6 +12072,36 @@ impl ToBeAcceptedChannels {
             .values()
             .filter(|(saved_pubkey, _)| saved_pubkey == pubkey)
             .count()
+    }
+
+    /// When the unaccepted offer queue has reached `global_unaccepted_limit`, deterministically
+    /// evict the oldest offer belonging to the peer holding the most unaccepted offers if the
+    /// incoming peer holds strictly fewer offers (`incoming_count + 1 < max_count`).
+    fn evict_oldest_from_heaviest_peer(
+        &mut self,
+        incoming_peer: &Pubkey,
+        global_unaccepted_limit: usize,
+    ) -> Option<Hash256> {
+        if self.map.len() < global_unaccepted_limit {
+            return None;
+        }
+        let mut counts: HashMap<Pubkey, usize> = HashMap::new();
+        for (peer, _) in self.map.values() {
+            *counts.entry(*peer).or_insert(0) += 1;
+        }
+        let max_count = counts.values().copied().max()?;
+        let incoming_count = counts.get(incoming_peer).copied().unwrap_or(0);
+        if incoming_count.saturating_add(1) >= max_count {
+            return None;
+        }
+        let victim_id = self
+            .map
+            .iter()
+            .filter(|(_, (peer, _))| counts.get(peer).copied().unwrap_or(0) == max_count)
+            .min_by_key(|(id, (_, entry))| (entry.created_at, **id))
+            .map(|(id, _)| *id)?;
+        self.map.remove(&victim_id);
+        Some(victim_id)
     }
 
     // insert and apply throttle control
