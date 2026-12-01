@@ -151,6 +151,7 @@ impl From<CchTrackingEvent> for CchOrderEvent {
             },
             CchTrackingEvent::PaymentChanged {
                 payment_hash: _,
+                source: _,
                 status,
                 payment_preimage,
                 failure_reason,

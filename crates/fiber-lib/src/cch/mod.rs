@@ -3,7 +3,7 @@ mod actor;
 pub use actor::SimulatedLndBackend;
 pub use actor::{CchActor, CchArgs, CchMessage, ReceiveBTC, SendBTC};
 #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-pub use trackers::{CchTrackingEvent, InvoiceSource};
+pub use trackers::{CchTrackingEvent, InvoiceSource, PaymentSource};
 
 mod cch_fiber_agent;
 pub use cch_fiber_agent::{

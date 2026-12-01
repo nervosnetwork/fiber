@@ -11,7 +11,7 @@ use crate::cch::{
         ActionExecutor,
     },
     actor::CchState,
-    trackers::{map_lnd_payment_changed_event, CchTrackingEvent, LndConnectionInfo},
+    trackers::{map_lnd_payment_changed_event, CchTrackingEvent, LndConnectionInfo, PaymentSource},
     CchFiberAgentRef, CchMessage, CchOrderStore, OutgoingFeeLimit,
 };
 use crate::fiber::config::MAX_PAYMENT_TLC_EXPIRY_LIMIT;
@@ -222,6 +222,7 @@ impl SendLightningOutgoingPaymentExecutor {
         if status.code() == tonic::Code::AlreadyExists {
             return Ok(CchTrackingEvent::PaymentChanged {
                 payment_hash,
+                source: PaymentSource::Lightning,
                 payment_preimage: None,
                 status: PaymentStatus::Inflight,
                 failure_reason: None,
@@ -232,6 +233,7 @@ impl SendLightningOutgoingPaymentExecutor {
         if Self::is_permanent_error(status) {
             Ok(CchTrackingEvent::PaymentChanged {
                 payment_hash,
+                source: PaymentSource::Lightning,
                 payment_preimage: None,
                 status: PaymentStatus::Failed,
                 failure_reason: Some(failure_reason),
@@ -324,12 +326,17 @@ impl SendOutgoingPaymentDispatcher {
         order: &CchOrder,
         max_outgoing_seconds: Option<u64>,
     ) -> Option<u64> {
+        let outgoing_source = match &order.incoming_invoice {
+            CchInvoice::Fiber(_) => PaymentSource::Lightning,
+            CchInvoice::Lightning(_) => PaymentSource::Fiber,
+        };
         let max_outgoing_seconds = match max_outgoing_seconds {
             Some(s) if s > 0 => s,
             _ => {
                 let _ = cch_actor_ref.send_message(CchMessage::TrackingEvent(
                     CchTrackingEvent::PaymentChanged {
                         payment_hash: order.payment_hash,
+                        source: outgoing_source,
                         payment_preimage: None,
                         status: PaymentStatus::Failed,
                         failure_reason: Some(
@@ -366,6 +373,7 @@ impl SendOutgoingPaymentDispatcher {
             let _ = cch_actor_ref.send_message(CchMessage::TrackingEvent(
                 CchTrackingEvent::PaymentChanged {
                     payment_hash: order.payment_hash,
+                    source: outgoing_source,
                     payment_preimage: None,
                     status: PaymentStatus::Failed,
                     failure_reason: Some(format!(
@@ -413,6 +421,7 @@ impl SendOutgoingPaymentDispatcher {
                         let _ = cch_actor_ref.send_message(CchMessage::TrackingEvent(
                             CchTrackingEvent::PaymentChanged {
                                 payment_hash: order.payment_hash,
+                                source: PaymentSource::Fiber,
                                 payment_preimage: None,
                                 status: PaymentStatus::Failed,
                                 failure_reason: Some(
@@ -449,6 +458,7 @@ impl SendOutgoingPaymentDispatcher {
                     let _ = cch_actor_ref.send_message(CchMessage::TrackingEvent(
                         CchTrackingEvent::PaymentChanged {
                             payment_hash: order.payment_hash,
+                            source: PaymentSource::Lightning,
                             payment_preimage: None,
                             status: PaymentStatus::Failed,
                             failure_reason: Some(format!(
