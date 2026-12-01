@@ -251,6 +251,28 @@ impl LspServiceState {
             == Some(CkbInvoiceStatus::Cancelled)
     }
 
+    async fn ensure_tenant(
+        &mut self,
+        record: &crate::lsp::HostedTenantRecord,
+    ) -> Result<(), String> {
+        let delivery_manager = &self.delivery_manager;
+        let evicted = self
+            .supervisor
+            .ensure_evicting_idle(record, |tenant_id| {
+                matches!(
+                    delivery_manager.has_pending_for_tenant(tenant_id),
+                    Ok(false)
+                )
+            })
+            .await?;
+        for evicted_id in evicted {
+            self.ready_tenants.remove(&evicted_id);
+            #[cfg(feature = "watchtower")]
+            self.refresh_tenant_pending_unwatched_by_id(&evicted_id);
+        }
+        Ok(())
+    }
+
     fn tenant_status(&self, record: crate::lsp::HostedTenantRecord) -> HostedTenantStatus {
         let runtime_status = if self.supervisor.is_active(&record.tenant_id) {
             TenantRuntimeStatus::Active
@@ -950,8 +972,7 @@ impl Actor for LspService {
             LspServiceMessage::EnsureTenant(tenant_id, reply) => {
                 let result = match state.registry.get(&tenant_id) {
                     Ok(Some(record)) => state
-                        .supervisor
-                        .ensure(&record)
+                        .ensure_tenant(&record)
                         .await
                         .map(|()| state.tenant_status(record)),
                     Ok(None) => Err(format!("tenant {tenant_id} is not registered")),
@@ -989,8 +1010,7 @@ impl Actor for LspService {
             LspServiceMessage::GetTenantRpcContext(tenant_id, reply) => {
                 let result = match state.registry.get(&tenant_id) {
                     Ok(Some(record)) => state
-                        .supervisor
-                        .ensure(&record)
+                        .ensure_tenant(&record)
                         .await
                         .and_then(|()| state.supervisor.rpc_context(&tenant_id)),
                     Ok(None) => Err(format!("tenant {tenant_id} is not registered")),
@@ -1567,7 +1587,7 @@ impl LspService {
             state.schedule_delivery_retry(&myself, key, delivery.buffer_deadline);
             return Ok(());
         }
-        if let Err(error) = state.supervisor.ensure(&tenant).await {
+        if let Err(error) = state.ensure_tenant(&tenant).await {
             tracing::debug!(
                 "Deferred hosted delivery {} while tenant {} starts: {}",
                 payment_hash,
