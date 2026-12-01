@@ -4709,7 +4709,7 @@ async fn test_restart_ignores_queued_forward_with_same_hash_open_invoice() {
             ..Default::default()
         }],
         Some(payment_hash.as_ref().to_vec()),
-        &SECP256K1,
+        SECP256K1,
     )
     .expect("onion packet");
     let mut downstream_state = node_1.get_channel_actor_state(ch_downstream);

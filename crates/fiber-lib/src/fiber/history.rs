@@ -615,27 +615,44 @@ where
         ret
     }
 
+    fn current_time(&self) -> u64 {
+        #[cfg(not(test))]
+        {
+            now_timestamp_as_millis_u64()
+        }
+        #[cfg(test)]
+        {
+            mock_timestamp_as_millis_u64()
+        }
+    }
+
+    fn decay_factor(time_elapsed: u64) -> f64 {
+        let exponent = -(time_elapsed as f64) / (DEFAULT_BIMODAL_DECAY_TIME as f64);
+        exponent.exp()
+    }
+
     // This factor approaches from 1 to 0 with time_elapsed getting larger,
     // is 1 when the success_time is now.
     fn time_factor(&self, time: u64) -> f64 {
-        #[cfg(not(test))]
-        let cur_time = now_timestamp_as_millis_u64();
-        #[cfg(test)]
-        let cur_time = mock_timestamp_as_millis_u64();
-        let time_elapsed = cur_time.saturating_sub(time);
-        let exponent = -(time_elapsed as f64) / (DEFAULT_BIMODAL_DECAY_TIME as f64);
-        exponent.exp()
+        let time_elapsed = self.current_time().saturating_sub(time);
+        Self::decay_factor(time_elapsed)
     }
 
     // with time passing, cannot_send return amount increasing, until it reach capacity
     // implies a channel marked with failed status will increasing it's probability gradually
     pub(crate) fn cannot_send(&self, fail_amount: u128, time: u64, capacity: u128) -> u128 {
         let fail_amount = fail_amount.min(capacity);
-        let factor = self.time_factor(time);
         if fail_amount == 0 {
+            let time_elapsed = self.current_time().saturating_sub(time);
+            if time_elapsed < self.min_fail_relax_interval {
+                return 0;
+            }
+            let effective_elapsed = time_elapsed - self.min_fail_relax_interval;
+            let factor = Self::decay_factor(effective_elapsed);
             let relaxed = ((capacity as f64) * (1.0 - factor)) as u128;
             return relaxed.min(capacity);
         }
+        let factor = self.time_factor(time);
         (fail_amount.saturating_mul((1.0 / factor) as u128)).min(capacity)
     }
 

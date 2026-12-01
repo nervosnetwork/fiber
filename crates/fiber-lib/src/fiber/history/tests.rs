@@ -31,6 +31,20 @@ fn zero_fail_amount_keeps_zero_probability_at_failure_time_and_relaxes_later() {
         "freshly failed route must have 0.0 probability at t == fail_time"
     );
 
+    // Within DEFAULT_MIN_FAIL_RELAX_INTERVAL, fail_amount=0 must remain 0 so immediate
+    // retries do not route back through the freshly failed channel/node.
+    let recent = now.saturating_sub(100);
+    history.inner.clear();
+    history.apply_pair_result(channel.clone(), direction, 0, false, recent);
+    assert_eq!(history.cannot_send(0, recent, capacity), 0);
+    assert_eq!(
+        history.eval_probability(from, target, &channel, 1_000, capacity),
+        0.0,
+        "freshly failed route must remain blocked within min_fail_relax_interval"
+    );
+    let just_before_relax = now.saturating_sub(DEFAULT_MIN_FAIL_RELAX_INTERVAL - 1);
+    assert_eq!(history.cannot_send(0, just_before_relax, capacity), 0);
+
     // After 61 seconds (past DEFAULT_MIN_FAIL_RELAX_INTERVAL), fail_amount=0 must relax
     // meaningfully toward capacity instead of staying pinned at 1 shannon for hours.
     let past = now.saturating_sub(61_000);
