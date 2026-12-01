@@ -1040,11 +1040,14 @@ impl Actor for LspService {
             } => {
                 // The tenant RPC has persisted the cancellation. Wake only its active
                 // delivery; ResumeDelivery fails the upstream TLC if it is still buffered.
-                if let Some(delivery) = state
-                    .delivery_manager
-                    .get_active_by_payment_hash(&payment_hash)?
-                {
-                    if delivery.tenant_id == tenant_id {
+                if let Some(tenant) = state.registry.get(&tenant_id)? {
+                    if let Some(delivery) = state
+                        .delivery_manager
+                        .get_active_by_tenant_and_payment_hash(
+                            &tenant.tenant_pubkey,
+                            &payment_hash,
+                        )?
+                    {
                         let _ =
                             myself.send_message(LspServiceMessage::ResumeDelivery(delivery.key()));
                     }
