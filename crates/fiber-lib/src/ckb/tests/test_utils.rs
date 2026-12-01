@@ -1043,10 +1043,6 @@ impl CkbChainClient for MockCkbChainClient {
         &self,
         out_point: ckb_types::packed::OutPoint,
     ) -> Result<bool, anyhow::Error> {
-        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        if let Some(hook) = &self.simulation_hook {
-            hook.before_client_request("get_live_cell").await?;
-        }
         let state = self.state.read().unwrap();
         let tx_hash: Hash256 = out_point.tx_hash().into();
         let output_index: u32 = out_point.index().unpack();

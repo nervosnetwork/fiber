@@ -49,8 +49,11 @@ impl RpcServiceT for RecordingRpcService {
     type BatchResponse = MethodResponse;
     type NotificationResponse = MethodResponse;
 
-    async fn call<'a>(&self, _req: Request<'a>) -> Self::MethodResponse {
-        MethodResponse::notification()
+    fn call<'a>(
+        &self,
+        _req: Request<'a>,
+    ) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
+        async { MethodResponse::notification() }
     }
 
     fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = Self::BatchResponse> + Send + 'a {
