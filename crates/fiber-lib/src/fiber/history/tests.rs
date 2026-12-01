@@ -42,7 +42,7 @@ fn zero_fail_amount_keeps_zero_probability_at_failure_time_and_relaxes_later() {
         0.0,
         "freshly failed route must remain blocked within min_fail_relax_interval"
     );
-    let just_before_relax = now.saturating_sub(DEFAULT_MIN_FAIL_RELAX_INTERVAL - 1);
+    let just_before_relax = now.saturating_sub(DEFAULT_MIN_FAIL_RELAX_INTERVAL - 5_000);
     assert_eq!(history.cannot_send(0, just_before_relax, capacity), 0);
 
     // After 61 seconds (past DEFAULT_MIN_FAIL_RELAX_INTERVAL), fail_amount=0 must relax

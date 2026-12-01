@@ -507,27 +507,30 @@ fn onchain_upstream_relay_already_handled_accepts_closed_upstream_channel() {
     ));
     upstream.state = ChannelState::ChannelReady;
     assert!(!onchain_upstream_relay_already_handled(
-        &upstream, 1, &reason,
+        &upstream, 1, &reason, false,
     ));
 
     upstream.state = ChannelState::Closed(
         CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
     );
     assert!(onchain_upstream_relay_already_handled(
-        &upstream, 1, &reason,
+        &upstream, 1, &reason, false,
     ));
 
     // A force-closed upstream channel awaiting on-chain settlement must NOT discard a
-    // fulfillment relay until the upstream claim settles or settlement finishes.
+    // fulfillment relay until an on-chain outcome is recorded or settlement finishes.
     let fulfill = RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
         payment_preimage: Hash256::from([0xAA; 32]),
     });
     assert!(!onchain_upstream_relay_already_handled(
-        &upstream, 1, &fulfill,
+        &upstream, 1, &fulfill, false,
+    ));
+    assert!(onchain_upstream_relay_already_handled(
+        &upstream, 1, &fulfill, true,
     ));
     upstream.state = ChannelState::Closed(CloseFlags::UNCOOPERATIVE_LOCAL);
     assert!(onchain_upstream_relay_already_handled(
-        &upstream, 1, &fulfill,
+        &upstream, 1, &fulfill, false,
     ));
 }
 

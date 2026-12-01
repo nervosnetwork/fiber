@@ -220,6 +220,18 @@ where
         );
         rejected.extend(pre_rejected);
         if self.tlcs.is_empty() {
+            // If all remaining claimable parts of a complete manual invoice live on force-closed
+            // channels awaiting on-chain settlement, still transition `Open -> Received` so the
+            // operator can call `settle_invoice` and reveal the preimage to the watchtower.
+            let onchain_complete = if invoice.allow_mpp() {
+                already_fulfilled_count > 0
+                    && already_fulfilled_amount >= invoice.amount().unwrap_or(0)
+            } else {
+                already_fulfilled_count >= 1
+            };
+            if onchain_complete {
+                self.mark_invoice_as_received_if_still_open(&invoice_status);
+            }
             return rejected;
         }
 
