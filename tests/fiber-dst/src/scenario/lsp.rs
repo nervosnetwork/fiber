@@ -306,6 +306,198 @@ impl Driver {
         Ok(())
     }
 
+    /// Regression for LSP-02: when `max_active_tenants` (2 in this fixture) is filled with idle
+    /// tenants, activating a cold tenant (via RPC or incoming payment wakeup) must automatically
+    /// evict the least-recently-used idle tenant instead of locking out cold tenants, while never
+    /// evicting a busy tenant that holds an active TLC or pending hosted delivery.
+    pub(super) fn lsp_active_tenant_lru_eviction(&mut self) -> Result<()> {
+        let lsp_node = self.lsp_node()?;
+        self.start_lsp_watchtower()?;
+        let edge = self.open_between(
+            PUBLIC_PAYER_A,
+            lsp_node,
+            FUNDING_AMOUNT,
+            0,
+            true,
+            OpeningFault::None,
+        )?;
+        self.wait_trampoline_ready(PUBLIC_PAYER_A, lsp_node)?;
+
+        for w in 0..3 {
+            self.wait_wallet_online(w)?;
+        }
+
+        // Fill both active slots (max_active_tenants = 2) with idle tenants t0 and t1.
+        let t0 = self.wallet_call(0, |reply| WalletCommand::Register { reply })?;
+        let ch0 = self.wallet_call(0, |reply| WalletCommand::OpenChannel {
+            funding_amount: TENANT_FUNDING_AMOUNT,
+            reply,
+        })?;
+        self.wait_tenant_channel_online(&t0, ch0)?;
+
+        let t1 = self.wallet_call(1, |reply| WalletCommand::Register { reply })?;
+        let ch1 = self.wallet_call(1, |reply| WalletCommand::OpenChannel {
+            funding_amount: TENANT_FUNDING_AMOUNT,
+            reply,
+        })?;
+        self.wait_tenant_channel_online(&t1, ch1)?;
+
+        self.wait_tenant_idle(&t0)?;
+        self.wait_tenant_idle(&t1)?;
+
+        // Phase 1: Cold tenant t2 registers and opens a channel while t0 and t1 fill all active
+        // slots. Automatic LRU eviction must evict idle t0 (oldest) and allow t2 to activate.
+        let t2 = self.wallet_call(2, |reply| WalletCommand::Register { reply })?;
+        let ch2 = self
+            .wallet_call(2, |reply| WalletCommand::OpenChannel {
+                funding_amount: TENANT_FUNDING_AMOUNT,
+                reply,
+            })
+            .context(
+                "LSP-02 VIOLATION: cold tenant t2 locked out while active slots held only idle tenants",
+            )?;
+        self.wait_tenant_channel_online(&t2, ch2)?;
+        self.wait_tenant_idle(&t2)?;
+
+        let statuses = self.lsp_call(LspServiceMessage::ListTenants)?;
+        let is_active = |id: &TenantId| {
+            statuses
+                .iter()
+                .find(|s| &s.record.tenant_id == id)
+                .is_some_and(|s| s.runtime_status == fnn::lsp::TenantRuntimeStatus::Active)
+        };
+        ensure!(
+            !is_active(&t0) && is_active(&t1) && is_active(&t2),
+            "expected LRU idle t0 to be evicted leaving t1 & t2 active; got {:?}",
+            statuses
+        );
+
+        // Phase 2: Cold tenant t0 creates an invoice (auto-evicting LRU t1), then gets evicted
+        // itself when t2 is touched and t1 re-activates; then receives a buffered incoming payment
+        // and wakes up without manual eviction.
+        let pre1 = Hash256::from([0x81; 32]);
+        let hash1: Hash256 = HashAlgorithm::CkbHash.hash(pre1).into();
+        let inv0 = self.wallet_call(0, |reply| WalletCommand::CreateHoldInvoice {
+            amount: 500 * 100_000_000,
+            payment_hash: hash1,
+            preimage: pre1,
+            reply,
+        })?;
+        self.wait_tenant_idle(&t0)?;
+
+        // Touch t2 so t0 is LRU, then activate t1 -> t0 becomes cold.
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(t2.clone(), reply))?;
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(t1.clone(), reply))?;
+        self.wait_tenant_idle(&t1)?;
+        self.wait_tenant_idle(&t2)?;
+
+        let sent1 = self.pay(
+            PUBLIC_PAYER_A,
+            SendPaymentCommand {
+                invoice: Some(inv0.invoice_address),
+                ..Default::default()
+            },
+        )?;
+        ensure!(sent1 == hash1);
+        self.until("cold t0 incoming payment buffered as Deferred", |s| {
+            Ok(s.lsp_delivery_now(hash1)
+                .filter(|d| matches!(d.status, LspPaymentDeliveryStatus::Deferred)))
+        })?;
+
+        // Wake cold t0 directly without manual eviction; LRU idle t2 is evicted automatically.
+        let _ = self
+            .lsp_call(|reply| LspServiceMessage::EnsureTenant(t0.clone(), reply))
+            .context("LSP-02 VIOLATION: cold tenant t0 failed to wake for buffered payment")?;
+        self.wait_tenant_channel_online(&t0, ch0)?;
+        self.until("woken t0 receives buffered hold invoice", |s| {
+            Ok((s
+                .wallet_invoice_status_from_store(&t0, hash1)
+                .unwrap_or(None)
+                == Some(CkbInvoiceStatus::Received))
+            .then_some(()))
+        })?;
+        self.wallet_call(0, |reply| WalletCommand::SettleInvoice {
+            payment_hash: hash1,
+            preimage: pre1,
+            reply,
+        })?;
+        self.until("t0 buffered payment succeeds", |s| {
+            Ok(
+                (s.runtime.payment_status(PUBLIC_PAYER_A, hash1) == Some(PaymentStatus::Success))
+                    .then_some(()),
+            )
+        })?;
+
+        // Phase 3: Busy tenant safety — keep t0 busy with an unsettled hold TLC (older than t1),
+        // then activate cold t2. LRU eviction MUST skip busy t0 and evict idle t1 instead.
+        let pre2 = Hash256::from([0x82; 32]);
+        let hash2: Hash256 = HashAlgorithm::CkbHash.hash(pre2).into();
+        let inv0_busy = self.wallet_call(0, |reply| WalletCommand::CreateHoldInvoice {
+            amount: 500 * 100_000_000,
+            payment_hash: hash2,
+            preimage: pre2,
+            reply,
+        })?;
+        let _ = self.pay(
+            PUBLIC_PAYER_A,
+            SendPaymentCommand {
+                invoice: Some(inv0_busy.invoice_address),
+                ..Default::default()
+            },
+        )?;
+        self.until("t0 receives hold invoice and holds active TLC", |s| {
+            Ok((s
+                .wallet_invoice_status_from_store(&t0, hash2)
+                .unwrap_or(None)
+                == Some(CkbInvoiceStatus::Received))
+            .then_some(()))
+        })?;
+        // Touch t1 so t0 is strictly older in LRU order than idle t1.
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(t1.clone(), reply))?;
+        self.wait_tenant_idle(&t1)?;
+
+        // Activate cold t2 -> must skip busy t0 and evict idle t1!
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(t2.clone(), reply))?;
+        let statuses_after = self.lsp_call(LspServiceMessage::ListTenants)?;
+        let active_after = |id: &TenantId| {
+            statuses_after
+                .iter()
+                .find(|s| &s.record.tenant_id == id)
+                .is_some_and(|s| s.runtime_status == fnn::lsp::TenantRuntimeStatus::Active)
+        };
+        ensure!(
+            active_after(&t0) && !active_after(&t1) && active_after(&t2),
+            "expected busy t0 to be preserved and idle t1 to be evicted when t2 activated; got {:?}",
+            statuses_after
+        );
+
+        // Settle t0's hold invoice cleanly.
+        self.wallet_call(0, |reply| WalletCommand::SettleInvoice {
+            payment_hash: hash2,
+            preimage: pre2,
+            reply,
+        })?;
+        self.until("t0 busy-protected payment succeeds", |s| {
+            Ok(
+                (s.runtime.payment_status(PUBLIC_PAYER_A, hash2) == Some(PaymentStatus::Success))
+                    .then_some(()),
+            )
+        })?;
+        self.wait_tenant_idle(&t0)?;
+        self.until("public payer edge TLCs drained", |s| {
+            let drained = s
+                .runtime
+                .channel(PUBLIC_PAYER_A, &edge.channel)
+                .is_some_and(|ch| ch.tlc_state.offered_tlcs.tlcs.is_empty());
+            Ok(drained.then_some(()))
+        })?;
+
+        self.coverage.hit("lsp_active_tenant_lru_eviction");
+        self.runtime
+            .note(format_args!("lsp_active_tenant_lru_eviction passed"));
+        Ok(())
+    }
+
     /// Regression for RPC-01: a hosted tenant token with `write("watchtower")` must NOT be able
     /// to spoof `RpcContext { node_id: "local", tenant_scoped: false }` via standalone or batch
     /// JSON-RPC notifications to mutate/delete host or cross-tenant watchtower state.
@@ -1485,16 +1677,13 @@ impl Driver {
         })?;
         self.wait_tenant_channel_online(&tenant_ids[1], ch1)?;
 
-        // Verify max_active_tenants=2 rejects starting SDK-2 while SDK-0 and SDK-1 are active,
-        // then evict idle SDK-1 so SDK-2 opens its channel cleanly and returns cold.
-        let limit_err = self
-            .lsp_call_raw(|reply| LspServiceMessage::EnsureTenant(tenant_ids[2].clone(), reply))?;
-        ensure!(
-            limit_err.is_err(),
-            "max_active_tenants=2 unexpectedly allowed a 3rd active tenant"
-        );
+        // LSP-02: with max_active_tenants=2 occupied by idle SDK-0 and SDK-1, touching SDK-0
+        // makes SDK-1 LRU so EnsureTenant(SDK-2) automatically evicts SDK-1 and opens ch2, then
+        // touching SDK-0 and EnsureTenant(SDK-1) automatically evicts SDK-2 cleanly.
+        self.wait_tenant_idle(&tenant_ids[0])?;
         self.wait_tenant_idle(&tenant_ids[1])?;
-        self.evict_tenant_when_idle(&tenant_ids[1])?;
+        let _ =
+            self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[0].clone(), reply))?;
         let _ =
             self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[2].clone(), reply))?;
         let ch2 = self.wallet_call(2, |reply| WalletCommand::OpenChannel {
@@ -1503,7 +1692,8 @@ impl Driver {
         })?;
         self.wait_tenant_channel_online(&tenant_ids[2], ch2)?;
         self.wait_tenant_idle(&tenant_ids[2])?;
-        self.evict_tenant_when_idle(&tenant_ids[2])?;
+        let _ =
+            self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[0].clone(), reply))?;
         let _ =
             self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[1].clone(), reply))?;
         self.wait_tenant_channel_online(&tenant_ids[1], ch1)?;
@@ -2984,18 +3174,15 @@ impl Driver {
                 Ok(s.lsp_delivery_now(payment_hash)
                     .filter(|d| matches!(d.status, LspPaymentDeliveryStatus::Deferred)))
             })?;
-            // Capacity cap must still block EnsureTenant(SDK-2) until an active slot is freed.
-            let full_err = self.lsp_call_raw(|reply| {
-                LspServiceMessage::EnsureTenant(tenant_ids[2].clone(), reply)
-            })?;
-            ensure!(
-                full_err.is_err(),
-                "expected active tenant limit error while SDK-0 and SDK-1 are active"
-            );
+            // LSP-02: when both active slots hold idle tenants, touching SDK-0 makes SDK-1 LRU
+            // so EnsureTenant(SDK-2) automatically evicts idle SDK-1 without manual intervention.
+            self.wait_tenant_idle(&tenant_ids[0])?;
             self.wait_tenant_idle(&tenant_ids[1])?;
-            self.evict_tenant_when_idle(&tenant_ids[1])?;
+            let _ = self
+                .lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[0].clone(), reply))?;
             let _ = self
                 .lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[2].clone(), reply))?;
+            self.coverage.hit("lsp_random_auto_lru_eviction");
             self.until("woken SDK-2 receives buffered hold invoice", |s| {
                 Ok((s
                     .wallet_invoice_status_from_store(&tenant_ids[2], payment_hash)
@@ -3020,7 +3207,9 @@ impl Driver {
                 },
             )?;
             self.wait_tenant_idle(&tenant_ids[2])?;
-            self.evict_tenant_when_idle(&tenant_ids[2])?;
+            // Touch SDK-0 so SDK-2 is LRU, then re-activate SDK-1 via automatic LRU eviction.
+            let _ = self
+                .lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[0].clone(), reply))?;
             let _ = self
                 .lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[1].clone(), reply))?;
             self.wait_tenant_channel_online(&tenant_ids[1], tenant_channels[1])?;

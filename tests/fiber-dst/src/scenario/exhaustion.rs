@@ -1058,10 +1058,23 @@ impl Driver {
                 ));
             }
             (Err(evict_err), Ok(_)) => {
-                bail!(
-                    "max_active_tenants violated: refusing tenant {} blocked eviction ({evict_err}) yet {} activated unexpectedly",
-                    WALLET_HOSTS[1], WALLET_HOSTS[2]
+                // LSP-02: busy refusing tenant_1 stayed protected while idle tenant_0 was
+                // automatically LRU-evicted so honest SDK-2 was not starved (active_tenants == 2).
+                let statuses = self.lsp_call(LspServiceMessage::ListTenants)?;
+                let active_count = statuses
+                    .iter()
+                    .filter(|s| s.runtime_status == fnn::lsp::TenantRuntimeStatus::Active)
+                    .count();
+                ensure!(
+                    active_count <= 2,
+                    "max_active_tenants=2 violated: {active_count} active tenants after auto-LRU eviction"
                 );
+                self.coverage
+                    .hit("exhaustion_lsp_refusal_auto_lru_evicted_idle_peer");
+                self.runtime.note(format_args!(
+                    "Probe C diagnostic: refusing tenant {} blocked direct eviction ({evict_err}) while honest {} activated via automatic LRU eviction of idle peer",
+                    WALLET_HOSTS[1], WALLET_HOSTS[2]
+                ));
             }
         }
 

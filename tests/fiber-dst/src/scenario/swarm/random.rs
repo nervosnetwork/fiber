@@ -2370,6 +2370,41 @@ impl Driver {
         self.wait_tenant_idle(&attacker_id)?;
         self.wait_tenant_idle(&victim_id)?;
         self.coverage.hit("chaos_lsp_cross_tenant_duplicate_hash");
+
+        // 3. LSP-02 chaos op: saturate max_active_tenants=2 with idle victim/attacker in seeded
+        //    LRU order, activate cold tenant[0] without manual eviction, verify the exact LRU
+        //    tenant is evicted, then re-activate the evicted tenant via auto-LRU eviction.
+        let cold_id = lsp_state.tenant_ids[0].clone();
+        let (lru_id, mru_id) = if rng.random_bool(0.5) {
+            (victim_id.clone(), attacker_id.clone())
+        } else {
+            (attacker_id.clone(), victim_id.clone())
+        };
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(lru_id.clone(), reply))?;
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(mru_id.clone(), reply))?;
+        self.wait_tenant_idle(&lru_id)?;
+        self.wait_tenant_idle(&mru_id)?;
+
+        let _ = self
+            .lsp_call(|reply| LspServiceMessage::EnsureTenant(cold_id.clone(), reply))
+            .context("chaos LSP-02 VIOLATION: cold tenant blocked by idle active slots")?;
+        let statuses = self.lsp_call(LspServiceMessage::ListTenants)?;
+        let is_active = |id: &fnn::lsp::TenantId| {
+            statuses
+                .iter()
+                .find(|s| &s.record.tenant_id == id)
+                .is_some_and(|s| s.runtime_status == fnn::lsp::TenantRuntimeStatus::Active)
+        };
+        ensure!(
+            !is_active(&lru_id) && is_active(&mru_id) && is_active(&cold_id),
+            "chaos LSP-02 expected LRU {lru_id} evicted while {mru_id} & {cold_id} active; got {:?}",
+            statuses
+        );
+        // Restore victim & attacker active via automatic LRU eviction of cold_id.
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(mru_id.clone(), reply))?;
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(lru_id.clone(), reply))?;
+        self.wait_tenant_idle(&lru_id)?;
+        self.coverage.hit("chaos_lsp_active_tenant_lru_eviction");
         Ok(())
     }
 

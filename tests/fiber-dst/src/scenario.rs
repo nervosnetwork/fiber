@@ -204,6 +204,9 @@ pub enum Scenario {
     HistoricalP0Regressions,
     /// Regression for LSP-01: cross-tenant duplicate payment_hash must not block victim deliveries.
     LspCrossTenantDeliveryIsolation,
+    /// Regression for LSP-02: idle active tenants must be automatically LRU-evicted so cold
+    /// tenants are never locked out of RPCs or incoming payments while busy tenants stay protected.
+    LspActiveTenantLruEviction,
     /// Regression for RPC-01: watchtower JSON-RPC notifications (standalone & batch) must not spoof RpcContext.
     RpcWatchtowerNotifySpoofing,
     /// WT-01: Counterparty settles balance slot first while unexpired HTLC remains in pending_htlcs;
@@ -298,6 +301,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         | Scenario::ByzantineStaleAndTamper
                         | Scenario::LspAdversarialExhaustion
                         | Scenario::LspCrossTenantDeliveryIsolation
+                        | Scenario::LspActiveTenantLruEviction
                         | Scenario::RpcWatchtowerNotifySpoofing
                         | Scenario::HardeningProbe(
                             HardeningProbe::FinalizedForceCloseHostedTenantIdle
@@ -362,6 +366,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         Scenario::LspRpcAndBufferDos
                             | Scenario::LspAdversarialExhaustion
                             | Scenario::LspCrossTenantDeliveryIsolation
+                            | Scenario::LspActiveTenantLruEviction
                             | Scenario::RpcWatchtowerNotifySpoofing
                     );
                 let lsp = has_lsp.then(|| {
@@ -505,6 +510,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     Scenario::LspCrossTenantDeliveryIsolation => {
                         driver.lsp_cross_tenant_delivery_isolation()
                     }
+                    Scenario::LspActiveTenantLruEviction => driver.lsp_active_tenant_lru_eviction(),
                     Scenario::RpcWatchtowerNotifySpoofing => {
                         driver.rpc_watchtower_notify_spoofing()
                     }

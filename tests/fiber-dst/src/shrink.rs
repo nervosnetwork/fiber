@@ -409,6 +409,7 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "subsystem-suite" => Scenario::SubsystemSuite,
         "historical-p0" => Scenario::HistoricalP0Regressions,
         "lsp-cross-tenant-delivery-isolation" => Scenario::LspCrossTenantDeliveryIsolation,
+        "lsp-active-tenant-lru-eviction" => Scenario::LspActiveTenantLruEviction,
         "rpc-watchtower-notify-spoofing" => Scenario::RpcWatchtowerNotifySpoofing,
         "watchtower-terminal-sweep-pending-htlc" => Scenario::WatchtowerTerminalSweepPendingHtlc,
         "watchtower-combined-terminal-witness" => Scenario::WatchtowerCombinedTerminalWitness,

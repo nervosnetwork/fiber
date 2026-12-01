@@ -476,21 +476,31 @@ impl Driver {
         })?;
         self.wait_tenant_channel_online(&tenant_1, ch_1)?;
 
-        // Confirm max_active_tenants=2 is actively enforced via real admin JSON-RPC (`lsp_ensure_tenant`).
-        let slot_limit_res = self.dos_admin_rpc_raw(
+        // Confirm max_active_tenants=2 is actively enforced via real admin JSON-RPC
+        // (`lsp_ensure_tenant`): activating cold SDK-2 automatically LRU-evicts an idle slot so
+        // `active_tenants` remains capped at 2, then restore SDK-0 & SDK-1 active.
+        self.wait_tenant_idle(&tenant_0)?;
+        self.wait_tenant_idle(&tenant_1)?;
+        let _ = self.dos_admin_rpc(
             "lsp_ensure_tenant",
             json!([{"tenant_id": tenant_2.as_str()}]),
-        );
-        ensure!(
-            slot_limit_res.is_err(),
-            "max_active_tenants=2 unexpectedly allowed activating cold tenant SDK-2 via lsp_ensure_tenant"
-        );
+        )?;
         let status: LspServiceStatus =
             serde_json::from_value(self.dos_admin_rpc("lsp_get_status", json!([]))?)?;
         ensure!(
             status.active_tenants == 2 && status.registered_tenants == 3,
             "unexpected lsp_get_status: {status:?}"
         );
+        let _ = self.dos_admin_rpc(
+            "lsp_ensure_tenant",
+            json!([{"tenant_id": tenant_1.as_str()}]),
+        )?;
+        let _ = self.dos_admin_rpc(
+            "lsp_ensure_tenant",
+            json!([{"tenant_id": tenant_0.as_str()}]),
+        )?;
+        self.wait_tenant_channel_online(&tenant_0, ch_0)?;
+        self.wait_tenant_channel_online(&tenant_1, ch_1)?;
         let list: ListLspTenantsResult =
             serde_json::from_value(self.dos_admin_rpc("lsp_list_tenants", json!([]))?)?;
         ensure!(

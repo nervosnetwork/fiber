@@ -81,6 +81,7 @@ fn emit_fixture_trace() {
         }
         "subsystem-suite" => Scenario::SubsystemSuite,
         "lsp-cross-tenant-delivery-isolation" => Scenario::LspCrossTenantDeliveryIsolation,
+        "lsp-active-tenant-lru-eviction" => Scenario::LspActiveTenantLruEviction,
         "rpc-watchtower-notify-spoofing" => Scenario::RpcWatchtowerNotifySpoofing,
         other if other.starts_with("legacy-random:") => {
             let parts: Vec<_> = other.split(':').collect();
@@ -941,6 +942,16 @@ fn lsp_cross_tenant_delivery_isolation_replays_across_processes() {
         trace,
         run_fixture("lsp-cross-tenant-delivery-isolation", "42")
     );
+}
+
+#[test]
+fn lsp_active_tenant_lru_eviction_replays_across_processes() {
+    let trace = run_fixture("lsp-active-tenant-lru-eviction", "42");
+    assert!(
+        trace.contains("lsp_active_tenant_lru_eviction passed"),
+        "missing pass marker in trace"
+    );
+    assert_eq!(trace, run_fixture("lsp-active-tenant-lru-eviction", "42"));
 }
 
 #[test]
