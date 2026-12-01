@@ -7217,11 +7217,15 @@ impl ChannelActorState {
         if self.connectivity_state == ChannelConnectivityState::Online {
             let now = now_timestamp_as_millis_u64();
             if let Some(started) = self.ack_peer_wait_v2() {
-                let elapsed = now.saturating_sub(started);
-                self.ephemeral_config.paused_ack_peer_response_wait_ms = self
-                    .ephemeral_config
-                    .paused_ack_peer_response_wait_ms
-                    .max(elapsed);
+                // Do not charge time spent blocked on a local external signer to the peer's
+                // acknowledgment budget; keep the previously accrued peer wait intact.
+                if self.signing_context.pending_signature.is_none() {
+                    let elapsed = now.saturating_sub(started);
+                    self.ephemeral_config.paused_ack_peer_response_wait_ms = self
+                        .ephemeral_config
+                        .paused_ack_peer_response_wait_ms
+                        .max(elapsed);
+                }
             } else {
                 self.ephemeral_config.paused_ack_peer_response_wait_ms = 0;
             }

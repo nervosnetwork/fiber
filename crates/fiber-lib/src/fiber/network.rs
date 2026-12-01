@@ -443,18 +443,21 @@ fn onchain_upstream_relay_already_handled(
     channel_state: &ChannelActorState,
     forwarding_tlc_id: u64,
     reason: &RemoveTlcReason,
+    onchain_outcome_recorded: bool,
 ) -> bool {
+    if channel_state.is_closed()
+        && channel_state.is_waiting_onchain_settlement()
+        && matches!(reason, RemoveTlcReason::RemoveTlcFulfill(_))
+    {
+        // A force-closed upstream channel still awaiting on-chain settlement may already have a
+        // matching `removed_reason` before the watchtower durably receives `PreimageCreated`.
+        // Keep retrying until an on-chain outcome is recorded or settlement finishes.
+        return onchain_outcome_recorded;
+    }
     if onchain_upstream_removed_reason_matches(channel_state, forwarding_tlc_id, reason) {
         return true;
     }
-    if !channel_state.is_closed() {
-        return false;
-    }
-    // A force-closed upstream channel that is still waiting for on-chain settlement still needs
-    // the preimage to claim its incoming TLC. Never discard a fulfillment relay until either the
-    // upstream TLC settled on-chain (matched above) or the upstream channel finished settlement.
-    !(matches!(reason, RemoveTlcReason::RemoveTlcFulfill(_))
-        && channel_state.is_waiting_onchain_settlement())
+    channel_state.is_closed()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3260,7 +3263,11 @@ where
             } => {
                 state.pending_remove_tlcs.remove(&(channel_id, tlc_id));
                 match result {
-                    Ok(()) | Err(ProcessingChannelError::WaitingTlcAck) => {
+                    Ok(()) => {
+                        // Applied live removals already deleted the hold row inside `ChannelActor`
+                        // before replying, so avoid a redundant SQLite delete here.
+                    }
+                    Err(ProcessingChannelError::WaitingTlcAck) => {
                         if let Some(payment_hash) = hold_payment_hash {
                             self.store
                                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc_id);
@@ -3960,12 +3967,21 @@ where
                             Err(err) => {
                                 let upstream_state =
                                     self.store.get_channel_actor_state(&forwarding_channel_id);
+                                let onchain_outcome_recorded = self
+                                    .store
+                                    .get_onchain_tlc_settlement(
+                                        &forwarding_channel_id,
+                                        TLCId::Received(forwarding_tlc_id),
+                                        &payment_hash,
+                                    )
+                                    .is_some();
                                 let already_handled_upstream =
                                     upstream_state.as_ref().is_some_and(|channel_state| {
                                         onchain_upstream_relay_already_handled(
                                             channel_state,
                                             forwarding_tlc_id,
                                             &reason,
+                                            onchain_outcome_recorded,
                                         )
                                     });
                                 if !already_handled_upstream {
@@ -9132,20 +9148,20 @@ where
             pending_open.1.open_channel.commitment_delay_epoch,
         )?;
 
+        let shutdown_script =
+            shutdown_script.unwrap_or_else(|| self.default_shutdown_script.clone());
+        let (funding_amount, reserved_ckb_amount) = get_funding_and_reserved_amount(
+            funding_amount,
+            &shutdown_script,
+            &pending_open.1.open_channel.funding_udt_type_script,
+        )?;
+
         let (remote_pubkey, pending_open) = self
             .to_be_accepted_channels
             .remove(&temp_channel_id)
             .ok_or(ProcessingChannelError::InvalidParameter(
             format!("No channel with temp id {:?} found", &temp_channel_id),
         ))?;
-
-        let shutdown_script =
-            shutdown_script.unwrap_or_else(|| self.default_shutdown_script.clone());
-        let (funding_amount, reserved_ckb_amount) = get_funding_and_reserved_amount(
-            funding_amount,
-            &shutdown_script,
-            &pending_open.open_channel.funding_udt_type_script,
-        )?;
 
         let network = self.network.clone();
         let id = pending_open.open_channel.channel_id;
@@ -10025,6 +10041,24 @@ where
                     }
                 }
             }
+            if !channel_actor_state.is_closed()
+                && self
+                    .store
+                    .get_channel_open_record(&channel_id)
+                    .is_some_and(|r| r.status == ChannelOpeningStatus::Failed)
+            {
+                // Finish a recorded funding abort that crashed between writing
+                // `ChannelOpeningStatus::Failed` and persisting `Closed(FUNDING_ABORTED)`.
+                let signing_update = self.signing_events.prepare_removed(channel_id);
+                self.store.delete_channel_actor_state(&channel_id);
+                signing_update.publish();
+                self.network
+                    .send_message(FiberActorMessage::new_notification(
+                        NetworkServiceEvent::ChannelFundingAborted(channel_id),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+                continue;
+            }
             if channel_actor_state.offline_restore_mode().is_none() {
                 continue;
             }
@@ -10046,6 +10080,12 @@ where
         let now_ms = now_timestamp_as_millis_u64();
         let offer_ttl_ms = self.to_be_accepted_channels.ttl_ms;
         for record in self.store.get_channel_open_records() {
+            let needs_abort_replay = record.status == ChannelOpeningStatus::Failed;
+            let needs_offer_expiry =
+                record.is_acceptor && record.status == ChannelOpeningStatus::WaitingForPeer;
+            if !needs_abort_replay && !needs_offer_expiry {
+                continue;
+            }
             if self
                 .store
                 .get_channel_actor_state(&record.channel_id)
@@ -10053,13 +10093,13 @@ where
             {
                 continue;
             }
-            if record.status == ChannelOpeningStatus::Failed {
+            if needs_abort_replay {
                 self.network
                     .send_message(FiberActorMessage::new_notification(
                         NetworkServiceEvent::ChannelFundingAborted(record.channel_id),
                     ))
                     .expect(ASSUME_NETWORK_MYSELF_ALIVE);
-            } else if record.is_acceptor && record.status == ChannelOpeningStatus::WaitingForPeer {
+            } else if needs_offer_expiry {
                 if now_ms.saturating_sub(record.created_at) >= offer_ttl_ms {
                     self.store.delete_channel_open_record(&record.channel_id);
                     self.network
@@ -10080,7 +10120,7 @@ where
         if open_channels.is_empty() {
             return;
         }
-        let existing_holds = self.store.get_node_hold_tlcs();
+        let mut existing_holds = self.store.get_node_hold_tlcs();
         let now = now_timestamp_as_millis_u64();
         let default_expire_at = now.saturating_add(crate::fiber::config::DEFAULT_HOLD_TLC_TIMEOUT);
 
@@ -10108,6 +10148,19 @@ where
                 }
                 // #2: Wait for final-hop validation (AppliedFlags::ADD) before recovering settlement.
                 if !tlc.applied_flags.contains(AppliedFlags::ADD) {
+                    continue;
+                }
+                // #6: Skip shards that already have a queued `RemoveTlcFail` in
+                // `retryable_tlc_operations` so recovery never recreates a hold row for them.
+                if channel.retryable_tlc_operations.iter().any(|op| {
+                    matches!(
+                        op,
+                        fiber_types::RetryableTlcOperation::RemoveTlc(
+                            id,
+                            RemoveTlcReason::RemoveTlcFail(_)
+                        ) if *id == tlc.tlc_id
+                    )
+                }) {
                     continue;
                 }
                 let TLCId::Received(tlc_id) = tlc.tlc_id else {
@@ -10182,14 +10235,17 @@ where
                 } else {
                     default_expire_at
                 };
-                self.store.insert_payment_hold_tlc(
-                    tlc.payment_hash,
-                    crate::fiber::types::HoldTlc {
-                        channel_id,
-                        tlc_id,
-                        hold_expire_at,
-                    },
-                );
+                let hold_tlc = crate::fiber::types::HoldTlc {
+                    channel_id,
+                    tlc_id,
+                    hold_expire_at,
+                };
+                self.store
+                    .insert_payment_hold_tlc(tlc.payment_hash, hold_tlc.clone());
+                existing_holds
+                    .entry(tlc.payment_hash)
+                    .or_default()
+                    .push(hold_tlc);
             }
         }
     }
@@ -10376,6 +10432,11 @@ where
         force: bool,
         close_by_us: bool,
     ) {
+        let already_durably_closed = !force
+            && self
+                .store
+                .get_channel_actor_state(channel_id)
+                .is_some_and(|st| st.is_closed());
         match self.channels.get(channel_id) {
             Some(channel_actor) => {
                 let _ = channel_actor.send_message(ChannelActorMessage::Event(
@@ -10428,14 +10489,15 @@ where
                 let channels = &self.channels;
                 self.published_channel_closed.retain(|(cid, _)| {
                     channels.contains_key(cid)
-                        || !store
+                        || store
                             .get_channel_actor_state(cid)
-                            .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)))
+                            .is_some_and(|st| !matches!(st.state, ChannelState::Closed(_)))
                 });
             }
-            if self
-                .published_channel_closed
-                .insert((*channel_id, tx_hash.clone()))
+            if !already_durably_closed
+                && self
+                    .published_channel_closed
+                    .insert((*channel_id, tx_hash.clone()))
             {
                 // Notify outside observers at most once per (channel_id, tx_hash).
                 self.network

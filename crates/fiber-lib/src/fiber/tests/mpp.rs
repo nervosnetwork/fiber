@@ -4565,7 +4565,7 @@ async fn test_restart_rearms_incomplete_mpp_hold_timer_at_persisted_deadline() {
     // 1,000ms sleeping in `NetworkNode::restart()`, keeping full margin under the 3s sweep.
     node_0.stop().await;
     node_1.stop().await;
-    let hold_expire_at = crate::now_timestamp_as_millis_u64() + 1_200;
+    let hold_expire_at = crate::now_timestamp_as_millis_u64() + 2_000;
     let mut channel_state = node_1.get_channel_actor_state(channel_id);
     channel_state
         .tlc_state
