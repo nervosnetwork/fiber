@@ -547,6 +547,12 @@ impl Driver {
             let mut ch_hold_rng = StdRng::seed_from_u64(seed ^ 0x4348_3031_4449_4631);
             self.run_random_peer_shutdown_during_hold_tlc(topology.core, &mut ch_hold_rng)?;
             self.run_random_cross_asset_tlc_probe(topology.core, &mut ch_hold_rng)?;
+            self.run_random_channel_fee_and_onion_adversarial_probe(
+                &edges,
+                &excluded,
+                topology.core,
+                &mut ch_hold_rng,
+            )?;
             self.run_random_adversarial_gossip_chaos(seed)?;
         }
         ensure!(reconciled == payments);
@@ -3325,6 +3331,426 @@ impl Driver {
         )?;
         self.coverage
             .hit("chaos_watchtower_early_sweep_or_combined_terminal");
+        Ok(())
+    }
+
+    /// Seeded Swarm chaos probe generalizing CH-02 (wrong-asset TLC custom_records poisoning +
+    /// hold-invoice onion preimage injection), CH-03 (excessive `commitment_fee_rate` in
+    /// `OpenChannelV2`), and CH-04 (oversized peer `close_script` in `ShutdownV2` inflating
+    /// initiator fee past local budget).
+    fn run_random_channel_fee_and_onion_adversarial_probe(
+        &mut self,
+        edges: &[Edge],
+        excluded: &[Hash256],
+        core: [usize; 4],
+        rng: &mut StdRng,
+    ) -> Result<()> {
+        use crate::host::{FrameKindFilter, FrameMatcher};
+        use crate::scenario::receive;
+        use ckb_types::core::{Capacity, EpochNumberWithFraction, FeeRate};
+        use ckb_types::packed::{CellOutput, Script};
+        use ckb_types::prelude::{Builder, Entity, Pack};
+        use fnn::fiber::channel::{
+            ChannelActorStateStore, ChannelCommand, ChannelCommandWithId, ShutdownCommand,
+            DEFAULT_FEE_RATE, MAX_TLC_NUMBER_IN_FLIGHT, MIN_COMMITMENT_DELAY_EPOCHS,
+        };
+        use fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
+        use fnn::fiber::network::get_chain_hash;
+        use fnn::fiber::payment::SendPaymentWithRouterCommand;
+        use fnn::fiber::types::{ChannelFlags, FiberMessage, OpenChannelV2, ShutdownV2};
+        use fnn::fiber::{ChannelState, FiberActorCommand, HashAlgorithm, PaymentStatus, Privkey};
+        use fnn::fiber_types::{
+            AddTlcCommand, PaymentCustomRecords, PaymentHopData, PeeledPaymentOnionPacket,
+            RouterHop,
+        };
+        use fnn::invoice::{
+            CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore, PreimageStore,
+        };
+        use rand::RngCore;
+        use secp256k1::SECP256K1;
+
+        // 1. CH-02 + CH-03 on a live ready CKB edge from the mesh
+        if let Some(candidate) = edges.iter().find(|e| {
+            !excluded.contains(&e.channel)
+                && self
+                    .runtime
+                    .channel_online(e.sender, e.receiver, &e.channel)
+                && self
+                    .runtime
+                    .channel(e.sender, &e.channel)
+                    .is_some_and(|st| {
+                        st.is_ready()
+                            && st.funding_udt_type_script.is_none()
+                            && st.get_local_balance() >= 600 * 100_000_000
+                    })
+        }) {
+            let (payer, payee, channel) = (candidate.sender, candidate.receiver, candidate.channel);
+            let payer_state = self
+                .runtime
+                .channel(payer, &channel)
+                .context("ch02/03 chaos payer channel")?;
+            let funding = payer_state
+                .get_funding_transaction_outpoint()
+                .context("ch02/03 chaos funding outpoint")?;
+            let valid_nonce = payer_state
+                .session
+                .remote_nonce
+                .clone()
+                .or_else(|| payer_state.session.bootstrap_remote_nonce.clone());
+            let shutdown_script = payer_state.get_local_shutdown_script();
+            let payee_key = Privkey::from([(payee + 1) as u8; 32]);
+
+            // CH-02 Part A: wrong-asset CKB TLC targeting an Open UDT invoice must not persist custom_records.
+            let mut p1_bytes = [0u8; 32];
+            let mut s1_bytes = [0u8; 32];
+            rng.fill_bytes(&mut p1_bytes);
+            rng.fill_bytes(&mut s1_bytes);
+            let udt_preimage = Hash256::from(p1_bytes);
+            let udt_hash: Hash256 = HashAlgorithm::CkbHash.hash(udt_preimage).into();
+            let udt_secret = Hash256::from(s1_bytes);
+            let udt_amount: u128 = rng.random_range(1_000..=50_000);
+            let udt_invoice = InvoiceBuilder::new(Currency::Fibd)
+                .amount(Some(udt_amount))
+                .payment_hash(udt_hash)
+                .payment_secret(udt_secret)
+                .udt_type_script(Script::default())
+                .payee_pub_key(self.runtime.peers[payee].into())
+                .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+            let mut add_udt = self.runtime.request(payee, |reply| {
+                FiberActorCommand::AddInvoice(udt_invoice, Some(udt_preimage), reply)
+            })?;
+            self.until("chaos CH-02 add UDT invoice", |_| {
+                receive(&mut add_udt)?.transpose().map_err(Into::into)
+            })?;
+            let decoy_ckb = InvoiceBuilder::new(Currency::Fibd)
+                .amount(Some(udt_amount))
+                .payment_hash(udt_hash)
+                .payment_secret(udt_secret)
+                .payee_pub_key(self.runtime.peers[payee].into())
+                .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+            let poison_records = PaymentCustomRecords {
+                data: [(1u32, b"chaos-poisoned-record".to_vec())]
+                    .into_iter()
+                    .collect(),
+            };
+            let pay_reply = self.runtime.request(payer, |reply| {
+                FiberActorCommand::SendPaymentWithRouter(
+                    SendPaymentWithRouterCommand {
+                        invoice: Some(decoy_ckb.to_string()),
+                        router: vec![RouterHop {
+                            target: self.runtime.peers[payee],
+                            channel_outpoint: funding.clone(),
+                            amount_received: udt_amount,
+                            incoming_tlc_expiry: DEFAULT_FINAL_TLC_EXPIRY_DELTA,
+                        }],
+                        custom_records: Some(poison_records),
+                        ..Default::default()
+                    },
+                    reply,
+                )
+            })?;
+            ensure!(
+                self.reply("chaos CH-02 wrong-asset pay", pay_reply)?
+                    .payment_hash
+                    == udt_hash
+            );
+            self.until("chaos CH-02 wrong-asset payment fails", |s| {
+                Ok(
+                    (s.runtime.payment_status(payer, udt_hash) == Some(PaymentStatus::Failed))
+                        .then_some(()),
+                )
+            })?;
+            ensure!(
+                self.runtime
+                    .store(payee)?
+                    .get_payment_custom_records(&udt_hash)
+                    .is_none(),
+                "chaos CH-02 VIOLATION: wrong-asset TLC persisted custom_records"
+            );
+
+            // CH-02 Part B: onion-supplied preimage targeting an Open Hold Invoice must be rejected.
+            let mut p2_bytes = [0u8; 32];
+            rng.fill_bytes(&mut p2_bytes);
+            let hold_preimage = Hash256::from(p2_bytes);
+            let hold_hash: Hash256 = HashAlgorithm::CkbHash.hash(hold_preimage).into();
+            let hold_amount: u128 = 200 * 100_000_000;
+            let hold_invoice = InvoiceBuilder::new(Currency::Fibd)
+                .amount(Some(hold_amount))
+                .payment_hash(hold_hash)
+                .payee_pub_key(self.runtime.peers[payee].into())
+                .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+            let mut add_hold = self.runtime.request(payee, |reply| {
+                FiberActorCommand::AddInvoice(hold_invoice, None, reply)
+            })?;
+            self.until("chaos CH-02 add Hold invoice", |_| {
+                receive(&mut add_hold)?.transpose().map_err(Into::into)
+            })?;
+            let hold_expiry = self.clock_ms() + DEFAULT_FINAL_TLC_EXPIRY_DELTA * 2;
+            let mut session_bytes = [0u8; 32];
+            rng.fill_bytes(&mut session_bytes);
+            session_bytes[0] |= 1;
+            let peeled = PeeledPaymentOnionPacket::create(
+                Privkey::from(session_bytes),
+                vec![
+                    PaymentHopData {
+                        amount: hold_amount,
+                        expiry: hold_expiry,
+                        hash_algorithm: HashAlgorithm::CkbHash,
+                        next_hop: Some(self.runtime.peers[payee]),
+                        ..Default::default()
+                    },
+                    PaymentHopData {
+                        amount: hold_amount,
+                        expiry: hold_expiry,
+                        payment_preimage: Some(hold_preimage),
+                        hash_algorithm: HashAlgorithm::CkbHash,
+                        ..Default::default()
+                    },
+                ],
+                Some(hold_hash.as_ref().to_vec()),
+                SECP256K1,
+            )
+            .map_err(|e| anyhow::anyhow!("chaos CH-02 onion: {e:?}"))?;
+            let mut add_tlc = self.runtime.request(payer, |reply| {
+                FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                    channel_id: channel,
+                    command: ChannelCommand::AddTlc(
+                        AddTlcCommand {
+                            amount: hold_amount,
+                            payment_hash: hold_hash,
+                            attempt_id: None,
+                            expiry: hold_expiry,
+                            hash_algorithm: HashAlgorithm::CkbHash,
+                            onion_packet: peeled.next,
+                            shared_secret: [0u8; 32],
+                            is_trampoline_hop: false,
+                            previous_tlc: None,
+                            upstream_tlc_key: None,
+                        },
+                        reply,
+                    ),
+                })
+            })?;
+            let _ = self.until("chaos CH-02 send AddTlc with onion preimage", |_| {
+                receive(&mut add_tlc)?
+                    .transpose()
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))
+            })?;
+            for _ in 0..30 {
+                self.step()?;
+            }
+            ensure!(
+                self.runtime
+                    .store(payee)?
+                    .get_preimage(&hold_hash)
+                    .is_none(),
+                "chaos CH-02 VIOLATION: onion preimage persisted for Hold Invoice"
+            );
+            ensure!(
+                !matches!(
+                    self.runtime.store(payee)?.get_invoice_status(&hold_hash),
+                    Some(CkbInvoiceStatus::Paid)
+                ),
+                "chaos CH-02 VIOLATION: Hold Invoice auto-settled via onion preimage"
+            );
+            self.coverage
+                .hit("chaos_ch02_pre_validation_and_hold_preimage");
+
+            // CH-03: excessive commitment_fee_rate in OpenChannelV2 must be rejected.
+            if let Some(valid_nonce) = valid_nonce {
+                let mut cid_bytes = [0u8; 32];
+                rng.fill_bytes(&mut cid_bytes);
+                let forged_id = Hash256::from(cid_bytes);
+                let excessive_rate = rng.random_range(200_000..=50_000_000);
+                let forged_open = OpenChannelV2 {
+                    chain_hash: get_chain_hash(),
+                    channel_id: forged_id,
+                    funding_udt_type_script: Some(Script::default()),
+                    funding_amount: 10_000,
+                    shutdown_script,
+                    reserved_ckb_amount: 200 * 100_000_000,
+                    funding_fee_rate: DEFAULT_FEE_RATE,
+                    commitment_fee_rate: excessive_rate,
+                    commitment_delay_epoch: EpochNumberWithFraction::new(
+                        MIN_COMMITMENT_DELAY_EPOCHS,
+                        0,
+                        1,
+                    )
+                    .full_value(),
+                    max_tlc_value_in_flight: 10_000,
+                    max_tlc_number_in_flight: MAX_TLC_NUMBER_IN_FLIGHT,
+                    funding_pubkey: Privkey::from([0x71; 32]).pubkey(),
+                    tlc_basepoint: Privkey::from([0x72; 32]).pubkey(),
+                    first_per_commitment_point: Privkey::from([0x73; 32]).pubkey(),
+                    second_per_commitment_point: Privkey::from([0x74; 32]).pubkey(),
+                    channel_announcement_nonce: None,
+                    initial_commitment_nonce: valid_nonce,
+                    channel_flags: ChannelFlags::empty(),
+                    channel_features: 1,
+                };
+                let sent_before = self.runtime.links[&(payer, payee)].injected_sent();
+                let flood = Fault::FloodWire {
+                    from: payer,
+                    to: payee,
+                    actions: vec![crate::host::InjectedWireAction::SendFrame(
+                        FiberMessage::open_channel_v2(forged_open),
+                    )],
+                    allow_malformed_disconnect: false,
+                }
+                .inject(&mut self.runtime)?;
+                self.until("chaos CH-03 forged OpenChannelV2 delivered", |s| {
+                    Ok(
+                        (s.runtime.links[&(payer, payee)].injected_sent() > sent_before)
+                            .then_some(()),
+                    )
+                })?;
+                flood.heal(&mut self.runtime);
+                for _ in 0..25 {
+                    self.step()?;
+                }
+                ensure!(
+                    !self.runtime.nodes.borrow()[payee]
+                        .pending_channels
+                        .contains(&forged_id)
+                        && self.runtime.channel(payee, &forged_id).is_none(),
+                    "chaos CH-03 VIOLATION: excessive commitment_fee_rate={excessive_rate} accepted"
+                );
+                self.coverage
+                    .hit("chaos_ch03_excessive_commitment_fee_rate");
+            }
+        }
+
+        // 2. CH-04: open a dedicated CKB channel between core[0] and core[1], initiate shutdown
+        //    from core[1], inject an oversized peer ShutdownV2 from core[0], verify rejection,
+        //    then close cleanly via real cooperative shutdown to prove recovery.
+        let (peer_a, peer_b) = (core[0], core[1]);
+        if self.runtime.link(peer_a, peer_b) {
+            let ch = self
+                .open_between(peer_a, peer_b, FUNDING_AMOUNT, 0, false, OpeningFault::None)?
+                .channel;
+            let st_b = self
+                .runtime
+                .channel(peer_b, &ch)
+                .context("chaos CH-04 channel state")?;
+            if let Some(valid_nonce) = st_b
+                .session
+                .remote_nonce
+                .clone()
+                .or_else(|| st_b.session.bootstrap_remote_nonce.clone())
+            {
+                let local_occupied = CellOutput::new_builder()
+                    .lock(st_b.get_local_shutdown_script())
+                    .build()
+                    .occupied_capacity(Capacity::zero())?
+                    .as_u64();
+                let local_total_ckb = u64::try_from(st_b.to_local_amount)?
+                    .checked_add(st_b.local_reserved_ckb_amount)
+                    .context("chaos CH-04 total CKB")?;
+                let local_available_max_fee = local_total_ckb
+                    .checked_sub(local_occupied)
+                    .context("chaos CH-04 available fee")?;
+
+                let bh = Fault::BlackholePeer {
+                    from: peer_b,
+                    to: peer_a,
+                    matcher: FrameMatcher::channel(FrameKindFilter::ShutdownV2, ch),
+                }
+                .inject(&mut self.runtime)?;
+
+                let mut sd_reply = self.runtime.request(peer_b, |reply| {
+                    FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                        channel_id: ch,
+                        command: ChannelCommand::Shutdown(
+                            ShutdownCommand {
+                                close_script: None,
+                                fee_rate: Some(FeeRate::from_u64(local_available_max_fee)),
+                                force: false,
+                            },
+                            reply,
+                        ),
+                    })
+                })?;
+                self.until("chaos CH-04 initiator shutdown", |_| {
+                    receive(&mut sd_reply)?
+                        .transpose()
+                        .map_err(|e| anyhow::anyhow!("{e}"))
+                })?;
+                self.until("chaos CH-04 local_shutdown_info set", |s| {
+                    Ok(s.runtime
+                        .channel(peer_b, &ch)
+                        .is_some_and(|st| st.local_shutdown_info.is_some())
+                        .then_some(()))
+                })?;
+
+                let oversized_len = rng.random_range(1_500..=2_500);
+                let oversized_script = Script::new_builder()
+                    .args(vec![0xAAu8; oversized_len].pack())
+                    .build();
+                let forged_sd = ShutdownV2 {
+                    channel_id: ch,
+                    close_script: oversized_script,
+                    fee_rate: 0,
+                    closing_nonce: valid_nonce,
+                };
+                let sent_before = self.runtime.links[&(peer_a, peer_b)].injected_sent();
+                let flood = Fault::FloodWire {
+                    from: peer_a,
+                    to: peer_b,
+                    actions: vec![crate::host::InjectedWireAction::SendFrame(
+                        FiberMessage::shutdown_v2(forged_sd),
+                    )],
+                    allow_malformed_disconnect: false,
+                }
+                .inject(&mut self.runtime)?;
+                self.until("chaos CH-04 forged ShutdownV2 delivered", |s| {
+                    Ok(
+                        (s.runtime.links[&(peer_a, peer_b)].injected_sent() > sent_before)
+                            .then_some(()),
+                    )
+                })?;
+                flood.heal(&mut self.runtime);
+                for _ in 0..25 {
+                    self.step()?;
+                }
+                let after = self
+                    .runtime
+                    .channel(peer_b, &ch)
+                    .context("chaos CH-04 state after forged ShutdownV2")?;
+                ensure!(
+                    after.remote_shutdown_info.is_none()
+                        && after
+                            .session
+                            .closing
+                            .as_ref()
+                            .and_then(|c| c.response.as_ref())
+                            .is_none(),
+                    "chaos CH-04 VIOLATION: oversized peer ShutdownV2 (args={oversized_len}) accepted"
+                );
+                bh.heal(&mut self.runtime);
+
+                // Briefly cycle the peer link so `ChannelReestablishV2` replays `peer_b`'s
+                // previously blackholed `ShutdownV2` to `peer_a` and the channel cooperatively
+                // closes cleanly on-chain, proving rejection of the forged frame did not wedge it.
+                let disc = Fault::Disconnect(peer_a, peer_b).inject(&mut self.runtime)?;
+                self.step()?;
+                disc.heal(&mut self.runtime);
+                self.until("chaos CH-04 channel cooperatively closes cleanly", |s| {
+                    if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                        s.scan_onchain([peer_a, peer_b])?;
+                    }
+                    Ok([peer_a, peer_b]
+                        .into_iter()
+                        .all(|n| {
+                            s.runtime
+                                .channel(n, &ch)
+                                .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)))
+                        })
+                        .then_some(()))
+                })?;
+                self.coverage.hit("chaos_ch04_oversized_peer_close_script");
+            }
+        }
+
         Ok(())
     }
 }

@@ -2047,4 +2047,399 @@ impl Driver {
             .note("Probe ShutdownHoldInvoiceExpiredSettle passed");
         Ok(())
     }
+
+    /// CH-02:
+    /// Part A: A wrong-asset TLC targeting an Open UDT invoice must NOT persist `custom_records`
+    ///         before rejecting the UDT type script mismatch.
+    /// Part B: An onion-supplied `payment_preimage` targeting an Open Hold Invoice must NOT be
+    ///         persisted or auto-settle the hold invoice (bypassing manual `settle_invoice`).
+    pub(super) fn probe_pre_validation_store_writes_and_hold_preimage(&mut self) -> Result<()> {
+        use fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
+        use fnn::fiber::payment::SendPaymentWithRouterCommand;
+        use fnn::fiber_types::{
+            AddTlcCommand, PaymentCustomRecords, PaymentHopData, PeeledPaymentOnionPacket,
+            RouterHop,
+        };
+
+        let ch = self
+            .open_between(0, 1, FUNDING_AMOUNT, 0, false, OpeningFault::None)?
+            .channel;
+        let funding = self
+            .runtime
+            .channel(0, &ch)
+            .context("missing opener channel state")?
+            .get_funding_transaction_outpoint()
+            .context("missing funding outpoint")?;
+
+        // --- Part A: Wrong-asset CKB TLC must not poison custom_records for a UDT invoice ---
+        let udt_preimage = Hash256::from([0xA2; 32]);
+        let udt_payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(udt_preimage).into();
+        let udt_payment_secret = Hash256::from([0xA3; 32]);
+        let udt_amount: u128 = 10_000;
+        let payee_key = Privkey::from([2u8; 32]);
+        let udt_invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(udt_amount))
+            .payment_hash(udt_payment_hash)
+            .payment_secret(udt_payment_secret)
+            .udt_type_script(Script::default())
+            .payee_pub_key(self.runtime.peers[1].into())
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+        let mut add_reply = self.runtime.request(1, |reply| {
+            FiberActorCommand::AddInvoice(udt_invoice, Some(udt_preimage), reply)
+        })?;
+        self.until("Node 1 adds Open UDT invoice", |_| {
+            receive(&mut add_reply)?.transpose().map_err(Into::into)
+        })?;
+
+        let decoy_ckb_invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(udt_amount))
+            .payment_hash(udt_payment_hash)
+            .payment_secret(udt_payment_secret)
+            .payee_pub_key(self.runtime.peers[1].into())
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+        let poison_records = PaymentCustomRecords {
+            data: [(1u32, b"poisoned-custom-record".to_vec())]
+                .into_iter()
+                .collect(),
+        };
+        let pay_reply = self.runtime.request(0, |reply| {
+            FiberActorCommand::SendPaymentWithRouter(
+                SendPaymentWithRouterCommand {
+                    invoice: Some(decoy_ckb_invoice.to_string()),
+                    router: vec![RouterHop {
+                        target: self.runtime.peers[1],
+                        channel_outpoint: funding.clone(),
+                        amount_received: udt_amount,
+                        incoming_tlc_expiry: DEFAULT_FINAL_TLC_EXPIRY_DELTA,
+                    }],
+                    custom_records: Some(poison_records),
+                    ..Default::default()
+                },
+                reply,
+            )
+        })?;
+        ensure!(
+            self.reply("send wrong-asset CKB payment", pay_reply)?
+                .payment_hash
+                == udt_payment_hash
+        );
+
+        self.until("wrong-asset CKB payment fails back to Node 0", |s| {
+            Ok(
+                (s.runtime.payment_status(0, udt_payment_hash) == Some(PaymentStatus::Failed))
+                    .then_some(()),
+            )
+        })?;
+
+        ensure!(
+            self.runtime
+                .store(1)?
+                .get_payment_custom_records(&udt_payment_hash)
+                .is_none(),
+            "BUG REPRODUCED (CH-02 Part A): wrong-asset CKB TLC poisoned custom_records for UDT invoice!"
+        );
+
+        // --- Part B: Onion-supplied payment_preimage must not bypass Hold Invoice manual control ---
+        let hold_preimage = Hash256::from([0xB2; 32]);
+        let hold_hash: Hash256 = HashAlgorithm::CkbHash.hash(hold_preimage).into();
+        let hold_amount: u128 = 500 * 100_000_000;
+        let hold_invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(hold_amount))
+            .payment_hash(hold_hash)
+            .payee_pub_key(self.runtime.peers[1].into())
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+        let mut add_hold_reply = self.runtime.request(1, |reply| {
+            FiberActorCommand::AddInvoice(hold_invoice, None, reply)
+        })?;
+        self.until("Node 1 adds Open Hold Invoice (no preimage)", |_| {
+            receive(&mut add_hold_reply)?
+                .transpose()
+                .map_err(Into::into)
+        })?;
+
+        let hold_expiry = self.clock_ms() + DEFAULT_FINAL_TLC_EXPIRY_DELTA * 2;
+        let peeled = PeeledPaymentOnionPacket::create(
+            Privkey::from([0x22; 32]),
+            vec![
+                PaymentHopData {
+                    amount: hold_amount,
+                    expiry: hold_expiry,
+                    hash_algorithm: HashAlgorithm::CkbHash,
+                    next_hop: Some(self.runtime.peers[1]),
+                    ..Default::default()
+                },
+                PaymentHopData {
+                    amount: hold_amount,
+                    expiry: hold_expiry,
+                    payment_preimage: Some(hold_preimage),
+                    hash_algorithm: HashAlgorithm::CkbHash,
+                    ..Default::default()
+                },
+            ],
+            Some(hold_hash.as_ref().to_vec()),
+            SECP256K1,
+        )
+        .map_err(|e| anyhow::anyhow!("create onion packet: {e:?}"))?;
+
+        let mut add_tlc_reply = self.runtime.request(0, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: ch,
+                command: ChannelCommand::AddTlc(
+                    AddTlcCommand {
+                        amount: hold_amount,
+                        payment_hash: hold_hash,
+                        attempt_id: None,
+                        expiry: hold_expiry,
+                        hash_algorithm: HashAlgorithm::CkbHash,
+                        onion_packet: peeled.next,
+                        shared_secret: [0u8; 32],
+                        is_trampoline_hop: false,
+                        previous_tlc: None,
+                        upstream_tlc_key: None,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        let _ = self.until(
+            "Node 0 sends AddTlc with onion preimage for Hold Invoice",
+            |_| {
+                receive(&mut add_tlc_reply)?
+                    .transpose()
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))
+            },
+        )?;
+
+        for _ in 0..40 {
+            self.step()?;
+        }
+
+        let stored_preimage = self.runtime.store(1)?.get_preimage(&hold_hash);
+        let hold_status = self.runtime.store(1)?.get_invoice_status(&hold_hash);
+        ensure!(
+            stored_preimage.is_none(),
+            "BUG REPRODUCED (CH-02 Part B): onion-supplied preimage was persisted for Hold Invoice (status={hold_status:?})!"
+        );
+        ensure!(
+            !matches!(hold_status, Some(CkbInvoiceStatus::Paid)),
+            "BUG REPRODUCED (CH-02 Part B): Hold Invoice was auto-settled to Paid via onion-supplied preimage!"
+        );
+
+        self.runtime
+            .note("Probe PreValidationStoreWritesAndHoldPreimage passed");
+        Ok(())
+    }
+
+    /// CH-03: An `OpenChannelV2` with an excessive `commitment_fee_rate` (above
+    /// `MAX_COMMITMENT_FEE_RATE`) must be rejected by the acceptor so a malicious opener cannot
+    /// permanently block acceptor-initiated cooperative shutdown.
+    pub(super) fn probe_unbounded_commitment_fee_rate_blocks_shutdown(&mut self) -> Result<()> {
+        use ckb_types::core::EpochNumberWithFraction;
+        use fnn::fiber::channel::{
+            DEFAULT_FEE_RATE, MAX_TLC_NUMBER_IN_FLIGHT, MIN_COMMITMENT_DELAY_EPOCHS,
+        };
+        use fnn::fiber::network::get_chain_hash;
+        use fnn::fiber::types::{ChannelFlags, FiberMessage, OpenChannelV2};
+
+        // Open a baseline channel first to obtain a valid PubNonce and shutdown script.
+        let ch_base = self
+            .open_between(0, 1, FUNDING_AMOUNT, 0, false, OpeningFault::None)?
+            .channel;
+        let base_state = self
+            .runtime
+            .channel(0, &ch_base)
+            .context("missing baseline channel on Node 0")?;
+        let valid_nonce = base_state
+            .session
+            .remote_nonce
+            .clone()
+            .or_else(|| base_state.session.bootstrap_remote_nonce.clone())
+            .context("missing valid PubNonce")?;
+        let shutdown_script = base_state.get_local_shutdown_script();
+        let commitment_delay_epoch =
+            EpochNumberWithFraction::new(MIN_COMMITMENT_DELAY_EPOCHS, 0, 1).full_value();
+
+        // Malicious opener (Node 0) sends OpenChannelV2 with inflated reserved_ckb_amount (200 CKB)
+        // and excessive commitment_fee_rate (50_000_000 shannons/KB -> ~25 CKB fee, passing opener's
+        // 2 * 25 <= 200 CKB check, but exceeding MAX_COMMITMENT_FEE_RATE and acceptor's 1 CKB reserve).
+        let forged_channel_id = Hash256::from([0xC3; 32]);
+        let forged_open = OpenChannelV2 {
+            chain_hash: get_chain_hash(),
+            channel_id: forged_channel_id,
+            funding_udt_type_script: Some(Script::default()),
+            funding_amount: 10_000,
+            shutdown_script,
+            reserved_ckb_amount: 200 * 100_000_000,
+            funding_fee_rate: DEFAULT_FEE_RATE,
+            commitment_fee_rate: 50_000_000,
+            commitment_delay_epoch,
+            max_tlc_value_in_flight: 10_000,
+            max_tlc_number_in_flight: MAX_TLC_NUMBER_IN_FLIGHT,
+            funding_pubkey: Privkey::from([0x71; 32]).pubkey(),
+            tlc_basepoint: Privkey::from([0x72; 32]).pubkey(),
+            first_per_commitment_point: Privkey::from([0x73; 32]).pubkey(),
+            second_per_commitment_point: Privkey::from([0x74; 32]).pubkey(),
+            channel_announcement_nonce: None,
+            initial_commitment_nonce: valid_nonce,
+            channel_flags: ChannelFlags::empty(),
+            channel_features: 1,
+        };
+        let sent_before = self.runtime.links[&(0, 1)].injected_sent();
+        let flood = Fault::FloodWire {
+            from: 0,
+            to: 1,
+            actions: vec![crate::host::InjectedWireAction::SendFrame(
+                FiberMessage::open_channel_v2(forged_open),
+            )],
+            allow_malformed_disconnect: false,
+        }
+        .inject(&mut self.runtime)?;
+        self.until("forged OpenChannelV2 frame delivered to Node 1", |s| {
+            Ok((s.runtime.links[&(0, 1)].injected_sent() > sent_before).then_some(()))
+        })?;
+        flood.heal(&mut self.runtime);
+
+        for _ in 0..40 {
+            self.step()?;
+        }
+
+        let accepted_into_pending = self.runtime.nodes.borrow()[1]
+            .pending_channels
+            .contains(&forged_channel_id);
+        let channel_exists = self.runtime.channel(1, &forged_channel_id).is_some();
+        ensure!(
+            !accepted_into_pending && !channel_exists,
+            "BUG REPRODUCED (CH-03): Node 1 accepted OpenChannelV2 with excessive commitment_fee_rate=50_000_000 (pending={accepted_into_pending}, exists={channel_exists})!"
+        );
+
+        self.runtime
+            .note("Probe UnboundedCommitmentFeeRateBlocksShutdown passed");
+        Ok(())
+    }
+
+    /// CH-04: When local node has already initiated cooperative shutdown (`ShutdownV2`), a peer's
+    /// `ShutdownV2` carrying an oversized `close_script` that inflates the local initiator's
+    /// shutdown fee beyond `local_available_max_fee` must be rejected instead of signing an
+    /// inflated/under-capacity shutdown transaction.
+    pub(super) fn probe_oversized_peer_close_script_inflates_fee(&mut self) -> Result<()> {
+        use ckb_types::core::FeeRate;
+        use ckb_types::prelude::{Builder, Entity, Pack};
+        use fnn::fiber::types::{FiberMessage, ShutdownV2};
+
+        // Node 0 opens with FUNDING_AMOUNT, Node 1 accepts with 0 balance and default 1 CKB reserve.
+        let ch = self
+            .open_between(0, 1, FUNDING_AMOUNT, 0, false, OpeningFault::None)?
+            .channel;
+        let ch_state_1 = self
+            .runtime
+            .channel(1, &ch)
+            .context("missing channel state on Node 1")?;
+        let valid_nonce = ch_state_1
+            .session
+            .remote_nonce
+            .clone()
+            .or_else(|| ch_state_1.session.bootstrap_remote_nonce.clone())
+            .context("missing valid PubNonce on Node 1")?;
+
+        // Blackhole Node 1 -> Node 0 ShutdownV2 so Node 0 never sends a legitimate ShutdownV2
+        // reply and only our forged oversized ShutdownV2 arrives at Node 1.
+        let _bh = Fault::BlackholePeer {
+            from: 1,
+            to: 0,
+            matcher: FrameMatcher::channel(FrameKindFilter::ShutdownV2, ch),
+        }
+        .inject(&mut self.runtime)?;
+
+        // Node 1 initiates cooperative shutdown at a fee_rate that consumes ~45% of its
+        // `local_available_max_fee` for standard scripts (~450 bytes), comfortably within budget.
+        let local_occupied = ckb_types::packed::CellOutput::new_builder()
+            .lock(ch_state_1.get_local_shutdown_script())
+            .build()
+            .occupied_capacity(ckb_types::core::Capacity::zero())?
+            .as_u64();
+        let local_total_ckb = u64::try_from(ch_state_1.to_local_amount)
+            .context("to_local_amount fits in u64")?
+            .checked_add(ch_state_1.local_reserved_ckb_amount)
+            .context("local total CKB overflow")?;
+        let local_available_max_fee = local_total_ckb
+            .checked_sub(local_occupied)
+            .context("local_total_ckb < occupied_capacity")?;
+        let initiator_fee_rate = local_available_max_fee;
+        let mut shutdown_reply = self.runtime.request(1, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: ch,
+                command: ChannelCommand::Shutdown(
+                    ShutdownCommand {
+                        close_script: None,
+                        fee_rate: Some(FeeRate::from_u64(initiator_fee_rate)),
+                        force: false,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        self.until("Node 1 initiates cooperative shutdown", |_| {
+            receive(&mut shutdown_reply)?
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        })?;
+        self.until("Node 1 records local_shutdown_info", |s| {
+            Ok(s.runtime
+                .channel(1, &ch)
+                .is_some_and(|st| st.local_shutdown_info.is_some())
+                .then_some(()))
+        })?;
+
+        // Node 0 replies with ShutdownV2 { fee_rate: 0, close_script: 2_000-byte args }.
+        // Peer's own check_shutdown_fee_valid trivially passes (fee_rate == 0, occupied_capacity
+        // ~2,041 CKB <= 100,000 CKB), but local initiator's shutdown fee inflates to ~2.45 CKB
+        // (> 1 CKB local_available_max_fee, leaving local output below occupied_capacity!).
+        let oversized_script = Script::new_builder()
+            .args(vec![0xAAu8; 2_000].pack())
+            .build();
+        let forged_shutdown = ShutdownV2 {
+            channel_id: ch,
+            close_script: oversized_script,
+            fee_rate: 0,
+            closing_nonce: valid_nonce,
+        };
+        let sent_before = self.runtime.links[&(0, 1)].injected_sent();
+        let flood = Fault::FloodWire {
+            from: 0,
+            to: 1,
+            actions: vec![crate::host::InjectedWireAction::SendFrame(
+                FiberMessage::shutdown_v2(forged_shutdown),
+            )],
+            allow_malformed_disconnect: false,
+        }
+        .inject(&mut self.runtime)?;
+        self.until("forged oversized ShutdownV2 delivered to Node 1", |s| {
+            Ok((s.runtime.links[&(0, 1)].injected_sent() > sent_before).then_some(()))
+        })?;
+        flood.heal(&mut self.runtime);
+
+        for _ in 0..40 {
+            self.step()?;
+        }
+
+        let st = self
+            .runtime
+            .channel(1, &ch)
+            .context("missing channel state on Node 1 after forged ShutdownV2")?;
+        let accepted_remote_shutdown = st.remote_shutdown_info.is_some();
+        let signed_closing = st
+            .session
+            .closing
+            .as_ref()
+            .and_then(|c| c.response.as_ref())
+            .is_some();
+        ensure!(
+            !accepted_remote_shutdown && !signed_closing,
+            "BUG REPRODUCED (CH-04): Node 1 accepted oversized peer ShutdownV2 inflating initiator fee beyond local budget (remote_shutdown_info={accepted_remote_shutdown}, signed_closing={signed_closing})!"
+        );
+
+        self.runtime
+            .note("Probe OversizedPeerCloseScriptInflatesFee passed");
+        Ok(())
+    }
 }

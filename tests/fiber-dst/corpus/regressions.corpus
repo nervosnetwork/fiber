@@ -57,3 +57,6 @@ fixture watchtower-terminal-sweep-pending-htlc 42 # WT-01: counterparty early ba
 fixture watchtower-combined-terminal-witness 42 # WT-02: combined terminal settlement witness must preserve HTLC preimage proof
 fixture cch-zero-cltv-limit 42 # CCH-01: outgoing LND payment with 1..=599s remaining expiry must fail safely instead of cltv_limit=0
 fixture lsp-active-tenant-lru-eviction 42 # LSP-02: idle active tenants must be automatically LRU-evicted without evicting busy tenants
+fixture hardening-pre-validation-store-writes-hold-preimage 42 # CH-02: wrong-asset TLC must not poison custom_records & onion preimage must not bypass hold invoice
+fixture hardening-unbounded-commitment-fee-rate-blocks-shutdown 42 # CH-03: excessive commitment_fee_rate in OpenChannelV2 must be rejected before blocking shutdown
+fixture hardening-oversized-peer-close-script-inflates-fee 42 # CH-04: oversized peer close_script in ShutdownV2 must not inflate initiator fee past local budget

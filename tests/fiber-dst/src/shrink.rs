@@ -468,6 +468,15 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "hardening-shutdown-hold-invoice-expired-settle" => {
             Scenario::HardeningProbe(HardeningProbe::ShutdownHoldInvoiceExpiredSettle)
         }
+        "hardening-pre-validation-store-writes-hold-preimage" => {
+            Scenario::HardeningProbe(HardeningProbe::PreValidationStoreWritesAndHoldPreimage)
+        }
+        "hardening-unbounded-commitment-fee-rate-blocks-shutdown" => {
+            Scenario::HardeningProbe(HardeningProbe::UnboundedCommitmentFeeRateBlocksShutdown)
+        }
+        "hardening-oversized-peer-close-script-inflates-fee" => {
+            Scenario::HardeningProbe(HardeningProbe::OversizedPeerCloseScriptInflatesFee)
+        }
         other => bail!("unknown corpus fixture scenario: {other}"),
     })
 }

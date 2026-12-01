@@ -91,6 +91,15 @@ impl Driver {
             HardeningProbe::ShutdownHoldInvoiceExpiredSettle => {
                 self.probe_shutdown_hold_invoice_expired_settle()
             }
+            HardeningProbe::PreValidationStoreWritesAndHoldPreimage => {
+                self.probe_pre_validation_store_writes_and_hold_preimage()
+            }
+            HardeningProbe::UnboundedCommitmentFeeRateBlocksShutdown => {
+                self.probe_unbounded_commitment_fee_rate_blocks_shutdown()
+            }
+            HardeningProbe::OversizedPeerCloseScriptInflatesFee => {
+                self.probe_oversized_peer_close_script_inflates_fee()
+            }
         }
     }
 

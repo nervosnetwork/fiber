@@ -111,6 +111,12 @@ pub enum HardeningProbe {
     CrossAssetForceCloseMppSettlement,
     /// DIFF-01: Peer `ShutdownV2` during an active hold TLC must not allow `settle_invoice` after expiry.
     ShutdownHoldInvoiceExpiredSettle,
+    /// CH-02: Wrong-asset TLC must not persist custom_records, and onion preimage must not bypass hold invoice.
+    PreValidationStoreWritesAndHoldPreimage,
+    /// CH-03: Excessive `commitment_fee_rate` in `OpenChannelV2` must be rejected before blocking shutdown.
+    UnboundedCommitmentFeeRateBlocksShutdown,
+    /// CH-04: Oversized peer `close_script` in `ShutdownV2` must not inflate initiator fee past local budget.
+    OversizedPeerCloseScriptInflatesFee,
 }
 
 /// The scenario whose execution the seed controls.
