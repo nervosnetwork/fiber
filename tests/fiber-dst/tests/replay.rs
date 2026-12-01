@@ -80,6 +80,8 @@ fn emit_fixture_trace() {
             Scenario::HardeningProbe(HardeningProbe::FinalizedForceCloseHostedTenantIdle)
         }
         "subsystem-suite" => Scenario::SubsystemSuite,
+        "lsp-cross-tenant-delivery-isolation" => Scenario::LspCrossTenantDeliveryIsolation,
+        "rpc-watchtower-notify-spoofing" => Scenario::RpcWatchtowerNotifySpoofing,
         other if other.starts_with("legacy-random:") => {
             let parts: Vec<_> = other.split(':').collect();
             assert_eq!(parts.len(), 4, "invalid legacy-random fixture {other}");
@@ -926,6 +928,29 @@ fn hardening_finalized_force_close_allows_hosted_tenant_eviction() {
         trace,
         run_fixture("hardening-finalized-hosted-tenant-idle", "42")
     );
+}
+
+#[test]
+fn lsp_cross_tenant_delivery_isolation_replays_across_processes() {
+    let trace = run_fixture("lsp-cross-tenant-delivery-isolation", "42");
+    assert!(
+        trace.contains("lsp_cross_tenant_delivery_isolation passed"),
+        "missing pass marker in trace"
+    );
+    assert_eq!(
+        trace,
+        run_fixture("lsp-cross-tenant-delivery-isolation", "42")
+    );
+}
+
+#[test]
+fn rpc_watchtower_notify_spoofing_replays_across_processes() {
+    let trace = run_fixture("rpc-watchtower-notify-spoofing", "42");
+    assert!(
+        trace.contains("rpc_watchtower_notify_spoofing passed"),
+        "missing pass marker in trace"
+    );
+    assert_eq!(trace, run_fixture("rpc-watchtower-notify-spoofing", "42"));
 }
 
 #[test]

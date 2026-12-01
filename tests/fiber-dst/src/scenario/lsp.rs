@@ -65,6 +65,430 @@ pub(super) struct RandomLspSummary {
 }
 
 impl Driver {
+    /// Regression for LSP-01: a malicious co-hosted tenant registering the same `payment_hash`
+    /// and holding a buffered (or already-settled) delivery must NOT block a victim tenant's
+    /// delivery for the same `payment_hash`.
+    pub(super) fn lsp_cross_tenant_delivery_isolation(&mut self) -> Result<()> {
+        const PUBLIC_PAYER_B: usize = 2;
+        let lsp_node = self.lsp_node()?;
+        self.start_lsp_watchtower()?;
+        let _edge_a = self.open_between(
+            PUBLIC_PAYER_A,
+            lsp_node,
+            FUNDING_AMOUNT,
+            0,
+            true,
+            OpeningFault::None,
+        )?;
+        let _edge_b = self.open_between(
+            PUBLIC_PAYER_B,
+            lsp_node,
+            FUNDING_AMOUNT,
+            0,
+            true,
+            OpeningFault::None,
+        )?;
+        self.wait_trampoline_ready(PUBLIC_PAYER_A, lsp_node)?;
+        self.wait_trampoline_ready(PUBLIC_PAYER_B, lsp_node)?;
+
+        self.wait_wallet_online(0)?;
+        self.wait_wallet_online(1)?;
+        let victim_id = self.wallet_call(0, |reply| WalletCommand::Register { reply })?;
+        let attacker_id = self.wallet_call(1, |reply| WalletCommand::Register { reply })?;
+        let victim_ch = self.wallet_call(0, |reply| WalletCommand::OpenChannel {
+            funding_amount: TENANT_FUNDING_AMOUNT,
+            reply,
+        })?;
+        let attacker_ch = self.wallet_call(1, |reply| WalletCommand::OpenChannel {
+            funding_amount: TENANT_FUNDING_AMOUNT,
+            reply,
+        })?;
+        self.wait_tenant_channel_online(&victim_id, victim_ch)?;
+        self.wait_tenant_channel_online(&attacker_id, attacker_ch)?;
+
+        // Phase 1 (active buffered delivery collision):
+        // Victim Tenant A and Attacker Tenant B both register hold invoices for the same hash H1.
+        let pre1 = Hash256::from([0x71; 32]);
+        let hash1: Hash256 = HashAlgorithm::CkbHash.hash(pre1).into();
+        let victim_inv1 = self.wallet_call(0, |reply| WalletCommand::CreateHoldInvoice {
+            amount: 1_000 * 100_000_000,
+            payment_hash: hash1,
+            preimage: pre1,
+            reply,
+        })?;
+        let attacker_inv1 = self.wallet_call(1, |reply| WalletCommand::CreateHoldInvoice {
+            amount: 1,
+            payment_hash: hash1,
+            preimage: pre1,
+            reply,
+        })?;
+
+        // Attacker Tenant B goes offline and receives a 1-shannon trampoline payment -> Deferred.
+        self.wait_tenant_idle(&attacker_id)?;
+        self.runtime.crash_wallet(1);
+        self.evict_tenant_when_idle(&attacker_id)?;
+
+        let sent_b1 = self.pay(
+            PUBLIC_PAYER_B,
+            SendPaymentCommand {
+                invoice: Some(attacker_inv1.invoice_address),
+                ..Default::default()
+            },
+        )?;
+        ensure!(sent_b1 == hash1);
+        self.until(
+            "LSP buffers attacker Tenant B 1-shannon delivery as Deferred",
+            |s| {
+                let store = s.runtime.store(lsp_node)?;
+                let lsp_store = store.namespaced(NodeNamespace::lsp_metadata());
+                let list =
+                    fnn::lsp::LspPaymentDeliveryStore::list_lsp_payment_deliveries_by_payment_hash(
+                        &lsp_store, &hash1,
+                    )
+                    .unwrap_or_default();
+                Ok(list.into_iter().find(|d| {
+                    d.tenant_id == attacker_id
+                        && matches!(d.status, LspPaymentDeliveryStatus::Deferred)
+                }))
+            },
+        )?;
+
+        // Now legitimate Public Payer A pays Victim Tenant A's invoice for the SAME hash1.
+        let sent_a1 = self.pay(
+            PUBLIC_PAYER_A,
+            SendPaymentCommand {
+                invoice: Some(victim_inv1.invoice_address),
+                ..Default::default()
+            },
+        )?;
+        ensure!(sent_a1 == hash1);
+
+        // Victim MUST receive the payment (not be rejected by attacker's active delivery!).
+        self.until(
+            "victim Tenant A receives hold invoice despite attacker active delivery for same hash",
+            |s| {
+                if s.runtime.payment_status(PUBLIC_PAYER_A, hash1) == Some(PaymentStatus::Failed) {
+                    anyhow::bail!(
+                        "LSP-01 VIOLATION: victim Tenant A payment for {hash1} was rejected/failed while attacker Tenant B held a buffered delivery"
+                    );
+                }
+                let status = s
+                    .wallet_invoice_status_from_store(&victim_id, hash1)
+                    .unwrap_or(None);
+                Ok((status == Some(CkbInvoiceStatus::Received)).then_some(()))
+            },
+        )?;
+        self.wallet_call(0, |reply| WalletCommand::SettleInvoice {
+            payment_hash: hash1,
+            preimage: pre1,
+            reply,
+        })?;
+        self.until("victim Tenant A payment succeeds", |s| {
+            let payer_ok =
+                s.runtime.payment_status(PUBLIC_PAYER_A, hash1) == Some(PaymentStatus::Success);
+            let inv_ok = s
+                .wallet_invoice_status_from_store(&victim_id, hash1)
+                .unwrap_or(None)
+                == Some(CkbInvoiceStatus::Paid);
+            Ok((payer_ok && inv_ok).then_some(()))
+        })?;
+
+        // Let attacker's buffered delivery expire cleanly so channels stay clean.
+        let attacker_deadline = {
+            let store = self.runtime.store(lsp_node)?;
+            let lsp_store = store.namespaced(NodeNamespace::lsp_metadata());
+            fnn::lsp::LspPaymentDeliveryStore::list_lsp_payment_deliveries_by_payment_hash(
+                &lsp_store, &hash1,
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .find(|d| d.tenant_id == attacker_id)
+            .map(|d| d.buffer_deadline)
+            .context("missing attacker delivery for hash1")?
+        };
+        self.advance_clock_past(attacker_deadline);
+        self.until("attacker buffered delivery expires cleanly", |s| {
+            Ok(
+                (s.runtime.payment_status(PUBLIC_PAYER_B, hash1) == Some(PaymentStatus::Failed))
+                    .then_some(()),
+            )
+        })?;
+
+        // Phase 2 (settled delivery collision):
+        // Attacker returns online, settles a 1-shannon delivery for H2 first -> Succeeded.
+        // Victim Tenant A MUST still be able to receive and settle a delivery for H2.
+        self.runtime.restart_wallet(1);
+        self.wait_wallet_online(1)?;
+        let _ =
+            self.lsp_call(|reply| LspServiceMessage::EnsureTenant(attacker_id.clone(), reply))?;
+        self.wait_tenant_channel_online(&attacker_id, attacker_ch)?;
+
+        let pre2 = Hash256::from([0x72; 32]);
+        let hash2: Hash256 = HashAlgorithm::CkbHash.hash(pre2).into();
+        let victim_inv2 = self.wallet_call(0, |reply| WalletCommand::CreateHoldInvoice {
+            amount: 1_000 * 100_000_000,
+            payment_hash: hash2,
+            preimage: pre2,
+            reply,
+        })?;
+        let attacker_inv2 = self.wallet_call(1, |reply| WalletCommand::CreateHoldInvoice {
+            amount: 1,
+            payment_hash: hash2,
+            preimage: pre2,
+            reply,
+        })?;
+
+        let _ = self.pay(
+            PUBLIC_PAYER_B,
+            SendPaymentCommand {
+                invoice: Some(attacker_inv2.invoice_address),
+                ..Default::default()
+            },
+        )?;
+        self.until("attacker receives hash2", |s| {
+            let status = s
+                .wallet_invoice_status_from_store(&attacker_id, hash2)
+                .unwrap_or(None);
+            Ok((status == Some(CkbInvoiceStatus::Received)).then_some(()))
+        })?;
+        self.wallet_call(1, |reply| WalletCommand::SettleInvoice {
+            payment_hash: hash2,
+            preimage: pre2,
+            reply,
+        })?;
+        self.until("attacker hash2 delivery succeeds", |s| {
+            Ok(
+                (s.runtime.payment_status(PUBLIC_PAYER_B, hash2) == Some(PaymentStatus::Success))
+                    .then_some(()),
+            )
+        })?;
+
+        // Now pay victim's invoice for the same hash2.
+        let _ = self.pay(
+            PUBLIC_PAYER_A,
+            SendPaymentCommand {
+                invoice: Some(victim_inv2.invoice_address),
+                ..Default::default()
+            },
+        )?;
+        self.until(
+            "victim Tenant A receives hash2 despite attacker already settling hash2",
+            |s| {
+                if s.runtime.payment_status(PUBLIC_PAYER_A, hash2) == Some(PaymentStatus::Failed) {
+                    anyhow::bail!(
+                        "LSP-01 VIOLATION: victim Tenant A payment for {hash2} was rejected after attacker Tenant B settled the same hash"
+                    );
+                }
+                let status = s
+                    .wallet_invoice_status_from_store(&victim_id, hash2)
+                    .unwrap_or(None);
+                Ok((status == Some(CkbInvoiceStatus::Received)).then_some(()))
+            },
+        )?;
+        self.wallet_call(0, |reply| WalletCommand::SettleInvoice {
+            payment_hash: hash2,
+            preimage: pre2,
+            reply,
+        })?;
+        self.until("victim Tenant A hash2 succeeds", |s| {
+            let payer_ok =
+                s.runtime.payment_status(PUBLIC_PAYER_A, hash2) == Some(PaymentStatus::Success);
+            let inv_ok = s
+                .wallet_invoice_status_from_store(&victim_id, hash2)
+                .unwrap_or(None)
+                == Some(CkbInvoiceStatus::Paid);
+            Ok((payer_ok && inv_ok).then_some(()))
+        })?;
+
+        self.coverage.hit("lsp_cross_tenant_delivery_isolation");
+        self.runtime
+            .note(format_args!("lsp_cross_tenant_delivery_isolation passed"));
+        Ok(())
+    }
+
+    /// Regression for RPC-01: a hosted tenant token with `write("watchtower")` must NOT be able
+    /// to spoof `RpcContext { node_id: "local", tenant_scoped: false }` via standalone or batch
+    /// JSON-RPC notifications to mutate/delete host or cross-tenant watchtower state.
+    pub(super) fn rpc_watchtower_notify_spoofing(&mut self) -> Result<()> {
+        use fnn::fiber_types::NodeId;
+        use fnn::watchtower::WatchtowerStore;
+        use serde_json::json;
+
+        let lsp_node = self.lsp_node()?;
+        self.start_lsp_watchtower()?;
+        self.wait_wallet_online(0)?;
+        self.wait_wallet_online(1)?;
+        let _attacker_id = self.wallet_call(0, |reply| WalletCommand::Register { reply })?;
+        let victim_id = self.wallet_call(1, |reply| WalletCommand::Register { reply })?;
+        let attacker_token = self
+            .wallet_call(0, |reply| WalletCommand::CurrentToken { reply })?
+            .context("attacker wallet missing tenant token")?;
+
+        // Seed a host (NodeId::local()) watchtower preimage AND a victim-tenant watchtower preimage.
+        let host_preimage = Hash256::from([0xaa; 32]);
+        let host_hash: Hash256 = HashAlgorithm::CkbHash.hash(host_preimage).into();
+        let victim_preimage = Hash256::from([0xbb; 32]);
+        let victim_hash: Hash256 = HashAlgorithm::CkbHash.hash(victim_preimage).into();
+        let spoof_preimage = Hash256::from([0xcc; 32]);
+        let spoof_hash: Hash256 = HashAlgorithm::CkbHash.hash(spoof_preimage).into();
+
+        let victim_node_id = {
+            let store = self.runtime.store(lsp_node)?;
+            let lsp_store = store.namespaced(NodeNamespace::lsp_metadata());
+            let record = fnn::lsp::TenantRegistryStore::get_tenant(&lsp_store, &victim_id)
+                .map_err(|e| anyhow!("get victim tenant: {e}"))?
+                .context("victim tenant record missing")?;
+            let victim_node = fnn::lsp::tenant_watchtower_node_id(&record.tenant_pubkey);
+            store.insert_watch_preimage(NodeId::local(), host_hash, host_preimage);
+            store.insert_watch_preimage(victim_node.clone(), victim_hash, victim_preimage);
+            victim_node
+        };
+
+        // Attack 1: Standalone JSON-RPC notification (no "id") attempting to delete host preimage
+        // and inject a spoofed host preimage with `tenant_scoped: false`.
+        let local_ctx = fiber_json_types::RpcContext {
+            node_id: NodeId::local().to_string(),
+            tenant_scoped: false,
+        };
+        let victim_ctx = fiber_json_types::RpcContext {
+            node_id: victim_node_id.to_string(),
+            tenant_scoped: false,
+        };
+        let standalone_delete_host = json!({
+            "jsonrpc": "2.0",
+            "method": "remove_preimage",
+            "params": [
+                local_ctx,
+                fiber_json_types::RemovePreimageParams {
+                    payment_hash: host_hash.into(),
+                }
+            ]
+        })
+        .to_string();
+        let del_resp = self.wallet_call(0, |reply| WalletCommand::RawRpc {
+            bearer_token: Some(attacker_token.clone()),
+            raw_payload: standalone_delete_host,
+            reply,
+        })?;
+        let del_json: serde_json::Value = serde_json::from_str(&del_resp).with_context(|| {
+            format!(
+                "RPC-01 VIOLATION: standalone watchtower notification was accepted instead of returning an auth error (body={del_resp:?})"
+            )
+        })?;
+        ensure!(
+            del_json.get("error").is_some(),
+            "RPC-01 VIOLATION: standalone watchtower notification was not rejected: {del_json}"
+        );
+
+        let standalone_create_host = json!({
+            "jsonrpc": "2.0",
+            "method": "create_preimage",
+            "params": [
+                local_ctx,
+                fiber_json_types::CreatePreimageParams {
+                    payment_hash: spoof_hash.into(),
+                    preimage: spoof_preimage.into(),
+                }
+            ]
+        })
+        .to_string();
+        let create_resp = self.wallet_call(0, |reply| WalletCommand::RawRpc {
+            bearer_token: Some(attacker_token.clone()),
+            raw_payload: standalone_create_host,
+            reply,
+        })?;
+        let create_json: serde_json::Value =
+            serde_json::from_str(&create_resp).with_context(|| {
+                format!(
+                    "RPC-01 VIOLATION: standalone create_preimage notification was accepted instead of returning an auth error (body={create_resp:?})"
+                )
+            })?;
+        ensure!(
+            create_json.get("error").is_some(),
+            "RPC-01 VIOLATION: standalone create_preimage notification was not rejected: {create_json}"
+        );
+
+        // Attack 2: Batch JSON-RPC notification targeting victim tenant's watchtower namespace.
+        let batch_delete_victim = json!([
+            {
+                "jsonrpc": "2.0",
+                "method": "remove_preimage",
+                "params": [
+                    victim_ctx,
+                    fiber_json_types::RemovePreimageParams {
+                        payment_hash: victim_hash.into(),
+                    }
+                ]
+            }
+        ])
+        .to_string();
+        let batch_resp = self.wallet_call(0, |reply| WalletCommand::RawRpc {
+            bearer_token: Some(attacker_token.clone()),
+            raw_payload: batch_delete_victim,
+            reply,
+        })?;
+        let batch_json: serde_json::Value =
+            serde_json::from_str(&batch_resp).with_context(|| {
+                format!(
+                    "RPC-01 VIOLATION: batch watchtower notification was accepted instead of being dropped/rejected (body={batch_resp:?})"
+                )
+            })?;
+        ensure!(
+            batch_json.get("error").is_some(),
+            "RPC-01 VIOLATION: batch watchtower notification was not rejected: {batch_json}"
+        );
+
+        // Verify host and victim watchtower preimages were NOT deleted and spoofed preimage was NOT created.
+        let store = self.runtime.store(lsp_node)?;
+        ensure!(
+            store.get_watch_preimage(&NodeId::local(), &host_hash) == Some(host_preimage),
+            "RPC-01 VIOLATION: tenant notification deleted host NodeId::local() watchtower preimage"
+        );
+        ensure!(
+            store.get_watch_preimage(&NodeId::local(), &spoof_hash).is_none(),
+            "RPC-01 VIOLATION: tenant notification created spoofed preimage in host NodeId::local() namespace"
+        );
+        ensure!(
+            store.get_watch_preimage(&victim_node_id, &victim_hash) == Some(victim_preimage),
+            "RPC-01 VIOLATION: tenant batch notification deleted victim tenant watchtower preimage"
+        );
+
+        // Attack 3: Regular JSON-RPC call with spoofed RpcContext in params[0] must also be rejected
+        // (middleware overwrites params[0] with server-derived RpcContext).
+        let call_spoof_resp: serde_json::Value =
+            serde_json::from_str(&self.wallet_call(0, |reply| {
+                WalletCommand::RawRpc {
+                    bearer_token: Some(attacker_token),
+                    raw_payload: json!({
+                        "jsonrpc": "2.0",
+                        "id": 99,
+                        "method": "remove_preimage",
+                        "params": [
+                            local_ctx,
+                            fiber_json_types::RemovePreimageParams {
+                                payment_hash: host_hash.into(),
+                            }
+                        ]
+                    })
+                    .to_string(),
+                    reply,
+                }
+            })?)?;
+        ensure!(
+            call_spoof_resp.get("error").is_some(),
+            "spoofed RpcContext in regular call should fail parameter deserialization: {call_spoof_resp}"
+        );
+        ensure!(
+            store.get_watch_preimage(&NodeId::local(), &host_hash) == Some(host_preimage),
+            "regular call with spoofed RpcContext unexpectedly deleted host preimage"
+        );
+
+        self.coverage.hit("rpc_watchtower_notify_spoofing_blocked");
+        self.runtime
+            .note(format_args!("rpc_watchtower_notify_spoofing passed"));
+        Ok(())
+    }
+
     pub(super) fn lsp_offline_delivery(&mut self) -> Result<()> {
         fnn::simulation::observe_tlc_settlements();
         let lsp_node = self.lsp_node()?;

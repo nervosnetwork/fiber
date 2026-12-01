@@ -515,6 +515,11 @@ impl Driver {
                 if let Some(summary) = &mut lsp_summary {
                     summary.self_funded_watchtower = settled_onchain;
                 }
+                self.run_random_lsp_tenant_isolation_and_notify_probe(
+                    seed,
+                    lsp_state,
+                    topology.nodes,
+                )?;
                 // Exercise UDT multi-hop channels, relay crash recovery, and hold-invoice cancel
                 // on the same seeded topology without perturbing earlier CKB RNG streams.
                 let _udt = self.run_udt_multihop_workload(seed, [a, b, d], true)?;
@@ -2099,6 +2104,263 @@ impl Driver {
             Ok((up_done && down_done).then_some(()))
         })?;
         self.coverage.hit("chaos_double_adjacent_force_close");
+        Ok(())
+    }
+
+    /// Seeded Swarm chaos probe exercising RPC-01 (watchtower notification RpcContext spoofing
+    /// rejection) and LSP-01 (cross-tenant duplicate payment_hash delivery isolation) on the
+    /// active random-seed LSP topology.
+    fn run_random_lsp_tenant_isolation_and_notify_probe(
+        &mut self,
+        seed: u64,
+        lsp_state: &crate::scenario::lsp::RandomLspState,
+        node_count: usize,
+    ) -> Result<()> {
+        use fnn::fiber::channel::ChannelActorStateStore;
+        use fnn::fiber::ChannelState;
+        use fnn::fiber_types::{HashAlgorithm, NodeId};
+        use fnn::invoice::CkbInvoiceStatus;
+        use fnn::lsp::LspServiceMessage;
+        use fnn::watchtower::WatchtowerStore;
+        use serde_json::json;
+
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x0072_7063_6c73_7031);
+        let lsp_node = lsp_state.lsp_node;
+        if lsp_state.tenant_ids.is_empty() || !self.runtime.node_available(lsp_node) {
+            return Ok(());
+        }
+
+        let is_wallet_online = |harness: &crate::harness::Harness, w: usize| {
+            harness.wallets.borrow().get(w).is_some_and(|s| s.online)
+        };
+
+        // 1. RPC-01 chaos op: tenant with valid token sends standalone + batch watchtower
+        //    notifications attempting to spoof NodeId::local() with tenant_scoped=false.
+        let attacker_w = if lsp_state.tenant_ids.len() >= 2 {
+            1
+        } else {
+            0
+        };
+        if !is_wallet_online(&self.runtime, attacker_w) {
+            self.runtime.restart_wallet(attacker_w);
+            self.wait_wallet_online(attacker_w)?;
+        }
+        if let Some(attacker_token) = self.wallet_call(attacker_w, |reply| {
+            crate::lsp::WalletCommand::CurrentToken { reply }
+        })? {
+            let host_preimage = Hash256::from(rng.random::<[u8; 32]>());
+            let host_hash: Hash256 = HashAlgorithm::CkbHash.hash(host_preimage).into();
+            let spoof_preimage = Hash256::from(rng.random::<[u8; 32]>());
+            let spoof_hash: Hash256 = HashAlgorithm::CkbHash.hash(spoof_preimage).into();
+            {
+                let store = self.runtime.store(lsp_node)?;
+                store.insert_watch_preimage(NodeId::local(), host_hash, host_preimage);
+            }
+            let local_ctx = fiber_json_types::RpcContext {
+                node_id: NodeId::local().to_string(),
+                tenant_scoped: false,
+            };
+            let standalone = json!({
+                "jsonrpc": "2.0",
+                "method": "remove_preimage",
+                "params": [
+                    local_ctx,
+                    fiber_json_types::RemovePreimageParams {
+                        payment_hash: host_hash.into(),
+                    }
+                ]
+            })
+            .to_string();
+            let resp = self.wallet_call(attacker_w, |reply| crate::lsp::WalletCommand::RawRpc {
+                bearer_token: Some(attacker_token.clone()),
+                raw_payload: standalone,
+                reply,
+            })?;
+            let resp_json: serde_json::Value = serde_json::from_str(&resp).with_context(|| {
+                format!("chaos RPC-01: standalone watchtower notification accepted (body={resp:?})")
+            })?;
+            ensure!(
+                resp_json.get("error").is_some(),
+                "chaos RPC-01: standalone watchtower notification not rejected: {resp_json}"
+            );
+
+            let batch = json!([
+                {
+                    "jsonrpc": "2.0",
+                    "method": "create_preimage",
+                    "params": [
+                        local_ctx,
+                        fiber_json_types::CreatePreimageParams {
+                            payment_hash: spoof_hash.into(),
+                            preimage: spoof_preimage.into(),
+                        }
+                    ]
+                }
+            ])
+            .to_string();
+            let batch_resp =
+                self.wallet_call(attacker_w, |reply| crate::lsp::WalletCommand::RawRpc {
+                    bearer_token: Some(attacker_token),
+                    raw_payload: batch,
+                    reply,
+                })?;
+            let batch_json: serde_json::Value =
+                serde_json::from_str(&batch_resp).with_context(|| {
+                    format!("chaos RPC-01: batch watchtower notification accepted (body={batch_resp:?})")
+                })?;
+            ensure!(
+                batch_json.get("error").is_some(),
+                "chaos RPC-01: batch watchtower notification not rejected: {batch_json}"
+            );
+
+            let store = self.runtime.store(lsp_node)?;
+            ensure!(
+                store.get_watch_preimage(&NodeId::local(), &host_hash) == Some(host_preimage),
+                "chaos RPC-01: host watchtower preimage mutated by tenant notification"
+            );
+            ensure!(
+                store
+                    .get_watch_preimage(&NodeId::local(), &spoof_hash)
+                    .is_none(),
+                "chaos RPC-01: spoofed watchtower preimage created in host namespace"
+            );
+            store.remove_watch_preimage(NodeId::local(), host_hash);
+            self.coverage.hit("chaos_rpc_watchtower_notify_isolation");
+        }
+
+        // 2. LSP-01 chaos op: two distinct hosted tenants register the SAME payment_hash;
+        //    attacker settles a 1-shannon delivery first, then victim receives and settles
+        //    its delivery for the same payment_hash without cross-tenant blocking.
+        if lsp_state.tenant_ids.len() < 3 {
+            return Ok(());
+        }
+        let mut payers = Vec::new();
+        for node in 0..node_count {
+            if node == lsp_node || !self.runtime.node_available(node) {
+                continue;
+            }
+            if !self.runtime.link(node, lsp_node) {
+                continue;
+            }
+            let has_liquidity = self.runtime.store(node).ok().is_some_and(|store| {
+                store.get_all_channel_states().into_iter().any(|ch| {
+                    ch.state == ChannelState::ChannelReady
+                        && ch.remote_pubkey == self.runtime.peers[lsp_node]
+                        && ch.get_local_balance() >= 200 * 100_000_000
+                })
+            });
+            if has_liquidity {
+                payers.push(node);
+            }
+        }
+        if payers.len() < 2 {
+            return Ok(());
+        }
+        let payer_a = payers[0];
+        let payer_b = payers[1];
+        let victim_w = 1usize;
+        let attacker_w = 2usize;
+        let victim_id = lsp_state.tenant_ids[victim_w].clone();
+        let attacker_id = lsp_state.tenant_ids[attacker_w].clone();
+        let _ = self.lsp_call(|reply| {
+            LspServiceMessage::EvictTenant(lsp_state.tenant_ids[0].clone(), reply)
+        });
+        for w in [victim_w, attacker_w] {
+            if !is_wallet_online(&self.runtime, w) {
+                self.runtime.restart_wallet(w);
+                self.wait_wallet_online(w)?;
+            }
+        }
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(victim_id.clone(), reply))?;
+        let _ =
+            self.lsp_call(|reply| LspServiceMessage::EnsureTenant(attacker_id.clone(), reply))?;
+        self.wait_tenant_channel_online(&victim_id, lsp_state.tenant_channels[victim_w])?;
+        self.wait_tenant_channel_online(&attacker_id, lsp_state.tenant_channels[attacker_w])?;
+
+        let shared_pre = Hash256::from(rng.random::<[u8; 32]>());
+        let shared_hash: Hash256 = HashAlgorithm::CkbHash.hash(shared_pre).into();
+        let victim_inv = self.wallet_call(victim_w, |reply| {
+            crate::lsp::WalletCommand::CreateHoldInvoice {
+                amount: 100 * 100_000_000,
+                payment_hash: shared_hash,
+                preimage: shared_pre,
+                reply,
+            }
+        })?;
+        let attacker_inv = self.wallet_call(attacker_w, |reply| {
+            crate::lsp::WalletCommand::CreateHoldInvoice {
+                amount: 1,
+                payment_hash: shared_hash,
+                preimage: shared_pre,
+                reply,
+            }
+        })?;
+
+        let _ = self.pay(
+            payer_b,
+            SendPaymentCommand {
+                invoice: Some(attacker_inv.invoice_address),
+                ..Default::default()
+            },
+        )?;
+        self.until("chaos LSP-01 attacker receives shared hash", |s| {
+            let st = s
+                .wallet_invoice_status_from_store(&attacker_id, shared_hash)
+                .unwrap_or(None);
+            Ok((st == Some(CkbInvoiceStatus::Received)).then_some(()))
+        })?;
+        self.wallet_call(attacker_w, |reply| {
+            crate::lsp::WalletCommand::SettleInvoice {
+                payment_hash: shared_hash,
+                preimage: shared_pre,
+                reply,
+            }
+        })?;
+        self.until("chaos LSP-01 attacker delivery succeeds", |s| {
+            Ok(
+                (s.runtime.payment_status(payer_b, shared_hash) == Some(PaymentStatus::Success))
+                    .then_some(()),
+            )
+        })?;
+
+        let _ = self.pay(
+            payer_a,
+            SendPaymentCommand {
+                invoice: Some(victim_inv.invoice_address),
+                ..Default::default()
+            },
+        )?;
+        self.until(
+            "chaos LSP-01 victim receives shared hash after attacker settled",
+            |s| {
+                if s.runtime.payment_status(payer_a, shared_hash) == Some(PaymentStatus::Failed) {
+                    anyhow::bail!(
+                        "chaos LSP-01 VIOLATION: victim delivery for {shared_hash} blocked by co-hosted tenant"
+                    );
+                }
+                let st = s
+                    .wallet_invoice_status_from_store(&victim_id, shared_hash)
+                    .unwrap_or(None);
+                Ok((st == Some(CkbInvoiceStatus::Received)).then_some(()))
+            },
+        )?;
+        self.wallet_call(victim_w, |reply| crate::lsp::WalletCommand::SettleInvoice {
+            payment_hash: shared_hash,
+            preimage: shared_pre,
+            reply,
+        })?;
+        self.until("chaos LSP-01 victim delivery succeeds", |s| {
+            let payer_ok =
+                s.runtime.payment_status(payer_a, shared_hash) == Some(PaymentStatus::Success);
+            let inv_ok = s
+                .wallet_invoice_status_from_store(&victim_id, shared_hash)
+                .unwrap_or(None)
+                == Some(CkbInvoiceStatus::Paid);
+            Ok((payer_ok && inv_ok).then_some(()))
+        })?;
+        self.wait_tenant_idle(&attacker_id)?;
+        self.wait_tenant_idle(&victim_id)?;
+        self.coverage.hit("chaos_lsp_cross_tenant_duplicate_hash");
         Ok(())
     }
 }

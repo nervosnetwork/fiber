@@ -407,6 +407,8 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "protocol-state-machine-fuzz" => Scenario::ProtocolStateMachineFuzz,
         "subsystem-suite" => Scenario::SubsystemSuite,
         "historical-p0" => Scenario::HistoricalP0Regressions,
+        "lsp-cross-tenant-delivery-isolation" => Scenario::LspCrossTenantDeliveryIsolation,
+        "rpc-watchtower-notify-spoofing" => Scenario::RpcWatchtowerNotifySpoofing,
         "hardening-split-write-hold-crash" => {
             Scenario::HardeningProbe(HardeningProbe::SplitWriteHoldCrash)
         }

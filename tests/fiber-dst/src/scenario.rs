@@ -195,6 +195,10 @@ pub enum Scenario {
     SubsystemSuite,
     /// Exercise Track B P0 historical security & funds-at-risk regression probes on real actors.
     HistoricalP0Regressions,
+    /// Regression for LSP-01: cross-tenant duplicate payment_hash must not block victim deliveries.
+    LspCrossTenantDeliveryIsolation,
+    /// Regression for RPC-01: watchtower JSON-RPC notifications (standalone & batch) must not spoof RpcContext.
+    RpcWatchtowerNotifySpoofing,
 }
 
 /// Exercise real Fiber actors and return the logical trace for cross-process replay.
@@ -259,6 +263,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         &[(0, 1), (0, 2), (2, 1)]
                     }
                     Scenario::ByzantineStaleAndTamper => &[(0, 1), (0, 2)],
+                    Scenario::LspCrossTenantDeliveryIsolation => &[(0, 1), (2, 1)],
                     Scenario::Mpp | Scenario::Swarm | Scenario::ForceCloseAdversarial => {
                         &[(0, 1), (0, 2), (1, 3), (2, 3)]
                     }
@@ -275,6 +280,8 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         | Scenario::LspRpcAndBufferDos
                         | Scenario::ByzantineStaleAndTamper
                         | Scenario::LspAdversarialExhaustion
+                        | Scenario::LspCrossTenantDeliveryIsolation
+                        | Scenario::RpcWatchtowerNotifySpoofing
                         | Scenario::HardeningProbe(
                             HardeningProbe::FinalizedForceCloseHostedTenantIdle
                                 | HardeningProbe::HostedTenantPendingDeliveryBlocksEviction
@@ -332,7 +339,10 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                 let lsp_multi_wallet = random_has_lsp
                     || matches!(
                         scenario,
-                        Scenario::LspRpcAndBufferDos | Scenario::LspAdversarialExhaustion
+                        Scenario::LspRpcAndBufferDos
+                            | Scenario::LspAdversarialExhaustion
+                            | Scenario::LspCrossTenantDeliveryIsolation
+                            | Scenario::RpcWatchtowerNotifySpoofing
                     );
                 let lsp = has_lsp.then(|| {
                     let lsp_node = if let Some(topo) = topology.as_ref() {
@@ -469,6 +479,12 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     Scenario::HardeningProbe(probe) => driver.run_hardening_probe(probe),
                     Scenario::SubsystemSuite => driver.subsystem_suite(seed),
                     Scenario::HistoricalP0Regressions => driver.historical_p0_regressions(),
+                    Scenario::LspCrossTenantDeliveryIsolation => {
+                        driver.lsp_cross_tenant_delivery_isolation()
+                    }
+                    Scenario::RpcWatchtowerNotifySpoofing => {
+                        driver.rpc_watchtower_notify_spoofing()
+                    }
                     Scenario::CrashBeforeAck | Scenario::TwoNodeFaults => {
                         let channel = driver.open_channel()?;
                         match scenario {
