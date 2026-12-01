@@ -65,3 +65,31 @@ fn test_lnd_transient_payment_error_remains_retryable() {
     let error = result.expect_err("transient errors should be returned for actor retry");
     assert!(error.to_string().contains("lnd is unavailable"));
 }
+
+#[test]
+fn test_cch01_lightning_cltv_limit_rejects_sub_block_expiry() {
+    assert_eq!(
+        SendOutgoingPaymentDispatcher::lightning_cltv_limit_blocks(0),
+        None
+    );
+    assert_eq!(
+        SendOutgoingPaymentDispatcher::lightning_cltv_limit_blocks(1),
+        None
+    );
+    assert_eq!(
+        SendOutgoingPaymentDispatcher::lightning_cltv_limit_blocks(599),
+        None
+    );
+    assert_eq!(
+        SendOutgoingPaymentDispatcher::lightning_cltv_limit_blocks(600),
+        Some(1)
+    );
+    assert_eq!(
+        SendOutgoingPaymentDispatcher::lightning_cltv_limit_blocks(1_200),
+        Some(2)
+    );
+    assert_eq!(
+        SendOutgoingPaymentDispatcher::lightning_cltv_limit_blocks(u64::MAX),
+        Some(i32::MAX)
+    );
+}
