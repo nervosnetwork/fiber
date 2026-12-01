@@ -583,10 +583,24 @@ where
     }
 
     async fn persist_state_and_publish_pending_effects(&self, state: &mut ChannelActorState) {
+        self.persist_state_with_hold_tlcs_and_publish_pending_effects(state, &[])
+            .await;
+    }
+
+    async fn persist_state_with_hold_tlcs_and_publish_pending_effects(
+        &self,
+        state: &mut ChannelActorState,
+        hold_tlcs: &[(Hash256, HoldTlc)],
+    ) {
         let count = std::mem::take(&mut state.pending_remove_effects_v2);
         let removed_hold_tlcs = std::mem::take(&mut state.pending_removed_hold_tlcs);
         let signing_update = self.signing_events.prepare(state);
-        self.store.insert_channel_actor_state(state.clone());
+        if hold_tlcs.is_empty() {
+            self.store.insert_channel_actor_state(state.clone());
+        } else {
+            self.store
+                .insert_channel_actor_state_with_hold_tlcs(state.clone(), hold_tlcs);
+        }
         signing_update.publish();
         for (payment_hash, tlc_id) in removed_hold_tlcs {
             self.store
@@ -5685,11 +5699,27 @@ where
 
         // take the pending settlement tlc set
         let pending_notify_tlcs = std::mem::take(&mut state.pending_notify_settle_tlcs);
+        let channel_id = state.get_id();
+        let hold_tlcs: Vec<(Hash256, HoldTlc)> = pending_notify_tlcs
+            .iter()
+            .filter(|pending| pending.pending_notify_should_hold())
+            .map(|pending| {
+                (
+                    pending.payment_hash,
+                    HoldTlc {
+                        channel_id,
+                        tlc_id: pending.tlc_id,
+                        hold_expire_at: pending.hold_expire_at.unwrap_or_default(),
+                    },
+                )
+            })
+            .collect();
 
         if state.ephemeral_config.external_funding.enabled {
             state.persist_external_funding_state();
         }
-        self.persist_state_and_publish_pending_effects(state).await;
+        self.persist_state_with_hold_tlcs_and_publish_pending_effects(state, &hold_tlcs)
+            .await;
         if matches!(state.state, ChannelState::Closed(_))
             && !state.is_waiting_onchain_settlement()
             && !state.has_pending_tlc_delivery()
@@ -5706,7 +5736,6 @@ where
             state.needs_backup = false;
         }
 
-        let channel_id = state.get_id();
         // A commitment can release several invoices. Keep their mailbox order stable.
         let mut immediate_tlc_sets = BTreeMap::<Hash256, Vec<(Hash256, u64)>>::new();
         let mut hold_tlc_sets = BTreeSet::new();
@@ -5716,14 +5745,6 @@ where
             if pending_notify_tlc.pending_notify_should_hold() {
                 let expiry_duration = pending_notify_tlc
                     .pending_notify_hold_expiry_duration(now_timestamp_as_millis_u64());
-                self.store.insert_payment_hold_tlc(
-                    pending_notify_tlc.payment_hash,
-                    HoldTlc {
-                        channel_id,
-                        tlc_id: pending_notify_tlc.tlc_id,
-                        hold_expire_at: pending_notify_tlc.hold_expire_at.unwrap_or_default(),
-                    },
-                );
                 let timeout_command = move || {
                     FiberActorMessage::new_command(FiberActorCommand::TimeoutHoldTlc(
                         pending_notify_tlc.payment_hash,
@@ -10961,6 +10982,18 @@ pub trait ChannelActorStateStore {
     /// opening path writes it, and test fixtures go through
     /// `Store::insert_channel_actor_state_for_test`).
     fn insert_channel_actor_state(&self, state: ChannelActorState);
+    /// Persist a channel state together with newly indexed hold TLC rows in one atomic batch
+    /// when the backend supports batched writes.
+    fn insert_channel_actor_state_with_hold_tlcs(
+        &self,
+        state: ChannelActorState,
+        hold_tlcs: &[(Hash256, HoldTlc)],
+    ) {
+        self.insert_channel_actor_state(state);
+        for (payment_hash, hold_tlc) in hold_tlcs {
+            self.insert_payment_hold_tlc(*payment_hash, hold_tlc.clone());
+        }
+    }
 
     /// Atomically move a channel state (and any opening records keyed by `old_id`) to `state.id`.
     fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState);

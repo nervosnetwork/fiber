@@ -1919,6 +1919,15 @@ impl ChannelActorStateStore for Store {
         crate::simulation::publish_tlc_settlements(settlements);
     }
 
+    fn insert_channel_actor_state_with_hold_tlcs(
+        &self,
+        state: ChannelActorState,
+        hold_tlcs: &[(Hash256, HoldTlc)],
+    ) {
+        self.channel_states()
+            .insert_with_hold_tlcs(state, hold_tlcs)
+    }
+
     fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState) {
         self.channel_states().move_to(old_id, state)
     }

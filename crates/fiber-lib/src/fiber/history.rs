@@ -689,6 +689,10 @@ where
         let fail_amount = fail_amount.min(capacity);
         let success_amount = success_amount.min(capacity);
 
+        if fail_amount == 0 {
+            return 0.0;
+        }
+
         // The learned lower bound is authoritative. Besides matching the routing-history
         // contract, this avoids asking f64 integration to distinguish adjacent shannons at
         // large CKB channel capacities, where the normalization interval can round to zero.

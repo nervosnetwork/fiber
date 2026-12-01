@@ -1,6 +1,7 @@
-use super::*;
 use crate::gen_rand_fiber_public_key;
 use crate::test_utils::generate_store;
+
+use super::*;
 
 impl InternalResult {
     pub fn fail_range_pairs(&mut self, nodes: &[SessionRouteNode], start: usize, end: usize) {
@@ -29,24 +30,37 @@ fn known_success_bound_is_not_lost_to_large_capacity_float_precision() {
 }
 
 #[test]
-fn zero_fail_amount_relaxes_exponentially_toward_capacity() {
+fn zero_fail_amount_keeps_zero_probability_at_failure_time_and_relaxes_later() {
     let (store, _temp_dir) = generate_store();
-    let history = PaymentHistory::new(gen_rand_fiber_public_key(), None, store);
+    let mut history = PaymentHistory::new(gen_rand_fiber_public_key(), None, store);
+    let from = gen_rand_fiber_public_key();
+    let target = gen_rand_fiber_public_key();
+    let channel = OutPoint::default();
+    let (direction, _) = output_direction(from, target);
     let capacity = 10_000_000_000_000u128; // 100,000 CKB
     let now = mock_timestamp_as_millis_u64();
 
-    // Immediately at failure time, fail_amount=0 blocks all amounts.
+    // Immediately at failure time, eval_probability must return 0.0 (not 1.0 via 0 == 0 bounds).
+    history.apply_pair_result(channel.clone(), direction, 0, false, now);
     assert_eq!(history.cannot_send(0, now, capacity), 0);
+    assert_eq!(
+        history.eval_probability(from, target, &channel, 10_000, capacity),
+        0.0,
+        "freshly failed route must have 0.0 probability at t == fail_time"
+    );
 
     // After 61 seconds (past DEFAULT_MIN_FAIL_RELAX_INTERVAL), fail_amount=0 must relax
     // meaningfully toward capacity instead of staying pinned at 1 shannon for hours.
-    let relaxed_61s = history.cannot_send(0, now.saturating_sub(61_000), capacity);
+    let past = now.saturating_sub(61_000);
+    history.inner.clear();
+    history.apply_pair_result(channel.clone(), direction, 0, false, past);
+    let relaxed_61s = history.cannot_send(0, past, capacity);
     assert!(
         relaxed_61s > 10_000,
         "expected fail_amount=0 to relax above 10_000 shannons after 61s, got {relaxed_61s}"
     );
     assert!(
-        history.get_channel_probability(capacity, 0, relaxed_61s, 10_000) > 0.0,
+        history.eval_probability(from, target, &channel, 10_000, capacity) > 0.0,
         "small payment must be routable again after 61s relaxation"
     );
 
