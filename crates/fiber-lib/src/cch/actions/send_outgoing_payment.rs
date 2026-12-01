@@ -430,7 +430,21 @@ impl SendOutgoingPaymentDispatcher {
                 }))
             }
             PaymentHandlerType::Lightning => {
-                let cltv_limit = (max_outgoing_seconds / 600) as i32;
+                let Some(cltv_limit) = Self::lightning_cltv_limit_blocks(max_outgoing_seconds)
+                else {
+                    let _ = cch_actor_ref.send_message(CchMessage::TrackingEvent(
+                        CchTrackingEvent::PaymentChanged {
+                            payment_hash: order.payment_hash,
+                            payment_preimage: None,
+                            status: PaymentStatus::Failed,
+                            failure_reason: Some(format!(
+                                "Insufficient HTLC expiry delta: max outgoing route expiry \
+                                 ({max_outgoing_seconds} seconds) is less than 1 BTC block (600 seconds)"
+                            )),
+                        },
+                    ));
+                    return None;
+                };
                 // LND fee limits are i64; clamp the (already small) sat budget defensively.
                 let fee_limit_sat = i64::try_from(fee_budget_sats).unwrap_or(i64::MAX);
                 Some(Box::new(SendLightningOutgoingPaymentExecutor {
@@ -443,6 +457,17 @@ impl SendOutgoingPaymentDispatcher {
                 }))
             }
         }
+    }
+
+    /// Convert `max_outgoing_seconds` into a positive LND `cltv_limit` (in ~10-minute BTC blocks).
+    /// Returns `None` when fewer than 1 block (600s) remains so we never pass `cltv_limit = 0`
+    /// to LND (which disables LND's CLTV cap).
+    fn lightning_cltv_limit_blocks(max_outgoing_seconds: u64) -> Option<i32> {
+        let blocks = max_outgoing_seconds / 600;
+        if blocks == 0 {
+            return None;
+        }
+        Some(i32::try_from(blocks).unwrap_or(i32::MAX))
     }
 }
 

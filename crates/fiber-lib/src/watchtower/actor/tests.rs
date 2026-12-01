@@ -1289,3 +1289,148 @@ pub(crate) fn expire_external_signing_requests<S: WatchtowerStore>(
         );
     }
 }
+
+fn combined_terminal_tx(htlcs: &[Htlc], unlocks: &[Unlock]) -> TransactionView {
+    let mut witness = XUDT_COMPATIBLE_WITNESS.to_vec();
+    witness.push(unlocks.len() as u8);
+    let sw = SettlementWitness {
+        pending_htlc_count: htlcs.len(),
+        pending_htlcs: htlcs.to_vec(),
+        settlement_remote_pubkey_hash: [0u8; 20],
+        settlement_remote_amount: 0,
+        settlement_local_pubkey_hash: [6u8; 20],
+        settlement_local_amount: 50_000,
+        unlocks: Vec::new(),
+    };
+    witness.extend_from_slice(&sw.to_witness());
+    for unlock in unlocks {
+        witness.extend_from_slice(&unlock.to_witness());
+    }
+    TransactionBuilder::default()
+        .witness(witness.pack())
+        .build()
+}
+
+#[test]
+fn test_wt02_reconcile_combined_terminal_witness_balance_before_htlc() {
+    let store = TestWatchtowerStore::default();
+    let preimage = Hash256::from([0x77; 32]);
+    let payment_hash: [u8; 32] = HashAlgorithm::CkbHash.hash(preimage);
+    let htlc = test_htlc(payment_hash);
+    let tracked = vec![tracked_tlc(payment_hash, 10)];
+
+    let tx = combined_terminal_tx(
+        &[htlc],
+        &[
+            Unlock {
+                unlock_type: 0xFF,
+                with_preimage: false,
+                signature: [0u8; 65],
+                preimage: None,
+            },
+            Unlock {
+                unlock_type: 0,
+                with_preimage: true,
+                signature: [0u8; 65],
+                preimage: Some(preimage),
+            },
+        ],
+    );
+
+    let channel_id = Hash256::from([9u8; 32]);
+    let remaining = reconcile_settlement_witness(
+        &tx.data(),
+        0,
+        &channel_id,
+        &store,
+        &NodeId::local(),
+        &tracked,
+        true,
+    )
+    .expect("reconcile combined terminal witness");
+    assert!(remaining.is_empty());
+
+    let settlements = store.settlements.lock().expect("lock").clone();
+    assert_eq!(
+        settlements.len(),
+        1,
+        "must record exactly one settlement entry for HTLC 0"
+    );
+    assert_eq!(
+        settlements[0].2.preimage,
+        Some(preimage),
+        "WT-02 Order A: final balance unlock before HTLC unlock must not drop preimage"
+    );
+    assert_eq!(
+        store.get_watch_preimage(&NodeId::local(), &payment_hash.into()),
+        Some(preimage),
+        "WT-02 Order A: watch_preimage must be persisted"
+    );
+}
+
+#[test]
+fn test_wt02_reconcile_combined_terminal_witness_htlc_before_balance() {
+    let store = TestWatchtowerStore::default();
+    let preimage_0 = Hash256::from([0x88; 32]);
+    let payment_hash_0: [u8; 32] = HashAlgorithm::CkbHash.hash(preimage_0);
+    let payment_hash_1 = [0x99; 32];
+    let htlc_0 = test_htlc(payment_hash_0);
+    let htlc_1 = test_htlc(payment_hash_1);
+    let tracked = vec![
+        tracked_tlc(payment_hash_0, 20),
+        tracked_tlc(payment_hash_1, 21),
+    ];
+
+    let tx = combined_terminal_tx(
+        &[htlc_0, htlc_1],
+        &[
+            Unlock {
+                unlock_type: 0,
+                with_preimage: true,
+                signature: [0u8; 65],
+                preimage: Some(preimage_0),
+            },
+            Unlock {
+                unlock_type: 0xFF,
+                with_preimage: false,
+                signature: [0u8; 65],
+                preimage: None,
+            },
+        ],
+    );
+
+    let channel_id = Hash256::from([10u8; 32]);
+    let remaining = reconcile_settlement_witness(
+        &tx.data(),
+        0,
+        &channel_id,
+        &store,
+        &NodeId::local(),
+        &tracked,
+        true,
+    )
+    .expect("reconcile combined terminal witness");
+    assert!(remaining.is_empty());
+
+    let settlements = store.settlements.lock().expect("lock").clone();
+    let tlc0_writes: Vec<_> = settlements
+        .iter()
+        .filter(|(_, id, _)| *id == TLCId::Offered(20))
+        .collect();
+    assert_eq!(
+        tlc0_writes.len(),
+        1,
+        "WT-02 Order B: terminal balance unlock must not overwrite HTLC 0 with preimage=None"
+    );
+    assert_eq!(tlc0_writes[0].2.preimage, Some(preimage_0));
+
+    let tlc1_writes: Vec<_> = settlements
+        .iter()
+        .filter(|(_, id, _)| *id == TLCId::Offered(21))
+        .collect();
+    assert_eq!(tlc1_writes.len(), 1);
+    assert_eq!(
+        tlc1_writes[0].2.preimage, None,
+        "unclaimed HTLC 1 in terminal sweep must still be recorded with preimage=None"
+    );
+}
