@@ -49,6 +49,7 @@ impl RpcServiceT for RecordingRpcService {
     type BatchResponse = MethodResponse;
     type NotificationResponse = MethodResponse;
 
+    #[allow(clippy::manual_async_fn)]
     fn call<'a>(
         &self,
         _req: Request<'a>,

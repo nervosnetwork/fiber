@@ -2338,7 +2338,7 @@ fn test_ch01_rejects_unapplied_wrong_asset_and_wrong_hash_algorithm_tlcs() {
     let udt_script = Script::new_builder()
         .code_hash([0x42; 32].pack())
         .hash_type(ScriptHashType::Type)
-        .args(vec![1u8, 2, 3, 4].pack())
+        .args([1u8, 2, 3, 4].pack())
         .build();
 
     // 1. Unapplied TLC (`AppliedFlags::empty()`) is ignored by SettleTlcSetCommand and
