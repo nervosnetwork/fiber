@@ -2679,7 +2679,18 @@ where
                 .expect("queue length");
             let done = match &operation {
                 // Fulfill preimages were saved on enqueue; existing TLCs now settle on-chain.
-                RetryableTlcOperation::RemoveTlc(_, _) => true,
+                // Preserve queued failures on the TLC so closed-channel settlement/recovery
+                // cannot mistake a rejected TLC (e.g., UDT mismatch) for a claimable payment.
+                RetryableTlcOperation::RemoveTlc(tlc_id, reason) => {
+                    if let RemoveTlcReason::RemoveTlcFail(_) = reason {
+                        if let Some(tlc) = state.tlc_state.get_mut(tlc_id) {
+                            if tlc.removed_reason.is_none() {
+                                tlc.removed_reason = Some(reason.clone());
+                            }
+                        }
+                    }
+                    true
+                }
                 RetryableTlcOperation::AddTlc(command) => {
                     if let Some(previous) = command.previous_tlc {
                         let upstream = self
@@ -3391,8 +3402,10 @@ where
             .collect();
 
         for tlc in &committed_tlcs {
-            // An invoice with the same hash does not make a forwarded TLC a local payment.
-            if !state.can_auto_fulfill_received_tlc(tlc) {
+            // An invoice with the same hash does not make a forwarded or unapplied TLC a local payment.
+            if !tlc.applied_flags.contains(AppliedFlags::ADD)
+                || !state.can_auto_fulfill_received_tlc(tlc)
+            {
                 continue;
             }
             let tlc_id = tlc.tlc_id;
@@ -3408,7 +3421,9 @@ where
             );
 
             if let Some(invoice) = self.store.get_invoice(&payment_hash) {
-                if !is_invoice_fulfilled(&invoice, std::iter::once(tlc)) {
+                if !super::settle_tlc_set_command::is_tlc_eligible_for_invoice(state, tlc, &invoice)
+                    || !is_invoice_fulfilled(&invoice, std::iter::once(tlc))
+                {
                     continue;
                 }
                 // Hold/MPP invoices stay on the hold-set settlement path. Immediate single-path
@@ -3559,9 +3574,6 @@ where
             )
             .await?;
             return Ok(true);
-        }
-        if !state.is_ready() {
-            return Ok(false);
         }
         let expired_tlcs: Vec<_> = state
             .tlc_state

@@ -395,7 +395,7 @@ pub(crate) fn create_test_channel_state_with_tlc(
         created_at: CommitmentNumbers::default(),
         removed_reason: None,
         removed_confirmed_at: None,
-        applied_flags: AppliedFlags::empty(),
+        applied_flags: AppliedFlags::ADD,
         forwarding_tlc: None,
     };
 
@@ -2326,5 +2326,167 @@ fn test_expire_received_invoice_after_hold_tlc_removed() {
     assert_eq!(
         live_store.get_invoice_status(&live_hash),
         Some(CkbInvoiceStatus::Received)
+    );
+}
+
+#[test]
+fn test_ch01_rejects_unapplied_wrong_asset_and_wrong_hash_algorithm_tlcs() {
+    use crate::fiber::settle_tlc_set_command::expire_received_invoice_if_unfulfillable;
+    use ckb_types::core::ScriptHashType;
+    use ckb_types::packed::Script;
+    use ckb_types::prelude::{Builder, Entity, Pack};
+    use fiber_types::CloseFlags;
+
+    let udt_script = Script::new_builder()
+        .code_hash([0x42; 32].pack())
+        .hash_type(ScriptHashType::Type)
+        .args(vec![1u8, 2, 3, 4].pack())
+        .build();
+
+    // 1. Unapplied TLC (`AppliedFlags::empty()`) is ignored by SettleTlcSetCommand and
+    //    cannot fulfill an invoice.
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash = Hash256::from(ckb_hash::blake2b_256(preimage));
+    let invoice = create_test_invoice(payment_hash, Some(1000), false);
+    let ch_unapplied = gen_rand_sha256_hash();
+    let mut st_unapplied =
+        create_test_channel_state_with_tlc(ch_unapplied, 0, 1000, payment_hash, None);
+    st_unapplied.core.tlc_state.received_tlcs.tlcs[0].applied_flags = AppliedFlags::empty();
+    let store = MockStore::new()
+        .with_invoice(invoice, CkbInvoiceStatus::Open)
+        .with_preimage(payment_hash, preimage)
+        .with_channel_state(st_unapplied);
+    let settlements = SettleTlcSetCommand::new(payment_hash, vec![(ch_unapplied, 0)], &store).run();
+    assert!(settlements.is_empty());
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Open)
+    );
+
+    // 2. Wrong-asset CKB TLC on a force-closed channel must NOT count toward a UDT MPP invoice.
+    let udt_preimage = gen_rand_sha256_hash();
+    let udt_hash = Hash256::from(ckb_hash::blake2b_256(udt_preimage));
+    let udt_invoice = InvoiceBuilder::new(Currency::Fibt)
+        .amount(Some(1000))
+        .payment_hash(udt_hash)
+        .payment_secret(gen_rand_sha256_hash())
+        .allow_mpp(true)
+        .udt_type_script(udt_script.clone())
+        .build()
+        .unwrap();
+    let ch_ckb_closed = gen_rand_sha256_hash();
+    let mut st_ckb_closed =
+        create_test_channel_state_with_tlc(ch_ckb_closed, 0, 999, udt_hash, Some(1000));
+    st_ckb_closed.core.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    st_ckb_closed.core.funding_udt_type_script = None;
+
+    let ch_udt = gen_rand_sha256_hash();
+    let mut st_udt = create_test_channel_state_with_tlc(ch_udt, 0, 1, udt_hash, Some(1000));
+    st_udt.core.funding_udt_type_script = Some(udt_script.clone());
+
+    let udt_store = MockStore::new()
+        .with_invoice(udt_invoice.clone(), CkbInvoiceStatus::Open)
+        .with_preimage(udt_hash, udt_preimage)
+        .with_hold_tlc(udt_hash, ch_udt, 0)
+        .with_channel_state(st_ckb_closed)
+        .with_channel_state(st_udt);
+    let settlements = SettleTlcSetCommand::new_hold_tlc_set(udt_hash, &udt_store).run();
+    assert!(settlements.is_empty());
+    assert_eq!(
+        udt_store.get_invoice_status(&udt_hash),
+        Some(CkbInvoiceStatus::Open)
+    );
+
+    // 3. Direct wrong-asset or wrong-hash-algorithm TLC in SettleTlcSetCommand::verify is rejected.
+    let ch_wrong_alg = gen_rand_sha256_hash();
+    let mut st_wrong_alg =
+        create_test_channel_state_with_tlc(ch_wrong_alg, 0, 1000, udt_hash, Some(1000));
+    st_wrong_alg.core.funding_udt_type_script = Some(udt_script);
+    st_wrong_alg.core.tlc_state.received_tlcs.tlcs[0].hash_algorithm = HashAlgorithm::Sha256;
+    let alg_store = MockStore::new()
+        .with_invoice(udt_invoice, CkbInvoiceStatus::Received)
+        .with_hold_tlc(udt_hash, ch_wrong_alg, 0)
+        .with_channel_state(st_wrong_alg);
+    // expire_received_invoice_if_unfulfillable must not treat mismatched hash_algorithm as claimable.
+    assert!(expire_received_invoice_if_unfulfillable(
+        &alg_store, udt_hash
+    ));
+    assert_eq!(
+        alg_store.get_invoice_status(&udt_hash),
+        Some(CkbInvoiceStatus::Expired)
+    );
+}
+
+#[test]
+fn test_diff01_expire_received_invoice_checks_expiry_window_and_quarantine() {
+    use crate::fiber::settle_tlc_set_command::expire_received_invoice_if_unfulfillable;
+    use ckb_types::core::EpochNumberWithFraction;
+    use fiber_types::ShuttingDownFlags;
+
+    // 1. ShuttingDown(AWAITING_PENDING_TLCS) with expired hold TLC must expire the Received invoice.
+    let hash_expired = gen_rand_sha256_hash();
+    let inv_expired = create_test_invoice(hash_expired, Some(1000), false);
+    let ch_shutting_down = gen_rand_sha256_hash();
+    let mut st_sd =
+        create_test_channel_state_with_tlc(ch_shutting_down, 0, 1000, hash_expired, None);
+    st_sd.core.state = ChannelState::ShuttingDown(ShuttingDownFlags::AWAITING_PENDING_TLCS);
+    st_sd.core.tlc_state.received_tlcs.tlcs[0].expiry =
+        now_timestamp_as_millis_u64().saturating_sub(1);
+    let store_sd = MockStore::new()
+        .with_invoice(inv_expired, CkbInvoiceStatus::Received)
+        .with_hold_tlc(hash_expired, ch_shutting_down, 0)
+        .with_channel_state(st_sd);
+    assert!(expire_received_invoice_if_unfulfillable(
+        &store_sd,
+        hash_expired
+    ));
+    assert_eq!(
+        store_sd.get_invoice_status(&hash_expired),
+        Some(CkbInvoiceStatus::Expired)
+    );
+
+    // 2. Non-closed channel whose TLC is within `tlc_expiry_delay` safety window must expire.
+    let hash_window = gen_rand_sha256_hash();
+    let inv_window = create_test_invoice(hash_window, Some(1000), false);
+    let ch_window = gen_rand_sha256_hash();
+    let mut st_win = create_test_channel_state_with_tlc(ch_window, 0, 1000, hash_window, None);
+    let delay_epoch = EpochNumberWithFraction::new(1, 0, 1);
+    st_win.core.commitment_delay_epoch = delay_epoch.full_value();
+    let safety_window = crate::fiber::channel::tlc_expiry_delay(&delay_epoch);
+    assert!(safety_window > 0);
+    st_win.core.tlc_state.received_tlcs.tlcs[0].expiry =
+        now_timestamp_as_millis_u64() + safety_window.saturating_sub(1);
+    let store_win = MockStore::new()
+        .with_invoice(inv_window, CkbInvoiceStatus::Received)
+        .with_hold_tlc(hash_window, ch_window, 0)
+        .with_channel_state(st_win);
+    assert!(expire_received_invoice_if_unfulfillable(
+        &store_win,
+        hash_window
+    ));
+    assert_eq!(
+        store_win.get_invoice_status(&hash_window),
+        Some(CkbInvoiceStatus::Expired)
+    );
+
+    // 3. Quarantined (`ChannelState::Stale`) channel must not keep a Received hold invoice alive.
+    let hash_stale = gen_rand_sha256_hash();
+    let inv_stale = create_test_invoice(hash_stale, Some(1000), false);
+    let ch_stale = gen_rand_sha256_hash();
+    let mut st_stale = create_test_channel_state_with_tlc(ch_stale, 0, 1000, hash_stale, None);
+    st_stale.core.state = ChannelState::Stale;
+    let store_stale = MockStore::new()
+        .with_invoice(inv_stale, CkbInvoiceStatus::Received)
+        .with_hold_tlc(hash_stale, ch_stale, 0)
+        .with_channel_state(st_stale);
+    assert!(expire_received_invoice_if_unfulfillable(
+        &store_stale,
+        hash_stale
+    ));
+    assert_eq!(
+        store_stale.get_invoice_status(&hash_stale),
+        Some(CkbInvoiceStatus::Expired)
     );
 }

@@ -1,8 +1,11 @@
 use std::collections::HashSet;
 
+use ckb_types::core::EpochNumberWithFraction;
+use ckb_types::packed::Script;
+
 use crate::{
     fiber::{
-        channel::{ChannelActorState, ChannelActorStateStore, RemoveTlcCommand},
+        channel::{tlc_expiry_delay, ChannelActorState, ChannelActorStateStore, RemoveTlcCommand},
         onchain_tlc_reconcile::{
             onchain_fulfilled_preimage, resolve_onchain_tlc, OnChainTlcResolution,
         },
@@ -12,8 +15,9 @@ use crate::{
     utils::payment::is_invoice_fulfilled,
 };
 use fiber_types::{
-    ChannelState, CloseFlags, Hash256, InboundTlcStatus, RemoveTlcFulfill, RemoveTlcReason,
-    ShuttingDownFlags, TLCId, TlcErr, TlcErrPacket, TlcErrorCode, TlcInfo, TlcStatus,
+    AppliedFlags, ChannelState, CloseFlags, Hash256, HashAlgorithm, InboundTlcStatus,
+    RemoveTlcFulfill, RemoveTlcReason, ShuttingDownFlags, TLCId, TlcErr, TlcErrPacket,
+    TlcErrorCode, TlcInfo, TlcStatus,
 };
 
 pub struct SettleTlcSetCommand<'s, S> {
@@ -38,10 +42,16 @@ pub struct TlcSettlementContext {
     expiry: u64,
     total_amount: Option<u128>,
     shared_secret: [u8; 32],
+    funding_udt_type_script: Option<Script>,
+    hash_algorithm: HashAlgorithm,
 }
 
 impl TlcSettlementContext {
-    pub fn new(tlc_info: &TlcInfo, channel_id: Hash256) -> Self {
+    pub fn new(
+        tlc_info: &TlcInfo,
+        channel_id: Hash256,
+        funding_udt_type_script: Option<Script>,
+    ) -> Self {
         Self {
             channel_id,
             id: tlc_info.id(),
@@ -49,6 +59,8 @@ impl TlcSettlementContext {
             expiry: tlc_info.expiry,
             total_amount: tlc_info.total_amount,
             shared_secret: tlc_info.shared_secret,
+            funding_udt_type_script,
+            hash_algorithm: tlc_info.hash_algorithm,
         }
     }
 
@@ -301,6 +313,7 @@ where
                     || in_current_set.contains(&(channel_id, tlc.id()))
                     || self.excluded_tlcs.contains(&(channel_id, tlc.id()))
                     || is_tlc_failed_or_queued_fail(&state, tlc)
+                    || !is_tlc_eligible_for_invoice(&state, tlc, invoice)
                 {
                     continue;
                 }
@@ -432,7 +445,26 @@ where
         invoice_status: &CkbInvoiceStatus,
     ) -> Result<(), TlcErrorCode> {
         self.verify_invoice_status(invoice, invoice_status)?;
+        self.verify_tlc_asset_and_hash_algorithm(invoice)?;
         self.verify_mpp_tlcs_have_consistent_total_amount(invoice)?;
+        Ok(())
+    }
+
+    fn verify_tlc_asset_and_hash_algorithm(
+        &self,
+        invoice: &CkbInvoice,
+    ) -> Result<(), TlcErrorCode> {
+        let expected_hash_algorithm = invoice.hash_algorithm().copied().unwrap_or_default();
+        if self.tlcs.iter().any(|tlc| {
+            tlc.funding_udt_type_script.as_ref() != invoice.udt_type_script()
+                || tlc.hash_algorithm != expected_hash_algorithm
+        }) {
+            tracing::error!(
+                "TLCs do not match invoice asset or hash algorithm for payment hash {}",
+                self.payment_hash
+            );
+            return Err(TlcErrorCode::IncorrectOrUnknownPaymentDetails);
+        }
         Ok(())
     }
 
@@ -563,7 +595,7 @@ where
         }
 
         let fulfilled_received_tlcs =
-            collect_onchain_fulfilled_received_tlcs(self.store, self.payment_hash);
+            collect_onchain_fulfilled_received_tlcs(self.store, self.payment_hash, &invoice);
         if invoice.allow_mpp()
             && fulfilled_received_tlcs.len() > 1
             && !fulfilled_received_tlcs
@@ -605,13 +637,30 @@ where
     {
         return false;
     }
-    if store.get_invoice(&payment_hash).is_none() {
+    let Some(invoice) = store.get_invoice(&payment_hash) else {
         return false;
-    }
+    };
     let now = crate::now_timestamp_as_millis_u64();
 
     for hold in store.get_payment_hold_tlcs(payment_hash) {
-        if make_sttlement_context(hold.channel_id, hold.tlc_id, store).is_some() {
+        let Some(state) = store.get_channel_actor_state(&hold.channel_id) else {
+            continue;
+        };
+        if state.is_closed() || state.ensure_v2_not_quarantined().is_err() {
+            continue;
+        }
+        let Some(tlc) = state.get_received_tlc(TLCId::Received(hold.tlc_id)) else {
+            continue;
+        };
+        if tlc.forwarding_tlc.is_some()
+            || state.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
+            || is_tlc_failed_or_queued_fail(&state, tlc)
+            || !is_tlc_eligible_for_invoice(&state, tlc, &invoice)
+        {
+            continue;
+        }
+        let delay_epoch = EpochNumberWithFraction::from_full_value(state.commitment_delay_epoch);
+        if tlc.expiry > now.saturating_add(tlc_expiry_delay(&delay_epoch)) {
             return false;
         }
     }
@@ -628,6 +677,7 @@ where
                 || tlc.forwarding_tlc.is_some()
                 || state.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
                 || is_tlc_failed_or_queued_fail(&state, tlc)
+                || !is_tlc_eligible_for_invoice(&state, tlc, &invoice)
                 || !matches!(
                     tlc.status,
                     TlcStatus::Inbound(
@@ -667,6 +717,7 @@ where
 fn collect_onchain_fulfilled_received_tlcs(
     store: &impl ChannelActorStateStore,
     payment_hash: Hash256,
+    invoice: &CkbInvoice,
 ) -> Vec<TlcInfo> {
     store
         .get_channel_ids_by_payment_hash(&payment_hash)
@@ -674,18 +725,20 @@ fn collect_onchain_fulfilled_received_tlcs(
         .filter_map(|channel_id| store.get_channel_actor_state(&channel_id))
         .flat_map(|state| {
             let channel_id = state.get_id();
-            let waiting_forward_tlc_tasks = state.core.waiting_forward_tlc_tasks;
-            state
+            let eligible_tlcs: Vec<TlcInfo> = state
                 .core
                 .tlc_state
                 .received_tlcs
                 .tlcs
-                .into_iter()
-                .filter(move |tlc| {
+                .iter()
+                .filter(|tlc| {
                     tlc.forwarding_tlc.is_none()
-                        && !waiting_forward_tlc_tasks.contains_key(&tlc.tlc_id)
+                        && !state.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
+                        && is_tlc_eligible_for_invoice(&state, tlc, invoice)
                 })
-                .map(move |tlc| (channel_id, tlc))
+                .cloned()
+                .collect();
+            eligible_tlcs.into_iter().map(move |tlc| (channel_id, tlc))
         })
         .filter_map(|(channel_id, tlc)| {
             if tlc.payment_hash != payment_hash {
@@ -698,6 +751,16 @@ fn collect_onchain_fulfilled_received_tlcs(
             (preimage == fulfill.payment_preimage).then_some(tlc)
         })
         .collect()
+}
+
+pub(crate) fn is_tlc_eligible_for_invoice(
+    state: &ChannelActorState,
+    tlc: &TlcInfo,
+    invoice: &CkbInvoice,
+) -> bool {
+    tlc.applied_flags.contains(AppliedFlags::ADD)
+        && state.funding_udt_type_script.as_ref() == invoice.udt_type_script()
+        && tlc.hash_algorithm == invoice.hash_algorithm().copied().unwrap_or_default()
 }
 
 fn is_tlc_failed_or_queued_fail(state: &ChannelActorState, tlc: &TlcInfo) -> bool {
@@ -752,14 +815,17 @@ fn make_sttlement_context<S: ChannelActorStateStore>(
         .get_received_tlc(tlc_id)
         // Hold settlement retries must still see TLCs already handed to the durable
         // fulfill queue; omitting one part makes a fulfilled MPP set look incomplete.
-        // Failed TLCs (removed or queued with RemoveTlcFail) must never count toward
-        // invoice fulfillment or they can cause MPP underpayment.
+        // Unapplied or failed TLCs (removed or queued with RemoveTlcFail) must never count
+        // toward invoice fulfillment or they can cause wrong-asset/MPP underpayment.
         .filter(|tlc_info| {
-            tlc_info.forwarding_tlc.is_none()
+            tlc_info.applied_flags.contains(AppliedFlags::ADD)
+                && tlc_info.forwarding_tlc.is_none()
                 && !state.is_waiting_forward_result_for_received_tlc(tlc_info.tlc_id)
                 && !is_tlc_failed_or_queued_fail(&state, tlc_info)
         })
-        .map(|tlc_info| TlcSettlementContext::new(tlc_info, channel_id))
+        .map(|tlc_info| {
+            TlcSettlementContext::new(tlc_info, channel_id, state.funding_udt_type_script.clone())
+        })
 }
 
 pub struct TlcSettlement {
