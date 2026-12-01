@@ -1038,4 +1038,36 @@ impl CkbChainClient for MockCkbChainClient {
     ) -> Result<Option<crate::ckb::client::GetShutdownTxResponse>, anyhow::Error> {
         Ok(None)
     }
+
+    async fn is_live_cell(
+        &self,
+        out_point: ckb_types::packed::OutPoint,
+    ) -> Result<bool, anyhow::Error> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(hook) = &self.simulation_hook {
+            hook.before_client_request("get_live_cell").await?;
+        }
+        let state = self.state.read().unwrap();
+        let tx_hash: Hash256 = out_point.tx_hash().into();
+        let output_index: u32 = out_point.index().unpack();
+        let exists_committed = state.txs.get(&tx_hash).is_some_and(|response| {
+            matches!(response.tx_status, TxStatus::Committed(..))
+                && response
+                    .transaction
+                    .as_ref()
+                    .and_then(|tx| tx.outputs().get(output_index as usize))
+                    .is_some()
+        });
+        if !exists_committed {
+            return Ok(false);
+        }
+        let spent_committed = state.txs.values().any(|response| {
+            matches!(response.tx_status, TxStatus::Committed(..))
+                && response
+                    .transaction
+                    .as_ref()
+                    .is_some_and(|tx| tx.input_pts_iter().any(|input| input == out_point))
+        });
+        Ok(!spent_committed)
+    }
 }

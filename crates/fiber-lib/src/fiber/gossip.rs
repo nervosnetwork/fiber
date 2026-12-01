@@ -51,8 +51,8 @@ use crate::{
 use super::{
     config::DEFAULT_GOSSIP_NETWORK_MAINTENANCE_INTERVAL_MS,
     gossip_policy::{
-        ChannelUpdateLimiter, ChannelUpdateLimiterKey, ChannelUpdateRateLimitConfig,
-        GossipPolicyConfig, GossipPolicyState, GossipViolation,
+        ChannelUpdateLimitDecision, ChannelUpdateLimiter, ChannelUpdateLimiterKey,
+        ChannelUpdateRateLimitConfig, GossipPolicyConfig, GossipPolicyState, GossipViolation,
     },
     network::{
         check_chain_hash, get_chain_hash, GossipMessageWithTarget, NetworkActorMessage,
@@ -94,11 +94,13 @@ const MAX_BROADCAST_MESSAGE_TIMESTAMP_DRIFT_MILLIS: u64 =
 
 pub(crate) const DEFAULT_NUM_OF_BROADCAST_MESSAGE: u16 = 100;
 const MAX_INCOMPLETE_GOSSIP_MESSAGES_PER_PEER: usize = 1000;
+const MAX_PENDING_GOSSIP_MESSAGES_PER_PEER: usize = 2000;
 #[cfg(target_arch = "wasm32")]
 const MAX_CONCURRENT_CA_VERIFICATION: usize = 5;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_CONCURRENT_CA_VERIFICATION: usize = 10;
 const MAX_INCOMPLETE_GOSSIP_MESSAGES_TOTAL: usize = 10_000;
+const MAX_PENDING_GOSSIP_MESSAGES_TOTAL: usize = 20_000;
 
 const MAX_NUM_OF_ACTIVE_SYNCING_PEERS: usize = 3;
 const ACTOR_HANDLE_WARN_THRESHOLD_MS: u64 = 15_000;
@@ -1611,6 +1613,8 @@ pub enum GossipMessageProcessingError {
     ProcessingError(String),
     #[error("Incomplete gossip message backlog is full")]
     IncompleteBacklogFull,
+    #[error("Global gossip message backlog is full")]
+    GlobalBacklogFull,
     #[error("A newer message is already saved: {0:?}")]
     NewerMessageSaved(BroadcastMessageWithTimestamp),
 }
@@ -1623,7 +1627,8 @@ impl GossipMessageProcessingError {
             | GossipMessageProcessingError::IncompleteBacklogFull => {
                 Some(GossipViolation::PolicyRejectedMessage)
             }
-            GossipMessageProcessingError::NewerMessageSaved(_) => None,
+            GossipMessageProcessingError::GlobalBacklogFull
+            | GossipMessageProcessingError::NewerMessageSaved(_) => None,
         }
     }
 
@@ -1632,6 +1637,7 @@ impl GossipMessageProcessingError {
             GossipMessageProcessingError::MessageTooNew(_, _) => "message_too_new",
             GossipMessageProcessingError::ProcessingError(_) => "processing_error",
             GossipMessageProcessingError::IncompleteBacklogFull => "incomplete_backlog_full",
+            GossipMessageProcessingError::GlobalBacklogFull => "global_backlog_full",
             GossipMessageProcessingError::NewerMessageSaved(_) => "newer_message_saved",
         }
     }
@@ -2091,6 +2097,35 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         peer: &Pubkey,
         message: &BroadcastMessage,
     ) -> Result<(), GossipMessageProcessingError> {
+        let peer_total_count = self
+            .messages_to_be_saved
+            .get(peer)
+            .map_or(0, |messages| messages.len());
+        if peer_total_count >= MAX_PENDING_GOSSIP_MESSAGES_PER_PEER {
+            warn!(
+                peer = format!("{peer:?}"),
+                peer_total_count,
+                peer_limit = MAX_PENDING_GOSSIP_MESSAGES_PER_PEER,
+                "Dropping gossip message due to per-peer pending backlog cap"
+            );
+            return Err(GossipMessageProcessingError::IncompleteBacklogFull);
+        }
+
+        let global_total_count: usize = self
+            .messages_to_be_saved
+            .values()
+            .map(|messages| messages.len())
+            .sum();
+        if global_total_count >= MAX_PENDING_GOSSIP_MESSAGES_TOTAL {
+            warn!(
+                peer = format!("{peer:?}"),
+                global_total_count,
+                global_limit = MAX_PENDING_GOSSIP_MESSAGES_TOTAL,
+                "Dropping gossip message due to global pending backlog cap"
+            );
+            return Err(GossipMessageProcessingError::GlobalBacklogFull);
+        }
+
         if !Self::message_requires_query(message) || self.has_dependencies_available(message) {
             return Ok(());
         }
@@ -2114,7 +2149,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                 total_limit = MAX_INCOMPLETE_GOSSIP_MESSAGES_TOTAL,
                 "Dropping incomplete gossip message due to global backlog cap"
             );
-            return Err(GossipMessageProcessingError::IncompleteBacklogFull);
+            return Err(GossipMessageProcessingError::GlobalBacklogFull);
         }
 
         Ok(())
@@ -2261,7 +2296,10 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         let mut to_verify: Vec<(BroadcastMessage, bool)> = Vec::with_capacity(messages.len());
 
         for message in messages {
-            if !self.allow_inbound_remote_broadcast_message(peer, &message, now_ms) {
+            if !matches!(
+                self.allow_inbound_remote_broadcast_message(peer, &message, now_ms),
+                ChannelUpdateLimitDecision::Allowed
+            ) {
                 result = Some(ActiveSyncSaveMessagesResult::Pending);
                 break;
             }
@@ -2473,30 +2511,44 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         peer: &Pubkey,
         message: &BroadcastMessage,
         now_ms: u64,
-    ) -> bool {
+    ) -> ChannelUpdateLimitDecision {
         if self.is_known_remote_message_replay(peer, message) {
-            return true;
+            return ChannelUpdateLimitDecision::Allowed;
         }
 
         let BroadcastMessage::ChannelUpdate(channel_update) = message else {
-            return true;
+            return ChannelUpdateLimitDecision::Allowed;
         };
+
+        // Perform cheap structural/existence checks before allocating rate-limiter state
+        // so fabricated updates for unknown channels or invalid chain/timestamp/signature
+        // cannot exhaust the ChannelUpdateLimiter table.
+        if channel_update.chain_hash != get_chain_hash()
+            || channel_update.timestamp > max_acceptable_gossip_message_timestamp()
+            || channel_update.signature.is_none()
+            || !self.has_dependencies_available(message)
+        {
+            return ChannelUpdateLimitDecision::Allowed;
+        }
 
         let key = ChannelUpdateLimiterKey::new(
             *peer,
             channel_update.channel_outpoint.clone(),
             channel_update.is_update_of_node_1(),
         );
-        let allowed = self.channel_update_limiter.try_acquire(&key, now_ms);
-        if !allowed {
+        let decision = self
+            .channel_update_limiter
+            .try_acquire_decision(&key, now_ms);
+        if decision != ChannelUpdateLimitDecision::Allowed {
             debug!(
                 peer = format!("{peer:?}"),
                 outpoint = ?channel_update.channel_outpoint,
                 is_node1 = channel_update.is_update_of_node_1(),
+                ?decision,
                 "Dropping remote channel update due to gossip rate limiter"
             );
         }
-        allowed
+        decision
     }
 }
 
@@ -2679,15 +2731,21 @@ impl<
             ExtendedGossipMessageStoreMessage::SaveMessages(peer, messages) => {
                 let now_ms = now_timestamp_as_millis_u64();
                 for message in messages {
-                    if !state.allow_inbound_remote_broadcast_message(&peer, &message, now_ms) {
-                        state
-                            .gossip_actor
-                            .send_message(GossipActorMessage::MaliciousPeerFound {
-                                peer,
-                                violation: GossipViolation::PolicyRejectedMessage,
-                            })
-                            .expect("gossip actor alive");
-                        continue;
+                    match state.allow_inbound_remote_broadcast_message(&peer, &message, now_ms) {
+                        ChannelUpdateLimitDecision::Allowed => {}
+                        ChannelUpdateLimitDecision::PeerRateLimited => {
+                            state
+                                .gossip_actor
+                                .send_message(GossipActorMessage::MaliciousPeerFound {
+                                    peer,
+                                    violation: GossipViolation::PolicyRejectedMessage,
+                                })
+                                .expect("gossip actor alive");
+                            continue;
+                        }
+                        ChannelUpdateLimitDecision::GlobalCapacityExceeded => {
+                            continue;
+                        }
                     }
                     match state.insert_message_to_be_saved_list(&peer, &message).await {
                         Ok(InsertMessageStatus::Inserted) => {
@@ -3435,6 +3493,9 @@ async fn verify_and_save_broadcast_message<S: GossipMessageStore>(
             if already_saved {
                 (0, false)
             } else {
+                // Verify structural fields and all three signatures BEFORE issuing any CKB RPC
+                // calls so unauthenticated announcements cannot amplify RPC load.
+                verify_channel_announcement_signatures(channel_announcement)?;
                 let on_chain_info =
                     get_channel_on_chain_info(channel_announcement.out_point(), chain, client)
                         .await?;
@@ -3519,6 +3580,26 @@ async fn get_channel_on_chain_info(
     client: &impl CkbChainClient,
 ) -> Result<ChannelOnchainInfo, VerifyBroadcastMessageError> {
     let (tx, block_hash) = get_channel_tx(outpoint, chain, client).await?;
+    match client.is_live_cell(outpoint.clone()).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
+                "Channel announcement funding cell is not live: {:?}",
+                outpoint
+            )));
+        }
+        Err(err) => {
+            return Err(
+                VerifyBroadcastMessageError::DeferredChannelAnnouncementVerification(
+                    outpoint.clone(),
+                    format!(
+                        "error while checking live cell status for {:?}: {:?}",
+                        outpoint, err
+                    ),
+                ),
+            );
+        }
+    }
     let output_index: u32 = outpoint.index().unpack();
     let output_index = output_index as usize;
     let first_output = match tx.outputs().get(output_index) {
@@ -3571,27 +3652,9 @@ async fn get_channel_on_chain_info(
     })
 }
 
-// Verify the channel announcement message. If any error occurs, return the error.
-// Otherwise, return the timestamp of the channel announcement and a bool value indicating if the
-// the channel announcement is already saved to the store. If it is already saved, the bool value
-// is true, otherwise it is false.
-async fn verify_channel_announcement<S: GossipMessageStore>(
+fn verify_channel_announcement_signatures(
     channel_announcement: &ChannelAnnouncement,
-    on_chain_info: &ChannelOnchainInfo,
-    store: &S,
-) -> Result<bool, VerifyBroadcastMessageError> {
-    if let Some((_, announcement)) =
-        store.get_latest_channel_announcement(&channel_announcement.channel_outpoint)
-    {
-        if announcement == *channel_announcement {
-            return Ok(true);
-        } else {
-            return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
-                "Channel announcement message already exists but mismatched: {:?}, existing: {:?}",
-                &channel_announcement, &announcement
-            )));
-        }
-    }
+) -> Result<(), VerifyBroadcastMessageError> {
     let message = channel_announcement.message_to_sign();
     if channel_announcement.node1_id == channel_announcement.node2_id {
         return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
@@ -3635,17 +3698,61 @@ async fn verify_channel_announcement<S: GossipMessageStore>(
         )));
     }
 
+    if let Err(err) =
+        SECP256K1.verify_schnorr(ckb_signature, &message, &channel_announcement.ckb_key)
+    {
+        return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
+            "Channel announcement message signature verification failed for ckb: {:?}, message: {:?}, signature: {:?}, pubkey: {:?}, error: {:?}",
+            &channel_announcement,
+            &message,
+            &ckb_signature,
+            &channel_announcement.ckb_key,
+            &err
+        )));
+    }
+
+    Ok(())
+}
+
+// Verify the channel announcement message. If any error occurs, return the error.
+// Otherwise, return the timestamp of the channel announcement and a bool value indicating if the
+// the channel announcement is already saved to the store. If it is already saved, the bool value
+// is true, otherwise it is false.
+async fn verify_channel_announcement<S: GossipMessageStore>(
+    channel_announcement: &ChannelAnnouncement,
+    on_chain_info: &ChannelOnchainInfo,
+    store: &S,
+) -> Result<bool, VerifyBroadcastMessageError> {
+    if let Some((_, announcement)) =
+        store.get_latest_channel_announcement(&channel_announcement.channel_outpoint)
+    {
+        if announcement == *channel_announcement {
+            return Ok(true);
+        } else {
+            return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
+                "Channel announcement message already exists but mismatched: {:?}, existing: {:?}",
+                &channel_announcement, &announcement
+            )));
+        }
+    }
+    verify_channel_announcement_signatures(channel_announcement)?;
+
     let pubkey = channel_announcement.ckb_key.serialize();
     let pubkey_hash = &blake2b_256(pubkey.as_slice())[0..20];
 
     let output = &on_chain_info.first_output;
-    if output.lock.args.as_bytes() != pubkey_hash {
+    let expected_funding_lock = crate::ckb::contracts::get_script_by_contract(
+        crate::ckb::contracts::Contract::FundingLock,
+        pubkey_hash,
+    );
+    let actual_lock: ckb_types::packed::Script = output.lock.clone().into();
+    if actual_lock != expected_funding_lock {
         return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
-                    "On-chain transaction found but pubkey hash mismatched: on chain hash {:?}, pub key ({:?}) hash {:?}",
-                    &output.lock.args.as_bytes(),
-                    hex::encode(pubkey),
-                    &pubkey_hash
-                )));
+            "On-chain transaction found but funding lock script mismatched: on chain lock {:?}, expected {:?} (pubkey {})",
+            &actual_lock,
+            &expected_funding_lock,
+            hex::encode(pubkey),
+        )));
     }
     let capacity: u128 = u64::from(output.capacity).into();
     match &channel_announcement.udt_type_script {
@@ -3690,19 +3797,6 @@ async fn verify_channel_announcement<S: GossipMessageStore>(
                 )));
             }
         }
-    }
-
-    if let Err(err) =
-        SECP256K1.verify_schnorr(ckb_signature, &message, &channel_announcement.ckb_key)
-    {
-        return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
-            "Channel announcement message signature verification failed for ckb: {:?}, message: {:?}, signature: {:?}, pubkey: {:?}, error: {:?}",
-            &channel_announcement,
-            &message,
-            &ckb_signature,
-            &channel_announcement.ckb_key,
-            &err
-        )));
     }
 
     Ok(false)
@@ -4244,177 +4338,109 @@ where
             GossipActorMessage::GossipMessageReceived(GossipMessageWithTarget {
                 target: pubkey,
                 message,
-            }) => match message {
-                GossipMessage::BroadcastMessagesFilter(BroadcastMessagesFilter {
-                    chain_hash,
-                    after_cursor,
-                }) => {
-                    if let Err(e) = check_chain_hash(&chain_hash) {
-                        error!("Failed to check chain hash: {:?}", e);
-                        return Ok(());
-                    }
-                    if after_cursor.is_max() {
-                        info!(
+            }) => {
+                let now_ms = now_timestamp_as_millis_u64();
+                if state.policy.is_banned(&pubkey, now_ms) {
+                    debug!(
+                        peer = format!("{pubkey:?}"),
+                        "Dropping gossip message from banned peer"
+                    );
+                    state.disconnect_banned_peer_if_needed(&pubkey).await;
+                    return Ok(());
+                }
+                match message {
+                    GossipMessage::BroadcastMessagesFilter(BroadcastMessagesFilter {
+                        chain_hash,
+                        after_cursor,
+                    }) => {
+                        if let Err(e) = check_chain_hash(&chain_hash) {
+                            error!("Failed to check chain hash: {:?}", e);
+                            return Ok(());
+                        }
+                        if after_cursor.is_max() {
+                            info!(
                                 "Received BroadcastMessagesFilter with max cursor from peer, stopping filter processor to {:?}",
                                 pubkey
                             );
-                        state.peer_states.remove(&pubkey);
-                        return Ok(());
+                            if let Some(peer_state) = state.peer_states.get_mut(&pubkey) {
+                                peer_state.filter_processor = None;
+                            }
+                            return Ok(());
+                        }
+                        self.update_peer_filter(state, &pubkey, &after_cursor, myself)
+                            .await;
                     }
-                    self.update_peer_filter(state, &pubkey, &after_cursor, myself)
-                        .await;
-                }
-                GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
-                    messages,
-                }) => {
-                    if !is_valid_broadcast_message_result_len(
-                        messages.len(),
-                        MAX_NUM_OF_BROADCAST_MESSAGES as usize,
-                    ) {
-                        warn!(
+                    GossipMessage::BroadcastMessagesFilterResult(
+                        BroadcastMessagesFilterResult { messages },
+                    ) => {
+                        if !is_valid_broadcast_message_result_len(
+                            messages.len(),
+                            MAX_NUM_OF_BROADCAST_MESSAGES as usize,
+                        ) {
+                            warn!(
                             "Received oversized BroadcastMessagesFilterResult from peer {:?}: messages = {}",
                             pubkey,
                             messages.len()
                         );
+                            state
+                                .handle_malicious_peer_found(
+                                    &pubkey,
+                                    GossipViolation::InvalidSyncResponse,
+                                )
+                                .await;
+                            return Ok(());
+                        }
+                        observe_received_broadcast_messages(messages.len());
+                        observe_received_propagation_latencies(&messages, GOSSIP_INGRESS_PASSIVE);
                         state
-                            .handle_malicious_peer_found(
-                                &pubkey,
-                                GossipViolation::InvalidSyncResponse,
-                            )
-                            .await;
-                        return Ok(());
+                            .store
+                            .actor
+                            .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+                                pubkey, messages,
+                            ))
+                            .expect("store actor alive");
                     }
-                    observe_received_broadcast_messages(messages.len());
-                    observe_received_propagation_latencies(&messages, GOSSIP_INGRESS_PASSIVE);
-                    state
-                        .store
-                        .actor
-                        .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
-                            pubkey, messages,
-                        ))
-                        .expect("store actor alive");
-                }
-                GossipMessage::GetBroadcastMessages(get_broadcast_messages) => {
-                    if let Err(e) = check_chain_hash(&get_broadcast_messages.chain_hash) {
-                        error!("Failed to check chain hash: {:?}", e);
-                        return Ok(());
-                    }
-                    if get_broadcast_messages.count == 0
-                        || get_broadcast_messages.count > MAX_NUM_OF_BROADCAST_MESSAGES
-                    {
-                        warn!(
-                            "Received GetBroadcastMessages with invalid count: {:?}",
-                            get_broadcast_messages.count
+                    GossipMessage::GetBroadcastMessages(get_broadcast_messages) => {
+                        if let Err(e) = check_chain_hash(&get_broadcast_messages.chain_hash) {
+                            error!("Failed to check chain hash: {:?}", e);
+                            return Ok(());
+                        }
+                        if get_broadcast_messages.count == 0
+                            || get_broadcast_messages.count > MAX_NUM_OF_BROADCAST_MESSAGES
+                        {
+                            warn!(
+                                "Received GetBroadcastMessages with invalid count: {:?}",
+                                get_broadcast_messages.count
+                            );
+                            return Ok(());
+                        }
+                        let id = get_broadcast_messages.id;
+                        let messages = state.get_store().get_broadcast_messages(
+                            &get_broadcast_messages.after_cursor,
+                            get_broadcast_messages.count as usize,
                         );
-                        return Ok(());
+                        let result =
+                            GossipMessage::GetBroadcastMessagesResult(GetBroadcastMessagesResult {
+                                id,
+                                messages: messages.into_iter().map(|m| m.into()).collect(),
+                            });
+                        if let Err(error) = state.send_message_to_peer(&pubkey, result).await {
+                            error!(
+                                "Failed to send GetBroadcastMessagesResult to peer {:?}: {:?}",
+                                pubkey, error
+                            );
+                        }
                     }
-                    let id = get_broadcast_messages.id;
-                    let messages = state.get_store().get_broadcast_messages(
-                        &get_broadcast_messages.after_cursor,
-                        get_broadcast_messages.count as usize,
-                    );
-                    let result =
-                        GossipMessage::GetBroadcastMessagesResult(GetBroadcastMessagesResult {
-                            id,
-                            messages: messages.into_iter().map(|m| m.into()).collect(),
-                        });
-                    if let Err(error) = state.send_message_to_peer(&pubkey, result).await {
-                        error!(
-                            "Failed to send GetBroadcastMessagesResult to peer {:?}: {:?}",
-                            pubkey, error
-                        );
-                    }
-                }
-                GossipMessage::GetBroadcastMessagesResult(result) => {
-                    if !is_valid_broadcast_message_result_len(
-                        result.messages.len(),
-                        MAX_NUM_OF_BROADCAST_MESSAGES as usize,
-                    ) {
-                        warn!(
+                    GossipMessage::GetBroadcastMessagesResult(result) => {
+                        if !is_valid_broadcast_message_result_len(
+                            result.messages.len(),
+                            MAX_NUM_OF_BROADCAST_MESSAGES as usize,
+                        ) {
+                            warn!(
                             "Received oversized GetBroadcastMessagesResult from peer {:?}: messages = {}",
                             pubkey,
                             result.messages.len()
                         );
-                        state
-                            .handle_malicious_peer_found(
-                                &pubkey,
-                                GossipViolation::InvalidSyncResponse,
-                            )
-                            .await;
-                        return Ok(());
-                    }
-                    observe_received_broadcast_messages(result.messages.len());
-                    observe_received_propagation_latencies(
-                        &result.messages,
-                        GOSSIP_INGRESS_ACTIVE_GET,
-                    );
-                    let peer_state = state.peer_states.get(&pubkey);
-                    if let Some(PeerState {
-                        sync_status: PeerSyncStatus::ActiveGet(active_session),
-                        ..
-                    }) = peer_state
-                    {
-                        let _ = active_session
-                            .actor
-                            .send_message(GossipSyncingActorMessage::ResponseReceived(result));
-                    } else {
-                        warn!(
-                            "Received GetBroadcastMessagesResult from peer {:?} in state {:?}",
-                            pubkey, &peer_state
-                        );
-                    }
-                }
-                GossipMessage::QueryBroadcastMessages(QueryBroadcastMessages {
-                    id,
-                    chain_hash,
-                    queries,
-                }) => {
-                    if let Err(e) = check_chain_hash(&chain_hash) {
-                        error!("Failed to check chain hash: {:?}", e);
-                        return Ok(());
-                    }
-                    if queries.len() > MAX_NUM_OF_BROADCAST_MESSAGES as usize {
-                        warn!(
-                            "Received QueryBroadcastMessages with too many queries: {:?}",
-                            queries.len()
-                        );
-                        return Ok(());
-                    }
-                    let (results, missing_queries) =
-                        state.get_store().query_broadcast_messages(queries);
-                    let result =
-                        GossipMessage::QueryBroadcastMessagesResult(QueryBroadcastMessagesResult {
-                            id,
-                            messages: results.into_iter().map(|m| m.into()).collect(),
-                            missing_queries,
-                        });
-                    if let Err(error) = state.send_message_to_peer(&pubkey, result).await {
-                        error!(
-                            "Failed to send QueryBroadcastMessagesResult to peer {:?}: {:?}",
-                            pubkey, error
-                        );
-                    }
-                }
-                GossipMessage::QueryBroadcastMessagesResult(result) => {
-                    let pending = state.query_reply_ports.remove(&(pubkey, result.id));
-                    if let Some(pending) = pending {
-                        if !is_valid_query_broadcast_messages_result(
-                            &result,
-                            pending.requested_count,
-                        ) {
-                            warn!(
-                                "Received invalid QueryBroadcastMessagesResult from peer {:?}: messages = {}, missing_queries = {}, requested = {}",
-                                pubkey,
-                                result.messages.len(),
-                                result.missing_queries.len(),
-                                pending.requested_count
-                            );
-                            let _ = pending.reply.send(Err(GossipError::InvalidResponse(format!(
-                                "invalid query result size: messages = {}, missing_queries = {}, requested = {}",
-                                result.messages.len(),
-                                result.missing_queries.len(),
-                                pending.requested_count
-                            ))));
                             state
                                 .handle_malicious_peer_found(
                                     &pubkey,
@@ -4426,17 +4452,99 @@ where
                         observe_received_broadcast_messages(result.messages.len());
                         observe_received_propagation_latencies(
                             &result.messages,
-                            GOSSIP_INGRESS_QUERY,
+                            GOSSIP_INGRESS_ACTIVE_GET,
                         );
-                        let _ = pending.reply.send(Ok(result));
-                    } else {
-                        warn!(
+                        let peer_state = state.peer_states.get(&pubkey);
+                        if let Some(PeerState {
+                            sync_status: PeerSyncStatus::ActiveGet(active_session),
+                            ..
+                        }) = peer_state
+                        {
+                            let _ = active_session
+                                .actor
+                                .send_message(GossipSyncingActorMessage::ResponseReceived(result));
+                        } else {
+                            warn!(
+                                "Received GetBroadcastMessagesResult from peer {:?} in state {:?}",
+                                pubkey, &peer_state
+                            );
+                        }
+                    }
+                    GossipMessage::QueryBroadcastMessages(QueryBroadcastMessages {
+                        id,
+                        chain_hash,
+                        queries,
+                    }) => {
+                        if let Err(e) = check_chain_hash(&chain_hash) {
+                            error!("Failed to check chain hash: {:?}", e);
+                            return Ok(());
+                        }
+                        if queries.len() > MAX_NUM_OF_BROADCAST_MESSAGES as usize {
+                            warn!(
+                                "Received QueryBroadcastMessages with too many queries: {:?}",
+                                queries.len()
+                            );
+                            return Ok(());
+                        }
+                        let (results, missing_queries) =
+                            state.get_store().query_broadcast_messages(queries);
+                        let result = GossipMessage::QueryBroadcastMessagesResult(
+                            QueryBroadcastMessagesResult {
+                                id,
+                                messages: results.into_iter().map(|m| m.into()).collect(),
+                                missing_queries,
+                            },
+                        );
+                        if let Err(error) = state.send_message_to_peer(&pubkey, result).await {
+                            error!(
+                                "Failed to send QueryBroadcastMessagesResult to peer {:?}: {:?}",
+                                pubkey, error
+                            );
+                        }
+                    }
+                    GossipMessage::QueryBroadcastMessagesResult(result) => {
+                        let pending = state.query_reply_ports.remove(&(pubkey, result.id));
+                        if let Some(pending) = pending {
+                            if !is_valid_query_broadcast_messages_result(
+                                &result,
+                                pending.requested_count,
+                            ) {
+                                warn!(
+                                "Received invalid QueryBroadcastMessagesResult from peer {:?}: messages = {}, missing_queries = {}, requested = {}",
+                                pubkey,
+                                result.messages.len(),
+                                result.missing_queries.len(),
+                                pending.requested_count
+                            );
+                                let _ = pending.reply.send(Err(GossipError::InvalidResponse(format!(
+                                "invalid query result size: messages = {}, missing_queries = {}, requested = {}",
+                                result.messages.len(),
+                                result.missing_queries.len(),
+                                pending.requested_count
+                            ))));
+                                state
+                                    .handle_malicious_peer_found(
+                                        &pubkey,
+                                        GossipViolation::InvalidSyncResponse,
+                                    )
+                                    .await;
+                                return Ok(());
+                            }
+                            observe_received_broadcast_messages(result.messages.len());
+                            observe_received_propagation_latencies(
+                                &result.messages,
+                                GOSSIP_INGRESS_QUERY,
+                            );
+                            let _ = pending.reply.send(Ok(result));
+                        } else {
+                            warn!(
                             "Received QueryBroadcastMessagesResult from peer {:?} with unknown request id: {:?}",
                             pubkey, result.id
                         );
+                        }
                     }
                 }
-            },
+            }
         }
 
         Ok(())

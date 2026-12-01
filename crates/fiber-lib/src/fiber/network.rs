@@ -5781,9 +5781,17 @@ where
             if tx.outputs().len() == 1 {
                 if let Some(output) = tx.outputs().get(0) {
                     // Check if channel is force closed by counter party
+                    let expected_commitment_lock = crate::ckb::contracts::get_script_by_contract(
+                        crate::ckb::contracts::Contract::CommitmentLock,
+                        &[],
+                    );
+                    let output_lock = output.lock();
                     let lock_args =
                         &blake2b_256(state.get_commitment_lock_script_xonly(true))[0..20];
-                    if &output.lock().args().raw_data()[0..20] == lock_args {
+                    if output_lock.code_hash() == expected_commitment_lock.code_hash()
+                        && output_lock.hash_type() == expected_commitment_lock.hash_type()
+                        && output_lock.args().raw_data().get(0..20) == Some(lock_args)
+                    {
                         let channel_id = state.get_id();
                         let pubkey = state.get_remote_pubkey();
                         let tx_hash = tx.hash();
