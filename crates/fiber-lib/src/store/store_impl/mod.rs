@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cch::{CchOrderStore, CchStoreError};
+use crate::ckb::sweeper::{BumpTarget, SweeperStore};
 use crate::fiber::gossip::GossipMessageStore;
 use crate::fiber::onchain_tlc_reconcile::OnChainTlcSettlement;
 use crate::fiber::types::HoldTlc;
@@ -944,6 +945,13 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
             {
                 errors.insert(
                     "CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX: deserialization failed".to_string(),
+                );
+            }
+            SWEEPER_BUMP_TARGET_PREFIX => {
+                check_deserialization::<BumpTarget>(
+                    &value,
+                    "SWEEPER_BUMP_TARGET_PREFIX",
+                    &mut errors,
                 );
             }
             _ => {}
@@ -3743,6 +3751,41 @@ impl CchOrderStore for Store {
         let mut batch = self.batch();
         batch.delete(key);
         batch.commit();
+    }
+}
+
+impl SweeperStore for Store {
+    fn get_bump_target(&self, parent_tx_hash: &Hash256) -> Option<BumpTarget> {
+        let key = [&[SWEEPER_BUMP_TARGET_PREFIX], parent_tx_hash.as_ref()].concat();
+        self.get(&key)
+            .map(|v| bincode::deserialize(&v).expect("deserialize BumpTarget should be ok"))
+    }
+
+    fn insert_bump_target(&self, target: BumpTarget) {
+        let key = [
+            &[SWEEPER_BUMP_TARGET_PREFIX],
+            target.parent_tx_hash.as_ref(),
+        ]
+        .concat();
+        let val = bincode::serialize(&target).expect("serialize BumpTarget should be ok");
+        let mut batch = self.batch();
+        batch.put(key, val);
+        batch.commit();
+    }
+
+    fn delete_bump_target(&self, parent_tx_hash: &Hash256) {
+        let key = [&[SWEEPER_BUMP_TARGET_PREFIX], parent_tx_hash.as_ref()].concat();
+        let mut batch = self.batch();
+        batch.delete(key);
+        batch.commit();
+    }
+
+    fn get_all_bump_targets(&self) -> Vec<BumpTarget> {
+        const PREFIX: [u8; 1] = [SWEEPER_BUMP_TARGET_PREFIX];
+        self.collect_by_prefix(&PREFIX)
+            .into_iter()
+            .map(|kv| bincode::deserialize(&kv.value).expect("deserialize BumpTarget should be ok"))
+            .collect()
     }
 }
 
