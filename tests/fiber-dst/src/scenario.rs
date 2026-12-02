@@ -248,6 +248,10 @@ pub enum Scenario {
     /// `FundingLock` cell must be dropped without banning the relaying peer or stalling active
     /// sync, while a forged spent-cell announcement must still penalize/ban the sender.
     GossipStaleSpentAnnouncement,
+    /// PR #1798 Issue #8: Evicting an idle tenant when the replacement tenant's runtime fails
+    /// to start must still clear the evicted tenant's `ready_tenants` entry so its status
+    /// never reports `Cold` with `channel.online == true`.
+    LspEvictionStartFailure,
 }
 
 /// Exercise real Fiber actors and return the logical trace for cross-process replay.
@@ -333,6 +337,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         | Scenario::LspAdversarialExhaustion
                         | Scenario::LspCrossTenantDeliveryIsolation
                         | Scenario::LspActiveTenantLruEviction
+                        | Scenario::LspEvictionStartFailure
                         | Scenario::RpcWatchtowerNotifySpoofing
                         | Scenario::HardeningProbe(
                             HardeningProbe::FinalizedForceCloseHostedTenantIdle
@@ -413,6 +418,11 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         // eviction and cold/hot runtime churn.
                         config.max_active_tenants = 2;
                     }
+                    if matches!(scenario, Scenario::LspEvictionStartFailure) {
+                        // 2 wallets competing for 1 active tenant slot exercises eviction followed
+                        // by replacement startup failure.
+                        config.max_active_tenants = 1;
+                    }
                     if matches!(scenario, Scenario::LspRpcAndBufferDos) {
                         // Tight TTL and quotas force real natural Biscuit expiry, proactive SDK
                         // refresh, deferred delivery cap rejection, and watchtower quota hits.
@@ -426,7 +436,13 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     }
                     LspSetup {
                         lsp_node,
-                        wallet_count: if lsp_multi_wallet { 3 } else { 1 },
+                        wallet_count: if matches!(scenario, Scenario::LspEvictionStartFailure) {
+                            2
+                        } else if lsp_multi_wallet {
+                            3
+                        } else {
+                            1
+                        },
                         tenant_liquidity: FUNDING_AMOUNT,
                         config,
                     }
@@ -569,6 +585,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     Scenario::GossipStaleSpentAnnouncement => {
                         driver.gossip_stale_spent_announcement()
                     }
+                    Scenario::LspEvictionStartFailure => driver.lsp_eviction_start_failure(),
                     Scenario::CrashBeforeAck | Scenario::TwoNodeFaults => {
                         let channel = driver.open_channel()?;
                         match scenario {

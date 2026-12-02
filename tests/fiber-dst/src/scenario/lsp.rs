@@ -64,7 +64,30 @@ pub(super) struct RandomLspSummary {
     pub(super) self_funded_watchtower: bool,
 }
 
+/// Universal LSP invariant: whenever a hosted tenant's runtime is `Cold`, none of its channels
+/// may be reported as `online == true`.
+fn assert_cold_tenants_channels_offline(status: &HostedTenantStatus) -> Result<()> {
+    if status.runtime_status == fnn::lsp::TenantRuntimeStatus::Cold {
+        for ch in &status.channels {
+            ensure!(
+                !ch.online,
+                "LSP cold-offline invariant violated: tenant {} is Cold but channel {} still reports online == true",
+                status.record.tenant_id,
+                ch.channel.channel_id,
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Driver {
+    pub(super) fn assert_all_cold_tenants_channels_offline(&mut self) -> Result<()> {
+        let statuses = self.lsp_call(LspServiceMessage::ListTenants)?;
+        for status in &statuses {
+            assert_cold_tenants_channels_offline(status)?;
+        }
+        Ok(())
+    }
     /// Regression for LSP-01: a malicious co-hosted tenant registering the same `payment_hash`
     /// and holding a buffered (or already-settled) delivery must NOT block a victim tenant's
     /// delivery for the same `payment_hash`.
@@ -360,6 +383,9 @@ impl Driver {
         self.wait_tenant_idle(&t2)?;
 
         let statuses = self.lsp_call(LspServiceMessage::ListTenants)?;
+        for status in &statuses {
+            assert_cold_tenants_channels_offline(status)?;
+        }
         let is_active = |id: &TenantId| {
             statuses
                 .iter()
@@ -459,6 +485,9 @@ impl Driver {
         // Activate cold t2 -> must skip busy t0 and evict idle t1!
         let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(t2.clone(), reply))?;
         let statuses_after = self.lsp_call(LspServiceMessage::ListTenants)?;
+        for status in &statuses_after {
+            assert_cold_tenants_channels_offline(status)?;
+        }
         let active_after = |id: &TenantId| {
             statuses_after
                 .iter()
@@ -495,6 +524,142 @@ impl Driver {
         self.coverage.hit("lsp_active_tenant_lru_eviction");
         self.runtime
             .note(format_args!("lsp_active_tenant_lru_eviction passed"));
+        Ok(())
+    }
+
+    /// PR #1798 Issue #8: when `TenantSupervisor::ensure_evicting_idle` evicts an idle tenant
+    /// (Tenant A) and then `factory.start` fails for the replacement tenant (Tenant B),
+    /// `LspService` must still clear Tenant A's `ready_tenants` entry so `ListTenants` /
+    /// tenant status never reports Tenant A as `Cold` while its channel is still `online == true`.
+    pub(super) fn lsp_eviction_start_failure(&mut self) -> Result<()> {
+        let lsp_node = self.lsp_node()?;
+        self.start_lsp_watchtower()?;
+
+        self.wait_wallet_online(0)?;
+        self.wait_wallet_online(1)?;
+
+        // Register Tenant A and open a channel so Tenant A occupies the sole active slot
+        // (`max_active_tenants = 1`) and reports `Active` with `online == true`.
+        let tenant_a = self.wallet_call(0, |reply| WalletCommand::Register { reply })?;
+        let ch_a = self.wallet_call(0, |reply| WalletCommand::OpenChannel {
+            funding_amount: TENANT_FUNDING_AMOUNT,
+            reply,
+        })?;
+        self.wait_tenant_channel_online(&tenant_a, ch_a)?;
+        self.wait_tenant_idle(&tenant_a)?;
+
+        let statuses_before = self.lsp_call(LspServiceMessage::ListTenants)?;
+        let status_a_before = statuses_before
+            .iter()
+            .find(|s| s.record.tenant_id == tenant_a)
+            .context("Tenant A missing from ListTenants before eviction")?;
+        ensure!(
+            status_a_before.runtime_status == fnn::lsp::TenantRuntimeStatus::Active,
+            "expected Tenant A to be Active before eviction, got {:?}",
+            status_a_before.runtime_status
+        );
+        ensure!(
+            status_a_before
+                .channels
+                .iter()
+                .any(|c| c.channel.channel_id == ch_a && c.online),
+            "expected Tenant A channel {ch_a} to be online before eviction, got {:?}",
+            status_a_before.channels
+        );
+
+        // Register Tenant B (provisioned on disk, still Cold).
+        let tenant_b = self.wallet_call(1, |reply| WalletCommand::Register { reply })?;
+
+        // Corrupt Tenant B's persisted secret key file so `FiberTenantRuntimeFactory::start`
+        // fails after `TenantSupervisor::ensure_evicting_idle` has already stopped and evicted
+        // idle Tenant A.
+        let sim_root = self
+            .runtime
+            .wallet_dirs
+            .first()
+            .and_then(|p| p.parent())
+            .context("missing simulation root directory")?;
+        let tenant_b_sk = sim_root
+            .join(NAMES[lsp_node])
+            .join("lsp")
+            .join("tenants")
+            .join(tenant_b.as_str())
+            .join("sk");
+        ensure!(
+            tenant_b_sk.exists(),
+            "expected provisioned Tenant B key file at {}",
+            tenant_b_sk.display()
+        );
+        let original_sk = std::fs::read(&tenant_b_sk)
+            .with_context(|| format!("read Tenant B key file {}", tenant_b_sk.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tenant_b_sk, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!(
+                        "make Tenant B key file writable {}",
+                        tenant_b_sk.display()
+                    )
+                })?;
+        }
+        std::fs::write(&tenant_b_sk, b"corrupted-tenant-b-secret-key")
+            .with_context(|| format!("corrupt Tenant B key file {}", tenant_b_sk.display()))?;
+
+        // Trigger activation of Tenant B and immediately query ListTenants back-to-back in
+        // LspService's mailbox before stepping the simulation: Tenant A is evicted, Tenant B
+        // fails to start, and ListTenants observes the immediate post-failure state before any
+        // asynchronous TenantChannelOffline arrives from the torn-down bridge.
+        let lsp_actor = self.runtime.lsp_actor()?;
+        let (activate_tx, mut activate_rx) = oneshot::channel();
+        let (list_tx, mut list_rx) = oneshot::channel();
+        lsp_actor
+            .send_message(LspServiceMessage::EnsureTenant(
+                tenant_b.clone(),
+                activate_tx.into(),
+            ))
+            .map_err(|err| anyhow!("send EnsureTenant(Tenant B): {err}"))?;
+        lsp_actor
+            .send_message(LspServiceMessage::ListTenants(list_tx.into()))
+            .map_err(|err| anyhow!("send ListTenants after failed EnsureTenant: {err}"))?;
+
+        let activate_res =
+            self.until("EnsureTenant(Tenant B) reply", |_| receive(&mut activate_rx))?;
+        ensure!(
+            activate_res.is_err(),
+            "expected EnsureTenant(Tenant B) to fail with corrupted key, got Ok({:?})",
+            activate_res
+        );
+
+        // Query Tenant A's status: it MUST be Cold AND its channel MUST be offline (`!online`).
+        let statuses_after = self
+            .until("ListTenants reply right after failed EnsureTenant", |_| {
+                receive(&mut list_rx)
+            })?
+            .map_err(|err| anyhow!(err))?;
+        let status_a_after = statuses_after
+            .iter()
+            .find(|s| s.record.tenant_id == tenant_a)
+            .context("Tenant A missing from ListTenants after eviction")?;
+        ensure!(
+            status_a_after.runtime_status == fnn::lsp::TenantRuntimeStatus::Cold,
+            "expected Tenant A to be Cold after eviction, got {:?}",
+            status_a_after.runtime_status
+        );
+        assert_cold_tenants_channels_offline(status_a_after)?;
+        for status in &statuses_after {
+            assert_cold_tenants_channels_offline(status)?;
+        }
+
+        // Restore Tenant B's key file so the workspace stays clean and verify Tenant B can activate.
+        std::fs::write(&tenant_b_sk, &original_sk)
+            .with_context(|| format!("restore Tenant B key file {}", tenant_b_sk.display()))?;
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_b.clone(), reply))?;
+        self.assert_all_cold_tenants_channels_offline()?;
+
+        self.coverage.hit("lsp_eviction_start_failure");
+        self.runtime
+            .note(format_args!("lsp_eviction_start_failure passed"));
         Ok(())
     }
 
@@ -2958,6 +3123,7 @@ impl Driver {
 
         self.wait_tenant_idle(first_tenant)?;
         self.wait_tenant_idle(second_tenant)?;
+        self.assert_all_cold_tenants_channels_offline()?;
         self.coverage.hit("lsp_random_shared_payment_hash");
         self.runtime.note(format_args!(
             "lsp-random shared-hash probe passed hash={payment_hash} concurrent={concurrent_collision} cancel_first={cancel_first}"
@@ -3414,6 +3580,7 @@ impl Driver {
                 .lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[0].clone(), reply))?;
             let _ = self
                 .lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[2].clone(), reply))?;
+            self.assert_all_cold_tenants_channels_offline()?;
             self.coverage.hit("lsp_random_auto_lru_eviction");
             self.until("woken SDK-2 receives buffered hold invoice", |s| {
                 Ok((s
@@ -3480,6 +3647,7 @@ impl Driver {
             },
         )?;
         self.wait_tenant_channel_online(&tenant_ids[0], tenant_channels[0])?;
+        self.assert_all_cold_tenants_channels_offline()?;
         self.runtime.note(format_args!(
             "lsp-random cooperative-close SendClosingSigned closed secondary channel {} while primary {} stayed online",
             state.secondary_channel_0, tenant_channels[0]

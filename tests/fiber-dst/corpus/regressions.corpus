@@ -67,3 +67,4 @@ fixture amountless-mpp-partial-onchain 42 # Amountless manual MPP invoice with p
 fixture hold-expiry-split-write-crash 42 # PR #1798 Issue #4: crash after remove_payment_hold_tlc before CKB_INVOICE_STATUS_PREFIX write must recover expiry on restart
 fixture cch-restart-accepted-eviction 42 # PR #1798 Issue #5: restarted IncomingAccepted ReceiveBTC order must not be evicted as unpaid under LND tracker capacity pressure
 fixture gossip-stale-spent-announcement 42 # PR #1798 Issue #6: drop stale spent-cell ChannelAnnouncement without banning honest peer or stalling active sync
+fixture lsp-eviction-start-failure 42 # PR #1798 Issue #8: evicting an idle tenant before replacement startup failure must still mark its channels offline
