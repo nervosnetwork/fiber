@@ -247,6 +247,15 @@ impl SimLndBackend {
         state.add_hold_invoice_gate = gate;
         state.add_hold_invoice_entered = entered;
     }
+
+    fn has_active_invoice_subscriber(&self, payment_hash: &Hash256) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .invoice_subscribers
+            .get(payment_hash)
+            .is_some_and(|subs| subs.iter().any(|tx| !tx.is_closed()))
+    }
 }
 
 #[async_trait::async_trait]
@@ -2762,6 +2771,404 @@ impl Driver {
         }
         drop(cch_handle);
         self.coverage.hit("chaos_cch_source_and_tracker_eviction");
+        self.run_seeded_cch_restart_accepted_probe(seed)?;
+        Ok(())
+    }
+
+    /// PR #1798 Issue #5 regression:
+    /// Restarting `CchActor` with a persisted `IncomingAccepted` `ReceiveBTC` order must restore
+    /// its accepted status in `LndTrackerActor` so capacity pressure after
+    /// `UNPAID_TRACKER_RESERVATION_TTL_SECS` (15 min) never evicts it as unpaid, and subsequent
+    /// LND invoice updates on `SimLndBackend` are still received and advance the order cleanly.
+    pub(super) fn cch_restart_accepted_eviction(&mut self) -> Result<()> {
+        self.run_cch_restart_accepted_eviction_inner(1, 1, 16, 0xA5A5_0005, false)
+    }
+
+    /// Derived-RNG Swarm chaos probe for PR #1798 Issue #5: restarts `CchActor` with a random mix
+    /// of `Pending` and `IncomingAccepted` incoming Lightning (`ReceiveBTC`) orders, advances the
+    /// virtual clock past `UNPAID_TRACKER_RESERVATION_TTL_SECS`, applies capacity pressure beyond
+    /// `MAX_TRACKED_INVOICES` (100), and verifies `Pending` orders may be evicted while
+    /// `IncomingAccepted` orders are NEVER evicted and remain subscribed.
+    fn run_seeded_cch_restart_accepted_probe(&mut self, seed: u64) -> Result<()> {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x4343_4835_5245_5354);
+        let num_accepted: usize = rng.random_range(1..=4);
+        let num_pending: usize = rng.random_range(1..=4);
+        let ttl_advance_mins: u64 = rng.random_range(16..=25);
+        self.run_cch_restart_accepted_eviction_inner(
+            num_accepted,
+            num_pending,
+            ttl_advance_mins,
+            seed ^ 0x4343_4835_5245_5354,
+            true,
+        )?;
+        self.coverage.hit("cch_restart_accepted_under_pressure");
+        Ok(())
+    }
+
+    fn run_cch_restart_accepted_eviction_inner(
+        &mut self,
+        num_accepted: usize,
+        num_pending: usize,
+        ttl_advance_mins: u64,
+        rng_seed: u64,
+        is_swarm_probe: bool,
+    ) -> Result<()> {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        const MAX_TRACKED_INVOICES: usize = 100;
+        ensure!(
+            num_accepted >= 1 && num_accepted + num_pending < MAX_TRACKED_INVOICES,
+            "invalid CCH restart probe counts: accepted={num_accepted} pending={num_pending}"
+        );
+
+        let mut rng = StdRng::seed_from_u64(rng_seed);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()?;
+        let root = tempfile::tempdir()?;
+        let cch_dir = root.path().join("cch_restart_accepted_eviction");
+        let _cch_disk = SimulatedDisk::new(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let cch_store =
+            open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|e| anyhow::anyhow!(e))?;
+
+        let udt_script = fnn::ckb::contracts::get_script_by_contract(
+            fnn::ckb::contracts::Contract::SimpleUDT,
+            &[31u8; 32],
+        );
+        let peer_idx = (1..self.runtime.peers.len())
+            .find(|&b| self.runtime.link(0, b))
+            .unwrap_or(1);
+        let _udt_ch = self.open_udt_channel(0, peer_idx, 100_000, 0, udt_script.clone())?;
+        self.step()?;
+
+        let node0_actor = self.runtime.actor(0)?;
+        let wrapped_btc_json: ckb_jsonrpc_types::Script = udt_script.clone().into();
+        let sim_lnd = Arc::new(SimLndBackend::new(Currency::Fibd));
+        let cch_config = CchConfig {
+            wrapped_btc_type_script: Some(serde_json::to_string(&wrapped_btc_json)?),
+            order_expiry_delta_seconds: 36 * 3600,
+            ckb_final_tlc_expiry_delta_seconds: 60 * 3600,
+            btc_final_tlc_expiry_delta_blocks: 360,
+            min_outgoing_invoice_expiry_delta_seconds: 6 * 3600,
+            ..Default::default()
+        };
+
+        let payee_key = Privkey::from([(peer_idx + 1) as u8; 32]);
+        let make_fiber_invoice =
+            |rng: &mut StdRng| -> Result<(Hash256, Hash256, fnn::invoice::CkbInvoice)> {
+                let mut preimage_bytes = [0u8; 32];
+                let mut secret_bytes = [0u8; 32];
+                rng.fill(&mut preimage_bytes);
+                rng.fill(&mut secret_bytes);
+                let preimage = Hash256::from(preimage_bytes);
+                let payment_hash: Hash256 = HashAlgorithm::Sha256.hash(preimage).into();
+                let invoice = InvoiceBuilder::new(Currency::Fibd)
+                    .amount(Some(10_000))
+                    .udt_type_script(udt_script.clone())
+                    .payment_hash(payment_hash)
+                    .hash_algorithm(HashAlgorithm::Sha256)
+                    .payment_secret(Hash256::from(secret_bytes))
+                    .expiry_time(Duration::from_secs(72 * 3600))
+                    .final_expiry_delta(6 * 3600 * 1000)
+                    .payee_pub_key(payee_key.pubkey().into())
+                    .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+                Ok((payment_hash, preimage, invoice))
+            };
+
+        // 1. Start first CchActor instance and create a mix of IncomingAccepted and Pending
+        //    ReceiveBTC orders backed by persistent SQLite Store + SimLndBackend.
+        let token1 = CancellationToken::new();
+        let tracker1 = TaskTracker::new();
+        let (cch_actor1, cch_handle1) = rt.block_on(async {
+            Actor::spawn(
+                None,
+                CchActor::<Store>::with_lnd_clients(sim_lnd.clone(), sim_lnd.clone()),
+                CchArgs {
+                    config: cch_config.clone(),
+                    tracker: tracker1.clone(),
+                    token: token1.clone(),
+                    network_actor: Some(node0_actor.clone()),
+                    node_keypair: None,
+                    store: cch_store.clone(),
+                    currency: Currency::Fibd,
+                },
+            )
+            .await
+        })?;
+        for _ in 0..5 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+
+        let mut accepted_orders: Vec<(Hash256, Hash256)> = Vec::with_capacity(num_accepted);
+        let mut pending_hashes = Vec::with_capacity(num_pending);
+        for idx in 0..(num_accepted + num_pending) {
+            let is_accepted = idx < num_accepted;
+            let (payment_hash, preimage, fiber_invoice) = make_fiber_invoice(&mut rng)?;
+            if is_accepted {
+                // Register as a hold invoice (no preimage) on peer_idx so the outgoing Fiber
+                // payment stays in-flight and the CCH order remains non-final across restart.
+                self.runtime
+                    .store(peer_idx)?
+                    .insert_invoice(fiber_invoice.clone(), None)?;
+            }
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            cch_actor1.send_message(CchMessage::ReceiveBTC(
+                ReceiveBTC {
+                    fiber_pay_req: fiber_invoice.to_string(),
+                },
+                tx.into(),
+            ))?;
+            let order = self.until("CCH restart: initial ReceiveBTC created", |_| {
+                tick_rt(&rt, Duration::from_millis(10));
+                match rx.try_recv() {
+                    Ok(res) => Ok(Some(res.map_err(|e| {
+                        anyhow::anyhow!("initial ReceiveBTC #{idx}: {e}")
+                    })?)),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                    Err(e) => Err(anyhow::anyhow!("initial ReceiveBTC #{idx} closed: {e}")),
+                }
+            })?;
+            ensure!(order.status == CchOrderStatus::Pending);
+
+            if is_accepted {
+                // Wait for LndTrackerActor to subscribe, then accept the hold invoice on SimLnd.
+                self.until("CCH restart: initial LND invoice subscribed", |_| {
+                    tick_rt(&rt, Duration::from_millis(10));
+                    Ok(sim_lnd
+                        .has_active_invoice_subscriber(&payment_hash)
+                        .then_some(()))
+                })?;
+                sim_lnd.accept_invoice(payment_hash);
+                self.until(
+                    "CCH restart: order transitions to IncomingAccepted and hold TLC arrives",
+                    |s| {
+                        tick_rt(&rt, Duration::from_millis(10));
+                        let persisted = cch_store
+                            .get_cch_order(&payment_hash)
+                            .map_err(|e| anyhow::anyhow!(e))?;
+                        let hold_received = s.runtime.store(peer_idx)?.get_invoice_status(&payment_hash)
+                            == Some(CkbInvoiceStatus::Received);
+                        Ok((matches!(
+                            persisted.status,
+                            CchOrderStatus::IncomingAccepted | CchOrderStatus::OutgoingInFlight
+                        ) && hold_received)
+                            .then_some(()))
+                    },
+                )?;
+                accepted_orders.push((payment_hash, preimage));
+            } else {
+                pending_hashes.push(payment_hash);
+            }
+        }
+
+        // 2. Shut down the first CchActor cleanly and reopen the same persistent Store.
+        token1.cancel();
+        cch_actor1.stop(None);
+        for _ in 0..10 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+        let _ = rt.block_on(cch_handle1);
+        drop(cch_store);
+        for &(hash, _) in &accepted_orders {
+            ensure!(
+                !sim_lnd.has_active_invoice_subscriber(&hash),
+                "first CchActor LND subscriber for {hash:x} should be closed after shutdown"
+            );
+        }
+
+        let reopened_store =
+            open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|e| anyhow::anyhow!(e))?;
+        let token2 = CancellationToken::new();
+        let tracker2 = TaskTracker::new();
+        let (cch_actor2, cch_handle2) = rt.block_on(async {
+            Actor::spawn(
+                None,
+                CchActor::<Store>::with_lnd_clients(sim_lnd.clone(), sim_lnd.clone()),
+                CchArgs {
+                    config: cch_config,
+                    tracker: tracker2.clone(),
+                    token: token2.clone(),
+                    network_actor: Some(node0_actor),
+                    node_keypair: None,
+                    store: reopened_store.clone(),
+                    currency: Currency::Fibd,
+                },
+            )
+            .await
+        })?;
+        self.runtime
+            .store_change_port(0)?
+            .subscribe(cch_actor2.clone());
+
+        // Wait for startup recovery (`recover_persisted_order` -> `TrackIncomingInvoice`) to
+        // re-subscribe all restored orders on `SimLndBackend`.
+        self.until("CCH restart: all restored orders re-subscribed on LND", |_| {
+            tick_rt(&rt, Duration::from_millis(10));
+            let all_subscribed = accepted_orders
+                .iter()
+                .map(|(h, _)| h)
+                .chain(pending_hashes.iter())
+                .all(|h| sim_lnd.has_active_invoice_subscriber(h));
+            Ok(all_subscribed.then_some(()))
+        })?;
+        // Let the final `ContinueStartupRecovery` batch finish marking recovery complete.
+        for _ in 0..15 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+        for &(hash, _) in &accepted_orders {
+            let persisted = reopened_store
+                .get_cch_order(&hash)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            ensure!(
+                matches!(
+                    persisted.status,
+                    CchOrderStatus::IncomingAccepted | CchOrderStatus::OutgoingInFlight
+                ),
+                "restored order {hash:x} unexpectedly changed status before pressure: {:?}",
+                persisted.status
+            );
+        }
+
+        // 3. Advance virtual clock past UNPAID_TRACKER_RESERVATION_TTL_SECS (15 min) so only
+        //    the restarted orders are older than the unpaid reservation TTL.
+        self.advance_clock_by(ttl_advance_mins * 60 * 1_000);
+
+        // 4. Fill remaining tracker slots up to MAX_TRACKED_INVOICES (100) with fresh unpaid
+        //    ReceiveBTC orders (their `reserved_at` is current and therefore NOT stale).
+        let fresh_fill = MAX_TRACKED_INVOICES - (num_accepted + num_pending);
+        for idx in 0..fresh_fill {
+            let (_hash, _preimage, fiber_invoice) = make_fiber_invoice(&mut rng)?;
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            cch_actor2.send_message(CchMessage::ReceiveBTC(
+                ReceiveBTC {
+                    fiber_pay_req: fiber_invoice.to_string(),
+                },
+                tx.into(),
+            ))?;
+            let order = self.until("CCH restart: fresh ReceiveBTC fills capacity", |_| {
+                tick_rt(&rt, Duration::from_millis(5));
+                match rx.try_recv() {
+                    Ok(res) => Ok(Some(res.map_err(|e| {
+                        anyhow::anyhow!("fresh ReceiveBTC #{idx}: {e}")
+                    })?)),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                    Err(e) => Err(anyhow::anyhow!("fresh ReceiveBTC #{idx} closed: {e}")),
+                }
+            })?;
+            ensure!(order.status == CchOrderStatus::Pending);
+        }
+
+        // 5. Apply capacity pressure beyond MAX_TRACKED_INVOICES:
+        //    - Up to `num_pending` reservations may evict stale `Pending` orders and succeed.
+        //    - The extra reservation (`num_pending + 1`) must NOT evict any `IncomingAccepted`
+        //      order; it must be rejected with `LndInvoiceTrackerCapacityExceeded`.
+        let mut pressure_results = Vec::with_capacity(num_pending + 1);
+        for idx in 0..=num_pending {
+            let (_hash, _preimage, fiber_invoice) = make_fiber_invoice(&mut rng)?;
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            cch_actor2.send_message(CchMessage::ReceiveBTC(
+                ReceiveBTC {
+                    fiber_pay_req: fiber_invoice.to_string(),
+                },
+                tx.into(),
+            ))?;
+            let outcome = self.until("CCH restart: pressure ReceiveBTC reply", |_| {
+                tick_rt(&rt, Duration::from_millis(10));
+                match rx.try_recv() {
+                    Ok(res) => Ok(Some(res)),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                    Err(e) => Err(anyhow::anyhow!("pressure ReceiveBTC #{idx} closed: {e}")),
+                }
+            })?;
+            pressure_results.push(outcome);
+        }
+        // Tick runtime so any cancellation tokens or eviction events propagate to CchActor & SimLnd.
+        for _ in 0..15 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+
+        // 6. Universal CCH Invariant assertions:
+        //    - Every restarted `IncomingAccepted` order must remain accepted/in-flight (NOT
+        //      evicted / transitioned to `Failed` with an eviction `Expired` event).
+        //    - Every restarted `IncomingAccepted` order must still have an active LND subscription.
+        //    - The overflow pressure request beyond `num_pending` must fail with capacity exceeded.
+        for &(hash, _) in &accepted_orders {
+            let order = reopened_store
+                .get_cch_order(&hash)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            ensure!(
+                matches!(
+                    order.status,
+                    CchOrderStatus::IncomingAccepted | CchOrderStatus::OutgoingInFlight
+                ),
+                "PR #1798 Issue #5: restarted IncomingAccepted ReceiveBTC order {hash:x} was evicted under capacity pressure (status={:?}, failure_reason={:?})",
+                order.status,
+                order.failure_reason
+            );
+            ensure!(
+                sim_lnd.has_active_invoice_subscriber(&hash),
+                "PR #1798 Issue #5: restarted IncomingAccepted ReceiveBTC order {hash:x} lost its active LND invoice subscription under capacity pressure"
+            );
+        }
+        ensure!(
+            matches!(
+                pressure_results.last(),
+                Some(Err(CchError::LndInvoiceTrackerCapacityExceeded(_)))
+            ),
+            "PR #1798 Issue #5: overflow ReceiveBTC beyond stale Pending slots should fail with LndInvoiceTrackerCapacityExceeded instead of evicting IncomingAccepted orders; got {:?}",
+            pressure_results.last()
+        );
+
+        // 7. Settle each restored Fiber hold invoice on `peer_idx` -> `cch_actor2` settles the
+        //    incoming LND hold invoice on `SimLndBackend` -> `SimLndBackend` broadcasts `Settled`
+        //    on the STILL-ACTIVE LND subscription -> `cch_actor2` advances the order to `Success`!
+        for &(hash, preimage) in &accepted_orders {
+            let mut settle_reply = self.runtime.request(peer_idx, |reply| {
+                FiberActorCommand::SettleInvoice(hash, preimage, reply)
+            })?;
+            self.until("CCH restart: settle Fiber hold invoice", |_| {
+                tick_rt(&rt, Duration::from_millis(10));
+                match receive(&mut settle_reply)? {
+                    Some(res) => res
+                        .map(Some)
+                        .map_err(|e| anyhow::anyhow!("SettleInvoice({hash:x}): {e:?}")),
+                    None => Ok(None),
+                }
+            })?;
+            let settled_order = self.until(
+                "CCH restart: subsequent LND Settled event advances restored order to Success",
+                |_| {
+                    tick_rt(&rt, Duration::from_millis(20));
+                    let order = reopened_store
+                        .get_cch_order(&hash)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    Ok((order.status == CchOrderStatus::Success).then_some(order))
+                },
+            )?;
+            ensure!(
+                settled_order.payment_preimage == Some(preimage)
+                    && sim_lnd.settled_preimage(&hash) == Some(preimage),
+                "PR #1798 Issue #5: restored order {hash:x} did not settle LND with exact preimage"
+            );
+        }
+        self.wait_payment_actor(0)?;
+
+        token2.cancel();
+        cch_actor2.stop(None);
+        for _ in 0..5 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+        let _ = rt.block_on(cch_handle2);
+        if !is_swarm_probe {
+            self.runtime.note(format_args!(
+                "PR #1798 Issue #5 verified: restarted IncomingAccepted ReceiveBTC order(s) survived capacity pressure and settled cleanly via active LND subscription"
+            ));
+        }
         Ok(())
     }
 }

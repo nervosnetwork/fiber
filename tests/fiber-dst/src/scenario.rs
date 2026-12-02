@@ -240,6 +240,10 @@ pub enum Scenario {
     /// `CKB_INVOICE_STATUS_PREFIX` write must still recover expiry on restart instead of leaving
     /// the invoice stuck in `Received` forever.
     HoldExpirySplitWriteCrash,
+    /// PR #1798 Issue #5: Restarting `CchActor` with an `IncomingAccepted` incoming Lightning
+    /// (`ReceiveBTC`) order must restore its accepted status in `LndTrackerActor` so capacity
+    /// pressure after `UNPAID_TRACKER_RESERVATION_TTL_SECS` never evicts it as unpaid.
+    CchRestartAcceptedEviction,
 }
 
 /// Exercise real Fiber actors and return the logical trace for cross-process replay.
@@ -557,6 +561,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         driver.amountless_mpp_partial_onchain()
                     }
                     Scenario::HoldExpirySplitWriteCrash => driver.hold_expiry_split_write_crash(),
+                    Scenario::CchRestartAcceptedEviction => driver.cch_restart_accepted_eviction(),
                     Scenario::CrashBeforeAck | Scenario::TwoNodeFaults => {
                         let channel = driver.open_channel()?;
                         match scenario {
