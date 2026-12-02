@@ -4,6 +4,7 @@ use std::time::Duration;
 use crate::sqlite_vfs::{BatchTarget, DiskFault};
 use anyhow::Result;
 use fnn::fiber::channel::{ChannelActorState, ChannelActorStateStore};
+use fnn::fiber::graph::NetworkGraphStateStore;
 use fnn::fiber::types::{
     AddTlc, ChannelReadyV2, ClosingSignedV2, CommitmentSignedV2, FiberMessage,
     ReestablishChannelV2, RemoveTlc,
@@ -41,6 +42,7 @@ struct Cut {
     node: usize,
     channel: Hash256,
     point: ProtocolPoint,
+    watched_payment: Option<Hash256>,
     expires: Duration,
     fault: Injection,
 }
@@ -244,11 +246,34 @@ impl Chaos {
             NAMES[node],
             preceding_hits + 1
         ));
+        let watched_payment = matches!(
+            point,
+            ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify
+                | ProtocolPoint::AttemptPreimagePersistedBeforeSession
+                | ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck
+        )
+        .then(|| {
+            harness.channel(node, &channel).and_then(|state| {
+                state
+                    .tlc_state
+                    .offered_tlcs
+                    .tlcs
+                    .iter()
+                    .find(|tlc| {
+                        tlc.attempt_id.is_some()
+                            && tlc.forwarding_tlc.is_none()
+                            && tlc.removed_reason.is_none()
+                    })
+                    .map(|tlc| tlc.payment_hash)
+            })
+        })
+        .flatten();
         coverage.arm(format!("pause:{point:?}"));
         self.cuts.push(Cut {
             node,
             channel,
             point,
+            watched_payment,
             expires,
             fault: Fault::ProtocolPause {
                 node,
@@ -435,10 +460,22 @@ impl Chaos {
                         cut.point, NAMES[cut.node], cut.channel
                     ));
                     self.crash(harness, coverage, cut.node, now)?;
-                } else if (abandoned_relay_hop || abandoned_payer_hop) && cut.expires > now {
-                    // The watched forwarded TLC failed/cancelled instead of fulfilling; watch the
-                    // next active relay hop in the wave rather than sitting idle on a finished hop.
-                    self.want_payment_cut = Some((cut.point, cut.expires));
+                } else {
+                    if let Some(payment_hash) = cut.watched_payment {
+                        let payment_succeeded = harness.store(cut.node).is_ok_and(|store| {
+                            store.get_persisted_payment_status(
+                                fnn::fiber_types::PaymentSessionKey::from(payment_hash),
+                            ) == Some(fnn::fiber::PaymentStatus::Success)
+                        });
+                        if !payment_succeeded {
+                            coverage.disarm(format!("pause:{:?}", cut.point));
+                        }
+                    }
+                    if (abandoned_relay_hop || abandoned_payer_hop) && cut.expires > now {
+                        // The watched forwarded TLC failed/cancelled instead of fulfilling; watch the
+                        // next active relay hop in the wave rather than sitting idle on a finished hop.
+                        self.want_payment_cut = Some((cut.point, cut.expires));
+                    }
                 }
                 cut.fault.heal(harness);
             } else {

@@ -480,6 +480,15 @@ impl CoverageTracker {
         self.fired.borrow_mut().entry(key).or_insert(0);
     }
 
+    /// Cancel a speculative arm that was abandoned before its precondition (e.g. payment fulfill)
+    /// could ever occur.
+    pub(crate) fn disarm(&self, key: impl AsRef<str>) {
+        let mut armed = self.armed.borrow_mut();
+        if let Some(count) = armed.get_mut(key.as_ref()) {
+            *count = count.saturating_sub(1);
+        }
+    }
+
     pub(crate) fn record_fired(&self, key: impl Into<String>, delta: u64) {
         let key = key.into();
         self.armed.borrow_mut().entry(key.clone()).or_insert(0);
