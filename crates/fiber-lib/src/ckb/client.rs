@@ -130,6 +130,9 @@ pub trait CkbChainClient: Send + Sync {
     ) -> Result<bool, anyhow::Error> {
         Ok(true)
     }
+    async fn get_tip_block_number(&self) -> Result<u64, anyhow::Error> {
+        Ok(0)
+    }
 }
 
 #[derive(Clone)]
@@ -141,6 +144,15 @@ impl CkbRpcClient {
     pub fn new(config: &CkbConfig) -> Self {
         Self {
             config: config.clone(),
+        }
+    }
+
+    pub fn from_rpc_url(rpc_url: String) -> Self {
+        Self {
+            config: CkbConfig {
+                rpc_url,
+                ..Default::default()
+            },
         }
     }
 }
@@ -313,7 +325,14 @@ impl CkbChainClient for CkbRpcClient {
         let client = self.config.ckb_rpc_client();
         with_ckb_rpc_timeout(client.get_live_cell(out_point.into(), false))
             .await
-            .map(|cell| cell.status == "live")
+            .map(|cell| cell.cell.is_some() || cell.status == "live")
+    }
+
+    async fn get_tip_block_number(&self) -> Result<u64, anyhow::Error> {
+        let client = self.config.ckb_rpc_client();
+        with_ckb_rpc_timeout(client.get_tip_block_number())
+            .await
+            .map(Into::into)
     }
 }
 

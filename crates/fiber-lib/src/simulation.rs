@@ -880,27 +880,110 @@ pub(crate) async fn before_forwarding_fulfill(node: Pubkey, channel: Hash256) {
     pause_at(PausePoint::ForwardFulfill, Some(node), channel).await;
 }
 
-pub(crate) async fn after_channel_fulfill_persisted(node: Pubkey, channel: Hash256) {
-    pause_at(
-        PausePoint::ChannelFulfillPersistedBeforePaymentNotify,
-        Some(node),
-        channel,
-    )
-    .await;
+pub(crate) async fn before_fiber_actor_message<S>(
+    node: Pubkey,
+    message: &crate::fiber::FiberActorMessage,
+    store: &S,
+) where
+    S: crate::fiber::channel::ChannelActorStateStore + crate::fiber::graph::NetworkGraphStateStore,
+{
+    use crate::fiber::network::OnChainTlcRemoveCompletion;
+    use crate::fiber::{FiberActorCommand, FiberActorMessage, NetworkServiceEvent};
+    use fiber_types::{PaymentSessionKey, PaymentStatus, RemoveTlcReason};
+
+    match message {
+        FiberActorMessage::Command(FiberActorCommand::PaymentTlcUpdated(session_key)) => {
+            for channel_id in store.get_channel_ids_by_payment_hash(&session_key.payment_hash) {
+                let Some(channel) = store.get_channel_actor_state(&channel_id) else {
+                    continue;
+                };
+                let has_fulfill = channel
+                    .tlc_state
+                    .offered_tlcs
+                    .tlcs
+                    .iter()
+                    .chain(channel.session.remove_effects.iter().map(|(tlc, _)| tlc))
+                    .any(|tlc| {
+                        tlc.session_key() == *session_key
+                            && tlc.attempt_id.is_some()
+                            && tlc.forwarding_tlc.is_none()
+                            && matches!(
+                                tlc.removed_reason,
+                                Some(RemoveTlcReason::RemoveTlcFulfill(_))
+                            )
+                    });
+                if has_fulfill {
+                    pause_at(
+                        PausePoint::ChannelFulfillPersistedBeforePaymentNotify,
+                        Some(node),
+                        channel_id,
+                    )
+                    .await;
+                }
+            }
+        }
+        FiberActorMessage::Command(FiberActorCommand::OnChainTlcRemoveCompleted {
+            downstream_channel_id,
+            completion: OnChainTlcRemoveCompletion::Payer,
+            payment_hash,
+            ..
+        }) if store.get_persisted_payment_status(PaymentSessionKey::from(*payment_hash))
+            == Some(PaymentStatus::Success) =>
+        {
+            pause_at(
+                PausePoint::PaymentSuccessPersistedBeforeRemoveAck,
+                Some(node),
+                *downstream_channel_id,
+            )
+            .await;
+        }
+        FiberActorMessage::Notification(
+            NetworkServiceEvent::ChannelFundingAborted(channel_id)
+            | NetworkServiceEvent::ChannelAbandon(channel_id),
+        ) if store.get_channel_actor_state(channel_id).is_none() => {
+            pause_at(
+                PausePoint::FundingAbortDeletedBeforeWatchtowerNotify,
+                Some(node),
+                *channel_id,
+            )
+            .await;
+        }
+        _ => {}
+    }
+}
+
+pub(crate) async fn before_channel_actor_message<S>(
+    node: Pubkey,
+    state: &crate::fiber::channel::ChannelActorState,
+    message: &crate::fiber::channel::ChannelActorMessage,
+    store: &S,
+) where
+    S: crate::fiber::channel::ChannelActorStateStore,
+{
+    use crate::fiber::channel::{ChannelActorMessage, ChannelCommand};
+    use fiber_types::TLCId;
+
+    if let ChannelActorMessage::Command(ChannelCommand::RemoveTlc(cmd, _)) = message {
+        if let Some(tlc) = state.get_received_tlc(TLCId::Received(cmd.id)) {
+            let is_held = store
+                .get_payment_hold_tlcs(tlc.payment_hash)
+                .iter()
+                .any(|hold| hold.channel_id == state.id && hold.tlc_id == cmd.id);
+            if is_held {
+                pause_at(
+                    PausePoint::HoldTlcSettledBeforeRelay,
+                    Some(node),
+                    tlc.payment_hash,
+                )
+                .await;
+            }
+        }
+    }
 }
 
 pub(crate) async fn after_attempt_preimage_persisted(node: Pubkey, channel: Hash256) {
     pause_at(
         PausePoint::AttemptPreimagePersistedBeforeSession,
-        Some(node),
-        channel,
-    )
-    .await;
-}
-
-pub(crate) async fn after_payment_success_persisted(node: Pubkey, channel: Hash256) {
-    pause_at(
-        PausePoint::PaymentSuccessPersistedBeforeRemoveAck,
         Some(node),
         channel,
     )
@@ -1004,15 +1087,6 @@ pub(crate) async fn after_invoice_cancelled_before_lsp_notify(node: Pubkey, paym
     .await;
 }
 
-pub(crate) async fn after_hold_tlc_settled_before_relay(node: Pubkey, payment_hash: Hash256) {
-    pause_at(
-        PausePoint::HoldTlcSettledBeforeRelay,
-        Some(node),
-        payment_hash,
-    )
-    .await;
-}
-
 pub(crate) async fn after_tenant_opening_persisted(node: Pubkey, temp_channel_id: Hash256) {
     pause_at(
         PausePoint::OpenTenantChannelSplitWrite,
@@ -1025,18 +1099,6 @@ pub(crate) async fn after_tenant_opening_persisted(node: Pubkey, temp_channel_id
 pub(crate) async fn after_inbound_committed_before_apply_add(node: Pubkey, channel: Hash256) {
     pause_at(
         PausePoint::InboundCommittedBeforeApplyAdd,
-        Some(node),
-        channel,
-    )
-    .await;
-}
-
-pub(crate) async fn after_funding_abort_deleted_before_watchtower_notify(
-    node: Pubkey,
-    channel: Hash256,
-) {
-    pause_at(
-        PausePoint::FundingAbortDeletedBeforeWatchtowerNotify,
         Some(node),
         channel,
     )
@@ -1069,9 +1131,14 @@ pub use crate::fiber::gossip::{
 };
 pub use crate::fiber::types::{GetBroadcastMessagesResult, GossipMessage};
 pub use crate::signing::SigningEvents;
-pub use lnd_grpc_tonic_client::{invoicesrpc as lnd_invoicesrpc, lnrpc as lnd_lnrpc};
+pub use futures::channel::mpsc as futures_mpsc;
+pub use lightning_invoice::Bolt11Invoice;
+pub use lnd_grpc_tonic_client::{
+    invoicesrpc as lnd_invoicesrpc, lnrpc as lnd_lnrpc, routerrpc as lnd_routerrpc,
+};
 pub use tentacle::{service::SessionType as TentacleSessionType, SessionId as TentacleSessionId};
 pub use tokio_util::{sync::CancellationToken, task::TaskTracker};
+pub use tonic;
 
 /// Build a deterministically signed BOLT11 hold invoice for simulated LND backends.
 pub fn build_simulated_bolt11_invoice(

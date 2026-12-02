@@ -619,30 +619,6 @@ where
             .into_iter()
             .collect();
         updated_payments.sort();
-        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        if updated_payments.iter().any(|session_key| {
-            state
-                .tlc_state
-                .offered_tlcs
-                .tlcs
-                .iter()
-                .chain(state.session.remove_effects.iter().map(|(tlc, _)| tlc))
-                .any(|tlc| {
-                    tlc.session_key() == *session_key
-                        && tlc.attempt_id.is_some()
-                        && tlc.forwarding_tlc.is_none()
-                        && matches!(
-                            tlc.removed_reason,
-                            Some(RemoveTlcReason::RemoveTlcFulfill(_))
-                        )
-                })
-        }) {
-            crate::simulation::after_channel_fulfill_persisted(
-                state.get_local_pubkey(),
-                state.get_id(),
-            )
-            .await;
-        }
         for payment_hash in updated_payments {
             self.network
                 .send_message(FiberActorMessage::new_command(
@@ -5655,7 +5631,16 @@ where
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        crate::simulation::before_actor_message(myself.get_id()).await;
+        {
+            crate::simulation::before_actor_message(myself.get_id()).await;
+            crate::simulation::before_channel_actor_message(
+                state.get_local_pubkey(),
+                state,
+                &message,
+                &self.store,
+            )
+            .await;
+        }
         trace!(
             "Channel actor processing message: peer: {:?} id: {:?}, state: {:?}, message: {:?}",
             state.get_local_pubkey(),

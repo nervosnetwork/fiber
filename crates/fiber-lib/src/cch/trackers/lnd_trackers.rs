@@ -25,13 +25,14 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    pin::Pin,
     str::FromStr,
     sync::Arc,
     time::Duration,
 };
 
 use anyhow::{anyhow, Result};
-use futures::StreamExt as _;
+use futures::{Stream, StreamExt as _};
 use lnd_grpc_tonic_client::{
     create_invoices_client, create_router_client, invoicesrpc, lnrpc, routerrpc, InvoicesClient,
     RouterClient, Uri,
@@ -61,6 +62,138 @@ const SUBSCRIBE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 const INVOICE_TRACKER_RETRY_DELAY: Duration = Duration::from_secs(15);
 const INVOICE_TRACKER_RETRY_JITTER: Duration = Duration::from_secs(15);
 
+/// Boxed stream of LND invoice state updates returned by `LndInvoicesRpcClient`.
+pub type LndInvoiceStream =
+    Pin<Box<dyn Stream<Item = std::result::Result<lnrpc::Invoice, tonic::Status>> + Send>>;
+
+/// Boxed stream of LND payment state updates returned by `LndRouterRpcClient`.
+pub type LndPaymentStream =
+    Pin<Box<dyn Stream<Item = std::result::Result<lnrpc::Payment, tonic::Status>> + Send>>;
+
+/// Low-level LND `Invoices` gRPC client interface.
+#[async_trait::async_trait]
+pub trait LndInvoicesRpcClient: Send + Sync {
+    async fn lookup_invoice_v2(
+        &self,
+        request: invoicesrpc::LookupInvoiceMsg,
+    ) -> std::result::Result<lnrpc::Invoice, tonic::Status>;
+
+    async fn add_hold_invoice(
+        &self,
+        request: invoicesrpc::AddHoldInvoiceRequest,
+    ) -> std::result::Result<invoicesrpc::AddHoldInvoiceResp, tonic::Status>;
+
+    async fn settle_invoice(
+        &self,
+        request: invoicesrpc::SettleInvoiceMsg,
+    ) -> std::result::Result<invoicesrpc::SettleInvoiceResp, tonic::Status>;
+
+    async fn cancel_invoice(
+        &self,
+        request: invoicesrpc::CancelInvoiceMsg,
+    ) -> std::result::Result<invoicesrpc::CancelInvoiceResp, tonic::Status>;
+
+    async fn subscribe_single_invoice(
+        &self,
+        request: invoicesrpc::SubscribeSingleInvoiceRequest,
+    ) -> std::result::Result<LndInvoiceStream, tonic::Status>;
+}
+
+/// Low-level LND `Router` gRPC client interface.
+#[async_trait::async_trait]
+pub trait LndRouterRpcClient: Send + Sync {
+    async fn send_payment_v2(
+        &self,
+        request: routerrpc::SendPaymentRequest,
+    ) -> std::result::Result<LndPaymentStream, tonic::Status>;
+
+    async fn track_payment_v2(
+        &self,
+        request: routerrpc::TrackPaymentRequest,
+    ) -> std::result::Result<LndPaymentStream, tonic::Status>;
+}
+
+struct TonicLndInvoicesRpcClient(InvoicesClient);
+
+#[async_trait::async_trait]
+impl LndInvoicesRpcClient for TonicLndInvoicesRpcClient {
+    async fn lookup_invoice_v2(
+        &self,
+        request: invoicesrpc::LookupInvoiceMsg,
+    ) -> std::result::Result<lnrpc::Invoice, tonic::Status> {
+        let mut client = self.0.clone();
+        client
+            .lookup_invoice_v2(request)
+            .await
+            .map(|resp| resp.into_inner())
+    }
+
+    async fn add_hold_invoice(
+        &self,
+        request: invoicesrpc::AddHoldInvoiceRequest,
+    ) -> std::result::Result<invoicesrpc::AddHoldInvoiceResp, tonic::Status> {
+        let mut client = self.0.clone();
+        client
+            .add_hold_invoice(request)
+            .await
+            .map(|resp| resp.into_inner())
+    }
+
+    async fn settle_invoice(
+        &self,
+        request: invoicesrpc::SettleInvoiceMsg,
+    ) -> std::result::Result<invoicesrpc::SettleInvoiceResp, tonic::Status> {
+        let mut client = self.0.clone();
+        client
+            .settle_invoice(request)
+            .await
+            .map(|resp| resp.into_inner())
+    }
+
+    async fn cancel_invoice(
+        &self,
+        request: invoicesrpc::CancelInvoiceMsg,
+    ) -> std::result::Result<invoicesrpc::CancelInvoiceResp, tonic::Status> {
+        let mut client = self.0.clone();
+        client
+            .cancel_invoice(request)
+            .await
+            .map(|resp| resp.into_inner())
+    }
+
+    async fn subscribe_single_invoice(
+        &self,
+        request: invoicesrpc::SubscribeSingleInvoiceRequest,
+    ) -> std::result::Result<LndInvoiceStream, tonic::Status> {
+        let mut client = self.0.clone();
+        let stream = client.subscribe_single_invoice(request).await?.into_inner();
+        Ok(Box::pin(stream))
+    }
+}
+
+struct TonicLndRouterRpcClient(RouterClient);
+
+#[async_trait::async_trait]
+impl LndRouterRpcClient for TonicLndRouterRpcClient {
+    async fn send_payment_v2(
+        &self,
+        request: routerrpc::SendPaymentRequest,
+    ) -> std::result::Result<LndPaymentStream, tonic::Status> {
+        let mut client = self.0.clone();
+        let stream = client.send_payment_v2(request).await?.into_inner();
+        Ok(Box::pin(stream))
+    }
+
+    async fn track_payment_v2(
+        &self,
+        request: routerrpc::TrackPaymentRequest,
+    ) -> std::result::Result<LndPaymentStream, tonic::Status> {
+        let mut client = self.0.clone();
+        let stream = client.track_payment_v2(request).await?.into_inner();
+        Ok(Box::pin(stream))
+    }
+}
+
 /// LND connection information
 ///
 /// This struct contains the connection details for communicating with an LND node.
@@ -69,6 +202,8 @@ pub struct LndConnectionInfo {
     pub uri: Uri,
     pub cert: Option<Vec<u8>>,
     pub macaroon: Option<Vec<u8>>,
+    invoices_client_override: Option<Arc<dyn LndInvoicesRpcClient>>,
+    router_client_override: Option<Arc<dyn LndRouterRpcClient>>,
 }
 
 impl LndConnectionInfo {
@@ -77,29 +212,50 @@ impl LndConnectionInfo {
             uri,
             cert,
             macaroon,
+            invoices_client_override: None,
+            router_client_override: None,
         }
+    }
+
+    /// Attach injected LND `Invoices` and `Router` RPC clients (used by tests and DST).
+    pub fn with_clients(
+        mut self,
+        invoices_client: Arc<dyn LndInvoicesRpcClient>,
+        router_client: Arc<dyn LndRouterRpcClient>,
+    ) -> Self {
+        self.invoices_client_override = Some(invoices_client);
+        self.router_client_override = Some(router_client);
+        self
     }
 
     pub async fn create_router_client(
         &self,
-    ) -> Result<RouterClient, lnd_grpc_tonic_client::channel::Error> {
-        create_router_client(
+    ) -> Result<Arc<dyn LndRouterRpcClient>, lnd_grpc_tonic_client::channel::Error> {
+        if let Some(client) = &self.router_client_override {
+            return Ok(client.clone());
+        }
+        let client = create_router_client(
             self.uri.clone(),
             self.cert.as_deref(),
             self.macaroon.as_deref(),
         )
-        .await
+        .await?;
+        Ok(Arc::new(TonicLndRouterRpcClient(client)))
     }
 
     pub async fn create_invoices_client(
         &self,
-    ) -> Result<InvoicesClient, lnd_grpc_tonic_client::channel::Error> {
-        create_invoices_client(
+    ) -> Result<Arc<dyn LndInvoicesRpcClient>, lnd_grpc_tonic_client::channel::Error> {
+        if let Some(client) = &self.invoices_client_override {
+            return Ok(client.clone());
+        }
+        let client = create_invoices_client(
             self.uri.clone(),
             self.cert.as_deref(),
             self.macaroon.as_deref(),
         )
-        .await
+        .await?;
+        Ok(Arc::new(TonicLndInvoicesRpcClient(client)))
     }
 }
 
@@ -199,7 +355,7 @@ pub struct LndTrackerArgs {
 pub struct LndTrackerState {
     port: Arc<OutputPort<CchTrackingEvent>>,
     lnd_connection: LndConnectionInfo,
-    invoices_client: InvoicesClient,
+    invoices_client: Arc<dyn LndInvoicesRpcClient>,
     token: CancellationToken,
     tracker: TaskTracker,
     /// Queue of payment hashes waiting to be tracked
@@ -903,11 +1059,10 @@ impl PaymentTracker {
     }
 
     async fn run_once(&self) -> Result<()> {
-        let mut client = self.lnd_connection.create_router_client().await?;
+        let client = self.lnd_connection.create_router_client().await?;
         let mut stream = client
             .track_payment_v2(track_payment_request(self.payment_hash))
-            .await?
-            .into_inner();
+            .await?;
 
         loop {
             match stream.next().await {
@@ -957,7 +1112,7 @@ fn is_lnd_payment_terminal(status: lnrpc::payment::PaymentStatus) -> bool {
 struct InvoiceTracker {
     port: Arc<OutputPort<CchTrackingEvent>>,
     payment_hash: Hash256,
-    invoices_client: InvoicesClient,
+    invoices_client: Arc<dyn LndInvoicesRpcClient>,
     token: CancellationToken,
     subscribe_attempts: Arc<Semaphore>,
 }
@@ -993,8 +1148,8 @@ impl InvoiceTracker {
             .acquire()
             .await
             .map_err(|_| anyhow!("invoice subscription limiter closed"))?;
-        let mut client = self.invoices_client.clone();
-        let response = timeout(
+        let client = self.invoices_client.clone();
+        let mut stream = timeout(
             SUBSCRIBE_ATTEMPT_TIMEOUT,
             client.subscribe_single_invoice(invoicesrpc::SubscribeSingleInvoiceRequest {
                 r_hash: self.payment_hash.into(),
@@ -1003,7 +1158,6 @@ impl InvoiceTracker {
         .await
         .map_err(|_| anyhow!("invoice subscription attempt timed out"))??;
         drop(permit);
-        let mut stream = response.into_inner();
 
         loop {
             match stream.next().await {

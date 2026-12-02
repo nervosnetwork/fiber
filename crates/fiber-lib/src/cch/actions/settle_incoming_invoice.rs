@@ -73,20 +73,12 @@ pub struct SettleLightningIncomingInvoiceExecutor {
     payment_hash: Hash256,
     payment_preimage: Hash256,
     lnd_connection: LndConnectionInfo,
-    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-    simulated_lnd: Option<std::sync::Arc<dyn crate::cch::SimulatedLndBackend>>,
     cch_actor_ref: ActorRef<CchMessage>,
 }
 
 #[async_trait::async_trait]
 impl ActionExecutor for SettleLightningIncomingInvoiceExecutor {
     async fn execute(self: Box<Self>) -> Result<()> {
-        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        if let Some(backend) = self.simulated_lnd {
-            return backend
-                .settle_invoice(self.payment_hash, self.payment_preimage)
-                .await;
-        }
         // settle the lnd invoice
         let req = invoicesrpc::SettleInvoiceMsg {
             preimage: self.payment_preimage.into(),
@@ -96,11 +88,10 @@ impl ActionExecutor for SettleLightningIncomingInvoiceExecutor {
             self.payment_hash
         );
 
-        let mut client = self.lnd_connection.create_invoices_client().await?;
+        let client = self.lnd_connection.create_invoices_client().await?;
         // TODO: set a fee
         match client.settle_invoice(req).await {
-            Ok(resp) => {
-                let _resp = resp.into_inner();
+            Ok(_resp) => {
                 tracing::debug!(
                     "SettleLightningIncomingInvoiceExecutor response payment_hash={:x} settled=true",
                     self.payment_hash
@@ -163,8 +154,6 @@ impl SettleIncomingInvoiceDispatcher {
                     payment_preimage,
                     payment_hash: order.payment_hash,
                     lnd_connection: state.lnd_connection.clone(),
-                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-                    simulated_lnd: state.simulated_lnd.clone(),
                     cch_actor_ref: cch_actor_ref.clone(),
                 }))
             }

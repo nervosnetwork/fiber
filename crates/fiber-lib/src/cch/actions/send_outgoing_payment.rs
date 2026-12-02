@@ -119,8 +119,6 @@ pub struct SendLightningOutgoingPaymentExecutor {
     cch_actor_ref: ActorRef<CchMessage>,
     outgoing_pay_req: String,
     lnd_connection: LndConnectionInfo,
-    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-    simulated_lnd: Option<std::sync::Arc<dyn crate::cch::SimulatedLndBackend>>,
     /// Maximum total CLTV delta for the payment route (in blocks).
     /// This caps the route to prevent the outgoing payment from exceeding
     /// the incoming payment's remaining expiry time.
@@ -135,18 +133,6 @@ pub struct SendLightningOutgoingPaymentExecutor {
 #[async_trait::async_trait]
 impl ActionExecutor for SendLightningOutgoingPaymentExecutor {
     async fn execute(self: Box<Self>) -> Result<()> {
-        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        if let Some(backend) = self.simulated_lnd {
-            return backend
-                .send_payment_v2(
-                    self.payment_hash,
-                    self.outgoing_pay_req,
-                    self.cltv_limit,
-                    self.fee_limit_sat,
-                    self.cch_actor_ref,
-                )
-                .await;
-        }
         let req = routerrpc::SendPaymentRequest {
             payment_request: self.outgoing_pay_req,
             timeout_seconds: BTC_PAYMENT_TIMEOUT_SECONDS,
@@ -162,9 +148,9 @@ impl ActionExecutor for SendLightningOutgoingPaymentExecutor {
             req.fee_limit_sat
         );
 
-        let mut client = self.lnd_connection.create_router_client().await?;
+        let client = self.lnd_connection.create_router_client().await?;
         let mut stream = match client.send_payment_v2(req).await {
-            Ok(response) => response.into_inner(),
+            Ok(stream) => stream,
             Err(err) => {
                 tracing::debug!(
                     "SendLightningOutgoingPaymentExecutor initial response error code={} message={}",
@@ -476,8 +462,6 @@ impl SendOutgoingPaymentDispatcher {
                     cch_actor_ref: cch_actor_ref.clone(),
                     outgoing_pay_req: order.outgoing_pay_req.clone(),
                     lnd_connection: state.lnd_connection.clone(),
-                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-                    simulated_lnd: state.simulated_lnd.clone(),
                     cltv_limit,
                     fee_limit_sat,
                 }))

@@ -1383,21 +1383,6 @@ where
                         completion.as_ref(),
                     )
                     .await;
-                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-                if result.is_ok()
-                    && self.store.get_persisted_payment_status(state.session_key)
-                        == Some(PaymentStatus::Success)
-                {
-                    if let Some(channel) = completion.as_ref().and_then(|completion| {
-                        self.store.get_channel_actor_state(&completion.channel_id)
-                    }) {
-                        crate::simulation::after_payment_success_persisted(
-                            channel.get_local_pubkey(),
-                            channel.get_id(),
-                        )
-                        .await;
-                    }
-                }
                 match result {
                     Ok(retry) => {
                         if let Some(completion) = completion {

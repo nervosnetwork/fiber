@@ -13,7 +13,8 @@ use fiber_store::migration::{LATEST_DB_VERSION, MIGRATION_VERSION_KEY};
 use fiber_store::StorageBackend;
 use fnn::cch::{
     CchActor, CchArgs, CchConfig, CchError, CchMessage, CchOrderEvent, CchOrderStateMachine,
-    CchOrderStore, CchTrackingEvent, InvoiceSource, ReceiveBTC, SendBTC, SimulatedLndBackend,
+    CchOrderStore, CchTrackingEvent, InvoiceSource, LndInvoiceStream, LndInvoicesRpcClient,
+    LndPaymentStream, LndRouterRpcClient, ReceiveBTC, SendBTC,
 };
 use fnn::ckb::{
     CkbTxTracer, CkbTxTracingActor, CkbTxTracingArguments, CkbTxTracingMask, CkbTxTracingMessage,
@@ -41,17 +42,18 @@ use fnn::rpc::middleware::RpcAuthorization;
 use fnn::rpc::pubsub::register_pub_sub_rpc;
 use fnn::rpc::subscription::SubscriptionRpcServerImpl;
 use fnn::simulation::{
-    self, build_simulated_bolt11_invoice, lnd_invoicesrpc, lnd_lnrpc, ByteRateLimitConfig,
-    CancellationToken, ChannelUpdateLimiter, ChannelUpdateLimiterKey, ChannelUpdateRateLimitConfig,
-    GetBroadcastMessagesResult, GossipBanConfig, GossipConfig, GossipMessage, GossipPolicyConfig,
-    GossipPolicyState, GossipService, GossipViolation, SimulatedGossipHandle,
-    SimulatedGossipTransport, TaskTracker, TentacleSessionId,
+    self, build_simulated_bolt11_invoice, futures_mpsc, lnd_invoicesrpc, lnd_lnrpc, lnd_routerrpc,
+    tonic, Bolt11Invoice, ByteRateLimitConfig, CancellationToken, ChannelUpdateLimiter,
+    ChannelUpdateLimiterKey, ChannelUpdateRateLimitConfig, GetBroadcastMessagesResult,
+    GossipBanConfig, GossipConfig, GossipMessage, GossipPolicyConfig, GossipPolicyState,
+    GossipService, GossipViolation, SimulatedGossipHandle, SimulatedGossipTransport, TaskTracker,
+    TentacleSessionId,
 };
 use fnn::store::actor::{StoreActor, StoreActorInitializationParameter, StoreActorMessage};
 use fnn::store::store_impl::{StoreChange, StoreChangePort};
 use fnn::store::{open_store_with_migration, Store};
 use jsonrpsee::RpcModule;
-use ractor::{Actor, ActorProcessingErr, ActorRef, OutputPort};
+use ractor::{Actor, ActorProcessingErr, ActorRef};
 use secp256k1::SECP256K1;
 
 use crate::chain::SimulatedChain;
@@ -157,10 +159,27 @@ struct SimLndInvoice {
     state: lnd_lnrpc::invoice::InvoiceState,
 }
 
+impl SimLndInvoice {
+    fn to_proto(&self) -> lnd_lnrpc::Invoice {
+        lnd_lnrpc::Invoice {
+            r_hash: self.hash.as_ref().to_vec(),
+            value_msat: self.value_msat,
+            cltv_expiry: self.cltv_expiry,
+            payment_request: self.payment_request.clone(),
+            state: self.state as i32,
+            ..Default::default()
+        }
+    }
+}
+
+type InvoiceTx = futures_mpsc::UnboundedSender<std::result::Result<lnd_lnrpc::Invoice, tonic::Status>>;
+type PaymentTx = futures_mpsc::UnboundedSender<std::result::Result<lnd_lnrpc::Payment, tonic::Status>>;
+
 #[derive(Default)]
 struct SimLndState {
     invoices: BTreeMap<Hash256, SimLndInvoice>,
-    event_port: Option<Arc<OutputPort<CchTrackingEvent>>>,
+    invoice_subscribers: BTreeMap<Hash256, Vec<InvoiceTx>>,
+    payment_subscribers: BTreeMap<Hash256, Vec<PaymentTx>>,
     settled_preimages: BTreeMap<Hash256, Hash256>,
     cancelled: BTreeSet<Hash256>,
     tracked_invoices: BTreeSet<Hash256>,
@@ -168,6 +187,14 @@ struct SimLndState {
     sent_payments: Vec<(Hash256, i32, i64)>,
     add_hold_invoice_gate: Option<Arc<tokio::sync::Notify>>,
     add_hold_invoice_entered: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl SimLndState {
+    fn broadcast_invoice_update(&mut self, payment_hash: Hash256, proto: lnd_lnrpc::Invoice) {
+        if let Some(subs) = self.invoice_subscribers.get_mut(&payment_hash) {
+            subs.retain(|tx| tx.unbounded_send(Ok(proto.clone())).is_ok());
+        }
+    }
 }
 
 struct SimLndBackend {
@@ -184,20 +211,13 @@ impl SimLndBackend {
     }
 
     fn accept_invoice(&self, payment_hash: Hash256) {
-        let port = {
-            let mut state = self.state.lock().unwrap();
-            if let Some(inv) = state.invoices.get_mut(&payment_hash) {
-                inv.state = lnd_lnrpc::invoice::InvoiceState::Accepted;
-            }
-            state.event_port.clone()
-        };
-        if let Some(port) = port {
-            port.send(CchTrackingEvent::InvoiceChanged {
-                payment_hash,
-                source: InvoiceSource::Lightning,
-                status: CkbInvoiceStatus::Received,
-                failure_reason: None,
-            });
+        let mut state = self.state.lock().unwrap();
+        let proto = state.invoices.get_mut(&payment_hash).map(|inv| {
+            inv.state = lnd_lnrpc::invoice::InvoiceState::Accepted;
+            inv.to_proto()
+        });
+        if let Some(proto) = proto {
+            state.broadcast_invoice_update(payment_hash, proto);
         }
     }
 
@@ -230,29 +250,32 @@ impl SimLndBackend {
 }
 
 #[async_trait::async_trait]
-impl SimulatedLndBackend for SimLndBackend {
-    async fn lookup_invoice(
+impl LndInvoicesRpcClient for SimLndBackend {
+    async fn lookup_invoice_v2(
         &self,
-        payment_hash: Hash256,
-    ) -> std::result::Result<Option<lnd_lnrpc::Invoice>, CchError> {
+        request: lnd_invoicesrpc::LookupInvoiceMsg,
+    ) -> std::result::Result<lnd_lnrpc::Invoice, tonic::Status> {
+        let hash_bytes = match request.invoice_ref {
+            Some(lnd_invoicesrpc::lookup_invoice_msg::InvoiceRef::PaymentHash(bytes)) => bytes,
+            _ => return Err(tonic::Status::invalid_argument("missing payment_hash")),
+        };
+        let hash_arr: [u8; 32] = hash_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| tonic::Status::invalid_argument("invalid payment_hash length"))?;
+        let payment_hash = Hash256::from(hash_arr);
         let state = self.state.lock().unwrap();
-        Ok(state
+        state
             .invoices
             .get(&payment_hash)
-            .map(|inv| lnd_lnrpc::Invoice {
-                r_hash: inv.hash.as_ref().to_vec(),
-                value_msat: inv.value_msat,
-                cltv_expiry: inv.cltv_expiry,
-                payment_request: inv.payment_request.clone(),
-                state: inv.state as i32,
-                ..Default::default()
-            }))
+            .map(SimLndInvoice::to_proto)
+            .ok_or_else(|| tonic::Status::not_found("invoice not found"))
     }
 
     async fn add_hold_invoice(
         &self,
         request: lnd_invoicesrpc::AddHoldInvoiceRequest,
-    ) -> std::result::Result<lnd_invoicesrpc::AddHoldInvoiceResp, CchError> {
+    ) -> std::result::Result<lnd_invoicesrpc::AddHoldInvoiceResp, tonic::Status> {
         let (gate, entered) = {
             let state = self.state.lock().unwrap();
             (
@@ -270,7 +293,7 @@ impl SimulatedLndBackend for SimLndBackend {
             .hash
             .as_slice()
             .try_into()
-            .map_err(|_| CchError::LndRpcError("invalid payment hash length".to_owned()))?;
+            .map_err(|_| tonic::Status::invalid_argument("invalid payment hash length"))?;
         let payment_hash = Hash256::from(hash_bytes);
         let now_secs = fnn::now_timestamp_as_millis_u64() / 1_000;
         let payment_request = build_simulated_bolt11_invoice(
@@ -298,85 +321,119 @@ impl SimulatedLndBackend for SimLndBackend {
         })
     }
 
-    async fn settle_invoice(&self, payment_hash: Hash256, preimage: Hash256) -> Result<()> {
-        let computed: Hash256 = HashAlgorithm::Sha256.hash(preimage).into();
-        ensure!(
-            computed == payment_hash,
-            "SimLndBackend preimage SHA-256 mismatch"
-        );
-        let port = {
-            let mut state = self.state.lock().unwrap();
-            if let Some(inv) = state.invoices.get_mut(&payment_hash) {
-                inv.state = lnd_lnrpc::invoice::InvoiceState::Settled;
-            }
-            state.settled_preimages.insert(payment_hash, preimage);
-            state.event_port.clone()
-        };
-        if let Some(port) = port {
-            port.send(CchTrackingEvent::InvoiceChanged {
-                payment_hash,
-                source: InvoiceSource::Lightning,
-                status: CkbInvoiceStatus::Paid,
-                failure_reason: None,
-            });
+    async fn settle_invoice(
+        &self,
+        request: lnd_invoicesrpc::SettleInvoiceMsg,
+    ) -> std::result::Result<lnd_invoicesrpc::SettleInvoiceResp, tonic::Status> {
+        let preimage_arr: [u8; 32] = request
+            .preimage
+            .as_slice()
+            .try_into()
+            .map_err(|_| tonic::Status::invalid_argument("invalid preimage length"))?;
+        let preimage = Hash256::from(preimage_arr);
+        let payment_hash: Hash256 = HashAlgorithm::Sha256.hash(preimage).into();
+        let mut state = self.state.lock().unwrap();
+        let proto = state.invoices.get_mut(&payment_hash).map(|inv| {
+            inv.state = lnd_lnrpc::invoice::InvoiceState::Settled;
+            inv.to_proto()
+        });
+        state.settled_preimages.insert(payment_hash, preimage);
+        if let Some(proto) = proto {
+            state.broadcast_invoice_update(payment_hash, proto);
         }
-        Ok(())
+        Ok(lnd_invoicesrpc::SettleInvoiceResp {})
     }
 
-    async fn cancel_invoice(&self, payment_hash: Hash256) -> Result<()> {
-        let port = {
-            let mut state = self.state.lock().unwrap();
-            if let Some(inv) = state.invoices.get_mut(&payment_hash) {
-                inv.state = lnd_lnrpc::invoice::InvoiceState::Canceled;
-            }
-            state.cancelled.insert(payment_hash);
-            state.event_port.clone()
-        };
-        if let Some(port) = port {
-            port.send(CchTrackingEvent::InvoiceChanged {
-                payment_hash,
-                source: InvoiceSource::Lightning,
-                status: CkbInvoiceStatus::Cancelled,
-                failure_reason: Some("cancelled by simulated LND".to_owned()),
-            });
+    async fn cancel_invoice(
+        &self,
+        request: lnd_invoicesrpc::CancelInvoiceMsg,
+    ) -> std::result::Result<lnd_invoicesrpc::CancelInvoiceResp, tonic::Status> {
+        let hash_arr: [u8; 32] = request
+            .payment_hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| tonic::Status::invalid_argument("invalid payment_hash length"))?;
+        let payment_hash = Hash256::from(hash_arr);
+        let mut state = self.state.lock().unwrap();
+        let proto = state.invoices.get_mut(&payment_hash).map(|inv| {
+            inv.state = lnd_lnrpc::invoice::InvoiceState::Canceled;
+            inv.to_proto()
+        });
+        state.cancelled.insert(payment_hash);
+        if let Some(proto) = proto {
+            state.broadcast_invoice_update(payment_hash, proto);
         }
-        Ok(())
+        Ok(lnd_invoicesrpc::CancelInvoiceResp {})
     }
 
+    async fn subscribe_single_invoice(
+        &self,
+        request: lnd_invoicesrpc::SubscribeSingleInvoiceRequest,
+    ) -> std::result::Result<LndInvoiceStream, tonic::Status> {
+        let hash_arr: [u8; 32] = request
+            .r_hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| tonic::Status::invalid_argument("invalid r_hash length"))?;
+        let payment_hash = Hash256::from(hash_arr);
+        let (tx, rx) = futures_mpsc::unbounded();
+        let mut state = self.state.lock().unwrap();
+        state.tracked_invoices.insert(payment_hash);
+        if let Some(inv) = state.invoices.get(&payment_hash) {
+            let _ = tx.unbounded_send(Ok(inv.to_proto()));
+        }
+        state
+            .invoice_subscribers
+            .entry(payment_hash)
+            .or_default()
+            .push(tx);
+        Ok(Box::pin(rx))
+    }
+}
+
+#[async_trait::async_trait]
+impl LndRouterRpcClient for SimLndBackend {
     async fn send_payment_v2(
         &self,
-        payment_hash: Hash256,
-        _outgoing_pay_req: String,
-        cltv_limit: i32,
-        fee_limit_sat: i64,
-        _cch_actor_ref: ActorRef<CchMessage>,
-    ) -> Result<()> {
-        self.state
-            .lock()
-            .unwrap()
+        request: lnd_routerrpc::SendPaymentRequest,
+    ) -> std::result::Result<LndPaymentStream, tonic::Status> {
+        let invoice: Bolt11Invoice = request
+            .payment_request
+            .parse()
+            .map_err(|e| tonic::Status::invalid_argument(format!("invalid bolt11: {e}")))?;
+        let payment_hash = Hash256::from(*invoice.payment_hash());
+        let mut state = self.state.lock().unwrap();
+        state
             .sent_payments
-            .push((payment_hash, cltv_limit, fee_limit_sat));
-        Ok(())
+            .push((payment_hash, request.cltv_limit, request.fee_limit_sat));
+        let (tx, rx) = futures_mpsc::unbounded();
+        let _ = tx.unbounded_send(Ok(lnd_lnrpc::Payment {
+            payment_hash: hex::encode(payment_hash.as_ref()),
+            status: lnd_lnrpc::payment::PaymentStatus::InFlight as i32,
+            ..Default::default()
+        }));
+        Ok(Box::pin(rx))
     }
 
-    fn attach_event_port(&self, port: Arc<OutputPort<CchTrackingEvent>>) {
-        self.state.lock().unwrap().event_port = Some(port);
-    }
-
-    fn on_track_invoice(&self, payment_hash: Hash256) {
-        self.state
-            .lock()
-            .unwrap()
-            .tracked_invoices
-            .insert(payment_hash);
-    }
-
-    fn on_track_payment(&self, payment_hash: Hash256) {
-        self.state
-            .lock()
-            .unwrap()
-            .tracked_payments
-            .insert(payment_hash);
+    async fn track_payment_v2(
+        &self,
+        request: lnd_routerrpc::TrackPaymentRequest,
+    ) -> std::result::Result<LndPaymentStream, tonic::Status> {
+        let hash_arr: [u8; 32] = request
+            .payment_hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| tonic::Status::invalid_argument("invalid payment_hash length"))?;
+        let payment_hash = Hash256::from(hash_arr);
+        let (tx, rx) = futures_mpsc::unbounded();
+        let mut state = self.state.lock().unwrap();
+        state.tracked_payments.insert(payment_hash);
+        state
+            .payment_subscribers
+            .entry(payment_hash)
+            .or_default()
+            .push(tx);
+        Ok(Box::pin(rx))
     }
 }
 
@@ -1244,7 +1301,7 @@ impl Driver {
         let (cch_actor, cch_handle) = rt.block_on(async {
             Actor::spawn(
                 None,
-                CchActor::<Store>::with_simulated_lnd(sim_lnd.clone()),
+                CchActor::<Store>::with_lnd_clients(sim_lnd.clone(), sim_lnd.clone()),
                 CchArgs {
                     config: cch_config.clone(),
                     tracker: tracker1.clone(),
@@ -1374,7 +1431,7 @@ impl Driver {
         let (cch_actor2, cch_handle2) = rt.block_on(async {
             Actor::spawn(
                 None,
-                CchActor::<Store>::with_simulated_lnd(sim_lnd.clone()),
+                CchActor::<Store>::with_lnd_clients(sim_lnd.clone(), sim_lnd.clone()),
                 CchArgs {
                     config: cch_config,
                     tracker: tracker2.clone(),
@@ -1534,7 +1591,7 @@ impl Driver {
         let (tracing_actor, tracing_handle) = rt.block_on(async {
             Actor::spawn(
                 None,
-                CkbTxTracingActor::new_with_simulated_backend(backend),
+                CkbTxTracingActor::with_client(backend),
                 CkbTxTracingArguments {
                     rpc_url: "http://simulated.ckb.local".to_owned(),
                     polling_interval: Duration::from_millis(50),
@@ -1973,7 +2030,7 @@ impl Driver {
         let (cch_actor, cch_handle) = rt.block_on(async {
             Actor::spawn(
                 None,
-                CchActor::<Store>::with_simulated_lnd(sim_lnd.clone()),
+                CchActor::<Store>::with_lnd_clients(sim_lnd.clone(), sim_lnd.clone()),
                 CchArgs {
                     config: cch_config,
                     tracker: tracker.clone(),
@@ -2122,7 +2179,7 @@ impl Driver {
         let (cch_actor, cch_handle) = rt.block_on(async {
             Actor::spawn(
                 None,
-                CchActor::<Store>::with_simulated_lnd(sim_lnd.clone()),
+                CchActor::<Store>::with_lnd_clients(sim_lnd.clone(), sim_lnd.clone()),
                 CchArgs {
                     config: cch_config,
                     tracker: tracker.clone(),
@@ -2299,7 +2356,7 @@ impl Driver {
         let (cch_actor, cch_handle) = rt.block_on(async {
             Actor::spawn(
                 None,
-                CchActor::<Store>::with_simulated_lnd(sim_lnd.clone()),
+                CchActor::<Store>::with_lnd_clients(sim_lnd.clone(), sim_lnd.clone()),
                 CchArgs {
                     config: cch_config,
                     tracker: tracker.clone(),
@@ -2514,7 +2571,7 @@ impl Driver {
         let (cch_actor, cch_handle) = rt.block_on(async {
             Actor::spawn(
                 None,
-                CchActor::<Store>::with_simulated_lnd(sim_lnd.clone()),
+                CchActor::<Store>::with_lnd_clients(sim_lnd.clone(), sim_lnd.clone()),
                 CchArgs {
                     config: cch_config,
                     tracker: tracker.clone(),

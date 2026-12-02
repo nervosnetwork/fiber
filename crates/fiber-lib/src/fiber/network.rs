@@ -5594,14 +5594,6 @@ where
             &in_flight_fails,
         )
         .run();
-        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        if !settlements.is_empty() {
-            crate::simulation::after_hold_tlc_settled_before_relay(
-                state.get_public_key(),
-                payment_hash,
-            )
-            .await;
-        }
         self.apply_tlc_settlements(myself, state, settlements, Some(payment_hash));
     }
 
@@ -5629,14 +5621,6 @@ where
             &in_flight_fails,
         )
         .run();
-        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        if !settlements.is_empty() {
-            crate::simulation::after_hold_tlc_settled_before_relay(
-                state.get_public_key(),
-                payment_hash,
-            )
-            .await;
-        }
         self.apply_tlc_settlements(myself, state, settlements, Some(payment_hash));
     }
 
@@ -10586,12 +10570,6 @@ where
                 let signing_update = self.signing_events.prepare_removed(channel_id);
                 self.store.delete_channel_actor_state(&channel_id);
                 signing_update.publish();
-                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-                crate::simulation::after_funding_abort_deleted_before_watchtower_notify(
-                    self.get_public_key(),
-                    channel_id,
-                )
-                .await;
             }
             // notify event observers, such as remove from watchtower
             self.network
@@ -11316,7 +11294,15 @@ where
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        crate::simulation::before_actor_message(myself.get_id()).await;
+        {
+            crate::simulation::before_actor_message(myself.get_id()).await;
+            crate::simulation::before_fiber_actor_message(
+                state.get_public_key(),
+                &message,
+                &self.core.store,
+            )
+            .await;
+        }
         match message {
             FiberActorMessage::Event(event) => {
                 if let Err(error) = self
@@ -11865,7 +11851,17 @@ where
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        crate::simulation::before_actor_message(myself.get_id()).await;
+        {
+            crate::simulation::before_actor_message(myself.get_id()).await;
+            if let NetworkActorMessage::Fiber(ref fiber_msg) = message {
+                crate::simulation::before_fiber_actor_message(
+                    state.fiber.get_public_key(),
+                    fiber_msg,
+                    &self.core.store,
+                )
+                .await;
+            }
+        }
         let _handle_log_guard = ActorHandleLogGuard::new(
             "NetworkActor",
             message.to_string(),

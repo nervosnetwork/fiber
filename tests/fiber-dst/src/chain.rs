@@ -607,76 +607,57 @@ impl SimulatedChain {
 }
 
 #[async_trait::async_trait]
-impl fnn::ckb::SimulatedCkbTracingBackend for SimulatedChain {
-    async fn get_tip_block_number(&self) -> Result<u64, ckb_sdk::RpcError> {
+impl fnn::ckb::client::CkbChainClient for SimulatedChain {
+    async fn get_transaction(
+        &self,
+        hash: ckb_types::H256,
+    ) -> Result<fnn::ckb::client::GetTxResponse, anyhow::Error> {
+        let key = Hash256::from(hash);
+        let state = self.state.read().unwrap();
+        Ok(state.txs.get(&key).cloned().unwrap_or_default())
+    }
+
+    async fn get_cells(
+        &self,
+        _search_key: ckb_sdk::rpc::ckb_indexer::SearchKey,
+        _order: ckb_sdk::rpc::ckb_indexer::Order,
+        _limit: u32,
+        _after: Option<ckb_jsonrpc_types::JsonBytes>,
+    ) -> Result<
+        ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Cell>,
+        anyhow::Error,
+    > {
+        Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
+            objects: self.state.read().unwrap().indexer_cells.clone(),
+            last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
+        })
+    }
+
+    async fn get_block_timestamp(
+        &self,
+        block_hash: Hash256,
+    ) -> Result<Option<u64>, anyhow::Error> {
+        Ok(Some(
+            fnn::ckb::tests::test_utils::get_block_timestamp(block_hash.into()).await,
+        ))
+    }
+
+    async fn get_shutdown_tx(
+        &self,
+        _funding_lock_script: Script,
+    ) -> Result<Option<fnn::ckb::client::GetShutdownTxResponse>, anyhow::Error> {
+        Ok(None)
+    }
+
+    async fn is_live_cell(&self, out_point: OutPoint) -> Result<bool, anyhow::Error> {
+        Ok(self.live_cell(&out_point).is_some())
+    }
+
+    async fn get_tip_block_number(&self) -> Result<u64, anyhow::Error> {
         use fnn::ckb::tests::test_utils::SimulatedChainDriver;
         self.clock.activate();
         let state = self.state.read().unwrap();
         Ok(self.clock.current_tip(&state).number())
-    }
-
-    async fn get_transaction(
-        &self,
-        hash: ckb_types::H256,
-    ) -> Result<Option<ckb_jsonrpc_types::TransactionWithStatusResponse>, ckb_sdk::RpcError> {
-        let key = Hash256::from(hash);
-        let state = self.state.read().unwrap();
-        let Some(record) = state.txs.get(&key) else {
-            return Ok(None);
-        };
-        let tx_status = match &record.tx_status {
-            TxStatus::Pending => ckb_jsonrpc_types::TxStatus::pending(),
-            TxStatus::Proposed => ckb_jsonrpc_types::TxStatus::proposed(),
-            TxStatus::Committed(number, block_hash, tx_index) => {
-                ckb_jsonrpc_types::TxStatus::committed(
-                    (*number).into(),
-                    block_hash.clone(),
-                    (*tx_index).into(),
-                )
-            }
-            TxStatus::Unknown => ckb_jsonrpc_types::TxStatus::unknown(),
-            TxStatus::Rejected(reason) => ckb_jsonrpc_types::TxStatus::rejected(reason.clone()),
-        };
-        Ok(Some(ckb_jsonrpc_types::TransactionWithStatusResponse {
-            transaction: record.transaction.as_ref().map(|tx| {
-                ckb_jsonrpc_types::ResponseFormat::json(ckb_jsonrpc_types::TransactionView::from(
-                    tx.clone(),
-                ))
-            }),
-            cycles: None,
-            time_added_to_pool: None,
-            min_replace_fee: None,
-            fee: None,
-            tx_status,
-        }))
-    }
-
-    async fn get_live_cell(
-        &self,
-        out_point: ckb_jsonrpc_types::OutPoint,
-        with_data: bool,
-    ) -> Result<ckb_jsonrpc_types::CellWithStatus, ckb_sdk::RpcError> {
-        let out_point: OutPoint = out_point.into();
-        if let Some((output, data)) = self.live_cell(&out_point) {
-            let cell_data = with_data.then(|| ckb_jsonrpc_types::CellData {
-                content: ckb_jsonrpc_types::JsonBytes::from_vec(data.clone()),
-                hash: ckb_types::packed::CellOutput::calc_data_hash(&data).unpack(),
-            });
-            Ok(ckb_jsonrpc_types::CellWithStatus {
-                cell: Some(ckb_jsonrpc_types::CellInfo {
-                    output: output.into(),
-                    data: cell_data,
-                }),
-                status: "live".to_owned(),
-                block_hash: None,
-            })
-        } else {
-            Ok(ckb_jsonrpc_types::CellWithStatus {
-                cell: None,
-                status: "unknown".to_owned(),
-                block_hash: None,
-            })
-        }
     }
 }
 

@@ -29,9 +29,7 @@ pub use tx_tracing_actor::{CkbTxTracer, CkbTxTracingMask, CkbTxTracingResult};
 #[cfg(all(test, not(all(feature = "simulation", not(target_arch = "wasm32")))))]
 pub(crate) use tx_tracing_actor::{CkbTxTracingActor, CkbTxTracingArguments, CkbTxTracingMessage};
 #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-pub use tx_tracing_actor::{
-    CkbTxTracingActor, CkbTxTracingArguments, CkbTxTracingMessage, SimulatedCkbTracingBackend,
-};
+pub use tx_tracing_actor::{CkbTxTracingActor, CkbTxTracingArguments, CkbTxTracingMessage};
 
 pub mod client;
 pub mod config;
