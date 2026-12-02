@@ -1533,6 +1533,19 @@ impl Driver {
             },
         )?;
 
+        crate::oracle::ConsistencyOracle::audit(
+            &self.runtime,
+            &[(
+                crate::oracle::Endpoint::Public(0),
+                crate::oracle::Endpoint::Public(1),
+                payment_hash,
+            )],
+            &[(
+                crate::oracle::Endpoint::Public(0),
+                crate::oracle::Endpoint::Public(1),
+                ch1,
+            )],
+        )?;
         self.runtime.note(format_args!(
             "amountless_mpp_partial_onchain passed shard1={shard1_amount} total={total_amount}"
         ));

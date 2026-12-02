@@ -814,34 +814,46 @@ impl Host {
                     .await
             });
         }
+        macro_rules! stop_on_sqlite_fault {
+            ($fault:expr) => {{
+                let fault = $fault;
+                let disconnected = {
+                    let mut nodes = self.nodes.borrow_mut();
+                    let slot = &mut nodes[self.index];
+                    slot.storage_failed = true;
+                    std::mem::take(&mut slot.connected)
+                };
+                for peer in disconnected {
+                    record(
+                        &self.trace,
+                        format_args!("{} disconnected from {}", NAMES[self.index], NAMES[peer]),
+                    );
+                }
+                if let Some(lsp_cfg) = &self.lsp {
+                    lsp_cfg.slot.replace(None);
+                }
+                record(
+                    &self.trace,
+                    format_args!("{} SQLite fault {fault:?} stopped Fiber", NAMES[self.index]),
+                );
+                drop(tasks);
+                return std::future::pending().await;
+            }};
+        }
         loop {
             tokio::select! {
                 biased;
                 result = &mut runtime.task => {
                     if let Some(fault) = self.disk.fatal_hit() {
-                        let disconnected = {
-                            let mut nodes = self.nodes.borrow_mut();
-                            let slot = &mut nodes[self.index];
-                            slot.storage_failed = true;
-                            std::mem::take(&mut slot.connected)
-                        };
-                        for peer in disconnected {
-                            record(
-                                &self.trace,
-                                format_args!("{} disconnected from {}", NAMES[self.index], NAMES[peer]),
-                            );
-                        }
-                        if let Some(lsp_cfg) = &self.lsp {
-                            lsp_cfg.slot.replace(None);
-                        }
-                        record(&self.trace, format_args!("{} SQLite fault {fault:?} stopped Fiber", NAMES[self.index]));
-                        drop(tasks);
-                        return std::future::pending().await;
+                        stop_on_sqlite_fault!(fault);
                     }
                     result.context("Fiber actor task failed")?;
                     bail!("{} Fiber actor exited", NAMES[self.index]);
                 }
                 Some(result) = tasks.join_next() => {
+                    if let Some(fault) = self.disk.fatal_hit() {
+                        stop_on_sqlite_fault!(fault);
+                    }
                     result.context("Fiber host child task failed")??;
                     bail!("{} Fiber host child task exited", NAMES[self.index]);
                 }
@@ -849,15 +861,26 @@ impl Host {
                     self.nodes.borrow_mut()[self.index].broadcasts.extend(broadcast);
                 }
                 notification = runtime.events.recv() => {
+                    if let Some(fault) = self.disk.fatal_hit() {
+                        stop_on_sqlite_fault!(fault);
+                    }
                     let event = notification.context("Fiber events closed")?;
                     if self.watchtower.is_some() {
-                        fnn::event_handler::forward_event_to_watchtower_store(
-                            &runtime.signing_events,
-                            event.clone(),
-                            &store,
-                            fnn::fiber_types::NodeId::local(),
-                            &Default::default(),
-                        );
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            fnn::event_handler::forward_event_to_watchtower_store(
+                                &runtime.signing_events,
+                                event.clone(),
+                                &store,
+                                fnn::fiber_types::NodeId::local(),
+                                &Default::default(),
+                            );
+                        }));
+                        if let Err(payload) = res {
+                            if let Some(fault) = self.disk.fatal_hit() {
+                                stop_on_sqlite_fault!(fault);
+                            }
+                            std::panic::resume_unwind(payload);
+                        }
                     }
                     if let Some((forward, pending)) = &forward {
                         pending.fetch_add(1, Ordering::Relaxed);
