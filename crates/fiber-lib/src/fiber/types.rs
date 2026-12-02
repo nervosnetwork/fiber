@@ -1178,6 +1178,7 @@ pub struct ChannelOnchainInfo {
     pub timestamp: u64,
     pub first_output: CellOutput,
     pub first_output_data: Bytes,
+    pub is_live: bool,
 }
 
 // Augment the broadcast message with timestamp so that we can easily obtain the cursor of the message.
