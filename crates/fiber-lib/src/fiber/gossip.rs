@@ -1787,6 +1787,8 @@ enum VerifyBroadcastMessageError {
     InvalidParameter(String),
     #[error("Deferred channel announcement verification for {0:?}: {1}")]
     DeferredChannelAnnouncementVerification(OutPoint, String),
+    #[error("Stale channel announcement (block timestamp {0}): {1}")]
+    StaleChannelAnnouncement(u64, String),
 }
 
 impl VerifyBroadcastMessageError {
@@ -1795,6 +1797,9 @@ impl VerifyBroadcastMessageError {
             VerifyBroadcastMessageError::InvalidParameter(_) => "verify_invalid",
             VerifyBroadcastMessageError::DeferredChannelAnnouncementVerification(_, _) => {
                 "verify_deferred_channel_announcement"
+            }
+            VerifyBroadcastMessageError::StaleChannelAnnouncement(_, _) => {
+                "verify_stale_channel_announcement"
             }
         }
     }
@@ -1810,6 +1815,9 @@ impl From<VerifyBroadcastMessageError> for Error {
                 outpoint,
                 message,
             ) => Error::DeferredChannelAnnouncementVerification(outpoint, message),
+            VerifyBroadcastMessageError::StaleChannelAnnouncement(_, message) => {
+                Error::InvalidParameter(message)
+            }
         }
     }
 }
@@ -2537,7 +2545,11 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                 match verify_result {
                     Ok((verified_message, is_newly_applied)) => {
                         self.remove_pending_message(&message, &[*peer]);
-                        latest_validated_cursor = Some(verified_message.cursor());
+                        let cursor = verified_message.cursor();
+                        latest_validated_cursor = Some(match latest_validated_cursor {
+                            Some(existing) if existing > cursor => existing,
+                            _ => cursor,
+                        });
                         if is_newly_applied {
                             self.latest_remote_broadcast_timestamp
                                 .fetch_max(verified_message.cursor().timestamp, Ordering::AcqRel);
@@ -2547,6 +2559,29 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                             observe_duplicate_broadcast_message();
                         }
                         verified_messages.push(verified_message);
+                    }
+                    Err(
+                        error @ VerifyBroadcastMessageError::StaleChannelAnnouncement(timestamp, _),
+                    ) => {
+                        if is_inserted {
+                            self.remove_pending_message(&message, &[*peer]);
+                        }
+                        observe_rejected_broadcast_message(
+                            error.rejected_broadcast_metrics_reason(),
+                        );
+                        trace!(
+                            "Dropping stale channel announcement {:?} without penalizing peer {:?}: {:?}",
+                            message,
+                            peer,
+                            error
+                        );
+                        let cursor =
+                            BroadcastMessageWithTimestamp::from((message.clone(), timestamp))
+                                .cursor();
+                        latest_validated_cursor = Some(match latest_validated_cursor {
+                            Some(existing) if existing > cursor => existing,
+                            _ => cursor,
+                        });
                     }
                     Err(
                         error
@@ -3546,6 +3581,7 @@ fn classify_verify_and_save_broadcast_message_error(
             if matches!(
                 error,
                 VerifyBroadcastMessageError::DeferredChannelAnnouncementVerification(_, _)
+                    | VerifyBroadcastMessageError::StaleChannelAnnouncement(_, _)
             ) =>
         {
             None
@@ -3653,6 +3689,15 @@ async fn verify_and_save_broadcast_message<S: GossipMessageStore>(
                         .await?;
                 let _ = verify_channel_announcement(channel_announcement, &on_chain_info, store)
                     .await?;
+                if !on_chain_info.is_live {
+                    return Err(VerifyBroadcastMessageError::StaleChannelAnnouncement(
+                        on_chain_info.timestamp,
+                        format!(
+                            "Channel announcement funding cell is not live: {:?}",
+                            channel_announcement.out_point()
+                        ),
+                    ));
+                }
                 store.save_channel_announcement(
                     on_chain_info.timestamp,
                     channel_announcement.clone(),
@@ -3732,14 +3777,8 @@ async fn get_channel_on_chain_info(
     client: &impl CkbChainClient,
 ) -> Result<ChannelOnchainInfo, VerifyBroadcastMessageError> {
     let (tx, block_hash) = get_channel_tx(outpoint, chain, client).await?;
-    match client.is_live_cell(outpoint.clone()).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
-                "Channel announcement funding cell is not live: {:?}",
-                outpoint
-            )));
-        }
+    let is_live = match client.is_live_cell(outpoint.clone()).await {
+        Ok(is_live) => is_live,
         Err(err) => {
             return Err(
                 VerifyBroadcastMessageError::DeferredChannelAnnouncementVerification(
@@ -3751,7 +3790,7 @@ async fn get_channel_on_chain_info(
                 ),
             );
         }
-    }
+    };
     let output_index: u32 = outpoint.index().unpack();
     let output_index = output_index as usize;
     let first_output = match tx.outputs().get(output_index) {
@@ -3801,6 +3840,7 @@ async fn get_channel_on_chain_info(
         timestamp,
         first_output,
         first_output_data,
+        is_live,
     })
 }
 

@@ -1,10 +1,23 @@
+use std::sync::Mutex;
+
+use ckb_types::{
+    core::{Capacity, TransactionBuilder},
+    packed::{CellInput, CellOutput, Script},
+    prelude::{Builder, Entity, Pack, Unpack},
+};
+use ractor::{call, Actor, ActorProcessingErr};
+
 use super::*;
 use crate::{
+    ckb::tests::test_utils::{submit_tx, MockChainActor, MockChainState, MockCkbChainClient},
     fiber::{
         gossip_policy::{ByteRateLimitConfig, GossipBanConfig},
+        network::get_chain_hash,
         types::ChannelUpdateChannelFlags,
     },
-    tests::gen_utils::gen_rand_fiber_public_key,
+    store::open_store,
+    test_utils::TempDir,
+    tests::gen_utils::{gen_rand_fiber_private_key, gen_rand_fiber_public_key},
     ChannelTestContext,
 };
 
@@ -180,4 +193,288 @@ where
     pub(crate) fn get_extended_actor(&self) -> &ActorRef<ExtendedGossipMessageStoreMessage> {
         &self.extended_store.actor
     }
+}
+
+struct RecordingGossipActor {
+    violations: Arc<Mutex<Vec<(Pubkey, GossipViolation)>>>,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl Actor for RecordingGossipActor {
+    type Msg = GossipActorMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        _args: Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        if let GossipActorMessage::MaliciousPeerFound { peer, violation } = message {
+            self.violations.lock().unwrap().push((peer, violation));
+        }
+        Ok(())
+    }
+}
+
+fn build_spend_tx(out_point: OutPoint) -> ckb_types::core::TransactionView {
+    TransactionBuilder::default()
+        .input(CellInput::new(out_point, 0))
+        .output(
+            CellOutput::new_builder()
+                .capacity(Capacity::shannons(100_000_000_000).pack())
+                .lock(Script::default())
+                .build(),
+        )
+        .output_data(ckb_types::packed::Bytes::default())
+        .build()
+}
+
+fn mark_outpoint_spent(shared_state: &Arc<std::sync::RwLock<MockChainState>>, out_point: OutPoint) {
+    let spend_tx = build_spend_tx(out_point);
+    shared_state.write().unwrap().txs.insert(
+        spend_tx.hash().into(),
+        GetTxResponse {
+            transaction: Some(spend_tx),
+            tx_status: TxStatus::Committed(1, Default::default(), 0),
+        },
+    );
+}
+
+#[tokio::test]
+async fn test_stale_spent_channel_announcement_dropped_without_penalty() {
+    let dir = TempDir::new("test-stale-spent-ca");
+    let store = open_store(dir).expect("create store");
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let chain_actor = Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+        .await
+        .expect("start mock chain actor")
+        .0;
+    let chain_client = MockCkbChainClient::new(shared_state.clone());
+
+    let violations = Arc::new(Mutex::new(Vec::new()));
+    let gossip_actor = Actor::spawn(
+        None,
+        RecordingGossipActor {
+            violations: violations.clone(),
+        },
+        (),
+    )
+    .await
+    .expect("start recording gossip actor")
+    .0;
+
+    let extended_store = ExtendedGossipMessageStore::new(
+        Duration::from_secs(60),
+        true,
+        ChannelUpdateRateLimitConfig::default(),
+        store.clone(),
+        gossip_actor.clone(),
+        Arc::new(AtomicU64::new(0)),
+        chain_actor.clone(),
+        chain_client.clone(),
+        gossip_actor.get_cell(),
+    )
+    .await;
+
+    let stale_channel = ChannelTestContext::gen().await;
+    let live_channel = ChannelTestContext::gen().await;
+
+    // Commit and then spend stale_channel's funding cell.
+    submit_tx(chain_actor.clone(), stale_channel.funding_tx.clone()).await;
+    mark_outpoint_spent(&shared_state, stale_channel.channel_outpoint().clone());
+    assert!(
+        !chain_client
+            .is_live_cell(stale_channel.channel_outpoint().clone())
+            .await
+            .expect("is_live_cell"),
+        "stale channel funding cell should be spent"
+    );
+
+    // Commit live_channel's funding cell and keep it live.
+    submit_tx(chain_actor.clone(), live_channel.funding_tx.clone()).await;
+    assert!(
+        chain_client
+            .is_live_cell(live_channel.channel_outpoint().clone())
+            .await
+            .expect("is_live_cell"),
+        "live channel funding cell should be live"
+    );
+
+    let peer = gen_rand_fiber_public_key();
+    let result = call!(
+        extended_store.actor,
+        ExtendedGossipMessageStoreMessage::SaveActiveSyncMessages,
+        peer,
+        vec![
+            BroadcastMessage::ChannelAnnouncement(stale_channel.channel_announcement.clone()),
+            BroadcastMessage::ChannelAnnouncement(live_channel.channel_announcement.clone()),
+        ]
+    )
+    .expect("extended store actor alive");
+
+    assert!(
+        matches!(result, ActiveSyncSaveMessagesResult::Validated(_)),
+        "active sync should advance past stale spent announcement without rejecting peer, got {:?}",
+        result
+    );
+    assert_eq!(
+        store.get_latest_channel_announcement(stale_channel.channel_outpoint()),
+        None,
+        "stale spent channel announcement must not be saved to store"
+    );
+    assert!(
+        store
+            .get_latest_channel_announcement(live_channel.channel_outpoint())
+            .is_some(),
+        "subsequent live channel announcement in the same batch must still be saved"
+    );
+
+    // Also test passive gossip path (SaveMessages -> prune_messages_to_be_saved).
+    extended_store
+        .actor
+        .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+            peer,
+            vec![BroadcastMessage::ChannelAnnouncement(
+                stale_channel.channel_announcement.clone(),
+            )],
+        ))
+        .expect("send SaveMessages");
+    // Synchronize on the actor queue by issuing a follow-up call.
+    let _ = call!(
+        extended_store.actor,
+        ExtendedGossipMessageStoreMessage::SaveActiveSyncMessages,
+        peer,
+        vec![]
+    )
+    .expect("extended store actor alive");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert_eq!(
+        store.get_latest_channel_announcement(stale_channel.channel_outpoint()),
+        None,
+        "stale spent channel announcement must remain absent after passive gossip"
+    );
+    assert!(
+        violations.lock().unwrap().is_empty(),
+        "relaying a validly signed stale spent channel announcement must not penalize the peer: {:?}",
+        violations.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn test_forged_spent_channel_announcement_still_penalized() {
+    let dir = TempDir::new("test-forged-spent-ca");
+    let store = open_store(dir).expect("create store");
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let chain_actor = Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+        .await
+        .expect("start mock chain actor")
+        .0;
+    let chain_client = MockCkbChainClient::new(shared_state.clone());
+
+    let violations = Arc::new(Mutex::new(Vec::new()));
+    let gossip_actor = Actor::spawn(
+        None,
+        RecordingGossipActor {
+            violations: violations.clone(),
+        },
+        (),
+    )
+    .await
+    .expect("start recording gossip actor")
+    .0;
+
+    let extended_store = ExtendedGossipMessageStore::new(
+        Duration::from_secs(60),
+        true,
+        ChannelUpdateRateLimitConfig::default(),
+        store.clone(),
+        gossip_actor.clone(),
+        Arc::new(AtomicU64::new(0)),
+        chain_actor.clone(),
+        chain_client.clone(),
+        gossip_actor.get_cell(),
+    )
+    .await;
+
+    // Create a cell with a non-FundingLock lock script, commit it, and spend it.
+    let non_funding_tx = TransactionBuilder::default()
+        .output(
+            CellOutput::new_builder()
+                .capacity(Capacity::shannons(200_000_000_000).pack())
+                .lock(Script::default())
+                .build(),
+        )
+        .output_data(ckb_types::packed::Bytes::default())
+        .build();
+    let forged_outpoint = non_funding_tx.output_pts_iter().next().unwrap();
+    let capacity: u64 = non_funding_tx.output(0).unwrap().capacity().unpack();
+
+    submit_tx(chain_actor.clone(), non_funding_tx).await;
+    mark_outpoint_spent(&shared_state, forged_outpoint.clone());
+    assert!(
+        !chain_client
+            .is_live_cell(forged_outpoint.clone())
+            .await
+            .expect("is_live_cell"),
+        "forged non-FundingLock cell should be spent"
+    );
+
+    let funding_tx_sk = gen_rand_fiber_private_key();
+    let node1_sk = gen_rand_fiber_private_key();
+    let node2_sk = gen_rand_fiber_private_key();
+    let xonly = funding_tx_sk.x_only_pub_key();
+    let mut forged_ca = ChannelAnnouncement::new_unsigned(
+        &node1_sk.pubkey(),
+        &node2_sk.pubkey(),
+        forged_outpoint.clone(),
+        get_chain_hash(),
+        &xonly,
+        capacity as u128,
+        None,
+    );
+    let message = forged_ca.message_to_sign();
+    forged_ca.ckb_signature = Some(funding_tx_sk.sign_schnorr(message));
+    forged_ca.node1_signature = Some(node1_sk.sign(message));
+    forged_ca.node2_signature = Some(node2_sk.sign(message));
+
+    let attacker = gen_rand_fiber_public_key();
+    let result = call!(
+        extended_store.actor,
+        ExtendedGossipMessageStoreMessage::SaveActiveSyncMessages,
+        attacker,
+        vec![BroadcastMessage::ChannelAnnouncement(forged_ca)]
+    )
+    .expect("extended store actor alive");
+
+    assert!(
+        matches!(
+            result,
+            ActiveSyncSaveMessagesResult::Rejected(GossipViolation::InvalidBroadcastMessage)
+        ),
+        "forged announcement pointing to a spent non-FundingLock cell must be rejected, got {:?}",
+        result
+    );
+    assert_eq!(
+        store.get_latest_channel_announcement(&forged_outpoint),
+        None
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        *violations.lock().unwrap(),
+        vec![(attacker, GossipViolation::InvalidBroadcastMessage)],
+        "attacker relaying a forged spent non-FundingLock announcement must still be penalized"
+    );
 }
