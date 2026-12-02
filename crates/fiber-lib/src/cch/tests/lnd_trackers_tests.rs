@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use crate::cch::trackers::{
     InvoiceTrackingReservationResult, LndConnectionInfo, LndTrackerActor, LndTrackerArgs,
-    LndTrackerMessage, PaymentTrackingReservationResult, MAX_TRACKED_INVOICES,
-    MAX_TRACKED_PAYMENTS,
+    LndTrackerMessage, LndTrackerState, PaymentTrackingReservationResult, MAX_TRACKED_INVOICES,
+    MAX_TRACKED_PAYMENTS, UNPAID_TRACKER_RESERVATION_TTL_SECS,
 };
+use crate::now_timestamp_as_millis_u64;
 use fiber_types::Hash256;
 use ractor::{concurrency::Duration as RactorDuration, Actor, ActorRef, OutputPort};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -73,6 +74,7 @@ struct TestStateSnapshot {
     reserved_invoice_trackers: usize,
     stopping_invoice_trackers: usize,
     tracked_invoices: usize,
+    accepted_invoices: usize,
     payment_queue_len: usize,
     active_payment_trackers: usize,
     reserved_payment_trackers: usize,
@@ -94,6 +96,7 @@ async fn get_state(actor_ref: &ActorRef<LndTrackerMessage>) -> TestStateSnapshot
         reserved_invoice_trackers: state.reserved_invoice_trackers,
         stopping_invoice_trackers: state.stopping_invoice_trackers,
         tracked_invoices: state.tracked_invoices,
+        accepted_invoices: state.accepted_invoices,
         payment_queue_len: state.payment_queue_len,
         active_payment_trackers: state.active_payment_trackers,
         reserved_payment_trackers: state.reserved_payment_trackers,
@@ -587,4 +590,88 @@ async fn test_payment_tracker_completion_and_cancellation_cleanup_state() {
 
     let state = get_state(&actor_ref).await;
     assert_eq!(state.active_payment_trackers, 0);
+}
+
+#[tokio::test]
+async fn test_restore_invoice_tracking_preserves_accepted_through_track_invoice() {
+    let (actor_ref, _handle) = create_test_actor().await;
+    let accepted_hash = test_payment_hash(20);
+    let pending_hash = test_payment_hash(21);
+
+    actor_ref
+        .cast(LndTrackerMessage::RestoreInvoiceTracking {
+            payment_hash: accepted_hash,
+            accepted: true,
+        })
+        .expect("Failed to restore accepted invoice tracking");
+    actor_ref
+        .cast(LndTrackerMessage::RestoreInvoiceTracking {
+            payment_hash: pending_hash,
+            accepted: false,
+        })
+        .expect("Failed to restore pending invoice tracking");
+
+    let reserved_state = get_state(&actor_ref).await;
+    assert_eq!(reserved_state.reserved_invoice_trackers, 2);
+    assert_eq!(reserved_state.tracked_invoices, 2);
+    assert_eq!(reserved_state.accepted_invoices, 1);
+
+    actor_ref
+        .cast(LndTrackerMessage::TrackInvoice(accepted_hash))
+        .expect("Failed to track restored accepted invoice");
+    actor_ref
+        .cast(LndTrackerMessage::TrackInvoice(pending_hash))
+        .expect("Failed to track restored pending invoice");
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+    let active_state = get_state(&actor_ref).await;
+    assert_eq!(active_state.reserved_invoice_trackers, 0);
+    assert_eq!(active_state.active_invoice_trackers, 2);
+    assert_eq!(active_state.tracked_invoices, 2);
+    assert_eq!(active_state.accepted_invoices, 1);
+}
+
+#[tokio::test]
+async fn test_restored_accepted_invoice_is_protected_from_stale_unpaid_eviction() {
+    let mut state = LndTrackerState::new_for_test(create_test_args()).await;
+
+    // Fill capacity with MAX_TRACKED_INVOICES restored accepted invoices.
+    for value in 0..MAX_TRACKED_INVOICES {
+        state.restore_invoice_tracking(test_payment_hash(value as u8), true);
+    }
+
+    let now_secs = now_timestamp_as_millis_u64() / 1000;
+    let after_ttl = now_secs + UNPAID_TRACKER_RESERVATION_TTL_SECS + 1;
+
+    // Even after the unpaid reservation TTL elapses under full capacity,
+    // none of the restored accepted invoices may be evicted.
+    assert!(!state.evict_stale_unpaid_invoice_tracker(after_ttl));
+    for value in 0..MAX_TRACKED_INVOICES {
+        let hash = test_payment_hash(value as u8);
+        assert!(state.has_invoice_tracker(&hash));
+        assert!(state.is_invoice_accepted(&hash));
+    }
+
+    // Now test a table with (MAX_TRACKED_INVOICES - 1) accepted + 1 unpaid restored invoice:
+    // only the unpaid restored invoice is evicted once TTL elapses.
+    let mut mixed_state = LndTrackerState::new_for_test(create_test_args()).await;
+    let unpaid_hash = test_payment_hash(0);
+    mixed_state.restore_invoice_tracking(unpaid_hash, false);
+    for value in 1..MAX_TRACKED_INVOICES {
+        mixed_state.restore_invoice_tracking(test_payment_hash(value as u8), true);
+    }
+
+    let before_ttl = now_secs + UNPAID_TRACKER_RESERVATION_TTL_SECS - 1;
+    assert!(!mixed_state.evict_stale_unpaid_invoice_tracker(before_ttl));
+    assert!(mixed_state.has_invoice_tracker(&unpaid_hash));
+
+    assert!(mixed_state.evict_stale_unpaid_invoice_tracker(after_ttl));
+    assert!(!mixed_state.has_invoice_tracker(&unpaid_hash));
+    for value in 1..MAX_TRACKED_INVOICES {
+        let hash = test_payment_hash(value as u8);
+        assert!(mixed_state.has_invoice_tracker(&hash));
+        assert!(mixed_state.is_invoice_accepted(&hash));
+    }
+    // No further eviction is possible once only accepted invoices remain.
+    assert!(!mixed_state.evict_stale_unpaid_invoice_tracker(after_ttl + 60));
 }

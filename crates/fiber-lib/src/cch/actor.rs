@@ -1131,17 +1131,24 @@ impl<S: CchOrderStore> CchState<S> {
             return Ok(());
         }
 
-        if matches!(&order.incoming_invoice, CchInvoice::Fiber(_)) {
-            // Restore reservations before dispatching payment tracking. Orders created before
-            // the admission limit remain recoverable even when they exceed the new limit.
-            self.lnd_tracker
-                .send_message(LndTrackerMessage::RestorePaymentTracking(
-                    order.payment_hash,
-                ))?;
-        } else if order.status != CchOrderStatus::Pending {
-            let _ = self
-                .lnd_tracker
-                .send_message(LndTrackerMessage::MarkInvoiceAccepted(order.payment_hash));
+        match &order.incoming_invoice {
+            CchInvoice::Fiber(_) => {
+                // Restore reservations before dispatching payment tracking. Orders created before
+                // the admission limit remain recoverable even when they exceed the new limit.
+                self.lnd_tracker
+                    .send_message(LndTrackerMessage::RestorePaymentTracking(
+                        order.payment_hash,
+                    ))?;
+            }
+            CchInvoice::Lightning(_) => {
+                // Restore incoming Lightning invoice tracking reservations before dispatching
+                // TrackIncomingInvoice so accepted orders are protected from stale-unpaid eviction.
+                self.lnd_tracker
+                    .send_message(LndTrackerMessage::RestoreInvoiceTracking {
+                        payment_hash: order.payment_hash,
+                        accepted: order.status != CchOrderStatus::Pending,
+                    })?;
+            }
         }
 
         self.schedule_job_for_non_final_order(&order);
