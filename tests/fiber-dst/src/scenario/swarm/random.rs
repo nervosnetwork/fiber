@@ -204,6 +204,9 @@ impl Driver {
         // hosted channels BEFORE the public payment workload so LSP/tenant state also endures
         // public chaos crashes, partitions, and SQLite faults.
         let random_lsp = if lsp {
+            if let Some(chaos) = self.chaos.as_mut() {
+                chaos.release_cuts(&mut self.runtime);
+            }
             let saved_chaos = self.chaos.take();
             let state = self.bootstrap_random_lsp(topology.nodes, continuous)?;
             self.chaos = saved_chaos;
@@ -214,6 +217,9 @@ impl Driver {
         // Exercise dynamic `UpdateChannel` fee mutation on one live core edge before constructing
         // the workload `Ledger` so both channel announcements and ledger expectations stay in sync.
         if continuous {
+            if let Some(chaos) = self.chaos.as_mut() {
+                chaos.release_cuts(&mut self.runtime);
+            }
             let saved_chaos = self.chaos.take();
             if let Some(edge) = edges.first_mut() {
                 if self

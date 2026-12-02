@@ -144,6 +144,15 @@ impl Chaos {
         Ok(())
     }
 
+    /// Release all currently armed protocol pause cuts before temporarily suspending `Chaos`.
+    /// Without this, a channel actor paused on a cut (e.g. `ReestablishBeforePersist`) would
+    /// remain frozen while `self.chaos` is taken out of the driver.
+    pub(in crate::scenario) fn release_cuts(&mut self, harness: &mut Harness) {
+        for cut in self.cuts.drain(..) {
+            cut.fault.heal(harness);
+        }
+    }
+
     pub(in crate::scenario) fn finish_open(&mut self, harness: &Harness) {
         self.opening_deadline = None;
         let mut idx = 0;
