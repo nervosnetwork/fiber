@@ -25,14 +25,16 @@ use fnn::fiber::{
     ChannelConnectivityState, ChannelState, FiberActorCommand, Hash256, HashAlgorithm,
     PaymentStatus, Privkey,
 };
-use fnn::fiber_types::schema::CHANNEL_ACTOR_STATE_PREFIX;
+use fnn::fiber_types::schema::{CHANNEL_ACTOR_STATE_PREFIX, CKB_INVOICE_STATUS_PREFIX};
 use fnn::fiber_types::CloseFlags;
 use fnn::invoice::{CkbInvoiceStatus, InvoiceStore};
 use fnn::lsp::LspServiceMessage;
 
 use crate::host::{AdversarialDelayRule, FrameKindFilter, FrameMatcher, InjectedWireAction};
 use crate::lsp::WalletCommand;
-use crate::oracle::{HostedTenantIdleOracle, WatchtowerWatchSetOracle};
+use crate::oracle::{
+    ConsistencyOracle, Endpoint, HostedTenantIdleOracle, WatchtowerWatchSetOracle,
+};
 use crate::sqlite_vfs::{BatchTarget, DiskFault};
 
 use super::faults::Fault;
@@ -183,6 +185,125 @@ impl Driver {
             },
         )?;
         self.runtime.note("Probe SplitWriteHoldCrash passed");
+        Ok(())
+    }
+
+    /// PR #1798 Issue #4: Crash after removing the last `payment_hold_tlc` row and failing
+    /// `CKB_INVOICE_STATUS_PREFIX` persistence (`expire_received_invoice_if_unfulfillable`) must
+    /// still recover the invoice to `Expired` on restart rather than stranding it in `Received`
+    /// with zero claimable TLCs.
+    pub(super) fn hold_expiry_split_write_crash(&mut self) -> Result<()> {
+        let ch = self
+            .open_between(0, 1, FUNDING_AMOUNT, 0, false, OpeningFault::None)?
+            .channel;
+        let funding = self
+            .runtime
+            .channel(0, &ch)
+            .context("missing opener channel state")?
+            .get_funding_transaction_outpoint()
+            .context("missing funding outpoint")?;
+
+        let preimage = Hash256::from([0xE4; 32]);
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let amount = 500 * 100_000_000;
+        let invoice = self.create_public_hold_invoice(1, amount, payment_hash)?;
+        self.send_direct_routed_payment(0, 1, funding, invoice, amount, payment_hash)?;
+
+        let tlc_expiry =
+            self.until("Node 1 persists hold TLC and marks invoice Received", |s| {
+                let store = s.runtime.store(1)?;
+                let received =
+                    store.get_invoice_status(&payment_hash) == Some(CkbInvoiceStatus::Received);
+                let has_hold = !store.get_payment_hold_tlcs(payment_hash).is_empty();
+                let expiry = s.runtime.channel(1, &ch).and_then(|st| {
+                    if st.tlc_state.waiting_ack {
+                        return None;
+                    }
+                    st.tlc_state
+                        .all_tlcs()
+                        .find(|tlc| tlc.payment_hash == payment_hash)
+                        .map(|tlc| tlc.expiry)
+                });
+                Ok((received && has_hold).then_some(expiry).flatten())
+            })?;
+
+        // Arm a targeted SQLite WriteIo fault on Node 1's next CKB_INVOICE_STATUS_PREFIX batch.
+        // Advance into the receiver's safety window (15s before `tlc_expiry`) so Node 1 removes
+        // the expiring hold TLC off-chain without triggering an initiator force-close on Node 0;
+        // `remove_payment_hold_tlc` commits first while `expire_received_invoice_if_unfulfillable`
+        // aborts with SQLITE_IOERR_WRITE.
+        self.runtime.disks[1].arm_batch(
+            DiskFault::WriteIo,
+            BatchTarget {
+                put_prefix: Some(vec![CKB_INVOICE_STATUS_PREFIX]),
+                delete_prefix: None,
+            },
+        );
+        self.advance_clock_past(tlc_expiry.saturating_sub(15_000));
+        self.trigger_channel_maintenance([1])?;
+        self.until(
+            "Node 1 hits SQLite WriteIo on CKB_INVOICE_STATUS_PREFIX after removing last hold",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(100) {
+                    s.trigger_channel_maintenance([1])?;
+                }
+                Ok(s.runtime.disks[1].hit().is_some().then_some(()))
+            },
+        )?;
+
+        // Simulate abrupt power loss right after the split write failure, clear disk fault, and
+        // restart Node 1 from the real on-chain/SQLite state.
+        let crash = Fault::Crash(1).inject(&mut self.runtime)?;
+        self.runtime.disks[1].clear();
+        for _ in 0..5 {
+            self.step()?;
+        }
+        crash.heal(&mut self.runtime);
+
+        self.until("Node 1 restarts and reconnects to Node 0", |s| {
+            Ok((s.runtime.node_available(1) && s.runtime.link(0, 1)).then_some(()))
+        })?;
+        self.wait_online(0, 1, &ch)?;
+        self.trigger_channel_maintenance([0, 1])?;
+
+        self.until(
+            "Node 0 payment finishes failing after hold TLC expiry",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(100) {
+                    s.trigger_channel_maintenance([0, 1])?;
+                }
+                Ok(
+                    (s.runtime.payment_status(0, payment_hash) == Some(PaymentStatus::Failed))
+                        .then_some(()),
+                )
+            },
+        )?;
+        for _ in 0..20 {
+            self.step()?;
+        }
+        self.trigger_channel_maintenance([0, 1])?;
+        for _ in 0..10 {
+            self.step()?;
+        }
+
+        let store1 = self.runtime.store(1)?;
+        let status = store1.get_invoice_status(&payment_hash);
+        let holds = store1.get_payment_hold_tlcs(payment_hash);
+        ensure!(
+            holds.is_empty(),
+            "expected no remaining payment_hold_tlcs after restart, found {holds:?}"
+        );
+        ensure!(
+            status == Some(CkbInvoiceStatus::Expired),
+            "BUG REPRODUCED (Issue #4): manual hold invoice {payment_hash} stuck in {status:?} after split-write crash during last-hold removal (holds={holds:?})"
+        );
+        ConsistencyOracle::audit(
+            &self.runtime,
+            &[(Endpoint::Public(0), Endpoint::Public(1), payment_hash)],
+            &[],
+        )?;
+        self.runtime
+            .note("Scenario HoldExpirySplitWriteCrash passed");
         Ok(())
     }
 

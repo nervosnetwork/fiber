@@ -236,6 +236,10 @@ pub enum Scenario {
     /// Amountless (`amount: None`) manual MPP invoice with a partial shard on a force-closed
     /// channel awaiting on-chain settlement must stay `Open` until the full total arrives.
     AmountlessMppPartialOnchain,
+    /// PR #1798 Issue #4: Crash after deleting the last `payment_hold_tlc` row and failing
+    /// `CKB_INVOICE_STATUS_PREFIX` write must still recover expiry on restart instead of leaving
+    /// the invoice stuck in `Received` forever.
+    HoldExpirySplitWriteCrash,
 }
 
 /// Exercise real Fiber actors and return the logical trace for cross-process replay.
@@ -552,6 +556,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     Scenario::AmountlessMppPartialOnchain => {
                         driver.amountless_mpp_partial_onchain()
                     }
+                    Scenario::HoldExpirySplitWriteCrash => driver.hold_expiry_split_write_crash(),
                     Scenario::CrashBeforeAck | Scenario::TwoNodeFaults => {
                         let channel = driver.open_channel()?;
                         match scenario {

@@ -64,3 +64,4 @@ fixture network-types-security-regressions 42 # NET-06, NET-07, TM-03: inbound e
 fixture cch-payment-source-isolation 42 # CCH-02: Fiber PaymentChanged(Failed) for same payment_hash must not cancel active SendBTC hold invoice
 fixture cch-tracker-starvation-and-receive-nonblocking 42 # CCH-03: 100 unpaid orders must not starve subsequent orders for 36h and ReceiveBTC must not block CchActor::handle
 fixture amountless-mpp-partial-onchain 42 # Amountless manual MPP invoice with partial shard on force-closed channel must stay Open until full total arrives
+fixture hold-expiry-split-write-crash 42 # PR #1798 Issue #4: crash after remove_payment_hold_tlc before CKB_INVOICE_STATUS_PREFIX write must recover expiry on restart
