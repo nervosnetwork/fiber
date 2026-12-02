@@ -119,8 +119,8 @@ use crate::fiber::types::{
 };
 use crate::fiber::{
     settle_tlc_set_command::{
-        expire_received_invoice_if_unfulfillable, SettleOnChainFulfilledInvoiceCommand,
-        TlcSettlement,
+        expire_received_invoice_if_unfulfillable, reconcile_received_invoices_expiry,
+        SettleOnChainFulfilledInvoiceCommand, TlcSettlement,
     },
     SettleTlcSetCommand,
 };
@@ -1067,6 +1067,8 @@ pub enum FiberActorCommand {
     SettleReceivedHoldTlcSet(Hash256),
     // Settle an invoice from received TLCs already reconciled as fulfilled on-chain.
     SettleOnChainFulfilledInvoice(Hash256),
+    // Expire a Received manual invoice if no claimable received TLCs remain.
+    ReconcileReceivedInvoiceExpiry(Hash256),
     /// Reconcile one origin-payer attempt from a channel-scoped on-chain fulfill proof.
     ReconcileOnChainPayerTlc {
         channel_id: Hash256,
@@ -3169,6 +3171,9 @@ where
             FiberActorCommand::SettleOnChainFulfilledInvoice(payment_hash) => {
                 self.settle_onchain_fulfilled_invoice(payment_hash);
             }
+            FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash) => {
+                self.reconcile_received_invoice_expiry(&myself, payment_hash);
+            }
             FiberActorCommand::GetV2PaymentExecution(hash, attempt_id, reply) => {
                 let execution = attempt_id
                     .and_then(|id| self.store.get_attempt(hash, id))
@@ -5085,13 +5090,7 @@ where
         let mut timed_out_received_hashes: Vec<_> = timed_out_received_hashes.into_iter().collect();
         timed_out_received_hashes.sort_unstable();
         for payment_hash in timed_out_received_hashes {
-            if expire_received_invoice_if_unfulfillable(&self.store, payment_hash)
-                && !self.store.get_payment_hold_tlcs(payment_hash).is_empty()
-            {
-                let _ = state.network.send_message(FiberActorMessage::new_command(
-                    FiberActorCommand::SettleHoldTlcSet(payment_hash),
-                ));
-            }
+            self.reconcile_received_invoice_expiry(&state.network, payment_hash);
         }
 
         // Keep waiting while any TLC outcome is still unknown. Once the settlement was confirmed
@@ -5167,10 +5166,33 @@ where
         }
     }
 
+    fn reconcile_received_invoice_expiry(&self, myself: &FiberActorRef, payment_hash: Hash256) {
+        if expire_received_invoice_if_unfulfillable(&self.store, payment_hash)
+            && !self.store.get_payment_hold_tlcs(payment_hash).is_empty()
+        {
+            let _ = myself.send_message(FiberActorMessage::new_command(
+                FiberActorCommand::SettleHoldTlcSet(payment_hash),
+            ));
+        }
+    }
+
+    fn reconcile_received_invoices_without_holds(&self, myself: &FiberActorRef) {
+        for payment_hash in reconcile_received_invoices_expiry(&self.store) {
+            if !self.store.get_payment_hold_tlcs(payment_hash).is_empty() {
+                let _ = myself.send_message(FiberActorMessage::new_command(
+                    FiberActorCommand::SettleHoldTlcSet(payment_hash),
+                ));
+            }
+        }
+    }
+
     fn retry_hold_tlc_sets(&self, myself: &FiberActorRef, rearm_timeouts: bool) {
         let mut hold_sets: Vec<_> = self.store.get_node_hold_tlcs().into_iter().collect();
         hold_sets.sort_unstable_by_key(|(payment_hash, _)| *payment_hash);
         if hold_sets.is_empty() {
+            if rearm_timeouts {
+                self.reconcile_received_invoices_without_holds(myself);
+            }
             return;
         }
 
@@ -5203,6 +5225,7 @@ where
                 }
             }
             if live_hold_tlcs.is_empty() {
+                self.reconcile_received_invoice_expiry(myself, payment_hash);
                 continue;
             }
 
@@ -5258,6 +5281,9 @@ where
                     );
                 }
             }
+        }
+        if rearm_timeouts {
+            self.reconcile_received_invoices_without_holds(myself);
         }
     }
 

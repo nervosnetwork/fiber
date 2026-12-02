@@ -596,15 +596,9 @@ where
         for (payment_hash, tlc_id) in removed_hold_tlcs {
             self.store
                 .remove_payment_hold_tlc(&payment_hash, &state.id, tlc_id);
-            if super::settle_tlc_set_command::expire_received_invoice_if_unfulfillable(
-                &self.store,
-                payment_hash,
-            ) && !self.store.get_payment_hold_tlcs(payment_hash).is_empty()
-            {
-                let _ = self.network.send_message(FiberActorMessage::new_command(
-                    FiberActorCommand::SettleHoldTlcSet(payment_hash),
-                ));
-            }
+            let _ = self.network.send_message(FiberActorMessage::new_command(
+                FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash),
+            ));
         }
         let updated_payments = std::mem::take(&mut state.pending_payment_notifications);
         for payment_hash in updated_payments {
@@ -3900,15 +3894,9 @@ where
             let payment_hash = state.tlc_state.set_received_tlc_removed(tlc.tlc_id, reason);
             self.store
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc.tlc_id);
-            if super::settle_tlc_set_command::expire_received_invoice_if_unfulfillable(
-                &self.store,
-                payment_hash,
-            ) && !self.store.get_payment_hold_tlcs(payment_hash).is_empty()
-            {
-                let _ = self.network.send_message(FiberActorMessage::new_command(
-                    FiberActorCommand::SettleHoldTlcSet(payment_hash),
-                ));
-            }
+            let _ = self.network.send_message(FiberActorMessage::new_command(
+                FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash),
+            ));
         }
     }
 

@@ -733,13 +733,32 @@ where
         }
     }
 
-    if let Err(err) = store.update_invoice_status(&payment_hash, CkbInvoiceStatus::Expired) {
-        tracing::error!(
-            "Failed to expire Received invoice {payment_hash} after TLC timeout/removal: {err}"
-        );
-        return false;
+    match store.expire_received_invoice_if_unsettled(&payment_hash) {
+        Ok(expired) => expired,
+        Err(err) => {
+            tracing::error!(
+                "Failed to expire Received invoice {payment_hash} after TLC timeout/removal: {err}"
+            );
+            false
+        }
     }
-    true
+}
+
+/// Reconcile all `Received` invoices without a preimage by expiring any that no longer have
+/// claimable received TLCs. Returns the payment hashes that transitioned to `Expired`.
+pub fn reconcile_received_invoices_expiry<S>(store: &S) -> Vec<Hash256>
+where
+    S: InvoiceStore + PreimageStore + ChannelActorStateStore,
+{
+    let mut expired = Vec::new();
+    for payment_hash in store.list_received_invoice_hashes() {
+        if store.get_preimage(&payment_hash).is_none()
+            && expire_received_invoice_if_unfulfillable(store, payment_hash)
+        {
+            expired.push(payment_hash);
+        }
+    }
+    expired
 }
 
 fn collect_onchain_fulfilled_received_tlcs(
