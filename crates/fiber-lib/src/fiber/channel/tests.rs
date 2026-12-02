@@ -2208,3 +2208,33 @@ fn test_persisted_core_eq_ignores_waiting_forward_tlc_tasks_map_order() {
         "persisted_core_eq must detect actual map value changes"
     );
 }
+
+#[test]
+fn test_udt_reserve_exposure_with_long_shutdown_script() {
+    let udt_type_script = Some(Script::default());
+    let exposure = |args_len: usize| {
+        let shutdown_script = Script::new_builder()
+            .args(vec![0u8; args_len].pack())
+            .build();
+        let reserved = reserved_capacity(&shutdown_script, &udt_type_script)
+            .unwrap()
+            .as_u64();
+        let successor_min_args_len = ChannelFeatures::LOCK_ARGS_LEN;
+        let successor_min = occupied_capacity(
+            &Script::new_builder()
+                .args(vec![0u8; successor_min_args_len].pack())
+                .build(),
+            &udt_type_script,
+        )
+        .unwrap()
+        .as_u64();
+        reserved - successor_min
+    };
+
+    assert_eq!(exposure(ChannelFeatures::LOCK_ARGS_LEN), CKB_SHANNONS);
+    assert_eq!(
+        exposure(ChannelFeatures::LOCK_ARGS_LEN + 2),
+        3 * CKB_SHANNONS
+    );
+    assert_eq!(exposure(99), 42 * CKB_SHANNONS);
+}

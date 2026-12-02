@@ -3330,8 +3330,9 @@ impl WatchtowerStore for Store {
         batch.commit();
         drop(_guard);
         if settlement.preimage.is_none() {
+            // A timeout cannot prune another node's pre-registered preimage for this hash.
             self.cleanup_unused_watch_preimages(
-                None,
+                Some(node_id),
                 WatchtowerPreimageCleanupTarget::Exact(&settlement.payment_hash),
             );
         }

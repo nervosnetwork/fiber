@@ -8,7 +8,7 @@ use super::{
     gossip::SOFT_BROADCAST_MESSAGES_CONSIDERED_STALE_DURATION, graph::ChannelUpdateInfo,
     types::ForwardTlcResult,
 };
-use crate::fiber::config::MILLI_SECONDS_PER_EPOCH;
+use crate::fiber::config::{CKB_SHANNONS, MILLI_SECONDS_PER_EPOCH};
 use crate::fiber::fee::{
     check_commitment_reserved_fee, check_open_channel_parameters, check_tlc_delta_with_epochs,
     checked_calculate_commitment_tx_fee, checked_calculate_shutdown_tx_fee,
@@ -6295,6 +6295,26 @@ pub(crate) fn get_funding_and_reserved_amount(
     udt_type_script: &Option<Script>,
 ) -> Result<(u128, u64), ProcessingChannelError> {
     let reserved_capacity = reserved_capacity(shutdown_script, udt_type_script)?.as_u64();
+    if udt_type_script.is_some() && shutdown_script.args().len() > ChannelFeatures::LOCK_ARGS_LEN {
+        let args_len = shutdown_script.args().len();
+        // The successor commitment cell uses the 58-byte commitment-lock args, so
+        // any reserve above its occupied capacity can be taken by the first settler.
+        let successor_min_args_len = ChannelFeatures::LOCK_ARGS_LEN;
+        let successor_min = occupied_capacity(
+            &Script::new_builder()
+                .args(vec![0u8; successor_min_args_len].pack())
+                .build(),
+            udt_type_script,
+        )?
+        .as_u64();
+        let at_risk = reserved_capacity.saturating_sub(successor_min);
+        warn!(
+            shutdown_script_args = args_len,
+            at_risk_ckb = at_risk / CKB_SHANNONS,
+            "UDT channel shutdown script has {args_len} bytes of args; if the counterparty force-closes and settles its side first, up to ~{} CKB of the channel reserve can be taken. The UDT balance is unaffected.",
+            at_risk / CKB_SHANNONS,
+        );
+    }
     if udt_type_script.is_none() {
         if total_amount < reserved_capacity as u128 {
             return Err(ProcessingChannelError::InvalidParameter(format!(

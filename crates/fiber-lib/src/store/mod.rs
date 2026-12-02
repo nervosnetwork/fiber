@@ -29,6 +29,22 @@ pub fn archive_v1_channels(
     channel_ids: &[fiber_types::Hash256],
     apply: bool,
 ) -> Result<Vec<V1ChannelArchiveSummary>, String> {
+    let store = open_existing_archive_store(store_path)?;
+    fiber_store::migrations::archive_v1_channels(&store, channel_ids, apply)
+}
+
+/// Archive operator-selected V1 channels or delete their orphan local watchtower records.
+/// A preview inspects orphan funding and settlement evidence; apply skips that inspection.
+pub fn drop_v1_channels(
+    store_path: &std::path::Path,
+    channel_ids: &[fiber_types::Hash256],
+    apply: bool,
+) -> Result<Vec<V1ChannelArchiveSummary>, String> {
+    let store = open_existing_archive_store(store_path)?;
+    fiber_store::migrations::drop_v1_channels(&store, channel_ids, apply)
+}
+
+fn open_existing_archive_store(store_path: &std::path::Path) -> Result<fiber_store::Store, String> {
     #[cfg(all(not(target_arch = "wasm32"), feature = "sqlite"))]
     let marker = store_path.join("data.sqlite");
     #[cfg(all(not(target_arch = "wasm32"), not(feature = "sqlite")))]
@@ -41,6 +57,5 @@ pub fn archive_v1_channels(
             marker.file_name().unwrap_or_default().to_string_lossy()
         ));
     }
-    let store = fiber_store::Store::open_db(store_path).map_err(|error| error.to_string())?;
-    fiber_store::migrations::archive_v1_channels(&store, channel_ids, apply)
+    fiber_store::Store::open_db(store_path).map_err(|error| error.to_string())
 }
