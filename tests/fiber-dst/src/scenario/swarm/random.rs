@@ -296,6 +296,15 @@ impl Driver {
                 start = orders.last().expect("nonempty wave").tick + workload.random_range(4..=12);
             }
             let mut hold_rng = StdRng::seed_from_u64(seed ^ 0x686f_6c64_7761_7665);
+            let mut amountless_rng = StdRng::seed_from_u64(seed ^ 0x616d_746c_6573_7331);
+            for order in &mut orders {
+                // Mix ~25% amountless (`amount: None`) invoices across single-path and MPP
+                // orders (both immediate and manual hold) so random seeds naturally exercise
+                // payer-supplied `SendPaymentCommand::amount` under force-closes and restarts.
+                if amountless_rng.random_ratio(1, 4) {
+                    order.amountless = true;
+                }
+            }
             if fault_policy == RandomFaultPolicy::Continuous {
                 for order in &mut orders {
                     // Mix ~15% manual hold invoices (Settle / Cancel / Expire) directly into
@@ -385,11 +394,17 @@ impl Driver {
             self.runtime.note("chaos recovery probes start");
         } else {
             let mut delay_rng = long_delay_rng(seed);
+            let mut amountless_rng = StdRng::seed_from_u64(seed ^ 0x616d_746c_6573_7331);
             let delay_phase = delay_rng.as_mut().map(|rng| rng.random_range(0..phases));
             for phase in 0..phases {
                 let count = payments / phases + usize::from(phase < payments % phases);
-                let orders =
-                    (0..count).map(|index| sample_order(index, &mut workload, &direct, &multihop));
+                let orders = (0..count).map(|index| {
+                    let mut payment = sample_order(index, &mut workload, &direct, &multihop);
+                    if amountless_rng.random_ratio(1, 4) {
+                        payment.amountless = true;
+                    }
+                    payment
+                });
                 let mut batch = self.prepare_payments(orders, &mut invoices, &mut ledger)?;
                 let mut windows =
                     schedule_fault_windows(&mut faults, links, topology.nodes, fault_probability);
@@ -895,6 +910,7 @@ fn order(tick: usize, from: usize, to: usize, kind: Kind, amount: u128) -> Order
         to,
         kind,
         amount,
+        amountless: false,
         hold: None,
     }
 }

@@ -68,6 +68,7 @@ struct Order {
     to: usize,
     kind: Kind,
     amount: u128,
+    amountless: bool,
     hold: Option<HoldPlan>,
 }
 
@@ -185,8 +186,14 @@ impl Driver {
             let preimage = Hash256::from(invoices.random::<[u8; 32]>());
             let key = Privkey::from([(order.to + 1) as u8; 32]);
             let is_manual_hold = order.hold.is_some();
+            if order.amountless {
+                self.coverage.hit("chaos_wave_amountless_invoice");
+                if order.kind == Kind::Mpp {
+                    self.coverage.hit("chaos_wave_amountless_mpp_invoice");
+                }
+            }
             let mut builder = InvoiceBuilder::new(Currency::Fibd)
-                .amount(Some(order.amount))
+                .amount((!order.amountless).then_some(order.amount))
                 .payment_secret(Hash256::from(invoices.random::<[u8; 32]>()))
                 .payee_pub_key(self.runtime.peers[order.to].into())
                 .allow_mpp(order.kind == Kind::Mpp);
@@ -272,6 +279,7 @@ impl Driver {
                         FiberActorCommand::SendPayment(
                             SendPaymentCommand {
                                 invoice: Some(payment.invoice.clone()),
+                                amount: order.amountless.then_some(order.amount),
                                 max_parts: Some(if order.kind == Kind::Mpp { 2 } else { 1 }),
                                 max_fee_rate: Some(5),
                                 ..Default::default()
@@ -281,11 +289,12 @@ impl Driver {
                     })?;
                     payment.admission = Admission::Submitted(reply);
                     self.runtime.note(format_args!(
-                        "swarm submit {:?} {}->{} amount={} hash={} hold={:?}",
+                        "swarm submit {:?} {}->{} amount={} amountless={} hash={} hold={:?}",
                         order.kind,
                         NAMES[order.from],
                         NAMES[order.to],
                         order.amount,
+                        order.amountless,
                         payment.hash,
                         order.hold.map(|h| h.action)
                     ));
@@ -684,6 +693,7 @@ fn order(tick: usize, from: usize, kind: Kind, amount: u128) -> Order {
         to,
         kind,
         amount,
+        amountless: false,
         hold: None,
     }
 }

@@ -419,6 +419,7 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "cch-tracker-starvation-and-receive-nonblocking" => {
             Scenario::CchTrackerStarvationAndReceiveNonblocking
         }
+        "amountless-mpp-partial-onchain" => Scenario::AmountlessMppPartialOnchain,
         "hardening-split-write-hold-crash" => {
             Scenario::HardeningProbe(HardeningProbe::SplitWriteHoldCrash)
         }

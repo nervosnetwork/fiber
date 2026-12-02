@@ -233,6 +233,9 @@ pub enum Scenario {
     /// CCH-03: 100 unpaid orders must not starve subsequent valid orders for 36h, and
     /// `CchMessage::ReceiveBTC` must not block `CchActor::handle` inline on I/O.
     CchTrackerStarvationAndReceiveNonblocking,
+    /// Amountless (`amount: None`) manual MPP invoice with a partial shard on a force-closed
+    /// channel awaiting on-chain settlement must stay `Open` until the full total arrives.
+    AmountlessMppPartialOnchain,
 }
 
 /// Exercise real Fiber actors and return the logical trace for cross-process replay.
@@ -346,6 +349,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                             | Scenario::ProtocolStateMachineFuzz
                             | Scenario::WatchtowerTerminalSweepPendingHtlc
                             | Scenario::WatchtowerCombinedTerminalWitness
+                            | Scenario::AmountlessMppPartialOnchain
                             | Scenario::HardeningProbe(
                                 HardeningProbe::SameNumberResignPreservesDeadline
                                     | HardeningProbe::IndependentCommitAndShutdownDeadlines
@@ -544,6 +548,9 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     Scenario::CchPaymentSourceIsolation => driver.cch_payment_source_isolation(),
                     Scenario::CchTrackerStarvationAndReceiveNonblocking => {
                         driver.cch_tracker_starvation_and_receive_nonblocking()
+                    }
+                    Scenario::AmountlessMppPartialOnchain => {
+                        driver.amountless_mpp_partial_onchain()
                     }
                     Scenario::CrashBeforeAck | Scenario::TwoNodeFaults => {
                         let channel = driver.open_channel()?;

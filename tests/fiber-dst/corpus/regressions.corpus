@@ -63,3 +63,4 @@ fixture hardening-oversized-peer-close-script-inflates-fee 42 # CH-04: oversized
 fixture network-types-security-regressions 42 # NET-06, NET-07, TM-03: inbound eviction order & p2p_peers leak, Sybil unaccepted offer cap, and 2^64 fee rate rejection/saturation
 fixture cch-payment-source-isolation 42 # CCH-02: Fiber PaymentChanged(Failed) for same payment_hash must not cancel active SendBTC hold invoice
 fixture cch-tracker-starvation-and-receive-nonblocking 42 # CCH-03: 100 unpaid orders must not starve subsequent orders for 36h and ReceiveBTC must not block CchActor::handle
+fixture amountless-mpp-partial-onchain 42 # Amountless manual MPP invoice with partial shard on force-closed channel must stay Open until full total arrives

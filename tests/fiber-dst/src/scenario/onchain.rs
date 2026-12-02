@@ -1340,4 +1340,202 @@ impl Driver {
         ));
         Ok(())
     }
+
+    /// Regression for amountless (`amount: None`) manual (`AddInvoice`) MPP invoice with a partial
+    /// shard on a force-closed channel awaiting on-chain settlement:
+    /// `SettleTlcSetCommand` must NOT compare against `invoice.amount().unwrap_or(0)` and falsely
+    /// transition `Open -> Received` on a partial set; it must stay `Open` (rejecting
+    /// `SettleInvoice`) until the remaining shard arrives, after which it transitions to
+    /// `Received` and settles cleanly both off-chain and on-chain.
+    pub(super) fn amountless_mpp_partial_onchain(&mut self) -> Result<()> {
+        use fnn::fiber::channel::ChannelActorStateStore;
+        use fnn::fiber::config::MILLI_SECONDS_PER_EPOCH;
+        use fnn::fiber::payment::SendPaymentCommand;
+        use fnn::fiber::Privkey;
+        use fnn::invoice::PreimageStore;
+
+        use crate::host::{FrameKindFilter, FrameMatcher};
+
+        self.start_watchtowers([0, 1])?;
+        let cap = 600 * 100_000_000u128;
+        let ch1 = self.public_edge(0, 1, cap, 0)?.channel;
+        let ch2 = self.public_edge(0, 1, cap, 0)?.channel;
+
+        let preimage = Hash256::from([0xA7; 32]);
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let payment_secret = Hash256::from([0x7A; 32]);
+        let total_amount = 1_000 * 100_000_000u128;
+
+        let payee_key = Privkey::from([2u8; 32]);
+        let invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(None)
+            .payment_hash(payment_hash)
+            .payment_secret(payment_secret)
+            .allow_mpp(true)
+            .payee_pub_key(self.runtime.peers[1].into())
+            .build_with_sign(|msg| {
+                secp256k1::SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0)
+            })?;
+        ensure!(
+            invoice.amount().is_none(),
+            "regression requires an amountless invoice"
+        );
+        let invoice_str = invoice.to_string();
+        let mut add_reply = self.runtime.request(1, |reply| {
+            FiberActorCommand::AddInvoice(invoice, None, reply)
+        })?;
+        self.until("Node 1 registers amountless manual MPP invoice", |_| {
+            receive(&mut add_reply)?.transpose().map_err(Into::into)
+        })?;
+
+        // Hold back AddTlc on ch2 so only the partial shard on ch1 commits first.
+        let bh_ch2 = Fault::BlackholePeer {
+            from: 0,
+            to: 1,
+            matcher: FrameMatcher::channel(FrameKindFilter::AddTlc, ch2),
+        }
+        .inject(&mut self.runtime)?;
+
+        let sent = self.pay(
+            0,
+            SendPaymentCommand {
+                invoice: Some(invoice_str),
+                amount: Some(total_amount),
+                max_parts: Some(2),
+                ..Default::default()
+            },
+        )?;
+        ensure!(sent == payment_hash);
+
+        let shard1_amount = self.until("Node 1 commits partial MPP shard 1 on ch1", |s| {
+            let indexed = s
+                .runtime
+                .store(1)?
+                .get_payment_hold_tlcs(payment_hash)
+                .len()
+                == 1;
+            let tlc_amount = s.runtime.channel(1, &ch1).and_then(|st| {
+                if st.tlc_state.waiting_ack {
+                    return None;
+                }
+                st.tlc_state
+                    .received_tlcs
+                    .tlcs
+                    .iter()
+                    .find(|t| t.payment_hash == payment_hash)
+                    .map(|t| t.amount)
+            });
+            Ok(indexed.then_some(tlc_amount).flatten())
+        })?;
+        ensure!(
+            shard1_amount > 0 && shard1_amount < total_amount,
+            "expected partial shard on ch1, got {shard1_amount} vs total {total_amount}"
+        );
+        ensure!(
+            self.runtime.store(1)?.get_invoice_status(&payment_hash)
+                == Some(CkbInvoiceStatus::Open),
+            "invoice must remain Open while only partial shard 1 is committed"
+        );
+
+        // Force-close ch1 while only the partial shard has arrived.
+        let commitment = self.confirm_force_close(ch1, 0, 1)?;
+        self.until("Node 1 ch1 enters WAITING_ONCHAIN_SETTLEMENT", |s| {
+            Ok(s.runtime
+                .channel(1, &ch1)
+                .is_some_and(|st| st.is_closed() && st.is_waiting_onchain_settlement())
+                .then_some(()))
+        })?;
+
+        // Restart Node 1 so SettleHoldTlcSet re-evaluates the hold set with `self.tlcs.is_empty()`
+        // and the partial shard residing on force-closed ch1.
+        let crash1 = Fault::Crash(1).inject(&mut self.runtime)?;
+        for _ in 0..5 {
+            self.step()?;
+        }
+        crash1.heal(&mut self.runtime);
+        self.until("Node 1 restarts after ch1 force-close", |s| {
+            Ok(s.runtime.node_available(1).then_some(()))
+        })?;
+        self.trigger_channel_maintenance([1])?;
+        for _ in 0..30 {
+            self.step()?;
+        }
+
+        let status = self
+            .runtime
+            .store(1)?
+            .get_invoice_status(&payment_hash)
+            .context("missing amountless MPP invoice status")?;
+        ensure!(
+            status == CkbInvoiceStatus::Open,
+            "BUG REPRODUCED: amountless manual MPP invoice transitioned from Open to {status:?} with only partial shard ({shard1_amount} < {total_amount}) on force-closed channel {ch1}!"
+        );
+
+        let mut early_settle = self.runtime.request(1, |reply| {
+            FiberActorCommand::SettleInvoice(payment_hash, preimage, reply)
+        })?;
+        let early_res = self.until("Node 1 replies to premature SettleInvoice", |_| {
+            receive(&mut early_settle)
+        })?;
+        ensure!(
+            early_res.is_err(),
+            "BUG REPRODUCED: SettleInvoice succeeded on partial on-chain amountless MPP set!"
+        );
+        ensure!(
+            self.runtime.store(1)?.get_preimage(&payment_hash).is_none(),
+            "preimage must not be persisted after premature SettleInvoice rejection"
+        );
+
+        // Now heal ch2 so the remaining shard arrives, completes the MPP total, transitions
+        // the invoice to Received, and settles cleanly both off-chain (ch2) and on-chain (ch1).
+        bh_ch2.heal(&mut self.runtime);
+        let _ = Fault::Disconnect(0, 1).inject(&mut self.runtime)?;
+        self.until(
+            "Node 1 receives remaining shard on ch2 and marks invoice Received",
+            |s| {
+                let received = s.runtime.store(1)?.get_invoice_status(&payment_hash)
+                    == Some(CkbInvoiceStatus::Received);
+                let ch2_has_shard = s.runtime.channel(1, &ch2).is_some_and(|st| {
+                    !st.tlc_state.waiting_ack
+                        && st
+                            .tlc_state
+                            .received_tlcs
+                            .tlcs
+                            .iter()
+                            .any(|t| t.payment_hash == payment_hash)
+                });
+                Ok((received && ch2_has_shard).then_some(()))
+            },
+        )?;
+
+        let mut settle_reply = self.runtime.request(1, |reply| {
+            FiberActorCommand::SettleInvoice(payment_hash, preimage, reply)
+        })?;
+        self.until("Node 1 settles complete amountless MPP invoice", |_| {
+            receive(&mut settle_reply)?
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("settle complete amountless MPP invoice: {e:?}"))
+        })?;
+
+        self.advance_clock_by(MILLI_SECONDS_PER_EPOCH * 2);
+        let _spend = self.finish_onchain_close([0, 1], ch1, commitment)?;
+        self.until(
+            "amountless MPP invoice reaches Paid and payer payment succeeds",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([0, 1])?;
+                }
+                let paid = s.runtime.store(1)?.get_invoice_status(&payment_hash)
+                    == Some(CkbInvoiceStatus::Paid);
+                let payer_ok =
+                    s.runtime.payment_status(0, payment_hash) == Some(PaymentStatus::Success);
+                Ok((paid && payer_ok).then_some(()))
+            },
+        )?;
+
+        self.runtime.note(format_args!(
+            "amountless_mpp_partial_onchain passed shard1={shard1_amount} total={total_amount}"
+        ));
+        Ok(())
+    }
 }

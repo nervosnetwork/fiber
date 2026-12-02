@@ -874,6 +874,31 @@ impl<'a> Ledger<'a> {
                 let store = driver.runtime.store(node)?;
                 simulation::verify_payment_hash_index(&store)
                     .map_err(|error| anyhow::anyhow!("{name} payment-hash index: {error}"))?;
+                let all_channels = store.get_all_channel_states();
+                crate::oracle::audit_invoice_settlement_integrity(&store, &all_channels, name)?;
+            }
+        }
+        for (&hash, intent) in &self.payments {
+            if !driver.runtime.node_available(intent.recipient) {
+                continue;
+            }
+            let inv_status = driver
+                .runtime
+                .store(intent.recipient)?
+                .get_invoice_status(&hash);
+            if inv_status == Some(CkbInvoiceStatus::Paid) {
+                ensure!(
+                    intent.delivered == intent.amount,
+                    "payment atomicity violation for Paid invoice {hash}: delivered {} != required {}",
+                    intent.delivered,
+                    intent.amount
+                );
+            } else {
+                ensure!(
+                    intent.delivered == 0,
+                    "payment atomicity violation for non-Paid invoice {hash} ({inv_status:?}): partial payout delivered {} (expected 0)",
+                    intent.delivered
+                );
             }
         }
         Ok(succeeded)
@@ -969,10 +994,20 @@ impl<'a> Ledger<'a> {
                 ));
             }
         }
+        let delivered_intent = self
+            .payments
+            .get(&payment.hash)
+            .map(|intent| intent.delivered)
+            .unwrap_or(0);
         if success {
             ensure!(
                 amount == payment.order.amount,
                 "received {amount}, expected {}",
+                payment.order.amount
+            );
+            ensure!(
+                delivered_intent == payment.order.amount,
+                "durable payee settlements delivered {delivered_intent}, expected {}",
                 payment.order.amount
             );
             ensure!(
@@ -987,6 +1022,12 @@ impl<'a> Ledger<'a> {
             if must_succeed && payment.order.kind == Kind::Mpp {
                 ensure!(paths.len() == 2, "healthy MPP did not use both paths");
             }
+        } else {
+            ensure!(
+                amount == 0 && ids.is_empty() && delivered_intent == 0,
+                "failed/unpaid payment retained non-zero settled value: amount={amount} shards={} delivered={delivered_intent}",
+                ids.len()
+            );
         }
         for (key, tlc) in &self.tlcs {
             if tlc

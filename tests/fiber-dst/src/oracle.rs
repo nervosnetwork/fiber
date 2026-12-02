@@ -883,6 +883,49 @@ fn check_channel_liveness(
         state.is_closed() || !state.tlc_state.waiting_ack,
         "LivenessOracle: {scope_label} channel {channel_id} stuck waiting_ack"
     );
+    if !state.is_closed() {
+        ensure!(
+            state.session.pending_incoming.is_none(),
+            "LivenessOracle: {scope_label} open channel {channel_id} stuck with pending_incoming commitment"
+        );
+        ensure!(
+            state.session.pending_ack.is_none(),
+            "LivenessOracle: {scope_label} open channel {channel_id} stuck with pending_ack revocation"
+        );
+        ensure!(
+            state.pending_replay_updates.is_empty(),
+            "LivenessOracle: {scope_label} open channel {channel_id} stuck with {} pending_replay_updates",
+            state.pending_replay_updates.len()
+        );
+        ensure!(
+            state.retryable_tlc_operations.is_empty(),
+            "LivenessOracle: {scope_label} open channel {channel_id} stuck with {} retryable_tlc_operations",
+            state.retryable_tlc_operations.len()
+        );
+        let active_waiting_forwards = state
+            .waiting_forward_tlc_tasks
+            .keys()
+            .filter(|tlc_id| {
+                state
+                    .tlc_state
+                    .get(tlc_id)
+                    .is_some_and(|tlc| tlc.removed_reason.is_none())
+            })
+            .count();
+        ensure!(
+            active_waiting_forwards == 0,
+            "LivenessOracle: {scope_label} open channel {channel_id} stuck with {active_waiting_forwards} active waiting_forward_tlc_tasks"
+        );
+        ensure!(
+            state.session.closing.is_none(),
+            "LivenessOracle: {scope_label} open channel {channel_id} stuck with active closing session"
+        );
+        ensure!(
+            state.session.remove_effects.is_empty(),
+            "LivenessOracle: {scope_label} open channel {channel_id} stuck with {} unconsumed remove_effects",
+            state.session.remove_effects.len()
+        );
+    }
     ensure!(
         !state.is_waiting_onchain_settlement(),
         "LivenessOracle: {scope_label} channel {channel_id} stuck waiting_onchain_settlement"
@@ -1250,7 +1293,8 @@ impl ConsistencyOracle {
         payments: &[(Endpoint, Endpoint, Hash256)],
         closed_channels: &[(Endpoint, Endpoint, Hash256)],
     ) -> Result<()> {
-        // 1. PaymentStatus::Success <-> CkbInvoiceStatus::Paid bijection.
+        // 1. PaymentStatus::Success <-> CkbInvoiceStatus::Paid bijection and all-or-nothing
+        //    settled value invariant.
         for (payer, payee, payment_hash) in payments {
             let pay_status = endpoint_payment_status(harness, payer, *payment_hash)?;
             let inv_status = endpoint_invoice_status(harness, payee, *payment_hash)?;
@@ -1260,6 +1304,33 @@ impl ConsistencyOracle {
                 succeeded == paid,
                 "ConsistencyOracle: payment/invoice mismatch for {payment_hash}: payer={payer:?} ({pay_status:?}) vs payee={payee:?} ({inv_status:?})"
             );
+            let payer_store = endpoint_store(harness, payer)?;
+            if let Some(session) = payer_store.get_payment_session(*payment_hash) {
+                let attempts = payer_store.get_attempts(session.session_key());
+                let successful_attempts: Vec<_> =
+                    attempts.iter().filter(|a| a.is_success()).collect();
+                if succeeded {
+                    let payee_invoice = endpoint_store(harness, payee)?.get_invoice(payment_hash);
+                    let required_amount = payee_invoice
+                        .as_ref()
+                        .and_then(|inv| inv.amount())
+                        .unwrap_or(session.request.amount);
+                    let settled_amount: u128 = successful_attempts.iter().fold(0u128, |acc, a| {
+                        acc.saturating_add(a.route.receiver_amount())
+                    });
+                    ensure!(
+                        !successful_attempts.is_empty() && settled_amount >= required_amount,
+                        "ConsistencyOracle: paid payment {payment_hash} settled partial value (settled={settled_amount} < required={required_amount}, attempts={})",
+                        successful_attempts.len()
+                    );
+                } else {
+                    ensure!(
+                        successful_attempts.is_empty(),
+                        "ConsistencyOracle: non-succeeded payment {payment_hash} ({pay_status:?}) retained {} successful attempt(s) — full rollback violated",
+                        successful_attempts.len()
+                    );
+                }
+            }
             if succeeded
                 && (matches!(payer, Endpoint::Tenant(_)) || matches!(payee, Endpoint::Tenant(_)))
             {
@@ -1442,6 +1513,28 @@ fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
                 "ConsistencyOracle: {label} failed payment {} leaked preimage in persisted session",
                 session.payment_hash()
             );
+            let attempts = store.get_attempts(session.session_key());
+            ensure!(
+                !attempts.iter().any(|a| a.is_success()),
+                "ConsistencyOracle: {label} failed payment {} retained a successful attempt — rollback violated",
+                session.payment_hash()
+            );
+            for state in &all_channels {
+                let channel_id = state.get_id();
+                for tlc in &state.core.tlc_state.offered_tlcs.tlcs {
+                    if tlc.payment_hash != session.payment_hash() || tlc.attempt_id.is_none() {
+                        continue;
+                    }
+                    let fulfilled = tlc_is_fulfilled(store, &channel_id, tlc);
+                    ensure!(
+                        !fulfilled,
+                        "ConsistencyOracle: {label} failed payment {} has fulfilled offered TLC {} on channel {channel_id} (amount={}) — rollback violated",
+                        session.payment_hash(),
+                        tlc.id(),
+                        tlc.amount
+                    );
+                }
+            }
         }
         if session.status == PaymentStatus::Created {
             let attempts = store.get_attempts(session.session_key());
@@ -1461,12 +1554,125 @@ fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
     Ok(())
 }
 
-/// Assert two universal invoice-settlement invariants across every channel in `store`:
+fn tlc_is_fulfilled(
+    store: &fnn::store::Store,
+    channel_id: &Hash256,
+    tlc: &fnn::fiber_types::TlcInfo,
+) -> bool {
+    if matches!(
+        tlc.removed_reason,
+        Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFulfill(_))
+    ) {
+        return true;
+    }
+    ChannelActorStateStore::get_onchain_tlc_settlement(
+        store,
+        channel_id,
+        tlc.tlc_id,
+        &tlc.payment_hash,
+    )
+    .is_some_and(|receipt| {
+        receipt
+            .preimage
+            .is_some_and(|p| Hash256::from(tlc.hash_algorithm.hash(p)) == tlc.payment_hash)
+    })
+}
+
+fn is_tlc_eligible_for_invoice(
+    state: &ChannelActorState,
+    tlc: &fnn::fiber_types::TlcInfo,
+    invoice: &fnn::invoice::CkbInvoice,
+) -> bool {
+    tlc.applied_flags
+        .contains(fnn::fiber_types::AppliedFlags::ADD)
+        && state.funding_udt_type_script.as_ref() == invoice.udt_type_script()
+        && tlc.hash_algorithm == invoice.hash_algorithm().copied().unwrap_or_default()
+}
+
+fn is_tlc_failed_or_queued_fail(
+    state: &ChannelActorState,
+    tlc: &fnn::fiber_types::TlcInfo,
+) -> bool {
+    matches!(
+        tlc.removed_reason,
+        Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFail(_))
+    ) || state.retryable_tlc_operations.iter().any(|op| {
+        matches!(
+            op,
+            fnn::fiber_types::RetryableTlcOperation::RemoveTlc(
+                queued,
+                fnn::fiber_types::RemoveTlcReason::RemoveTlcFail(_)
+            ) if *queued == tlc.tlc_id
+        )
+    })
+}
+
+fn is_closed_awaiting_onchain_settlement(state: &ChannelActorState) -> bool {
+    match state.state {
+        ChannelState::Closed(flags) => flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT),
+        ChannelState::ShuttingDown(flags) => {
+            flags.contains(fnn::fiber_types::ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION)
+        }
+        _ => false,
+    }
+}
+
+fn is_tlc_claimable_for_received_invoice(
+    store: &fnn::store::Store,
+    state: &ChannelActorState,
+    tlc: &fnn::fiber_types::TlcInfo,
+    invoice: &fnn::invoice::CkbInvoice,
+    now: u64,
+) -> bool {
+    if tlc.forwarding_tlc.is_some()
+        || state.waiting_forward_tlc_tasks.contains_key(&tlc.tlc_id)
+        || is_tlc_failed_or_queued_fail(state, tlc)
+        || !is_tlc_eligible_for_invoice(state, tlc, invoice)
+    {
+        return false;
+    }
+    if !state.is_closed() {
+        return tlc.removed_reason.is_none() && tlc.expiry > now;
+    }
+    if !is_closed_awaiting_onchain_settlement(state) {
+        return false;
+    }
+    if !matches!(
+        tlc.status,
+        fnn::fiber_types::TlcStatus::Inbound(
+            fnn::fiber_types::InboundTlcStatus::Committed
+                | fnn::fiber_types::InboundTlcStatus::LocalRemoved
+        )
+    ) {
+        return false;
+    }
+    match ChannelActorStateStore::get_onchain_tlc_settlement(
+        store,
+        &state.get_id(),
+        tlc.tlc_id,
+        &tlc.payment_hash,
+    ) {
+        Some(receipt) => receipt
+            .preimage
+            .is_some_and(|p| Hash256::from(tlc.hash_algorithm.hash(p)) == tlc.payment_hash),
+        None => tlc.expiry > now,
+    }
+}
+
+/// Assert universal invoice-settlement and payment-atomicity invariants across every channel in `store`:
 /// 1. (CH-01) No fulfilled received TLC (`RemoveTlcFulfill`) for an invoice in `store` may have
 ///    a mismatched `funding_udt_type_script`, mismatched `hash_algorithm`, or missing
 ///    `AppliedFlags::ADD`.
 /// 2. (DIFF-01) No `Received` manual hold invoice (without a revealed preimage) may retain a
 ///    `payment_hold_tlc` row on a non-closed channel whose `tlc.expiry` has already passed.
+/// 3. (MPP / Amountless Atomicity) For any invoice in `Received` (no preimage yet) or `Paid`:
+///    - If `invoice.allow_mpp()`, required total uses `invoice.amount().unwrap_or(declared_total_amount)`
+///      (never `0` for amountless invoices), and `total_amount` must be consistent across all
+///      claimable/fulfilled TLCs (both live channels and force-closed channels awaiting on-chain
+///      settlement).
+///    - A partial MPP set (`sum < required_total`) must NEVER sit in `Received` or `Paid`.
+/// 4. (Rollback) No `Expired` or `Cancelled` invoice may have any fulfilled received TLC (off-chain
+///    or on-chain).
 pub(crate) fn audit_invoice_settlement_integrity(
     store: &fnn::store::Store,
     all_channels: &[fnn::fiber::channel::ChannelActorState],
@@ -1544,6 +1750,136 @@ pub(crate) fn audit_invoice_settlement_integrity(
                     );
                 }
             }
+        }
+    }
+
+    // Check whether all channels still retain every received TLC ever created (no pruning yet),
+    // which gives exact visibility into the complete fulfilled TLC set for `Paid` invoices.
+    let no_channel_pruned_received_tlcs = all_channels.iter().all(|ch| {
+        (ch.core.tlc_state.received_tlcs.tlcs.len() as u64)
+            >= ch.core.tlc_state.received_tlcs.next_tlc_id
+    });
+
+    for (payment_hash, status) in simulation::all_invoice_statuses(store) {
+        let Some(invoice) = store.get_invoice(&payment_hash) else {
+            continue;
+        };
+        match status {
+            CkbInvoiceStatus::Received if store.get_preimage(&payment_hash).is_none() => {
+                let mut claimable: Vec<&fnn::fiber_types::TlcInfo> = Vec::new();
+                for state in all_channels {
+                    for tlc in &state.core.tlc_state.received_tlcs.tlcs {
+                        if tlc.payment_hash == payment_hash
+                            && is_tlc_claimable_for_received_invoice(
+                                store, state, tlc, &invoice, now,
+                            )
+                        {
+                            claimable.push(tlc);
+                        }
+                    }
+                }
+                ensure!(
+                    !claimable.is_empty(),
+                    "ConsistencyOracle: {label} Received invoice {payment_hash} (no preimage) has zero claimable TLCs across live and awaiting-settlement channels"
+                );
+                if invoice.allow_mpp() {
+                    ensure!(
+                        claimable
+                            .windows(2)
+                            .all(|w| w[0].total_amount == w[1].total_amount),
+                        "ConsistencyOracle: {label} Received MPP invoice {payment_hash} has inconsistent total_amount across claimable TLCs: {:?}",
+                        claimable.iter().map(|t| (t.id(), t.amount, t.total_amount)).collect::<Vec<_>>()
+                    );
+                    let declared_total_amount =
+                        claimable[0].total_amount.unwrap_or(claimable[0].amount);
+                    let required_total = invoice.amount().unwrap_or(declared_total_amount);
+                    ensure!(
+                        declared_total_amount >= invoice.amount().unwrap_or(0),
+                        "ConsistencyOracle: {label} Received MPP invoice {payment_hash} declared_total_amount={declared_total_amount} < invoice.amount={:?}",
+                        invoice.amount()
+                    );
+                    let claimable_sum = claimable
+                        .iter()
+                        .fold(0u128, |acc, tlc| acc.saturating_add(tlc.amount));
+                    ensure!(
+                        claimable_sum >= required_total,
+                        "ConsistencyOracle: {label} Received MPP invoice {payment_hash} holds partial claimable set (sum={claimable_sum} < required={required_total}, invoice_amount={:?}, declared_total={declared_total_amount}, parts={})",
+                        invoice.amount(),
+                        claimable.len()
+                    );
+                } else {
+                    let required_total = invoice.amount().unwrap_or(0);
+                    ensure!(
+                        claimable.iter().any(|tlc| tlc.amount >= required_total),
+                        "ConsistencyOracle: {label} Received non-MPP invoice {payment_hash} has no claimable TLC meeting required_total={required_total}"
+                    );
+                }
+            }
+            CkbInvoiceStatus::Paid => {
+                let mut fulfilled: Vec<&fnn::fiber_types::TlcInfo> = Vec::new();
+                for state in all_channels {
+                    let channel_id = state.get_id();
+                    for tlc in &state.core.tlc_state.received_tlcs.tlcs {
+                        if tlc.payment_hash == payment_hash
+                            && tlc.forwarding_tlc.is_none()
+                            && !state.waiting_forward_tlc_tasks.contains_key(&tlc.tlc_id)
+                            && tlc_is_fulfilled(store, &channel_id, tlc)
+                        {
+                            fulfilled.push(tlc);
+                        }
+                    }
+                }
+                if invoice.allow_mpp() && fulfilled.len() > 1 {
+                    ensure!(
+                        fulfilled
+                            .windows(2)
+                            .all(|w| w[0].total_amount == w[1].total_amount),
+                        "ConsistencyOracle: {label} Paid MPP invoice {payment_hash} has inconsistent total_amount across fulfilled TLCs: {:?}",
+                        fulfilled.iter().map(|t| (t.id(), t.amount, t.total_amount)).collect::<Vec<_>>()
+                    );
+                }
+                if no_channel_pruned_received_tlcs && !fulfilled.is_empty() {
+                    let fulfilled_sum = fulfilled
+                        .iter()
+                        .fold(0u128, |acc, tlc| acc.saturating_add(tlc.amount));
+                    if invoice.allow_mpp() {
+                        let declared_total_amount =
+                            fulfilled[0].total_amount.unwrap_or(fulfilled[0].amount);
+                        let required_total = invoice.amount().unwrap_or(declared_total_amount);
+                        ensure!(
+                            fulfilled_sum >= required_total,
+                            "ConsistencyOracle: {label} Paid MPP invoice {payment_hash} settled partial TLC set (sum={fulfilled_sum} < required={required_total}, invoice_amount={:?}, declared_total={declared_total_amount}, parts={})",
+                            invoice.amount(),
+                            fulfilled.len()
+                        );
+                    } else {
+                        let required_total = invoice.amount().unwrap_or(0);
+                        ensure!(
+                            fulfilled_sum >= required_total,
+                            "ConsistencyOracle: {label} Paid non-MPP invoice {payment_hash} settled partial TLC set (sum={fulfilled_sum} < required={required_total})"
+                        );
+                    }
+                }
+            }
+            CkbInvoiceStatus::Expired | CkbInvoiceStatus::Cancelled => {
+                for state in all_channels {
+                    let channel_id = state.get_id();
+                    for tlc in &state.core.tlc_state.received_tlcs.tlcs {
+                        if tlc.payment_hash == payment_hash
+                            && tlc.forwarding_tlc.is_none()
+                            && !state.waiting_forward_tlc_tasks.contains_key(&tlc.tlc_id)
+                            && tlc_is_fulfilled(store, &channel_id, tlc)
+                        {
+                            bail!(
+                                "ConsistencyOracle: {label} {status:?} invoice {payment_hash} has fulfilled received TLC {} on channel {channel_id} (amount={}) — rollback violated",
+                                tlc.id(),
+                                tlc.amount
+                            );
+                        }
+                    }
+                }
+            }
+            CkbInvoiceStatus::Open | CkbInvoiceStatus::Received => {}
         }
     }
 
