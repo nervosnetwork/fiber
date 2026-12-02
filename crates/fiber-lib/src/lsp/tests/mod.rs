@@ -3720,10 +3720,11 @@ async fn transient_payment_outcome_retries_delivery_before_deadline() {
             ))
             .unwrap();
         // The query is ordered after the notification in the service mailbox.
-        let after = ractor::call!(service, |reply| LspServiceMessage::GetPaymentDelivery(
+        let after = ractor::call!(service, |reply| LspServiceMessage::GetPaymentDelivery {
             payment_hash,
-            reply
-        ))
+            tenant_id: None,
+            reply,
+        })
         .unwrap()
         .unwrap()
         .unwrap();
@@ -6577,5 +6578,291 @@ async fn non_hosted_trampoline_delivery_port_bypasses_stalled_lsp_past_timeout()
 
     release.notify_one();
     ensure_task.await.unwrap();
+    service.stop_and_wait(None, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn lsp_get_payment_delivery_rpc_disambiguates_shared_payment_hash_by_tenant_id() {
+    use crate::rpc::lsp::{LspPaymentHashParams, LspRpcServer, LspRpcServerImpl};
+
+    struct PerTenantKeyFactory {
+        next_seed: std::sync::atomic::AtomicU8,
+    }
+
+    #[async_trait]
+    impl TenantRuntimeFactory for PerTenantKeyFactory {
+        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
+            let seed = self.next_seed.fetch_add(1, Ordering::SeqCst);
+            Ok(HostedTenantRecord {
+                tenant_id: tenant_id.clone(),
+                root_signer_pubkey: None,
+                tenant_pubkey: Privkey::from(&[seed; 32]).pubkey(),
+                created_at: 42,
+                token_epoch: 0,
+            })
+        }
+
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
+            let (actor, _) = Actor::spawn(None, NoopNetworkActor, ())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(HostedTenantRuntime::network_backed(
+                record.tenant_pubkey,
+                actor,
+            ))
+        }
+    }
+
+    let root = tempdir().expect("temporary directory");
+    let config = lsp_config(root.path().join("lsp"));
+    let store = open_lsp_store(&config);
+    let lsp_key = Privkey::from(&[9; 32]);
+    let service = start_test_lsp_service(
+        store.clone(),
+        config,
+        Arc::new(PerTenantKeyFactory {
+            next_seed: std::sync::atomic::AtomicU8::new(11),
+        }),
+        lsp_key.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+
+    let tenant_a_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer_n(1)).await;
+    let tenant_b_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer_n(2)).await;
+
+    let registry = TenantRegistry::new(store.clone());
+    let tenant_a = registry.get(&tenant_a_id).unwrap().unwrap();
+    let tenant_b = registry.get(&tenant_b_id).unwrap().unwrap();
+    let key_a = Privkey::from(&[11; 32]);
+    let key_b = Privkey::from(&[12; 32]);
+    assert_eq!(tenant_a.tenant_pubkey, key_a.pubkey());
+    assert_eq!(tenant_b.tenant_pubkey, key_b.pubkey());
+
+    registry
+        .bind_channel(&tenant_a_id, Hash256::from([0xA1; 32]), None)
+        .unwrap();
+    registry
+        .bind_channel(&tenant_b_id, Hash256::from([0xB1; 32]), None)
+        .unwrap();
+
+    let shared_hash = Hash256::from([0x55; 32]);
+    register_test_invoice(&service, tenant_a_id.clone(), &key_a, shared_hash).await;
+    register_test_invoice(&service, tenant_b_id.clone(), &key_b, shared_hash).await;
+
+    let now = crate::now_timestamp_as_millis_u64();
+    let mut req_a = hosted_forwarding_request(&tenant_a, shared_hash, now);
+    req_a.previous_tlc.prev_channel_id = Hash256::from([0xAA; 32]);
+    req_a.previous_tlc.prev_tlc_id = 1;
+    let mut req_b = hosted_forwarding_request(&tenant_b, shared_hash, now);
+    req_b.previous_tlc.prev_channel_id = Hash256::from([0xBB; 32]);
+    req_b.previous_tlc.prev_tlc_id = 2;
+
+    assert_eq!(
+        ractor::call!(service, |reply| {
+            LspServiceMessage::AcceptTrampolineDelivery(req_a, reply)
+        })
+        .unwrap()
+        .unwrap(),
+        DeliveryDecision::Buffered
+    );
+    assert_eq!(
+        ractor::call!(service, |reply| {
+            LspServiceMessage::AcceptTrampolineDelivery(req_b, reply)
+        })
+        .unwrap()
+        .unwrap(),
+        DeliveryDecision::Buffered
+    );
+
+    let rpc = LspRpcServerImpl::new(service.clone());
+
+    let delivery_a = rpc
+        .lsp_get_payment_delivery(LspPaymentHashParams {
+            payment_hash: shared_hash.into(),
+            tenant_id: Some(tenant_a_id.to_string()),
+        })
+        .await
+        .expect("tenant A lookup must succeed");
+    assert_eq!(delivery_a.tenant_id, tenant_a_id.as_str());
+    assert_eq!(delivery_a.incoming_tlc_id, 1);
+
+    let delivery_b = rpc
+        .lsp_get_payment_delivery(LspPaymentHashParams {
+            payment_hash: shared_hash.into(),
+            tenant_id: Some(tenant_b_id.to_string()),
+        })
+        .await
+        .expect("tenant B lookup must succeed");
+    assert_eq!(delivery_b.tenant_id, tenant_b_id.as_str());
+    assert_eq!(delivery_b.incoming_tlc_id, 2);
+
+    // Omitting tenant_id remains backward-compatible at the JSON schema level and returns the
+    // ambiguity error when multiple active tenants share the payment hash.
+    let legacy_params: LspPaymentHashParams = serde_json::from_value(serde_json::json!({
+        "payment_hash": fiber_json_types::Hash256::from(shared_hash),
+    }))
+    .expect("omitting tenant_id must deserialize");
+    assert!(legacy_params.tenant_id.is_none());
+    let ambiguous_err = rpc
+        .lsp_get_payment_delivery(legacy_params)
+        .await
+        .expect_err("unscoped lookup with two active tenants must return ambiguity error");
+    assert!(
+        ambiguous_err
+            .message()
+            .contains("multiple active hosted payment deliveries found"),
+        "unexpected error: {ambiguous_err:?}"
+    );
+
+    let missing_err = rpc
+        .lsp_get_payment_delivery(LspPaymentHashParams {
+            payment_hash: shared_hash.into(),
+            tenant_id: Some("unknown-tenant".to_string()),
+        })
+        .await
+        .expect_err("unknown tenant lookup must return not found");
+    assert!(
+        missing_err
+            .message()
+            .contains("hosted payment delivery not found"),
+        "unexpected error: {missing_err:?}"
+    );
+
+    service.stop_and_wait(None, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn lsp_ensure_tenant_clears_evicted_ready_channel_when_replacement_start_fails() {
+    use crate::lsp::TenantRuntimeStatus;
+
+    struct FailSecondStartFactory {
+        next_seed: std::sync::atomic::AtomicU8,
+        fail_tenant: std::sync::Mutex<Option<TenantId>>,
+    }
+
+    #[async_trait]
+    impl TenantRuntimeFactory for FailSecondStartFactory {
+        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
+            let seed = self.next_seed.fetch_add(1, Ordering::SeqCst);
+            Ok(HostedTenantRecord {
+                tenant_id: tenant_id.clone(),
+                root_signer_pubkey: None,
+                tenant_pubkey: Privkey::from(&[seed; 32]).pubkey(),
+                created_at: 42,
+                token_epoch: 0,
+            })
+        }
+
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
+            if self
+                .fail_tenant
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|id| id == &record.tenant_id)
+            {
+                return Err(format!(
+                    "simulated start failure for tenant {}",
+                    record.tenant_id
+                ));
+            }
+            let (actor, _) = Actor::spawn(None, NoopNetworkActor, ())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(HostedTenantRuntime::network_backed(
+                record.tenant_pubkey,
+                actor,
+            ))
+        }
+    }
+
+    let root = tempdir().expect("temporary directory");
+    let mut config = lsp_config(root.path().join("lsp"));
+    config.max_active_tenants = 1;
+    let store = open_lsp_store(&config);
+    let lsp_key = Privkey::from(&[9; 32]);
+    let factory = Arc::new(FailSecondStartFactory {
+        next_seed: std::sync::atomic::AtomicU8::new(21),
+        fail_tenant: std::sync::Mutex::new(None),
+    });
+    let service = start_test_lsp_service(
+        store.clone(),
+        config,
+        factory.clone(),
+        lsp_key.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+
+    let tenant_a_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer_n(1)).await;
+    let tenant_b_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer_n(2)).await;
+    *factory.fail_tenant.lock().unwrap() = Some(tenant_b_id.clone());
+
+    let registry = TenantRegistry::new(store.clone());
+    let tenant_a = registry.get(&tenant_a_id).unwrap().unwrap();
+    let channel_a = Hash256::from([0xC1; 32]);
+    registry
+        .bind_channel(&tenant_a_id, channel_a, None)
+        .unwrap();
+
+    // Activate Tenant A and mark its channel online.
+    ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_a_id.clone(), reply)
+    })
+    .unwrap()
+    .unwrap();
+    service
+        .send_message(LspServiceMessage::TenantChannelOnline(
+            tenant_a.tenant_pubkey,
+            channel_a,
+        ))
+        .unwrap();
+
+    let statuses_before = ractor::call!(service, LspServiceMessage::ListTenants)
+        .unwrap()
+        .unwrap();
+    let status_a_before = statuses_before
+        .iter()
+        .find(|s| s.record.tenant_id == tenant_a_id)
+        .unwrap();
+    assert_eq!(status_a_before.runtime_status, TenantRuntimeStatus::Active);
+    assert!(status_a_before
+        .channels
+        .iter()
+        .any(|c| c.channel.channel_id == channel_a && c.online));
+
+    // Activating Tenant B evicts idle Tenant A, then fails to start Tenant B.
+    let err = ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_b_id.clone(), reply)
+    })
+    .unwrap()
+    .expect_err("Tenant B start must fail");
+    assert!(
+        err.contains("simulated start failure"),
+        "unexpected error: {err}"
+    );
+
+    // Tenant A must now be Cold with its channel reported offline.
+    let statuses_after = ractor::call!(service, LspServiceMessage::ListTenants)
+        .unwrap()
+        .unwrap();
+    let status_a_after = statuses_after
+        .iter()
+        .find(|s| s.record.tenant_id == tenant_a_id)
+        .unwrap();
+    assert_eq!(status_a_after.runtime_status, TenantRuntimeStatus::Cold);
+    assert!(
+        status_a_after.channels.iter().all(|c| !c.online),
+        "evicted Tenant A channel must be reported offline after replacement start failure: {:?}",
+        status_a_after.channels
+    );
+
     service.stop_and_wait(None, None).await.unwrap();
 }

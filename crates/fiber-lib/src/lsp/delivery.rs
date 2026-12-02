@@ -402,6 +402,8 @@ impl<S: LspPaymentDeliveryStore> LspPaymentDeliveryManager<S> {
             .list_lsp_payment_deliveries_by_payment_hash(payment_hash)
     }
 
+    /// Lists all persisted hosted payment deliveries scoped to `tenant_pubkey`
+    /// (the hosted tenant's protocol/invoice public key) and `payment_hash`.
     pub fn list_by_tenant_and_payment_hash(
         &self,
         tenant_pubkey: &Pubkey,
@@ -411,6 +413,12 @@ impl<S: LspPaymentDeliveryStore> LspPaymentDeliveryManager<S> {
             .list_lsp_payment_deliveries_by_tenant_and_payment_hash(tenant_pubkey, payment_hash)
     }
 
+    /// Returns the sole non-final (active) hosted payment delivery for the tenant
+    /// identified by `tenant_pubkey` (its protocol/invoice public key) and
+    /// `payment_hash`, or `Ok(None)` when no active delivery exists.
+    ///
+    /// Returns an error (`multiple active hosted payment deliveries found`) if
+    /// more than one non-final delivery exists for `(tenant_pubkey, payment_hash)`.
     pub fn get_active_by_tenant_and_payment_hash(
         &self,
         tenant_pubkey: &Pubkey,
@@ -429,6 +437,17 @@ impl<S: LspPaymentDeliveryStore> LspPaymentDeliveryManager<S> {
         Ok(delivery)
     }
 
+    /// Returns the representative hosted payment delivery for the tenant identified
+    /// by `tenant_pubkey` (its protocol/invoice public key) and `payment_hash`.
+    ///
+    /// Selects the active (non-final) delivery when present. If no active delivery
+    /// exists, selects the final delivery with the highest
+    /// `(updated_at, created_at, status == Succeeded, attempt_count, incoming_channel_id, incoming_tlc_id)`
+    /// key (most recently updated, breaking ties by creation time, succeeded status,
+    /// attempt count, and upstream TLC key).
+    ///
+    /// Returns an error (`multiple active hosted payment deliveries found`) if
+    /// more than one non-final delivery exists for `(tenant_pubkey, payment_hash)`.
     pub fn get_by_tenant_and_payment_hash(
         &self,
         tenant_pubkey: &Pubkey,

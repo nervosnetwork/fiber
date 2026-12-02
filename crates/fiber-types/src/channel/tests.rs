@@ -1,9 +1,10 @@
+use ckb_types::packed::OutPoint;
+
 use crate::channel::{
     ChannelTlcInfo, ChannelUpdateChannelFlags, ChannelUpdateInfo, ChannelUpdateMessageFlags,
 };
 use crate::primitives::Hash256;
 use crate::protocol::ChannelUpdate;
-use ckb_types::packed::OutPoint;
 
 fn sample_channel_update(timestamp: u64, fee_rate: u128) -> ChannelUpdate {
     ChannelUpdate {

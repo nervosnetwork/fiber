@@ -138,10 +138,11 @@ pub enum LspServiceMessage {
         tenant_id: TenantId,
         payment_hash: Hash256,
     },
-    GetPaymentDelivery(
-        Hash256,
-        RpcReplyPort<Result<Option<LspPaymentDelivery>, String>>,
-    ),
+    GetPaymentDelivery {
+        payment_hash: Hash256,
+        tenant_id: Option<TenantId>,
+        reply: RpcReplyPort<Result<Option<LspPaymentDelivery>, String>>,
+    },
     AcceptTrampolineDelivery(
         TrampolineForwardingRequest,
         RpcReplyPort<Result<DeliveryDecision, String>>,
@@ -256,7 +257,7 @@ impl LspServiceState {
         record: &crate::lsp::HostedTenantRecord,
     ) -> Result<(), String> {
         let delivery_manager = &self.delivery_manager;
-        let evicted = self
+        let outcome = self
             .supervisor
             .ensure_evicting_idle(record, |tenant_id| {
                 matches!(
@@ -264,13 +265,13 @@ impl LspServiceState {
                     Ok(false)
                 )
             })
-            .await?;
-        for evicted_id in evicted {
+            .await;
+        for evicted_id in outcome.evicted {
             self.ready_tenants.remove(&evicted_id);
             #[cfg(feature = "watchtower")]
             self.refresh_tenant_pending_unwatched_by_id(&evicted_id);
         }
-        Ok(())
+        outcome.result
     }
 
     fn tenant_status(&self, record: crate::lsp::HostedTenantRecord) -> HostedTenantStatus {
@@ -1071,8 +1072,22 @@ impl Actor for LspService {
                     }
                 }
             }
-            LspServiceMessage::GetPaymentDelivery(payment_hash, reply) => {
-                let _ = reply.send(state.delivery_manager.get_by_payment_hash(&payment_hash));
+            LspServiceMessage::GetPaymentDelivery {
+                payment_hash,
+                tenant_id,
+                reply,
+            } => {
+                let result = match tenant_id {
+                    Some(tenant_id) => match state.registry.get(&tenant_id) {
+                        Ok(Some(tenant)) => state
+                            .delivery_manager
+                            .get_by_tenant_and_payment_hash(&tenant.tenant_pubkey, &payment_hash),
+                        Ok(None) => Ok(None),
+                        Err(error) => Err(error),
+                    },
+                    None => state.delivery_manager.get_by_payment_hash(&payment_hash),
+                };
+                let _ = reply.send(result);
             }
             LspServiceMessage::AcceptTrampolineDelivery(request, reply) => {
                 if reply.is_closed() {

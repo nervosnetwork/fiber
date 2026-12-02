@@ -53,7 +53,8 @@ pub use port::LspDeliveryPort;
 pub use registry::{TenantRegistry, TenantRegistryStore};
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime::{
-    FiberTenantRuntimeFactory, HostedTenantRuntime, TenantRuntimeFactory, TenantSupervisor,
+    EnsureTenantOutcome, FiberTenantRuntimeFactory, HostedTenantRuntime, TenantRuntimeFactory,
+    TenantSupervisor,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use service::{

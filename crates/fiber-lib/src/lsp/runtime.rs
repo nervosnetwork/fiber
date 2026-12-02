@@ -331,6 +331,14 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
     }
 }
 
+/// Outcome of ensuring a tenant runtime is active, preserving any evicted
+/// tenant IDs even when starting the requested tenant fails.
+#[derive(Debug)]
+pub struct EnsureTenantOutcome {
+    pub evicted: Vec<TenantId>,
+    pub result: Result<(), String>,
+}
+
 struct ManagedTenantRuntime {
     runtime: HostedTenantRuntime,
     last_active_seq: u64,
@@ -364,19 +372,19 @@ impl TenantSupervisor {
     }
 
     pub async fn ensure(&mut self, record: &HostedTenantRecord) -> Result<(), String> {
-        self.ensure_evicting_idle(record, |_| true)
-            .await
-            .map(|_| ())
+        self.ensure_evicting_idle(record, |_| true).await.result
     }
 
     /// Ensures `record` has an active runtime, bumping its LRU recency sequence.
     /// When `max_active_tenants` is reached, automatically evicts least-recently-used
-    /// idle runtimes permitted by `can_evict` and returns the evicted tenant IDs.
+    /// idle runtimes permitted by `can_evict` and returns all evicted tenant IDs
+    /// alongside the activation result so callers can clean up evicted state even if
+    /// starting `record` fails.
     pub async fn ensure_evicting_idle<F>(
         &mut self,
         record: &HostedTenantRecord,
         mut can_evict: F,
-    ) -> Result<Vec<TenantId>, String>
+    ) -> EnsureTenantOutcome
     where
         F: FnMut(&TenantId) -> bool,
     {
@@ -389,14 +397,20 @@ impl TenantSupervisor {
             if let Some(entry) = self.runtimes.get_mut(&record.tenant_id) {
                 entry.last_active_seq = seq;
             }
-            return Ok(Vec::new());
+            return EnsureTenantOutcome {
+                evicted: Vec::new(),
+                result: Ok(()),
+            };
         }
         let mut evicted = self.remove_stopped_runtimes();
         if self.max_active_tenants == 0 {
-            return Err(format!(
-                "active tenant limit {} reached",
-                self.max_active_tenants
-            ));
+            return EnsureTenantOutcome {
+                evicted,
+                result: Err(format!(
+                    "active tenant limit {} reached",
+                    self.max_active_tenants
+                )),
+            };
         }
         if self.runtimes.len() >= self.max_active_tenants {
             let mut candidates: Vec<(u64, TenantId)> = self
@@ -426,12 +440,23 @@ impl TenantSupervisor {
             }
         }
         if self.runtimes.len() >= self.max_active_tenants {
-            return Err(format!(
-                "active tenant limit {} reached",
-                self.max_active_tenants
-            ));
+            return EnsureTenantOutcome {
+                evicted,
+                result: Err(format!(
+                    "active tenant limit {} reached",
+                    self.max_active_tenants
+                )),
+            };
         }
-        let runtime = self.factory.start(record).await?;
+        let runtime = match self.factory.start(record).await {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                return EnsureTenantOutcome {
+                    evicted,
+                    result: Err(error),
+                };
+            }
+        };
         let seq = self.next_activity_seq();
         self.runtimes.insert(
             record.tenant_id.clone(),
@@ -440,7 +465,10 @@ impl TenantSupervisor {
                 last_active_seq: seq,
             },
         );
-        Ok(evicted)
+        EnsureTenantOutcome {
+            evicted,
+            result: Ok(()),
+        }
     }
 
     pub async fn evict(&mut self, tenant_id: &TenantId) -> Result<bool, String> {
