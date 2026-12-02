@@ -3047,4 +3047,940 @@ impl Driver {
             .note("network_types_security_regressions (NET-06, NET-07, TM-03) passed");
         Ok(())
     }
+
+    /// Deterministic DST regression for PR #1798 Issue #6 ("Drop stale gossip without penalizing
+    /// the relaying peer"):
+    /// - Honest passive broadcast of a legitimately signed `ChannelAnnouncement` whose valid
+    ///   `FundingLock` output is already spent must be dropped without saving to store AND without
+    ///   banning/disconnecting the honest relaying peer.
+    /// - Honest active sync batch containing `[stale_spent_ca, live_ca]` must drop the stale
+    ///   announcement without banning/disconnecting the syncing peer AND must still save the
+    ///   subsequent live `ChannelAnnouncement` in the same batch (no sync stall/abort).
+    /// - Control: forged spent-cell `ChannelAnnouncement`s (non-`FundingLock` script or mismatched
+    ///   capacity) must still be rejected AND ban/disconnect the malicious sender.
+    pub(super) fn gossip_stale_spent_announcement(&mut self) -> Result<()> {
+        use ckb_types::core::{ScriptHashType, TransactionBuilder};
+        use ckb_types::packed::{Bytes, CellInput, CellOutput, OutPoint, Script};
+        use ckb_types::prelude::*;
+        use fnn::ckb::contracts::{get_script_by_contract, Contract};
+        use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+        use fnn::fiber::gossip::GossipMessageStore;
+        use fnn::fiber::network::{
+            NetworkActorMessage, PeerDisconnectReason, PublicNetworkCommand,
+        };
+        use fnn::fiber::types::{
+            BroadcastMessage, BroadcastMessagesFilterResult, ChannelAnnouncement,
+            GetBroadcastMessagesResult,
+        };
+        use fnn::fiber::{Pubkey, SchnorrSignature};
+        use fnn::simulation::{
+            GossipConfig, GossipMessage, GossipPolicyConfig, GossipService,
+            SimulatedGossipTransport, TentacleSessionId,
+        };
+        use fnn::store::open_store_with_migration;
+        use ractor::{Actor, ActorProcessingErr, ActorRef};
+        use std::sync::{Arc, Mutex, RwLock};
+        use std::time::Duration;
+
+        struct NoopSupervisor;
+        #[async_trait::async_trait]
+        impl Actor for NoopSupervisor {
+            type Msg = ();
+            type State = ();
+            type Arguments = ();
+            async fn pre_start(
+                &self,
+                _myself: ActorRef<Self::Msg>,
+                _args: Self::Arguments,
+            ) -> std::result::Result<Self::State, ActorProcessingErr> {
+                Ok(())
+            }
+        }
+
+        struct RecordingGossipTransport {
+            sent: Arc<Mutex<Vec<(TentacleSessionId, GossipMessage)>>>,
+        }
+        impl SimulatedGossipTransport for RecordingGossipTransport {
+            fn send_gossip(
+                &self,
+                session_id: TentacleSessionId,
+                message: GossipMessage,
+            ) -> fnn::Result<()> {
+                self.sent.lock().unwrap().push((session_id, message));
+                Ok(())
+            }
+        }
+
+        struct DisconnectCollector {
+            disconnects: Arc<Mutex<Vec<(Pubkey, PeerDisconnectReason)>>>,
+        }
+        #[async_trait::async_trait]
+        impl Actor for DisconnectCollector {
+            type Msg = NetworkActorMessage;
+            type State = ();
+            type Arguments = ();
+            async fn pre_start(
+                &self,
+                _myself: ActorRef<Self::Msg>,
+                _args: Self::Arguments,
+            ) -> std::result::Result<Self::State, ActorProcessingErr> {
+                Ok(())
+            }
+            async fn handle(
+                &self,
+                _myself: ActorRef<Self::Msg>,
+                message: Self::Msg,
+                _state: &mut Self::State,
+            ) -> std::result::Result<(), ActorProcessingErr> {
+                if let NetworkActorMessage::PublicCommand(PublicNetworkCommand::DisconnectPeer(
+                    peer,
+                    reason,
+                    reply,
+                )) = message
+                {
+                    self.disconnects.lock().unwrap().push((peer, reason));
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()?;
+        let tick_rt = |rt: &tokio::runtime::Runtime, dur: Duration| {
+            rt.block_on(async {
+                tokio::task::yield_now().await;
+                tokio::time::sleep(dur).await;
+                tokio::task::yield_now().await;
+            });
+        };
+
+        let gossip_dir = self.runtime.storage_root.join("gossip-stale-spent");
+        std::fs::create_dir_all(&gossip_dir).context("create gossip-stale-spent dir")?;
+        let _disk =
+            crate::sqlite_vfs::SimulatedDisk::new(&gossip_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let store =
+            open_store_with_migration(&gossip_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|e| anyhow::anyhow!("open_store_with_migration failed: {e}"))?;
+        let mock_chain_state = Arc::new(RwLock::new(MockChainState::new()));
+        let chain_client = MockCkbChainClient::new(mock_chain_state.clone());
+        let disconnects = Arc::new(Mutex::new(Vec::new()));
+        let sent_messages = Arc::new(Mutex::new(Vec::new()));
+
+        let victim_pk = Privkey::from([0x11; 32]).pubkey();
+        let honest_active_pk = Privkey::from([0x21; 32]).pubkey();
+        let honest_passive_pk = Privkey::from([0x22; 32]).pubkey();
+        let forged_lock_attacker_pk = Privkey::from([0x23; 32]).pubkey();
+        let forged_cap_attacker_pk = Privkey::from([0x24; 32]).pubkey();
+
+        let (_sup, _sup_h, _probe, _probe_h, _chain_actor, _chain_h, _svc, handle) =
+            rt.block_on(async {
+                let (sup, sup_h) = Actor::spawn(None, NoopSupervisor, ()).await?;
+                let (probe, probe_h) = Actor::spawn(
+                    None,
+                    DisconnectCollector {
+                        disconnects: disconnects.clone(),
+                    },
+                    (),
+                )
+                .await?;
+                let (chain_actor, chain_h) = Actor::spawn(
+                    None,
+                    MockChainActor::new(),
+                    (None, mock_chain_state.clone()),
+                )
+                .await?;
+                let cfg = GossipConfig::simulation(
+                    victim_pk,
+                    Duration::from_millis(200),
+                    GossipPolicyConfig::default(),
+                );
+                let (svc, handle) = GossipService::start_simulated(
+                    cfg,
+                    store.clone(),
+                    chain_actor.clone(),
+                    chain_client.clone(),
+                    Some(probe.clone()),
+                    sup.get_cell(),
+                    Arc::new(RecordingGossipTransport {
+                        sent: sent_messages.clone(),
+                    }),
+                )
+                .await;
+                Ok::<_, anyhow::Error>((
+                    sup,
+                    sup_h,
+                    probe,
+                    probe_h,
+                    chain_actor,
+                    chain_h,
+                    svc,
+                    handle,
+                ))
+            })?;
+
+        let chain_hash = get_chain_hash();
+        let ch_node1_key = Privkey::from([0x61; 32]);
+        let ch_node2_key = Privkey::from([0x62; 32]);
+
+        let make_signed_ca =
+            |outpoint: OutPoint, ckb_kp: &secp256k1::Keypair, capacity: u128| {
+                let mut ca = ChannelAnnouncement {
+                    node1_signature: None,
+                    node2_signature: None,
+                    ckb_signature: None,
+                    features: 0,
+                    chain_hash,
+                    channel_outpoint: outpoint,
+                    node1_id: ch_node1_key.pubkey(),
+                    node2_id: ch_node2_key.pubkey(),
+                    ckb_key: ckb_kp.x_only_public_key().0,
+                    capacity,
+                    udt_type_script: None,
+                };
+                let msg = ca.message_to_sign();
+                ca.node1_signature = Some(ch_node1_key.sign(msg));
+                ca.node2_signature = Some(ch_node2_key.sign(msg));
+                ca.ckb_signature = Some(SchnorrSignature(
+                    SECP256K1.sign_schnorr_no_aux_rand(&msg, ckb_kp),
+                ));
+                ca
+            };
+
+        let commit_mock_tx = |tx: ckb_types::core::TransactionView| {
+            let hash: Hash256 = tx.hash().into();
+            let mut st = mock_chain_state.write().unwrap();
+            let block_num = st.txs.len() as u64 + 1;
+            st.txs.insert(
+                hash,
+                fnn::ckb::client::GetTxResponse {
+                    transaction: Some(tx),
+                    tx_status: ckb_types::core::tx_pool::TxStatus::Committed(
+                        block_num,
+                        Hash256::from([0xbb; 32]).into(),
+                        0,
+                    ),
+                },
+            );
+        };
+
+        let spend_outpoint = |outpoint: &OutPoint, salt: u8| {
+            let spend_tx = TransactionBuilder::default()
+                .input(CellInput::new(outpoint.clone(), 0))
+                .output(
+                    CellOutput::new_builder()
+                        .capacity(1_999 * 100_000_000u64)
+                        .lock(
+                            Script::new_builder()
+                                .code_hash(Hash256::from([salt; 32]))
+                                .hash_type(ScriptHashType::Type)
+                                .build(),
+                        )
+                        .build(),
+                )
+                .output_data(Bytes::default())
+                .build();
+            commit_mock_tx(spend_tx);
+        };
+
+        // Connect honest active-sync peer first so GossipActor starts active sync with it.
+        let active_session = TentacleSessionId::from(101);
+        handle
+            .peer_connected(honest_active_pk, active_session, true)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        handle
+            .peer_connected(honest_passive_pk, TentacleSessionId::from(102), false)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        handle
+            .peer_connected(forged_lock_attacker_pk, TentacleSessionId::from(103), false)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        handle
+            .peer_connected(forged_cap_attacker_pk, TentacleSessionId::from(104), false)
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        let mut active_req_id = None;
+        for _ in 0..20 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(25));
+            let sent = sent_messages.lock().unwrap();
+            if let Some(id) = sent.iter().find_map(|(sid, msg)| {
+                if *sid == active_session {
+                    if let GossipMessage::GetBroadcastMessages(req) = msg {
+                        return Some(req.id);
+                    }
+                }
+                None
+            }) {
+                active_req_id = Some(id);
+                break;
+            }
+        }
+        let active_req_id = active_req_id
+            .context("GossipActor did not issue GetBroadcastMessages for active sync peer")?;
+
+        let mut failures: Vec<String> = Vec::new();
+
+        // =====================================================================
+        // Case 1a: Honest stale spent ChannelAnnouncement via passive broadcast
+        // =====================================================================
+        let ckb_kp_passive = secp256k1::Keypair::from_seckey_slice(SECP256K1, &[0x81; 32])?;
+        let passive_pkh =
+            &HashAlgorithm::CkbHash.hash(ckb_kp_passive.x_only_public_key().0.serialize())[0..20];
+        let passive_funding_tx = TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(2_000 * 100_000_000u64)
+                    .lock(get_script_by_contract(Contract::FundingLock, passive_pkh))
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        let stale_passive_outpoint = OutPoint::new(passive_funding_tx.hash(), 0);
+        commit_mock_tx(passive_funding_tx);
+        spend_outpoint(&stale_passive_outpoint, 0x51);
+
+        let stale_passive_ca = make_signed_ca(
+            stale_passive_outpoint.clone(),
+            &ckb_kp_passive,
+            1_000 * 100_000_000,
+        );
+        handle
+            .receive_message(
+                honest_passive_pk,
+                GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
+                    messages: vec![BroadcastMessage::ChannelAnnouncement(stale_passive_ca)],
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..20 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+
+        if store
+            .get_latest_channel_announcement(&stale_passive_outpoint)
+            .is_some()
+        {
+            failures.push(
+                "passive stale spent ChannelAnnouncement was saved to store instead of dropped"
+                    .to_owned(),
+            );
+        }
+        {
+            let recorded = disconnects.lock().unwrap();
+            if recorded.iter().any(|(pk, _)| *pk == honest_passive_pk) {
+                failures.push(format!(
+                    "honest passive relaying peer was wrongfully banned/disconnected for stale spent ChannelAnnouncement: {recorded:?}"
+                ));
+            }
+        }
+
+        // =====================================================================
+        // Case 1b: Honest stale spent ChannelAnnouncement + trailing live CA
+        //          in the SAME active sync batch (GetBroadcastMessagesResult)
+        // =====================================================================
+        let ckb_kp_active_stale = secp256k1::Keypair::from_seckey_slice(SECP256K1, &[0x82; 32])?;
+        let active_stale_pkh = &HashAlgorithm::CkbHash
+            .hash(ckb_kp_active_stale.x_only_public_key().0.serialize())[0..20];
+        let active_stale_funding_tx = TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(2_000 * 100_000_000u64)
+                    .lock(get_script_by_contract(
+                        Contract::FundingLock,
+                        active_stale_pkh,
+                    ))
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        let stale_active_outpoint = OutPoint::new(active_stale_funding_tx.hash(), 0);
+        commit_mock_tx(active_stale_funding_tx);
+        spend_outpoint(&stale_active_outpoint, 0x52);
+
+        let ckb_kp_active_live_before =
+            secp256k1::Keypair::from_seckey_slice(SECP256K1, &[0x86; 32])?;
+        let active_live_before_pkh = &HashAlgorithm::CkbHash
+            .hash(ckb_kp_active_live_before.x_only_public_key().0.serialize())[0..20];
+        let active_live_before_funding_tx = TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(2_000 * 100_000_000u64)
+                    .lock(get_script_by_contract(
+                        Contract::FundingLock,
+                        active_live_before_pkh,
+                    ))
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        let live_active_before_outpoint = OutPoint::new(active_live_before_funding_tx.hash(), 0);
+        commit_mock_tx(active_live_before_funding_tx);
+
+        let ckb_kp_active_live = secp256k1::Keypair::from_seckey_slice(SECP256K1, &[0x83; 32])?;
+        let active_live_pkh = &HashAlgorithm::CkbHash
+            .hash(ckb_kp_active_live.x_only_public_key().0.serialize())[0..20];
+        let active_live_funding_tx = TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(2_000 * 100_000_000u64)
+                    .lock(get_script_by_contract(
+                        Contract::FundingLock,
+                        active_live_pkh,
+                    ))
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        let live_active_outpoint = OutPoint::new(active_live_funding_tx.hash(), 0);
+        commit_mock_tx(active_live_funding_tx);
+
+        let live_active_before_ca = make_signed_ca(
+            live_active_before_outpoint.clone(),
+            &ckb_kp_active_live_before,
+            1_000 * 100_000_000,
+        );
+        let stale_active_ca = make_signed_ca(
+            stale_active_outpoint.clone(),
+            &ckb_kp_active_stale,
+            1_000 * 100_000_000,
+        );
+        let live_active_ca = make_signed_ca(
+            live_active_outpoint.clone(),
+            &ckb_kp_active_live,
+            1_000 * 100_000_000,
+        );
+
+        handle
+            .receive_message(
+                honest_active_pk,
+                GossipMessage::GetBroadcastMessagesResult(GetBroadcastMessagesResult {
+                    id: active_req_id,
+                    messages: vec![
+                        BroadcastMessage::ChannelAnnouncement(live_active_before_ca),
+                        BroadcastMessage::ChannelAnnouncement(stale_active_ca),
+                        BroadcastMessage::ChannelAnnouncement(live_active_ca),
+                    ],
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..20 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+
+        if store
+            .get_latest_channel_announcement(&stale_active_outpoint)
+            .is_some()
+        {
+            failures.push(
+                "active-sync stale spent ChannelAnnouncement was saved to store instead of dropped"
+                    .to_owned(),
+            );
+        }
+        {
+            let recorded = disconnects.lock().unwrap();
+            if recorded.iter().any(|(pk, _)| *pk == honest_active_pk) {
+                failures.push(format!(
+                    "honest active-sync peer was wrongfully banned/disconnected for stale spent ChannelAnnouncement: {recorded:?}"
+                ));
+            }
+        }
+        if store
+            .get_latest_channel_announcement(&live_active_before_outpoint)
+            .is_none()
+            || store
+                .get_latest_channel_announcement(&live_active_outpoint)
+                .is_none()
+        {
+            failures.push(
+                "active-sync batch stalled/aborted on stale spent ChannelAnnouncement and failed to save sibling live ChannelAnnouncement(s)"
+                    .to_owned(),
+            );
+        }
+        {
+            let sent = sent_messages.lock().unwrap();
+            let issued_followup_get = sent.iter().any(|(sid, msg)| {
+                *sid == active_session
+                    && matches!(msg, GossipMessage::GetBroadcastMessages(req) if req.id != active_req_id)
+            });
+            if !issued_followup_get {
+                failures.push(
+                    "active-sync session aborted/stalled after stale spent ChannelAnnouncement instead of continuing to next GetBroadcastMessages request"
+                        .to_owned(),
+                );
+            }
+        }
+
+        // =====================================================================
+        // Case 2: Control — forged spent ChannelAnnouncements MUST still ban
+        //         the malicious sender (non-FundingLock script & capacity mismatch)
+        // =====================================================================
+        let ckb_kp_forged_lock = secp256k1::Keypair::from_seckey_slice(SECP256K1, &[0x84; 32])?;
+        let forged_lock_pkh = &HashAlgorithm::CkbHash
+            .hash(ckb_kp_forged_lock.x_only_public_key().0.serialize())[0..20];
+        let wrong_lock = Script::new_builder()
+            .code_hash(Hash256::from([0x99; 32]))
+            .hash_type(ScriptHashType::Type)
+            .args(forged_lock_pkh.pack())
+            .build();
+        let forged_lock_tx = TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(2_000 * 100_000_000u64)
+                    .lock(wrong_lock)
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        let forged_lock_outpoint = OutPoint::new(forged_lock_tx.hash(), 0);
+        commit_mock_tx(forged_lock_tx);
+        spend_outpoint(&forged_lock_outpoint, 0x53);
+
+        let forged_lock_ca = make_signed_ca(
+            forged_lock_outpoint.clone(),
+            &ckb_kp_forged_lock,
+            1_000 * 100_000_000,
+        );
+        handle
+            .receive_message(
+                forged_lock_attacker_pk,
+                GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
+                    messages: vec![BroadcastMessage::ChannelAnnouncement(forged_lock_ca)],
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        let ckb_kp_forged_cap = secp256k1::Keypair::from_seckey_slice(SECP256K1, &[0x85; 32])?;
+        let forged_cap_pkh = &HashAlgorithm::CkbHash
+            .hash(ckb_kp_forged_cap.x_only_public_key().0.serialize())[0..20];
+        let forged_cap_tx = TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(1_000 * 100_000_000u64)
+                    .lock(get_script_by_contract(
+                        Contract::FundingLock,
+                        forged_cap_pkh,
+                    ))
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        let forged_cap_outpoint = OutPoint::new(forged_cap_tx.hash(), 0);
+        commit_mock_tx(forged_cap_tx);
+        spend_outpoint(&forged_cap_outpoint, 0x54);
+
+        let forged_cap_ca = make_signed_ca(
+            forged_cap_outpoint.clone(),
+            &ckb_kp_forged_cap,
+            5_000 * 100_000_000,
+        );
+        handle
+            .receive_message(
+                forged_cap_attacker_pk,
+                GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
+                    messages: vec![BroadcastMessage::ChannelAnnouncement(forged_cap_ca)],
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        for _ in 0..20 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+
+        if store
+            .get_latest_channel_announcement(&forged_lock_outpoint)
+            .is_some()
+        {
+            failures.push("control: forged non-FundingLock spent CA was saved to store".to_owned());
+        }
+        if store
+            .get_latest_channel_announcement(&forged_cap_outpoint)
+            .is_some()
+        {
+            failures.push(
+                "control: forged capacity-mismatched spent CA was saved to store".to_owned(),
+            );
+        }
+        {
+            let recorded = disconnects.lock().unwrap();
+            if !recorded.iter().any(|(pk, reason)| {
+                *pk == forged_lock_attacker_pk && matches!(reason, PeerDisconnectReason::Banned)
+            }) {
+                failures.push(format!(
+                    "control: forged non-FundingLock spent CA sender was NOT banned: {recorded:?}"
+                ));
+            }
+            if !recorded.iter().any(|(pk, reason)| {
+                *pk == forged_cap_attacker_pk && matches!(reason, PeerDisconnectReason::Banned)
+            }) {
+                failures.push(format!(
+                    "control: forged capacity-mismatched spent CA sender was NOT banned: {recorded:?}"
+                ));
+            }
+        }
+
+        ensure!(
+            failures.is_empty(),
+            "gossip_stale_spent_announcement failed ({} issue(s)):\n- {}",
+            failures.len(),
+            failures.join("\n- ")
+        );
+        self.coverage.hit("gossip_stale_spent_announcement_no_ban");
+        self.coverage.hit("gossip_forged_spent_announcement_banned");
+        self.runtime
+            .note("gossip_stale_spent_announcement (PR #1798 Issue #6) passed");
+        Ok(())
+    }
+
+    /// Seeded Swarm chaos probe for PR #1798 Issue #6: replays legitimately signed spent
+    /// `FundingLock` `ChannelAnnouncement`s from honest peers (both passive broadcast and active
+    /// sync batch with a trailing live announcement) and asserts zero false-positive bans, stale
+    /// channels excluded from store, and trailing live channels saved.
+    pub(super) fn run_seeded_gossip_stale_spent_chaos_probe(&mut self, seed: u64) -> Result<()> {
+        use ckb_types::core::{ScriptHashType, TransactionBuilder};
+        use ckb_types::packed::{Bytes, CellInput, CellOutput, OutPoint, Script};
+        use ckb_types::prelude::*;
+        use fnn::ckb::contracts::{get_script_by_contract, Contract};
+        use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+        use fnn::fiber::gossip::GossipMessageStore;
+        use fnn::fiber::network::{
+            NetworkActorMessage, PeerDisconnectReason, PublicNetworkCommand,
+        };
+        use fnn::fiber::types::{
+            BroadcastMessage, BroadcastMessagesFilterResult, ChannelAnnouncement,
+            GetBroadcastMessagesResult,
+        };
+        use fnn::fiber::{Pubkey, SchnorrSignature};
+        use fnn::simulation::{
+            GossipConfig, GossipMessage, GossipPolicyConfig, GossipService,
+            SimulatedGossipTransport, TentacleSessionId,
+        };
+        use fnn::store::open_store_with_migration;
+        use ractor::{Actor, ActorProcessingErr, ActorRef};
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        use std::sync::{Arc, Mutex, RwLock};
+        use std::time::Duration;
+
+        struct NoopSup;
+        #[async_trait::async_trait]
+        impl Actor for NoopSup {
+            type Msg = ();
+            type State = ();
+            type Arguments = ();
+            async fn pre_start(
+                &self,
+                _myself: ActorRef<Self::Msg>,
+                _args: Self::Arguments,
+            ) -> std::result::Result<Self::State, ActorProcessingErr> {
+                Ok(())
+            }
+        }
+
+        struct RecordingTransport(Arc<Mutex<Vec<(TentacleSessionId, GossipMessage)>>>);
+        impl SimulatedGossipTransport for RecordingTransport {
+            fn send_gossip(
+                &self,
+                session_id: TentacleSessionId,
+                message: GossipMessage,
+            ) -> fnn::Result<()> {
+                self.0.lock().unwrap().push((session_id, message));
+                Ok(())
+            }
+        }
+
+        struct BanCollector(Arc<Mutex<Vec<(Pubkey, PeerDisconnectReason)>>>);
+        #[async_trait::async_trait]
+        impl Actor for BanCollector {
+            type Msg = NetworkActorMessage;
+            type State = ();
+            type Arguments = ();
+            async fn pre_start(
+                &self,
+                _myself: ActorRef<Self::Msg>,
+                _args: Self::Arguments,
+            ) -> std::result::Result<Self::State, ActorProcessingErr> {
+                Ok(())
+            }
+            async fn handle(
+                &self,
+                _myself: ActorRef<Self::Msg>,
+                message: Self::Msg,
+                _state: &mut Self::State,
+            ) -> std::result::Result<(), ActorProcessingErr> {
+                if let NetworkActorMessage::PublicCommand(PublicNetworkCommand::DisconnectPeer(
+                    peer,
+                    reason,
+                    reply,
+                )) = message
+                {
+                    self.0.lock().unwrap().push((peer, reason));
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x676f_7373_6970_3636);
+        let rand_privkey = |rng: &mut StdRng| -> Privkey {
+            let mut b = [0u8; 32];
+            rng.fill(&mut b);
+            b[0] |= 1;
+            Privkey::from(b)
+        };
+        let rand_ckb_kp = |rng: &mut StdRng| -> Result<secp256k1::Keypair> {
+            let mut b = [0u8; 32];
+            rng.fill(&mut b);
+            b[0] |= 1;
+            Ok(secp256k1::Keypair::from_seckey_slice(SECP256K1, &b)?)
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()?;
+        let tick_rt = |rt: &tokio::runtime::Runtime, dur: Duration| {
+            rt.block_on(async {
+                tokio::task::yield_now().await;
+                tokio::time::sleep(dur).await;
+                tokio::task::yield_now().await;
+            });
+        };
+
+        let dir = self
+            .runtime
+            .storage_root
+            .join(format!("swarm-gossip-stale-{seed}"));
+        std::fs::create_dir_all(&dir)?;
+        let _disk = crate::sqlite_vfs::SimulatedDisk::new(&dir).map_err(|e| anyhow::anyhow!(e))?;
+        let store = open_store_with_migration(&dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        let mock_chain_state = Arc::new(RwLock::new(MockChainState::new()));
+        let chain_client = MockCkbChainClient::new(mock_chain_state.clone());
+        let disconnects = Arc::new(Mutex::new(Vec::new()));
+        let sent_messages = Arc::new(Mutex::new(Vec::new()));
+
+        let victim_pk = rand_privkey(&mut rng).pubkey();
+        let honest_active_pk = rand_privkey(&mut rng).pubkey();
+        let honest_passive_pk = rand_privkey(&mut rng).pubkey();
+        let n1 = rand_privkey(&mut rng);
+        let n2 = rand_privkey(&mut rng);
+
+        let (_sup, _sup_h, _probe, _probe_h, _chain_actor, _chain_h, _svc, handle) =
+            rt.block_on(async {
+                let (sup, sup_h) = Actor::spawn(None, NoopSup, ()).await?;
+                let (probe, probe_h) =
+                    Actor::spawn(None, BanCollector(disconnects.clone()), ()).await?;
+                let (chain_actor, chain_h) = Actor::spawn(
+                    None,
+                    MockChainActor::new(),
+                    (None, mock_chain_state.clone()),
+                )
+                .await?;
+                let cfg = GossipConfig::simulation(
+                    victim_pk,
+                    Duration::from_millis(200),
+                    GossipPolicyConfig::default(),
+                );
+                let (svc, handle) = GossipService::start_simulated(
+                    cfg,
+                    store.clone(),
+                    chain_actor.clone(),
+                    chain_client.clone(),
+                    Some(probe.clone()),
+                    sup.get_cell(),
+                    Arc::new(RecordingTransport(sent_messages.clone())),
+                )
+                .await;
+                Ok::<_, anyhow::Error>((
+                    sup,
+                    sup_h,
+                    probe,
+                    probe_h,
+                    chain_actor,
+                    chain_h,
+                    svc,
+                    handle,
+                ))
+            })?;
+
+        let chain_hash = get_chain_hash();
+        let active_session = TentacleSessionId::from(201);
+        handle
+            .peer_connected(honest_active_pk, active_session, true)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        handle
+            .peer_connected(honest_passive_pk, TentacleSessionId::from(202), false)
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        let mut active_req_id = None;
+        for _ in 0..20 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(25));
+            let sent = sent_messages.lock().unwrap();
+            if let Some(id) = sent.iter().find_map(|(sid, msg)| {
+                if *sid == active_session {
+                    if let GossipMessage::GetBroadcastMessages(req) = msg {
+                        return Some(req.id);
+                    }
+                }
+                None
+            }) {
+                active_req_id = Some(id);
+                break;
+            }
+        }
+        let active_req_id =
+            active_req_id.context("swarm stale gossip probe: missing GetBroadcastMessages")?;
+
+        let commit_tx = |tx: ckb_types::core::TransactionView| {
+            let hash: Hash256 = tx.hash().into();
+            let mut st = mock_chain_state.write().unwrap();
+            let block_num = st.txs.len() as u64 + 1;
+            st.txs.insert(
+                hash,
+                fnn::ckb::client::GetTxResponse {
+                    transaction: Some(tx),
+                    tx_status: ckb_types::core::tx_pool::TxStatus::Committed(
+                        block_num,
+                        Hash256::from([0xbd; 32]).into(),
+                        0,
+                    ),
+                },
+            );
+        };
+
+        let build_funding_and_ca =
+            |ckb_kp: &secp256k1::Keypair, onchain_ckb: u64, announced_ckb: u64, spend: bool| {
+                let pkh =
+                    &HashAlgorithm::CkbHash.hash(ckb_kp.x_only_public_key().0.serialize())[0..20];
+                let funding_tx = TransactionBuilder::default()
+                    .output(
+                        CellOutput::new_builder()
+                            .capacity(onchain_ckb * 100_000_000u64)
+                            .lock(get_script_by_contract(Contract::FundingLock, pkh))
+                            .build(),
+                    )
+                    .output_data(Bytes::default())
+                    .build();
+                let outpoint = OutPoint::new(funding_tx.hash(), 0);
+                commit_tx(funding_tx);
+                if spend {
+                    let spend_tx = TransactionBuilder::default()
+                        .input(CellInput::new(outpoint.clone(), 0))
+                        .output(
+                            CellOutput::new_builder()
+                                .capacity((onchain_ckb - 1) * 100_000_000u64)
+                                .lock(
+                                    Script::new_builder()
+                                        .code_hash(Hash256::from([0x7a; 32]))
+                                        .hash_type(ScriptHashType::Type)
+                                        .build(),
+                                )
+                                .build(),
+                        )
+                        .output_data(Bytes::default())
+                        .build();
+                    commit_tx(spend_tx);
+                }
+                let mut ca = ChannelAnnouncement {
+                    node1_signature: None,
+                    node2_signature: None,
+                    ckb_signature: None,
+                    features: 0,
+                    chain_hash,
+                    channel_outpoint: outpoint.clone(),
+                    node1_id: n1.pubkey(),
+                    node2_id: n2.pubkey(),
+                    ckb_key: ckb_kp.x_only_public_key().0,
+                    capacity: u128::from(announced_ckb) * 100_000_000u128,
+                    udt_type_script: None,
+                };
+                let msg = ca.message_to_sign();
+                ca.node1_signature = Some(n1.sign(msg));
+                ca.node2_signature = Some(n2.sign(msg));
+                ca.ckb_signature = Some(SchnorrSignature(
+                    SECP256K1.sign_schnorr_no_aux_rand(&msg, ckb_kp),
+                ));
+                (outpoint, ca)
+            };
+
+        let cap_passive = rng.random_range(1_500..=4_000u64);
+        let cap_active = rng.random_range(1_500..=4_000u64);
+        let ckb_passive = rand_ckb_kp(&mut rng)?;
+        let ckb_active_stale = rand_ckb_kp(&mut rng)?;
+        let ckb_active_live = rand_ckb_kp(&mut rng)?;
+
+        let (stale_passive_op, stale_passive_ca) =
+            build_funding_and_ca(&ckb_passive, cap_passive, cap_passive - 200, true);
+        let (stale_active_op, stale_active_ca) =
+            build_funding_and_ca(&ckb_active_stale, cap_active, cap_active - 200, true);
+        let (live_active_op, live_active_ca) =
+            build_funding_and_ca(&ckb_active_live, cap_active, cap_active - 200, false);
+
+        handle
+            .receive_message(
+                honest_passive_pk,
+                GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
+                    messages: vec![BroadcastMessage::ChannelAnnouncement(stale_passive_ca)],
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        handle
+            .receive_message(
+                honest_active_pk,
+                GossipMessage::GetBroadcastMessagesResult(GetBroadcastMessagesResult {
+                    id: active_req_id,
+                    messages: vec![
+                        BroadcastMessage::ChannelAnnouncement(stale_active_ca),
+                        BroadcastMessage::ChannelAnnouncement(live_active_ca),
+                    ],
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        for _ in 0..20 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+
+        ensure!(
+            store
+                .get_latest_channel_announcement(&stale_passive_op)
+                .is_none(),
+            "swarm stale gossip probe: passive stale spent CA was saved to store"
+        );
+        ensure!(
+            store
+                .get_latest_channel_announcement(&stale_active_op)
+                .is_none(),
+            "swarm stale gossip probe: active-sync stale spent CA was saved to store"
+        );
+        ensure!(
+            store
+                .get_latest_channel_announcement(&live_active_op)
+                .is_some(),
+            "swarm stale gossip probe: trailing live CA in active-sync batch was not saved"
+        );
+        {
+            let recorded = disconnects.lock().unwrap();
+            ensure!(
+                !recorded
+                    .iter()
+                    .any(|(pk, _)| *pk == honest_passive_pk || *pk == honest_active_pk),
+                "swarm stale gossip probe: honest peer wrongfully banned/disconnected for stale spent CA: {recorded:?}"
+            );
+        }
+
+        self.coverage.hit("gossip_stale_spent_announcement_no_ban");
+        Ok(())
+    }
 }

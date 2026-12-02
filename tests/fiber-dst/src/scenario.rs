@@ -244,6 +244,10 @@ pub enum Scenario {
     /// (`ReceiveBTC`) order must restore its accepted status in `LndTrackerActor` so capacity
     /// pressure after `UNPAID_TRACKER_RESERVATION_TTL_SECS` never evicts it as unpaid.
     CchRestartAcceptedEviction,
+    /// PR #1798 Issue #6: Legitimately signed stale `ChannelAnnouncement` referencing a spent
+    /// `FundingLock` cell must be dropped without banning the relaying peer or stalling active
+    /// sync, while a forged spent-cell announcement must still penalize/ban the sender.
+    GossipStaleSpentAnnouncement,
 }
 
 /// Exercise real Fiber actors and return the logical trace for cross-process replay.
@@ -562,6 +566,9 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     }
                     Scenario::HoldExpirySplitWriteCrash => driver.hold_expiry_split_write_crash(),
                     Scenario::CchRestartAcceptedEviction => driver.cch_restart_accepted_eviction(),
+                    Scenario::GossipStaleSpentAnnouncement => {
+                        driver.gossip_stale_spent_announcement()
+                    }
                     Scenario::CrashBeforeAck | Scenario::TwoNodeFaults => {
                         let channel = driver.open_channel()?;
                         match scenario {

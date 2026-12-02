@@ -422,6 +422,7 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "amountless-mpp-partial-onchain" => Scenario::AmountlessMppPartialOnchain,
         "hold-expiry-split-write-crash" => Scenario::HoldExpirySplitWriteCrash,
         "cch-restart-accepted-eviction" => Scenario::CchRestartAcceptedEviction,
+        "gossip-stale-spent-announcement" => Scenario::GossipStaleSpentAnnouncement,
         "hardening-split-write-hold-crash" => {
             Scenario::HardeningProbe(HardeningProbe::SplitWriteHoldCrash)
         }
