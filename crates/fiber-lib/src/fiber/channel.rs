@@ -6050,10 +6050,6 @@ pub struct ChannelActorState {
     #[doc = "skip_store"]
     pub pending_remove_effects_v2: usize,
 
-    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-    #[doc = "skip_store"]
-    pub(crate) simulation_tlc_settlements: Option<crate::simulation::PendingTlcSettlements>,
-
     /// Payment wake-ups to publish once the current message's mutations are saved.
     #[doc = "skip_store"]
     pub pending_payment_notifications: HashSet<PaymentSessionKey>,
@@ -6180,8 +6176,6 @@ impl From<ChannelActorData> for ChannelActorState {
             private_key: None,
             needs_backup: false,
             pending_remove_effects_v2: 0,
-            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-            simulation_tlc_settlements: None,
             pending_payment_notifications: Default::default(),
             replayed_tlc_updates_v2: 0,
             resigning_outgoing_v2: false,
@@ -7619,8 +7613,6 @@ impl ChannelActorState {
             musig2_agg_context_local_first: Default::default(),
             musig2_agg_context_remote_first: Default::default(),
             pending_remove_effects_v2: 0,
-            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-            simulation_tlc_settlements: None,
             pending_payment_notifications: Default::default(),
             replayed_tlc_updates_v2: 0,
             resigning_outgoing_v2: false,
@@ -7753,8 +7745,6 @@ impl ChannelActorState {
             musig2_agg_context_local_first: Default::default(),
             musig2_agg_context_remote_first: Default::default(),
             pending_remove_effects_v2: 0,
-            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-            simulation_tlc_settlements: None,
             pending_payment_notifications: Default::default(),
             replayed_tlc_updates_v2: 0,
             resigning_outgoing_v2: false,
@@ -8526,17 +8516,6 @@ impl ChannelActorState {
             self.to_local_amount = to_local_amount;
             self.to_remote_amount = to_remote_amount;
 
-            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-            {
-                let node = self.get_local_pubkey();
-                let channel = self.id;
-                crate::simulation::stage_tlc_settlement(
-                    &mut self.simulation_tlc_settlements,
-                    node,
-                    channel,
-                    &current,
-                );
-            }
             debug!("Updated local balance to {} and remote balance to {} by removing tlc {:?} with reason {:?}",
                             to_local_amount, to_remote_amount, tlc_id, reason);
             self.apply_remove_tlc(tlc_id);

@@ -14491,8 +14491,6 @@ mod udt_funding_cell_capacity {
             pending_notify_settle_tlcs: vec![],
             pending_removed_hold_tlcs: vec![],
             pending_remove_effects_v2: 0,
-            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-            simulation_tlc_settlements: None,
             pending_payment_notifications: Default::default(),
             replayed_tlc_updates_v2: 0,
             resigning_outgoing_v2: false,

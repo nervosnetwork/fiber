@@ -397,20 +397,14 @@ pub async fn try_init_contracts_context(
         .map_err(|_| ContractsContextError::ContextAlreadyInitialized)
 }
 
+pub fn try_set_contracts_context(context: ContractsContext) -> Result<(), ContractsContextError> {
+    CONTRACTS_CONTEXT_INSTANCE
+        .set(context)
+        .map_err(|_| ContractsContextError::ContextAlreadyInitialized)
+}
+
 #[cfg(not(any(test, feature = "bench")))]
 fn get_contracts_context() -> &'static ContractsContext {
-    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-    if crate::simulation::is_running() {
-        static SIMULATION_CONTRACTS: std::sync::LazyLock<ContractsContext> =
-            std::sync::LazyLock::new(|| {
-                super::tests::test_utils::MOCK_CONTEXT
-                    .read()
-                    .expect("read mock context")
-                    .contracts_context
-                    .clone()
-            });
-        return &SIMULATION_CONTRACTS;
-    }
     CONTRACTS_CONTEXT_INSTANCE
         .get()
         .expect("init_contracts_context should be called first")

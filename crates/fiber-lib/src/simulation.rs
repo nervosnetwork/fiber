@@ -4,10 +4,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use fiber_types::{Hash256, Pubkey, TlcInfo};
+use fiber_types::{Hash256, Pubkey};
 use ractor::{ActorCell, ActorId};
 use rand::{rngs::StdRng, RngCore, SeedableRng};
 use tokio::sync::{mpsc, oneshot};
@@ -248,38 +248,45 @@ fn with_settlements<T>(f: impl FnOnce(&mut Vec<TlcSettlement>) -> T) -> Option<T
     ENVIRONMENT.with_borrow_mut(|environment| environment.as_mut()?.settlements.as_mut().map(f))
 }
 
-// State clones used for persistence share this buffer. A successful write takes
-// its entries once, and a crash discards entries that never reached a write.
-pub(crate) type PendingTlcSettlements = Arc<Mutex<Vec<TlcSettlement>>>;
-
-pub(crate) fn stage_tlc_settlement(
-    pending: &mut Option<PendingTlcSettlements>,
-    node: Pubkey,
-    channel: Hash256,
-    tlc: &TlcInfo,
-) {
-    if ENVIRONMENT.with_borrow(|env| env.as_ref().is_some_and(|env| env.settlements.is_some())) {
-        pending
-            .get_or_insert_with(Default::default)
-            .lock()
-            .expect("pending simulation settlements")
-            .push(TlcSettlement {
-                node,
-                channel,
-                id: tlc.id(),
-                offered: tlc.is_offered(),
-                payment: tlc.payment_hash,
-                amount: tlc.amount,
-                attempt: tlc.attempt_id,
-                previous: tlc.forwarding_tlc,
-            });
-    }
+pub(crate) fn is_observing_tlc_settlements() -> bool {
+    ENVIRONMENT.with_borrow(|env| env.as_ref().is_some_and(|env| env.settlements.is_some()))
 }
 
-pub(crate) fn publish_tlc_settlements(pending: Option<PendingTlcSettlements>) {
-    if let Some(pending) = pending {
+pub(crate) fn diff_tlc_settlements(
+    previous: Option<&crate::fiber::channel::ChannelActorState>,
+    next: &crate::fiber::channel::ChannelActorState,
+) -> Vec<TlcSettlement> {
+    let Some(previous) = previous else {
+        return Vec::new();
+    };
+    let node = next.get_local_pubkey();
+    let channel = next.id;
+    previous
+        .tlc_state
+        .all_tlcs()
+        .filter(|tlc| {
+            matches!(
+                tlc.removed_reason,
+                Some(fiber_types::RemoveTlcReason::RemoveTlcFulfill(_))
+            ) && next.tlc_state.get(&tlc.tlc_id).is_none()
+        })
+        .map(|tlc| TlcSettlement {
+            node,
+            channel,
+            id: tlc.id(),
+            offered: tlc.is_offered(),
+            payment: tlc.payment_hash,
+            amount: tlc.amount,
+            attempt: tlc.attempt_id,
+            previous: tlc.forwarding_tlc,
+        })
+        .collect()
+}
+
+pub(crate) fn publish_tlc_settlements(mut settled: Vec<TlcSettlement>) {
+    if !settled.is_empty() {
         with_settlements(|settlements| {
-            settlements.append(&mut pending.lock().expect("pending simulation settlements"));
+            settlements.append(&mut settled);
         });
     }
 }

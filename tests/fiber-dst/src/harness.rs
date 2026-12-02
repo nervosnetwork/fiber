@@ -91,6 +91,13 @@ impl Harness {
         edges: &[(usize, usize)],
         options: HarnessOptions,
     ) -> Result<Self> {
+        let _ = fnn::ckb::contracts::try_set_contracts_context(
+            fnn::ckb::tests::test_utils::MOCK_CONTEXT
+                .read()
+                .expect("read mock contracts context")
+                .contracts_context
+                .clone(),
+        );
         let HarnessOptions {
             duration,
             tcp_capacity,
