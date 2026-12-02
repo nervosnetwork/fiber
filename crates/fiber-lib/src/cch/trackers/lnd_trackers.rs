@@ -265,6 +265,12 @@ pub enum LndTrackerMessage {
     /// Reserve global capacity before creating an externally payable LND invoice.
     ReserveInvoiceTracking(Hash256, RpcReplyPort<InvoiceTrackingReservationResult>),
 
+    /// Restore a persisted incoming LND invoice tracker during startup recovery.
+    RestoreInvoiceTracking {
+        payment_hash: Hash256,
+        accepted: bool,
+    },
+
     /// Track a new invoice
     TrackInvoice(Hash256),
 
@@ -337,6 +343,7 @@ pub struct StateSnapshot {
     pub reserved_invoice_trackers: usize,
     pub stopping_invoice_trackers: usize,
     pub tracked_invoices: usize,
+    pub accepted_invoices: usize,
     pub payment_queue_len: usize,
     pub active_payment_trackers: usize,
     pub reserved_payment_trackers: usize,
@@ -512,6 +519,13 @@ impl Actor for LndTrackerActor {
                 let _ = reply_port.send(result);
                 Ok(())
             }
+            LndTrackerMessage::RestoreInvoiceTracking {
+                payment_hash,
+                accepted,
+            } => {
+                state.restore_invoice_tracking(payment_hash, accepted);
+                Ok(())
+            }
             LndTrackerMessage::MarkInvoiceAccepted(payment_hash) => {
                 if state.invoice_trackers.contains_key(&payment_hash) {
                     state.accepted_invoices.insert(payment_hash);
@@ -673,6 +687,7 @@ impl Actor for LndTrackerActor {
                     stopping_invoice_trackers: state
                         .count_invoice_trackers(InvoiceTrackingState::Stopping),
                     tracked_invoices: state.invoice_trackers.len(),
+                    accepted_invoices: state.accepted_invoices.len(),
                     payment_queue_len: state.payment_queue.len(),
                     active_payment_trackers: state.active_payment_tracker_count(),
                     reserved_payment_trackers: state.reserved_payment_tracker_count(),
@@ -697,7 +712,30 @@ impl Actor for LndTrackerActor {
 }
 
 impl LndTrackerState {
-    fn evict_stale_unpaid_invoice_tracker(&mut self, now_secs: u64) -> bool {
+    pub(crate) fn restore_invoice_tracking(&mut self, payment_hash: Hash256, accepted: bool) {
+        let inserted = match self.invoice_trackers.entry(payment_hash) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(InvoiceTrackingState::Reserved);
+                self.invoice_reserved_at
+                    .entry(payment_hash)
+                    .or_insert_with(|| now_timestamp_as_millis_u64() / 1000);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        };
+        if accepted {
+            self.accepted_invoices.insert(payment_hash);
+        }
+        if inserted && self.invoice_trackers.len() > MAX_TRACKED_INVOICES {
+            tracing::warn!(
+                "Restored invoice tracker {:x} above the global limit of {}",
+                payment_hash,
+                MAX_TRACKED_INVOICES
+            );
+        }
+    }
+
+    pub(crate) fn evict_stale_unpaid_invoice_tracker(&mut self, now_secs: u64) -> bool {
         let candidate = self
             .invoice_trackers
             .iter()
@@ -936,6 +974,42 @@ impl LndTrackerState {
             .values()
             .filter(|state| matches!(state, PaymentTrackingState::Active(_)))
             .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn new_for_test(args: LndTrackerArgs) -> Self {
+        let invoices_client = args
+            .lnd_connection
+            .create_invoices_client()
+            .await
+            .expect("create test invoices client");
+        Self {
+            port: args.port,
+            lnd_connection: args.lnd_connection,
+            invoices_client,
+            token: args.token,
+            tracker: args.tracker,
+            invoice_queue: VecDeque::new(),
+            invoice_trackers: HashMap::new(),
+            invoice_reserved_at: HashMap::new(),
+            accepted_invoices: HashSet::new(),
+            active_invoice_tracker_tokens: HashMap::new(),
+            restart_stopping_invoices: HashSet::new(),
+            subscribe_attempts: Arc::new(Semaphore::new(MAX_CONCURRENT_SUBSCRIBE_ATTEMPTS)),
+            payment_queue: VecDeque::new(),
+            payment_trackers: HashMap::new(),
+            next_payment_tracker_id: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_invoice_tracker(&self, payment_hash: &Hash256) -> bool {
+        self.invoice_trackers.contains_key(payment_hash)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_invoice_accepted(&self, payment_hash: &Hash256) -> bool {
+        self.accepted_invoices.contains(payment_hash)
     }
 
     #[cfg(test)]
