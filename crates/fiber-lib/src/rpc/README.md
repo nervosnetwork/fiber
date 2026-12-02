@@ -261,6 +261,14 @@ Attempts to open a channel with a peer.
 * `funding_udt_type_script` - <em>`Option<Script>`</em>, The type script of the UDT to fund the channel with, an optional parameter.
 * `shutdown_script` - <em>`Option<Script>`</em>, The script used to receive the channel balance, an optional parameter,
  default value is the secp256k1_blake160_sighash_all script corresponding to the configured private key.
+
+ For UDT channels, a shutdown script with more than 58 bytes of args also
+ increases the channel reserve by 1 CKB per extra byte. If the counterparty
+ force-closes and settles its side first, it can take the reserve above the
+ commitment cell's minimum capacity: about `args_len - 57` CKB (60 bytes of
+ args is about 3 CKB, roughly 2 CKB more than the default script). The UDT
+ balance itself is not affected. Keep args within 58 bytes, or use a
+ small-args proxy lock, if this matters.
 * `commitment_delay_epoch` - <em>`Option<EpochNumberWithFraction>`</em>, The delay time for the commitment transaction, must be an
  [EpochNumberWithFraction](https://github.com/nervosnetwork/rfcs/blob/master/rfcs/0017-tx-valid-since/e-i-l-encoding.png)
  in u64 format, an optional parameter, default value is 1 epoch, which is 4 hours.
@@ -301,7 +309,15 @@ Accepts a channel opening request from a peer.
 * `temporary_channel_id` - <em>[Hash256](#type-hash256)</em>, The temporary channel ID of the channel to accept
 * `funding_amount` - <em>`u128`</em>, The amount of CKB or UDT to fund the channel with
 * `shutdown_script` - <em>`Option<Script>`</em>, The script used to receive the channel balance, an optional parameter,
- default value is the secp256k1_blake160_sighash_all script corresponding to the configured private key
+ default value is the secp256k1_blake160_sighash_all script corresponding to the configured private key.
+
+ For UDT channels, a shutdown script with more than 58 bytes of args also
+ increases the channel reserve by 1 CKB per extra byte. If the counterparty
+ force-closes and settles its side first, it can take the reserve above the
+ commitment cell's minimum capacity: about `args_len - 57` CKB (60 bytes of
+ args is about 3 CKB, roughly 2 CKB more than the default script). The UDT
+ balance itself is not affected. Keep args within 58 bytes, or use a
+ small-args proxy lock, if this matters.
 * `max_tlc_value_in_flight` - <em>`Option<u128>`</em>, The maximum total value of in-flight TLCs our side will accept from the peer, default is u128::MAX
  This parameter can not be updated after channel is opened.
 * `max_tlc_number_in_flight` - <em>`Option<u64>`</em>, The maximum number of in-flight TLCs our side will accept from the peer, default is 125
