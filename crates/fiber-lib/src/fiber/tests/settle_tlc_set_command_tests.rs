@@ -2488,3 +2488,66 @@ fn test_diff01_expire_received_invoice_checks_expiry_window_and_quarantine() {
         Some(CkbInvoiceStatus::Expired)
     );
 }
+
+#[test]
+fn test_amountless_mpp_manual_invoice_onchain_uses_declared_total() {
+    use fiber_types::CloseFlags;
+
+    let payment_hash = gen_rand_sha256_hash();
+    let invoice = create_test_invoice(payment_hash, None, true);
+
+    let ch1 = gen_rand_sha256_hash();
+    let mut st_ch1 = create_test_channel_state_with_tlc(ch1, 0, 500, payment_hash, Some(1000));
+    st_ch1.core.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+
+    // 1. Partial on-chain TLC (500 of declared 1000) must keep the amountless MPP invoice Open.
+    let store_partial = MockStore::new()
+        .with_invoice(invoice.clone(), CkbInvoiceStatus::Open)
+        .with_channel_state(st_ch1.clone());
+    let settlements = SettleTlcSetCommand::new_hold_tlc_set(payment_hash, &store_partial).run();
+    assert!(settlements.is_empty());
+    assert_eq!(
+        store_partial.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Open)
+    );
+
+    // 2. Second on-chain TLC reaches 1000 but declares an inconsistent total_amount (900 != 1000),
+    //    so the invoice must still remain Open.
+    let ch2 = gen_rand_sha256_hash();
+    let mut st_ch2_inconsistent =
+        create_test_channel_state_with_tlc(ch2, 0, 500, payment_hash, Some(900));
+    st_ch2_inconsistent.core.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    let store_inconsistent = MockStore::new()
+        .with_invoice(invoice.clone(), CkbInvoiceStatus::Open)
+        .with_channel_state(st_ch1.clone())
+        .with_channel_state(st_ch2_inconsistent);
+    let settlements =
+        SettleTlcSetCommand::new_hold_tlc_set(payment_hash, &store_inconsistent).run();
+    assert!(settlements.is_empty());
+    assert_eq!(
+        store_inconsistent.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Open)
+    );
+
+    // 3. Second on-chain TLC with consistent total_amount (Some(1000)) completes the declared
+    //    total (500 + 500 == 1000) and transitions the manual invoice Open -> Received.
+    let mut st_ch2_consistent =
+        create_test_channel_state_with_tlc(ch2, 0, 500, payment_hash, Some(1000));
+    st_ch2_consistent.core.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    let store_complete = MockStore::new()
+        .with_invoice(invoice, CkbInvoiceStatus::Open)
+        .with_channel_state(st_ch1)
+        .with_channel_state(st_ch2_consistent);
+    let settlements = SettleTlcSetCommand::new_hold_tlc_set(payment_hash, &store_complete).run();
+    assert!(settlements.is_empty());
+    assert_eq!(
+        store_complete.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Received)
+    );
+}
