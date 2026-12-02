@@ -16,8 +16,6 @@ pub use fiber_types::{UdtArgInfo, UdtCellDep, UdtCfgInfos, UdtDep, UdtScript};
 pub(crate) use funding::FundingContext;
 #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
 pub use funding::LiveCellsExclusionMap;
-#[cfg(all(test, not(all(feature = "simulation", not(target_arch = "wasm32")))))]
-pub(crate) use funding::LiveCellsExclusionMap;
 pub(crate) use funding::{
     is_secp_sighash_placeholder_witness, validate_peer_funding_tx_complexity,
 };

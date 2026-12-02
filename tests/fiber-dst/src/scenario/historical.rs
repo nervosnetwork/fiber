@@ -488,21 +488,21 @@ impl Driver {
         // Build a valid trampoline invoice using CkbHash, capture an honest AddTlc from 0->1
         // carrying the valid trampoline onion, and inject a forged AddTlc with `Sha256` outer
         // hash_algorithm (mismatched with inner `CkbHash` trampoline payload).
-        let mis_pre = Hash256::from([0x56; 32]);
-        let mis_hash: Hash256 = HashAlgorithm::CkbHash.hash(mis_pre).into();
-        let mis_amount = 300 * 100_000_000;
+        let mismatch_pre = Hash256::from([0x56; 32]);
+        let mismatch_hash: Hash256 = HashAlgorithm::CkbHash.hash(mismatch_pre).into();
+        let mismatch_amount = 300 * 100_000_000;
         let k2 = Privkey::from([3u8; 32]);
-        let mis_inv = InvoiceBuilder::new(Currency::Fibd)
-            .amount(Some(mis_amount))
-            .payment_hash(mis_hash)
+        let mismatch_inv = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(mismatch_amount))
+            .payment_hash(mismatch_hash)
             .payee_pub_key(self.runtime.peers[2].into())
             .allow_trampoline_routing(true)
             .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &k2.0))?;
-        let mut add_mis = self.runtime.request(2, |reply| {
-            FiberActorCommand::AddInvoice(mis_inv.clone(), None, reply)
+        let mut add_mismatch = self.runtime.request(2, |reply| {
+            FiberActorCommand::AddInvoice(mismatch_inv.clone(), None, reply)
         })?;
         self.until("probe5a add trampoline invoice", |_| {
-            receive(&mut add_mis)?.transpose().map_err(Into::into)
+            receive(&mut add_mismatch)?.transpose().map_err(Into::into)
         })?;
         // Send a Sha256-mismatched trampoline AddTlc directly via wire injection to node 1
         // using a real trampoline onion built via a dry/captured hop or crafted payment:
@@ -517,7 +517,7 @@ impl Driver {
         let _ = self.pay(
             0,
             SendPaymentCommand {
-                invoice: Some(mis_inv.to_string()),
+                invoice: Some(mismatch_inv.to_string()),
                 trampoline_hops: Some(vec![self.runtime.peers[1]]),
                 max_fee_amount: Some(50 * 100_000_000),
                 ..Default::default()
@@ -529,28 +529,32 @@ impl Driver {
                     .offered_tlcs
                     .tlcs
                     .iter()
-                    .find(|t| t.payment_hash == mis_hash)
+                    .find(|t| t.payment_hash == mismatch_hash)
                     .and_then(|t| t.onion_packet.clone())
             }))
         })?;
         bh_add.heal(&mut self.runtime);
         // Cancel/fail that blocked first attempt by resetting link? Wait: once bh_add is healed,
-        // wait until `mis_hash` reaches Received on 2, then cancel `mis_hash` cleanly first!
+        // wait until `mismatch_hash` reaches Received on 2, then cancel `mismatch_hash` cleanly first!
         self.runtime.reset_link(0, 1);
         self.until("probe5a baseline trampoline reaches Received on 2", |s| {
-            Ok((s.runtime.store(2)?.get_invoice_status(&mis_hash)
+            Ok((s.runtime.store(2)?.get_invoice_status(&mismatch_hash)
                 == Some(CkbInvoiceStatus::Received))
             .then_some(()))
         })?;
-        let mut cancel_mis = self
+        let mut cancel_mismatch = self
             .runtime
-            .request(2, |reply| FiberActorCommand::CancelInvoice(mis_hash, reply))?;
+            .request(2, |reply| {
+                FiberActorCommand::CancelInvoice(mismatch_hash, reply)
+            })?;
         self.until("probe5a cancel baseline trampoline invoice", |_| {
-            receive(&mut cancel_mis)?.transpose().map_err(Into::into)
+            receive(&mut cancel_mismatch)?
+                .transpose()
+                .map_err(Into::into)
         })?;
         self.until("probe5a baseline trampoline failed cleanly", |s| {
             Ok(
-                (s.runtime.payment_status(0, mis_hash) == Some(PaymentStatus::Failed))
+                (s.runtime.payment_status(0, mismatch_hash) == Some(PaymentStatus::Failed))
                     .then_some(()),
             )
         })?;
@@ -567,8 +571,8 @@ impl Driver {
         let bad_tlc = FiberMessage::add_tlc(AddTlc {
             channel_id: e01.channel,
             tlc_id: 77_777,
-            amount: mis_amount + 10 * 100_000_000,
-            payment_hash: mis_hash,
+            amount: mismatch_amount + 10 * 100_000_000,
+            payment_hash: mismatch_hash,
             expiry: self
                 .clock_ms()
                 .saturating_add(DEFAULT_FINAL_TLC_EXPIRY_DELTA * 2),

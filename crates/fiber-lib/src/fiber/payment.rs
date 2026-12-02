@@ -753,17 +753,15 @@ impl SendPaymentResponse {
         session: PaymentSession,
         store: &impl ChannelActorStateStore,
     ) -> Self {
-        let observed_preimage = session
-            .payment_preimage()
-            .or_else(|| {
-                session
-                    .attempts()
-                    .find_map(|attempt| attempt_fulfillment_preimage(attempt, store))
-            })
-            .filter(|preimage| {
-                Hash256::from(session.request.hash_algorithm().hash(*preimage))
-                    == session.request.payment_hash
-            });
+        let observed_preimage = session.payment_preimage().or_else(|| {
+            session
+                .attempts()
+                .find_map(|attempt| attempt_fulfillment_preimage(attempt, store))
+                .filter(|preimage| {
+                    Hash256::from(session.request.hash_algorithm().hash(*preimage))
+                        == session.request.payment_hash
+                })
+        });
         let status = session.effective_status(store);
         let mut response = Self::from_session_with_status(session, status);
         response.payment_preimage = observed_preimage;
