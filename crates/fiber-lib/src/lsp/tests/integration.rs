@@ -318,6 +318,7 @@ async fn wait_for_delivery_status(
                     "lsp_get_payment_delivery",
                     rpc_params![LspPaymentHashParams {
                         payment_hash: payment_hash.into(),
+                        tenant_id: None,
                     }],
                 )
                 .await;
