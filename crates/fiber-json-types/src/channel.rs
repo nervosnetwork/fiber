@@ -115,6 +115,14 @@ pub struct OpenChannelParams {
 
     /// The script used to receive the channel balance, an optional parameter,
     /// default value is the secp256k1_blake160_sighash_all script corresponding to the configured private key.
+    ///
+    /// For UDT channels, a shutdown script with more than 58 bytes of args also
+    /// increases the channel reserve by 1 CKB per extra byte. If the counterparty
+    /// force-closes and settles its side first, it can take the reserve above the
+    /// commitment cell's minimum capacity: about `args_len - 57` CKB (60 bytes of
+    /// args is about 3 CKB, roughly 2 CKB more than the default script). The UDT
+    /// balance itself is not affected. Keep args within 58 bytes, or use a
+    /// small-args proxy lock, if this matters.
     pub shutdown_script: Option<Script>,
 
     /// The delay time for the commitment transaction, must be an
@@ -348,7 +356,15 @@ pub struct AcceptChannelParams {
     pub funding_amount: u128,
 
     /// The script used to receive the channel balance, an optional parameter,
-    /// default value is the secp256k1_blake160_sighash_all script corresponding to the configured private key
+    /// default value is the secp256k1_blake160_sighash_all script corresponding to the configured private key.
+    ///
+    /// For UDT channels, a shutdown script with more than 58 bytes of args also
+    /// increases the channel reserve by 1 CKB per extra byte. If the counterparty
+    /// force-closes and settles its side first, it can take the reserve above the
+    /// commitment cell's minimum capacity: about `args_len - 57` CKB (60 bytes of
+    /// args is about 3 CKB, roughly 2 CKB more than the default script). The UDT
+    /// balance itself is not affected. Keep args within 58 bytes, or use a
+    /// small-args proxy lock, if this matters.
     pub shutdown_script: Option<Script>,
 
     /// The maximum total value of in-flight TLCs our side will accept from the peer, default is u128::MAX
