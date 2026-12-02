@@ -68,6 +68,103 @@ async fn get_payment_stored_preimage_respects_status_and_namespace() {
     assert_eq!(response.payment_preimage, Some(preimage));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn get_payment_recovers_exact_persisted_attempt_preimage_before_actor_wakeup() {
+    use ckb_types::core::TransactionBuilder;
+
+    use crate::{
+        fiber::payment::SendPaymentDataBuilder,
+        fiber::tests::create_test_channel_state_with_tlc,
+        fiber_types::{
+            HashAlgorithm, OutboundTlcStatus, PaymentHopData, RemoveTlcFulfill, RemoveTlcReason,
+            TLCId, TlcStatus,
+        },
+        tests::NetworkNode,
+    };
+
+    let node = NetworkNode::new_with_node_name("get-payment-persisted-fulfill").await;
+    let store = node.store.clone();
+    let core = FiberActorCore::new(
+        mpsc::channel(1).0,
+        node.chain_actor.clone(),
+        store.clone(),
+        None,
+        node.network_graph.clone(),
+        node.chain_client.clone(),
+    );
+    let preimage = Hash256::from([43; 32]);
+    let payment_hash = HashAlgorithm::CkbHash.hash(preimage.as_ref()).into();
+    let funding_tx = TransactionBuilder::default().build().data();
+    let request = SendPaymentDataBuilder::new(node.pubkey, 1_000, payment_hash)
+        .max_fee_amount(Some(0))
+        .build()
+        .unwrap();
+    let mut session = PaymentSession::new_session(&store, request, 1);
+    session.set_inflight_status();
+    let mut attempt = session.new_attempt(
+        7,
+        node.pubkey,
+        node.pubkey,
+        vec![PaymentHopData {
+            amount: 1_000,
+            expiry: u64::MAX,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            funding_tx_hash: funding_tx.calc_tx_hash().into(),
+            next_hop: Some(node.pubkey),
+            ..Default::default()
+        }],
+    );
+    attempt.set_inflight_status();
+    session.append_attempt(attempt.clone());
+    store.insert_attempt(attempt);
+    store.insert_payment_session(session);
+
+    let channel_id = Hash256::from([44; 32]);
+    let mut channel = create_test_channel_state_with_tlc(channel_id, 0, 1_000, payment_hash, None);
+    channel.funding_tx = Some(funding_tx);
+    let mut tlc = channel.tlc_state.received_tlcs.tlcs.pop().unwrap();
+    tlc.tlc_id = TLCId::Offered(0);
+    tlc.status = TlcStatus::Outbound(OutboundTlcStatus::RemoteRemoved);
+    tlc.attempt_id = Some(7);
+    tlc.removed_reason = Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+        payment_preimage: preimage,
+    }));
+    channel.tlc_state.offered_tlcs.tlcs.push(tlc);
+    store.insert_channel_actor_state_for_test(channel);
+
+    let response = core.on_get_payment(&payment_hash.into()).unwrap();
+    assert_eq!(response.status, PaymentStatus::Inflight);
+    assert_eq!(response.payment_preimage, Some(preimage));
+    assert_eq!(
+        store.get_payment_session(payment_hash).unwrap().status,
+        PaymentStatus::Inflight,
+        "the read-side recovery must not rewrite payment state"
+    );
+
+    let response = ractor::call_t!(
+        node.network_actor,
+        |reply| NetworkActorMessage::new_command(FiberActorCommand::GetPayment(
+            payment_hash.into(),
+            reply
+        )),
+        5_000
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(response.payment_preimage, Some(preimage));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if store.get_payment_session(payment_hash).unwrap().status == PaymentStatus::Success {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("get_payment must wake fulfillment reconciliation");
+}
+
 fn expect_admitted(admission: InboundFiberAdmission) -> FiberIngressPermit {
     match admission {
         InboundFiberAdmission::Admitted(permit) => permit,
@@ -210,6 +307,328 @@ fn public_messages_cannot_be_derived_as_fiber_messages() {
         GossipMessageUpdates::new(Vec::new()),
     ));
     assert!(FiberActorMessage::try_from(message).is_err());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_tenant_activity_ignores_applied_removed_tlcs_and_settled_closed_channels() {
+    use fiber_types::{
+        ChannelState, CloseFlags, CommitmentNumbers, HashAlgorithm, InboundTlcStatus, TLCId,
+        TlcInfo, TlcStatus,
+    };
+
+    use crate::store::sample::StoreSample;
+
+    let mut channel = ChannelActorState::samples(7)
+        .into_iter()
+        .next()
+        .expect("sample channel");
+    channel.state = ChannelState::ChannelReady;
+    channel.tlc_state.offered_tlcs.tlcs.clear();
+    channel.tlc_state.received_tlcs.tlcs.clear();
+
+    let make_tlc =
+        |id: u64, removed_confirmed_at: Option<u64>, applied_flags: AppliedFlags| TlcInfo {
+            status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+            tlc_id: TLCId::Received(id),
+            amount: 1_000,
+            payment_hash: Hash256::from([id as u8; 32]),
+            total_amount: None,
+            payment_secret: None,
+            attempt_id: None,
+            expiry: 1_000_000,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            onion_packet: None,
+            shared_secret: [0u8; 32],
+            is_trampoline_hop: false,
+            created_at: CommitmentNumbers::default(),
+            removed_reason: None,
+            forwarding_tlc: None,
+            removed_confirmed_at,
+            applied_flags,
+            upstream_tlc_key: None,
+        };
+
+    // 1. Confirmed AND applied failed/cancelled TLCs awaiting next commitment cleanup are idle.
+    channel.tlc_state.received_tlcs.tlcs.push(make_tlc(
+        1,
+        Some(12345),
+        AppliedFlags::ADD | AppliedFlags::REMOVE,
+    ));
+    assert_eq!(count_active_hosted_tlcs(&channel), 0);
+
+    // 2. Confirmed removal that has not been applied yet is still active.
+    channel
+        .tlc_state
+        .received_tlcs
+        .tlcs
+        .push(make_tlc(2, Some(12345), AppliedFlags::ADD));
+    assert_eq!(count_active_hosted_tlcs(&channel), 1);
+
+    // 3. Live uncommitted/active TLC is still active.
+    channel
+        .tlc_state
+        .received_tlcs
+        .tlcs
+        .push(make_tlc(3, None, AppliedFlags::ADD));
+    assert_eq!(count_active_hosted_tlcs(&channel), 2);
+
+    // 4. Force-closed channel awaiting on-chain settlement remains busy.
+    channel.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    assert_eq!(count_active_hosted_tlcs(&channel), 2);
+
+    // 5. Finalized force-closed channel (WAITING_ONCHAIN_SETTLEMENT cleared, settlement record
+    //    deleted) with a retained on-chain-settled TLC (`removed_confirmed_at = None`) is idle.
+    channel.tlc_state.received_tlcs.tlcs.clear();
+    channel.tlc_state.received_tlcs.tlcs.push(make_tlc(
+        4,
+        None,
+        AppliedFlags::ADD | AppliedFlags::REMOVE,
+    ));
+    channel.state = ChannelState::Closed(CloseFlags::UNCOOPERATIVE_LOCAL);
+    assert_eq!(count_active_hosted_tlcs(&channel), 0);
+
+    // 6. Cooperatively closed channel is idle.
+    channel.state = ChannelState::Closed(CloseFlags::COOPERATIVE);
+    assert_eq!(count_active_hosted_tlcs(&channel), 0);
+
+    // 7. Retained confirmed/applied removal with undelivered `session.remove_effects` keeps the
+    //    hosted tenant active until result delivery finishes.
+    channel.state = ChannelState::ChannelReady;
+    channel.tlc_state.received_tlcs.tlcs.clear();
+    let pending_delivery_tlc = make_tlc(5, Some(1), AppliedFlags::REMOVE);
+    channel
+        .tlc_state
+        .received_tlcs
+        .tlcs
+        .push(pending_delivery_tlc.clone());
+    assert_eq!(count_active_hosted_tlcs(&channel), 0);
+    channel
+        .session
+        .remove_effects
+        .push((pending_delivery_tlc, None));
+    assert_eq!(count_active_hosted_tlcs(&channel), 1);
+}
+
+#[test]
+fn to_be_accepted_channels_new_with_config_uses_funding_timeout_for_ordinary_offers() {
+    let config = FiberConfig::default();
+    let pending = ToBeAcceptedChannels::new_with_config(&config);
+    assert_eq!(
+        pending.ttl_ms,
+        config
+            .funding_timeout_seconds
+            .saturating_mul(1_000)
+            .max(1_000),
+        "ordinary manual-accept offers must use funding_timeout_seconds instead of external_funding_timeout_seconds"
+    );
+    assert!(
+        pending.ttl_ms
+            > config
+                .external_funding_timeout_seconds
+                .saturating_mul(1_000),
+        "default ordinary offer TTL must outlive the shorter 5-minute external funding timeout"
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "watchtower"))]
+#[test]
+fn pending_channel_offer_expired_leaves_active_watchtower_channel_intact() {
+    use fiber_types::{ChannelFeatures, NodeId, SettlementData, SettlementKey, WatchChannelKeys};
+
+    use crate::lsp_config::WatchtowerQuotas;
+    use crate::signing::SigningEvents;
+    use crate::watchtower::WatchtowerStore;
+
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let store = crate::store::open_store(temp_dir.path()).expect("open store");
+    let node_id = NodeId::local();
+    let active_channel_id = Hash256::from([0xAB; 32]);
+    let peer_a = Privkey::from_slice(&[1u8; 32]).pubkey();
+    let peer_b = Privkey::from_slice(&[2u8; 32]).pubkey();
+    let keys = WatchChannelKeys {
+        local_funding: peer_a,
+        remote_funding: peer_b,
+        local_settlement: SettlementKey::External(peer_a),
+        remote_settlement: peer_b,
+    };
+    store.insert_watch_channel(
+        node_id.clone(),
+        active_channel_id,
+        None,
+        keys,
+        SettlementData {
+            local_amount: 1000,
+            remote_amount: 1000,
+            tlcs: vec![],
+        },
+        ChannelFeatures::V2,
+    );
+
+    let events = SigningEvents::default();
+    crate::event_handler::forward_event_to_watchtower_store(
+        &events,
+        NetworkServiceEvent::PendingChannelOfferExpired(active_channel_id),
+        &store,
+        node_id.clone(),
+        &WatchtowerQuotas::default(),
+    );
+
+    assert!(
+        store
+            .get_watch_channels_with_nodes()
+            .into_iter()
+            .any(|(owner, data)| owner == node_id && data.channel_id == active_channel_id),
+        "PendingChannelOfferExpired must not remove an active watched channel"
+    );
+}
+
+fn test_pub_nonce(peer: Pubkey) -> musig2::PubNonce {
+    let compressed = peer.serialize();
+    let mut bytes = [0u8; 66];
+    bytes[..33].copy_from_slice(&compressed);
+    bytes[33..].copy_from_slice(&compressed);
+    musig2::PubNonce::from_bytes(&bytes).expect("valid test pub nonce")
+}
+
+#[test]
+fn to_be_accepted_channels_prune_expired_frees_stale_slots() {
+    let mut pending = ToBeAcceptedChannels {
+        total_number_limit: 2,
+        total_bytes_limit: 1024 * 1024,
+        ttl_ms: 10_000,
+        map: HashMap::default(),
+    };
+    let peer = Privkey::from_slice(&[31u8; 32]).pubkey();
+    let stale_id = Hash256::from([1u8; 32]);
+    let fresh_id = Hash256::from([2u8; 32]);
+    let dummy_open = OpenChannelV2 {
+        chain_hash: get_chain_hash(),
+        channel_id: stale_id,
+        funding_udt_type_script: None,
+        funding_amount: 100_000_000_000,
+        shutdown_script: Script::default(),
+        reserved_ckb_amount: 0,
+        funding_fee_rate: 1_000,
+        commitment_fee_rate: 1_000,
+        commitment_delay_epoch: 10,
+        max_tlc_value_in_flight: 100_000_000_000,
+        max_tlc_number_in_flight: 16,
+        funding_pubkey: peer,
+        tlc_basepoint: peer,
+        first_per_commitment_point: peer,
+        second_per_commitment_point: peer,
+        channel_announcement_nonce: None,
+        initial_commitment_nonce: test_pub_nonce(peer),
+        channel_flags: crate::fiber::types::ChannelFlags::empty(),
+        channel_features: 1,
+    };
+    pending.map.insert(
+        stale_id,
+        (
+            peer,
+            PendingOpenChannel {
+                open_channel: dummy_open.clone(),
+                created_at: 1_000,
+            },
+        ),
+    );
+    pending.map.insert(
+        fresh_id,
+        (
+            peer,
+            PendingOpenChannel {
+                open_channel: dummy_open,
+                created_at: 8_000,
+            },
+        ),
+    );
+
+    let expired = pending.prune_expired(12_000);
+    assert_eq!(expired, vec![stale_id]);
+    assert!(!pending.map.contains_key(&stale_id));
+    assert!(pending.map.contains_key(&fresh_id));
+}
+
+#[test]
+fn matches_cooperative_close_tx_detects_signed_closing_tx_hash() {
+    use crate::store::sample::StoreSample;
+    let mut channel = ChannelActorState::samples(11)
+        .into_iter()
+        .next()
+        .expect("sample channel");
+    channel.session.closing = None;
+    let peer = Privkey::from_slice(&[33u8; 32]).pubkey();
+    let tx = ckb_types::core::TransactionBuilder::default().build();
+    let expected_hash = tx.hash();
+    let other_hash = Byte32::from_slice(&[9u8; 32]).unwrap();
+    assert!(!matches_cooperative_close_tx(&channel, &expected_hash));
+
+    channel.session.closing = Some(crate::fiber_types::ClosingSessionV2 {
+        peer_wait_started_at: 0,
+        superseded_by_force_close: false,
+        own: crate::fiber_types::SigningNonceV2 {
+            seed: [0u8; 32],
+            channel_id: channel.id,
+            owner: peer,
+            number: 0,
+            purpose: crate::fiber_types::NoncePurposeV2::Closing,
+            public_nonce: test_pub_nonce(peer),
+            context: None,
+            signature: None,
+        },
+        shutdown: crate::fiber_types::gen::fiber::ShutdownV2::default(),
+        remote_shutdown: None,
+        transaction: Some(tx.data()),
+        response: None,
+        remote_response: None,
+    });
+    assert!(matches_cooperative_close_tx(&channel, &expected_hash));
+    assert!(!matches_cooperative_close_tx(&channel, &other_hash));
+}
+
+#[test]
+fn onchain_upstream_relay_already_handled_accepts_closed_upstream_channel() {
+    use crate::store::sample::StoreSample;
+    let mut upstream = ChannelActorState::samples(13)
+        .into_iter()
+        .next()
+        .expect("sample channel");
+    upstream.tlc_state.offered_tlcs.tlcs.clear();
+    upstream.tlc_state.received_tlcs.tlcs.clear();
+    let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+        TlcErr::new(TlcErrorCode::PermanentChannelFailure),
+        &[0u8; 32],
+    ));
+    upstream.state = ChannelState::ChannelReady;
+    assert!(!onchain_upstream_relay_already_handled(
+        &upstream, 1, &reason, false,
+    ));
+
+    upstream.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    assert!(onchain_upstream_relay_already_handled(
+        &upstream, 1, &reason, false,
+    ));
+
+    // A force-closed upstream channel awaiting on-chain settlement must NOT discard a
+    // fulfillment relay until an on-chain outcome is recorded or settlement finishes.
+    let fulfill = RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+        payment_preimage: Hash256::from([0xAA; 32]),
+    });
+    assert!(!onchain_upstream_relay_already_handled(
+        &upstream, 1, &fulfill, false,
+    ));
+    assert!(onchain_upstream_relay_already_handled(
+        &upstream, 1, &fulfill, true,
+    ));
+    upstream.state = ChannelState::Closed(CloseFlags::UNCOOPERATIVE_LOCAL);
+    assert!(onchain_upstream_relay_already_handled(
+        &upstream, 1, &fulfill, false,
+    ));
 }
 
 /// Test-only state carried by `FiberActorState`.

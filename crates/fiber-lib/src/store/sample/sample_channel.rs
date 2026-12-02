@@ -39,6 +39,7 @@ impl ChannelActorState {
             network: None,
             scheduled_channel_update_handle: None,
             pending_notify_settle_tlcs: vec![],
+            pending_removed_hold_tlcs: vec![],
             defer_peer_tlc_updates: false,
             deferred_peer_tlc_updates: VecDeque::new(),
             ephemeral_config: Default::default(),
@@ -49,6 +50,8 @@ impl ChannelActorState {
             musig2_agg_context_local_first: Default::default(),
             musig2_agg_context_remote_first: Default::default(),
             pending_remove_effects_v2: 0,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulation_tlc_settlements: None,
             pending_payment_notifications: Default::default(),
             replayed_tlc_updates_v2: 0,
             resigning_outgoing_v2: false,

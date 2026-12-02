@@ -7,6 +7,7 @@ use super::graph::NetworkGraphStateStore;
 use crate::mock_timestamp_as_millis_u64;
 use crate::now_timestamp_as_millis_u64;
 use ckb_types::packed::OutPoint;
+use ckb_types::prelude::Entity;
 use fiber_types::{ChannelUpdate, Pubkey, SessionRouteNode, TlcErr, TlcErrData, TlcErrorCode};
 pub use fiber_types::{Direction, TimedResult};
 use serde::{Deserialize, Serialize};
@@ -534,7 +535,11 @@ where
             fail_node,
             nodes_to_channel_map,
         } = result;
-        for ((channel, direction), pair_result) in pairs.into_iter() {
+        let mut sorted_pairs: Vec<_> = pairs.into_iter().collect();
+        sorted_pairs.sort_by(|((a_out, a_dir), _), ((b_out, b_dir), _)| {
+            (a_out.as_slice(), *a_dir as u8).cmp(&(b_out.as_slice(), *b_dir as u8))
+        });
+        for ((channel, direction), pair_result) in sorted_pairs {
             self.apply_pair_result(
                 channel,
                 direction,
@@ -554,7 +559,7 @@ where
                 .nodes_to_channel_map
                 .get(&fail_node)
                 .expect("channels not found");
-            let pairs: Vec<(OutPoint, Direction)> = self
+            let mut pairs: Vec<(OutPoint, Direction)> = self
                 .inner
                 .iter()
                 .flat_map(|((outpoint, direction), _)| {
@@ -565,6 +570,9 @@ where
                     }
                 })
                 .collect();
+            pairs.sort_by(|(a_out, a_dir), (b_out, b_dir)| {
+                (a_out.as_slice(), *a_dir as u8).cmp(&(b_out.as_slice(), *b_dir as u8))
+            });
 
             for (channel, direction) in pairs.into_iter() {
                 self.apply_pair_result(channel, direction, 0, false, now_timestamp_as_millis_u64());
@@ -615,29 +623,44 @@ where
         ret
     }
 
+    fn current_time(&self) -> u64 {
+        #[cfg(not(test))]
+        {
+            now_timestamp_as_millis_u64()
+        }
+        #[cfg(test)]
+        {
+            mock_timestamp_as_millis_u64()
+        }
+    }
+
+    fn decay_factor(time_elapsed: u64) -> f64 {
+        let exponent = -(time_elapsed as f64) / (DEFAULT_BIMODAL_DECAY_TIME as f64);
+        exponent.exp()
+    }
+
     // This factor approaches from 1 to 0 with time_elapsed getting larger,
     // is 1 when the success_time is now.
     fn time_factor(&self, time: u64) -> f64 {
-        #[cfg(not(test))]
-        let cur_time = now_timestamp_as_millis_u64();
-        #[cfg(test)]
-        let cur_time = mock_timestamp_as_millis_u64();
-        let time_elapsed = cur_time.saturating_sub(time);
-        let exponent = -(time_elapsed as f64) / (DEFAULT_BIMODAL_DECAY_TIME as f64);
-        exponent.exp()
+        let time_elapsed = self.current_time().saturating_sub(time);
+        Self::decay_factor(time_elapsed)
     }
 
     // with time passing, cannot_send return amount increasing, until it reach capacity
     // implies a channel marked with failed status will increasing it's probability gradually
     pub(crate) fn cannot_send(&self, fail_amount: u128, time: u64, capacity: u128) -> u128 {
-        let mut fail_amount = fail_amount;
-
-        if fail_amount > capacity {
-            fail_amount = capacity;
+        let fail_amount = fail_amount.min(capacity);
+        if fail_amount == 0 {
+            let time_elapsed = self.current_time().saturating_sub(time);
+            if time_elapsed < self.min_fail_relax_interval {
+                return 0;
+            }
+            let effective_elapsed = time_elapsed - self.min_fail_relax_interval;
+            let factor = Self::decay_factor(effective_elapsed);
+            let relaxed = ((capacity as f64) * (1.0 - factor)) as u128;
+            return relaxed.min(capacity);
         }
-
         let factor = self.time_factor(time);
-        let fail_amount = fail_amount.max(1);
         (fail_amount.saturating_mul((1.0 / factor) as u128)).min(capacity)
     }
 
@@ -683,6 +706,10 @@ where
         let fail_amount = fail_amount.min(capacity);
         let success_amount = success_amount.min(capacity);
 
+        if fail_amount == 0 {
+            return 0.0;
+        }
+
         if fail_amount == success_amount {
             // if the graph has latest information
             // we don't continue to calculate the probability
@@ -704,6 +731,13 @@ where
 
         if amount >= fail_amount {
             return 0.0;
+        }
+
+        // The learned lower bound is authoritative. Besides matching the routing-history
+        // contract, this avoids asking f64 integration to distinguish adjacent shannons at
+        // large CKB channel capacities, where the normalization interval can round to zero.
+        if amount <= success_amount {
+            return 1.0;
         }
 
         // safely convert amount, success_amount, fail_amount to f64

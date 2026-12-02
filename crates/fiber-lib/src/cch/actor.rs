@@ -22,10 +22,13 @@ use crate::cch::actions::{ActionDispatcher, CchOrderAction};
 use crate::cch::cch_fiber_agent::{CchFiberAgentActor, CchFiberAgentHttpBackend, CchFiberAgentRef};
 use crate::cch::order::CchOrderStateMachine;
 use crate::cch::scheduler::{CchOrderSchedulerActor, SchedulerArgs, SchedulerMessage};
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+use crate::cch::trackers::UNPAID_TRACKER_RESERVATION_TTL_SECS;
 use crate::cch::trackers::{
     CchTrackingEvent, InvoiceSource, InvoiceTrackingReservationResult, LndConnectionInfo,
-    LndTrackerActor, LndTrackerArgs, LndTrackerMessage, PaymentTrackingReservationResult,
-    RedactedCchTrackingEvent, MAX_TRACKED_INVOICES, MAX_TRACKED_PAYMENTS,
+    LndTrackerActor, LndTrackerArgs, LndTrackerMessage, PaymentSource,
+    PaymentTrackingReservationResult, RedactedCchTrackingEvent, MAX_TRACKED_INVOICES,
+    MAX_TRACKED_PAYMENTS,
 };
 use crate::cch::{CchConfig, CchError, CchOrderStore, CchStoreError, OutgoingFeeLimit};
 use crate::ckb::contracts::{get_script_by_contract, Contract};
@@ -185,6 +188,12 @@ pub enum CchMessage {
         port: RpcReplyPort<Result<CchOrder, CchError>>,
     },
 
+    ReceiveBTCWorkerCompleted {
+        payment_hash: Hash256,
+        result: Result<(CchOrder, bool), CchError>,
+        port: RpcReplyPort<Result<CchOrder, CchError>>,
+    },
+
     ResumeSendBTCOrderCreationWorkerCompleted {
         payment_hash: Hash256,
         retry_count: u32,
@@ -211,11 +220,247 @@ impl From<StoreChange> for CchMessage {
     }
 }
 
-pub struct CchActor<S>(std::marker::PhantomData<S>);
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[async_trait::async_trait]
+pub trait SimulatedLndBackend: Send + Sync {
+    async fn lookup_invoice(
+        &self,
+        payment_hash: Hash256,
+    ) -> Result<Option<lnrpc::Invoice>, CchError>;
+
+    async fn add_hold_invoice(
+        &self,
+        request: invoicesrpc::AddHoldInvoiceRequest,
+    ) -> Result<invoicesrpc::AddHoldInvoiceResp, CchError>;
+
+    async fn settle_invoice(&self, payment_hash: Hash256, preimage: Hash256) -> Result<()>;
+
+    async fn cancel_invoice(&self, payment_hash: Hash256) -> Result<()>;
+
+    async fn send_payment_v2(
+        &self,
+        payment_hash: Hash256,
+        outgoing_pay_req: String,
+        cltv_limit: i32,
+        fee_limit_sat: i64,
+        cch_actor_ref: ActorRef<CchMessage>,
+    ) -> Result<()>;
+
+    fn attach_event_port(&self, port: Arc<OutputPort<CchTrackingEvent>>);
+
+    fn on_track_invoice(&self, payment_hash: Hash256);
+
+    fn on_track_payment(&self, payment_hash: Hash256);
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+struct SimulatedLndInvoiceClient {
+    backend: Arc<dyn SimulatedLndBackend>,
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[async_trait::async_trait]
+impl LndInvoiceClient for SimulatedLndInvoiceClient {
+    async fn lookup_invoice(
+        &self,
+        payment_hash: Hash256,
+    ) -> Result<Option<lnrpc::Invoice>, CchError> {
+        self.backend.lookup_invoice(payment_hash).await
+    }
+
+    async fn add_hold_invoice(
+        &self,
+        request: invoicesrpc::AddHoldInvoiceRequest,
+    ) -> Result<invoicesrpc::AddHoldInvoiceResp, CchError> {
+        self.backend.add_hold_invoice(request).await
+    }
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+struct SimulatedLndTrackerActor {
+    backend: Arc<dyn SimulatedLndBackend>,
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+struct SimulatedLndTrackerState {
+    port: Arc<OutputPort<CchTrackingEvent>>,
+    tracked_invoices: HashMap<Hash256, (u64, bool)>,
+    tracked_payments: HashMap<Hash256, (u64, bool)>,
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[async_trait::async_trait]
+impl Actor for SimulatedLndTrackerActor {
+    type Msg = LndTrackerMessage;
+    type State = SimulatedLndTrackerState;
+    type Arguments = Arc<OutputPort<CchTrackingEvent>>;
+
+    async fn pre_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        port: Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        self.backend.attach_event_port(port.clone());
+        Ok(SimulatedLndTrackerState {
+            port,
+            tracked_invoices: HashMap::new(),
+            tracked_payments: HashMap::new(),
+        })
+    }
+
+    async fn handle(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        match message {
+            LndTrackerMessage::ReserveInvoiceTracking(hash, reply) => {
+                let now_secs = now_timestamp_as_millis_u64() / 1000;
+                let res = if state.tracked_invoices.contains_key(&hash) {
+                    InvoiceTrackingReservationResult::AlreadyTracked
+                } else {
+                    if state.tracked_invoices.len() >= MAX_TRACKED_INVOICES {
+                        let stale = state
+                            .tracked_invoices
+                            .iter()
+                            .filter_map(|(&h, &(reserved_at, accepted))| {
+                                if !accepted
+                                    && now_secs.saturating_sub(reserved_at)
+                                        >= UNPAID_TRACKER_RESERVATION_TTL_SECS
+                                {
+                                    Some((reserved_at, h))
+                                } else {
+                                    None
+                                }
+                            })
+                            .min_by_key(|&(reserved_at, h)| (reserved_at, h));
+                        if let Some((_, evicted_hash)) = stale {
+                            state.tracked_invoices.remove(&evicted_hash);
+                            state.port.send(CchTrackingEvent::InvoiceChanged {
+                                payment_hash: evicted_hash,
+                                source: InvoiceSource::Lightning,
+                                status: CkbInvoiceStatus::Expired,
+                                failure_reason: Some(
+                                    "Evicted unpaid invoice tracker after reservation TTL"
+                                        .to_string(),
+                                ),
+                            });
+                        }
+                    }
+                    if state.tracked_invoices.len() >= MAX_TRACKED_INVOICES {
+                        InvoiceTrackingReservationResult::CapacityExceeded
+                    } else {
+                        state.tracked_invoices.insert(hash, (now_secs, false));
+                        InvoiceTrackingReservationResult::Reserved
+                    }
+                };
+                let _ = reply.send(res);
+            }
+            LndTrackerMessage::TrackInvoice(hash) => {
+                let now_secs = now_timestamp_as_millis_u64() / 1000;
+                state
+                    .tracked_invoices
+                    .entry(hash)
+                    .or_insert((now_secs, false));
+                self.backend.on_track_invoice(hash);
+            }
+            LndTrackerMessage::MarkInvoiceAccepted(hash) => {
+                if let Some((_, accepted)) = state.tracked_invoices.get_mut(&hash) {
+                    *accepted = true;
+                }
+            }
+            LndTrackerMessage::StopTracking(hash) => {
+                state.tracked_invoices.remove(&hash);
+            }
+            LndTrackerMessage::ReservePaymentTracking(hash, reply) => {
+                let now_secs = now_timestamp_as_millis_u64() / 1000;
+                let res = if state.tracked_payments.contains_key(&hash) {
+                    PaymentTrackingReservationResult::AlreadyTracked
+                } else {
+                    if state.tracked_payments.len() >= MAX_TRACKED_PAYMENTS {
+                        let stale = state
+                            .tracked_payments
+                            .iter()
+                            .filter_map(|(&h, &(reserved_at, active))| {
+                                if !active
+                                    && now_secs.saturating_sub(reserved_at)
+                                        >= UNPAID_TRACKER_RESERVATION_TTL_SECS
+                                {
+                                    Some((reserved_at, h))
+                                } else {
+                                    None
+                                }
+                            })
+                            .min_by_key(|&(reserved_at, h)| (reserved_at, h));
+                        if let Some((_, evicted_hash)) = stale {
+                            state.tracked_payments.remove(&evicted_hash);
+                        }
+                    }
+                    if state.tracked_payments.len() >= MAX_TRACKED_PAYMENTS {
+                        PaymentTrackingReservationResult::CapacityExceeded
+                    } else {
+                        state.tracked_payments.insert(hash, (now_secs, false));
+                        PaymentTrackingReservationResult::Reserved
+                    }
+                };
+                let _ = reply.send(res);
+            }
+            LndTrackerMessage::RestorePaymentTracking(hash) => {
+                let now_secs = now_timestamp_as_millis_u64() / 1000;
+                state
+                    .tracked_payments
+                    .entry(hash)
+                    .or_insert((now_secs, false));
+            }
+            LndTrackerMessage::TrackPayment(hash) => {
+                let now_secs = now_timestamp_as_millis_u64() / 1000;
+                state
+                    .tracked_payments
+                    .entry(hash)
+                    .and_modify(|(_, active)| *active = true)
+                    .or_insert((now_secs, true));
+                self.backend.on_track_payment(hash);
+            }
+            LndTrackerMessage::StopTrackingPayment(hash) => {
+                state.tracked_payments.remove(&hash);
+            }
+            LndTrackerMessage::InvoiceTrackerCompleted { payment_hash, .. } => {
+                state.tracked_invoices.remove(&payment_hash);
+            }
+            LndTrackerMessage::PaymentTrackerCompleted { payment_hash, .. } => {
+                state.tracked_payments.remove(&payment_hash);
+            }
+            #[cfg(test)]
+            LndTrackerMessage::GetState(_) => {}
+        }
+        Ok(())
+    }
+}
+
+pub struct CchActor<S> {
+    _marker: std::marker::PhantomData<S>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulated_lnd: Option<Arc<dyn SimulatedLndBackend>>,
+}
 
 impl<S> Default for CchActor<S> {
     fn default() -> Self {
-        Self(std::marker::PhantomData)
+        Self {
+            _marker: std::marker::PhantomData,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulated_lnd: None,
+        }
+    }
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+impl<S> CchActor<S> {
+    pub fn with_simulated_lnd(backend: Arc<dyn SimulatedLndBackend>) -> Self {
+        Self {
+            _marker: std::marker::PhantomData,
+            simulated_lnd: Some(backend),
+        }
     }
 }
 
@@ -253,12 +498,16 @@ pub struct CchState<S> {
     pub(super) fiber_agent_ref: CchFiberAgentRef,
     pub(super) node_keypair: Option<(PublicKey, SecretKey)>,
     pub(super) lnd_connection: LndConnectionInfo,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub(super) simulated_lnd: Option<Arc<dyn SimulatedLndBackend>>,
     lnd_invoice_client: Arc<dyn LndInvoiceClient>,
     pub(super) lnd_tracker: ActorRef<LndTrackerMessage>,
     pub(super) scheduler: ActorRef<SchedulerMessage>,
     pub(super) store: S,
     task_tracker: TaskTracker,
     pending_receive_btc_creation_retries: HashSet<Hash256>,
+    active_receive_btc_creation_workers: HashSet<Hash256>,
+    active_receive_btc_requests: HashMap<Hash256, String>,
     pending_send_btc_creation_retries: HashSet<Hash256>,
     active_send_btc_creation_workers: HashSet<Hash256>,
     active_send_btc_requests: HashMap<Hash256, String>,
@@ -311,16 +560,34 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
             None => None,
         };
         let lnd_connection = LndConnectionInfo::new(lnd_rpc_url, cert, macaroon);
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let simulated_lnd = self.simulated_lnd.clone();
         #[cfg(test)]
-        let lnd_invoice_client = args.lnd_invoice_client.unwrap_or_else(|| {
+        let lnd_invoice_client: Arc<dyn LndInvoiceClient> =
+            args.lnd_invoice_client.unwrap_or_else(|| {
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if let Some(backend) = simulated_lnd.clone() {
+                    return Arc::new(SimulatedLndInvoiceClient { backend });
+                }
+                Arc::new(TonicLndInvoiceClient {
+                    connection: lnd_connection.clone(),
+                })
+            });
+        #[cfg(not(test))]
+        let lnd_invoice_client: Arc<dyn LndInvoiceClient> = {
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            if let Some(backend) = simulated_lnd.clone() {
+                Arc::new(SimulatedLndInvoiceClient { backend })
+            } else {
+                Arc::new(TonicLndInvoiceClient {
+                    connection: lnd_connection.clone(),
+                })
+            }
+            #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
             Arc::new(TonicLndInvoiceClient {
                 connection: lnd_connection.clone(),
             })
-        });
-        #[cfg(not(test))]
-        let lnd_invoice_client: Arc<dyn LndInvoiceClient> = Arc::new(TonicLndInvoiceClient {
-            connection: lnd_connection.clone(),
-        });
+        };
 
         let node_keypair = args.node_keypair.map(|kp| {
             let private_key: Privkey = <[u8; 32]>::try_from(kp.as_ref())
@@ -335,6 +602,29 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
 
         // Create LND tracker port and subscribe
         let lnd_port = Arc::new(OutputPort::default());
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let lnd_tracker = if let Some(backend) = simulated_lnd.clone() {
+            Actor::spawn_linked(
+                None,
+                SimulatedLndTrackerActor { backend },
+                lnd_port.clone(),
+                myself.get_cell(),
+            )
+            .await?
+            .0
+        } else {
+            LndTrackerActor::start(
+                LndTrackerArgs {
+                    port: lnd_port.clone(),
+                    lnd_connection: lnd_connection.clone(),
+                    tracker: args.tracker.clone(),
+                    token: args.token.clone(),
+                },
+                myself.get_cell(),
+            )
+            .await?
+        };
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
         let lnd_tracker = LndTrackerActor::start(
             LndTrackerArgs {
                 port: lnd_port.clone(),
@@ -390,12 +680,16 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
             store: args.store,
             node_keypair,
             lnd_connection,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulated_lnd,
             lnd_invoice_client,
             lnd_tracker,
             scheduler,
             task_tracker: args.tracker,
             currency: args.currency,
             pending_receive_btc_creation_retries: HashSet::new(),
+            active_receive_btc_creation_workers: HashSet::new(),
+            active_receive_btc_requests: HashMap::new(),
             pending_send_btc_creation_retries: HashSet::new(),
             active_send_btc_creation_workers: HashSet::new(),
             active_send_btc_requests: HashMap::new(),
@@ -437,7 +731,14 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
         };
 
         #[cfg(not(target_family = "wasm"))]
-        state.task_tracker.spawn_blocking(load_snapshot);
+        {
+            #[cfg(feature = "simulation")]
+            if crate::simulation::is_running() {
+                state.task_tracker.spawn(async move { load_snapshot() });
+                return Ok(());
+            }
+            state.task_tracker.spawn_blocking(load_snapshot);
+        }
         #[cfg(target_family = "wasm")]
         state.task_tracker.spawn(async move { load_snapshot() });
 
@@ -595,37 +896,88 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                     let _ = port.send(Err(CchError::StartupRecoveryInProgress));
                     return Ok(());
                 }
-                let payment_hash = CkbInvoice::from_str(&receive_btc.fiber_pay_req)
-                    .ok()
-                    .map(|invoice| *invoice.payment_hash());
-                let pending_error = match payment_hash {
-                    Some(payment_hash)
-                        if state
-                            .pending_receive_btc_creation_retries
-                            .contains(&payment_hash) =>
-                    {
-                        match state.get_receive_btc_order_creation_or_none(&payment_hash) {
-                            Ok(Some(creation)) => Some(
-                                state
-                                    .ensure_receive_btc_request_matches_creation(
-                                        &receive_btc.fiber_pay_req,
-                                        &creation,
-                                    )
-                                    .err()
-                                    .unwrap_or(CchError::ReceiveBTCOrderCreationInProgress(
-                                        payment_hash,
-                                    )),
-                            ),
-                            Ok(None) => None,
-                            Err(err) => Some(err),
-                        }
+                if port.is_closed() {
+                    return Ok(());
+                }
+                let payment_hash = match CkbInvoice::from_str(&receive_btc.fiber_pay_req) {
+                    Ok(invoice) => *invoice.payment_hash(),
+                    Err(err) => {
+                        let _ = port.send(Err(err.into()));
+                        return Ok(());
                     }
-                    _ => None,
                 };
-                let result = match pending_error {
-                    Some(err) => Err(err),
-                    None => state.receive_btc(receive_btc).await,
-                };
+                if state
+                    .active_receive_btc_creation_workers
+                    .contains(&payment_hash)
+                    || state
+                        .pending_receive_btc_creation_retries
+                        .contains(&payment_hash)
+                {
+                    let pending_error = match state
+                        .get_receive_btc_order_creation_or_none(&payment_hash)
+                    {
+                        Ok(Some(creation)) => Some(
+                            state
+                                .ensure_receive_btc_request_matches_creation(
+                                    &receive_btc.fiber_pay_req,
+                                    &creation,
+                                )
+                                .err()
+                                .unwrap_or(CchError::ReceiveBTCOrderCreationInProgress(
+                                    payment_hash,
+                                )),
+                        ),
+                        Ok(None) => match state.active_receive_btc_requests.get(&payment_hash) {
+                            Some(fiber_pay_req) if fiber_pay_req != &receive_btc.fiber_pay_req => {
+                                Some(CchError::ConflictingReceiveBTCRequest(payment_hash))
+                            }
+                            Some(_) => {
+                                Some(CchError::ReceiveBTCOrderCreationInProgress(payment_hash))
+                            }
+                            None => None,
+                        },
+                        Err(err) => Some(err),
+                    };
+                    if let Some(err) = pending_error {
+                        let _ = port.send(Err(err));
+                        return Ok(());
+                    }
+                    state
+                        .pending_receive_btc_creation_retries
+                        .remove(&payment_hash);
+                    state
+                        .active_receive_btc_creation_workers
+                        .remove(&payment_hash);
+                    state.active_receive_btc_requests.remove(&payment_hash);
+                }
+
+                let worker_state = state.clone();
+                state
+                    .active_receive_btc_creation_workers
+                    .insert(payment_hash);
+                state
+                    .active_receive_btc_requests
+                    .insert(payment_hash, receive_btc.fiber_pay_req.clone());
+                let myself = myself.clone();
+                state.task_tracker.spawn(async move {
+                    let result = worker_state.receive_btc(receive_btc).await;
+                    let _ = myself.send_message(CchMessage::ReceiveBTCWorkerCompleted {
+                        payment_hash,
+                        result,
+                        port,
+                    });
+                });
+                Ok(())
+            }
+            CchMessage::ReceiveBTCWorkerCompleted {
+                payment_hash,
+                result,
+                port,
+            } => {
+                state
+                    .active_receive_btc_creation_workers
+                    .remove(&payment_hash);
+                state.active_receive_btc_requests.remove(&payment_hash);
                 if let Ok((order, true)) = &result {
                     state
                         .pending_receive_btc_creation_retries
@@ -634,7 +986,7 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                     state.schedule_job_for_non_final_order(order);
                     let actions = ActionDispatcher::on_starting(order);
                     append_actions(myself, order.payment_hash, actions)?;
-                } else if let (Some(payment_hash), Err(err)) = (payment_hash, &result) {
+                } else if let Err(err) = &result {
                     if state
                         .get_receive_btc_order_creation_or_none(&payment_hash)?
                         .is_some()
@@ -1076,6 +1428,10 @@ impl<S: CchOrderStore> CchState<S> {
                 .send_message(LndTrackerMessage::RestorePaymentTracking(
                     order.payment_hash,
                 ))?;
+        } else if order.status != CchOrderStatus::Pending {
+            let _ = self
+                .lnd_tracker
+                .send_message(LndTrackerMessage::MarkInvoiceAccepted(order.payment_hash));
         }
 
         self.schedule_job_for_non_final_order(&order);
@@ -2211,6 +2567,21 @@ impl<S: CchOrderStore> CchState<S> {
                 return Ok(None);
             }
         }
+        if let CchTrackingEvent::PaymentChanged { source, .. } = &event {
+            let expected_source = match &order.incoming_invoice {
+                CchInvoice::Fiber(_) => PaymentSource::Lightning,
+                CchInvoice::Lightning(_) => PaymentSource::Fiber,
+            };
+            if *source != expected_source {
+                tracing::warn!(
+                    "Ignoring CCH payment event from {:?} for {:x}; expected {:?}",
+                    source,
+                    order.payment_hash,
+                    expected_source
+                );
+                return Ok(None);
+            }
+        }
         if order.status == CchOrderStatus::Pending
             && matches!(
                 &event,
@@ -2232,6 +2603,13 @@ impl<S: CchOrderStore> CchState<S> {
         }
 
         if CchOrderStateMachine::apply(&mut order, event.into())?.is_some() {
+            if matches!(&order.incoming_invoice, CchInvoice::Lightning(_))
+                && order.status == CchOrderStatus::IncomingAccepted
+            {
+                let _ = self
+                    .lnd_tracker
+                    .send_message(LndTrackerMessage::MarkInvoiceAccepted(order.payment_hash));
+            }
             self.store.update_cch_order(order.clone());
             Ok(Some(order))
         } else {
@@ -2333,6 +2711,7 @@ impl<S: CchOrderStore> CchState<S> {
                 let status = payment_session.status;
                 vec![CchTrackingEvent::PaymentChanged {
                     payment_hash: *payment_hash,
+                    source: PaymentSource::Fiber,
                     payment_preimage: *payment_preimage,
                     status,
                     failure_reason: None,
@@ -2345,6 +2724,7 @@ impl<S: CchOrderStore> CchState<S> {
                 use fiber_types::payment::PaymentStatus;
                 vec![CchTrackingEvent::PaymentChanged {
                     payment_hash: *payment_hash,
+                    source: PaymentSource::Fiber,
                     payment_preimage: None,
                     status: PaymentStatus::Inflight,
                     failure_reason: None,

@@ -19,8 +19,8 @@ use crate::fiber::network::{
     buffered_trampoline_upstream_status, BufferedTrampolineUpstreamStatus,
 };
 use crate::fiber::onchain_tlc_reconcile::{
-    collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_tlcs,
-    collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
+    collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_fulfilled_tlcs,
+    collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
     confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs, onchain_fulfilled_preimage,
     OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole, OnChainTlcSettlement,
@@ -111,7 +111,7 @@ use ractor::{
 };
 use secp256k1::{XOnlyPublicKey, SECP256K1};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::iter;
 #[cfg(test)]
 #[path = "tests/channel_session.rs"]
@@ -268,7 +268,11 @@ pub enum ChannelCommand {
     SubmitExternalFundingTx(Transaction, RpcReplyPort<Result<Hash256, String>>),
     #[cfg(any(test, feature = "bench"))]
     SetDeferPeerTlcUpdates(bool),
-    #[cfg(any(test, feature = "bench"))]
+    #[cfg(any(
+        test,
+        feature = "bench",
+        all(feature = "simulation", not(target_arch = "wasm32"))
+    ))]
     TestBarrier(RpcReplyPort<()>),
     /// Test-only commands. The payload and its handler live in `tests`.
     #[cfg(test)]
@@ -300,7 +304,11 @@ impl Display for ChannelCommand {
             ChannelCommand::SetDeferPeerTlcUpdates(enabled) => {
                 write!(f, "SetDeferPeerTlcUpdates [{enabled}]")
             }
-            #[cfg(any(test, feature = "bench"))]
+            #[cfg(any(
+                test,
+                feature = "bench",
+                all(feature = "simulation", not(target_arch = "wasm32"))
+            ))]
             ChannelCommand::TestBarrier(_) => write!(f, "TestBarrier"),
             #[cfg(test)]
             ChannelCommand::Test(_) => write!(f, "Test"),
@@ -472,6 +480,12 @@ pub struct ChannelEphemeralConfig {
     pub is_internal_channel: bool,
     // Runtime state for external funding flow; this is intentionally not persisted.
     pub external_funding: ExternalFundingRuntime,
+    /// Online commitment-ack peer-response wait already accrued before disconnecting, so repeated
+    /// disconnect/reconnect cycles cannot infinitely reset `PEER_CHANNEL_RESPONSE_TIMEOUT`.
+    pub paused_ack_peer_response_wait_ms: u64,
+    /// Online shutdown/closing peer-response wait already accrued before disconnecting, tracked
+    /// independently from commitment-ack wait.
+    pub paused_close_peer_response_wait_ms: u64,
 }
 
 impl Default for ChannelEphemeralConfig {
@@ -481,6 +495,8 @@ impl Default for ChannelEphemeralConfig {
             external_funding_timeout_seconds: DEFAULT_EXTERNAL_FUNDING_TIMEOUT_SECONDS,
             is_internal_channel: false,
             external_funding: Default::default(),
+            paused_ack_peer_response_wait_ms: 0,
+            paused_close_peer_response_wait_ms: 0,
         }
     }
 }
@@ -566,12 +582,67 @@ where
         self.remote_pubkey
     }
 
-    fn persist_state_and_publish_pending_effects(&self, state: &mut ChannelActorState) {
+    async fn persist_state_and_publish_pending_effects(&self, state: &mut ChannelActorState) {
+        self.persist_state_with_hold_tlcs_and_publish_pending_effects(state, &[])
+            .await;
+    }
+
+    async fn persist_state_with_hold_tlcs_and_publish_pending_effects(
+        &self,
+        state: &mut ChannelActorState,
+        hold_tlcs: &[(Hash256, HoldTlc)],
+    ) {
         let count = std::mem::take(&mut state.pending_remove_effects_v2);
+        let removed_hold_tlcs = std::mem::take(&mut state.pending_removed_hold_tlcs);
         let signing_update = self.signing_events.prepare(state);
-        self.store.insert_channel_actor_state(state.clone());
+        if hold_tlcs.is_empty() {
+            self.store.insert_channel_actor_state(state.clone());
+        } else {
+            self.store
+                .insert_channel_actor_state_with_hold_tlcs(state.clone(), hold_tlcs);
+        }
         signing_update.publish();
-        let updated_payments = std::mem::take(&mut state.pending_payment_notifications);
+        for (payment_hash, tlc_id) in removed_hold_tlcs {
+            self.store
+                .remove_payment_hold_tlc(&payment_hash, &state.id, tlc_id);
+            if super::settle_tlc_set_command::expire_received_invoice_if_unfulfillable(
+                &self.store,
+                payment_hash,
+            ) && !self.store.get_payment_hold_tlcs(payment_hash).is_empty()
+            {
+                let _ = self.network.send_message(FiberActorMessage::new_command(
+                    FiberActorCommand::SettleHoldTlcSet(payment_hash),
+                ));
+            }
+        }
+        let mut updated_payments: Vec<_> = std::mem::take(&mut state.pending_payment_notifications)
+            .into_iter()
+            .collect();
+        updated_payments.sort();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if updated_payments.iter().any(|session_key| {
+            state
+                .tlc_state
+                .offered_tlcs
+                .tlcs
+                .iter()
+                .chain(state.session.remove_effects.iter().map(|(tlc, _)| tlc))
+                .any(|tlc| {
+                    tlc.session_key() == *session_key
+                        && tlc.attempt_id.is_some()
+                        && tlc.forwarding_tlc.is_none()
+                        && matches!(
+                            tlc.removed_reason,
+                            Some(RemoveTlcReason::RemoveTlcFulfill(_))
+                        )
+                })
+        }) {
+            crate::simulation::after_channel_fulfill_persisted(
+                state.get_local_pubkey(),
+                state.get_id(),
+            )
+            .await;
+        }
         for payment_hash in updated_payments {
             self.network
                 .send_message(FiberActorMessage::new_command(
@@ -615,13 +686,19 @@ where
             if let FiberChannelMessage::ReestablishChannelV2(reestablish) = message {
                 return Box::pin(self.reestablish_v2(myself, state, reestablish)).await;
             }
-            // Do not accept replay or updates until both handshakes have been validated.
-            if state.recovery_peer_v2.is_none() {
+            // Gate replay and updates on the handshake. A peer that already aborted
+            // may never complete it; the TxAbort handler checks whether funding can abort.
+            if state.recovery_peer_v2.is_none()
+                && !matches!(&message, FiberChannelMessage::TxAbort(_))
+            {
                 return Ok(());
             }
         }
         if state.signing_context.is_awaiting_signature()
             && !matches!(message, FiberChannelMessage::ReestablishChannelV2(_))
+            && !(matches!(message, FiberChannelMessage::TxAbort(_))
+                && state.state.can_abort_funding()
+                && !state.has_submitted_local_external_funding())
         {
             return state.queue_pending_peer_message(message);
         }
@@ -691,17 +768,20 @@ where
                 state.handle_accept_channel_message(accept_channel)?;
                 let old_id = state.get_id();
                 state.fill_in_channel_id();
-
-                if state.ephemeral_config.external_funding.enabled {
-                    // External funding may pause while the initiator leaves the app to sign
-                    // the funding tx. Persist the channel and its opening records under the
-                    // final channel id atomically so reconnect/restart can still route the
-                    // later TxUpdate/CommitmentSigned without stranding opening records.
+                // External funding may pause while the initiator leaves the app to sign
+                // the funding tx. Persist the channel and its opening records under the
+                // final channel id atomically before publishing either event so
+                // reconnect/restart can still route later messages without stranding records.
+                {
                     let signing_update = self.signing_events.prepare(state);
                     self.store.move_channel_actor_state(&old_id, state.clone());
                     signing_update.publish_removed(old_id);
                     signing_update.publish();
+                }
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                crate::simulation::after_channel_id_rewrite(state.get_local_pubkey(), old_id).await;
 
+                if state.ephemeral_config.external_funding.enabled {
                     // For external funding, send a different event and transition to
                     // NegotiatingFunding(AWAITING_EXTERNAL_FUNDING).
                     self.network
@@ -736,7 +816,6 @@ where
                         ))
                         .expect(ASSUME_NETWORK_ACTOR_ALIVE);
                 } else {
-                    self.store.move_channel_actor_state(&old_id, state.clone());
                     // Normal flow: send ChannelAccepted to start funding collaboration
                     self.network
                         .send_message(FiberActorMessage::new_event(
@@ -919,6 +998,29 @@ where
                         )));
                     }
                     ChannelState::AwaitingTxSignatures(_) => {}
+                    ChannelState::AwaitingChannelReady(_)
+                        if state.should_local_send_tx_signatures_first()
+                            && state.latest_commitment_transaction().is_some() =>
+                    {
+                        let Some(funding_tx) = state.funding_tx.as_ref() else {
+                            return Err(ProcessingChannelError::InvalidState(format!(
+                                "Received TxSignatures in {:?} without funding transaction",
+                                state.state
+                            )));
+                        };
+                        let expected_witnesses: Vec<Vec<u8>> = funding_tx
+                            .witnesses()
+                            .into_iter()
+                            .map(|witness| witness.unpack())
+                            .collect();
+                        if tx_signatures.witnesses == expected_witnesses {
+                            return Ok(());
+                        }
+                        return Err(ProcessingChannelError::InvalidState(format!(
+                            "Received conflicting TxSignatures while channel is in state {:?}",
+                            state.state
+                        )));
+                    }
                     _ => {
                         return Err(ProcessingChannelError::InvalidState(format!(
                             "Received TxSignatures before commitment exchange completed; channel state is {:?}",
@@ -988,6 +1090,12 @@ where
                     state.update_state(ChannelState::AwaitingChannelReady(
                         AwaitingChannelReadyFlags::empty(),
                     ));
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    crate::simulation::after_funding_state(
+                        state.get_local_pubkey(),
+                        state.get_id(),
+                    )
+                    .await;
                     return Ok(());
                 }
 
@@ -1036,6 +1144,12 @@ where
                     state.update_state(ChannelState::AwaitingChannelReady(
                         AwaitingChannelReadyFlags::empty(),
                     ));
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    crate::simulation::after_funding_state(
+                        state.get_local_pubkey(),
+                        state.get_id(),
+                    )
+                    .await;
                     return Ok(());
                 }
 
@@ -1083,6 +1197,12 @@ where
                     state.update_state(ChannelState::AwaitingChannelReady(
                         AwaitingChannelReadyFlags::empty(),
                     ));
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    crate::simulation::after_funding_state(
+                        state.get_local_pubkey(),
+                        state.get_id(),
+                    )
+                    .await;
                     return Ok(());
                 } else {
                     state.handle_tx_signatures(Some(tx_signatures.witnesses))?;
@@ -1190,7 +1310,9 @@ where
                             state.state
                         )
                     };
-                    state.funding_abort_detail = Some(detail);
+                    state.funding_abort_detail = Some(detail.clone());
+                    self.store
+                        .persist_channel_open_failure_detail(&state.get_id(), detail);
                     state.update_state(ChannelState::Closed(CloseFlags::FUNDING_ABORTED));
                     myself.stop(Some("Funding abort".to_string()));
                 }
@@ -1373,7 +1495,7 @@ where
                     );
                     if state.pending_remove_effects_v2 > 0 {
                         // Publish earlier successes before force close can supersede their outbox.
-                        self.persist_state_and_publish_pending_effects(state);
+                        self.persist_state_and_publish_pending_effects(state).await;
                     }
                     self.notify_network_actor_shutdown_me(state);
                     break;
@@ -1837,6 +1959,16 @@ where
                 return Err(ProcessingChannelError::FinalInvoiceInvalid(invoice_status));
             }
 
+            if state.funding_udt_type_script.as_ref() != invoice.udt_type_script() {
+                error!(
+                    "UDT type script mismatch for invoice payment: {:?}, channel: {:?}, invoice: {:?}",
+                    payment_hash, state.funding_udt_type_script, invoice.udt_type_script()
+                );
+                return Err(ProcessingChannelError::InvalidParameter(
+                    "UDT type script not match".to_string(),
+                ));
+            }
+
             let invoice_hash_algorithm = invoice.hash_algorithm().copied().unwrap_or_default();
             if hash_algorithm != invoice_hash_algorithm {
                 error!(
@@ -1923,8 +2055,19 @@ where
             }
         }
 
-        let preimage =
-            final_payment_preimage.or_else(|| self.store.get_preimage(&add_tlc.payment_hash));
+        if invoice.is_some() && final_payment_preimage.is_some() {
+            error!(
+                "onion-supplied preimage is not allowed for invoice payment: {:?}",
+                payment_hash
+            );
+            return Err(ProcessingChannelError::FinalIncorrectPreimage);
+        }
+
+        let preimage = if invoice.is_some() {
+            self.store.get_preimage(&add_tlc.payment_hash)
+        } else {
+            final_payment_preimage.or_else(|| self.store.get_preimage(&add_tlc.payment_hash))
+        };
         if let Some(preimage) = preimage {
             let filled_payment_hash: Hash256 = hash_algorithm.hash(preimage).into();
             if add_tlc.payment_hash != filled_payment_hash {
@@ -1942,8 +2085,10 @@ where
                     .insert_payment_custom_records(&payment_hash, custom_records);
             }
 
-            // Don't call self.store_preimage here, because it will reveal the preimage to watchtower.
-            self.store.insert_preimage(payment_hash, preimage);
+            if invoice.is_none() {
+                // Don't call self.store_preimage here, because it will reveal the preimage to watchtower.
+                self.store.insert_preimage(payment_hash, preimage);
+            }
         } else if invoice.is_none() {
             // Preimage is required for TLC without associated invoice.
             error!("preimage is not found for payment hash: {:?}", payment_hash);
@@ -2254,8 +2399,11 @@ where
         if let RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill { payment_preimage }) = &reason {
             self.store_preimage(payment_hash, *payment_preimage);
         }
-        self.store
-            .remove_payment_hold_tlc(&payment_hash, &state.id, command.id);
+        // Keep the invoice hold durable until the updated channel state carrying this removal
+        // has been persisted, so a crash before channel save can still recover settlement.
+        state
+            .pending_removed_hold_tlcs
+            .push((payment_hash, command.id));
 
         let remove_tlc = RemoveTlc {
             channel_id: state.get_id(),
@@ -2317,6 +2465,7 @@ where
 
         state.align_force_close_commitment_numbers();
         state.signing_context.cancel_request();
+        state.clear_reestablish_and_wait_state();
 
         if let Some(close) = state.session.closing.as_mut() {
             close.superseded_by_force_close = true;
@@ -2333,6 +2482,9 @@ where
                 ),
             ))
             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::after_force_close_broadcast(state.get_local_pubkey(), state.id).await;
 
         state.update_state(ChannelState::ShuttingDown(
             ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION,
@@ -2550,7 +2702,18 @@ where
                 .expect("queue length");
             let done = match &operation {
                 // Fulfill preimages were saved on enqueue; existing TLCs now settle on-chain.
-                RetryableTlcOperation::RemoveTlc(_, _) => true,
+                // Preserve queued failures on the TLC so closed-channel settlement/recovery
+                // cannot mistake a rejected TLC (e.g., UDT mismatch) for a claimable payment.
+                RetryableTlcOperation::RemoveTlc(tlc_id, reason) => {
+                    if let RemoveTlcReason::RemoveTlcFail(_) = reason {
+                        if let Some(tlc) = state.tlc_state.get_mut(tlc_id) {
+                            if tlc.removed_reason.is_none() {
+                                tlc.removed_reason = Some(reason.clone());
+                            }
+                        }
+                    }
+                    true
+                }
                 RetryableTlcOperation::AddTlc(command) => {
                     if let Some(previous) = command.previous_tlc {
                         let upstream = self
@@ -2675,7 +2838,7 @@ where
         }
         if changed {
             // This also runs during startup, before any message-tail save.
-            self.persist_state_and_publish_pending_effects(state);
+            self.persist_state_and_publish_pending_effects(state).await;
         }
         for command in local_failures {
             self.post_add_tlc_command(
@@ -2810,11 +2973,12 @@ where
             return false;
         }
 
-        let pending: Vec<(TLCId, [u8; 32])> = state
+        let mut pending: Vec<(TLCId, [u8; 32])> = state
             .waiting_forward_tlc_tasks
             .iter()
             .map(|(tlc_id, shared_secret)| (*tlc_id, *shared_secret))
             .collect();
+        pending.sort_unstable_by_key(|(tlc_id, _)| (tlc_id.is_offered(), u64::from(*tlc_id)));
         let pending_count = pending.len();
         let index = self.forwarded_tlc_index();
         let channel_id = state.get_id();
@@ -3012,6 +3176,14 @@ where
             ChannelCommand::FundingTxSigned(tx, reply) => {
                 let result = state.apply_funding_tx_signed(tx);
                 let _ = reply.send(result.clone().map_err(|err| err.to_string()));
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if result.is_ok() && matches!(state.state, ChannelState::AwaitingChannelReady(_)) {
+                    crate::simulation::after_funding_state(
+                        state.get_local_pubkey(),
+                        state.get_id(),
+                    )
+                    .await;
+                }
                 result
             }
             ChannelCommand::CommitmentSigned(rpc_reply) => {
@@ -3030,7 +3202,7 @@ where
                 if queued {
                     self.register_retryable_tlc_add(myself, state, command.clone());
                 }
-                self.persist_state_and_publish_pending_effects(state);
+                self.persist_state_and_publish_pending_effects(state).await;
                 if !queued {
                     self.post_add_tlc_command(myself, state, command, &res);
                 }
@@ -3055,7 +3227,7 @@ where
                         // Persist before acking: on-chain relay callers treat this reply as
                         // proof that the upstream removal is durable. The handler-end persist
                         // would leave a crash window between reply and disk.
-                        self.persist_state_and_publish_pending_effects(state);
+                        self.persist_state_and_publish_pending_effects(state).await;
                         let _ = reply.send(Ok(()));
                         Ok(())
                     }
@@ -3130,7 +3302,7 @@ where
                     Err(ProcessingChannelError::InvalidState("Upstream forwarding owner is not recoverable yet".to_owned()))
                 };
                 if outcome.is_ok() {
-                    self.persist_state_and_publish_pending_effects(state);
+                    self.persist_state_and_publish_pending_effects(state).await;
                 }
                 let _ = reply.send(outcome.clone());
                 outcome
@@ -3162,7 +3334,11 @@ where
                 }
                 Ok(())
             }
-            #[cfg(any(test, feature = "bench"))]
+            #[cfg(any(
+                test,
+                feature = "bench",
+                all(feature = "simulation", not(target_arch = "wasm32"))
+            ))]
             ChannelCommand::TestBarrier(reply) => {
                 let _ = reply.send(());
                 Ok(())
@@ -3249,8 +3425,10 @@ where
             .collect();
 
         for tlc in &committed_tlcs {
-            // An invoice with the same hash does not make a forwarded TLC a local payment.
-            if !state.can_auto_fulfill_received_tlc(tlc) {
+            // An invoice with the same hash does not make a forwarded or unapplied TLC a local payment.
+            if !tlc.applied_flags.contains(AppliedFlags::ADD)
+                || !state.can_auto_fulfill_received_tlc(tlc)
+            {
                 continue;
             }
             let tlc_id = tlc.tlc_id;
@@ -3266,11 +3444,32 @@ where
             );
 
             if let Some(invoice) = self.store.get_invoice(&payment_hash) {
-                if !is_invoice_fulfilled(&invoice, std::iter::once(tlc)) {
+                if !super::settle_tlc_set_command::is_tlc_eligible_for_invoice(state, tlc, &invoice)
+                    || !is_invoice_fulfilled(&invoice, std::iter::once(tlc))
+                {
                     continue;
                 }
-                // Hold invoices stay pending until the preimage-reveal path settles stored hold TLCs.
-                if self.store.get_invoice_status(&payment_hash) != Some(CkbInvoiceStatus::Open) {
+                // Hold/MPP invoices stay on the hold-set settlement path. Immediate single-path
+                // invoices also persist their selected `(channel_id, tlc_id)` in
+                // `payment_hold_tlcs` before marking the invoice `Received`, so after a crash
+                // prior to `RemoveTlc(Fulfill)` persistence only that exact selection recovers.
+                let status = self.store.get_invoice_status(&payment_hash);
+                if status == Some(CkbInvoiceStatus::Received) {
+                    let is_selected_pending_tlc = self
+                        .store
+                        .get_payment_hold_tlcs(payment_hash)
+                        .iter()
+                        .any(|hold| hold.channel_id == state.id && hold.tlc_id == id);
+                    if is_selected_pending_tlc {
+                        self.network
+                            .send_message(FiberActorMessage::new_command(
+                                FiberActorCommand::SettleReceivedHoldTlcSet(payment_hash),
+                            ))
+                            .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                    }
+                    continue;
+                }
+                if status != Some(CkbInvoiceStatus::Open) {
                     continue;
                 }
 
@@ -3398,9 +3597,6 @@ where
             )
             .await?;
             return Ok(true);
-        }
-        if !state.is_ready() {
-            return Ok(false);
         }
         let expired_tlcs: Vec<_> = state
             .tlc_state
@@ -3540,7 +3736,16 @@ where
         // avoids applying the same payer outcome twice in one reconciliation pass.
         let confirmed_payer_tlcs = collect_onchain_confirmed_payer_tlcs(state, &self.store);
         // Collect first so we don't borrow `tlc_state` across the state mutations and message sends.
-        let fulfilled = collect_onchain_fulfilled_tlcs(state, &self.store);
+        let mut fulfilled = collect_onchain_fulfilled_tlcs(state, &self.store);
+        let excluded_fulfilled = collect_onchain_excluded_fulfilled_tlcs(state, &self.store);
+        for tlc in excluded_fulfilled {
+            if !fulfilled
+                .iter()
+                .any(|existing| existing.tlc_id == tlc.tlc_id)
+            {
+                fulfilled.push(tlc);
+            }
+        }
 
         let has_fulfilled = !fulfilled.is_empty();
 
@@ -3579,11 +3784,20 @@ where
                                 },
                             ))
                             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                        payer_effects_applied = false;
                     } else {
                         self.store.insert_preimage(tlc.payment_hash, tlc.preimage);
-                        state.tlc_state.set_offered_tlc_removed(id, fulfill.clone());
+                        if state
+                            .tlc_state
+                            .get(&tlc.tlc_id)
+                            .is_some_and(|existing| existing.removed_reason.is_none())
+                        {
+                            state.tlc_state.set_offered_tlc_removed(id, fulfill.clone());
+                        }
                         if let Some(attempt_id) = tlc.attempt_id {
-                            state.notify_payment_hash_v2(tlc.payment_hash);
+                            state
+                                .pending_payment_notifications
+                                .insert(tlc.session_key());
                             let confirmed = OnChainConfirmedPayerTlc {
                                 upstream_tlc_key: tlc.upstream_tlc_key,
                                 tlc_id: tlc.tlc_id,
@@ -3599,6 +3813,8 @@ where
                             } else {
                                 payer_effects_applied = false;
                             }
+                        } else if let Some(existing) = state.tlc_state.get_mut(&tlc.tlc_id) {
+                            existing.applied_flags.insert(AppliedFlags::REMOVE);
                         }
                     }
                 }
@@ -3616,7 +3832,9 @@ where
             if self.reconcile_onchain_payer_tlc(channel_id, tlc).await {
                 if confirm_onchain_payer_fulfill(state, tlc) {
                     self.store.insert_preimage(tlc.payment_hash, tlc.preimage);
-                    state.notify_payment_hash_v2(tlc.payment_hash);
+                    state
+                        .pending_payment_notifications
+                        .insert(tlc.session_key());
                 }
             } else {
                 payer_effects_applied = false;
@@ -3627,7 +3845,9 @@ where
             let signing_update = self.signing_events.prepare(state);
             self.store.insert_channel_actor_state(state.clone());
             signing_update.publish();
-            for payment_hash in onchain_fulfilled_invoice_hashes {
+            let mut hashes: Vec<_> = onchain_fulfilled_invoice_hashes.into_iter().collect();
+            hashes.sort_unstable();
+            for payment_hash in hashes {
                 self.network
                     .send_message(FiberActorMessage::new_command(
                         FiberActorCommand::SettleOnChainFulfilledInvoice(payment_hash),
@@ -3681,13 +3901,14 @@ where
             })
             .collect();
         for (id, reason) in offered_updates {
-            let hash = state.tlc_state.set_offered_tlc_removed(id, reason);
-            if state
+            let _hash = state.tlc_state.set_offered_tlc_removed(id, reason);
+            if let Some(session_key) = state
                 .tlc_state
                 .get(&TLCId::Offered(id))
-                .is_some_and(|tlc| tlc.attempt_id.is_some() && tlc.forwarding_tlc.is_none())
+                .filter(|tlc| tlc.attempt_id.is_some() && tlc.forwarding_tlc.is_none())
+                .map(TlcInfo::session_key)
             {
-                state.notify_payment_hash_v2(hash);
+                state.pending_payment_notifications.insert(session_key);
             }
         }
 
@@ -3733,7 +3954,9 @@ where
             let signing_update = self.signing_events.prepare(state);
             self.store.insert_channel_actor_state(state.clone());
             signing_update.publish();
-            for payment_hash in invoice_hashes {
+            let mut hashes: Vec<_> = invoice_hashes.into_iter().collect();
+            hashes.sort_unstable();
+            for payment_hash in hashes {
                 self.network
                     .send_message(FiberActorMessage::new_command(
                         FiberActorCommand::SettleOnChainFulfilledInvoice(payment_hash),
@@ -3753,16 +3976,23 @@ where
             let payment_hash = state.tlc_state.set_received_tlc_removed(tlc.tlc_id, reason);
             self.store
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc.tlc_id);
+            if super::settle_tlc_set_command::expire_received_invoice_if_unfulfillable(
+                &self.store,
+                payment_hash,
+            ) && !self.store.get_payment_hold_tlcs(payment_hash).is_empty()
+            {
+                let _ = self.network.send_message(FiberActorMessage::new_command(
+                    FiberActorCommand::SettleHoldTlcSet(payment_hash),
+                ));
+            }
         }
     }
 
     fn fail_onchain_excluded_tlcs(&self, state: &mut ChannelActorState) -> bool {
         let mut applied = true;
         for tlc in collect_onchain_excluded_tlcs(state, &self.store) {
-            let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                TlcErr::new(TlcErrorCode::PermanentChannelFailure),
-                &tlc.shared_secret,
-            ));
+            let session_key = tlc.session_key();
+            let reason = tlc.remove_reason(TlcErrorCode::PermanentChannelFailure);
             match tlc.role {
                 OnChainTimeoutTlcRole::Forwarded {
                     forwarding_channel_id,
@@ -3786,7 +4016,7 @@ where
                     self.network
                         .send_message(FiberActorMessage::new_event(
                             FiberActorEvent::TlcRemoveReceived(
-                                tlc.session_key(),
+                                session_key,
                                 attempt_id,
                                 reason,
                                 Some((state.get_id(), tlc.tlc_id)),
@@ -4117,7 +4347,7 @@ where
             tx.calc_tx_hash()
         );
         state.ephemeral_config.external_funding.unsigned_funding_tx = Some(tx);
-        state.ephemeral_config.external_funding.started_at = Some(SystemTime::now());
+        state.ephemeral_config.external_funding.started_at = Some(fiber_types::system_time_now());
         state.persist_external_funding_state();
         state.update_state(ChannelState::NegotiatingFunding(
             NegotiatingFundingFlags::AWAITING_EXTERNAL_FUNDING,
@@ -4219,6 +4449,9 @@ where
                 let flags = flags | AwaitingChannelReadyFlags::OUR_CHANNEL_READY;
                 state.update_state(ChannelState::AwaitingChannelReady(flags));
                 self.store.insert_channel_actor_state(state.clone());
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                crate::simulation::after_funding_state(state.get_local_pubkey(), state.get_id())
+                    .await;
                 self.network
                     .send_message(FiberActorMessage::new_command(
                         FiberActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
@@ -4234,6 +4467,8 @@ where
             }
             ChannelEvent::PeerReconnected => {
                 state.on_peer_reconnected();
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                crate::simulation::after_reestablish_sent(state.get_local_pubkey(), state.id).await;
                 if state.reestablishing {
                     myself.send_after(state.reestablish_timeout_delay(), || {
                         ChannelActorMessage::Event(ChannelEvent::CheckActiveChannel)
@@ -4297,6 +4532,10 @@ where
                         }
                         _ => "Funding aborted",
                     };
+                    if let Some(detail) = state.funding_abort_detail.clone() {
+                        self.store
+                            .persist_channel_open_failure_detail(&state.get_id(), detail);
+                    }
                     state.update_state(ChannelState::Closed(CloseFlags::FUNDING_ABORTED));
                     let abort_message = FiberMessageWithTarget {
                         target: state.get_remote_pubkey(),
@@ -4438,21 +4677,23 @@ where
                 {
                     let session = &mut state.session;
                     // `retain` removes an entry exactly when this lookup finds one, so the
-                    // payment hash also tells us whether the outbox changed.
-                    let payment_hash = session
+                    // captured payment hash and scoped session key also tell us whether the
+                    // outbox changed. Capture the full `PaymentSessionKey` before `retain`
+                    // drops the last copy of `upstream_tlc_key` for scoped trampoline sessions.
+                    let removed = session
                         .remove_effects
                         .iter()
                         .find(|(tlc, _)| {
                             tlc.tlc_id == tlc_id && tlc.removed_reason.as_ref() == Some(&reason)
                         })
-                        .map(|(tlc, _)| tlc.payment_hash);
+                        .map(|(tlc, _)| (tlc.payment_hash, tlc.session_key()));
                     session.remove_effects.retain(|(tlc, _)| {
                         tlc.tlc_id != tlc_id || tlc.removed_reason.as_ref() != Some(&reason)
                     });
-                    if let Some(hash) = payment_hash {
+                    if let Some((hash, session_key)) = removed {
                         // Include retired TLCs in the message-tail notification,
                         // published only after the outbox acknowledgement is saved.
-                        state.notify_payment_hash_v2(hash);
+                        state.pending_payment_notifications.insert(session_key);
                         let retain_invoice_preimage = self.store.has_invoice_preimage(&hash)
                             && self.store.get_invoice_status(&hash) == Some(CkbInvoiceStatus::Open);
                         if matches!(reason, RemoveTlcReason::RemoveTlcFulfill(_))
@@ -4492,13 +4733,13 @@ where
                             && tlc.attempt_id.is_some()
                             && tlc.forwarding_tlc.is_none()
                         {
-                            changed_payment = Some(tlc.payment_hash);
+                            changed_payment = Some(tlc.session_key());
                         }
                         tlc.applied_flags.insert(AppliedFlags::REMOVE);
                     }
                 }
-                if let Some(hash) = changed_payment {
-                    state.notify_payment_hash_v2(hash);
+                if let Some(session_key) = changed_payment {
+                    state.pending_payment_notifications.insert(session_key);
                 }
                 if state.is_waiting_onchain_settlement() && state.is_onchain_settlement_confirmed()
                 {
@@ -4558,8 +4799,12 @@ where
         timeout_seconds: u64,
     ) {
         let event_factory = || ChannelActorMessage::Event(ChannelEvent::CheckFundingTimeout);
-        match funding_timeout_check_delay(created_at.elapsed().unwrap_or_default(), timeout_seconds)
-        {
+        match funding_timeout_check_delay(
+            fiber_types::system_time_now()
+                .duration_since(created_at)
+                .unwrap_or_default(),
+            timeout_seconds,
+        ) {
             Some(timeout) => {
                 // timeout in future
                 myself.send_after(timeout, event_factory);
@@ -4900,6 +5145,7 @@ where
             *reserved_ckb_amount,
             *commitment_fee_rate,
             funding_udt_type_script,
+            &local_shutdown_script,
             shutdown_script,
             max_tlc_number_in_flight,
             *remote_max_tlc_number_in_flight,
@@ -5388,7 +5634,7 @@ where
                 Box::pin(self.resume_external_v2(&myself, &mut state, request.transition()))
                     .await?;
             }
-            self.checkpoint_external_wait(&mut state);
+            self.checkpoint_external_wait(&mut state).await;
             if !state.signing_context.is_awaiting_signature()
                 && state.ensure_v2_not_quarantined().is_ok()
                 && state.peer_response_wait_v2().is_some()
@@ -5408,6 +5654,8 @@ where
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::before_actor_message(myself.get_id()).await;
         trace!(
             "Channel actor processing message: peer: {:?} id: {:?}, state: {:?}, message: {:?}",
             state.get_local_pubkey(),
@@ -5426,6 +5674,7 @@ where
         let signature_exchange_was_finished =
             Self::funding_signature_exchange_finished(state.state);
 
+        let mut rejected_peer_message = false;
         match message {
             #[cfg(test)]
             ChannelActorMessage::Test(message) => {
@@ -5435,6 +5684,7 @@ where
                 if let Err(error) =
                     Box::pin(self.handle_peer_message(&myself, state, message.clone())).await
                 {
+                    rejected_peer_message = true;
                     error!(
                         "{:?} Error while processing channel message: {:?} with message: {:?}",
                         state.get_local_pubkey(),
@@ -5469,6 +5719,24 @@ where
             }
         }
 
+        // Avoid 1-to-1 SQLite write amplification when a rejected invalid peer message did not
+        // mutate any persistent channel state or enqueue any side effects.
+        if rejected_peer_message
+            && !state.needs_backup
+            && state.pending_notify_settle_tlcs.is_empty()
+            && state.pending_removed_hold_tlcs.is_empty()
+            && state.pending_payment_notifications.is_empty()
+            && state.pending_remove_effects_v2 == 0
+            && signature_exchange_was_finished
+                == Self::funding_signature_exchange_finished(state.state)
+        {
+            if let Some(saved) = self.store.get_channel_actor_state(&state.id) {
+                if persisted_core_eq(&saved.core, &state.core) {
+                    return Ok(());
+                }
+            }
+        }
+
         // The funding confirmation may have arrived before the last signature.
         // Resume it once when this message finishes the signature exchange.
         if !signature_exchange_was_finished
@@ -5485,11 +5753,27 @@ where
 
         // take the pending settlement tlc set
         let pending_notify_tlcs = std::mem::take(&mut state.pending_notify_settle_tlcs);
+        let channel_id = state.get_id();
+        let hold_tlcs: Vec<(Hash256, HoldTlc)> = pending_notify_tlcs
+            .iter()
+            .filter(|pending| pending.pending_notify_should_hold())
+            .map(|pending| {
+                (
+                    pending.payment_hash,
+                    HoldTlc {
+                        channel_id,
+                        tlc_id: pending.tlc_id,
+                        hold_expire_at: pending.hold_expire_at.unwrap_or_default(),
+                    },
+                )
+            })
+            .collect();
 
         if state.ephemeral_config.external_funding.enabled {
             state.persist_external_funding_state();
         }
-        self.persist_state_and_publish_pending_effects(state);
+        self.persist_state_with_hold_tlcs_and_publish_pending_effects(state, &hold_tlcs)
+            .await;
         if matches!(state.state, ChannelState::Closed(_))
             && !state.is_waiting_onchain_settlement()
             && !state.has_pending_tlc_delivery()
@@ -5506,23 +5790,15 @@ where
             state.needs_backup = false;
         }
 
-        let channel_id = state.get_id();
-        let mut immediate_tlc_sets = HashMap::<Hash256, Vec<(Hash256, u64)>>::new();
-        let mut hold_tlc_sets = HashSet::new();
+        // A commitment can release several invoices. Keep their mailbox order stable.
+        let mut immediate_tlc_sets = BTreeMap::<Hash256, Vec<(Hash256, u64)>>::new();
+        let mut hold_tlc_sets = BTreeSet::new();
         // try to settle down tlc set
         for pending_notify_tlc in pending_notify_tlcs {
             // Hold the tlc
             if pending_notify_tlc.pending_notify_should_hold() {
                 let expiry_duration = pending_notify_tlc
                     .pending_notify_hold_expiry_duration(now_timestamp_as_millis_u64());
-                self.store.insert_payment_hold_tlc(
-                    pending_notify_tlc.payment_hash,
-                    HoldTlc {
-                        channel_id,
-                        tlc_id: pending_notify_tlc.tlc_id,
-                        hold_expire_at: pending_notify_tlc.hold_expire_at.unwrap_or_default(),
-                    },
-                );
                 let timeout_command = move || {
                     FiberActorMessage::new_command(FiberActorCommand::TimeoutHoldTlc(
                         pending_notify_tlc.payment_hash,
@@ -5781,9 +6057,17 @@ pub struct ChannelActorState {
     #[doc = "skip_store"]
     pub pending_notify_settle_tlcs: Vec<PendingNotifySettleTlc>,
 
+    /// Hold-TLC entries to delete only after the channel state recording their removal is saved.
+    #[doc = "skip_store"]
+    pub pending_removed_hold_tlcs: Vec<(Hash256, u64)>,
+
     /// Ready outbox prefix to publish after saving; excludes later failed application intents.
     #[doc = "skip_store"]
     pub pending_remove_effects_v2: usize,
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    #[doc = "skip_store"]
+    pub(crate) simulation_tlc_settlements: Option<crate::simulation::PendingTlcSettlements>,
 
     /// Payment wake-ups to publish once the current message's mutations are saved.
     #[doc = "skip_store"]
@@ -5903,6 +6187,7 @@ impl From<ChannelActorData> for ChannelActorState {
             network: None,
             scheduled_channel_update_handle: None,
             pending_notify_settle_tlcs: vec![],
+            pending_removed_hold_tlcs: vec![],
             defer_peer_tlc_updates: false,
             deferred_peer_tlc_updates: VecDeque::new(),
             ephemeral_config: Default::default(),
@@ -5910,6 +6195,8 @@ impl From<ChannelActorData> for ChannelActorState {
             private_key: None,
             needs_backup: false,
             pending_remove_effects_v2: 0,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulation_tlc_settlements: None,
             pending_payment_notifications: Default::default(),
             replayed_tlc_updates_v2: 0,
             resigning_outgoing_v2: false,
@@ -6936,6 +7223,17 @@ impl ChannelActorState {
         }
     }
 
+    pub(crate) fn clear_reestablish_and_wait_state(&mut self) {
+        self.reestablishing = false;
+        self.reestablish_timer = None;
+        self.recovery_peer_v2 = None;
+        self.replayed_tlc_updates_v2 = 0;
+        self.resigning_outgoing_v2 = false;
+        self.ephemeral_config.paused_ack_peer_response_wait_ms = 0;
+        self.ephemeral_config.paused_close_peer_response_wait_ms = 0;
+        self.clear_waiting_peer_response();
+    }
+
     pub(crate) fn mark_watching_chain_offline(&mut self) {
         self.replayed_tlc_updates_v2 = 0;
         self.resigning_outgoing_v2 = false;
@@ -6949,6 +7247,41 @@ impl ChannelActorState {
     }
 
     fn on_peer_disconnected(&mut self) {
+        // Accumulate online peer-response wait independently for commitment ack and shutdown only
+        // while the channel was actually Online, so a second disconnect during `Syncing` (or while
+        // already `Offline`) keeps each previously paused wait instead of charging offline time.
+        if self.connectivity_state == ChannelConnectivityState::Online {
+            let now = now_timestamp_as_millis_u64();
+            if let Some(started) = self.ack_peer_wait_v2() {
+                // Do not charge time spent blocked on a local external signer to the peer's
+                // acknowledgment budget; keep the previously accrued peer wait intact.
+                if self.signing_context.pending_signature.is_none() {
+                    let elapsed = now.saturating_sub(started);
+                    self.ephemeral_config.paused_ack_peer_response_wait_ms = self
+                        .ephemeral_config
+                        .paused_ack_peer_response_wait_ms
+                        .max(elapsed);
+                }
+            } else {
+                self.ephemeral_config.paused_ack_peer_response_wait_ms = 0;
+            }
+            if let Some(started) = self.close_peer_wait_v2() {
+                let elapsed = now.saturating_sub(started);
+                self.ephemeral_config.paused_close_peer_response_wait_ms = self
+                    .ephemeral_config
+                    .paused_close_peer_response_wait_ms
+                    .max(elapsed);
+            } else {
+                self.ephemeral_config.paused_close_peer_response_wait_ms = 0;
+            }
+        } else {
+            if self.ack_peer_wait_v2().is_none() {
+                self.ephemeral_config.paused_ack_peer_response_wait_ms = 0;
+            }
+            if self.close_peer_wait_v2().is_none() {
+                self.ephemeral_config.paused_close_peer_response_wait_ms = 0;
+            }
+        }
         // Queued traffic is uncommitted; the peer replays its durable updates
         // after the next authenticated handshake. Keep the immutable signing
         // checkpoint, not stale buffered packets from a dead connection.
@@ -7283,7 +7616,7 @@ impl ChannelActorState {
                 last_was_revoke: false,
                 external_funding: None,
                 channel_features: ChannelFeatures::V2,
-                created_at: SystemTime::now(),
+                created_at: fiber_types::system_time_now(),
             },
             waiting_peer_response: None,
             reestablish_timer: None,
@@ -7291,6 +7624,7 @@ impl ChannelActorState {
             recovery_peer_v2: None,
             scheduled_channel_update_handle: None,
             pending_notify_settle_tlcs: vec![],
+            pending_removed_hold_tlcs: vec![],
             defer_peer_tlc_updates: false,
             deferred_peer_tlc_updates: VecDeque::new(),
             ephemeral_config: Default::default(),
@@ -7300,6 +7634,8 @@ impl ChannelActorState {
             musig2_agg_context_local_first: Default::default(),
             musig2_agg_context_remote_first: Default::default(),
             pending_remove_effects_v2: 0,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulation_tlc_settlements: None,
             pending_payment_notifications: Default::default(),
             replayed_tlc_updates_v2: 0,
             resigning_outgoing_v2: false,
@@ -7414,7 +7750,7 @@ impl ChannelActorState {
                 last_was_revoke: false,
                 external_funding: None,
                 channel_features: ChannelFeatures::V2,
-                created_at: SystemTime::now(),
+                created_at: fiber_types::system_time_now(),
             },
             waiting_peer_response: None,
             reestablish_timer: None,
@@ -7422,6 +7758,7 @@ impl ChannelActorState {
             recovery_peer_v2: None,
             scheduled_channel_update_handle: None,
             pending_notify_settle_tlcs: vec![],
+            pending_removed_hold_tlcs: vec![],
             defer_peer_tlc_updates: false,
             deferred_peer_tlc_updates: VecDeque::new(),
             ephemeral_config: Default::default(),
@@ -7431,6 +7768,8 @@ impl ChannelActorState {
             musig2_agg_context_local_first: Default::default(),
             musig2_agg_context_remote_first: Default::default(),
             pending_remove_effects_v2: 0,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulation_tlc_settlements: None,
             pending_payment_notifications: Default::default(),
             replayed_tlc_updates_v2: 0,
             resigning_outgoing_v2: false,
@@ -7464,6 +7803,7 @@ impl ChannelActorState {
         remote_reserved_ckb_amount: u64,
         commitment_fee_rate: u64,
         udt_type_script: &Option<Script>,
+        local_shutdown_script: &Script,
         remote_shutdown_script: &Script,
         local_max_tlc_number_in_flight: u64,
         remote_max_tlc_number_in_flight: u64,
@@ -7546,6 +7886,20 @@ impl ChannelActorState {
             })?;
         check_commitment_reserved_fee(commitment_fee_rate, udt_type_script, reserved_fee)?;
 
+        crate::rpc::channel::validate_packed_script_hash_type(local_shutdown_script)
+            .map_err(ProcessingChannelError::InvalidParameter)?;
+        let local_occupied_capacity =
+            self::occupied_capacity(local_shutdown_script, udt_type_script)?.as_u64();
+        let local_reserved_fee = local_reserved_ckb_amount
+            .checked_sub(local_occupied_capacity)
+            .ok_or_else(|| {
+                ProcessingChannelError::InvalidParameter(format!(
+                    "Local reserved CKB amount {} is less than {}",
+                    local_reserved_ckb_amount, local_occupied_capacity,
+                ))
+            })?;
+        check_commitment_reserved_fee(commitment_fee_rate, udt_type_script, local_reserved_fee)?;
+
         Ok(())
     }
 
@@ -7557,6 +7911,7 @@ impl ChannelActorState {
             self.remote_reserved_ckb_amount,
             self.commitment_fee_rate,
             &self.funding_udt_type_script,
+            &self.get_local_shutdown_script(),
             &self.get_remote_shutdown_script(),
             self.local_constraints.max_tlc_number_in_flight,
             self.remote_constraints.max_tlc_number_in_flight,
@@ -7568,6 +7923,19 @@ impl ChannelActorState {
         fee_rate: FeeRate,
         close_script: &Script,
     ) -> ProcessingChannelResult {
+        self.check_shutdown_fee_rate_with_remote_script(
+            fee_rate,
+            close_script,
+            &self.get_remote_shutdown_script(),
+        )
+    }
+
+    fn check_shutdown_fee_rate_with_remote_script(
+        &self,
+        fee_rate: FeeRate,
+        close_script: &Script,
+        remote_close_script: &Script,
+    ) -> ProcessingChannelResult {
         if fee_rate.as_u64() < self.commitment_fee_rate {
             return Err(ProcessingChannelError::InvalidParameter(format!(
                 "Fee rate {} is less than commitment fee rate {}",
@@ -7578,7 +7946,7 @@ impl ChannelActorState {
         let fee = checked_calculate_shutdown_tx_fee(
             fee_rate.as_u64(),
             &self.funding_udt_type_script,
-            (self.get_remote_shutdown_script(), close_script.clone()),
+            (remote_close_script.clone(), close_script.clone()),
         )?;
 
         let occupied_capacity =
@@ -8173,6 +8541,17 @@ impl ChannelActorState {
             self.to_local_amount = to_local_amount;
             self.to_remote_amount = to_remote_amount;
 
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            {
+                let node = self.get_local_pubkey();
+                let channel = self.id;
+                crate::simulation::stage_tlc_settlement(
+                    &mut self.simulation_tlc_settlements,
+                    node,
+                    channel,
+                    &current,
+                );
+            }
             debug!("Updated local balance to {} and remote balance to {} by removing tlc {:?} with reason {:?}",
                             to_local_amount, to_remote_amount, tlc_id, reason);
             self.apply_remove_tlc(tlc_id);
@@ -8968,6 +9347,7 @@ impl ChannelActorState {
             accept_channel.reserved_ckb_amount,
             self.commitment_fee_rate,
             &self.funding_udt_type_script,
+            &self.get_local_shutdown_script(),
             &accept_channel.shutdown_script,
             self.local_constraints.max_tlc_number_in_flight,
             accept_channel.max_tlc_number_in_flight,
@@ -9664,6 +10044,31 @@ impl ChannelActorState {
                 }
             }
             ChannelState::AwaitingChannelReady(flags) => {
+                // The first signer may have missed the final response. Its saved
+                // Ready, if present, proves it has passed the signature exchange.
+                // An externally funded acceptor signing second holds complete merged
+                // witnesses in `funding_tx` and must replay them as well.
+                if !flags.contains(AwaitingChannelReadyFlags::THEIR_CHANNEL_READY)
+                    && (!self.ephemeral_config.external_funding.enabled || self.is_acceptor)
+                    && !self.should_local_send_tx_signatures_first()
+                    && self.latest_commitment_transaction().is_some()
+                {
+                    let witnesses: Vec<Vec<u8>> = self
+                        .must_get_funding_transaction()
+                        .witnesses()
+                        .into_iter()
+                        .map(|witness| witness.unpack())
+                        .collect();
+                    if !witnesses
+                        .iter()
+                        .any(|witness| is_secp_sighash_placeholder_witness(witness))
+                    {
+                        self.send_message_to_peer(FiberMessage::tx_signatures(TxSignatures {
+                            channel_id: self.id,
+                            witnesses,
+                        }));
+                    }
+                }
                 // V2 must replay Ready even if both flags were saved before opening completed.
                 if flags.contains(AwaitingChannelReadyFlags::OUR_CHANNEL_READY) {
                     let session = &self.session;
@@ -10452,6 +10857,7 @@ impl ChannelActorState {
         match self.state {
             ChannelState::ShuttingDown(flags)
                 if flags.contains(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION) => {}
+            ChannelState::ShuttingDown(_) if !force => {}
             ChannelState::ChannelReady
             | ChannelState::ShuttingDown(..)
             | ChannelState::AwaitingChannelReady(_)
@@ -10482,6 +10888,7 @@ impl ChannelActorState {
         self.signing_context.cancel_request();
         self.pending_messages = Default::default();
         self.deferred_peer_tlc_updates.clear();
+        self.clear_reestablish_and_wait_state();
         self.update_state(closed_state);
         self.shutdown_transaction_hash.replace(tx_hash);
         // Recover the immutable snapshot from the confirmed transaction. Current TLC
@@ -10549,7 +10956,10 @@ impl ChannelActorState {
                 self.ephemeral_config.funding_timeout_seconds,
             )
         };
-        started_at.elapsed().unwrap_or_default() >= Duration::from_secs(timeout_seconds)
+        fiber_types::system_time_now()
+            .duration_since(started_at)
+            .unwrap_or_default()
+            >= Duration::from_secs(timeout_seconds)
     }
 
     pub fn has_pending_operations(&self) -> bool {
@@ -10660,9 +11070,24 @@ pub trait ChannelActorStateStore {
     /// opening path writes it, and test fixtures go through
     /// `Store::insert_channel_actor_state_for_test`).
     fn insert_channel_actor_state(&self, state: ChannelActorState);
+    /// Persist a channel state together with newly indexed hold TLC rows in one atomic batch
+    /// when the backend supports batched writes.
+    fn insert_channel_actor_state_with_hold_tlcs(
+        &self,
+        state: ChannelActorState,
+        hold_tlcs: &[(Hash256, HoldTlc)],
+    ) {
+        self.insert_channel_actor_state(state);
+        for (payment_hash, hold_tlc) in hold_tlcs {
+            self.insert_payment_hold_tlc(*payment_hash, hold_tlc.clone());
+        }
+    }
 
     /// Atomically move a channel state (and any opening records keyed by `old_id`) to `state.id`.
     fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState);
+    /// Persist a failure detail on an existing `ChannelOpenRecord` when funding aborts, so
+    /// startup replay of `Closed(FUNDING_ABORTED)` preserves the original diagnostic reason.
+    fn persist_channel_open_failure_detail(&self, _channel_id: &Hash256, _detail: String) {}
     fn delete_channel_actor_state(&self, id: &Hash256);
     fn get_channel_ids_by_pubkey(&self, pubkey: &Pubkey) -> Vec<Hash256>;
     fn get_active_channel_ids_by_pubkey(&self, pubkey: &Pubkey) -> Vec<Hash256> {
@@ -10674,6 +11099,14 @@ pub trait ChannelActorStateStore {
             .collect()
     }
     fn get_channel_states(&self, pubkey: Option<Pubkey>) -> Vec<(Pubkey, Hash256, ChannelState)>;
+    /// Return channel IDs that currently index `payment_hash` (any TLC or pending V2 remove
+    /// effect with that hash). Defaults to scanning all stored channels for test stores.
+    fn get_channel_ids_by_payment_hash(&self, _payment_hash: &Hash256) -> Vec<Hash256> {
+        self.get_channel_states(None)
+            .into_iter()
+            .map(|(_, channel_id, _)| channel_id)
+            .collect()
+    }
     /// Whether a stored channel other than `channel_id` records a TLC or a V2 remove effect
     /// with this payment hash. This default reads every stored channel.
     fn other_channel_has_pending_payment_hash(
@@ -10843,11 +11276,38 @@ impl ChannelActorState {
     }
 
     /// A peer cannot answer while this channel is offline or its reestablishment is still in
-    /// flight, so a reconnect starts a fresh peer-response window instead of charging the
-    /// partition against the peer. A reconnect that never completes is bounded separately by
-    /// `REESTABLISH_TIMEOUT`.
+    /// flight, so a reconnect pauses offline downtime rather than charging a partition against
+    /// the peer — while preserving online wait already accrued before disconnect so periodic
+    /// reconnects cannot infinitely reset `PEER_CHANNEL_RESPONSE_TIMEOUT`.
     fn refresh_peer_response_wait_v2_after_reestablish(&mut self) {
-        self.refresh_peer_response_wait_v2();
+        self.clear_waiting_peer_response();
+        let ack_pending = self.ack_peer_wait_v2().is_some();
+        let close_pending = self.close_peer_wait_v2().is_some();
+        if !ack_pending {
+            self.ephemeral_config.paused_ack_peer_response_wait_ms = 0;
+        }
+        if !close_pending {
+            self.ephemeral_config.paused_close_peer_response_wait_ms = 0;
+        }
+        if !ack_pending && !close_pending {
+            return;
+        }
+        let now = crate::now_timestamp_as_millis_u64();
+        let resumed_ack_started_at =
+            now.saturating_sub(self.ephemeral_config.paused_ack_peer_response_wait_ms);
+        let resumed_close_started_at =
+            now.saturating_sub(self.ephemeral_config.paused_close_peer_response_wait_ms);
+        let session = &mut self.session;
+        if ack_pending {
+            if let Some(outgoing) = session.outgoing.as_mut() {
+                outgoing.peer_wait_started_at = resumed_ack_started_at;
+            }
+        }
+        if close_pending {
+            if let Some(closing) = session.closing.as_mut() {
+                closing.peer_wait_started_at = resumed_close_started_at;
+            }
+        }
     }
 
     fn reset_peer_response_wait_v2(&mut self) {
@@ -11159,6 +11619,7 @@ impl ChannelActorState {
             return Err(invalid("Remote V2 nonce number mismatch"));
         }
         let mut replaced_updates = None;
+        let mut preserved_wait_started_at = None;
         if let Some(previous) = &session.outgoing {
             let old = CommitmentSignedV2::try_from(previous.request.clone())
                 .map_err(|e| invalid(e.to_string()))?;
@@ -11167,6 +11628,7 @@ impl ChannelActorState {
                     return Err(invalid("V2 CS already signed; replay exact cached request"));
                 }
                 replaced_updates = Some(previous.updates.clone());
+                preserved_wait_started_at = Some(previous.peer_wait_started_at);
             }
         }
         let remote = session
@@ -11224,8 +11686,21 @@ impl ChannelActorState {
         };
         let mut updates = replaced_updates.unwrap_or_default();
         updates.append(&mut self.collect_pending_tlc_updates());
+        let now = crate::now_timestamp_as_millis_u64();
+        let peer_wait_started_at = if let Some(previous_started_at) = preserved_wait_started_at {
+            // Re-signing the same unacknowledged commitment round (for example on reconnect) must
+            // carry that round's resumed deadline instead of resetting PEER_CHANNEL_RESPONSE_TIMEOUT.
+            if self.ephemeral_config.paused_ack_peer_response_wait_ms > 0 {
+                now.saturating_sub(self.ephemeral_config.paused_ack_peer_response_wait_ms)
+            } else {
+                previous_started_at
+            }
+        } else {
+            self.ephemeral_config.paused_ack_peer_response_wait_ms = 0;
+            now
+        };
         session.outgoing = Some(OutgoingCommitmentV2 {
-            peer_wait_started_at: crate::now_timestamp_as_millis_u64(),
+            peer_wait_started_at,
             request: request.clone().into(),
             transaction: transaction.data(),
             settlement: settlement.clone(),
@@ -11664,7 +12139,7 @@ impl<S> ChannelActor<S>
 where
     S: ChannelActorStateStore + InvoiceStore + PreimageStore,
 {
-    fn advertise_close_v2(
+    async fn advertise_close_v2(
         &self,
         state: &mut ChannelActorState,
         script: ckb_types::packed::Script,
@@ -11697,6 +12172,7 @@ where
         if let Some(info) = remote_shutdown_info {
             state.remote_shutdown_info = Some(info);
         }
+        state.ephemeral_config.paused_close_peer_response_wait_ms = 0;
         state.session.closing = Some(fiber_types::ClosingSessionV2 {
             peer_wait_started_at: crate::now_timestamp_as_millis_u64(),
             superseded_by_force_close: false,
@@ -11722,6 +12198,8 @@ where
         ));
         self.arm_peer_response_v2(state);
         self.store.insert_channel_actor_state(state.clone());
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::after_shutdown_persisted(state.get_local_pubkey(), state.id).await;
         state.send_message_to_peer(FiberMessage::shutdown_v2(shutdown));
         Ok(())
     }
@@ -11784,6 +12262,7 @@ where
             ));
         state.check_shutdown_fee_rate(fee, &script)?;
         self.advertise_close_v2(state, script, fee.as_u64(), None)
+            .await
     }
 
     async fn receive_shutdown_v2(
@@ -11801,11 +12280,13 @@ where
                 if old.as_slice() != packed.as_slice() {
                     return Err(invalid("Conflicting V2 shutdown"));
                 }
-                if let Some(response) = &close.response {
-                    state.send_message_to_peer(FiberMessage::closing_signed_v2(
-                        ClosingSignedV2::try_from(response.clone())
-                            .map_err(|e| invalid(e.to_string()))?,
-                    ));
+                if !close.superseded_by_force_close {
+                    if let Some(response) = &close.response {
+                        state.send_message_to_peer(FiberMessage::closing_signed_v2(
+                            ClosingSignedV2::try_from(response.clone())
+                                .map_err(|e| invalid(e.to_string()))?,
+                        ));
+                    }
                 }
                 return Ok(());
             }
@@ -11820,6 +12301,13 @@ where
             || !state.check_shutdown_fee_valid(&message.close_script, message.fee_rate)
         {
             return Err(invalid("Invalid V2 shutdown state or fee"));
+        }
+        if let Some(local_shutdown_info) = state.local_shutdown_info.as_ref() {
+            state.check_shutdown_fee_rate_with_remote_script(
+                FeeRate::from_u64(local_shutdown_info.fee_rate),
+                &local_shutdown_info.close_script,
+                &message.close_script,
+            )?;
         }
         if state.tlc_state.all_tlcs().any(|tlc| {
             matches!(
@@ -11851,7 +12339,8 @@ where
                 state.get_local_shutdown_script(),
                 0,
                 Some((packed.clone(), remote_shutdown_info)),
-            )?;
+            )
+            .await?;
         } else {
             state.remote_shutdown_info = Some(remote_shutdown_info);
             state
@@ -11929,7 +12418,7 @@ where
             None,
         ) {
             Err(ProcessingChannelError::AwaitingExternalSignature) => {
-                self.checkpoint_external_wait(state);
+                self.checkpoint_external_wait(state).await;
                 return Ok(());
             }
             result => result?,
@@ -11950,6 +12439,9 @@ where
             .signature = Some(signature);
         if first {
             self.store.insert_channel_actor_state(state.clone());
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            crate::simulation::after_closing_signed_persisted(state.get_local_pubkey(), state.id)
+                .await;
             self.arm_peer_response_v2(state);
             state.send_message_to_peer(FiberMessage::closing_signed_v2(response));
         }
@@ -11987,6 +12479,8 @@ where
                     ),
                 ))
                 .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            crate::simulation::after_coop_close_broadcast(state.get_local_pubkey(), state.id).await;
         }
         Ok(())
     }
@@ -12175,7 +12669,7 @@ where
                 return Err(invalid("Incompatible V2 funding Ready history"));
             }
             let replay_initial = peer.next_commitment_number == INITIAL_COMMITMENT_NUMBER + 1;
-            self.replay_announcement_signature_v2(state, &peer);
+            let peer_for_announcement = peer.clone();
             state.recovery_peer_v2 = Some(peer);
             self.replay_effects_v2(state);
             if state.ephemeral_config.external_funding.signed_submitted && !state.is_acceptor {
@@ -12195,6 +12689,11 @@ where
                 ));
             }
             state.resume_funding(myself);
+            // Replay cached announcement signature after `resume_funding` so `ChannelReadyV2`
+            // precedes `AnnouncementSignatures` on the wire; otherwise a peer that crashed before
+            // receiving our `ChannelReadyV2` rejects `AnnouncementSignatures` with InvalidState
+            // and stays permanently stuck in `AwaitingChannelReady`.
+            self.replay_announcement_signature_v2(state, &peer_for_announcement);
             return Ok(());
         }
         let local = state.get_local_commitment_number();
@@ -12705,7 +13204,7 @@ where
                     return Err(ProcessingChannelError::SettlementVariantsExhausted);
                 }
                 Err(ProcessingChannelError::AwaitingExternalSignature) => {
-                    self.checkpoint_external_wait(state);
+                    self.checkpoint_external_wait(state).await;
                     return Ok(());
                 }
                 result => result?,
@@ -12721,6 +13220,9 @@ where
         state.resigning_outgoing_v2 = false;
         let replayed = std::mem::take(&mut state.replayed_tlc_updates_v2);
         self.store.insert_channel_actor_state(state.clone());
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::after_commitment_signed_persisted(state.get_local_pubkey(), state.id)
+            .await;
         // Publish only after IDs, contents and the exact signing intent are durable.
         let updates = &state.session.outgoing.as_ref().expect("signed CS").updates;
         let skip = replayed.min(updates.len());
@@ -12793,7 +13295,7 @@ where
         let (transaction, settlement, response) =
             match state.accept_commitment_v2(&request, flags.is_some(), verified) {
                 Err(ProcessingChannelError::AwaitingExternalSignature) => {
-                    self.checkpoint_external_wait(state);
+                    self.checkpoint_external_wait(state).await;
                     // The exit is usable as soon as its funding signature is
                     // complete, even while predecessor revocation approval is
                     // offline. Give the tower the exact durable new settlement.
@@ -12825,6 +13327,17 @@ where
         state.last_was_revoke = response.is_some();
         // Staging/signing is local; commit the accepted session before publishing its results.
         self.store.insert_channel_actor_state(state.clone());
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if response.is_some() {
+            if state.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
+                matches!(tlc.removed_reason, Some(RemoveTlcReason::RemoveTlcFail(_)))
+                    && tlc.removed_confirmed_at.is_none()
+            }) {
+                crate::simulation::after_peer_fail_recorded(state.get_local_pubkey(), state.id)
+                    .await;
+            }
+            crate::simulation::after_commit_before_ack(state.get_local_pubkey(), state.id).await;
+        }
         self.network
             .send_message(FiberActorMessage::new_notification(
                 NetworkServiceEvent::RemoteCommitmentSigned(
@@ -12895,7 +13408,7 @@ where
         let accepted = match state.accept_ack_v2(myself, &ack, verified) {
             Ok(accepted) => accepted,
             Err(ProcessingChannelError::AwaitingExternalSignature) => {
-                self.checkpoint_external_wait(state);
+                self.checkpoint_external_wait(state).await;
                 return Ok(());
             }
             Err(err) if state.reestablishing => {
@@ -12912,6 +13425,27 @@ where
             return Ok(());
         };
         self.store.insert_channel_actor_state(state.clone());
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if state.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
+            tlc.removed_confirmed_at.is_some() && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+        }) {
+            crate::simulation::after_remove_confirmed_before_relay(
+                state.get_local_pubkey(),
+                state.id,
+            )
+            .await;
+        }
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if state.tlc_state.received_tlcs.tlcs.iter().any(|tlc| {
+            matches!(tlc.status, TlcStatus::Inbound(InboundTlcStatus::Committed))
+                && !tlc.applied_flags.contains(AppliedFlags::ADD)
+        }) {
+            crate::simulation::after_inbound_committed_before_apply_add(
+                state.get_local_pubkey(),
+                state.id,
+            )
+            .await;
+        }
         self.network
             .send_message(FiberActorMessage::new_notification(
                 NetworkServiceEvent::RevokeAndAckReceived(
@@ -13013,6 +13547,32 @@ impl ChannelActorState {
             ))
             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
     }
+}
+
+/// Compare two persisted `ChannelActorData` payloads independently of `HashMap` iteration order
+/// (`waiting_forward_tlc_tasks`), so a cold-cache deserialization with multiple pending forwards
+/// does not cause rejected invalid peer messages to rewrite an unchanged channel.
+pub(crate) fn persisted_core_eq(saved: &ChannelActorData, curr: &ChannelActorData) -> bool {
+    if saved.waiting_forward_tlc_tasks != curr.waiting_forward_tlc_tasks {
+        return false;
+    }
+    if saved.waiting_forward_tlc_tasks.len() <= 1 {
+        return matches!(
+            (bincode::serialize(saved), bincode::serialize(curr)),
+            (Ok(a), Ok(b)) if a == b
+        );
+    }
+    let mut saved_without_map = saved.clone();
+    saved_without_map.waiting_forward_tlc_tasks.clear();
+    let mut curr_without_map = curr.clone();
+    curr_without_map.waiting_forward_tlc_tasks.clear();
+    matches!(
+        (
+            bincode::serialize(&saved_without_map),
+            bincode::serialize(&curr_without_map),
+        ),
+        (Ok(a), Ok(b)) if a == b
+    )
 }
 
 #[cfg(test)]
@@ -13345,11 +13905,11 @@ impl<S> ChannelActor<S>
 where
     S: ChannelActorStateStore + InvoiceStore + PreimageStore,
 {
-    fn checkpoint_external_wait(&self, state: &mut ChannelActorState) {
+    async fn checkpoint_external_wait(&self, state: &mut ChannelActorState) {
         // A validated fulfillment proof must be visible to the payer (and SDK)
         // before removal signing is approved. Publish only after its channel
         // snapshot has been durably stored, just like committed removals.
-        self.persist_state_and_publish_pending_effects(state);
+        self.persist_state_and_publish_pending_effects(state).await;
     }
 
     pub(crate) async fn drain_pending_messages(
@@ -13588,13 +14148,16 @@ where
         };
         self.resume_external_v2(myself, state, request.transition())
             .await?;
-        self.checkpoint_external_wait(state);
+        self.checkpoint_external_wait(state).await;
         self.drain_pending_messages(myself, state).await?;
         if !state.signing_context.is_awaiting_signature()
             && state.ensure_v2_not_quarantined().is_ok()
             && state.peer_response_wait_v2().is_some()
         {
-            state.refresh_peer_response_wait_v2();
+            // Preserve any resumed online wait accrued before reconnect (e.g. when re-signing the
+            // same unacknowledged commitment round on an external-signer channel), while still
+            // starting fresh rounds from `now` when the corresponding paused wait is 0.
+            state.refresh_peer_response_wait_v2_after_reestablish();
             self.store.insert_channel_actor_state(state.clone());
             self.arm_peer_response_v2(state);
         }
@@ -13779,35 +14342,6 @@ impl ChannelActorState {
             self.signing_context.v2_nonce_pool.clear();
             self.signing_context.v2_commitment_points.clear();
         }
-    }
-}
-
-impl ChannelActorState {
-    fn notify_payment_hash_v2(&mut self, hash: Hash256) {
-        let mut keys: HashSet<PaymentSessionKey> = self
-            .tlc_state
-            .all_tlcs()
-            .filter(|t| t.payment_hash == hash)
-            .map(TlcInfo::session_key)
-            .collect();
-        keys.extend(
-            self.session
-                .remove_effects
-                .iter()
-                .filter(|(t, _)| t.payment_hash == hash)
-                .map(|(t, _)| t.session_key()),
-        );
-        for op in &self.retryable_tlc_operations {
-            if let RetryableTlcOperation::AddTlc(c) = op {
-                if c.payment_hash == hash {
-                    keys.insert(c.session_key());
-                }
-            }
-        }
-        if keys.is_empty() {
-            keys.insert(hash.into());
-        }
-        self.pending_payment_notifications.extend(keys);
     }
 }
 

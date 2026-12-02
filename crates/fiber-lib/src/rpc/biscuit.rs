@@ -20,8 +20,19 @@ pub use crate::lsp::BiscuitTokenIssuer;
 const DEFAULT_BISCUIT_AUTH_MAX_TIME: Duration = Duration::from_millis(10);
 
 fn authorizer_builder() -> AuthorizerBuilder {
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    let max_time = if crate::simulation::is_running() {
+        // Avoid host wall-clock preemption flakiness (while staying well within `Instant` range)
+        // and rely on deterministic `max_facts` / `max_iterations` limits in simulation.
+        Duration::from_secs(3_600)
+    } else {
+        DEFAULT_BISCUIT_AUTH_MAX_TIME
+    };
+    #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+    let max_time = DEFAULT_BISCUIT_AUTH_MAX_TIME;
+
     AuthorizerBuilder::new().set_limits(AuthorizerLimits {
-        max_time: DEFAULT_BISCUIT_AUTH_MAX_TIME,
+        max_time,
         ..Default::default()
     })
 }
@@ -301,7 +312,17 @@ impl BiscuitAuth {
     /// Validate a Bearer token before upgrading an HTTP request to WebSocket:
     /// checks signature, revocation list, Datalog checks (including expiry time),
     /// runtime `lsp_enabled`, and `token_epoch`.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn validate_token_for_ws_upgrade(&self, token: &str) -> Result<()> {
+        self.validate_token_for_ws_upgrade_inner(token)
+    }
+
+    #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
     pub(crate) fn validate_token_for_ws_upgrade(&self, token: &str) -> Result<()> {
+        self.validate_token_for_ws_upgrade_inner(token)
+    }
+
+    fn validate_token_for_ws_upgrade_inner(&self, token: &str) -> Result<()> {
         let b = self.extract_biscuit(token)?;
         if b.revocation_identifiers()
             .iter()
@@ -309,7 +330,7 @@ impl BiscuitAuth {
         {
             return Err(anyhow::anyhow!("Token is in revocation list"));
         }
-        AuthorizerBuilder::new()
+        authorizer_builder()
             .code("allow if true;")?
             .fact(Fact::new(
                 "time".to_string(),

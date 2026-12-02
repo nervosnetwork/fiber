@@ -217,3 +217,25 @@ fn test_malformed_raw_invoice_signature_returns_error_without_panic() {
         Ok(Err(InvoiceError::InvalidSignatureEncoding))
     ));
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn test_signed_invoice_104_u5_returns_too_short_without_panic() {
+    // TM-01: A 104-u5 Bech32m payload with data[0] == 1 (signed flag) has
+    // data.len() == SIGNATURE_U5_SIZE, which previously computed data_end = 0
+    // and panicked on `&data[1..0]`.
+    let mut data = vec![u5::try_from_u8(1).unwrap()];
+    data.extend(std::iter::repeat_n(
+        u5::try_from_u8(0).unwrap(),
+        SIGNATURE_U5_SIZE - 1,
+    ));
+    assert_eq!(data.len(), SIGNATURE_U5_SIZE);
+    let invoice = encode("fibb", data, Variant::Bech32m).unwrap();
+
+    let result = std::panic::catch_unwind(|| CkbInvoice::from_str_allowing_unsigned(&invoice));
+
+    assert!(
+        matches!(result, Ok(Err(InvoiceError::TooShortDataPart))),
+        "expected TooShortDataPart without panic, got: {result:?}"
+    );
+}

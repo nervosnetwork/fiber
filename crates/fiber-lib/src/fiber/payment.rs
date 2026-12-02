@@ -523,9 +523,8 @@ impl SendPaymentCommand {
                 return Err("keysend payment should not have payment_hash".to_string());
             }
             // generate a random preimage for keysend payment
-            let mut rng = rand::rng();
             let mut result = [0u8; 32];
-            rng.fill(&mut result[..]);
+            crate::with_random(|rng| rng.fill(&mut result));
             let preimage: Hash256 = result.into();
             // use the default payment hash algorithm here for keysend payment
             let payment_hash: Hash256 = blake2b_256(preimage).into();
@@ -665,6 +664,35 @@ pub(crate) fn attempt_has_channel_work(
         })
 }
 
+/// Return a fulfillment proof only when persisted channel state binds it to this exact payer
+/// attempt. A hash-scoped preimage in the store is insufficient: it may belong to another
+/// tenant or execution with the same payment hash.
+pub(crate) fn attempt_fulfillment_preimage(
+    attempt: &Attempt,
+    store: &impl ChannelActorStateStore,
+) -> Option<Hash256> {
+    let outpoint = attempt.first_hop_channel_outpoint()?;
+    let channel = store.get_channel_state_by_outpoint(outpoint)?;
+    channel
+        .tlc_state
+        .offered_tlcs
+        .tlcs
+        .iter()
+        .chain(channel.session.remove_effects.iter().map(|(tlc, _)| tlc))
+        .find_map(|tlc| {
+            if tlc.session_key() != attempt.session_key()
+                || tlc.attempt_id != Some(attempt.id)
+                || tlc.forwarding_tlc.is_some()
+            {
+                return None;
+            }
+            match &tlc.removed_reason {
+                Some(RemoveTlcReason::RemoveTlcFulfill(fulfill)) => Some(fulfill.payment_preimage),
+                _ => None,
+            }
+        })
+}
+
 impl PaymentSessionExt for PaymentSession {
     fn has_pending_payment_work(&self, store: &impl ChannelActorStateStore) -> bool {
         self.has_outstanding_channel_work(store)
@@ -725,8 +753,19 @@ impl SendPaymentResponse {
         session: PaymentSession,
         store: &impl ChannelActorStateStore,
     ) -> Self {
+        let observed_preimage = session.payment_preimage().or_else(|| {
+            session
+                .attempts()
+                .find_map(|attempt| attempt_fulfillment_preimage(attempt, store))
+                .filter(|preimage| {
+                    Hash256::from(session.request.hash_algorithm().hash(*preimage))
+                        == session.request.payment_hash
+                })
+        });
         let status = session.effective_status(store);
-        Self::from_session_with_status(session, status)
+        let mut response = Self::from_session_with_status(session, status);
+        response.payment_preimage = observed_preimage;
+        response
     }
 
     /// Build a response using a status already resolved by the list query.
@@ -1113,7 +1152,7 @@ where
         });
 
         // Recover fulfillment proof before an old failure or retry is consumed.
-        self.observe_tlc_preimages(state.session_key);
+        self.observe_tlc_preimages(state.session_key).await;
         let init_msg = state
             .init_command
             .take()
@@ -1144,6 +1183,8 @@ where
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::before_actor_message(myself.get_id()).await;
         #[cfg(feature = "metrics")]
         let start = crate::now_timestamp_as_millis_u64();
         #[cfg(feature = "metrics")]
@@ -1207,6 +1248,11 @@ where
         max_fee_amount: Option<u128>,
         request: SendPaymentState,
     ) -> Result<Vec<PaymentHopData>, PathFindError> {
+        #[cfg(feature = "simulation")]
+        if crate::simulation::is_running() {
+            let graph = self.network_graph.read().await;
+            return graph.build_route(amount, amount_low_bound, max_fee_amount, &request);
+        }
         let network_graph = self.network_graph.clone();
         tokio::task::spawn_blocking(move || {
             let graph = network_graph.blocking_read();
@@ -1245,7 +1291,7 @@ where
             .store
             .get_payment_session(state.session_key)
             .map(|session| session.effective_status(&self.store));
-        self.observe_tlc_preimages(state.session_key);
+        self.observe_tlc_preimages(state.session_key).await;
         self.advance_payment_result(state);
         match command {
             PaymentActorMessage::TlcUpdated => {
@@ -1337,6 +1383,21 @@ where
                         completion.as_ref(),
                     )
                     .await;
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if result.is_ok()
+                    && self.store.get_persisted_payment_status(state.session_key)
+                        == Some(PaymentStatus::Success)
+                {
+                    if let Some(channel) = completion.as_ref().and_then(|completion| {
+                        self.store.get_channel_actor_state(&completion.channel_id)
+                    }) {
+                        crate::simulation::after_payment_success_persisted(
+                            channel.get_local_pubkey(),
+                            channel.get_id(),
+                        )
+                        .await;
+                    }
+                }
                 match result {
                     Ok(retry) => {
                         if let Some(completion) = completion {
@@ -1387,7 +1448,7 @@ where
             #[cfg(test)]
             PaymentActorMessage::TestPanic => panic!("test payment actor failure"),
         };
-        self.observe_tlc_preimages(state.session_key);
+        self.observe_tlc_preimages(state.session_key).await;
         self.advance_payment_result(state);
         if previous_result == Some(PaymentStatus::Inflight) {
             if let Some(session) = self.store.get_payment_session(state.session_key) {
@@ -1453,7 +1514,7 @@ where
     }
 
     /// Learn early fulfillment without completing the attempt's TLC lifecycle.
-    fn observe_tlc_preimages(&self, session_key: PaymentSessionKey) {
+    async fn observe_tlc_preimages(&self, session_key: PaymentSessionKey) {
         let payment_hash = session_key.payment_hash;
         let Some(mut session) = self.store.get_payment_session(session_key) else {
             return;
@@ -1470,36 +1531,22 @@ where
             .cloned()
             .collect();
         for mut attempt in unobserved_attempts {
-            let Some(outpoint) = attempt.first_hop_channel_outpoint() else {
-                continue;
-            };
-            let Some(channel) = self.store.get_channel_state_by_outpoint(outpoint) else {
-                continue;
-            };
-            let preimage = channel
-                .tlc_state
-                .offered_tlcs
-                .tlcs
-                .iter()
-                .chain(channel.session.remove_effects.iter().map(|(tlc, _)| tlc))
-                .find_map(|tlc| {
-                    if tlc.session_key() != session_key
-                        || tlc.attempt_id != Some(attempt.id)
-                        || tlc.forwarding_tlc.is_some()
-                    {
-                        return None;
-                    }
-                    match &tlc.removed_reason {
-                        Some(RemoveTlcReason::RemoveTlcFulfill(fulfill)) => {
-                            Some(fulfill.payment_preimage)
-                        }
-                        _ => None,
-                    }
-                });
+            let preimage = attempt_fulfillment_preimage(&attempt, &self.store);
             if let Some(preimage) = preimage {
                 if Hash256::from(session.request.hash_algorithm().hash(preimage)) == payment_hash {
                     attempt.preimage = Some(preimage);
                     self.store.insert_attempt(attempt.clone());
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    if let Some(channel) = attempt
+                        .first_hop_channel_outpoint()
+                        .and_then(|outpoint| self.store.get_channel_state_by_outpoint(outpoint))
+                    {
+                        crate::simulation::after_attempt_preimage_persisted(
+                            channel.get_local_pubkey(),
+                            channel.get_id(),
+                        )
+                        .await;
+                    }
                     session.update_with_attempt(attempt);
                     break;
                 }
@@ -1864,11 +1911,7 @@ where
             return Err(Error::SendPaymentError(error));
         }
 
-        for attempt in &result {
-            session.append_attempt(attempt.clone());
-        }
-
-        return Ok(result);
+        Ok(result)
     }
 
     async fn apply_trampoline_forwarding_fee(
@@ -1934,8 +1977,24 @@ where
 
         assert_ne!(attempt.route_hops[0].funding_tx_hash, Hash256::default());
 
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let deterministic_key = crate::simulation::is_running().then(|| {
+            let context = [
+                attempt.payment_hash.as_ref(),
+                &attempt.id.to_le_bytes(),
+                &attempt.tried_times.to_le_bytes(),
+            ]
+            .concat();
+            crate::simulation::keyed_random(b"payment-onion", &context)
+        });
         let peeled_onion_packet = match PeeledPaymentOnionPacket::create_with_session_key_fn(
-            || Privkey::from_slice(KeyPair::generate_random_key().as_ref()),
+            || {
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if let Some(key) = deterministic_key {
+                    return Privkey::from_slice(&key);
+                }
+                Privkey::from_slice(KeyPair::generate_random_key().as_ref())
+            },
             attempt.route_hops.clone(),
             Some(attempt.hash.as_ref().to_vec()),
             &Secp256k1::signing_only(),
@@ -2046,11 +2105,16 @@ where
         error: &str,
         retryable: bool,
     ) {
-        if !retryable && !session.active_attempts().iter().any(|a| a.id != attempt.id) {
+        let should_retry = retryable && session.can_retry();
+        attempt.set_failed_status(error, should_retry);
+        let terminal_session = attempt.is_failed()
+            && !session.status.is_final()
+            && !session.active_attempts().iter().any(|a| a.id != attempt.id);
+        // Persist the terminal session decision before updating the attempt so a crash between
+        // writes cannot restore a non-retryable failure as `Created` with 0 active attempts.
+        if terminal_session {
             self.set_payment_fail_with_error(session, error, error_code);
         }
-
-        attempt.set_failed_status(error, retryable && session.can_retry());
         if !session.is_dry_run() {
             self.store.insert_attempt(attempt.clone());
         }
@@ -2155,6 +2219,9 @@ where
             })?;
 
         for attempt in attempts.iter_mut() {
+            // A dispatch error can end this loop. Later planned shards must not
+            // count as active work when deciding how to handle that error.
+            session.append_attempt(attempt.clone());
             self.send_attempt(myself.clone(), state, &mut session, attempt)
                 .await?;
         }
@@ -2785,7 +2852,10 @@ where
         // will not store the payment session and send the onion packet
         if payment_data.dry_run {
             let mut payment_session = PaymentSession::new_session(&self.store, payment_data, 0);
-            self.build_payment_routes(&mut payment_session).await?;
+            let routes = self.build_payment_routes(&mut payment_session).await?;
+            for attempt in routes {
+                payment_session.append_attempt(attempt);
+            }
             return Ok(SendPaymentResponse::from_session(
                 payment_session,
                 &self.store,

@@ -68,6 +68,15 @@ pub(super) fn prepare_browser_websocket(headers: &mut HeaderMap) -> Result<bool>
 }
 
 /// Server-derived credentials, also retained by handlers that must recheck access.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+pub struct RpcAuthorization {
+    pub auth: Arc<BiscuitAuth>,
+    pub token: Option<String>,
+}
+
+/// Server-derived credentials, also retained by handlers that must recheck access.
+#[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
 #[derive(Clone)]
 pub(crate) struct RpcAuthorization {
     pub(crate) auth: Arc<BiscuitAuth>,
@@ -188,11 +197,18 @@ impl<S> BiscuitAuthMiddleware<S> {
     /// Authorize the notification
     fn auth_notify(&self, notify: &mut Notification<'_>) -> Result<()> {
         let authorization = self.authorization()?;
-        if let Some((token, _)) = authorization.authorize(notify.method_name())? {
+        if let Some((token, rule)) = authorization.authorize(notify.method_name())? {
+            if rule.require_rpc_context {
+                bail!("JSON-RPC notifications are not supported for context-scoped RPC methods");
+            }
             if let Some(tenant_id) = extract_token_metadata(&token)?.tenant_id {
                 notify
                     .extensions_mut()
                     .insert(AuthenticatedTenant(tenant_id));
+            }
+        } else if let Ok(rule) = self.auth.get_rule(notify.method_name()) {
+            if rule.require_rpc_context {
+                bail!("JSON-RPC notifications are not supported for context-scoped RPC methods");
             }
         }
         notify.extensions_mut().insert(authorization);

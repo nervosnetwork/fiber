@@ -251,6 +251,28 @@ impl LspServiceState {
             == Some(CkbInvoiceStatus::Cancelled)
     }
 
+    async fn ensure_tenant(
+        &mut self,
+        record: &crate::lsp::HostedTenantRecord,
+    ) -> Result<(), String> {
+        let delivery_manager = &self.delivery_manager;
+        let evicted = self
+            .supervisor
+            .ensure_evicting_idle(record, |tenant_id| {
+                matches!(
+                    delivery_manager.has_pending_for_tenant(tenant_id),
+                    Ok(false)
+                )
+            })
+            .await?;
+        for evicted_id in evicted {
+            self.ready_tenants.remove(&evicted_id);
+            #[cfg(feature = "watchtower")]
+            self.refresh_tenant_pending_unwatched_by_id(&evicted_id);
+        }
+        Ok(())
+    }
+
     fn tenant_status(&self, record: crate::lsp::HostedTenantRecord) -> HostedTenantStatus {
         let runtime_status = if self.supervisor.is_active(&record.tenant_id) {
             TenantRuntimeStatus::Active
@@ -816,6 +838,8 @@ impl Actor for LspService {
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::before_actor_message(myself.get_id()).await;
         match message {
             LspServiceMessage::GetTenantSubscriptionContext(tenant_id, reply) => {
                 let result = state.registry.get(&tenant_id).and_then(|record| {
@@ -948,8 +972,7 @@ impl Actor for LspService {
             LspServiceMessage::EnsureTenant(tenant_id, reply) => {
                 let result = match state.registry.get(&tenant_id) {
                     Ok(Some(record)) => state
-                        .supervisor
-                        .ensure(&record)
+                        .ensure_tenant(&record)
                         .await
                         .map(|()| state.tenant_status(record)),
                     Ok(None) => Err(format!("tenant {tenant_id} is not registered")),
@@ -987,8 +1010,7 @@ impl Actor for LspService {
             LspServiceMessage::GetTenantRpcContext(tenant_id, reply) => {
                 let result = match state.registry.get(&tenant_id) {
                     Ok(Some(record)) => state
-                        .supervisor
-                        .ensure(&record)
+                        .ensure_tenant(&record)
                         .await
                         .and_then(|()| state.supervisor.rpc_context(&tenant_id)),
                     Ok(None) => Err(format!("tenant {tenant_id} is not registered")),
@@ -1038,11 +1060,14 @@ impl Actor for LspService {
             } => {
                 // The tenant RPC has persisted the cancellation. Wake only its active
                 // delivery; ResumeDelivery fails the upstream TLC if it is still buffered.
-                if let Some(delivery) = state
-                    .delivery_manager
-                    .get_active_by_payment_hash(&payment_hash)?
-                {
-                    if delivery.tenant_id == tenant_id {
+                if let Some(tenant) = state.registry.get(&tenant_id)? {
+                    if let Some(delivery) = state
+                        .delivery_manager
+                        .get_active_by_tenant_and_payment_hash(
+                            &tenant.tenant_pubkey,
+                            &payment_hash,
+                        )?
+                    {
                         let _ =
                             myself.send_message(LspServiceMessage::ResumeDelivery(delivery.key()));
                     }
@@ -1562,7 +1587,7 @@ impl LspService {
             state.schedule_delivery_retry(&myself, key, delivery.buffer_deadline);
             return Ok(());
         }
-        if let Err(error) = state.supervisor.ensure(&tenant).await {
+        if let Err(error) = state.ensure_tenant(&tenant).await {
             tracing::debug!(
                 "Deferred hosted delivery {} while tenant {} starts: {}",
                 payment_hash,
@@ -1579,6 +1604,8 @@ impl LspService {
         }
 
         delivery = state.delivery_manager.begin_dispatch(&key, now)?;
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::after_lsp_dispatching(state.public_node_id, delivery.payment_hash).await;
         let dispatch_result = match ractor::call_t!(
             state.public_network_actor,
             |reply| NetworkActorMessage::new_command(
@@ -1596,6 +1623,12 @@ impl LspService {
         };
         match dispatch_result {
             Ok(()) => {
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                crate::simulation::after_lsp_dispatch_before_inflight(
+                    state.public_node_id,
+                    delivery.payment_hash,
+                )
+                .await;
                 state.delivery_manager.transition(
                     &key,
                     LspPaymentDeliveryStatus::InFlight,

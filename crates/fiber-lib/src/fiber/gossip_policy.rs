@@ -19,9 +19,10 @@ pub(crate) const DEFAULT_GOSSIP_OUTBOUND_DELAY_QUEUE_CAPACITY: usize = 1_024;
 pub(crate) const DEFAULT_GOSSIP_CHANNEL_UPDATE_INTERVAL_MS: u64 = 60_000;
 pub(crate) const DEFAULT_GOSSIP_CHANNEL_UPDATE_BURST: u32 = 10;
 pub(crate) const DEFAULT_GOSSIP_CHANNEL_UPDATE_MAX_TRACKED_KEYS: usize = 50_000;
+pub(crate) const DEFAULT_GOSSIP_CHANNEL_UPDATE_MAX_TRACKED_KEYS_PER_PEER: usize = 2_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct GossipPolicyConfig {
+pub struct GossipPolicyConfig {
     pub ban: GossipBanConfig,
     pub outbound_global: ByteRateLimitConfig,
     pub outbound_peer: ByteRateLimitConfig,
@@ -128,7 +129,7 @@ impl<'de> Deserialize<'de> for GossipPolicyConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct GossipBanConfig {
+pub struct GossipBanConfig {
     pub threshold: u32,
     pub duration_ms: u64,
 }
@@ -157,20 +158,20 @@ impl GossipBanConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ByteRateLimitConfig {
+pub struct ByteRateLimitConfig {
     pub rate_bytes_per_sec: u64,
     pub burst_bytes: u64,
 }
 
 impl ByteRateLimitConfig {
-    pub(crate) fn is_disabled(&self) -> bool {
+    pub fn is_disabled(&self) -> bool {
         self.rate_bytes_per_sec == 0 || self.burst_bytes == 0
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct ChannelUpdateRateLimitConfig {
+pub struct ChannelUpdateRateLimitConfig {
     pub interval_ms: u64,
     pub burst: u32,
 }
@@ -209,7 +210,7 @@ fn default_peer_outbound_config() -> ByteRateLimitConfig {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum GossipViolation {
+pub enum GossipViolation {
     InvalidSyncResponse,
     InvalidBroadcastMessage,
     PolicyRejectedMessage,
@@ -248,7 +249,7 @@ impl GossipBanEntry {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct GossipBanTracker {
+pub struct GossipBanTracker {
     config: GossipBanConfig,
     max_entries: usize,
     peers: HashMap<Pubkey, GossipBanEntry>,
@@ -293,11 +294,12 @@ impl GossipBanTracker {
             let Some(evicted_peer) = self
                 .peers
                 .iter()
-                .min_by_key(|(_, entry)| {
+                .min_by_key(|(peer, entry)| {
                     (
                         entry.is_currently_banned(now_ms),
                         entry.score,
                         entry.last_updated_ms,
+                        **peer,
                     )
                 })
                 .map(|(peer, _)| *peer)
@@ -359,7 +361,7 @@ impl GossipBanTracker {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ByteTokenBucket {
+pub struct ByteTokenBucket {
     config: ByteRateLimitConfig,
     available_bytes: i128,
     last_refill_ms: u64,
@@ -534,6 +536,13 @@ impl DiscreteTokenBucket {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelUpdateLimitDecision {
+    Allowed,
+    PeerRateLimited,
+    GlobalCapacityExceeded,
+}
+
 #[derive(Clone, Debug)]
 struct ChannelUpdateLimiterEntry {
     bucket: DiscreteTokenBucket,
@@ -541,36 +550,79 @@ struct ChannelUpdateLimiterEntry {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ChannelUpdateLimiter {
+pub struct ChannelUpdateLimiter {
     config: ChannelUpdateRateLimitConfig,
     max_entries: usize,
+    max_entries_per_peer: usize,
     buckets: HashMap<ChannelUpdateLimiterKey, ChannelUpdateLimiterEntry>,
+    peer_entry_counts: HashMap<Pubkey, usize>,
 }
 
 impl ChannelUpdateLimiter {
-    pub(crate) fn new(config: ChannelUpdateRateLimitConfig) -> Self {
-        Self::with_max_entries(config, DEFAULT_GOSSIP_CHANNEL_UPDATE_MAX_TRACKED_KEYS)
+    pub fn new(config: ChannelUpdateRateLimitConfig) -> Self {
+        Self::with_limits(
+            config,
+            DEFAULT_GOSSIP_CHANNEL_UPDATE_MAX_TRACKED_KEYS,
+            DEFAULT_GOSSIP_CHANNEL_UPDATE_MAX_TRACKED_KEYS_PER_PEER,
+        )
     }
 
-    pub(crate) fn with_max_entries(
+    pub fn with_max_entries(config: ChannelUpdateRateLimitConfig, max_entries: usize) -> Self {
+        Self::with_limits(config, max_entries, max_entries)
+    }
+
+    pub fn with_limits(
         config: ChannelUpdateRateLimitConfig,
         max_entries: usize,
+        max_entries_per_peer: usize,
     ) -> Self {
+        let max_entries = max_entries.max(1);
         Self {
             config,
-            max_entries: max_entries.max(1),
+            max_entries,
+            max_entries_per_peer: max_entries_per_peer.max(1).min(max_entries),
             buckets: HashMap::new(),
+            peer_entry_counts: HashMap::new(),
         }
     }
 
-    pub(crate) fn try_acquire(&mut self, key: &ChannelUpdateLimiterKey, now_ms: u64) -> bool {
+    pub fn try_acquire(&mut self, key: &ChannelUpdateLimiterKey, now_ms: u64) -> bool {
+        matches!(
+            self.try_acquire_decision(key, now_ms),
+            ChannelUpdateLimitDecision::Allowed
+        )
+    }
+
+    pub fn try_acquire_decision(
+        &mut self,
+        key: &ChannelUpdateLimiterKey,
+        now_ms: u64,
+    ) -> ChannelUpdateLimitDecision {
         if self.config.is_disabled() {
-            return true;
+            return ChannelUpdateLimitDecision::Allowed;
         }
 
         if let Some(entry) = self.buckets.get_mut(key) {
             entry.last_used_ms = now_ms;
-            return entry.bucket.try_consume(now_ms);
+            return if entry.bucket.try_consume(now_ms) {
+                ChannelUpdateLimitDecision::Allowed
+            } else {
+                ChannelUpdateLimitDecision::PeerRateLimited
+            };
+        }
+
+        let peer_count = self.peer_entry_counts.get(&key.peer).copied().unwrap_or(0);
+        if peer_count >= self.max_entries_per_peer {
+            self.prune_idle_entries(now_ms);
+            let peer_count = self.peer_entry_counts.get(&key.peer).copied().unwrap_or(0);
+            if peer_count >= self.max_entries_per_peer {
+                warn!(
+                    peer = format!("{:?}", key.peer),
+                    max_entries_per_peer = self.max_entries_per_peer,
+                    "Rejecting channel update rate-limit key due to per-peer capacity limit"
+                );
+                return ChannelUpdateLimitDecision::PeerRateLimited;
+            }
         }
 
         if self.buckets.len() >= self.max_entries {
@@ -580,9 +632,9 @@ impl ChannelUpdateLimiter {
         if self.buckets.len() >= self.max_entries {
             warn!(
                 max_entries = self.max_entries,
-                "Rejecting channel update rate-limit key due to capacity limit"
+                "Rejecting channel update rate-limit key due to global capacity limit"
             );
-            return false;
+            return ChannelUpdateLimitDecision::GlobalCapacityExceeded;
         }
 
         let mut entry = ChannelUpdateLimiterEntry {
@@ -591,26 +643,41 @@ impl ChannelUpdateLimiter {
         };
         let allowed = entry.bucket.try_consume(now_ms);
         self.buckets.insert(key.clone(), entry);
-        allowed
+        *self.peer_entry_counts.entry(key.peer).or_insert(0) += 1;
+        if allowed {
+            ChannelUpdateLimitDecision::Allowed
+        } else {
+            ChannelUpdateLimitDecision::PeerRateLimited
+        }
     }
 
     fn prune_idle_entries(&mut self, now_ms: u64) {
-        self.buckets.retain(|_, entry| {
+        let peer_entry_counts = &mut self.peer_entry_counts;
+        self.buckets.retain(|key, entry| {
             entry.bucket.refill(now_ms);
-            !entry.bucket.is_full()
+            let keep = !entry.bucket.is_full();
+            if !keep {
+                if let Some(count) = peer_entry_counts.get_mut(&key.peer) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        peer_entry_counts.remove(&key.peer);
+                    }
+                }
+            }
+            keep
         });
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ChannelUpdateLimiterKey {
+pub struct ChannelUpdateLimiterKey {
     pub peer: Pubkey,
     pub channel_outpoint: OutPoint,
     pub is_node1: bool,
 }
 
 impl ChannelUpdateLimiterKey {
-    pub(crate) fn new(peer: Pubkey, channel_outpoint: OutPoint, is_node1: bool) -> Self {
+    pub fn new(peer: Pubkey, channel_outpoint: OutPoint, is_node1: bool) -> Self {
         Self {
             peer,
             channel_outpoint,
@@ -621,7 +688,7 @@ impl ChannelUpdateLimiterKey {
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
-pub(crate) struct GossipPolicyState {
+pub struct GossipPolicyState {
     pub ban_tracker: GossipBanTracker,
     pub global_outbound: ByteTokenBucket,
     pub peer_outbound: HashMap<Pubkey, ByteTokenBucket>,
@@ -630,7 +697,7 @@ pub(crate) struct GossipPolicyState {
 }
 
 impl GossipPolicyState {
-    pub(crate) fn new(config: GossipPolicyConfig) -> Self {
+    pub fn new(config: GossipPolicyConfig) -> Self {
         Self {
             ban_tracker: config.ban.build_tracker(),
             global_outbound: ByteTokenBucket::new(config.outbound_global.clone()),
@@ -640,7 +707,7 @@ impl GossipPolicyState {
         }
     }
 
-    pub(crate) fn record_violation(
+    pub fn record_violation(
         &mut self,
         peer: &Pubkey,
         violation: GossipViolation,
@@ -649,20 +716,15 @@ impl GossipPolicyState {
         self.ban_tracker.record_violation(peer, violation, now_ms)
     }
 
-    pub(crate) fn is_banned(&mut self, peer: &Pubkey, now_ms: u64) -> bool {
+    pub fn is_banned(&mut self, peer: &Pubkey, now_ms: u64) -> bool {
         self.ban_tracker.is_banned(peer, now_ms)
     }
 
-    pub(crate) fn prune_bans(&mut self, now_ms: u64) {
+    pub fn prune_bans(&mut self, now_ms: u64) {
         self.ban_tracker.prune_expired(now_ms);
     }
 
-    pub(crate) fn allow_outbound_message(
-        &mut self,
-        peer: &Pubkey,
-        bytes: u64,
-        now_ms: u64,
-    ) -> bool {
+    pub fn allow_outbound_message(&mut self, peer: &Pubkey, bytes: u64, now_ms: u64) -> bool {
         let mut global_bucket = self.global_outbound.clone();
         if !global_bucket.try_consume(bytes, now_ms) {
             return false;

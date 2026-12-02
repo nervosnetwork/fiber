@@ -99,3 +99,13 @@ fn one_node_preimage_gc_does_not_block_another_node_writer() {
         "another node's preimage write must complete independently"
     );
 }
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[test]
+fn simulation_rejects_either_half_of_a_channel() {
+    let id = Hash256::default();
+    assert!(super::ChannelRecords::from_rows(id, [None, None]).is_none());
+    for rows in [[Some(vec![]), None], [None, Some(vec![])]] {
+        assert!(std::panic::catch_unwind(|| super::ChannelRecords::from_rows(id, rows)).is_err());
+    }
+}

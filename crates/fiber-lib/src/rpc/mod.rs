@@ -13,8 +13,10 @@ pub mod info;
 pub mod invoice;
 #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
 pub mod lsp;
-#[cfg(not(target_arch = "wasm32"))]
-mod middleware;
+#[cfg(all(not(target_arch = "wasm32"), feature = "simulation"))]
+pub mod middleware;
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "simulation")))]
+pub(crate) mod middleware;
 pub mod payment;
 pub mod peer;
 #[cfg(all(feature = "pprof", not(target_arch = "wasm32")))]
@@ -143,6 +145,23 @@ pub mod server {
         pub ws_address: Option<SocketAddr>,
     }
 
+    /// Build the production JSON-RPC `ServerConfig` (batch limits, subscription limits, WS ping).
+    pub fn build_rpc_server_config(ws_only: bool) -> jsonrpsee::server::ServerConfig {
+        const MAX_BATCH_REQUESTS: u32 = 32;
+
+        let mut server_config = jsonrpsee::server::ServerConfig::builder()
+            .max_subscriptions_per_connection(32)
+            .set_message_buffer_capacity(64)
+            .set_batch_request_config(jsonrpsee::server::BatchRequestConfig::Limit(
+                MAX_BATCH_REQUESTS,
+            ))
+            .enable_ws_ping(jsonrpsee::server::PingConfig::default());
+        if ws_only {
+            server_config = server_config.ws_only();
+        }
+        server_config.build()
+    }
+
     struct ListenerConfig {
         ws_only: bool,
         cors_enabled: bool,
@@ -180,18 +199,8 @@ pub mod server {
         // must be kept and it can also be used to stop the server.
 
         const MAX_CONCURRENT_CONNECTIONS: usize = 1024;
-        const MAX_BATCH_REQUESTS: u32 = 32;
 
-        let mut server_config = jsonrpsee::server::ServerConfig::builder()
-            .max_subscriptions_per_connection(32)
-            .set_message_buffer_capacity(64)
-            .set_batch_request_config(jsonrpsee::server::BatchRequestConfig::Limit(
-                MAX_BATCH_REQUESTS,
-            ))
-            .enable_ws_ping(jsonrpsee::server::PingConfig::default());
-        if config.ws_only {
-            server_config = server_config.ws_only();
-        }
+        let server_config = build_rpc_server_config(config.ws_only);
         let cors_enabled = config.cors_enabled;
         let cors_allowed_origins = config.cors_allowed_origins;
         let browser_ws = config.ws_only;
@@ -199,7 +208,7 @@ pub mod server {
             methods,
             stop_handle: stop_handle.clone(),
             svc_builder: jsonrpsee::server::Server::builder()
-                .set_config(server_config.build())
+                .set_config(server_config)
                 .to_service_builder(),
         };
 

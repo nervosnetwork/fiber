@@ -15,7 +15,9 @@ use crate::fiber::config::{
     MAX_PAYMENT_TLC_EXPIRY_LIMIT, MILLI_SECONDS_PER_EPOCH, MIN_TLC_EXPIRY_DELTA,
 };
 
-use crate::fiber::fee::{check_open_channel_parameters, MAX_FUNDING_FEE_RATE};
+use crate::fiber::fee::{
+    check_open_channel_parameters, MAX_COMMITMENT_FEE_RATE, MAX_FUNDING_FEE_RATE,
+};
 use crate::fiber::graph::ChannelInfo;
 use crate::fiber::network::{
     DebugEvent, FiberMessageWithTarget, OpenChannelWithExternalFundingCommand, PeerConnectSource,
@@ -7391,6 +7393,120 @@ async fn test_announcement_signature_replay_finishes_a_one_sided_opening() {
 }
 
 #[tokio::test]
+async fn test_reestablish_in_awaiting_channel_ready_sends_channel_ready_before_announcement_signatures(
+) {
+    init_tracing();
+
+    // Regression: when A is in AwaitingChannelReady(OUR_CHANNEL_READY | THEIR_CHANNEL_READY)
+    // with a cached local_channel_announcement_signature, and B crashed before receiving A's
+    // ChannelReadyV2 (so B is still in AwaitingChannelReady(OUR_CHANNEL_READY)), reestablish on A
+    // must send ChannelReadyV2 BEFORE AnnouncementSignatures on the wire. Otherwise B rejects the
+    // early AnnouncementSignatures with InvalidState and stays permanently stuck.
+    let (a, b, id) = create_nodes_with_established_channel(100000000000, 11800000000, true).await;
+    let mut a_awaiting = a.get_channel_actor_state(id);
+    let mut b_awaiting = b.get_channel_actor_state(id);
+
+    a_awaiting.state = ChannelState::AwaitingChannelReady(
+        AwaitingChannelReadyFlags::OUR_CHANNEL_READY
+            | AwaitingChannelReadyFlags::THEIR_CHANNEL_READY,
+    );
+    a_awaiting.commitment_numbers = fiber_types::CommitmentNumbers {
+        local: fiber_types::INITIAL_COMMITMENT_NUMBER + 1,
+        remote: fiber_types::INITIAL_COMMITMENT_NUMBER + 1,
+    };
+    {
+        let info = a_awaiting
+            .public_channel_info
+            .as_mut()
+            .expect("public channel");
+        info.channel_announcement = None;
+        info.remote_channel_announcement_signature = None;
+        assert!(info.local_channel_announcement_signature.is_some());
+    }
+
+    b_awaiting.state =
+        ChannelState::AwaitingChannelReady(AwaitingChannelReadyFlags::OUR_CHANNEL_READY);
+    b_awaiting.commitment_numbers = fiber_types::CommitmentNumbers {
+        local: fiber_types::INITIAL_COMMITMENT_NUMBER + 1,
+        remote: fiber_types::INITIAL_COMMITMENT_NUMBER + 1,
+    };
+    b_awaiting.session.remote_ready = None;
+    {
+        let info = b_awaiting
+            .public_channel_info
+            .as_mut()
+            .expect("public channel");
+        info.channel_announcement = None;
+        info.remote_channel_announcement_signature = None;
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (network, _task) = Actor::spawn(None, CapturingNetworkActor, captured.clone())
+        .await
+        .unwrap();
+    let (myself, _handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
+    let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
+    let mut state = recovery_state(&a, &a_awaiting, &network);
+    actor
+        .handle_peer_message(
+            &myself,
+            &mut state,
+            FiberChannelMessage::ReestablishChannelV2(v2_reestablish_handshake(&b_awaiting)),
+        )
+        .await
+        .unwrap();
+    let sent = take_captured_actor_messages(&network, &captured).await;
+
+    let ready_pos = sent
+        .iter()
+        .position(|m| {
+            matches!(
+                m.message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::ChannelReadyV2(_))
+            )
+        })
+        .expect("reestablish in AwaitingChannelReady must replay ChannelReadyV2");
+    let ann_pos = sent
+        .iter()
+        .position(|m| {
+            matches!(
+                m.message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::AnnouncementSignatures(
+                    _
+                ))
+            )
+        })
+        .expect("reestablish in AwaitingChannelReady must replay cached AnnouncementSignatures");
+    assert!(
+        ready_pos < ann_pos,
+        "ChannelReadyV2 (idx {ready_pos}) must precede AnnouncementSignatures (idx {ann_pos}) on the wire: {sent:?}"
+    );
+
+    // Feed the replayed frames in wire order into B (which had not seen A's ChannelReadyV2 yet)
+    // and verify B accepts both frames without InvalidState and reaches ChannelReady.
+    let b_captured = Arc::new(Mutex::new(Vec::new()));
+    let (b_network, _b_task) = Actor::spawn(None, CapturingNetworkActor, b_captured.clone())
+        .await
+        .unwrap();
+    b_awaiting.network = Some(b_network.clone().into());
+    b_awaiting.private_key = Some(b.private_key.clone());
+    let b_actor = ChannelActor::new(b.pubkey, a.pubkey, b_network.clone(), b.store.clone(), None);
+    for msg in sent {
+        if let FiberMessage::ChannelNormalOperation(
+            frame @ (FiberChannelMessage::ChannelReadyV2(_)
+            | FiberChannelMessage::AnnouncementSignatures(_)),
+        ) = msg.message
+        {
+            b_actor
+                .handle_peer_message(&myself, &mut b_awaiting, frame)
+                .await
+                .expect("B must accept replayed ChannelReadyV2 then AnnouncementSignatures");
+        }
+    }
+    assert_eq!(b_awaiting.state, ChannelState::ChannelReady);
+}
+
+#[tokio::test]
 async fn test_shutting_down_recovery_does_not_replay_announcement_signature() {
     init_tracing();
 
@@ -10758,6 +10874,36 @@ async fn test_channel_aborts_funding_after_restart_when_stuck_in_negotiating_fun
     );
 }
 
+#[tokio::test]
+async fn test_startup_replays_cleanup_for_persisted_funding_aborted_channel() {
+    use crate::store::sample::StoreSample;
+
+    init_tracing();
+
+    let mut node = NetworkNode::new().await;
+    let mut aborted = ChannelActorState::samples(19)
+        .into_iter()
+        .next()
+        .expect("sample channel");
+    aborted.id = gen_rand_sha256_hash();
+    aborted.state = ChannelState::Closed(CloseFlags::FUNDING_ABORTED);
+    let aborted_id = aborted.id;
+    node.store.insert_channel_actor_state_for_test(aborted);
+    assert!(
+        node.get_channel_actor_state_unchecked(aborted_id).is_some(),
+        "persisted Closed(FUNDING_ABORTED) state must exist before restart"
+    );
+
+    // Startup recovery in `FiberActor::load_channels` must replay
+    // `ChannelActorStopped(aborted_id, StopReason::AbortFunding)` and delete the terminal record.
+    node.restart().await;
+    wait_until_timeout(3_000, || {
+        node.get_channel_actor_state_unchecked(aborted_id).is_none()
+    })
+    .await;
+    node.stop().await;
+}
+
 // TODO(v2-nonce-rotation): this scenario keeps the whole owed round (commitment and answer) and
 // then replays the ACK captured *before* the reconnect. With nonce rotation that ACK can no longer
 // be verified against the regenerated commitment, and the replay the peer actually sends is the
@@ -14077,6 +14223,7 @@ fn check_accept_channel_parameters_rejects_total_reserved_overflow() {
             DEFAULT_COMMITMENT_FEE_RATE,
             &None,
             &Script::default(),
+            &Script::default(),
             MAX_TLC_NUMBER_IN_FLIGHT,
             MAX_TLC_NUMBER_IN_FLIGHT,
         ),
@@ -14096,6 +14243,7 @@ fn check_accept_channel_parameters_rejects_commitment_fee_overflow() {
             u64::MAX,
             &udt_type_script,
             &Script::default(),
+            &Script::default(),
             MAX_TLC_NUMBER_IN_FLIGHT,
             MAX_TLC_NUMBER_IN_FLIGHT,
         ),
@@ -14114,10 +14262,36 @@ fn check_accept_channel_parameters_rejects_non_udt_total_capacity_overflow() {
             DEFAULT_COMMITMENT_FEE_RATE,
             &None,
             &Script::default(),
+            &Script::default(),
             MAX_TLC_NUMBER_IN_FLIGHT,
             MAX_TLC_NUMBER_IN_FLIGHT,
         ),
         "The total funding amount",
+    );
+}
+
+#[test]
+fn check_accept_channel_parameters_rejects_insufficient_local_reserved_fee() {
+    let local_occupied = crate::fiber::channel::occupied_capacity(&Script::default(), &None)
+        .expect("occupied capacity")
+        .as_u64();
+    let remote_reserved = local_occupied + 100_000_000;
+    // Local reserved fee is 10 shannons, which is less than 2 * commitment_fee at
+    // DEFAULT_COMMITMENT_FEE_RATE even though remote_reserved is ample.
+    expect_invalid_parameter(
+        ChannelActorState::check_accept_channel_parameters_for_values(
+            0,
+            0,
+            local_occupied + 10,
+            remote_reserved,
+            DEFAULT_COMMITMENT_FEE_RATE,
+            &None,
+            &Script::default(),
+            &Script::default(),
+            MAX_TLC_NUMBER_IN_FLIGHT,
+            MAX_TLC_NUMBER_IN_FLIGHT,
+        ),
+        "Commitment fee",
     );
 }
 
@@ -14192,6 +14366,39 @@ fn check_open_channel_parameters_accepts_max_funding_fee_rate() {
         MAX_TLC_NUMBER_IN_FLIGHT,
     )
     .expect("the maximum allowed funding fee rate must still be accepted");
+}
+
+#[test]
+fn check_open_channel_parameters_rejects_excessive_commitment_fee_rate() {
+    let err = check_open_channel_parameters(
+        &None,
+        &Script::default(),
+        100_000_000_000,
+        DEFAULT_FEE_RATE,
+        MAX_COMMITMENT_FEE_RATE + 1,
+        EpochNumberWithFraction::new(MIN_COMMITMENT_DELAY_EPOCHS, 0, 1).full_value(),
+        MAX_TLC_NUMBER_IN_FLIGHT,
+    )
+    .expect_err("a peer-supplied commitment fee rate above the local maximum must be rejected");
+
+    assert!(
+        err.to_string().contains("Commitment fee rate"),
+        "expected commitment fee rate rejection, got {err}"
+    );
+}
+
+#[test]
+fn check_open_channel_parameters_accepts_max_commitment_fee_rate() {
+    check_open_channel_parameters(
+        &None,
+        &Script::default(),
+        100_000_000_000,
+        DEFAULT_FEE_RATE,
+        MAX_COMMITMENT_FEE_RATE,
+        EpochNumberWithFraction::new(MIN_COMMITMENT_DELAY_EPOCHS, 0, 1).full_value(),
+        MAX_TLC_NUMBER_IN_FLIGHT,
+    )
+    .expect("the maximum allowed commitment fee rate must still be accepted");
 }
 
 /// UDT collaborative funding: peer-supplied funding cell CKB capacity must match negotiated totals.
@@ -14282,7 +14489,10 @@ mod udt_funding_cell_capacity {
             network: None,
             scheduled_channel_update_handle: None,
             pending_notify_settle_tlcs: vec![],
+            pending_removed_hold_tlcs: vec![],
             pending_remove_effects_v2: 0,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulation_tlc_settlements: None,
             pending_payment_notifications: Default::default(),
             replayed_tlc_updates_v2: 0,
             resigning_outgoing_v2: false,

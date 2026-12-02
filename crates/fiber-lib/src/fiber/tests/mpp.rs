@@ -4530,3 +4530,344 @@ async fn test_send_mpp_find_path_perf() {
     // sleep for a while
     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn test_restart_rearms_incomplete_mpp_hold_timer_at_persisted_deadline() {
+    init_tracing();
+
+    let (nodes, channels) = create_n_nodes_network(
+        &[((0, 1), (MIN_RESERVED_CKB + 100_000, MIN_RESERVED_CKB))],
+        2,
+    )
+    .await;
+    let [mut node_0, mut node_1] = nodes.try_into().expect("2 nodes");
+    let channel_id = channels[0];
+
+    // Create an Open MPP invoice with a known preimage whose total (2000) is NOT satisfied by a
+    // single partial TLC (1000). Set the persisted deadline to 10s in the future so it is STILL
+    // strictly in the future after `restart()`'s 1s pause even on slow runners (exercising the
+    // `send_after` future branch rather than immediate overdue expiration), while remaining far
+    // shorter than the 60s periodic hold sweep.
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage.as_ref()).into();
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(2_000))
+        .payment_hash(payment_hash)
+        .hash_algorithm(HashAlgorithm::CkbHash)
+        .payee_pub_key(node_1.pubkey.into())
+        .allow_mpp(true)
+        .payment_secret(gen_rand_sha256_hash())
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &node_1.private_key.0))
+        .expect("build MPP invoice");
+    node_1.insert_invoice(invoice, Some(preimage));
+
+    // Stop both nodes BEFORE seeding the short 1,200ms deadline so `start()` does not eat
+    // 1,000ms sleeping in `NetworkNode::restart()`, keeping full margin under the 3s sweep.
+    node_0.stop().await;
+    node_1.stop().await;
+    let hold_expire_at = crate::now_timestamp_as_millis_u64() + 2_000;
+    let mut channel_state = node_1.get_channel_actor_state(channel_id);
+    channel_state
+        .tlc_state
+        .add_received_tlc(fiber_types::TlcInfo {
+            upstream_tlc_key: None,
+            status: fiber_types::TlcStatus::Inbound(fiber_types::InboundTlcStatus::Committed),
+            tlc_id: fiber_types::TLCId::Received(0),
+            amount: 1_000,
+            payment_hash,
+            total_amount: Some(2_000),
+            payment_secret: None,
+            attempt_id: None,
+            expiry: crate::now_timestamp_as_millis_u64() + 600_000,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            onion_packet: None,
+            shared_secret: [0x11; 32],
+            is_trampoline_hop: false,
+            created_at: fiber_types::CommitmentNumbers::default(),
+            removed_reason: None,
+            removed_confirmed_at: None,
+            applied_flags: fiber_types::AppliedFlags::empty(),
+            forwarding_tlc: None,
+        });
+    node_1
+        .store
+        .insert_channel_actor_state_for_test(channel_state);
+    node_1.store.insert_payment_hold_tlc(
+        payment_hash,
+        crate::fiber::types::HoldTlc {
+            channel_id,
+            tlc_id: 0,
+            hold_expire_at,
+        },
+    );
+
+    node_1.start().await;
+    assert!(
+        crate::now_timestamp_as_millis_u64() < hold_expire_at,
+        "persisted hold deadline must still be in the future after restart() to exercise send_after"
+    );
+    assert!(
+        !node_1.store.get_payment_hold_tlcs(payment_hash).is_empty(),
+        "future hold deadline must not expire immediately during startup recovery"
+    );
+
+    // Wait strictly less than the 3s debug maintenance sweep interval so only `send_after` can satisfy it.
+    wait_until_timeout(2_500, || {
+        node_1.store.get_payment_hold_tlcs(payment_hash).is_empty()
+            && node_1
+                .get_channel_actor_state(channel_id)
+                .retryable_tlc_operations
+                .iter()
+                .any(|op| {
+                    matches!(
+                        op,
+                        fiber_types::RetryableTlcOperation::RemoveTlc(
+                            fiber_types::TLCId::Received(0),
+                            fiber_types::RemoveTlcReason::RemoveTlcFail(_)
+                        )
+                    )
+                })
+    })
+    .await;
+    assert_eq!(
+        node_1.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Open)
+    );
+    node_1.stop().await;
+}
+
+#[tokio::test]
+async fn test_restart_ignores_queued_forward_with_same_hash_open_invoice() {
+    init_tracing();
+
+    let (nodes, channels) = create_n_nodes_network(
+        &[
+            ((0, 1), (MIN_RESERVED_CKB + 100_000, MIN_RESERVED_CKB)),
+            ((1, 2), (MIN_RESERVED_CKB + 100_000, MIN_RESERVED_CKB)),
+        ],
+        3,
+    )
+    .await;
+    let [mut node_0, mut node_1, mut node_2] = nodes.try_into().expect("3 nodes");
+    let ch_upstream = channels[0];
+    let ch_downstream = channels[1];
+
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage.as_ref()).into();
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(1_000))
+        .payment_hash(payment_hash)
+        .hash_algorithm(HashAlgorithm::CkbHash)
+        .payee_pub_key(node_1.pubkey.into())
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &node_1.private_key.0))
+        .expect("build open local invoice");
+    node_1.insert_invoice(invoice, None);
+
+    // Seed an inbound TLC that was already validated (`AppliedFlags::ADD`) and handed off to a
+    // queued downstream AddTlc on `ch_downstream` (`waiting_forward_tlc_tasks` active, `forwarding_tlc == None`).
+    node_0.stop().await;
+    node_2.stop().await;
+    node_1.stop().await;
+    let expiry = crate::now_timestamp_as_millis_u64() + 600_000;
+    let mut upstream_state = node_1.get_channel_actor_state(ch_upstream);
+    let tlc_id = fiber_types::TLCId::Received(0);
+    upstream_state
+        .tlc_state
+        .add_received_tlc(fiber_types::TlcInfo {
+            upstream_tlc_key: None,
+            status: fiber_types::TlcStatus::Inbound(fiber_types::InboundTlcStatus::Committed),
+            tlc_id,
+            amount: 1_000,
+            payment_hash,
+            total_amount: None,
+            payment_secret: None,
+            attempt_id: None,
+            expiry,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            onion_packet: None,
+            shared_secret: [0x22; 32],
+            is_trampoline_hop: false,
+            created_at: fiber_types::CommitmentNumbers::default(),
+            removed_reason: None,
+            removed_confirmed_at: None,
+            applied_flags: fiber_types::AppliedFlags::ADD,
+            forwarding_tlc: None,
+        });
+    upstream_state
+        .waiting_forward_tlc_tasks
+        .insert(tlc_id, [0x22; 32]);
+    node_1
+        .store
+        .insert_channel_actor_state_for_test(upstream_state);
+
+    let packet = fiber_types::PeeledPaymentOnionPacket::create(
+        crate::tests::gen_utils::gen_rand_fiber_private_key(),
+        vec![fiber_types::PaymentHopData {
+            amount: 1_000,
+            expiry,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            ..Default::default()
+        }],
+        Some(payment_hash.as_ref().to_vec()),
+        SECP256K1,
+    )
+    .expect("onion packet");
+    let mut downstream_state = node_1.get_channel_actor_state(ch_downstream);
+    downstream_state.retryable_tlc_operations.push_back(
+        fiber_types::RetryableTlcOperation::AddTlc(fiber_types::AddTlcCommand {
+            upstream_tlc_key: None,
+            amount: 1_000,
+            payment_hash,
+            attempt_id: None,
+            expiry,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            onion_packet: packet.next,
+            shared_secret: packet.shared_secret,
+            is_trampoline_hop: false,
+            previous_tlc: Some(fiber_types::PrevTlcInfo::new_with_shared_secret(
+                ch_upstream,
+                0,
+                0,
+                [0x22; 32],
+            )),
+        }),
+    );
+    node_1
+        .store
+        .insert_channel_actor_state_for_test(downstream_state);
+
+    node_1.start().await;
+    assert!(
+        node_1.store.get_payment_hold_tlcs(payment_hash).is_empty(),
+        "restart hold recovery must ignore queued forwards even with a same-hash Open local invoice"
+    );
+    assert!(
+        node_1
+            .get_channel_actor_state(ch_upstream)
+            .waiting_forward_tlc_tasks
+            .contains_key(&tlc_id),
+        "restart recovery must preserve waiting_forward_tlc_tasks for the queued forward"
+    );
+    node_1.stop().await;
+}
+
+#[tokio::test]
+async fn test_staggered_mpp_shards_preserve_independent_hold_deadlines_across_restart() {
+    init_tracing();
+
+    let (nodes, channels) = create_n_nodes_network(
+        &[
+            ((0, 1), (MIN_RESERVED_CKB + 100_000, MIN_RESERVED_CKB)),
+            ((0, 1), (MIN_RESERVED_CKB + 100_000, MIN_RESERVED_CKB)),
+        ],
+        2,
+    )
+    .await;
+    let [mut node_0, mut node_1] = nodes.try_into().expect("2 nodes");
+    let ch1 = channels[0];
+    let ch2 = channels[1];
+
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage.as_ref()).into();
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(3_000))
+        .payment_hash(payment_hash)
+        .hash_algorithm(HashAlgorithm::CkbHash)
+        .payee_pub_key(node_1.pubkey.into())
+        .allow_mpp(true)
+        .payment_secret(gen_rand_sha256_hash())
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &node_1.private_key.0))
+        .expect("build MPP invoice");
+    node_1.insert_invoice(invoice, Some(preimage));
+
+    node_0.stop().await;
+    node_1.stop().await;
+    let now = crate::now_timestamp_as_millis_u64();
+    let shard1_deadline = now + 5_000;
+    let shard2_deadline = now + 45_000;
+
+    let make_shard = || fiber_types::TlcInfo {
+        upstream_tlc_key: None,
+        status: fiber_types::TlcStatus::Inbound(fiber_types::InboundTlcStatus::Committed),
+        tlc_id: fiber_types::TLCId::Received(0),
+        amount: 1_000,
+        payment_hash,
+        total_amount: Some(3_000),
+        payment_secret: None,
+        attempt_id: None,
+        expiry: now + 600_000,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: [0x33; 32],
+        is_trampoline_hop: false,
+        created_at: fiber_types::CommitmentNumbers::default(),
+        removed_reason: None,
+        removed_confirmed_at: None,
+        applied_flags: fiber_types::AppliedFlags::ADD,
+        forwarding_tlc: None,
+    };
+
+    let mut st1 = node_1.get_channel_actor_state(ch1);
+    st1.tlc_state.add_received_tlc(make_shard());
+    node_1.store.insert_channel_actor_state_with_hold_tlcs(
+        st1,
+        &[(
+            payment_hash,
+            crate::fiber::types::HoldTlc {
+                channel_id: ch1,
+                tlc_id: 0,
+                hold_expire_at: shard1_deadline,
+            },
+        )],
+    );
+
+    // Case A: staggered shard 2 was persisted atomically with its own later deadline.
+    let mut st2 = node_1.get_channel_actor_state(ch2);
+    st2.tlc_state.add_received_tlc(make_shard());
+    node_1.store.insert_channel_actor_state_with_hold_tlcs(
+        st2,
+        &[(
+            payment_hash,
+            crate::fiber::types::HoldTlc {
+                channel_id: ch2,
+                tlc_id: 0,
+                hold_expire_at: shard2_deadline,
+            },
+        )],
+    );
+
+    let rows = node_1.store.get_payment_hold_tlcs(payment_hash);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.channel_id == ch1)
+            .unwrap()
+            .hold_expire_at,
+        shard1_deadline
+    );
+    assert_eq!(
+        rows.iter()
+            .find(|r| r.channel_id == ch2)
+            .unwrap()
+            .hold_expire_at,
+        shard2_deadline
+    );
+
+    // Case B: even if a legacy DB lacks ch2's hold row after shard 1 already exists with an old
+    // deadline, restart recovery gives ch2 a fresh deadline (`> shard1_deadline`), never copying
+    // shard 1's earlier timeout.
+    node_1.store.remove_payment_hold_tlc(&payment_hash, &ch2, 0);
+    node_1.start().await;
+    let recovered = node_1.store.get_payment_hold_tlcs(payment_hash);
+    let ch2_row = recovered
+        .iter()
+        .find(|r| r.channel_id == ch2)
+        .expect("rebuilt ch2 hold row");
+    assert!(
+        ch2_row.hold_expire_at > shard1_deadline,
+        "later MPP shard must not inherit earlier shard1 deadline ({} <= {})",
+        ch2_row.hold_expire_at,
+        shard1_deadline
+    );
+    node_1.stop().await;
+}

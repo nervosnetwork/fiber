@@ -47,11 +47,17 @@ impl ActionExecutor for CancelFiberIncomingInvoiceExecutor {
 pub struct CancelLightningIncomingInvoiceExecutor {
     payment_hash: Hash256,
     lnd_connection: LndConnectionInfo,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulated_lnd: Option<std::sync::Arc<dyn crate::cch::SimulatedLndBackend>>,
 }
 
 #[async_trait::async_trait]
 impl ActionExecutor for CancelLightningIncomingInvoiceExecutor {
     async fn execute(self: Box<Self>) -> Result<()> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(backend) = self.simulated_lnd {
+            return backend.cancel_invoice(self.payment_hash).await;
+        }
         let req = invoicesrpc::CancelInvoiceMsg {
             payment_hash: self.payment_hash.as_ref().to_vec(),
         };
@@ -110,6 +116,8 @@ impl CancelIncomingInvoiceDispatcher {
                 Some(Box::new(CancelLightningIncomingInvoiceExecutor {
                     payment_hash: order.payment_hash,
                     lnd_connection: state.lnd_connection.clone(),
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    simulated_lnd: state.simulated_lnd.clone(),
                 }))
             }
         }

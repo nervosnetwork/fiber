@@ -1,3 +1,9 @@
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub(crate) mod simulation;
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub use simulation::{start_node, SimulatedNode, SimulatedPeerAdmission, SimulatedPeerPolicy};
+
 use crate::fiber_types::{PaymentSessionKey, UpstreamTlcKey};
 use crate::store::actor::StoreActorMessage;
 use ckb_hash::blake2b_256;
@@ -100,8 +106,8 @@ use crate::fiber::delivery::{DeliveryDispatchError, TrampolineForwardingRequest}
 use crate::fiber::fee::{check_open_channel_parameters, check_tlc_delta_with_epochs};
 use crate::fiber::gossip::{GossipConfig, GossipService, SubscribableGossipMessageStore};
 use crate::fiber::onchain_tlc_reconcile::{
-    collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_tlcs,
-    collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
+    collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_fulfilled_tlcs,
+    collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
     confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs, onchain_fulfilled_preimage,
     recover_shutdown_settlement_data_with_superseded, verify_and_select_settlement_data,
@@ -118,7 +124,10 @@ use crate::fiber::types::{
     TxSignatures,
 };
 use crate::fiber::{
-    settle_tlc_set_command::{SettleOnChainFulfilledInvoiceCommand, TlcSettlement},
+    settle_tlc_set_command::{
+        expire_received_invoice_if_unfulfillable, SettleOnChainFulfilledInvoiceCommand,
+        TlcSettlement,
+    },
     SettleTlcSetCommand,
 };
 use crate::invoice::{
@@ -276,10 +285,10 @@ const ASSUME_GOSSIP_ACTOR_ALIVE: &str = "gossip actor must be alive";
 const MAINTAINING_CONNECTIONS_INTERVAL: Duration = Duration::from_secs(1200);
 
 // The duration for which we will check all channels.
-#[cfg(debug_assertions)]
-// use a short interval for debugging build
+#[cfg(any(debug_assertions, feature = "simulation"))]
+// use a short interval for debugging and deterministic simulation builds
 pub(crate) const CHECK_CHANNELS_INTERVAL: Duration = Duration::from_secs(3);
-#[cfg(not(debug_assertions))]
+#[cfg(not(any(debug_assertions, feature = "simulation")))]
 pub(crate) const CHECK_CHANNELS_INTERVAL: Duration = Duration::from_secs(60);
 
 const CHECK_CHANNELS_SHUTDOWN_INTERVAL: Duration = Duration::from_secs(300);
@@ -419,6 +428,60 @@ fn should_reconcile_closed_channel_without_live_actor(channel_state: ChannelStat
                     CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::UNCOOPERATIVE_REMOTE
                 )
     )
+}
+
+fn matches_cooperative_close_tx(state: &ChannelActorState, tx_hash: &Byte32) -> bool {
+    state
+        .session
+        .closing
+        .as_ref()
+        .and_then(|close| close.transaction.as_ref())
+        .is_some_and(|closing_tx| &closing_tx.calc_tx_hash() == tx_hash)
+}
+
+fn onchain_upstream_relay_already_handled(
+    channel_state: &ChannelActorState,
+    forwarding_tlc_id: u64,
+    reason: &RemoveTlcReason,
+    onchain_outcome_recorded: bool,
+) -> bool {
+    if channel_state.is_closed()
+        && channel_state.is_waiting_onchain_settlement()
+        && matches!(reason, RemoveTlcReason::RemoveTlcFulfill(_))
+    {
+        // A force-closed upstream channel still awaiting on-chain settlement may already have a
+        // matching `removed_reason` before the watchtower durably receives `PreimageCreated`.
+        // Keep retrying until an on-chain outcome is recorded or settlement finishes.
+        return onchain_outcome_recorded;
+    }
+    if onchain_upstream_removed_reason_matches(channel_state, forwarding_tlc_id, reason) {
+        return true;
+    }
+    channel_state.is_closed()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn count_active_hosted_tlcs(channel: &ChannelActorState) -> usize {
+    let pending_delivery = usize::from(channel.has_pending_tlc_delivery());
+    // Cooperative close cannot settle TLCs on-chain, and any closed channel that is no longer
+    // waiting for on-chain settlement has already completed reconciliation (even if a settled TLC
+    // record remains after finalization deletes `shutdown_settlement_record`).
+    if let ChannelState::Closed(flags) = channel.state {
+        if flags.contains(CloseFlags::COOPERATIVE) || !channel.is_waiting_onchain_settlement() {
+            return pending_delivery;
+        }
+    }
+    // Failed/cancelled TLCs remain in `tlc_state` with `removed_confirmed_at` and
+    // `AppliedFlags::REMOVE` until the next commitment calls `clean_up_failed_tlcs`.
+    let active_tlcs = channel
+        .tlc_state
+        .all_tlcs()
+        .filter(|tlc| {
+            !(tlc.removed_confirmed_at.is_some()
+                && tlc.applied_flags.contains(AppliedFlags::REMOVE))
+        })
+        .count();
+    active_tlcs.max(pending_delivery)
 }
 
 #[cfg(test)]
@@ -996,6 +1059,20 @@ pub enum FiberActorCommand {
     ActivateInProcessPeer(Pubkey, RpcReplyPort<Result<(), String>>),
     /// Remove a previously registered co-located Fiber endpoint.
     UnregisterInProcessPeer(Pubkey),
+    /// Register the output queue for a simulated TCP link.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    RegisterSimulatedPeer {
+        pubkey: Pubkey,
+        sender: crate::simulation::SimulatedPeerSender,
+        features: FeatureVector,
+        reply: RpcReplyPort<Result<(), String>>,
+    },
+    /// Resume channels after the simulated peer link is ready.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    ActivateSimulatedPeer(Pubkey, RpcReplyPort<Result<(), String>>),
+    /// Disconnect channels from the simulated peer.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    UnregisterSimulatedPeer(Pubkey),
     /// Disconnect the peer of a local channel whose external-signing buffer overflowed.
     DisconnectPeerForChannelOverflow(Hash256),
     // Check hold tlcs that have expired and need to be removed.
@@ -1070,7 +1147,11 @@ pub enum FiberActorCommand {
         SubmitChannelSignatureCommand,
         RpcReplyPort<Result<fiber_types::SubmitSignatureOutcome, String>>,
     ),
-    #[cfg(any(test, feature = "bench"))]
+    #[cfg(any(
+        test,
+        feature = "bench",
+        all(feature = "simulation", not(target_arch = "wasm32"))
+    ))]
     GetChannelActor(Hash256, RpcReplyPort<Option<ActorRef<ChannelActorMessage>>>),
     // Send an onion packet to the next hop. The `PeeledPaymentOnionPacket::current` contains
     // the hop data for the current node.
@@ -1351,6 +1432,10 @@ pub enum NetworkServiceEvent {
     ChannelOffline(Pubkey, Hash256, OutPoint),
     ChannelClosed(Pubkey, Hash256, Byte32),
     ChannelAbandon(Hash256),
+    /// An unaccepted inbound channel offer expired from `to_be_accepted_channels`.
+    /// Kept separate from `ChannelAbandon` so watchtower consumers never retire an
+    /// active channel watch if a peer reuses an existing channel ID as a temporary ID.
+    PendingChannelOfferExpired(Hash256),
     ChannelFundingAborted(Hash256),
     // A RevokeAndAck is received from the peer. Other data relevant to this
     // RevokeAndAck message are also assembled here. The watch tower may use this.
@@ -1728,6 +1813,8 @@ pub(crate) struct FiberActorCore<S, C> {
     store_actor: Option<ActorRef<StoreActorMessage>>,
     network_graph: Arc<RwLock<NetworkGraph<S>>>,
     chain_client: C,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulation: Option<simulation::SimulatedTransport>,
 }
 
 struct PublicNetworkRuntimeState {
@@ -1794,6 +1881,8 @@ where
             store_actor,
             network_graph,
             chain_client,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulation: None,
         }
     }
 
@@ -1828,11 +1917,19 @@ where
             p2p_peers: Default::default(),
             p2p_peer_features: Default::default(),
             in_process_peers: Default::default(),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulated_peers: Default::default(),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulated_peer_disconnect: self
+                .simulation
+                .as_ref()
+                .map(|sim| sim.peer_disconnect.clone()),
             peer_channel_index,
             channels: Default::default(),
             channels_funding_lock_script_cache: Default::default(),
             outpoint_channel_map: Default::default(),
             to_be_accepted_channels: ToBeAcceptedChannels::new_with_config(config),
+            orphaned_inbound_offers: Default::default(),
             pending_channels: Default::default(),
             chain_actor: self.chain_actor.clone(),
             chain_client: self.chain_client.clone(),
@@ -1851,6 +1948,8 @@ where
                 external_funding_timeout_seconds: config.external_funding_timeout_seconds,
                 external_funding: Default::default(),
                 is_internal_channel: false,
+                paused_ack_peer_response_wait_ms: 0,
+                paused_close_peer_response_wait_ms: 0,
             },
             inflight_payments: Default::default(),
             pending_trampoline_settlements: Default::default(),
@@ -1869,6 +1968,7 @@ where
             pending_channel_ready_retry_scans: Default::default(),
             pending_remove_tlcs: Default::default(),
             inflight_tracers: Default::default(),
+            published_channel_closed: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             delivery_port: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2090,15 +2190,7 @@ where
                     .await
                 {
                     Ok(()) => {
-                        let auto_accept = if let Some(udt_type_script) =
-                            open_channel.funding_udt_type_script.as_ref()
-                        {
-                            is_udt_type_auto_accept(udt_type_script, open_channel.funding_amount)
-                        } else {
-                            state.auto_accept_channel_ckb_funding_amount > 0
-                                && open_channel.funding_amount
-                                    >= state.open_channel_auto_accept_min_ckb_funding_amount as u128
-                        };
+                        let auto_accept = state.will_auto_accept_open_channel(&open_channel);
                         if auto_accept {
                             let accept_channel = AcceptChannelCommand {
                                 temp_channel_id,
@@ -2740,11 +2832,10 @@ where
             if source_attempt_id != attempt_id {
                 return Ok(());
             }
-            // The source determines the local failure; do not trust a stale event reason.
-            remove_tlc_reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                TlcErr::new(error_code),
-                &tlc.shared_secret,
-            ));
+            // The source determines the local failure; preserve a peer-recorded error packet
+            // when the excluded TLC already received `RemoveTlcFail` before force-close.
+            let has_recorded_fail = tlc.recorded_fail.is_some();
+            remove_tlc_reason = tlc.remove_reason(error_code);
             // A missing payer record cannot accept this chain outcome. Acknowledge it
             // so CheckChannels stops selecting the same TLC.
             let acknowledge = |reason: RemoveTlcReason| {
@@ -2792,12 +2883,14 @@ where
                 acknowledge(remove_tlc_reason)?;
                 return Ok(());
             }
-            local_error = Some(TlcErr::new_channel_fail(
-                error_code,
-                channel.get_local_pubkey(),
-                channel_outpoint.clone(),
-                None,
-            ));
+            if !has_recorded_fail {
+                local_error = Some(TlcErr::new_channel_fail(
+                    error_code,
+                    channel.get_local_pubkey(),
+                    channel_outpoint.clone(),
+                    None,
+                ));
+            }
             completion = Some(PaymentTlcRemoveContext {
                 channel_id,
                 tlc_id,
@@ -3050,6 +3143,22 @@ where
             FiberActorCommand::UnregisterInProcessPeer(pubkey) => {
                 state.disconnect_in_process_peer(pubkey);
             }
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            FiberActorCommand::RegisterSimulatedPeer {
+                pubkey,
+                sender,
+                features,
+                reply,
+            } => {
+                state
+                    .simulated_peers
+                    .insert(pubkey, SimulatedPeer { sender, features });
+                let _ = reply.send(Ok(()));
+            }
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            FiberActorCommand::UnregisterSimulatedPeer(pubkey) => {
+                state.disconnect_simulated_peer(pubkey);
+            }
             FiberActorCommand::CheckChannelsShutdown => {
                 for (_pubkey, channel_id, channel_state) in self.store.get_channel_states(None) {
                     if matches!(
@@ -3102,11 +3211,13 @@ where
                     }
                 }
             }
-            FiberActorCommand::SettleHoldTlcSet(payment_hash) => {
-                self.settle_hold_tlc_set(myself, state, payment_hash);
+            FiberActorCommand::SettleHoldTlcSet(_) => {
+                unreachable!("SettleHoldTlcSet is dispatched asynchronously in handle_command")
             }
-            FiberActorCommand::SettleReceivedHoldTlcSet(payment_hash) => {
-                self.settle_received_hold_tlc_set(myself, state, payment_hash);
+            FiberActorCommand::SettleReceivedHoldTlcSet(_) => {
+                unreachable!(
+                    "SettleReceivedHoldTlcSet is dispatched asynchronously in handle_command"
+                )
             }
             FiberActorCommand::SettleOnChainFulfilledInvoice(payment_hash) => {
                 self.settle_onchain_fulfilled_invoice(payment_hash);
@@ -3144,7 +3255,11 @@ where
             } => {
                 state.pending_remove_tlcs.remove(&(channel_id, tlc_id));
                 match result {
-                    Ok(()) | Err(ProcessingChannelError::WaitingTlcAck) => {
+                    Ok(()) => {
+                        // Applied live removals already deleted the hold row inside `ChannelActor`
+                        // before replying, so avoid a redundant SQLite delete here.
+                    }
+                    Err(ProcessingChannelError::WaitingTlcAck) => {
                         if let Some(payment_hash) = hold_payment_hash {
                             self.store
                                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc_id);
@@ -3159,7 +3274,10 @@ where
                 }
             }
             FiberActorCommand::SettleTlcSet(payment_hash, channel_tlc_ids) => {
-                self.settle_tlc_set(myself, state, payment_hash, channel_tlc_ids);
+                let settlements = self.plan_settle_tlc_set(state, payment_hash, channel_tlc_ids);
+                if !settlements.is_empty() {
+                    self.apply_tlc_settlements(myself, state, settlements, Some(payment_hash));
+                }
             }
             FiberActorCommand::TimeoutHoldTlc(payment_hash, channel_id, tlc_id) => {
                 self.timeout_hold_tlc(myself, state, payment_hash, channel_id, tlc_id);
@@ -3185,7 +3303,11 @@ where
                     ),
                 ))?;
             }
-            #[cfg(any(test, feature = "bench"))]
+            #[cfg(any(
+                test,
+                feature = "bench",
+                all(feature = "simulation", not(target_arch = "wasm32"))
+            ))]
             FiberActorCommand::GetChannelActor(channel_id, reply) => {
                 let _ = reply.send(state.channels.get(&channel_id).cloned());
             }
@@ -3242,7 +3364,17 @@ where
             FiberActorCommand::GetPayment(payment_hash, reply) => {
                 match self.on_get_payment(&payment_hash) {
                     Ok(payment) => {
+                        let reconcile_fulfillment = payment.payment_preimage.is_some()
+                            && self.store.get_persisted_payment_status(payment_hash)
+                                != Some(PaymentStatus::Success);
                         let _ = reply.send(Ok(payment));
+                        if reconcile_fulfillment {
+                            myself
+                                .send_message(FiberActorMessage::new_command(
+                                    FiberActorCommand::PaymentTlcUpdated(payment_hash),
+                                ))
+                                .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+                        }
                     }
                     Err(e) => {
                         let _ = reply.send(Err(e.to_string()));
@@ -3260,6 +3392,7 @@ where
                 let _ = reply.send(Ok(state.inflight_payments.len() as u32));
             }
             FiberActorCommand::GetPendingAcceptChannels(rpc) => {
+                state.prune_expired_to_be_accepted_channels();
                 let pending = state
                     .to_be_accepted_channels
                     .map
@@ -3329,6 +3462,10 @@ where
             | FiberActorCommand::DisconnectPeerForChannelOverflow(..)) => Box::pin(
                 Self::handle_network_peer_and_message_command(state, command),
             ),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            command @ FiberActorCommand::ActivateSimulatedPeer(..) => Box::pin(
+                Self::handle_network_peer_and_message_command(state, command),
+            ),
             #[cfg(test)]
             command @ FiberActorCommand::Test(crate::tests::TestCommand::ReleaseHeldMessages(
                 ..,
@@ -3343,6 +3480,15 @@ where
             | FiberActorCommand::RemoteForceShutdownChannel(..)) => {
                 Box::pin(self.handle_channel_lifecycle_command(myself, state, command))
             }
+            FiberActorCommand::SettleHoldTlcSet(payment_hash) => Box::pin(async move {
+                self.settle_hold_tlc_set(myself, state, payment_hash).await;
+                Ok(())
+            }),
+            FiberActorCommand::SettleReceivedHoldTlcSet(payment_hash) => Box::pin(async move {
+                self.settle_received_hold_tlc_set(myself, state, payment_hash)
+                    .await;
+                Ok(())
+            }),
             command @ (FiberActorCommand::PaymentTlcUpdated(..)
             | FiberActorCommand::ReconcileOnChainPayerTlc { .. }
             | FiberActorCommand::CompleteClosedLocalAdd { .. }
@@ -3373,6 +3519,22 @@ where
             | FiberActorCommand::SettleLspPaymentOutcome { .. }) => {
                 Box::pin(self.handle_trampoline_command(myself, state, command))
             }
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            FiberActorCommand::SettleTlcSet(payment_hash, channel_tlc_ids) => {
+                Box::pin(async move {
+                    let settlements =
+                        self.plan_settle_tlc_set(state, payment_hash, channel_tlc_ids);
+                    if !settlements.is_empty() {
+                        crate::simulation::after_invoice_marked_received(
+                            state.get_public_key(),
+                            payment_hash,
+                        )
+                        .await;
+                        self.apply_tlc_settlements(myself, state, settlements, Some(payment_hash));
+                    }
+                    Ok(())
+                })
+            }
             command => Box::pin(std::future::ready(
                 self.handle_sync_command(myself, state, command),
             )),
@@ -3400,19 +3562,43 @@ where
                 let result = if !state.in_process_peers.contains_key(&pubkey) {
                     Err(format!("in-process peer {pubkey:?} is not registered"))
                 } else {
-                    if let Some(channel_ids) = state.peer_channel_index.get_channels(&pubkey) {
-                        for channel_id in channel_ids {
-                            if let Err(error) =
-                                Box::pin(state.reestablish_channel(channel_id)).await
-                            {
-                                error!(
-                                    "Failed to reestablish in-process channel {:x}: {:?}",
-                                    channel_id, error
-                                );
-                            }
+                    let mut channel_ids: Vec<_> = state
+                        .peer_channel_index
+                        .get_channels(&pubkey)
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    channel_ids.sort();
+                    for channel_id in channel_ids {
+                        if let Err(error) = Box::pin(state.reestablish_channel(channel_id)).await {
+                            error!(
+                                "Failed to reestablish in-process channel {:x}: {:?}",
+                                channel_id, error
+                            );
                         }
                     }
                     Ok(())
+                };
+                let _ = reply.send(result);
+            }
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            FiberActorCommand::ActivateSimulatedPeer(pubkey, reply) => {
+                let result = if state.simulated_peers.contains_key(&pubkey) {
+                    let mut channels: Vec<_> = state
+                        .peer_channel_index
+                        .get_channels(&pubkey)
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    channels.sort();
+                    for channel in channels {
+                        if let Err(error) = Box::pin(state.reestablish_channel(channel)).await {
+                            debug!(%error, %channel, "Unable to reestablish simulated peer channel");
+                        }
+                    }
+                    Ok(())
+                } else {
+                    Err(format!("simulated peer {pubkey:?} is not registered"))
                 };
                 let _ = reply.send(result);
             }
@@ -3433,6 +3619,13 @@ where
                 if let Some(peer) = state.p2p_peers.get(&pubkey) {
                     Box::pin(peer.control.disconnect(peer.session_id)).await?;
                 }
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if state.simulated_peers.contains_key(&pubkey) {
+                    state.disconnect_simulated_peer(pubkey);
+                    if let Some(tx) = &state.simulated_peer_disconnect {
+                        let _ = tx.send(pubkey);
+                    }
+                }
             }
             _ => unreachable!("unexpected network peer/message command"),
         }
@@ -3447,6 +3640,7 @@ where
     ) -> crate::Result<()> {
         match command {
             FiberActorCommand::CheckChannels => {
+                state.prune_expired_to_be_accepted_channels();
                 let now = now_timestamp_as_millis_u64();
 
                 for (_pubkey, channel_id, channel_state) in self.store.get_channel_states(None) {
@@ -3468,7 +3662,7 @@ where
                     }
                 }
 
-                self.retry_hold_tlc_sets(&myself);
+                self.retry_hold_tlc_sets(&myself, false);
             }
             FiberActorCommand::OpenChannel(open_channel, reply) => {
                 let network_graph = self.network_graph.clone();
@@ -3661,6 +3855,23 @@ where
                     return Ok(());
                 }
                 if let Some((upstream, upstream_tlc)) = tlc.forwarding_tlc {
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    match &reason {
+                        RemoveTlcReason::RemoveTlcFulfill(_) => {
+                            crate::simulation::before_forwarding_fulfill(
+                                state.get_public_key(),
+                                channel_id,
+                            )
+                            .await;
+                        }
+                        RemoveTlcReason::RemoveTlcFail(_) => {
+                            crate::simulation::before_forwarding_fail(
+                                state.get_public_key(),
+                                channel_id,
+                            )
+                            .await;
+                        }
+                    }
                     let Ok(backward) = reason.backward(&tlc.shared_secret) else {
                         return Ok(());
                     };
@@ -3746,23 +3957,55 @@ where
                         match result {
                             Ok(()) | Err(ProcessingChannelError::WaitingTlcAck) => true,
                             Err(err) => {
-                                let already_removed_with_same_reason = self
+                                let upstream_state =
+                                    self.store.get_channel_actor_state(&forwarding_channel_id);
+                                let onchain_outcome_recorded = self
                                     .store
-                                    .get_channel_actor_state(&forwarding_channel_id)
-                                    .is_some_and(|channel_state| {
-                                        onchain_upstream_removed_reason_matches(
-                                            &channel_state,
+                                    .get_onchain_tlc_settlement(
+                                        &forwarding_channel_id,
+                                        TLCId::Received(forwarding_tlc_id),
+                                        &payment_hash,
+                                    )
+                                    .is_some();
+                                let already_handled_upstream =
+                                    upstream_state.as_ref().is_some_and(|channel_state| {
+                                        onchain_upstream_relay_already_handled(
+                                            channel_state,
                                             forwarding_tlc_id,
                                             &reason,
+                                            onchain_outcome_recorded,
                                         )
                                     });
-                                if !already_removed_with_same_reason {
+                                if !already_handled_upstream {
+                                    // If the upstream channel is force-closed and still waiting
+                                    // for on-chain settlement, durably record the preimage and
+                                    // re-notify the watchtower on each retry until the upstream
+                                    // claim settles.
+                                    if let RemoveTlcReason::RemoveTlcFulfill(fulfill) = &reason {
+                                        if upstream_state
+                                            .as_ref()
+                                            .is_some_and(|st| st.is_waiting_onchain_settlement())
+                                        {
+                                            self.store.insert_preimage(
+                                                payment_hash,
+                                                fulfill.payment_preimage,
+                                            );
+                                            myself
+                                                .send_message(FiberActorMessage::new_notification(
+                                                    NetworkServiceEvent::PreimageCreated(
+                                                        payment_hash,
+                                                        fulfill.payment_preimage,
+                                                    ),
+                                                ))
+                                                .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+                                        }
+                                    }
                                     error!(
                                         "Failed to relay on-chain resolved tlc {:?} upstream to channel {:?}: {}; will retry on next maintenance tick",
                                         forwarding_tlc_id, forwarding_channel_id, err
                                     );
                                 }
-                                already_removed_with_same_reason
+                                already_handled_upstream
                             }
                         }
                     }
@@ -4255,6 +4498,8 @@ where
                 result: None,
                 terminated: false,
             });
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::after_tenant_opening_persisted(state.get_public_key(), temp_id).await;
         match Box::pin(state.create_outbound_channel_with_external_funding(command)).await {
             Ok((_, id)) => {
                 let (sender, _receiver) = tokio::sync::oneshot::channel();
@@ -4790,10 +5035,20 @@ where
             }
         }
 
-        // Resolve fulfilled TLCs only from confirmed channel-scoped on-chain settlement records.
+        // Resolve fulfilled TLCs only from confirmed channel-scoped on-chain settlement records,
+        // plus offered TLCs whose off-chain fulfillment was already folded into the confirmed
+        // commitment balances before `AppliedFlags::REMOVE` was applied.
         // Forwarded offered TLCs relay upstream before the downstream channel is marked removed;
         // source payments and payee invoices are completed locally.
-        let fulfilled = collect_onchain_fulfilled_tlcs(actor_state, &self.store);
+        let mut fulfilled = collect_onchain_fulfilled_tlcs(actor_state, &self.store);
+        for tlc in collect_onchain_excluded_fulfilled_tlcs(actor_state, &self.store) {
+            if !fulfilled
+                .iter()
+                .any(|existing| existing.tlc_id == tlc.tlc_id)
+            {
+                fulfilled.push(tlc);
+            }
+        }
         let mut invoice_hashes = Vec::new();
         for tlc in fulfilled {
             match tlc.tlc_id {
@@ -4813,12 +5068,19 @@ where
                                 reason: fulfill,
                             },
                         );
+                        payer_effects_applied = false;
                     } else {
                         self.store.insert_preimage(tlc.payment_hash, tlc.preimage);
-                        actor_state
+                        if actor_state
                             .tlc_state
-                            .set_offered_tlc_removed(id, fulfill.clone());
-                        actor_state_changed = true;
+                            .get(&tlc.tlc_id)
+                            .is_some_and(|existing| existing.removed_reason.is_none())
+                        {
+                            actor_state
+                                .tlc_state
+                                .set_offered_tlc_removed(id, fulfill.clone());
+                            actor_state_changed = true;
+                        }
                         if let Some(attempt_id) = tlc.attempt_id {
                             updated_payments.insert(tlc.session_key());
                             if let Err(err) = self
@@ -4837,17 +5099,22 @@ where
                                     tlc.tlc_id, channel_id, err
                                 );
                                 payer_effects_applied = false;
-                            } else {
-                                confirm_onchain_payer_fulfill(
-                                    actor_state,
-                                    OnChainConfirmedPayerTlc {
-                                        upstream_tlc_key: tlc.upstream_tlc_key,
-                                        tlc_id: tlc.tlc_id,
-                                        payment_hash: tlc.payment_hash,
-                                        attempt_id,
-                                        preimage: tlc.preimage,
-                                    },
-                                );
+                            } else if confirm_onchain_payer_fulfill(
+                                actor_state,
+                                OnChainConfirmedPayerTlc {
+                                    upstream_tlc_key: tlc.upstream_tlc_key,
+                                    tlc_id: tlc.tlc_id,
+                                    payment_hash: tlc.payment_hash,
+                                    attempt_id,
+                                    preimage: tlc.preimage,
+                                },
+                            ) {
+                                actor_state_changed = true;
+                            }
+                        } else if let Some(existing) = actor_state.tlc_state.get_mut(&tlc.tlc_id) {
+                            if !existing.applied_flags.contains(AppliedFlags::REMOVE) {
+                                existing.applied_flags.insert(AppliedFlags::REMOVE);
+                                actor_state_changed = true;
                             }
                         }
                     }
@@ -4891,7 +5158,8 @@ where
         invoice_hashes.extend(self.already_fulfilled_onchain_invoice_hashes(actor_state));
 
         // Received TLCs that timed out on chain are terminal for the payee side: remove the hold
-        // record and keep invoice settlement untouched.
+        // record and advance any unfulfillable Received manual hold invoice to Expired.
+        let mut timed_out_received_hashes = HashSet::new();
         for tlc in collect_onchain_received_timeout_settled_tlcs(actor_state, &self.store) {
             let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
                 TlcErr::new(TlcErrorCode::ExpiryTooSoon),
@@ -4902,14 +5170,13 @@ where
                 .set_received_tlc_removed(tlc.tlc_id, reason);
             self.store
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc.tlc_id);
+            timed_out_received_hashes.insert(payment_hash);
             actor_state_changed = true;
         }
 
         for tlc in collect_onchain_excluded_tlcs(actor_state, &self.store) {
-            let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                TlcErr::new(TlcErrorCode::PermanentChannelFailure),
-                &tlc.shared_secret,
-            ));
+            let session_key = tlc.session_key();
+            let reason = tlc.remove_reason(TlcErrorCode::PermanentChannelFailure);
             match tlc.role {
                 OnChainTimeoutTlcRole::Forwarded {
                     forwarding_channel_id,
@@ -4933,7 +5200,7 @@ where
                         .network
                         .send_message(FiberActorMessage::new_event(
                             FiberActorEvent::TlcRemoveReceived(
-                                tlc.session_key(),
+                                session_key,
                                 attempt_id,
                                 reason,
                                 Some((channel_id, tlc.tlc_id)),
@@ -4961,8 +5228,21 @@ where
             }
             settlement_state_changed = false;
         }
+        let mut invoice_hashes: Vec<_> = invoice_hashes.into_iter().collect();
+        invoice_hashes.sort_unstable();
         for payment_hash in invoice_hashes {
             self.settle_onchain_fulfilled_invoice(payment_hash);
+        }
+        let mut timed_out_received_hashes: Vec<_> = timed_out_received_hashes.into_iter().collect();
+        timed_out_received_hashes.sort_unstable();
+        for payment_hash in timed_out_received_hashes {
+            if expire_received_invoice_if_unfulfillable(&self.store, payment_hash)
+                && !self.store.get_payment_hold_tlcs(payment_hash).is_empty()
+            {
+                let _ = state.network.send_message(FiberActorMessage::new_command(
+                    FiberActorCommand::SettleHoldTlcSet(payment_hash),
+                ));
+            }
         }
 
         // Keep waiting while any TLC outcome is still unknown. Once the settlement was confirmed
@@ -5010,6 +5290,8 @@ where
         }
         // As in the live-channel path, wake the payer only after ownership changes
         // are durable. Its reconciliation reply preceded this channel write.
+        let mut updated_payments: Vec<_> = updated_payments.into_iter().collect();
+        updated_payments.sort_unstable();
         for session_key in updated_payments {
             let _ = state.network.send_message(FiberActorMessage::new_command(
                 FiberActorCommand::PaymentTlcUpdated(session_key),
@@ -5021,33 +5303,112 @@ where
         SettleOnChainFulfilledInvoiceCommand::new(payment_hash, &self.store).run();
     }
 
-    fn retry_hold_tlc_sets(&self, myself: &FiberActorRef) {
-        let current_time = now_timestamp_as_millis_u64();
-        for (payment_hash, hold_tlcs) in self.store.get_node_hold_tlcs() {
-            if self.store.get_preimage(&payment_hash).is_some() {
+    fn is_hold_tlc_row_stale_in_channel(
+        channel: Option<&ChannelActorState>,
+        hold_tlc: &crate::fiber::types::HoldTlc,
+    ) -> bool {
+        let Some(channel) = channel else {
+            return true;
+        };
+        match channel.tlc_state.get(&TLCId::Received(hold_tlc.tlc_id)) {
+            None => true,
+            Some(tlc) => {
+                tlc.forwarding_tlc.is_some()
+                    || (tlc.removed_reason.is_some()
+                        && tlc.applied_flags.contains(AppliedFlags::REMOVE))
+            }
+        }
+    }
+
+    fn retry_hold_tlc_sets(&self, myself: &FiberActorRef, rearm_timeouts: bool) {
+        let mut hold_sets: Vec<_> = self.store.get_node_hold_tlcs().into_iter().collect();
+        hold_sets.sort_unstable_by_key(|(payment_hash, _)| *payment_hash);
+        if hold_sets.is_empty() {
+            return;
+        }
+
+        // Load each referenced channel at most once per sweep (#14).
+        let mut channel_cache: HashMap<Hash256, Option<ChannelActorState>> = HashMap::new();
+        for (_, hold_tlcs) in &hold_sets {
+            for hold_tlc in hold_tlcs {
+                channel_cache
+                    .entry(hold_tlc.channel_id)
+                    .or_insert_with(|| self.store.get_channel_actor_state(&hold_tlc.channel_id));
+            }
+        }
+
+        for (payment_hash, hold_tlcs) in hold_sets {
+            // Reconcile stale hold rows left behind by a crash between saving a failed removal
+            // and deleting the hold row, even when the invoice is `Received` without a preimage.
+            let mut live_hold_tlcs = Vec::with_capacity(hold_tlcs.len());
+            for hold_tlc in hold_tlcs {
+                let channel = channel_cache
+                    .get(&hold_tlc.channel_id)
+                    .and_then(|c| c.as_ref());
+                if Self::is_hold_tlc_row_stale_in_channel(channel, &hold_tlc) {
+                    self.store.remove_payment_hold_tlc(
+                        &payment_hash,
+                        &hold_tlc.channel_id,
+                        hold_tlc.tlc_id,
+                    );
+                } else {
+                    live_hold_tlcs.push(hold_tlc);
+                }
+            }
+            if live_hold_tlcs.is_empty() {
+                continue;
+            }
+
+            let has_preimage = self.store.get_preimage(&payment_hash).is_some();
+            let invoice_status = self.store.get_invoice_status(&payment_hash);
+            if has_preimage {
+                // Give a complete set the chance to enter Received before handling timeouts.
+                // An incomplete MPP set can also have a preimage while its invoice is Open.
                 myself
                     .send_message(FiberActorMessage::new_command(
                         FiberActorCommand::SettleReceivedHoldTlcSet(payment_hash),
                     ))
                     .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            }
+            if invoice_status == Some(CkbInvoiceStatus::Received) {
                 continue;
             }
 
-            let already_timeout = hold_tlcs
-                .iter()
-                .any(|hold_tlc| current_time >= hold_tlc.hold_expire_at);
-            if already_timeout {
-                debug!("Timeout {payment_hash} hold tlcs {}", hold_tlcs.len());
-                for hold_tlc in hold_tlcs {
+            // Preserve set-wide expiry for hold invoices that don't have a preimage yet.
+            let check_now = now_timestamp_as_millis_u64();
+            let hold_set_expired = !has_preimage
+                && live_hold_tlcs
+                    .iter()
+                    .any(|hold_tlc| check_now >= hold_tlc.hold_expire_at);
+
+            // Recover receipt of a complete, unexpired manual hold invoice (Open -> Received)
+            // after a crash between persisting the final shard and processing its notification (#4).
+            if !has_preimage && !hold_set_expired && invoice_status == Some(CkbInvoiceStatus::Open)
+            {
+                myself
+                    .send_message(FiberActorMessage::new_command(
+                        FiberActorCommand::SettleHoldTlcSet(payment_hash),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            }
+            for hold_tlc in live_hold_tlcs {
+                let timeout = move || {
+                    FiberActorMessage::new_command(FiberActorCommand::TimeoutHoldTlc(
+                        payment_hash,
+                        hold_tlc.channel_id,
+                        hold_tlc.tlc_id,
+                    ))
+                };
+                let arm_now = now_timestamp_as_millis_u64();
+                if hold_set_expired || arm_now >= hold_tlc.hold_expire_at {
                     myself
-                        .send_message(FiberActorMessage::new_command(
-                            FiberActorCommand::TimeoutHoldTlc(
-                                payment_hash,
-                                hold_tlc.channel_id,
-                                hold_tlc.tlc_id,
-                            ),
-                        ))
+                        .send_message(timeout())
                         .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+                } else if rearm_timeouts {
+                    myself.send_after(
+                        Duration::from_millis(hold_tlc.hold_expire_at - arm_now),
+                        timeout,
+                    );
                 }
             }
         }
@@ -5059,10 +5420,12 @@ where
         state: &mut FiberActorState<S, C>,
         payment_hashes: HashSet<PaymentSessionKey>,
     ) {
-        // Trigger hold tlc fulfill retry and timeout checks at startup.
-        self.retry_hold_tlc_sets(myself);
+        // Restore hold timers lost on restart using their original deadlines.
+        self.retry_hold_tlc_sets(myself, true);
         // Recover only channel-owned work and indexed attempts. Scanning payment
         // history here makes every restart grow with the node's lifetime traffic.
+        let mut payment_hashes: Vec<_> = payment_hashes.into_iter().collect();
+        payment_hashes.sort();
         for payment_hash in payment_hashes {
             let Some(session) = self.store.get_payment_session(payment_hash) else {
                 continue;
@@ -5149,6 +5512,16 @@ where
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc_id);
             return;
         };
+        // Never time out an upstream TLC that belongs to an active or queued downstream forward (#1).
+        if tlc.forwarding_tlc.is_some()
+            || channel_actor_state
+                .as_ref()
+                .is_some_and(|st| st.is_waiting_forward_result_for_received_tlc(tlc.tlc_id))
+        {
+            self.store
+                .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc_id);
+            return;
+        }
 
         debug!(
             "Removing timeout hold tlc: payment_hash={:?} channel_id={:?} tlc_id={:?}",
@@ -5201,7 +5574,7 @@ where
         }
     }
 
-    fn settle_hold_tlc_set(
+    async fn settle_hold_tlc_set(
         &self,
         myself: FiberActorRef,
         state: &mut FiberActorState<S, C>,
@@ -5221,10 +5594,18 @@ where
             &in_flight_fails,
         )
         .run();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if !settlements.is_empty() {
+            crate::simulation::after_hold_tlc_settled_before_relay(
+                state.get_public_key(),
+                payment_hash,
+            )
+            .await;
+        }
         self.apply_tlc_settlements(myself, state, settlements, Some(payment_hash));
     }
 
-    fn settle_received_hold_tlc_set(
+    async fn settle_received_hold_tlc_set(
         &self,
         myself: FiberActorRef,
         state: &mut FiberActorState<S, C>,
@@ -5248,19 +5629,37 @@ where
             &in_flight_fails,
         )
         .run();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if !settlements.is_empty() {
+            crate::simulation::after_hold_tlc_settled_before_relay(
+                state.get_public_key(),
+                payment_hash,
+            )
+            .await;
+        }
         self.apply_tlc_settlements(myself, state, settlements, Some(payment_hash));
     }
 
-    fn settle_tlc_set(
+    fn plan_settle_tlc_set(
         &self,
-        myself: FiberActorRef,
-        state: &mut FiberActorState<S, C>,
+        state: &FiberActorState<S, C>,
         payment_hash: Hash256,
         channel_tlc_ids: Vec<(Hash256, u64)>,
-    ) {
-        let settle_command = SettleTlcSetCommand::new(payment_hash, channel_tlc_ids, &self.store);
+    ) -> Vec<crate::fiber::settle_tlc_set_command::TlcSettlement> {
+        let settle_command = if channel_tlc_ids.is_empty() {
+            SettleTlcSetCommand::new_hold_tlc_set(payment_hash, &self.store)
+        } else {
+            let channel_tlc_ids: Vec<_> = channel_tlc_ids
+                .into_iter()
+                .filter(|key| !state.pending_remove_tlcs.contains_key(key))
+                .collect();
+            if channel_tlc_ids.is_empty() {
+                return Vec::new();
+            }
+            SettleTlcSetCommand::new_immediate_tlc_set(payment_hash, channel_tlc_ids, &self.store)
+        };
 
-        self.apply_tlc_settlements(myself, state, settle_command.run(), None);
+        settle_command.run()
     }
 
     fn apply_tlc_settlements(
@@ -5526,13 +5925,35 @@ where
             tx_status: TxStatus::Committed(..),
         } = response
         {
+            if matches_cooperative_close_tx(&state, &tx.hash()) {
+                let channel_id = state.get_id();
+                let pubkey = state.get_remote_pubkey();
+                let tx_hash = tx.hash();
+                tracing::debug!(
+                    "channel {channel_id:?} cooperative close tx {tx_hash:?} observed committed on chain; routing through confirmation tracer"
+                );
+                myself
+                    .send_message(FiberActorMessage::Event(
+                        FiberActorEvent::ClosingTransactionPending(channel_id, pubkey, tx, false),
+                    ))
+                    .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                return;
+            }
             // we only check remote sent force close transaction here
             if tx.outputs().len() == 1 {
                 if let Some(output) = tx.outputs().get(0) {
                     // Check if channel is force closed by counter party
+                    let expected_commitment_lock = crate::ckb::contracts::get_script_by_contract(
+                        crate::ckb::contracts::Contract::CommitmentLock,
+                        &[],
+                    );
+                    let output_lock = output.lock();
                     let lock_args =
                         &blake2b_256(state.get_commitment_lock_script_xonly(true))[0..20];
-                    if &output.lock().args().raw_data()[0..20] == lock_args {
+                    if output_lock.code_hash() == expected_commitment_lock.code_hash()
+                        && output_lock.hash_type() == expected_commitment_lock.hash_type()
+                        && output_lock.args().raw_data().get(0..20) == Some(lock_args)
+                    {
                         let channel_id = state.get_id();
                         let pubkey = state.get_remote_pubkey();
                         let tx_hash = tx.hash();
@@ -5594,10 +6015,13 @@ where
             return Err(SettleInvoiceError::HashMismatch);
         }
 
-        // Allow only settling Received invoice. When the invoice is Received, it's safe to notify
-        // that the preimage can be revealed.
+        // Allow only settling Received invoice
         match self.store.get_invoice_status(&payment_hash) {
-            Some(CkbInvoiceStatus::Received) => {}
+            Some(CkbInvoiceStatus::Received) => {
+                if expire_received_invoice_if_unfulfillable(&self.store, payment_hash) {
+                    return Err(SettleInvoiceError::InvoiceAlreadyExpired);
+                }
+            }
             Some(CkbInvoiceStatus::Open) => {
                 if invoice.is_expired() {
                     return Err(SettleInvoiceError::InvoiceAlreadyExpired);
@@ -6419,12 +6843,13 @@ where
             session_key,
             init_command,
         };
+        let name = || format!("Payment-{} Node({:?})", session_key, myself.get_name());
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let name = self.simulation.is_none().then(name);
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+        let name = Some(name());
         match Actor::spawn_linked(
-            Some(format!(
-                "Payment-{} Node({:?})",
-                session_key,
-                myself.get_name(),
-            )),
+            name,
             PaymentActor::new(
                 self.store.clone(),
                 self.network_graph.clone(),
@@ -6869,6 +7294,27 @@ where
                 Ok(())
             }
             PublicNetworkEvent::GossipMessageUpdates(gossip_message_updates) => {
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if self.core.simulation.is_some() {
+                    for message in &gossip_message_updates.messages {
+                        match message {
+                            BroadcastMessageWithTimestamp::ChannelAnnouncement(
+                                timestamp,
+                                announcement,
+                            ) => {
+                                self.core
+                                    .store
+                                    .save_channel_announcement(*timestamp, announcement.clone());
+                            }
+                            BroadcastMessageWithTimestamp::ChannelUpdate(update) => {
+                                self.core.store.save_channel_update(update.clone());
+                            }
+                            BroadcastMessageWithTimestamp::NodeAnnouncement(announcement) => {
+                                self.core.store.save_node_announcement(announcement.clone());
+                            }
+                        }
+                    }
+                }
                 let mut graph = self.core.network_graph.write().await;
                 graph.update_for_messages(gossip_message_updates.messages);
                 debug_event!(
@@ -7115,6 +7561,11 @@ where
                 Ok(())
             }
             PublicNetworkCommand::BroadcastMessages(message) => {
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if let Some(simulation) = &self.core.simulation {
+                    let _ = simulation.broadcast.send(message);
+                    return Ok(());
+                }
                 if let Some(gossip_actor) = state.public.gossip_actor.as_ref() {
                     gossip_actor
                         .send_message(GossipActorMessage::TryBroadcastMessages(message))
@@ -7177,8 +7628,11 @@ where
             #[cfg(not(target_arch = "wasm32"))]
             PublicNetworkCommand::SetDeliveryPort(port) => {
                 state.fiber.delivery_port = Some(port);
-                let deferred =
-                    std::mem::take(&mut state.fiber.deferred_hosted_trampoline_settlements);
+                let mut deferred: Vec<_> =
+                    std::mem::take(&mut state.fiber.deferred_hosted_trampoline_settlements)
+                        .into_iter()
+                        .collect();
+                deferred.sort_unstable();
                 for session_key in deferred {
                     state
                         .fiber
@@ -7314,6 +7768,10 @@ pub struct FiberActorState<S, C> {
     p2p_peers: HashMap<Pubkey, P2pFiberPeer>,
     p2p_peer_features: HashMap<Pubkey, FeatureVector>,
     in_process_peers: HashMap<Pubkey, InProcessPeer>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulated_peers: HashMap<Pubkey, SimulatedPeer>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulated_peer_disconnect: Option<mpsc::UnboundedSender<Pubkey>>,
     peer_channel_index: PeerChannelIndex,
     channels: HashMap<Hash256, ActorRef<ChannelActorMessage>>,
     // Channels funding lock script cache
@@ -7325,6 +7783,9 @@ pub struct FiberActorState<S, C> {
     // Channels in this hashmap are pending for acceptance. The user needs to
     // issue an AcceptChannelCommand with the amount of funding to accept the channel.
     to_be_accepted_channels: ToBeAcceptedChannels,
+    // Durable inbound WaitingForPeer opening records left orphaned across restart (id -> created_at),
+    // tracked in memory so pruning them stays O(pending) rather than rescanning all open records.
+    orphaned_inbound_offers: HashMap<Hash256, u64>,
     // Channels in this hashmap are pending for funding transaction confirmation.
     pending_channels: HashMap<OutPoint, Hash256>,
     // Used to broadcast and query network info.
@@ -7367,6 +7828,8 @@ pub struct FiberActorState<S, C> {
     // Active in-flight CKB tx tracers by tx_hash. Stores actor refs so
     // send_tx can upgrade a trace-only actor with the actual transaction.
     inflight_tracers: HashMap<Hash256, ActorRef<InFlightCkbTxActorMessage>>,
+    // Deduplicate cooperative `NetworkServiceEvent::ChannelClosed` publications per (channel, tx).
+    published_channel_closed: HashSet<(Hash256, Byte32)>,
     // Optional trampoline-delivery policy. This is data-plane behavior rather than
     // public P2P runtime state, and is absent for ordinary nodes and hosted tenants.
     #[cfg(not(target_arch = "wasm32"))]
@@ -7389,6 +7852,12 @@ pub struct ConnectedPeer {
 #[derive(Clone, Debug)]
 struct InProcessPeer {
     actor: FiberActorRef,
+    features: FeatureVector,
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+struct SimulatedPeer {
+    sender: crate::simulation::SimulatedPeerSender,
     features: FeatureVector,
 }
 
@@ -7498,10 +7967,13 @@ where
     }
 
     async fn enforce_inbound_peer_budget(&mut self) {
-        let peers = self.inbound_no_channel_peers_in_connected_order();
+        let mut peers = self.inbound_no_channel_peers_in_connected_order();
         if peers.len() <= self.public.max_inbound_peers {
             return;
         }
+        // Evict newest/least-established inbound no-channel peers first so a burst of new
+        // inbound connections cannot displace established honest inbound peers.
+        peers.sort_by_key(|(_, session_id)| std::cmp::Reverse(*session_id));
         let excess = peers.len() - self.public.max_inbound_peers;
         for (pubkey, session_id) in peers.into_iter().take(excess) {
             debug!(
@@ -7510,12 +7982,10 @@ where
             );
             match self.public.control.disconnect(session_id).await {
                 Ok(()) => {
-                    if matches!(
-                        self.public.peer_session_map.get(&pubkey),
-                        Some(peer) if peer.session_id == session_id
-                    ) {
-                        self.public.peer_session_map.remove(&pubkey);
-                    }
+                    // Run full disconnect cleanup immediately so `p2p_peers`, `p2p_peer_features`,
+                    // `peer_message_policy`, and `to_be_accepted_channels` do not leak when
+                    // Tentacle's async `PeerDisconnected` event arrives later.
+                    self.on_peer_disconnected(pubkey, session_id);
                 }
                 Err(err) => error!(
                     "Failed to disconnect inbound no-channel peer {:?} on session {:?}: {}",
@@ -7792,6 +8262,7 @@ where
         for channel_id in failed_channels {
             self.fiber.store.delete_channel_open_record(&channel_id);
             self.fiber.to_be_accepted_channels.remove(&channel_id);
+            self.fiber.orphaned_inbound_offers.remove(&channel_id);
         }
         let peer_id = PeerId::from_public_key(&super::types::pubkey_to_tentacle(pubkey));
         if self.public.requested_disconnect_peers.contains(&pubkey) {
@@ -7810,6 +8281,18 @@ where
     }
 
     async fn disconnect_peer_for_message_policy(&mut self, pubkey: Pubkey) {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if self.fiber.simulated_peers.contains_key(&pubkey) {
+            warn!(
+                peer = format!("{pubkey:?}"),
+                "Temporarily banning simulated peer after repeated invalid Fiber messages"
+            );
+            self.fiber.disconnect_simulated_peer(pubkey);
+            if let Some(tx) = &self.fiber.simulated_peer_disconnect {
+                let _ = tx.send(pubkey);
+            }
+            return;
+        }
         let Some(session_id) = self
             .public
             .peer_session_map
@@ -7932,13 +8415,20 @@ pub trait NetworkActorStateStore {
 static CHANNEL_ACTOR_NAME_PREFIX: AtomicU64 = AtomicU64::new(0u64);
 
 // ractor requires that the actor name is unique, so we add a prefix to the actor name.
-fn generate_channel_actor_name(local_pubkey: &Pubkey, remote_pubkey: &Pubkey) -> String {
-    format!(
+// Under simulation, omit global registry enrollment (matching PaymentActor and NetworkActor)
+// so crashed/dropped simulation runtimes never leak entries into ractor's process-global registry
+// or depend on cross-run counter values.
+fn generate_channel_actor_name(local_pubkey: &Pubkey, remote_pubkey: &Pubkey) -> Option<String> {
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    if crate::simulation::is_running() {
+        return None;
+    }
+    Some(format!(
         "Channel-{} {:?} <-> {:?}",
         CHANNEL_ACTOR_NAME_PREFIX.fetch_add(1, Ordering::AcqRel),
         local_pubkey,
         remote_pubkey
-    )
+    ))
 }
 
 impl<S, C> FiberActorState<S, C>
@@ -7962,7 +8452,7 @@ where
             .store
             .get_all_channel_states()
             .into_iter()
-            .map(|channel| channel.tlc_state.all_tlcs().count())
+            .map(|channel| count_active_hosted_tlcs(&channel))
             .sum();
         HostedTenantActivity {
             inflight_payments: self.inflight_payments.len(),
@@ -8412,10 +8902,7 @@ where
         ));
         let (tx, rx) = oneshot::channel::<Hash256>();
         let channel = Actor::spawn_linked(
-            Some(generate_channel_actor_name(
-                &self.get_public_key(),
-                &remote_pubkey,
-            )),
+            generate_channel_actor_name(&self.get_public_key(), &remote_pubkey),
             ChannelActor::new(
                 self.get_public_key(),
                 remote_pubkey,
@@ -8563,10 +9050,7 @@ where
         };
         let (tx, rx) = oneshot::channel::<Hash256>();
         let channel = Actor::spawn_linked(
-            Some(generate_channel_actor_name(
-                &self.get_public_key(),
-                &remote_pubkey,
-            )),
+            generate_channel_actor_name(&self.get_public_key(), &remote_pubkey),
             ChannelActor::new(
                 self.get_public_key(),
                 remote_pubkey,
@@ -8631,6 +9115,7 @@ where
                 "hosted tenants do not accept inbound channels".into(),
             ));
         }
+        self.prune_expired_to_be_accepted_channels();
         let store = self.store.clone();
         let AcceptChannelCommand {
             temp_channel_id,
@@ -8659,20 +9144,20 @@ where
             pending_open.1.open_channel.commitment_delay_epoch,
         )?;
 
+        let shutdown_script =
+            shutdown_script.unwrap_or_else(|| self.default_shutdown_script.clone());
+        let (funding_amount, reserved_ckb_amount) = get_funding_and_reserved_amount(
+            funding_amount,
+            &shutdown_script,
+            &pending_open.1.open_channel.funding_udt_type_script,
+        )?;
+
         let (remote_pubkey, pending_open) = self
             .to_be_accepted_channels
             .remove(&temp_channel_id)
             .ok_or(ProcessingChannelError::InvalidParameter(
             format!("No channel with temp id {:?} found", &temp_channel_id),
         ))?;
-
-        let shutdown_script =
-            shutdown_script.unwrap_or_else(|| self.default_shutdown_script.clone());
-        let (funding_amount, reserved_ckb_amount) = get_funding_and_reserved_amount(
-            funding_amount,
-            &shutdown_script,
-            &pending_open.open_channel.funding_udt_type_script,
-        )?;
 
         let network = self.network.clone();
         let id = pending_open.open_channel.channel_id;
@@ -8686,10 +9171,7 @@ where
         ));
         let (tx, rx) = oneshot::channel::<Hash256>();
         let channel = Actor::spawn_linked(
-            Some(generate_channel_actor_name(
-                &self.get_public_key(),
-                &remote_pubkey,
-            )),
+            generate_channel_actor_name(&self.get_public_key(), &remote_pubkey),
             ChannelActor::new(
                 self.get_public_key(),
                 remote_pubkey,
@@ -8744,20 +9226,32 @@ where
     }
 
     fn is_peer_available(&self, pubkey: &Pubkey) -> bool {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if self.simulated_peers.contains_key(pubkey) {
+            return true;
+        }
         self.p2p_peers.contains_key(pubkey) || self.in_process_peers.contains_key(pubkey)
     }
 
-    fn check_pending_channel_limit(&self, peer_pubkey: Pubkey) -> ProcessingChannelResult {
-        let global_limit = self.pending_channels_number_limit;
-        let total_count = self.peer_channel_index.opening_channel_count()
-            + self.to_be_accepted_channels.map.len();
-
-        if total_count.saturating_add(1) > global_limit {
-            return Err(ProcessingChannelError::ToBeAcceptedChannelsExceedLimit(
-                format!("Global pending channel count exceeds the limit {global_limit}"),
-            ));
+    fn will_auto_accept_open_channel(&self, open_channel: &OpenChannelV2) -> bool {
+        if let Some(udt_type_script) = open_channel.funding_udt_type_script.as_ref() {
+            is_udt_type_auto_accept(udt_type_script, open_channel.funding_amount)
+        } else {
+            self.auto_accept_channel_ckb_funding_amount > 0
+                && open_channel.funding_amount
+                    >= self.open_channel_auto_accept_min_ckb_funding_amount as u128
         }
+    }
 
+    fn unaccepted_channel_global_limit(&self) -> usize {
+        if self.pending_channels_number_limit == 0 {
+            0
+        } else {
+            (self.pending_channels_number_limit / 2).max(1)
+        }
+    }
+
+    fn check_peer_pending_channel_limit(&self, peer_pubkey: Pubkey) -> ProcessingChannelResult {
         let peer_limit = self.to_be_accepted_channels.total_number_limit;
         let peer_count = self
             .peer_channel_index
@@ -8771,15 +9265,48 @@ where
                 format!("Peer pending channel count exceeds the limit {peer_limit}"),
             ));
         }
-
         Ok(())
     }
 
+    fn check_pending_channel_limit(
+        &self,
+        peer_pubkey: Pubkey,
+        auto_accept: bool,
+    ) -> ProcessingChannelResult {
+        let global_limit = self.pending_channels_number_limit;
+        let total_count = self.peer_channel_index.opening_channel_count()
+            + self.to_be_accepted_channels.map.len();
+
+        if total_count.saturating_add(1) > global_limit {
+            return Err(ProcessingChannelError::ToBeAcceptedChannelsExceedLimit(
+                format!("Global pending channel count exceeds the limit {global_limit}"),
+            ));
+        }
+
+        if !auto_accept {
+            let unaccepted_limit = self.unaccepted_channel_global_limit();
+            if self.to_be_accepted_channels.map.len().saturating_add(1) > unaccepted_limit {
+                return Err(ProcessingChannelError::ToBeAcceptedChannelsExceedLimit(
+                    format!(
+                        "Global unaccepted channel offer count exceeds the limit {unaccepted_limit}"
+                    ),
+                ));
+            }
+        }
+
+        self.check_peer_pending_channel_limit(peer_pubkey)
+    }
+
     fn check_feature_compatibility(&self, pubkey: &Pubkey) -> ProcessingChannelResult {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let simulated_features = self.simulated_peers.get(pubkey).map(|peer| &peer.features);
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+        let simulated_features: Option<&FeatureVector> = None;
         let peer_features = self
             .in_process_peers
             .get(pubkey)
             .map(|peer| &peer.features)
+            .or(simulated_features)
             .or_else(|| self.p2p_peer_features.get(pubkey));
         if let Some(peer_features) = peer_features {
             // check peer features
@@ -9098,6 +9625,14 @@ where
                 .map_err(|error| Error::InternalError(anyhow::anyhow!(error.to_string())))?;
             return Ok(());
         }
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(peer) = self.simulated_peers.get(pubkey) {
+            return peer
+                .sender
+                .send(message)
+                .await
+                .map_err(|_| Error::PeerNotFound(*pubkey));
+        }
         if let Some(peer) = self.p2p_peers.get(pubkey) {
             peer.control
                 .send_message_to(
@@ -9319,10 +9854,7 @@ where
 
         debug!("Restoring persisted channel actor {:x}", &channel_id);
         let (channel, _) = Actor::spawn_linked(
-            Some(generate_channel_actor_name(
-                &self.get_public_key(),
-                &remote_pubkey,
-            )),
+            generate_channel_actor_name(&self.get_public_key(), &remote_pubkey),
             ChannelActor::new(
                 self.get_public_key(),
                 remote_pubkey,
@@ -9394,12 +9926,40 @@ where
             }
         }
         let mut payment_hashes = self.store.reconcile_attempts_channel_index();
+        let mut live_open_channels: Vec<ChannelActorState> = Vec::new();
         for (pubkey, channel_id, _channel_state) in self.store.get_channel_states(None) {
             let Some(channel_actor_state) = self.store.get_channel_actor_state(&channel_id) else {
                 continue;
             };
+            if channel_actor_state.state == ChannelState::Closed(CloseFlags::FUNDING_ABORTED) {
+                // The channel can persist its terminal state before the network actor
+                // deletes it. Replay the normal cleanup if a crash interrupted that step.
+                self.network
+                    .send_message(FiberActorMessage::new_event(
+                        FiberActorEvent::ChannelActorStopped(channel_id, StopReason::AbortFunding),
+                    ))
+                    .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                continue;
+            }
+            if channel_actor_state.state == ChannelState::Closed(CloseFlags::ABANDONED) {
+                // Replay abandonment cleanup if a crash interrupted between persisting
+                // `Closed(ABANDONED)` and updating the opening record / deleting actor state (#8).
+                self.network
+                    .send_message(FiberActorMessage::new_event(
+                        FiberActorEvent::ChannelActorStopped(channel_id, StopReason::Abandon),
+                    ))
+                    .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                continue;
+            }
             // Recover final outcomes from live upstream TLCs, not completed payment history.
             if !channel_actor_state.is_closed() {
+                if channel_actor_state
+                    .tlc_state
+                    .all_tlcs()
+                    .any(|tlc| tlc.removed_reason.is_none())
+                {
+                    live_open_channels.push(channel_actor_state.clone());
+                }
                 for tlc in channel_actor_state
                     .tlc_state
                     .received_tlcs
@@ -9513,6 +10073,24 @@ where
                     }
                 }
             }
+            if !channel_actor_state.is_closed()
+                && self
+                    .store
+                    .get_channel_open_record(&channel_id)
+                    .is_some_and(|r| r.status == ChannelOpeningStatus::Failed)
+            {
+                // Finish a recorded funding abort that crashed between writing
+                // `ChannelOpeningStatus::Failed` and persisting `Closed(FUNDING_ABORTED)`.
+                let signing_update = self.signing_events.prepare_removed(channel_id);
+                self.store.delete_channel_actor_state(&channel_id);
+                signing_update.publish();
+                self.network
+                    .send_message(FiberActorMessage::new_notification(
+                        NetworkServiceEvent::ChannelFundingAborted(channel_id),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+                continue;
+            }
             if channel_actor_state.offline_restore_mode().is_none() {
                 continue;
             }
@@ -9524,7 +10102,184 @@ where
                 );
             }
         }
+        // Repair any missing validated final-hop hold rows using the already-loaded open channels
+        // without reloading closed channel history (#1, #2, #3, #5, #13).
+        self.rebuild_missing_hold_tlc_rows(&live_open_channels);
+        // Reconcile durable opening records on startup:
+        // - Re-emit idempotent `ChannelFundingAborted` for failed openings whose actor state was
+        //   already deleted so watchtower cleanup survives crashes between delete and notify (#7).
+        // - Expire durable inbound offers left in `WaitingForPeer` past deadline across restart (#10).
+        let now_ms = now_timestamp_as_millis_u64();
+        let offer_ttl_ms = self.to_be_accepted_channels.ttl_ms;
+        for record in self.store.get_channel_open_records() {
+            let needs_abort_replay = record.status == ChannelOpeningStatus::Failed;
+            let needs_offer_expiry =
+                record.is_acceptor && record.status == ChannelOpeningStatus::WaitingForPeer;
+            if !needs_abort_replay && !needs_offer_expiry {
+                continue;
+            }
+            if self
+                .store
+                .get_channel_actor_state(&record.channel_id)
+                .is_some()
+            {
+                continue;
+            }
+            if needs_abort_replay {
+                self.network
+                    .send_message(FiberActorMessage::new_notification(
+                        NetworkServiceEvent::ChannelFundingAborted(record.channel_id),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            } else if needs_offer_expiry {
+                if now_ms.saturating_sub(record.created_at) >= offer_ttl_ms {
+                    self.store.delete_channel_open_record(&record.channel_id);
+                    self.network
+                        .send_message(FiberActorMessage::new_notification(
+                            NetworkServiceEvent::PendingChannelOfferExpired(record.channel_id),
+                        ))
+                        .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+                } else {
+                    self.orphaned_inbound_offers
+                        .insert(record.channel_id, record.created_at);
+                }
+            }
+        }
         payment_hashes
+    }
+
+    fn rebuild_missing_hold_tlc_rows(&self, open_channels: &[ChannelActorState]) {
+        if open_channels.is_empty() {
+            return;
+        }
+        let mut existing_holds = self.store.get_node_hold_tlcs();
+        let now = now_timestamp_as_millis_u64();
+        let default_expire_at = now.saturating_add(crate::fiber::config::DEFAULT_HOLD_TLC_TIMEOUT);
+
+        // Collect all upstream (channel_id, tlc_id) pairs that are actively forwarded downstream (#1).
+        let mut forwarded_upstream: HashSet<(Hash256, u64)> = HashSet::new();
+        for channel in open_channels {
+            for offered in &channel.tlc_state.offered_tlcs.tlcs {
+                if let Some((up_ch, up_tlc)) = offered.forwarding_tlc {
+                    forwarded_upstream.insert((up_ch, up_tlc));
+                }
+            }
+        }
+
+        let channel_map: HashMap<Hash256, &ChannelActorState> =
+            open_channels.iter().map(|ch| (ch.get_id(), ch)).collect();
+
+        for channel in open_channels {
+            let channel_id = channel.get_id();
+            for tlc in &channel.tlc_state.received_tlcs.tlcs {
+                if tlc.removed_reason.is_some()
+                    || tlc.status
+                        != fiber_types::TlcStatus::Inbound(fiber_types::InboundTlcStatus::Committed)
+                {
+                    continue;
+                }
+                // #2: Wait for final-hop validation (AppliedFlags::ADD) before recovering settlement.
+                if !tlc.applied_flags.contains(AppliedFlags::ADD) {
+                    continue;
+                }
+                // #6: Skip shards that already have a queued `RemoveTlcFail` in
+                // `retryable_tlc_operations` so recovery never recreates a hold row for them.
+                if channel.retryable_tlc_operations.iter().any(|op| {
+                    matches!(
+                        op,
+                        fiber_types::RetryableTlcOperation::RemoveTlc(
+                            id,
+                            RemoveTlcReason::RemoveTlcFail(_)
+                        ) if *id == tlc.tlc_id
+                    )
+                }) {
+                    continue;
+                }
+                let TLCId::Received(tlc_id) = tlc.tlc_id else {
+                    continue;
+                };
+                // Fast path (pure in-memory): skip active/queued forwards and already-indexed
+                // hold rows before touching the store.
+                if tlc.forwarding_tlc.is_some()
+                    || forwarded_upstream.contains(&(channel_id, tlc_id))
+                    || channel.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
+                {
+                    continue;
+                }
+                let existing_rows = existing_holds.get(&tlc.payment_hash);
+                let already_indexed = existing_rows.is_some_and(|rows| {
+                    rows.iter()
+                        .any(|row| row.channel_id == channel_id && row.tlc_id == tlc_id)
+                });
+                if already_indexed {
+                    continue;
+                }
+                if !matches!(
+                    self.store.get_invoice_status(&tlc.payment_hash),
+                    Some(CkbInvoiceStatus::Open | CkbInvoiceStatus::Received)
+                ) {
+                    continue;
+                }
+                // #1: Only on an unindexed TLC matching a local Open/Received invoice, check
+                // trampoline and hosted-LSP ownership so forwarded TLCs never collide with local holds.
+                if self
+                    .store
+                    .has_trampoline_payment_for_tlc(tlc.payment_hash, channel_id, tlc_id)
+                    || self.store.has_active_hosted_delivery_for_tlc(
+                        tlc.payment_hash,
+                        channel_id,
+                        tlc_id,
+                    )
+                {
+                    continue;
+                }
+                let Some(invoice) = self.store.get_invoice(&tlc.payment_hash) else {
+                    continue;
+                };
+                // #3: For single-path invoices, preserve an already-selected durable winner.
+                if !invoice.allow_mpp()
+                    && existing_rows.is_some_and(|rows| {
+                        rows.iter().any(|row| {
+                            !FiberActorCore::<S, C>::is_hold_tlc_row_stale_in_channel(
+                                channel_map.get(&row.channel_id).copied(),
+                                row,
+                            )
+                        })
+                    })
+                {
+                    continue;
+                }
+                // #5: Restore the original hold deadline (exact invoice/tlc bound for manual holds).
+                // For known-preimage MPP shards, always use this node's own fresh hold window
+                // (`default_expire_at`) instead of copying an earlier shard's deadline.
+                let has_preimage = self.store.get_preimage(&tlc.payment_hash).is_some();
+                let hold_expire_at = if !has_preimage {
+                    match invoice.expiry_time() {
+                        Some(invoice_expiry) => u64::try_from(
+                            invoice_expiry
+                                .as_millis()
+                                .saturating_add(invoice.data.timestamp)
+                                .min(tlc.expiry.into()),
+                        )
+                        .unwrap_or(u64::MAX),
+                        None => tlc.expiry,
+                    }
+                } else {
+                    default_expire_at
+                };
+                let hold_tlc = crate::fiber::types::HoldTlc {
+                    channel_id,
+                    tlc_id,
+                    hold_expire_at,
+                };
+                self.store
+                    .insert_payment_hold_tlc(tlc.payment_hash, hold_tlc.clone());
+                existing_holds
+                    .entry(tlc.payment_hash)
+                    .or_default()
+                    .push(hold_tlc);
+            }
+        }
     }
 
     fn disconnect_in_process_peer(&mut self, pubkey: Pubkey) {
@@ -9535,6 +10290,8 @@ where
             return;
         }
         if let Some(channel_ids) = self.peer_channel_index.get_channels(&pubkey) {
+            let mut channel_ids: Vec<_> = channel_ids.into_iter().collect();
+            channel_ids.sort_unstable();
             for channel_id in channel_ids {
                 if let Some(channel) = self.channels.get(&channel_id) {
                     if let Err(error) = channel
@@ -9550,8 +10307,89 @@ where
         }
     }
 
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    fn disconnect_simulated_peer(&mut self, pubkey: Pubkey) {
+        if self.simulated_peers.remove(&pubkey).is_none() {
+            return;
+        }
+        if self.p2p_peers.contains_key(&pubkey) || self.in_process_peers.contains_key(&pubkey) {
+            return;
+        }
+        if let Some(channel_ids) = self.peer_channel_index.get_channels(&pubkey) {
+            let mut channel_ids: Vec<_> = channel_ids.into_iter().collect();
+            channel_ids.sort_unstable();
+            for channel_id in channel_ids {
+                if let Some(channel) = self.channels.get(&channel_id) {
+                    if let Err(error) = channel
+                        .send_message(ChannelActorMessage::Event(ChannelEvent::PeerDisconnected))
+                    {
+                        error!(
+                            "Failed to disconnect simulated channel actor {:x}: {:?}",
+                            channel_id, error
+                        );
+                    }
+                }
+            }
+        }
+        let mut failed_channels = self
+            .to_be_accepted_channels
+            .map
+            .iter()
+            .filter(|(_, (peer_pubkey, _))| *peer_pubkey == pubkey)
+            .map(|(channel_id, _)| *channel_id)
+            .collect::<Vec<_>>();
+        failed_channels.sort_unstable();
+        for channel_id in failed_channels {
+            self.store.delete_channel_open_record(&channel_id);
+            self.to_be_accepted_channels.remove(&channel_id);
+        }
+    }
+
+    fn prune_expired_to_be_accepted_channels(&mut self) {
+        let now_ms = now_timestamp_as_millis_u64();
+        let mut expired = self.to_be_accepted_channels.prune_expired(now_ms);
+        expired.sort_unstable();
+        for channel_id in expired {
+            self.store.delete_channel_open_record(&channel_id);
+            self.network
+                .send_message(FiberActorMessage::new_notification(
+                    NetworkServiceEvent::PendingChannelOfferExpired(channel_id),
+                ))
+                .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+        }
+        // Also prune durable inbound offers orphaned across restart (#10) in O(pending).
+        let offer_ttl_ms = self.to_be_accepted_channels.ttl_ms;
+        let orphaned_expired: Vec<Hash256> = self
+            .orphaned_inbound_offers
+            .iter()
+            .filter_map(|(&channel_id, &created_at)| {
+                (now_ms.saturating_sub(created_at) >= offer_ttl_ms).then_some(channel_id)
+            })
+            .collect();
+        for channel_id in orphaned_expired {
+            self.orphaned_inbound_offers.remove(&channel_id);
+            let Some(record) = self.store.get_channel_open_record(&channel_id) else {
+                continue;
+            };
+            if record.is_acceptor
+                && record.status == ChannelOpeningStatus::WaitingForPeer
+                && !self.to_be_accepted_channels.map.contains_key(&channel_id)
+                && self.store.get_channel_actor_state(&channel_id).is_none()
+            {
+                self.store.delete_channel_open_record(&channel_id);
+                self.network
+                    .send_message(FiberActorMessage::new_notification(
+                        NetworkServiceEvent::PendingChannelOfferExpired(channel_id),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            }
+        }
+    }
+
     fn persist_live_channels_offline_for_shutdown(&self) {
-        for channel_id in self.channels.keys().copied().collect::<Vec<_>>() {
+        let mut channel_ids: Vec<_> = self.channels.keys().copied().collect();
+        channel_ids.sort_unstable();
+        for channel_id in channel_ids {
             let Some(mut channel_state) = self.store.get_channel_actor_state(&channel_id) else {
                 continue;
             };
@@ -9626,6 +10464,11 @@ where
         force: bool,
         close_by_us: bool,
     ) {
+        let already_durably_closed = !force
+            && self
+                .store
+                .get_channel_actor_state(channel_id)
+                .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)));
         match self.channels.get(channel_id) {
             Some(channel_actor) => {
                 let _ = channel_actor.send_message(ChannelActorMessage::Event(
@@ -9671,12 +10514,30 @@ where
 
         self.peer_channel_index.remove_channel(pubkey, channel_id);
         if !force {
-            // Notify outside observers.
-            self.network
-                .send_message(FiberActorMessage::new_notification(
-                    NetworkServiceEvent::ChannelClosed(*pubkey, *channel_id, tx_hash.clone()),
-                ))
-                .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            // Bound deduplication set by retiring entries whose channels are durably closed
+            // and no longer have an active actor (#15).
+            if self.published_channel_closed.len() >= 256 {
+                let store = &self.store;
+                let channels = &self.channels;
+                self.published_channel_closed.retain(|(cid, _)| {
+                    channels.contains_key(cid)
+                        || store
+                            .get_channel_actor_state(cid)
+                            .is_some_and(|st| !matches!(st.state, ChannelState::Closed(_)))
+                });
+            }
+            if !already_durably_closed
+                && self
+                    .published_channel_closed
+                    .insert((*channel_id, tx_hash.clone()))
+            {
+                // Notify outside observers at most once per (channel_id, tx_hash).
+                self.network
+                    .send_message(FiberActorMessage::new_notification(
+                        NetworkServiceEvent::ChannelClosed(*pubkey, *channel_id, tx_hash.clone()),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            }
         }
     }
 
@@ -9726,6 +10587,12 @@ where
                 let signing_update = self.signing_events.prepare_removed(channel_id);
                 self.store.delete_channel_actor_state(&channel_id);
                 signing_update.publish();
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                crate::simulation::after_funding_abort_deleted_before_watchtower_notify(
+                    self.get_public_key(),
+                    channel_id,
+                )
+                .await;
             }
             // notify event observers, such as remove from watchtower
             self.network
@@ -9740,6 +10607,7 @@ where
         }
 
         self.to_be_accepted_channels.remove(&channel_id);
+        self.orphaned_inbound_offers.remove(&channel_id);
         if let Some((outpoint, _)) = self
             .outpoint_channel_map
             .iter()
@@ -9773,6 +10641,14 @@ where
             )));
         }
 
+        if self.channels.contains_key(&id) || self.store.get_channel_actor_state(&id).is_some() {
+            return Err(ProcessingChannelError::RepeatedProcessing(format!(
+                "Channel {:?} already exists",
+                id
+            )));
+        }
+
+        self.prune_expired_to_be_accepted_channels();
         let result = self
             .check_feature_compatibility(&peer_pubkey)
             .and_then(|_| {
@@ -9788,7 +10664,24 @@ where
             })
             .and_then(|_| {
                 if !self.to_be_accepted_channels.map.contains_key(&id) {
-                    self.check_pending_channel_limit(peer_pubkey)?;
+                    let auto_accept = self.will_auto_accept_open_channel(&open_channel);
+                    if !auto_accept {
+                        self.check_peer_pending_channel_limit(peer_pubkey)?;
+                        let unaccepted_limit = self.unaccepted_channel_global_limit();
+                        if let Some(evicted_id) = self
+                            .to_be_accepted_channels
+                            .evict_oldest_from_heaviest_peer(&peer_pubkey, unaccepted_limit)
+                        {
+                            self.store.delete_channel_open_record(&evicted_id);
+                            self.orphaned_inbound_offers.remove(&evicted_id);
+                            let _ = self
+                                .network
+                                .send_message(FiberActorMessage::new_notification(
+                                    NetworkServiceEvent::ChannelAbandon(evicted_id),
+                                ));
+                        }
+                    }
+                    self.check_pending_channel_limit(peer_pubkey, auto_accept)?;
                 }
                 self.to_be_accepted_channels
                     .try_insert(id, peer_pubkey, open_channel)
@@ -9961,12 +10854,32 @@ where
                     failure: session.last_error.clone(),
                     failure_code: session.last_error_code,
                 };
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                let sim_node_pubkey = self.get_public_key();
                 crate::tasks::spawn(async move {
                     const MAX_ATTEMPTS: usize = 5;
                     let mut backoff = Duration::from_millis(500);
                     for attempt in 1..=MAX_ATTEMPTS {
-                        match port.decide_payment_outcome(request.clone()).await {
+                        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                        let decision_res = if let Some(sim_err) =
+                            crate::simulation::maybe_fail_lsp_payment_outcome(
+                                sim_node_pubkey,
+                                session_key.payment_hash,
+                            ) {
+                            Err(sim_err.to_string())
+                        } else {
+                            port.decide_payment_outcome(request.clone()).await
+                        };
+                        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+                        let decision_res = port.decide_payment_outcome(request.clone()).await;
+                        match decision_res {
                             Ok(PaymentOutcomeDecision::SettleUpstream) => {
+                                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                                crate::simulation::before_lsp_settling_upstream(
+                                    sim_node_pubkey,
+                                    session_key.payment_hash,
+                                )
+                                .await;
                                 let _ = _myself.send_message(FiberActorMessage::new_command(
                                     FiberActorCommand::SettleLspPaymentOutcome {
                                         session: Box::new(session),
@@ -10163,6 +11076,8 @@ where
         let Some(payment_hashes) = self.pending_trampoline_settlements.remove(&channel_id) else {
             return;
         };
+        let mut payment_hashes: Vec<_> = payment_hashes.into_iter().collect();
+        payment_hashes.sort_unstable();
         for payment_hash in payment_hashes {
             let Some(session) = self.store.get_payment_session(payment_hash) else {
                 continue;
@@ -10320,6 +11235,13 @@ where
             .expect("valid length for hosted tenant key")
             .into();
         let mut entropy_rand = [0u8; 32];
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if crate::simulation::is_running() {
+            crate::with_random(|rng| rng.fill_bytes(&mut entropy_rand));
+        } else {
+            getrandom::fill(&mut entropy_rand).expect("getrandom fill should not fail");
+        }
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
         getrandom::fill(&mut entropy_rand).expect("getrandom fill should not fail");
         let entropy = blake2b_hash_with_salt(
             [kp.as_ref(), entropy_rand.as_slice()].concat().as_slice(),
@@ -10394,6 +11316,8 @@ where
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::before_actor_message(myself.get_id()).await;
         match message {
             FiberActorMessage::Event(event) => {
                 if let Err(error) = self
@@ -10491,6 +11415,70 @@ where
             default_shutdown_script,
             ..
         } = args;
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(simulation) = &self.core.simulation {
+            let policy = simulation.policy.clone();
+            let service = ServiceBuilder::<SecioKeyPair>::default()
+                .build(NetworkServiceHandle::new(myself.clone(), policy.clone()));
+            let private_key = simulation.key.clone();
+            let features = config.gen_node_features();
+            let state_to_be_persisted = self
+                .core
+                .store
+                .get_network_actor_state(&private_key.pubkey())
+                .unwrap_or_default();
+            let fiber = self.core.build_actor_state(
+                &config,
+                FiberActorStateArgs {
+                    private_key,
+                    entropy: simulation.entropy,
+                    default_shutdown_script,
+                    network: FiberActorRef::from_network(&myself),
+                    peer_channel_index: PeerChannelIndex::build(&self.core.store),
+                    features,
+                },
+            );
+            let announced_addrs = config
+                .announced_addrs
+                .iter()
+                .map(|addr| {
+                    addr.parse::<MultiAddr>()
+                        .expect("valid announced multiaddr")
+                })
+                .collect::<Vec<_>>();
+            let public = PublicNetworkRuntimeState {
+                state_to_be_persisted,
+                node_name: config.announced_node_name,
+                announced_addrs,
+                auto_announce: config.auto_announce_node(),
+                last_node_announcement_message: None,
+                control: service.control().clone(),
+                peer_message_policy: policy,
+                #[cfg(not(target_arch = "wasm32"))]
+                onion_service_token: None,
+                peer_session_map: Default::default(),
+                pending_save_peer_addresses: Default::default(),
+                gossip_actor: None,
+                synced_to_graph: None,
+                max_inbound_peers: config.max_inbound_peers(),
+                min_outbound_peers: config.min_outbound_peers(),
+                enable_peer_reconnect_backoff: false,
+                peer_reconnect_backoff_attempts: Default::default(),
+                requested_disconnect_peers: Default::default(),
+            };
+            let mut state = NetworkActorState { fiber, public };
+            if let Some(node_announcement) = state.get_or_create_new_node_announcement_message() {
+                let mut graph = self.core.network_graph.write().await;
+                graph.process_node_announcement(node_announcement.clone());
+                drop(graph);
+                let _ = myself.send_message(NetworkActorMessage::new_command(
+                    PublicNetworkCommand::BroadcastMessages(vec![
+                        BroadcastMessageWithTimestamp::NodeAnnouncement(node_announcement),
+                    ]),
+                ));
+            }
+            return Ok(state);
+        }
         let kp = config
             .read_or_generate_secret_key()
             .expect("read or generate secret key");
@@ -10498,6 +11486,13 @@ where
             .expect("valid length for key")
             .into();
         let mut entropy_rand = [0u8; 32];
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if crate::simulation::is_running() {
+            crate::with_random(|rng| rng.fill_bytes(&mut entropy_rand));
+        } else {
+            getrandom::fill(&mut entropy_rand).expect("getrandom fill should not fail");
+        }
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
         getrandom::fill(&mut entropy_rand).expect("getrandom fill should not fail");
         let entropy = blake2b_hash_with_salt(
             [kp.as_ref(), entropy_rand.as_slice()].concat().as_slice(),
@@ -10834,15 +11829,21 @@ where
     ) -> Result<(), ActorProcessingErr> {
         let payment_hashes = state.fiber.restore_persisted_offline_channels().await;
 
-        // MAINTAINING_CONNECTIONS_INTERVAL is long, we need to trigger when start
-        myself
-            .send_message(NetworkActorMessage::new_command(
-                PublicNetworkCommand::MaintainConnections,
-            ))
-            .expect(ASSUME_NETWORK_MYSELF_ALIVE);
-        myself.send_interval(MAINTAINING_CONNECTIONS_INTERVAL, || {
-            NetworkActorMessage::new_command(PublicNetworkCommand::MaintainConnections)
-        });
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let maintain_connections = self.core.simulation.is_none();
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+        let maintain_connections = true;
+        if maintain_connections {
+            // MAINTAINING_CONNECTIONS_INTERVAL is long, we need to trigger when start
+            myself
+                .send_message(NetworkActorMessage::new_command(
+                    PublicNetworkCommand::MaintainConnections,
+                ))
+                .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            myself.send_interval(MAINTAINING_CONNECTIONS_INTERVAL, || {
+                NetworkActorMessage::new_command(PublicNetworkCommand::MaintainConnections)
+            });
+        }
         myself.send_interval(CHECK_CHANNELS_INTERVAL, || {
             NetworkActorMessage::new_command(FiberActorCommand::CheckChannels)
         });
@@ -10864,6 +11865,8 @@ where
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::before_actor_message(myself.get_id()).await;
         let _handle_log_guard = ActorHandleLogGuard::new(
             "NetworkActor",
             message.to_string(),
@@ -10981,6 +11984,10 @@ where
                     .fiber
                     .inflight_payments
                     .retain(|_, actor| actor.get_id() != who.get_id());
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if self.core.simulation.is_some() {
+                    return Err(format!("Fiber child {:?} failed: {err}", who.get_name()).into());
+                }
                 log_actor_failed(who, err);
             }
             _ => {}
@@ -11317,12 +12324,18 @@ pub(crate) async fn start_hosted_tenant_actor<
     network_graph: Arc<RwLock<NetworkGraph<S>>>,
     default_shutdown_script: Script,
 ) -> Result<FiberActorRef, String> {
-    let actor_name = format!(
-        "HostedTenant {:?}",
-        config
-            .try_public_key()
-            .map_err(|error| format!("failed to read hosted tenant key: {error}"))?
-    );
+    let pubkey = config
+        .try_public_key()
+        .map_err(|error| format!("failed to read hosted tenant key: {error}"))?;
+    let actor_name = format!("HostedTenant {pubkey:?}");
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    let actor_name = if crate::simulation::is_running() {
+        // Simulated host crashes replace the runtime but share Ractor's process registry.
+        // The host's root actor identifies one boot, including across repeated seed runs.
+        format!("sim-{}-{actor_name}", root_actor.get_id())
+    } else {
+        actor_name
+    };
     Actor::spawn_linked(
         Some(actor_name),
         HostedTenantActor::new(
@@ -11393,12 +12406,14 @@ fn target_default_transport_matches(addr: &Multiaddr) -> bool {
 struct ToBeAcceptedChannels {
     total_number_limit: usize,
     total_bytes_limit: usize,
+    ttl_ms: u64,
     map: HashMap<Hash256, (Pubkey, PendingOpenChannel)>,
 }
 
 #[derive(Debug)]
 struct PendingOpenChannel {
     open_channel: OpenChannelV2,
+    created_at: u64,
 }
 
 impl Default for ToBeAcceptedChannels {
@@ -11406,6 +12421,7 @@ impl Default for ToBeAcceptedChannels {
         Self {
             total_number_limit: usize::MAX,
             total_bytes_limit: usize::MAX,
+            ttl_ms: DEFAULT_TO_BE_ACCEPTED_CHANNEL_TTL_MS,
             map: HashMap::default(),
         }
     }
@@ -11417,9 +12433,14 @@ const DEFAULT_TO_BE_ACCEPTED_CHANNELS_NUMBER_LIMIT: usize = 20;
 const DEFAULT_TO_BE_ACCEPTED_CHANNELS_BYTES_LIMIT: usize = 51200;
 // Remember to sync fiber/config.rs
 const DEFAULT_PENDING_CHANNELS_NUMBER_LIMIT: usize = 100;
+const DEFAULT_TO_BE_ACCEPTED_CHANNEL_TTL_MS: u64 = 300_000;
 
 impl ToBeAcceptedChannels {
     fn new_with_config(config: &FiberConfig) -> Self {
+        let ttl_ms = config
+            .funding_timeout_seconds
+            .saturating_mul(1_000)
+            .max(1_000);
         Self {
             total_number_limit: config
                 .to_be_accepted_channels_number_limit
@@ -11427,8 +12448,22 @@ impl ToBeAcceptedChannels {
             total_bytes_limit: config
                 .to_be_accepted_channels_bytes_limit
                 .unwrap_or(DEFAULT_TO_BE_ACCEPTED_CHANNELS_BYTES_LIMIT),
+            ttl_ms,
             map: HashMap::default(),
         }
+    }
+
+    fn prune_expired(&mut self, now_ms: u64) -> Vec<Hash256> {
+        let expired: Vec<Hash256> = self
+            .map
+            .iter()
+            .filter(|(_, (_, entry))| now_ms.saturating_sub(entry.created_at) >= self.ttl_ms)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &expired {
+            self.map.remove(id);
+        }
+        expired
     }
 
     fn remove(&mut self, id: &Hash256) -> Option<(Pubkey, PendingOpenChannel)> {
@@ -11440,6 +12475,36 @@ impl ToBeAcceptedChannels {
             .values()
             .filter(|(saved_pubkey, _)| saved_pubkey == pubkey)
             .count()
+    }
+
+    /// When the unaccepted offer queue has reached `global_unaccepted_limit`, deterministically
+    /// evict the oldest offer belonging to the peer holding the most unaccepted offers if the
+    /// incoming peer holds strictly fewer offers (`incoming_count + 1 < max_count`).
+    fn evict_oldest_from_heaviest_peer(
+        &mut self,
+        incoming_peer: &Pubkey,
+        global_unaccepted_limit: usize,
+    ) -> Option<Hash256> {
+        if self.map.len() < global_unaccepted_limit {
+            return None;
+        }
+        let mut counts: HashMap<Pubkey, usize> = HashMap::new();
+        for (peer, _) in self.map.values() {
+            *counts.entry(*peer).or_insert(0) += 1;
+        }
+        let max_count = counts.values().copied().max()?;
+        let incoming_count = counts.get(incoming_peer).copied().unwrap_or(0);
+        if incoming_count.saturating_add(1) >= max_count {
+            return None;
+        }
+        let victim_id = self
+            .map
+            .iter()
+            .filter(|(_, (peer, _))| counts.get(peer).copied().unwrap_or(0) == max_count)
+            .min_by_key(|(id, (_, entry))| (entry.created_at, **id))
+            .map(|(id, _)| *id)?;
+        self.map.remove(&victim_id);
+        Some(victim_id)
     }
 
     // insert and apply throttle control
@@ -11486,8 +12551,16 @@ impl ToBeAcceptedChannels {
             "Channel from {:?} of id {:?} is now awaiting to be accepted: {:?}",
             &pubkey, &id, &open_channel
         );
-        self.map
-            .insert(id, (pubkey, PendingOpenChannel { open_channel }));
+        self.map.insert(
+            id,
+            (
+                pubkey,
+                PendingOpenChannel {
+                    open_channel,
+                    created_at: now_timestamp_as_millis_u64(),
+                },
+            ),
+        );
         Ok(())
     }
 }

@@ -509,6 +509,14 @@ async fn fund_via_shell(
     request: FundingRequest,
     context: FundingContext,
 ) -> Result<FundingTx, FundingError> {
+    #[cfg(feature = "simulation")]
+    if crate::simulation::is_running() {
+        return Err(FundingError::CkbTxBuilderError(
+            ckb_sdk::tx_builder::TxBuilderError::Other(anyhow::anyhow!(
+                "fund_via_shell is disabled during deterministic simulation"
+            )),
+        ));
+    }
     use std::process::Stdio;
     use tokio::{io::AsyncWriteExt, process::Command};
     let (executable, arg) = if cfg!(target_os = "windows") {

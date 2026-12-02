@@ -1,0 +1,2420 @@
+//! Strict simulation oracles and deterministic coverage accounting for `fiber-dst`.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{bail, ensure, Context as _, Result};
+use fnn::fiber::channel::{ChannelActorState, ChannelActorStateStore};
+use fnn::fiber::graph::NetworkGraphStateStore;
+use fnn::fiber::payment::PaymentSessionExt;
+use fnn::fiber::{ChannelState, Hash256, PaymentStatus};
+use fnn::fiber_types::{CloseFlags, NodeId, TlcErrorCode};
+use fnn::invoice::{CkbInvoiceStatus, InvoiceStore};
+use fnn::lsp::{LspPaymentDeliveryStatus, LspPaymentDeliveryStore, TenantId};
+use fnn::simulation;
+use fnn::store::{NodeNamespace, Store};
+use fnn::watchtower::WatchtowerStore;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::Layer;
+
+use crate::harness::Harness;
+use crate::host::NAMES;
+
+/// Patterns of `ERROR`-level logs emitted by production Fiber actors that indicate a real
+/// protocol or state-machine defect rather than an expected injected transport/disk fault.
+const FORBIDDEN_ERROR_PATTERNS: &[(&str, &str)] = &[
+    (
+        "Unable to build and sign funding tx in state AwaitingChannelReady",
+        "non-idempotent TxSignatures replay rejected as InvalidState",
+    ),
+    (
+        "lock poisoned",
+        "unexpected poisoned mutex in production store or registry",
+    ),
+];
+
+/// Collected `ERROR` event captured during a single deterministic simulation run.
+#[derive(Clone, Debug)]
+pub(crate) struct CapturedError {
+    pub(crate) target: String,
+    pub(crate) message: String,
+}
+
+#[derive(Default)]
+struct MessageVisitor {
+    message: Option<String>,
+    fields: Vec<String>,
+}
+
+impl MessageVisitor {
+    fn finish(self) -> String {
+        match (self.message, self.fields.is_empty()) {
+            (Some(msg), true) => msg,
+            (Some(msg), false) => format!("{msg} {}", self.fields.join(" ")),
+            (None, _) => self.fields.join(" "),
+        }
+    }
+}
+
+impl Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = Some(format!("{value:?}"));
+        } else {
+            self.fields.push(format!("{}={value:?}", field.name()));
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.message = Some(value.to_owned());
+        } else {
+            self.fields.push(format!("{}={value}", field.name()));
+        }
+    }
+}
+
+/// Shared handle collecting all `tracing::Level::ERROR` events and scanning ALL tracing levels
+/// (`ERROR`/`WARN`/`INFO`/`DEBUG`/`TRACE`) in-place for leaked secrets on the simulation thread.
+#[derive(Clone, Default)]
+pub(crate) struct ErrorOracle {
+    errors: Arc<Mutex<Vec<CapturedError>>>,
+    secrets: Arc<Mutex<Vec<(String, String)>>>,
+    secret_leaks: Arc<Mutex<Vec<String>>>,
+    logged_hex_tokens: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl ErrorOracle {
+    pub(crate) fn layer(&self) -> ErrorOracleLayer {
+        ErrorOracleLayer {
+            errors: self.errors.clone(),
+            secrets: self.secrets.clone(),
+            secret_leaks: self.secret_leaks.clone(),
+            logged_hex_tokens: self.logged_hex_tokens.clone(),
+        }
+    }
+
+    /// Register secret hex strings (node private keys, SDK root/funding keys, Biscuit root seed)
+    /// to detect leaks across all tracing levels in-place.
+    pub(crate) fn register_secrets(&self, secrets: &[(String, String)]) {
+        let mut guard = self.secrets.lock().expect("secret list lock");
+        guard.extend(secrets.iter().cloned());
+    }
+
+    /// Check captured `ERROR` events against forbidden protocol-violation patterns and verify zero
+    /// secret leaks across all tracing logs, logical traces, wallet session files, and unpaid
+    /// hold-invoice preimages.
+    /// Any `Actor unexpectedly panicked` fails unless a fatal injected SQLite disk fault actually
+    /// fired during the run AND the panic message reflects an injected SQLite I/O or disk-full error.
+    pub(crate) fn check(
+        &self,
+        disk_fault_actually_hit: bool,
+        coverage: &CoverageTracker,
+    ) -> Result<()> {
+        let leaks = self.secret_leaks.lock().expect("secret leak lock");
+        if let Some(first) = leaks.first() {
+            coverage.record_never_violation("never:secret_hygiene_violation");
+            bail!("SecretHygieneOracle caught secret leak in tracing logs: {first}");
+        }
+        drop(leaks);
+        let errors = self.errors.lock().expect("error oracle lock");
+        for entry in errors.iter() {
+            let is_injected_sqlite_poison_cascade = disk_fault_actually_hit
+                && entry.target.starts_with("fnn::actors")
+                && entry.message.contains("Actor unexpectedly panicked")
+                && entry.message.contains("lock poisoned");
+            for &(pattern, reason) in FORBIDDEN_ERROR_PATTERNS {
+                if entry.message.contains(pattern)
+                    && !(pattern == "lock poisoned" && is_injected_sqlite_poison_cascade)
+                {
+                    coverage.record_never_violation("never:forbidden_error_log");
+                    bail!(
+                        "ErrorOracle caught forbidden error ({reason}): [{}] {}",
+                        entry.target,
+                        entry.message
+                    );
+                }
+            }
+            if entry.message.contains("Actor unexpectedly panicked") {
+                let is_injected_disk_error = entry.message.contains("disk I/O error")
+                    || entry.message.contains("database or disk is full")
+                    || entry.message.contains("database is locked")
+                    || entry.message.contains("database table is locked")
+                    || entry.message.contains("SQLITE_IOERR")
+                    || entry.message.contains("SQLITE_FULL")
+                    || entry.message.contains("SQLITE_LOCKED")
+                    || is_injected_sqlite_poison_cascade;
+                if !(disk_fault_actually_hit && is_injected_disk_error) {
+                    coverage.record_never_violation("never:unexpected_actor_panic");
+                    bail!(
+                        "ErrorOracle caught unexpected actor panic (disk_fault_hit={disk_fault_actually_hit}): [{}] {}",
+                        entry.target,
+                        entry.message
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Post-run secret hygiene audit over logical trace lines, persisted `session_state.json`
+    /// wallet files, `PaymentSession.last_error` strings, and unrevealed hold-invoice preimages.
+    pub(crate) fn audit_secret_hygiene(
+        &self,
+        harness: &Harness,
+        trace_lines: &[String],
+        coverage: &CoverageTracker,
+    ) -> Result<()> {
+        let mut secrets = harness.secrets.clone();
+        // Also collect preimages for any invoice not in `Paid` state (must never leak in trace or
+        // error logs before settlement).
+        for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
+            if !harness.node_available(node) {
+                continue;
+            }
+            if let Ok(store) = harness.store(node) {
+                for (hash, preimage) in simulation::unpaid_invoice_preimages(&store) {
+                    secrets.push((
+                        format!("unpaid_preimage_{name}_{hash}"),
+                        hex::encode(preimage.as_ref()),
+                    ));
+                }
+            }
+        }
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                if let Ok(store) = harness.store(lsp_node) {
+                    for ns in store.hosted_tenant_namespaces() {
+                        let tstore = store.namespaced(ns.clone());
+                        for (hash, preimage) in simulation::unpaid_invoice_preimages(&tstore) {
+                            secrets.push((
+                                format!("unpaid_preimage_{ns:?}_{hash}"),
+                                hex::encode(preimage.as_ref()),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        for line in trace_lines {
+            for (label, secret_hex) in &secrets {
+                if !secret_hex.is_empty() && line.contains(secret_hex.as_str()) {
+                    coverage.record_never_violation("never:secret_hygiene_violation");
+                    bail!("SecretHygieneOracle: secret {label} leaked into trace line");
+                }
+            }
+        }
+        // Scan captured ERROR log entries and all 64-hex tokens observed across every tracing
+        // level (`ERROR`/`WARN`/`INFO`/`DEBUG`/`TRACE`), catching unrevealed hold-invoice preimages.
+        {
+            let errors = self.errors.lock().expect("error oracle lock");
+            for entry in errors.iter() {
+                for (label, secret_hex) in &secrets {
+                    if !secret_hex.is_empty() && entry.message.contains(secret_hex.as_str()) {
+                        coverage.record_never_violation("never:secret_hygiene_violation");
+                        bail!(
+                            "SecretHygieneOracle: secret {label} leaked into ERROR log [{}]",
+                            entry.target
+                        );
+                    }
+                }
+            }
+        }
+        {
+            let logged_hex = self.logged_hex_tokens.lock().expect("logged hex lock");
+            for (label, secret_hex) in &secrets {
+                if secret_hex.len() == 64 && logged_hex.contains(secret_hex.as_str()) {
+                    coverage.record_never_violation("never:secret_hygiene_violation");
+                    bail!(
+                        "SecretHygieneOracle: secret {label} leaked into tracing logs across levels"
+                    );
+                }
+            }
+        }
+        // Scan persisted `PaymentSession.last_error` and `Attempt.last_error` across all public
+        // nodes and hosted tenant namespaces.
+        let scan_store_errors = |scope: &str, store: &Store| -> Result<()> {
+            for session in store.get_all_payment_sessions() {
+                if let Some(err) = session.last_error.as_deref() {
+                    for (label, secret_hex) in &secrets {
+                        if !secret_hex.is_empty() && err.contains(secret_hex.as_str()) {
+                            coverage.record_never_violation("never:secret_hygiene_violation");
+                            bail!(
+                                "SecretHygieneOracle: secret {label} leaked into {scope} PaymentSession.last_error"
+                            );
+                        }
+                    }
+                }
+                for attempt in store.get_attempts(session.payment_hash()) {
+                    if let Some(err) = attempt.last_error.as_deref() {
+                        for (label, secret_hex) in &secrets {
+                            if !secret_hex.is_empty() && err.contains(secret_hex.as_str()) {
+                                coverage.record_never_violation("never:secret_hygiene_violation");
+                                bail!(
+                                    "SecretHygieneOracle: secret {label} leaked into {scope} Attempt.last_error"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
+            if !harness.node_available(node) {
+                continue;
+            }
+            if let Ok(store) = harness.store(node) {
+                scan_store_errors(name, &store)?;
+            }
+        }
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                if let Ok(store) = harness.store(lsp_node) {
+                    for ns in store.hosted_tenant_namespaces() {
+                        let tstore = store.namespaced(ns.clone());
+                        scan_store_errors(&format!("tenant:{ns:?}"), &tstore)?;
+                    }
+                }
+            }
+        }
+        for wallet_dir in &harness.wallet_dirs {
+            let session_path = wallet_dir.join("session_state.json");
+            if let Ok(contents) = std::fs::read_to_string(&session_path) {
+                for (label, secret_hex) in &secrets {
+                    if !secret_hex.is_empty() && contents.contains(secret_hex.as_str()) {
+                        coverage.record_never_violation("never:secret_hygiene_violation");
+                        bail!(
+                            "SecretHygieneOracle: secret {label} leaked into {}",
+                            session_path.display()
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Snapshot all captured error messages for diagnostics or targeted assertions.
+    #[allow(dead_code)]
+    pub(crate) fn snapshot(&self) -> Vec<CapturedError> {
+        self.errors.lock().expect("error oracle lock").clone()
+    }
+}
+
+fn collect_64_hex_tokens(text: &str, out: &mut BTreeSet<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_hexdigit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            if i - start == 64 {
+                out.insert(text[start..i].to_ascii_lowercase());
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+pub(crate) struct ErrorOracleLayer {
+    errors: Arc<Mutex<Vec<CapturedError>>>,
+    secrets: Arc<Mutex<Vec<(String, String)>>>,
+    secret_leaks: Arc<Mutex<Vec<String>>>,
+    logged_hex_tokens: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl<S: Subscriber> Layer<S> for ErrorOracleLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let level = *event.metadata().level();
+        let is_error = level == Level::ERROR;
+        let has_secrets = !self.secrets.lock().expect("secret list lock").is_empty();
+        let mut visitor = MessageVisitor::default();
+        event.record(&mut visitor);
+        let rendered = visitor.finish();
+        if rendered.len() >= 64 {
+            let mut logged_hex = self.logged_hex_tokens.lock().expect("logged hex lock");
+            collect_64_hex_tokens(&rendered, &mut logged_hex);
+        }
+        if has_secrets {
+            let secrets = self.secrets.lock().expect("secret list lock");
+            for (label, secret_hex) in secrets.iter() {
+                if !secret_hex.is_empty() && rendered.contains(secret_hex.as_str()) {
+                    self.secret_leaks
+                        .lock()
+                        .expect("secret leak lock")
+                        .push(format!(
+                            "secret {label} appeared in [{level}] {}",
+                            event.metadata().target()
+                        ));
+                }
+            }
+        }
+        if is_error {
+            self.errors
+                .lock()
+                .expect("error oracle lock")
+                .push(CapturedError {
+                    target: event.metadata().target().to_owned(),
+                    message: rendered,
+                });
+        }
+    }
+}
+
+/// Install a scoped thread-local subscriber carrying `ErrorOracleLayer` (plus an optional
+/// `RUST_LOG` stderr fmt layer when `RUST_LOG` is set) for the duration of `f`.
+pub(crate) fn with_error_oracle<T>(f: impl FnOnce(ErrorOracle) -> T) -> T {
+    let oracle = ErrorOracle::default();
+    let layer = oracle.layer();
+    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
+        let subscriber = tracing_subscriber::registry().with(layer).with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(filter),
+        );
+        tracing::subscriber::with_default(subscriber, || f(oracle))
+    } else {
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || f(oracle))
+    }
+}
+
+/// Armed-vs-fired telemetry for one injectable fault or pause class.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct FaultTelemetry {
+    /// Stable fault class identifier (e.g. `chaos:crash`, `pause:ForwardFulfill`).
+    pub name: String,
+    /// Number of times this fault class was armed during the run.
+    pub armed: u64,
+    /// Number of times this fault class actually fired/took effect.
+    pub fired: u64,
+}
+
+/// Machine-readable report emitted by `--report-json` for mechanical telemetry and determinism gates.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RunReport {
+    /// Human-readable scenario name.
+    pub scenario: String,
+    /// Seed controlling this simulation run.
+    pub seed: u64,
+    /// Deterministic CKB-blake2b digest of the complete logical trace.
+    pub trace_digest: String,
+    /// Deterministic CKB-blake2b digest of persisted node, watchtower, and SDK wallet state.
+    pub state_digest: String,
+    /// Armed-vs-fired counters for every fault class touched during the run.
+    pub faults: Vec<FaultTelemetry>,
+    /// General protocol/scenario branch hit counters.
+    pub coverage: BTreeMap<String, u64>,
+    /// Negative (`never!`) invariant violation counters (all entries must remain `0`).
+    pub never_gates: BTreeMap<String, u64>,
+}
+
+impl RunReport {
+    /// Enforce honesty telemetry: zero vacuous faults (`armed > 0 && fired == 0`)
+    /// and zero `never!` negative gate violations.
+    pub fn assert_coverage(&self) -> Result<()> {
+        let vacuous: Vec<String> = self
+            .faults
+            .iter()
+            .filter(|f| f.armed > 0 && f.fired == 0)
+            .map(|f| format!("{}(armed={}, fired=0)", f.name, f.armed))
+            .collect();
+        let never_hits: Vec<String> = self
+            .never_gates
+            .iter()
+            .filter(|(_, &count)| count > 0)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        if !vacuous.is_empty() || !never_hits.is_empty() {
+            bail!(
+                "honesty telemetry gate failed: vacuous_faults=[{}] never_violations=[{}]",
+                vacuous.join(", "),
+                never_hits.join(", ")
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Complete output of one simulation run, pairing its replay trace with structured telemetry.
+#[derive(Clone, Debug)]
+pub struct RunOutput {
+    /// Logical trace lines emitted by the driver and hosts.
+    pub trace: Vec<String>,
+    /// Structured telemetry and deterministic state digests for mechanical verification.
+    pub report: RunReport,
+}
+
+/// Deterministic fault and protocol-branch coverage counters accumulated across one DST run.
+#[derive(Clone, Default)]
+pub(crate) struct CoverageTracker {
+    hits: Rc<RefCell<BTreeMap<String, u64>>>,
+    armed: Rc<RefCell<BTreeMap<String, u64>>>,
+    fired: Rc<RefCell<BTreeMap<String, u64>>>,
+    never_gates: Rc<RefCell<BTreeMap<String, u64>>>,
+}
+
+impl CoverageTracker {
+    pub(crate) fn hit(&self, key: &'static str) {
+        *self.hits.borrow_mut().entry(key.to_string()).or_insert(0) += 1;
+    }
+
+    pub(crate) fn add(&self, key: &'static str, delta: u64) {
+        if delta > 0 {
+            *self.hits.borrow_mut().entry(key.to_string()).or_insert(0) += delta;
+        }
+    }
+
+    pub(crate) fn arm(&self, key: impl Into<String>) {
+        let key = key.into();
+        *self.armed.borrow_mut().entry(key.clone()).or_insert(0) += 1;
+        self.fired.borrow_mut().entry(key).or_insert(0);
+    }
+
+    pub(crate) fn record_fired(&self, key: impl Into<String>, delta: u64) {
+        let key = key.into();
+        self.armed.borrow_mut().entry(key.clone()).or_insert(0);
+        *self.fired.borrow_mut().entry(key).or_insert(0) += delta;
+    }
+
+    pub(crate) fn register_never_gate(&self, key: impl Into<String>) {
+        self.never_gates.borrow_mut().entry(key.into()).or_insert(0);
+    }
+
+    pub(crate) fn record_never_violation(&self, key: impl Into<String>) {
+        *self.never_gates.borrow_mut().entry(key.into()).or_insert(0) += 1;
+    }
+
+    /// Register the canonical set of negative (`never!`) invariant gates for every DST run.
+    pub(crate) fn register_default_never_gates(&self) {
+        for gate in [
+            "never:unexpected_actor_panic",
+            "never:forbidden_error_log",
+            "never:storage_integrity_violation",
+            "never:watchtower_watch_set_missing",
+            "never:onion_error_violation",
+            "never:balance_conservation_violation",
+            "never:double_settlement",
+            "never:monotonicity_regression",
+            "never:secret_hygiene_violation",
+            "never:sdk_mutation_on_rejection",
+            "never:duplicate_channel_closed_event",
+            "never:orphan_hold_tlc_row",
+            "never:stale_opening_record",
+            "never:hold_deadline_regression",
+        ] {
+            self.register_never_gate(gate);
+        }
+    }
+
+    pub(crate) fn fault_entries(&self) -> Vec<FaultTelemetry> {
+        let armed = self.armed.borrow();
+        let fired = self.fired.borrow();
+        let mut keys = BTreeSet::new();
+        keys.extend(armed.keys().cloned());
+        keys.extend(fired.keys().cloned());
+        keys.into_iter()
+            .map(|name| FaultTelemetry {
+                armed: armed.get(&name).copied().unwrap_or(0),
+                fired: fired.get(&name).copied().unwrap_or(0),
+                name,
+            })
+            .collect()
+    }
+
+    pub(crate) fn snapshot_hits(&self) -> BTreeMap<String, u64> {
+        self.hits.borrow().clone()
+    }
+
+    pub(crate) fn snapshot_never_gates(&self) -> BTreeMap<String, u64> {
+        self.never_gates.borrow().clone()
+    }
+
+    pub(crate) fn format_summary(&self) -> String {
+        let hits = self.hits.borrow();
+        hits.iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+pub(crate) fn digest_lines(lines: &[String]) -> String {
+    let mut joined = Vec::new();
+    for line in lines {
+        joined.extend_from_slice(line.as_bytes());
+        joined.push(b'\n');
+    }
+    let hash = fnn::fiber::HashAlgorithm::CkbHash.hash(&joined);
+    hex::encode(hash)
+}
+
+/// Compute a comprehensive deterministic digest over ALL persisted node stores (including
+/// offline nodes read directly from disk), invoice statuses, LSP metadata (tenants, token epochs,
+/// deliveries), external watchtower stores, SDK wallet files (`sdk_store.bin` + canonicalized
+/// `session_state.json`), and committed on-chain transactions & live UTXOs.
+pub(crate) fn compute_state_digest(harness: &Harness) -> String {
+    use fnn::lsp::TenantRegistryStore;
+
+    let mut summary = String::new();
+    for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
+        summary.push_str(&format!("node:{node}\n"));
+        if let Ok(store) = harness.store(node) {
+            let mut channels = store.get_all_channel_states();
+            channels.sort_by_key(|c| c.id);
+            for ch in channels {
+                summary.push_str(&format!(
+                    "  ch:{:?} st:{:?} l:{} r:{} cn:{:?} tlcs:{}/{} next:{}/{}\n",
+                    ch.id,
+                    ch.state,
+                    ch.get_local_balance(),
+                    ch.get_remote_balance(),
+                    ch.get_current_commitment_numbers(),
+                    ch.tlc_state.offered_tlcs.tlcs.len(),
+                    ch.tlc_state.received_tlcs.tlcs.len(),
+                    ch.tlc_state.offered_tlcs.next_tlc_id,
+                    ch.tlc_state.received_tlcs.next_tlc_id,
+                ));
+            }
+            let mut sessions = store.get_all_payment_sessions();
+            sessions.sort_by_key(|s| s.payment_hash());
+            for sess in sessions {
+                summary.push_str(&format!(
+                    "  pay:{:?} st:{:?} eff:{:?} pre:{}\n",
+                    sess.payment_hash(),
+                    sess.status,
+                    sess.effective_status(&store),
+                    sess.payment_preimage().is_some(),
+                ));
+            }
+            for (inv_hash, inv_status) in simulation::all_invoice_statuses(&store) {
+                summary.push_str(&format!("  inv:{inv_hash:?} st:{inv_status:?}\n"));
+            }
+            let mut watched = store.get_watch_channels_with_nodes();
+            watched.sort_by_key(|(owner, data)| (format!("{owner:?}"), data.channel_id));
+            for (owner, w) in watched {
+                summary.push_str(&format!(
+                    "  wt:{owner:?}:{:?} rev:{:?} pend:{}/{}/{}\n",
+                    w.channel_id,
+                    w.revocation_data.as_ref().map(|r| r.commitment_number),
+                    w.pending_remote_settlement_data.local_amount,
+                    w.pending_remote_settlement_data.remote_amount,
+                    w.pending_remote_settlement_data.tlcs.len(),
+                ));
+            }
+            for tenant_ns in store.hosted_tenant_namespaces() {
+                summary.push_str(&format!("  tenant_ns:{tenant_ns:?}\n"));
+                let tstore = store.namespaced(tenant_ns);
+                let mut tchannels = tstore.get_all_channel_states();
+                tchannels.sort_by_key(|c| c.id);
+                for ch in tchannels {
+                    summary.push_str(&format!(
+                        "    tch:{:?} st:{:?} l:{} r:{} cn:{:?} next:{}/{}\n",
+                        ch.id,
+                        ch.state,
+                        ch.get_local_balance(),
+                        ch.get_remote_balance(),
+                        ch.get_current_commitment_numbers(),
+                        ch.tlc_state.offered_tlcs.next_tlc_id,
+                        ch.tlc_state.received_tlcs.next_tlc_id,
+                    ));
+                }
+                let mut tsessions = tstore.get_all_payment_sessions();
+                tsessions.sort_by_key(|s| s.payment_hash());
+                for sess in tsessions {
+                    summary.push_str(&format!(
+                        "    tpay:{:?} st:{:?} eff:{:?}\n",
+                        sess.payment_hash(),
+                        sess.status,
+                        sess.effective_status(&tstore),
+                    ));
+                }
+                for (inv_hash, inv_status) in simulation::all_invoice_statuses(&tstore) {
+                    summary.push_str(&format!("    tinv:{inv_hash:?} st:{inv_status:?}\n"));
+                }
+            }
+            if harness.lsp_node == Some(node) {
+                let lsp_meta = store.namespaced(NodeNamespace::lsp_metadata());
+                if let Ok(mut tenants) = lsp_meta.list_tenants() {
+                    tenants.sort_by(|a, b| a.tenant_id.as_str().cmp(b.tenant_id.as_str()));
+                    for t in tenants {
+                        summary.push_str(&format!(
+                            "  lsp_tenant:{} pk:{:?} epoch:{}\n",
+                            t.tenant_id, t.tenant_pubkey, t.token_epoch,
+                        ));
+                    }
+                }
+                if let Ok(mut pending) = lsp_meta.list_pending_lsp_payment_deliveries() {
+                    pending.sort_by_key(|d| {
+                        (
+                            d.payment_hash,
+                            d.tenant_id.as_str().to_owned(),
+                            d.private_channel_id,
+                        )
+                    });
+                    for d in pending {
+                        summary.push_str(&format!(
+                            "  lsp_pending:{:?} tenant:{} ch:{:?} st:{:?}\n",
+                            d.payment_hash, d.tenant_id, d.private_channel_id, d.status,
+                        ));
+                    }
+                }
+            }
+        } else {
+            // Reopen offline node store read-only directly from disk so crashed/offline nodes
+            // remain covered by deterministic state_digest comparisons.
+            let db_path = harness.storage_root.join(name).join("data.sqlite");
+            if let Some(raw_digest) = digest_sqlite_kv_readonly(&db_path) {
+                summary.push_str(&format!("  offline_db_kv:{raw_digest}\n"));
+            }
+        }
+    }
+    if let Some(towers) = &harness.watchtowers {
+        for (idx, tower) in towers.iter().enumerate().take(harness.peers.len()) {
+            if let Some(tstore) = tower.store.borrow().clone() {
+                let mut watched = tstore.get_watch_channels_with_nodes();
+                watched.sort_by_key(|(owner, data)| (format!("{owner:?}"), data.channel_id));
+                for (owner, w) in watched {
+                    summary.push_str(&format!(
+                        "ext_wt:{idx}:{owner:?}:{:?} rev:{:?} pend:{}/{}/{}\n",
+                        w.channel_id,
+                        w.revocation_data.as_ref().map(|r| r.commitment_number),
+                        w.pending_remote_settlement_data.local_amount,
+                        w.pending_remote_settlement_data.remote_amount,
+                        w.pending_remote_settlement_data.tlcs.len(),
+                    ));
+                }
+            }
+        }
+    }
+    for (idx, wallet) in harness.wallets.borrow().iter().enumerate() {
+        summary.push_str(&format!(
+            "wallet:{idx} online:{} gen:{} refreshes:{} closing_sigs:{} rejections:{}\n",
+            wallet.online,
+            wallet.generation,
+            wallet.token_refreshes,
+            wallet.closing_sigs_applied,
+            wallet.sdk_rejections_verified,
+        ));
+        if let Some(wallet_dir) = harness.wallet_dirs.get(idx) {
+            let store_path = wallet_dir.join("sdk_store.bin");
+            if let Ok(bytes) = std::fs::read(&store_path) {
+                let h = hex::encode(fnn::fiber::HashAlgorithm::CkbHash.hash(&bytes));
+                summary.push_str(&format!("  sdk_store_bin:{h}\n"));
+            }
+            let session_path = wallet_dir.join("session_state.json");
+            if let Ok(text) = std::fs::read_to_string(&session_path) {
+                let canonical = serde_json::from_str::<serde_json::Value>(&text)
+                    .map(|val| canonicalize_json(&val))
+                    .unwrap_or(text);
+                let h = hex::encode(fnn::fiber::HashAlgorithm::CkbHash.hash(canonical.as_bytes()));
+                summary.push_str(&format!("  session_state_json:{h}\n"));
+            }
+        }
+    }
+    summary.push_str(&harness.chain.digest_summary());
+    let hash = fnn::fiber::HashAlgorithm::CkbHash.hash(summary.as_bytes());
+    hex::encode(hash)
+}
+
+fn digest_sqlite_kv_readonly(db_path: &std::path::Path) -> Option<String> {
+    if !db_path.exists() {
+        return None;
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    let mut stmt = conn
+        .prepare("SELECT key, value FROM kv_store ORDER BY key ASC")
+        .ok()?;
+    let mut buf = Vec::new();
+    let rows = stmt
+        .query_map([], |row| {
+            let k: Vec<u8> = row.get(0)?;
+            let v: Vec<u8> = row.get(1)?;
+            Ok((k, v))
+        })
+        .ok()?;
+    for row in rows.flatten() {
+        buf.extend_from_slice(&(row.0.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&row.0);
+        buf.extend_from_slice(&(row.1.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&row.1);
+    }
+    Some(hex::encode(fnn::fiber::HashAlgorithm::CkbHash.hash(&buf)))
+}
+
+fn canonicalize_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let parts: Vec<String> = entries
+                .into_iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap_or_default(),
+                        canonicalize_json(v)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        serde_json::Value::Array(arr) => {
+            let parts: Vec<String> = arr.iter().map(canonicalize_json).collect();
+            format!("[{}]", parts.join(","))
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// Identifies either a public simulated Fiber node or a hosted LSP tenant endpoint.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Endpoint {
+    Public(usize),
+    Tenant(TenantId),
+}
+
+#[allow(dead_code)]
+fn endpoint_store(harness: &Harness, endpoint: &Endpoint) -> Result<fnn::store::Store> {
+    match endpoint {
+        Endpoint::Public(node) => harness.store(*node),
+        Endpoint::Tenant(tenant_id) => {
+            let lsp_node = harness
+                .lsp_node
+                .context("Endpoint::Tenant requires a configured LSP node")?;
+            let store = harness.store(lsp_node)?;
+            Ok(store.namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str())))
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn endpoint_channel_state(
+    harness: &Harness,
+    endpoint: &Endpoint,
+    channel_id: &Hash256,
+) -> Result<Option<ChannelActorState>> {
+    match endpoint {
+        Endpoint::Public(node) => Ok(harness.channel(*node, channel_id).map(|rc| (*rc).clone())),
+        Endpoint::Tenant(_) => {
+            let store = endpoint_store(harness, endpoint)?;
+            Ok(store.get_channel_actor_state(channel_id))
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn endpoint_payment_status(
+    harness: &Harness,
+    endpoint: &Endpoint,
+    payment_hash: Hash256,
+) -> Result<Option<PaymentStatus>> {
+    match endpoint {
+        Endpoint::Public(node) => Ok(harness.payment_status(*node, payment_hash)),
+        Endpoint::Tenant(_) => {
+            let store = endpoint_store(harness, endpoint)?;
+            Ok(store
+                .get_payment_session(payment_hash)
+                .map(|session| session.effective_status(&store)))
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn endpoint_invoice_status(
+    harness: &Harness,
+    endpoint: &Endpoint,
+    payment_hash: Hash256,
+) -> Result<Option<CkbInvoiceStatus>> {
+    let store = endpoint_store(harness, endpoint)?;
+    Ok(store.get_invoice_status(&payment_hash))
+}
+
+#[allow(dead_code)]
+fn check_channel_liveness(
+    harness: &Harness,
+    scope_label: &str,
+    state: &ChannelActorState,
+    allow_cold_evicted_reestablishing: bool,
+) -> Result<()> {
+    let channel_id = state.get_id();
+    ensure!(
+        !state.signing_context.is_awaiting_signature(),
+        "LivenessOracle: {scope_label} channel {channel_id} stuck in AwaitingSignature"
+    );
+    ensure!(
+        matches!(
+            state.state,
+            ChannelState::ChannelReady | ChannelState::Closed(_)
+        ),
+        "LivenessOracle: {scope_label} channel {channel_id} stuck in non-steady state {:?}",
+        state.state
+    );
+    ensure!(
+        !state.reestablishing || allow_cold_evicted_reestablishing,
+        "LivenessOracle: {scope_label} channel {channel_id} stuck in reestablishing"
+    );
+    ensure!(
+        state.is_closed() || !state.any_tlc_pending(),
+        "LivenessOracle: {scope_label} open channel {channel_id} still has pending TLCs"
+    );
+    ensure!(
+        state.is_closed() || !state.tlc_state.waiting_ack,
+        "LivenessOracle: {scope_label} channel {channel_id} stuck waiting_ack"
+    );
+    ensure!(
+        !state.is_waiting_onchain_settlement(),
+        "LivenessOracle: {scope_label} channel {channel_id} stuck waiting_onchain_settlement"
+    );
+    if state.is_closed() {
+        let funding_aborted = matches!(
+            state.state,
+            ChannelState::Closed(flags) if flags.contains(CloseFlags::FUNDING_ABORTED)
+        );
+        if !funding_aborted {
+            ensure!(
+                state.shutdown_transaction_hash.is_some(),
+                "LivenessOracle: {scope_label} closed channel {channel_id} ({:?}) missing shutdown_transaction_hash",
+                state.state
+            );
+        }
+        if let Some(tx_hash) = state.shutdown_transaction_hash.clone() {
+            let tx_hash = Hash256::from(tx_hash);
+            if matches!(
+                state.state,
+                ChannelState::Closed(flags)
+                    if flags.contains(CloseFlags::UNCOOPERATIVE_LOCAL)
+                        || flags.contains(CloseFlags::UNCOOPERATIVE_REMOTE)
+            ) {
+                ensure!(
+                    harness.chain.commitment_settled(tx_hash),
+                    "LivenessOracle: {scope_label} uncooperatively closed channel {channel_id} commitment {tx_hash} not settled on chain"
+                );
+            } else if let Some(funding_outpoint) = state.get_funding_transaction_outpoint() {
+                let funding_tx: Hash256 = funding_outpoint.tx_hash().into();
+                ensure!(
+                    harness.chain.funding_spend(funding_tx) == Some(tx_hash),
+                    "LivenessOracle: {scope_label} cooperatively closed channel {channel_id} tx {tx_hash} not confirmed on chain"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_invoice_liveness(
+    store: &Store,
+    scope_label: &str,
+    payment_hash: Hash256,
+    status: CkbInvoiceStatus,
+) -> Result<()> {
+    if status != CkbInvoiceStatus::Received {
+        return Ok(());
+    }
+
+    let holds = store.get_payment_hold_tlcs(payment_hash);
+    let channel_states = store.get_all_channel_states();
+    let unresolved_tlcs = channel_states
+        .iter()
+        .flat_map(|state| &state.tlc_state.received_tlcs.tlcs)
+        .filter(|tlc| tlc.payment_hash == payment_hash && tlc.removed_reason.is_none())
+        .count();
+    ensure!(
+        holds.is_empty() && unresolved_tlcs == 0,
+        "LivenessOracle: {scope_label} invoice {payment_hash} retains {} payment_hold_tlc record(s) and {unresolved_tlcs} unresolved received TLC(s)",
+        holds.len()
+    );
+    Ok(())
+}
+
+/// Liveness / Escape-Hatch Oracle asserting bounded convergence with zero stuck channels,
+/// payments, or hosted LSP deliveries.
+#[allow(dead_code)]
+pub(crate) struct LivenessOracle;
+
+#[allow(dead_code)]
+impl LivenessOracle {
+    pub(crate) fn assert_converged(
+        harness: &Harness,
+        tracked_payments: &[(Endpoint, Hash256)],
+        tracked_deliveries: &[Hash256],
+    ) -> Result<()> {
+        for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
+            if !harness.node_available(node) {
+                continue;
+            }
+            let store = harness.store(node)?;
+            let label = format!("node {name}");
+            let is_lsp = harness.lsp_node == Some(node);
+            for state in store.get_all_channel_states() {
+                let cold_tenant =
+                    is_lsp && is_hosted_tenant_peer(&store, &state.get_remote_pubkey());
+                check_channel_liveness(harness, &label, &state, cold_tenant)?;
+            }
+        }
+
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                let store = harness.store(lsp_node)?;
+                for ns in store.hosted_tenant_namespaces() {
+                    let tenant_store = store.namespaced(ns.clone());
+                    let label = format!("tenant {ns:?}");
+                    for state in tenant_store.get_all_channel_states() {
+                        check_channel_liveness(harness, &label, &state, true)?;
+                    }
+                }
+                if !tracked_deliveries.is_empty() {
+                    let lsp_store = store.namespaced(NodeNamespace::lsp_metadata());
+                    for &payment_hash in tracked_deliveries {
+                        let deliveries = lsp_store
+                            .list_lsp_payment_deliveries_by_payment_hash(&payment_hash)
+                            .map_err(|err| {
+                                anyhow::anyhow!(
+                                    "LivenessOracle: list deliveries for {payment_hash}: {err}"
+                                )
+                            })?;
+                        ensure!(
+                            !deliveries.is_empty(),
+                            "LivenessOracle: tracked LSP delivery {payment_hash} missing from store"
+                        );
+                        for delivery in deliveries {
+                            ensure!(
+                                delivery.status.is_final(),
+                                "LivenessOracle: LSP delivery {payment_hash} stuck in non-final status {:?}",
+                                delivery.status
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        for (endpoint, payment_hash) in tracked_payments {
+            let status = endpoint_payment_status(harness, endpoint, *payment_hash)?;
+            ensure!(
+                status.is_some_and(|st| st.is_final()),
+                "LivenessOracle: payment {payment_hash} on {endpoint:?} not final: {status:?}"
+            );
+        }
+
+        Self::audit_universal(harness)
+    }
+
+    /// Universal end-of-run liveness sweep across ALL channels, ALL payment sessions, ALL
+    /// invoice hold ownership / unresolved received TLCs, and ALL pending LSP deliveries.
+    pub(crate) fn audit_universal(harness: &Harness) -> Result<()> {
+        for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
+            if !harness.node_available(node) {
+                continue;
+            }
+            let store = harness.store(node)?;
+            let label = format!("node {name}");
+            let is_lsp = harness.lsp_node == Some(node);
+            for state in store.get_all_channel_states() {
+                let cold_tenant =
+                    is_lsp && is_hosted_tenant_peer(&store, &state.get_remote_pubkey());
+                check_channel_liveness(harness, &label, &state, cold_tenant)?;
+            }
+            for session in store.get_all_payment_sessions() {
+                let eff = session.effective_status(&store);
+                ensure!(
+                    eff.is_final(),
+                    "LivenessOracle: {label} payment {} stuck in non-final status {:?} (stored={:?})",
+                    session.payment_hash(),
+                    eff,
+                    session.status
+                );
+            }
+            for (inv_hash, inv_status) in simulation::all_invoice_statuses(&store) {
+                check_invoice_liveness(&store, &label, inv_hash, inv_status)?;
+            }
+            audit_watchtower_preimage_preservation(harness, &store, &label)?;
+        }
+
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                let store = harness.store(lsp_node)?;
+                for ns in store.hosted_tenant_namespaces() {
+                    let tenant_store = store.namespaced(ns.clone());
+                    let label = format!("tenant {ns:?}");
+                    for state in tenant_store.get_all_channel_states() {
+                        check_channel_liveness(harness, &label, &state, true)?;
+                    }
+                    for session in tenant_store.get_all_payment_sessions() {
+                        let eff = session.effective_status(&tenant_store);
+                        ensure!(
+                            eff.is_final(),
+                            "LivenessOracle: {label} payment {} stuck in non-final status {:?} (stored={:?})",
+                            session.payment_hash(),
+                            eff,
+                            session.status
+                        );
+                    }
+                    for (inv_hash, inv_status) in simulation::all_invoice_statuses(&tenant_store) {
+                        check_invoice_liveness(&tenant_store, &label, inv_hash, inv_status)?;
+                    }
+                }
+                let lsp_store = store.namespaced(NodeNamespace::lsp_metadata());
+                let pending = lsp_store
+                    .list_pending_lsp_payment_deliveries()
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "LivenessOracle: list_pending_lsp_payment_deliveries: {err}"
+                        )
+                    })?;
+                ensure!(
+                    pending.is_empty(),
+                    "LivenessOracle: {} pending LSP payment delivery(s) remain non-final at quiescence: {:?}",
+                    pending.len(),
+                    pending
+                        .iter()
+                        .map(|d| (d.payment_hash, d.status.clone()))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic resource & DoS-bound snapshot collected from `Harness`.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResourceSnapshot {
+    pub(crate) sim_steps: u64,
+    pub(crate) open_channels: BTreeMap<usize, usize>,
+    pub(crate) pending_channels: BTreeMap<usize, usize>,
+    pub(crate) actor_children: BTreeMap<usize, usize>,
+    pub(crate) store_rows: BTreeMap<usize, u64>,
+    pub(crate) store_bytes: BTreeMap<usize, u64>,
+    pub(crate) sqlite_write_ops: BTreeMap<usize, u64>,
+    pub(crate) sqlite_batch_commits: BTreeMap<usize, u64>,
+    pub(crate) lsp_pending_deliveries: usize,
+    pub(crate) lsp_registered_tenants: usize,
+    pub(crate) lsp_active_tenants: usize,
+}
+
+/// Upper bounds checked between a baseline (`before`) and post-attack (`after`) `ResourceSnapshot`.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ResourceLimits {
+    pub(crate) max_steps: Option<u64>,
+    pub(crate) max_open_channels: Option<usize>,
+    pub(crate) max_pending_channels: Option<usize>,
+    pub(crate) max_actor_children: Option<usize>,
+    pub(crate) max_store_row_growth: Option<u64>,
+    pub(crate) max_store_byte_growth: Option<u64>,
+    pub(crate) max_sqlite_write_ops: Option<u64>,
+    pub(crate) max_sqlite_batch_commits: Option<u64>,
+    pub(crate) max_lsp_pending_deliveries: Option<usize>,
+    pub(crate) max_lsp_registered_tenants: Option<usize>,
+    pub(crate) max_lsp_active_tenants: Option<usize>,
+}
+
+#[allow(dead_code)]
+impl ResourceLimits {
+    pub(crate) fn check(&self, before: &ResourceSnapshot, after: &ResourceSnapshot) -> Result<()> {
+        if let Some(limit) = self.max_steps {
+            let delta = after.sim_steps.saturating_sub(before.sim_steps);
+            ensure!(
+                delta <= limit,
+                "ResourceOracle: sim step delta {delta} exceeded max_steps {limit}"
+            );
+        }
+        if let Some(limit) = self.max_open_channels {
+            for (&node, &count) in &after.open_channels {
+                ensure!(
+                    count <= limit,
+                    "ResourceOracle: node {} open_channels={count} exceeded limit {limit}",
+                    NAMES[node]
+                );
+            }
+        }
+        if let Some(limit) = self.max_pending_channels {
+            for (&node, &count) in &after.pending_channels {
+                ensure!(
+                    count <= limit,
+                    "ResourceOracle: node {} pending_channels={count} exceeded limit {limit}",
+                    NAMES[node]
+                );
+            }
+        }
+        if let Some(limit) = self.max_actor_children {
+            for (&node, &count) in &after.actor_children {
+                ensure!(
+                    count <= limit,
+                    "ResourceOracle: node {} actor_children={count} exceeded limit {limit}",
+                    NAMES[node]
+                );
+            }
+        }
+        if let Some(limit) = self.max_store_row_growth {
+            for (&node, &after_rows) in &after.store_rows {
+                let before_rows = before.store_rows.get(&node).copied().unwrap_or(0);
+                let growth = after_rows.saturating_sub(before_rows);
+                ensure!(
+                    growth <= limit,
+                    "ResourceOracle: node {} store_row_growth={growth} ({before_rows} -> {after_rows}) exceeded limit {limit}",
+                    NAMES[node]
+                );
+            }
+        }
+        if let Some(limit) = self.max_store_byte_growth {
+            for (&node, &after_bytes) in &after.store_bytes {
+                let before_bytes = before.store_bytes.get(&node).copied().unwrap_or(0);
+                let growth = after_bytes.saturating_sub(before_bytes);
+                ensure!(
+                    growth <= limit,
+                    "ResourceOracle: node {} store_byte_growth={growth} ({before_bytes} -> {after_bytes}) exceeded limit {limit}",
+                    NAMES[node]
+                );
+            }
+        }
+        if let Some(limit) = self.max_sqlite_write_ops {
+            for (&node, &after_ops) in &after.sqlite_write_ops {
+                let before_ops = before.sqlite_write_ops.get(&node).copied().unwrap_or(0);
+                let growth = after_ops.saturating_sub(before_ops);
+                ensure!(
+                    growth <= limit,
+                    "ResourceOracle: node {} sqlite_write_ops_growth={growth} ({before_ops} -> {after_ops}) exceeded limit {limit}",
+                    NAMES[node]
+                );
+            }
+        }
+        if let Some(limit) = self.max_sqlite_batch_commits {
+            for (&node, &after_commits) in &after.sqlite_batch_commits {
+                let before_commits = before.sqlite_batch_commits.get(&node).copied().unwrap_or(0);
+                let growth = after_commits.saturating_sub(before_commits);
+                ensure!(
+                    growth <= limit,
+                    "ResourceOracle: node {} sqlite_batch_commits_growth={growth} ({before_commits} -> {after_commits}) exceeded limit {limit}",
+                    NAMES[node]
+                );
+            }
+        }
+        if let Some(limit) = self.max_lsp_pending_deliveries {
+            ensure!(
+                after.lsp_pending_deliveries <= limit,
+                "ResourceOracle: lsp_pending_deliveries={} exceeded limit {limit}",
+                after.lsp_pending_deliveries
+            );
+        }
+        if let Some(limit) = self.max_lsp_registered_tenants {
+            ensure!(
+                after.lsp_registered_tenants <= limit,
+                "ResourceOracle: lsp_registered_tenants={} exceeded limit {limit}",
+                after.lsp_registered_tenants
+            );
+        }
+        if let Some(limit) = self.max_lsp_active_tenants {
+            ensure!(
+                after.lsp_active_tenants <= limit,
+                "ResourceOracle: lsp_active_tenants={} exceeded limit {limit}",
+                after.lsp_active_tenants
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Cross-Endpoint Consistency Oracle auditing payment/invoice bijection, closed-channel on-chain
+/// symmetry, zero stranded on-chain settlements, and SQLite index/cache integrity.
+#[allow(dead_code)]
+pub(crate) struct ConsistencyOracle;
+
+#[allow(dead_code)]
+impl ConsistencyOracle {
+    pub(crate) fn audit(
+        harness: &Harness,
+        payments: &[(Endpoint, Endpoint, Hash256)],
+        closed_channels: &[(Endpoint, Endpoint, Hash256)],
+    ) -> Result<()> {
+        // 1. PaymentStatus::Success <-> CkbInvoiceStatus::Paid bijection.
+        for (payer, payee, payment_hash) in payments {
+            let pay_status = endpoint_payment_status(harness, payer, *payment_hash)?;
+            let inv_status = endpoint_invoice_status(harness, payee, *payment_hash)?;
+            let succeeded = pay_status == Some(PaymentStatus::Success);
+            let paid = inv_status == Some(CkbInvoiceStatus::Paid);
+            ensure!(
+                succeeded == paid,
+                "ConsistencyOracle: payment/invoice mismatch for {payment_hash}: payer={payer:?} ({pay_status:?}) vs payee={payee:?} ({inv_status:?})"
+            );
+            if succeeded
+                && (matches!(payer, Endpoint::Tenant(_)) || matches!(payee, Endpoint::Tenant(_)))
+            {
+                if let Some(lsp_node) = harness.lsp_node {
+                    if harness.node_available(lsp_node) {
+                        let lsp_store = harness
+                            .store(lsp_node)?
+                            .namespaced(NodeNamespace::lsp_metadata());
+                        let deliveries = lsp_store
+                            .list_lsp_payment_deliveries_by_payment_hash(payment_hash)
+                            .map_err(|err| {
+                                anyhow::anyhow!(
+                                    "ConsistencyOracle: list LSP deliveries for {payment_hash}: {err}"
+                                )
+                            })?;
+                        if matches!(payer, Endpoint::Public(_))
+                            && matches!(payee, Endpoint::Tenant(_))
+                        {
+                            ensure!(
+                                !deliveries.is_empty(),
+                                "ConsistencyOracle: succeeded public->tenant payment {payment_hash} missing LSP delivery row"
+                            );
+                        }
+                        if !deliveries.is_empty() {
+                            ensure!(
+                                deliveries
+                                    .iter()
+                                    .any(|d| matches!(d.status, LspPaymentDeliveryStatus::Succeeded)),
+                                "ConsistencyOracle: succeeded tenant payment {payment_hash} has no Succeeded LSP delivery"
+                            );
+                            ensure!(
+                                deliveries.iter().all(|d| d.status.is_final()),
+                                "ConsistencyOracle: succeeded tenant payment {payment_hash} has non-final LSP delivery"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Closed channel symmetry & on-chain spend verification.
+        for (ep_a, ep_b, channel_id) in closed_channels {
+            let state_a =
+                endpoint_channel_state(harness, ep_a, channel_id)?.with_context(|| {
+                    format!("ConsistencyOracle: missing closed channel {channel_id} on {ep_a:?}")
+                })?;
+            let state_b =
+                endpoint_channel_state(harness, ep_b, channel_id)?.with_context(|| {
+                    format!("ConsistencyOracle: missing closed channel {channel_id} on {ep_b:?}")
+                })?;
+            ensure!(
+                state_a.is_closed() && state_b.is_closed(),
+                "ConsistencyOracle: channel {channel_id} not closed on both endpoints ({ep_a:?}={:?}, {ep_b:?}={:?})",
+                state_a.state,
+                state_b.state
+            );
+            ensure!(
+                state_a.shutdown_transaction_hash.is_some()
+                    && state_a.shutdown_transaction_hash == state_b.shutdown_transaction_hash,
+                "ConsistencyOracle: channel {channel_id} shutdown_transaction_hash mismatch ({ep_a:?}={:?}, {ep_b:?}={:?})",
+                state_a.shutdown_transaction_hash,
+                state_b.shutdown_transaction_hash
+            );
+            let close_tx = Hash256::from(
+                state_a
+                    .shutdown_transaction_hash
+                    .clone()
+                    .expect("verified Some"),
+            );
+            if let Some(funding_outpoint) = state_a
+                .get_funding_transaction_outpoint()
+                .or_else(|| state_b.get_funding_transaction_outpoint())
+            {
+                let funding_tx: Hash256 = funding_outpoint.tx_hash().into();
+                ensure!(
+                    harness.chain.funding_spend(funding_tx) == Some(close_tx),
+                    "ConsistencyOracle: channel {channel_id} closing tx {close_tx} does not match on-chain funding spend {:?}",
+                    harness.chain.funding_spend(funding_tx)
+                );
+            }
+            let uncooperative = matches!(
+                state_a.state,
+                ChannelState::Closed(flags)
+                    if flags.contains(CloseFlags::UNCOOPERATIVE_LOCAL)
+                        || flags.contains(CloseFlags::UNCOOPERATIVE_REMOTE)
+            ) || matches!(
+                state_b.state,
+                ChannelState::Closed(flags)
+                    if flags.contains(CloseFlags::UNCOOPERATIVE_LOCAL)
+                        || flags.contains(CloseFlags::UNCOOPERATIVE_REMOTE)
+            );
+            if uncooperative {
+                ensure!(
+                    harness.chain.commitment_settled(close_tx),
+                    "ConsistencyOracle: uncooperative close {close_tx} for channel {channel_id} is not settled on chain"
+                );
+            }
+        }
+
+        // 3 & 4. Zero stranded waiting_onchain_settlement + payment-hash index + cache integrity
+        // across all online public nodes and all hosted tenant namespaces.
+        for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
+            if !harness.node_available(node) {
+                continue;
+            }
+            let store = harness.store(node)?;
+            let label = format!("node {name}");
+            audit_store_scope(&store, &label)?;
+        }
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                let store = harness.store(lsp_node)?;
+                for ns in store.hosted_tenant_namespaces() {
+                    let tenant_store = store.namespaced(ns.clone());
+                    let label = format!("tenant {ns:?}");
+                    audit_store_scope(&tenant_store, &label)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
+    let all_channels = store.get_all_channel_states();
+    let mut channel_ids: BTreeSet<Hash256> = BTreeSet::new();
+    let mut peers_seen: BTreeSet<fnn::fiber::Pubkey> = BTreeSet::new();
+    for state in &all_channels {
+        let channel_id = state.get_id();
+        channel_ids.insert(channel_id);
+        peers_seen.insert(state.get_remote_pubkey());
+        ensure!(
+            !state.is_waiting_onchain_settlement(),
+            "ConsistencyOracle: {label} channel {channel_id} has stranded waiting_onchain_settlement"
+        );
+        if let Some(matches) = simulation::cached_channel_matches_disk(store, &channel_id) {
+            ensure!(
+                matches,
+                "ConsistencyOracle: {label} channel {channel_id} cache diverges from disk"
+            );
+        }
+        if state.state == ChannelState::ChannelReady {
+            let peer_ids = store.get_channel_ids_by_pubkey(&state.get_remote_pubkey());
+            ensure!(
+                peer_ids.contains(&channel_id),
+                "ConsistencyOracle: {label} ChannelReady {channel_id} missing from peer-to-channel index"
+            );
+            if let Some(outpoint) = state.get_funding_transaction_outpoint() {
+                let indexed = simulation::indexed_funding_outpoints(store, &channel_id);
+                ensure!(
+                    indexed.contains(&outpoint),
+                    "ConsistencyOracle: {label} ChannelReady {channel_id} funding outpoint missing from outpoint index"
+                );
+            }
+        }
+    }
+    for peer in peers_seen {
+        for indexed_id in store.get_channel_ids_by_pubkey(&peer) {
+            ensure!(
+                channel_ids.contains(&indexed_id),
+                "ConsistencyOracle: {label} peer-to-channel index references missing channel {indexed_id}"
+            );
+        }
+    }
+    for session in store.get_all_payment_sessions() {
+        let eff = session.effective_status(store);
+        if session.status.is_final() {
+            ensure!(
+                eff == session.status,
+                "ConsistencyOracle: {label} payment {} final stored status {:?} diverges from effective_status {:?}",
+                session.payment_hash(),
+                session.status,
+                eff
+            );
+        }
+        if session.status == PaymentStatus::Failed {
+            ensure!(
+                session.payment_preimage().is_none(),
+                "ConsistencyOracle: {label} failed payment {} leaked preimage in persisted session",
+                session.payment_hash()
+            );
+        }
+        if session.status == PaymentStatus::Created {
+            let attempts = store.get_attempts(session.session_key());
+            ensure!(
+                attempts.is_empty() || !attempts.iter().all(|a| a.is_failed()),
+                "ConsistencyOracle: {label} zombie Created payment {} has {} attempt(s) all in Failed status",
+                session.payment_hash(),
+                attempts.len()
+            );
+        }
+    }
+    simulation::verify_payment_hash_index(store)
+        .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} payment-hash index: {err}"))?;
+    audit_payment_sessions_no_invalid_onion(store, label)?;
+    audit_no_orphan_hold_tlcs(store, &all_channels, label)?;
+    audit_invoice_settlement_integrity(store, &all_channels, label)?;
+    Ok(())
+}
+
+/// Assert two universal invoice-settlement invariants across every channel in `store`:
+/// 1. (CH-01) No fulfilled received TLC (`RemoveTlcFulfill`) for an invoice in `store` may have
+///    a mismatched `funding_udt_type_script`, mismatched `hash_algorithm`, or missing
+///    `AppliedFlags::ADD`.
+/// 2. (DIFF-01) No `Received` manual hold invoice (without a revealed preimage) may retain a
+///    `payment_hold_tlc` row on a non-closed channel whose `tlc.expiry` has already passed.
+pub(crate) fn audit_invoice_settlement_integrity(
+    store: &fnn::store::Store,
+    all_channels: &[fnn::fiber::channel::ChannelActorState],
+    label: &str,
+) -> Result<()> {
+    use fnn::invoice::PreimageStore;
+
+    let now = fnn::now_timestamp_as_millis_u64();
+    let channels: BTreeMap<Hash256, &fnn::fiber::channel::ChannelActorState> = all_channels
+        .iter()
+        .map(|state| (state.get_id(), state))
+        .collect();
+
+    for state in all_channels {
+        let channel_id = state.get_id();
+        for tlc in &state.core.tlc_state.received_tlcs.tlcs {
+            if !matches!(
+                tlc.removed_reason,
+                Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFulfill(_))
+            ) {
+                continue;
+            }
+            let Some(invoice) = store.get_invoice(&tlc.payment_hash) else {
+                continue;
+            };
+            let expected_hash_alg = invoice.hash_algorithm().copied().unwrap_or_default();
+            ensure!(
+                tlc.applied_flags
+                    .contains(fnn::fiber_types::AppliedFlags::ADD),
+                "ConsistencyOracle: {label} channel {channel_id} fulfilled TLC {} for invoice {} without AppliedFlags::ADD",
+                tlc.id(),
+                tlc.payment_hash
+            );
+            ensure!(
+                state.funding_udt_type_script.as_ref() == invoice.udt_type_script(),
+                "ConsistencyOracle: {label} channel {channel_id} fulfilled TLC {} for invoice {} with mismatched asset",
+                tlc.id(),
+                tlc.payment_hash
+            );
+            ensure!(
+                tlc.hash_algorithm == expected_hash_alg,
+                "ConsistencyOracle: {label} channel {channel_id} fulfilled TLC {} for invoice {} with mismatched hash_algorithm ({:?} != {:?})",
+                tlc.id(),
+                tlc.payment_hash,
+                tlc.hash_algorithm,
+                expected_hash_alg
+            );
+        }
+    }
+
+    for (payment_hash, hold_tlcs) in store.get_node_hold_tlcs() {
+        if store.get_invoice_status(&payment_hash) != Some(CkbInvoiceStatus::Received)
+            || store.get_preimage(&payment_hash).is_some()
+        {
+            continue;
+        }
+        for hold in hold_tlcs {
+            let Some(channel) = channels.get(&hold.channel_id) else {
+                continue;
+            };
+            if channel.is_closed() {
+                continue;
+            }
+            if let Some(tlc) = channel
+                .tlc_state
+                .get(&fnn::fiber_types::TLCId::Received(hold.tlc_id))
+            {
+                if tlc.removed_reason.is_none() {
+                    ensure!(
+                        tlc.expiry > now,
+                        "ConsistencyOracle: {label} Received hold invoice {payment_hash} retains expired non-closed hold TLC {} on channel {} (expiry={} <= now={now})",
+                        hold.tlc_id,
+                        hold.channel_id,
+                        tlc.expiry
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Assert that every persisted `payment_hold_tlc` row still corresponds to an active,
+/// unremoved received TLC in durable channel state.
+pub(crate) fn audit_no_orphan_hold_tlcs(
+    store: &fnn::store::Store,
+    all_channels: &[fnn::fiber::channel::ChannelActorState],
+    label: &str,
+) -> Result<()> {
+    let channels: BTreeMap<Hash256, &fnn::fiber::channel::ChannelActorState> = all_channels
+        .iter()
+        .map(|state| (state.get_id(), state))
+        .collect();
+    for (payment_hash, hold_tlcs) in store.get_node_hold_tlcs() {
+        for hold in hold_tlcs {
+            let Some(channel) = channels.get(&hold.channel_id) else {
+                bail!(
+                    "StorageIntegrityOracle: {label} orphan payment_hold_tlc for payment {payment_hash} referencing missing channel {}",
+                    hold.channel_id
+                );
+            };
+            let tlc = channel
+                .tlc_state
+                .get(&fnn::fiber_types::TLCId::Received(hold.tlc_id));
+            let stale = match tlc {
+                None => true,
+                Some(info) => {
+                    info.removed_reason.is_some()
+                        && info
+                            .applied_flags
+                            .contains(fnn::fiber_types::AppliedFlags::REMOVE)
+                }
+            };
+            ensure!(
+                !stale,
+                "StorageIntegrityOracle: {label} orphan payment_hold_tlc for payment {payment_hash} on channel {} tlc_id={} (tlc_present={}, removed_reason={:?})",
+                hold.channel_id,
+                hold.tlc_id,
+                tlc.is_some(),
+                tlc.and_then(|t| t.removed_reason.as_ref()),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Global observer oracle asserting that `NetworkServiceEvent::ChannelClosed` is published at most
+/// once per `(channel_id, tx_hash)` on each node.
+pub(crate) struct ChannelCloseNotificationOracle;
+
+impl ChannelCloseNotificationOracle {
+    pub(crate) fn audit(harness: &Harness) -> Result<()> {
+        let slots = harness.nodes.borrow();
+        for (node, slot) in slots.iter().enumerate().take(harness.peers.len()) {
+            let mut seen: BTreeMap<(Hash256, Hash256), usize> = BTreeMap::new();
+            for &(channel_id, tx_hash) in &slot.closed_events {
+                let count = seen.entry((channel_id, tx_hash)).or_insert(0);
+                *count += 1;
+                ensure!(
+                    *count <= 1,
+                    "ChannelCloseNotificationOracle: node {} published duplicate NetworkServiceEvent::ChannelClosed for channel {channel_id} tx {tx_hash} (count={count})",
+                    NAMES[node],
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Global oracle verifying channel opening record durability & watchtower cleanup invariants:
+/// 1. A channel in `Closed(ABANDONED | FUNDING_ABORTED)` must not leave its opening record stuck
+///    in `WaitingForPeer`.
+/// 2. An expired inbound manual-accept opening record (`is_acceptor && WaitingForPeer`) must not
+///    linger in durable storage past its funding/accept deadline.
+/// 3. A failed/aborted/abandoned channel whose actor state was deleted must not leave a leaked
+///    watch entry consuming watchtower quota.
+pub(crate) struct OpeningRecordOracle;
+
+impl OpeningRecordOracle {
+    pub(crate) fn audit(harness: &Harness) -> Result<()> {
+        use fnn::fiber::channel::{ChannelActorStateStore, ChannelOpenRecordStore};
+        use fnn::fiber_types::{ChannelOpeningStatus, ChannelState, CloseFlags};
+        use fnn::watchtower::WatchtowerStore;
+
+        let now_ms = fnn::now_timestamp_as_millis_u64();
+        let expiry_ms = fnn::fiber::config::DEFAULT_FUNDING_TIMEOUT_SECONDS * 1_000;
+        let slots = harness.nodes.borrow();
+        for (node, slot) in slots.iter().enumerate().take(harness.peers.len()) {
+            if slot.storage_failed || harness.disks[node].fatal_hit().is_some() {
+                continue;
+            }
+            let Some(live) = slot.node.as_ref() else {
+                continue;
+            };
+            let wt_channels: BTreeSet<Hash256> = harness
+                .watchtowers
+                .as_ref()
+                .and_then(|towers| towers.get(node))
+                .and_then(|tower| tower.store.borrow().clone())
+                .map(|store| {
+                    store
+                        .get_watch_channels()
+                        .into_iter()
+                        .map(|item| item.channel_id)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            for record in live.store.get_channel_open_records() {
+                let actor_state = live.store.get_channel_actor_state(&record.channel_id);
+                if record.status == ChannelOpeningStatus::WaitingForPeer {
+                    if let Some(state) = actor_state.as_ref() {
+                        if let ChannelState::Closed(flags) = state.state {
+                            if flags.contains(CloseFlags::ABANDONED)
+                                || flags.contains(CloseFlags::FUNDING_ABORTED)
+                            {
+                                bail!(
+                                    "OpeningRecordOracle: node {} channel {} is Closed({flags:?}) yet opening record is stuck in WaitingForPeer",
+                                    NAMES[node],
+                                    record.channel_id
+                                );
+                            }
+                        }
+                    } else if record.is_acceptor
+                        && now_ms.saturating_sub(record.created_at) > expiry_ms
+                    {
+                        bail!(
+                            "OpeningRecordOracle: node {} expired inbound opening record {} lingered in WaitingForPeer (age={}ms > {}ms)",
+                            NAMES[node],
+                            record.channel_id,
+                            now_ms.saturating_sub(record.created_at),
+                            expiry_ms
+                        );
+                    }
+                }
+                if record.status == ChannelOpeningStatus::Failed
+                    && actor_state.is_none()
+                    && wt_channels.contains(&record.channel_id)
+                {
+                    bail!(
+                        "OpeningRecordOracle: node {} aborted/abandoned channel {} leaked watch in external watchtower store",
+                        NAMES[node],
+                        record.channel_id
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Global oracle verifying that surviving `payment_hold_tlc` rows preserve their original
+/// `hold_expire_at` across node crashes and restarts (instead of shrinking to a default timer).
+pub(crate) struct HoldDeadlinePreservationOracle;
+
+impl HoldDeadlinePreservationOracle {
+    pub(crate) fn audit(harness: &Harness) -> Result<()> {
+        use fnn::fiber::channel::ChannelActorStateStore;
+
+        let recorded = harness.recorded_hold_deadlines.borrow();
+        if recorded.is_empty() {
+            return Ok(());
+        }
+        let slots = harness.nodes.borrow();
+        for (node, slot) in slots.iter().enumerate().take(harness.peers.len()) {
+            if slot.storage_failed || harness.disks[node].fatal_hit().is_some() {
+                continue;
+            }
+            let Some(live) = slot.node.as_ref() else {
+                continue;
+            };
+            for (payment_hash, hold_tlcs) in live.store.get_node_hold_tlcs() {
+                for hold in hold_tlcs {
+                    let key = (node, payment_hash, hold.channel_id, hold.tlc_id);
+                    if let Some(&orig_deadline) = recorded.get(&key) {
+                        ensure!(
+                            hold.hold_expire_at == orig_deadline,
+                            "HoldDeadlinePreservationOracle: node {} hold TLC (payment={}, ch={}, tlc={}) deadline changed across restart: original={} current={}",
+                            NAMES[node],
+                            payment_hash,
+                            hold.channel_id,
+                            hold.tlc_id,
+                            orig_deadline,
+                            hold.hold_expire_at
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_sqlite_integrity(db_path: &std::path::Path, label: &str) -> Result<()> {
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| {
+                format!(
+                    "StorageIntegrityOracle: open {} ({})",
+                    label,
+                    db_path.display()
+                )
+            })?;
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .with_context(|| format!("StorageIntegrityOracle: PRAGMA integrity_check on {label}"))?;
+    ensure!(
+        integrity == "ok",
+        "StorageIntegrityOracle: PRAGMA integrity_check failed on {label}: {integrity}"
+    );
+    let mut fk_stmt = conn
+        .prepare("PRAGMA foreign_key_check")
+        .with_context(|| format!("StorageIntegrityOracle: PRAGMA foreign_key_check on {label}"))?;
+    let fk_rows = fk_stmt.query_map([], |_row| Ok(()))?.count();
+    ensure!(
+        fk_rows == 0,
+        "StorageIntegrityOracle: PRAGMA foreign_key_check found {fk_rows} violation(s) on {label}"
+    );
+    Ok(())
+}
+
+/// Universal storage-integrity oracle executed at the end of every DST run:
+/// checks SQLite `PRAGMA quick_check` / `foreign_key_check` on every node and external watchtower
+/// database, audits cache-vs-disk & secondary index parity across public/tenant/LSP namespaces,
+/// and verifies failed-payment preimage hygiene.
+pub(crate) struct StorageIntegrityOracle;
+
+impl StorageIntegrityOracle {
+    pub(crate) fn audit(harness: &Harness) -> Result<()> {
+        use fnn::lsp::TenantRegistryStore;
+
+        for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
+            let db_path = harness.storage_root.join(name).join("data.sqlite");
+            check_sqlite_integrity(&db_path, &format!("node {name}"))?;
+            if harness.node_available(node) {
+                let store = harness.store(node)?;
+                audit_store_scope(&store, &format!("node {name}"))?;
+            }
+        }
+        if let Some(towers) = &harness.watchtowers {
+            for tower in towers.iter().take(harness.peers.len()) {
+                let db_path = harness.storage_root.join(tower.name()).join("data.sqlite");
+                check_sqlite_integrity(&db_path, &format!("watchtower {}", tower.name()))?;
+            }
+        }
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                let store = harness.store(lsp_node)?;
+                for ns in store.hosted_tenant_namespaces() {
+                    let tenant_store = store.namespaced(ns.clone());
+                    audit_store_scope(&tenant_store, &format!("tenant {ns:?}"))?;
+                }
+                let lsp_meta = store.namespaced(NodeNamespace::lsp_metadata());
+                let tenants = lsp_meta.list_tenants().map_err(|err| {
+                    anyhow::anyhow!("StorageIntegrityOracle: list_tenants: {err}")
+                })?;
+                for tenant in &tenants {
+                    let fetched = lsp_meta.get_tenant(&tenant.tenant_id).map_err(|err| {
+                        anyhow::anyhow!("StorageIntegrityOracle: get_tenant: {err}")
+                    })?;
+                    ensure!(
+                        fetched.is_some(),
+                        "StorageIntegrityOracle: tenant {} listed but missing via get_tenant",
+                        tenant.tenant_id
+                    );
+                    let by_pubkey = lsp_meta
+                        .tenant_id_by_tenant_pubkey(&tenant.tenant_pubkey)
+                        .map_err(|err| {
+                            anyhow::anyhow!(
+                                "StorageIntegrityOracle: tenant_id_by_tenant_pubkey: {err}"
+                            )
+                        })?;
+                    ensure!(
+                        by_pubkey.as_ref() == Some(&tenant.tenant_id),
+                        "StorageIntegrityOracle: tenant pubkey index mismatch for {}: got {by_pubkey:?}",
+                        tenant.tenant_id
+                    );
+                    if let Some(root_pk) = tenant.root_signer_pubkey.as_ref() {
+                        let by_root =
+                            lsp_meta
+                                .tenant_id_by_root_signer_pubkey(root_pk)
+                                .map_err(|err| {
+                                    anyhow::anyhow!(
+                                    "StorageIntegrityOracle: tenant_id_by_root_signer_pubkey: {err}"
+                                )
+                                })?;
+                        ensure!(
+                            by_root.as_ref() == Some(&tenant.tenant_id),
+                            "StorageIntegrityOracle: root signer index mismatch for {}: got {by_root:?}",
+                            tenant.tenant_id
+                        );
+                    }
+                }
+                let pending = lsp_meta
+                    .list_pending_lsp_payment_deliveries()
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "StorageIntegrityOracle: list_pending_lsp_payment_deliveries: {err}"
+                        )
+                    })?;
+                for delivery in pending {
+                    let by_hash = lsp_meta
+                        .list_lsp_payment_deliveries_by_payment_hash(&delivery.payment_hash)
+                        .map_err(|err| {
+                            anyhow::anyhow!(
+                                "StorageIntegrityOracle: list_lsp_payment_deliveries_by_payment_hash: {err}"
+                            )
+                        })?;
+                    ensure!(
+                        by_hash.iter().any(|d| {
+                            d.payment_hash == delivery.payment_hash
+                                && d.tenant_id == delivery.tenant_id
+                                && d.private_channel_id == delivery.private_channel_id
+                        }),
+                        "StorageIntegrityOracle: pending delivery {} for tenant {} missing from payment_hash index",
+                        delivery.payment_hash,
+                        delivery.tenant_id
+                    );
+                }
+                // Every current LSP tenant channel must retain its SDK signer binding. The
+                // converse is intentionally false: SDK bindings are a durable signer/key
+                // directory and can outlive an unfunded opening that the LSP timed out and
+                // removed from its current channel inventory.
+                for (idx, wallet) in harness.wallets.borrow().iter().enumerate() {
+                    if !wallet.online {
+                        continue;
+                    }
+                    let Some(tenant_id) = wallet.tenant_id.as_ref() else {
+                        continue;
+                    };
+                    let tenant_store =
+                        store.namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str()));
+                    for channel in tenant_store.get_all_channel_states() {
+                        ensure!(
+                            wallet.bound_channels.contains(&channel.id),
+                            "StorageIntegrityOracle: LSP tenant channel {} missing from SDK-{idx} signer bindings ({tenant_id})",
+                            channel.id
+                        );
+                    }
+                }
+            }
+        }
+        let held_funding = simulation::held_funding_cells_count();
+        ensure!(
+            held_funding == 0,
+            "StorageIntegrityOracle: {held_funding} funding cell(s) remained leaked in held_cells at quiescence"
+        );
+        Ok(())
+    }
+}
+
+/// Hosted LSP channel conservation & TLC fulfillment symmetry oracle.
+/// Audits drained `simulation::take_tlc_settlements()` (zero duplicate fulfillments, mandatory
+/// 1-to-1 offered/received pairing on live channels, matching amounts & payment hashes) and
+/// verifies LSP <-> hosted tenant state, balance, `next_tlc_id`, TLC drain, and commitment-number
+/// mirror symmetry.
+pub(crate) struct HostedChannelConservationOracle;
+
+impl HostedChannelConservationOracle {
+    pub(crate) fn audit(
+        harness: &Harness,
+        settlements: &[simulation::TlcSettlement],
+        coverage: &CoverageTracker,
+    ) -> Result<()> {
+        let mut offered: BTreeMap<(Hash256, fnn::fiber::types::Pubkey, u64), (Hash256, u128)> =
+            BTreeMap::new();
+        let mut received: BTreeMap<(Hash256, fnn::fiber::types::Pubkey, u64), (Hash256, u128)> =
+            BTreeMap::new();
+        for s in settlements {
+            let key = (s.channel, s.node, s.id);
+            let inserted = if s.offered {
+                offered.insert(key, (s.payment, s.amount)).is_none()
+            } else {
+                received.insert(key, (s.payment, s.amount)).is_none()
+            };
+            if !inserted {
+                coverage.record_never_violation("never:double_settlement");
+                bail!(
+                    "HostedChannelConservationOracle: duplicate TLC fulfillment on channel={} node={:?} offered={} tlc_id={} payment={}",
+                    s.channel,
+                    s.node,
+                    s.offered,
+                    s.id,
+                    s.payment
+                );
+            }
+        }
+
+        // Collect channels currently ChannelReady on both endpoints (where every off-chain
+        // fulfillment MUST have an exact 1-to-1 offered <-> received mirror).
+        let mut live_channels: BTreeSet<Hash256> = BTreeSet::new();
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                let lsp_store = harness.store(lsp_node)?;
+                for ns in lsp_store.hosted_tenant_namespaces() {
+                    let tenant_store = lsp_store.namespaced(ns.clone());
+                    for tenant_ch in tenant_store.get_all_channel_states() {
+                        let channel_id = tenant_ch.get_id();
+                        let lsp_ch = lsp_store.get_channel_actor_state(&channel_id);
+                        if tenant_ch.state == ChannelState::ChannelReady
+                            && lsp_ch
+                                .as_ref()
+                                .is_some_and(|c| c.state == ChannelState::ChannelReady)
+                        {
+                            live_channels.insert(channel_id);
+                        }
+                    }
+                }
+            }
+        }
+        for (&(channel, offerer, id), &(payment, amount)) in &offered {
+            let mut matched = 0usize;
+            for (&(r_channel, receiver, r_id), &(r_payment, r_amount)) in &received {
+                if r_channel == channel && r_id == id && receiver != offerer {
+                    matched += 1;
+                    if r_payment != payment || r_amount != amount {
+                        coverage.record_never_violation("never:balance_conservation_violation");
+                        bail!(
+                            "HostedChannelConservationOracle: offered/received mismatch on channel={channel} tlc_id={id}: ({payment},{amount}) vs ({r_payment},{r_amount})"
+                        );
+                    }
+                }
+            }
+            if matched > 1 || (live_channels.contains(&channel) && matched != 1) {
+                coverage.record_never_violation("never:balance_conservation_violation");
+                bail!(
+                    "HostedChannelConservationOracle: offered TLC unmatched/duplicated (matched={matched}) on channel={channel} offerer={offerer:?} tlc_id={id} live={}",
+                    live_channels.contains(&channel)
+                );
+            }
+        }
+        for (&(channel, receiver, id), &(payment, amount)) in &received {
+            if !live_channels.contains(&channel) {
+                continue;
+            }
+            let matched = offered
+                .iter()
+                .filter(|(&(o_ch, offerer, o_id), &(o_pay, o_amt))| {
+                    o_ch == channel
+                        && o_id == id
+                        && offerer != receiver
+                        && o_pay == payment
+                        && o_amt == amount
+                })
+                .count();
+            if matched != 1 {
+                coverage.record_never_violation("never:balance_conservation_violation");
+                bail!(
+                    "HostedChannelConservationOracle: received TLC unmatched/duplicated (matched={matched}) on live channel={channel} receiver={receiver:?} tlc_id={id}"
+                );
+            }
+        }
+
+        let Some(lsp_node) = harness.lsp_node else {
+            return Ok(());
+        };
+        if !harness.node_available(lsp_node) {
+            return Ok(());
+        }
+        let lsp_store = harness.store(lsp_node)?;
+        for ns in lsp_store.hosted_tenant_namespaces() {
+            let tenant_store = lsp_store.namespaced(ns.clone());
+            for tenant_ch in tenant_store.get_all_channel_states() {
+                let channel_id = tenant_ch.get_id();
+                let Some(lsp_ch) = lsp_store.get_channel_actor_state(&channel_id) else {
+                    if tenant_ch.state == ChannelState::ChannelReady {
+                        coverage.record_never_violation("never:balance_conservation_violation");
+                        bail!(
+                            "HostedChannelConservationOracle: hosted ChannelReady channel {channel_id} in {ns:?} missing on LSP node"
+                        );
+                    }
+                    continue;
+                };
+                if (tenant_ch.state == ChannelState::ChannelReady)
+                    != (lsp_ch.state == ChannelState::ChannelReady)
+                {
+                    coverage.record_never_violation("never:balance_conservation_violation");
+                    bail!(
+                        "HostedChannelConservationOracle: split-brain channel state on {channel_id} ({ns:?}): lsp={:?} vs tenant={:?}",
+                        lsp_ch.state,
+                        tenant_ch.state
+                    );
+                }
+                if tenant_ch.state != ChannelState::ChannelReady {
+                    continue;
+                }
+                if lsp_ch.get_local_balance() != tenant_ch.get_remote_balance()
+                    || lsp_ch.get_remote_balance() != tenant_ch.get_local_balance()
+                {
+                    coverage.record_never_violation("never:balance_conservation_violation");
+                    bail!(
+                        "HostedChannelConservationOracle: balance asymmetry on hosted channel {channel_id} ({ns:?}): lsp=[{},{}] tenant=[{},{}]",
+                        lsp_ch.get_local_balance(),
+                        lsp_ch.get_remote_balance(),
+                        tenant_ch.get_local_balance(),
+                        tenant_ch.get_remote_balance(),
+                    );
+                }
+                let lsp_cn = lsp_ch.get_current_commitment_numbers();
+                let tenant_cn = tenant_ch.get_current_commitment_numbers();
+                if lsp_cn.local != tenant_cn.remote || lsp_cn.remote != tenant_cn.local {
+                    coverage.record_never_violation("never:balance_conservation_violation");
+                    bail!(
+                        "HostedChannelConservationOracle: commitment number asymmetry on hosted channel {channel_id} ({ns:?}): lsp={lsp_cn:?} tenant={tenant_cn:?}",
+                    );
+                }
+                if lsp_ch.tlc_state.offered_tlcs.next_tlc_id
+                    != tenant_ch.tlc_state.received_tlcs.next_tlc_id
+                    || lsp_ch.tlc_state.received_tlcs.next_tlc_id
+                        != tenant_ch.tlc_state.offered_tlcs.next_tlc_id
+                {
+                    coverage.record_never_violation("never:balance_conservation_violation");
+                    bail!(
+                        "HostedChannelConservationOracle: next_tlc_id asymmetry on hosted channel {channel_id} ({ns:?}): lsp=({},{}) tenant=({},{})",
+                        lsp_ch.tlc_state.offered_tlcs.next_tlc_id,
+                        lsp_ch.tlc_state.received_tlcs.next_tlc_id,
+                        tenant_ch.tlc_state.offered_tlcs.next_tlc_id,
+                        tenant_ch.tlc_state.received_tlcs.next_tlc_id,
+                    );
+                }
+                ensure!(
+                    !lsp_ch.any_tlc_pending() && !tenant_ch.any_tlc_pending(),
+                    "HostedChannelConservationOracle: hosted channel {channel_id} ({ns:?}) still has pending TLCs after drain"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Global Sphinx error-decoding oracle asserting that honest nodes never decode
+/// `TlcErrorCode::InvalidOnionError` on any payment session or attempt.
+pub(crate) struct OnionErrorOracle;
+
+impl OnionErrorOracle {
+    pub(crate) fn audit(harness: &Harness) -> Result<()> {
+        for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
+            if !harness.node_available(node) {
+                continue;
+            }
+            let store = harness.store(node)?;
+            let label = format!("node {name}");
+            audit_payment_sessions_no_invalid_onion(&store, &label)?;
+        }
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                let store = harness.store(lsp_node)?;
+                for ns in store.hosted_tenant_namespaces() {
+                    let tenant_store = store.namespaced(ns.clone());
+                    let label = format!("tenant {ns:?}");
+                    audit_payment_sessions_no_invalid_onion(&tenant_store, &label)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn audit_payment_sessions_no_invalid_onion(
+    store: &fnn::store::Store,
+    label: &str,
+) -> Result<()> {
+    for session in store.get_all_payment_sessions() {
+        let payment_hash = session.payment_hash();
+        ensure!(
+            session.last_error_code != Some(TlcErrorCode::InvalidOnionError)
+                && !session
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|err| err.contains("InvalidOnionError")),
+            "OnionErrorOracle: {label} payment {payment_hash} decoded InvalidOnionError (code={:?}, last_error={:?})",
+            session.last_error_code,
+            session.last_error
+        );
+        for attempt in session.attempts() {
+            ensure!(
+                !attempt
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|err| err.contains("InvalidOnionError")),
+                "OnionErrorOracle: {label} payment {payment_hash} attempt {} decoded InvalidOnionError (last_error={:?})",
+                attempt.id,
+                attempt.last_error
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Global watchtower watch-set oracle asserting that every online node's ready (active) channels
+/// remain present in its enabled watchtower's durable store.
+///
+/// Catches bugs where unrelated lifecycle events (such as pruning an expired pending offer whose
+/// `temporary_channel_id` collides with an active channel) accidentally call
+/// `remove_watch_channel` on a live funded channel.
+pub(crate) struct WatchtowerWatchSetOracle;
+
+impl WatchtowerWatchSetOracle {
+    pub(crate) fn audit(harness: &Harness) -> Result<()> {
+        let Some(towers) = &harness.watchtowers else {
+            return Ok(());
+        };
+        for (node, tower) in towers.iter().enumerate().take(harness.peers.len()) {
+            if !harness.node_available(node) || !*tower.enabled.borrow() {
+                continue;
+            }
+            let Some(tower_store) = tower.store.borrow().clone() else {
+                continue;
+            };
+            let all_watched = tower_store.get_watch_channels_with_nodes();
+            let watched_map: BTreeMap<Hash256, &fnn::watchtower::ChannelData> = all_watched
+                .iter()
+                .filter(|(owner, _)| *owner == NodeId::local())
+                .map(|(_, data)| (data.channel_id, data))
+                .collect();
+            let node_store = harness.store(node)?;
+            for state in node_store.get_all_channel_states() {
+                let channel_id = state.get_id();
+                if state.state == ChannelState::ChannelReady {
+                    let Some(watch_data) = watched_map.get(&channel_id) else {
+                        bail!(
+                            "WatchtowerWatchSetOracle: node {} active ChannelReady channel {channel_id} is missing from {} watchtower store",
+                            NAMES[node],
+                            tower.name(),
+                        );
+                    };
+                    audit_watchtower_channel_parity(
+                        &format!("node {}", NAMES[node]),
+                        &state,
+                        watch_data,
+                    )?;
+                } else if matches!(
+                    state.state,
+                    ChannelState::Closed(flags) if flags.contains(CloseFlags::FUNDING_ABORTED)
+                ) {
+                    ensure!(
+                        !watched_map.contains_key(&channel_id),
+                        "WatchtowerWatchSetOracle: node {} aborted channel {channel_id} left orphan watchtower row in {}",
+                        NAMES[node],
+                        tower.name(),
+                    );
+                }
+            }
+            if harness.lsp_node == Some(node) {
+                use fnn::lsp::TenantRegistryStore;
+                let lsp_meta = node_store.namespaced(NodeNamespace::lsp_metadata());
+                let hosted_watched_rows = node_store.get_watch_channels_with_nodes();
+                if let Ok(tenants) = lsp_meta.list_tenants() {
+                    for tenant in tenants {
+                        let tenant_node_id =
+                            fnn::lsp::tenant_watchtower_node_id(&tenant.tenant_pubkey);
+                        let tenant_watched: BTreeMap<Hash256, &fnn::watchtower::ChannelData> =
+                            hosted_watched_rows
+                                .iter()
+                                .filter(|(owner, _)| *owner == tenant_node_id)
+                                .map(|(_, data)| (data.channel_id, data))
+                                .collect();
+                        let tenant_store = node_store
+                            .namespaced(NodeNamespace::hosted_tenant(tenant.tenant_id.as_str()));
+                        for state in tenant_store.get_all_channel_states() {
+                            let channel_id = state.get_id();
+                            if state.state == ChannelState::ChannelReady {
+                                let Some(watch_data) = tenant_watched.get(&channel_id) else {
+                                    bail!(
+                                        "WatchtowerWatchSetOracle: hosted tenant {} active ChannelReady channel {channel_id} is missing from LSP watchtower store under {tenant_node_id:?}",
+                                        tenant.tenant_id,
+                                    );
+                                };
+                                audit_watchtower_channel_parity(
+                                    &format!("hosted tenant {}", tenant.tenant_id),
+                                    &state,
+                                    watch_data,
+                                )?;
+                            } else if matches!(
+                                state.state,
+                                ChannelState::Closed(flags)
+                                    if flags.contains(CloseFlags::FUNDING_ABORTED)
+                            ) {
+                                ensure!(
+                                    !tenant_watched.contains_key(&channel_id),
+                                    "WatchtowerWatchSetOracle: hosted tenant {} aborted channel {channel_id} left orphan watchtower row",
+                                    tenant.tenant_id,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_hosted_tenant_peer(store: &fnn::store::Store, peer: &fnn::fiber::Pubkey) -> bool {
+    use fnn::lsp::TenantRegistryStore;
+    let lsp_meta = store.namespaced(NodeNamespace::lsp_metadata());
+    lsp_meta
+        .tenant_id_by_tenant_pubkey(peer)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn audit_watchtower_channel_parity(
+    scope: &str,
+    state: &ChannelActorState,
+    watch_data: &fnn::watchtower::ChannelData,
+) -> Result<()> {
+    let channel_id = state.get_id();
+    let cn = state.get_current_commitment_numbers();
+    // Fiber V2 `CommitmentNumbers::local` tracks the next commitment number we build for remote
+    // (`INITIAL_COMMITMENT_NUMBER + 2 == 2` on a newly opened channel with zero revocations).
+    // Each received `RevokeAndAckV2` revokes `ack.commitment_number - 1 == cn.local - 2`.
+    if cn.local > 2 {
+        let expected_rev = cn.local - 2;
+        let rev_num = watch_data
+            .revocation_data
+            .as_ref()
+            .map(|r| r.commitment_number);
+        ensure!(
+            rev_num == Some(expected_rev),
+            "WatchtowerWatchSetOracle: {scope} channel {channel_id} revocation commitment_number {rev_num:?} != expected {expected_rev} (live cn.local={})",
+            cn.local
+        );
+    }
+    if !state.any_tlc_pending() && !state.tlc_state.waiting_ack {
+        let pend = &watch_data.pending_remote_settlement_data;
+        let settled_total = pend
+            .local_amount
+            .saturating_add(pend.remote_amount)
+            .saturating_add(pend.tlcs.iter().map(|t| t.payment_amount).sum::<u128>());
+        let expected_total = if state.funding_udt_type_script.is_none() {
+            state
+                .get_local_balance()
+                .saturating_add(state.get_remote_balance())
+                .saturating_add(u128::from(state.local_reserved_ckb_amount))
+                .saturating_add(u128::from(state.remote_reserved_ckb_amount))
+        } else {
+            state
+                .get_local_balance()
+                .saturating_add(state.get_remote_balance())
+        };
+        ensure!(
+            settled_total == expected_total,
+            "WatchtowerWatchSetOracle: {scope} channel {channel_id} pending_remote_settlement total {settled_total} != live channel total {expected_total}"
+        );
+    }
+    Ok(())
+}
+
+/// Universal preimage-preservation oracle (WT-02): for every closed channel's on-chain TLC
+/// settlement record, verify that:
+/// 1. Any recorded `Some(preimage)` hashes to `tlc.payment_hash` under `tlc.hash_algorithm`.
+/// 2. If the confirmed settlement transaction's witness contains a valid preimage unlock for that
+///    TLC, `OnChainTlcSettlement.preimage` MUST be `Some(preimage)` (never dropped or overwritten
+///    with `None` by a combined terminal settlement).
+fn audit_watchtower_preimage_preservation(
+    harness: &Harness,
+    store: &Store,
+    scope: &str,
+) -> Result<()> {
+    for state in store.get_all_channel_states() {
+        if !state.is_closed() {
+            continue;
+        }
+        let channel_id = state.get_id();
+        for tlc in state.tlc_state.all_tlcs() {
+            let Some(receipt) = WatchtowerStore::get_onchain_tlc_settlement(
+                store,
+                &NodeId::local(),
+                &channel_id,
+                tlc.tlc_id,
+                &tlc.payment_hash,
+            ) else {
+                continue;
+            };
+            if let Some(preimage) = receipt.preimage {
+                let derived: Hash256 = receipt.hash_algorithm.hash(preimage).into();
+                ensure!(
+                    derived == tlc.payment_hash,
+                    "WatchtowerPreimagePreservationOracle: {scope} channel {channel_id} tlc {:?} recorded invalid preimage (derived {derived} != {})",
+                    tlc.tlc_id,
+                    tlc.payment_hash
+                );
+            } else if let Some(watch_preimage) =
+                store.get_watch_preimage(&NodeId::local(), &tlc.payment_hash)
+            {
+                // If the on-chain settlement tx itself revealed `watch_preimage` in its witness,
+                // recording `preimage: None` indicates a dropped/overwritten preimage proof!
+                if let Some(tx) = harness.chain.confirmed_transaction(receipt.tx_hash) {
+                    if let Some(w0) = tx.witnesses().get(0) {
+                        let raw = w0.raw_data();
+                        let needle: &[u8] = watch_preimage.as_ref();
+                        let witness_has_preimage = raw.windows(needle.len()).any(|w| w == needle);
+                        ensure!(
+                            !witness_has_preimage,
+                            "WatchtowerPreimagePreservationOracle: {scope} channel {channel_id} tlc {:?} settlement tx {} contains preimage in witness but receipt recorded preimage=None",
+                            tlc.tlc_id,
+                            receipt.tx_hash
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Hosted LSP tenant lifecycle oracle verifying that finalized force-closed channels do not pin
+/// a hosted tenant in an active/non-evictable state.
+#[allow(dead_code)]
+pub(crate) struct HostedTenantIdleOracle;
+
+#[allow(dead_code)]
+impl HostedTenantIdleOracle {
+    pub(crate) fn assert_tenant_evicted(harness: &mut Harness, tenant_id: &TenantId) -> Result<()> {
+        let lsp_node = harness
+            .lsp_node
+            .context("HostedTenantIdleOracle requires a configured LSP node")?;
+        let store = harness.store(lsp_node)?;
+        let tenant_store = store.namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str()));
+        for state in tenant_store.get_all_channel_states() {
+            ensure!(
+                state.is_closed() && !state.is_waiting_onchain_settlement(),
+                "HostedTenantIdleOracle: tenant {tenant_id} still has non-final channel {} ({:?})",
+                state.get_id(),
+                state.state
+            );
+        }
+        let active = harness.sample_resources_exact()?.lsp_active_tenants;
+        ensure!(
+            active == 0,
+            "HostedTenantIdleOracle: tenant {tenant_id} remained pinned in active LSP runtimes (active_tenants={active}) after all channels finalized"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fiber_store::StorageBackend;
+
+    use super::{digest_sqlite_kv_readonly, with_error_oracle, CoverageTracker};
+
+    #[test]
+    fn error_oracle_catches_secret_in_structured_tracing_field() {
+        let secret_hex = "a".repeat(64);
+        let result = with_error_oracle(|oracle| {
+            oracle.register_secrets(&[("test_secret".to_owned(), secret_hex.clone())]);
+            tracing::info!(secret = %secret_hex, "structured field before message");
+            let coverage = CoverageTracker::default();
+            oracle.check(false, &coverage)
+        });
+        assert!(
+            result
+                .expect_err("ErrorOracle must catch secret in structured field before message")
+                .to_string()
+                .contains("SecretHygieneOracle caught secret leak"),
+            "unexpected error"
+        );
+    }
+
+    #[test]
+    fn digest_sqlite_kv_readonly_hashes_real_kv_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = fiber_store::Store::open_db(dir.path()).unwrap();
+        store.put(b"k1", b"v1");
+        store.put(b"k2", b"v2");
+        drop(store);
+        let digest = digest_sqlite_kv_readonly(&dir.path().join("data.sqlite"));
+        assert!(
+            digest.is_some(),
+            "digest_sqlite_kv_readonly must hash real kv_store table"
+        );
+    }
+}

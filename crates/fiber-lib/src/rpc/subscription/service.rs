@@ -68,6 +68,10 @@ impl SubscriptionService {
         topic: SubscriptionTopic,
         options: SubscriptionOptions,
     ) -> Result<EventStream> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if crate::simulation::is_running() {
+            return self.subscribe(source, topic, options);
+        }
         tokio::task::spawn_blocking(move || self.subscribe(source, topic, options)).await?
     }
 
@@ -116,10 +120,15 @@ impl SubscriptionService {
         // Business persistence and publication use the same scope lock. This read is
         // the only database access retained by a subscription.
         let initial = changes.snapshot(|| source.current(topic, &options))?;
-        let pending = initial
-            .values()
-            .filter(|event| is_pending(event))
-            .cloned()
+        let mut pending_entries: Vec<(Hash256, SubscriptionEvent)> = initial
+            .iter()
+            .filter(|(_, event)| is_pending(event))
+            .map(|(id, event)| (*id, event.clone()))
+            .collect();
+        pending_entries.sort_by_key(|(id, _)| *id);
+        let pending: VecDeque<SubscriptionEvent> = pending_entries
+            .into_iter()
+            .map(|(_, event)| event)
             .collect();
         let state = State {
             filters: options

@@ -18,10 +18,12 @@ use fiber_types::schema::{
 use fiber_types::{ChannelOpeningStatus, ChannelState, Hash256};
 
 use crate::fiber::channel::{ChannelActorState, ChannelOpenRecordStore};
+use crate::fiber::types::HoldTlc;
 
 use super::store_impl::{
     channel_immutable_key, channel_mutable_key, deserialize_channel_state_parts, deserialize_from,
-    serialize_to_vec, stage_channel_actor_state, stage_move_channel_open_records, Store,
+    serialize_to_vec, stage_channel_actor_state, stage_move_channel_open_records, KeyValue, Store,
+    StoreKeyValue,
 };
 use super::NodeNamespace;
 
@@ -135,11 +137,23 @@ impl<'a> ChannelStates<'a> {
     }
 
     /// Write the channel records without touching the cache.
-    fn write(&self, state: ChannelActorState, write_immutable: bool) {
+    fn write(
+        &self,
+        state: ChannelActorState,
+        write_immutable: bool,
+        hold_tlcs: &[(Hash256, HoldTlc)],
+    ) {
         let _index_guard = CHANNEL_INDEX_LOCKS.lock(&state.id);
         let mut batch = self.store.batch();
         self.stage_payment_hash_index(&mut batch, &state.id, &state.pending_payment_hashes());
         stage_channel_actor_state(self.store, &mut batch, state, write_immutable);
+        for (payment_hash, hold_tlc) in hold_tlcs {
+            let kv = KeyValue::HoldTlc(
+                (*payment_hash, hold_tlc.channel_id, hold_tlc.tlc_id),
+                hold_tlc.hold_expire_at,
+            );
+            batch.put(kv.key(), kv.value());
+        }
         batch.commit();
     }
 
@@ -186,21 +200,35 @@ impl<'a> ChannelStates<'a> {
     /// with one already there: a channel whose first write is already established (a fixture, or a
     /// caller that lost the opening write) would leave a record that cannot be read back.
     pub(super) fn insert(&self, state: ChannelActorState) {
-        self.insert_with(state, false)
+        self.insert_with(state, false, &[])
+    }
+
+    /// Persist a channel state together with newly indexed hold TLC rows in one atomic batch.
+    pub(super) fn insert_with_hold_tlcs(
+        &self,
+        state: ChannelActorState,
+        hold_tlcs: &[(Hash256, HoldTlc)],
+    ) {
+        self.insert_with(state, false, hold_tlcs)
     }
 
     /// Test-only write that always refreshes the fixed record, in the same batch as the mutable
     /// one, so a fixture may inject a fixed field of an established channel.
     #[cfg(any(test, feature = "sample", feature = "bench"))]
     pub(super) fn insert_for_test(&self, state: ChannelActorState) {
-        self.insert_with(state, true)
+        self.insert_with(state, true, &[])
     }
 
-    fn insert_with(&self, mut state: ChannelActorState, force_immutable: bool) {
+    fn insert_with(
+        &self,
+        mut state: ChannelActorState,
+        force_immutable: bool,
+        hold_tlcs: &[(Hash256, HoldTlc)],
+    ) {
         state.clear_local_signer_material();
         let write_immutable = force_immutable || !state.state.is_established();
         let Some(cache) = self.cache else {
-            return self.write(state, write_immutable);
+            return self.write(state, write_immutable, hold_tlcs);
         };
         // Only a ready channel is cached: its id is final (a channel id changes once, during the
         // opening handshake) and its record is what the message path reads back.
@@ -218,13 +246,13 @@ impl<'a> ChannelStates<'a> {
                 let cached = cache
                     .has_room(&slot)
                     .then(|| channel_cache_snapshot(&state));
-                self.write(state, write_immutable);
+                self.write(state, write_immutable, hold_tlcs);
                 if let Some(cached) = cached {
                     cache.install(&mut slot, cached);
                 }
             } else {
                 cache.unpublish(&mut slot);
-                self.write(state, write_immutable);
+                self.write(state, write_immutable, hold_tlcs);
             }
         }
         cache.discard_if_empty(&key);
@@ -344,6 +372,15 @@ impl<'a> ChannelStates<'a> {
             self.remove(id, existing.as_deref());
         }
         cache.discard_if_empty(&key);
+    }
+
+    /// The cached snapshot only, without falling back to the record.
+    #[cfg(all(feature = "simulation", not(test), not(target_arch = "wasm32")))]
+    pub(super) fn cache_peek(&self, id: &Hash256) -> Option<ChannelActorState> {
+        let key = self.cache_key(id);
+        self.cache
+            .and_then(|cache| cache.peek(&key))
+            .map(|hit| (*hit).clone())
     }
 }
 

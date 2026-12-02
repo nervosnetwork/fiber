@@ -884,10 +884,7 @@ impl CkbInvoice {
                 .timestamp
                 .checked_add(expiry.as_millis())
                 .is_some_and(|expiry_time| {
-                    let now = crate::crate_time::UNIX_EPOCH
-                        .elapsed()
-                        .expect("Duration since unix epoch")
-                        .as_millis();
+                    let now = u128::from(crate::now_timestamp_as_millis_u64());
                     expiry_time < now
                 })
         })
@@ -895,10 +892,7 @@ impl CkbInvoice {
 
     /// Returns whether the TLC expiry is too soon for the given invoice.
     pub fn is_tlc_expire_too_soon(&self, tlc_expiry: u64) -> bool {
-        let now = crate::crate_time::UNIX_EPOCH
-            .elapsed()
-            .expect("Duration since unix epoch")
-            .as_millis();
+        let now = u128::from(crate::now_timestamp_as_millis_u64());
         let required_expiry = now + u128::from(self.final_tlc_minimum_expiry_delta_or_default());
         (tlc_expiry as u128) < required_expiry
     }
@@ -960,13 +954,18 @@ impl CkbInvoice {
         }
         let (currency, amount) = parse_hrp(&hrp)?;
         let is_signed = data[0].to_u8() == 1;
+        if is_signed && data.len() <= SIGNATURE_U5_SIZE {
+            return Err(InvoiceError::TooShortDataPart);
+        }
         let data_end = if is_signed {
             data.len() - SIGNATURE_U5_SIZE
         } else {
             data.len()
         };
-        let data_part =
-            Vec::<u8>::from_base32(&data[1..data_end]).map_err(InvoiceError::Bech32Error)?;
+        let data_slice = data
+            .get(1..data_end)
+            .ok_or(InvoiceError::TooShortDataPart)?;
+        let data_part = Vec::<u8>::from_base32(data_slice).map_err(InvoiceError::Bech32Error)?;
         let data_part = ar_decompress_with_limit(&data_part, MAX_INVOICE_DATA_LENGTH)?;
         let invoice_data = gen_invoice::RawInvoiceData::from_slice(&data_part)
             .map_err(|err| InvoiceError::MoleculeError(VerificationError(err)))?;

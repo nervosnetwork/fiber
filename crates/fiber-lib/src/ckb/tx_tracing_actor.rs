@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+use std::sync::Arc;
 
 use bitmask_enum::bitmask;
 use ckb_sdk::RpcError;
@@ -9,6 +11,22 @@ use crate::ckb::config::new_ckb_rpc_async_client;
 use fiber_types::Hash256;
 
 use super::jsonrpc_types_convert::tx_status_from_json;
+
+/// In-process deterministic CKB RPC backend for `CkbTxTracingActor` during simulation.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[async_trait::async_trait]
+pub trait SimulatedCkbTracingBackend: Send + Sync {
+    async fn get_tip_block_number(&self) -> Result<u64, RpcError>;
+    async fn get_transaction(
+        &self,
+        hash: ckb_types::H256,
+    ) -> Result<Option<ckb_jsonrpc_types::TransactionWithStatusResponse>, RpcError>;
+    async fn get_live_cell(
+        &self,
+        out_point: ckb_jsonrpc_types::OutPoint,
+        with_data: bool,
+    ) -> Result<ckb_jsonrpc_types::CellWithStatus, RpcError>;
+}
 
 const SYNTHETIC_REJECT_REASON: &str = "Transaction rejected when submitting";
 const FUNDING_INPUT_SPENT_REJECT_REASON: &str =
@@ -69,11 +87,31 @@ impl CkbTxTracingResult {
     }
 }
 
-pub struct CkbTxTracingActor {}
+pub struct CkbTxTracingActor {
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulated_backend: Option<Arc<dyn SimulatedCkbTracingBackend>>,
+}
+
+impl Default for CkbTxTracingActor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl CkbTxTracingActor {
     pub fn new() -> Self {
-        Self {}
+        Self {
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulated_backend: None,
+        }
+    }
+
+    /// Construct a `CkbTxTracingActor` backed by a deterministic in-process simulation chain.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn new_with_simulated_backend(backend: Arc<dyn SimulatedCkbTracingBackend>) -> Self {
+        Self {
+            simulated_backend: Some(backend),
+        }
     }
 }
 
@@ -138,10 +176,11 @@ impl Default for CkbTxTracersForTheSameTx {
     }
 }
 
-#[derive(Debug)]
 pub struct CkbTxTracingState {
     rpc_url: String,
-    tracers: HashMap<Hash256, CkbTxTracersForTheSameTx>,
+    tracers: BTreeMap<Hash256, CkbTxTracersForTheSameTx>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulated_backend: Option<Arc<dyn SimulatedCkbTracingBackend>>,
 }
 
 #[derive(Debug)]
@@ -187,6 +226,8 @@ impl Actor for CkbTxTracingActor {
         Ok(Self::State {
             rpc_url: arguments.rpc_url,
             tracers: Default::default(),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulated_backend: self.simulated_backend.clone(),
         })
     }
     async fn handle(
@@ -213,6 +254,8 @@ struct TracingTask {
     actor: ActorRef<CkbTxTracingMessage>,
     rpc_url: String,
     targets: Vec<(Hash256, Vec<OutPoint>)>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulated_backend: Option<Arc<dyn SimulatedCkbTracingBackend>>,
 }
 
 impl CkbTxTracingState {
@@ -271,6 +314,8 @@ impl CkbTxTracingState {
                 actor: myself,
                 rpc_url: self.rpc_url.clone(),
                 targets,
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                simulated_backend: self.simulated_backend.clone(),
             };
             task.spawn();
         }
@@ -394,6 +439,45 @@ enum WatchedInputStatus {
     TracedTxStatusChanged(TxStatus),
 }
 
+enum TracingClient {
+    Rpc(ckb_sdk::CkbRpcAsyncClient),
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    Sim(Arc<dyn SimulatedCkbTracingBackend>),
+}
+
+impl TracingClient {
+    async fn get_tip_block_number(&self) -> Result<u64, RpcError> {
+        match self {
+            Self::Rpc(client) => Ok(client.get_tip_block_number().await?.into()),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            Self::Sim(backend) => backend.get_tip_block_number().await,
+        }
+    }
+
+    async fn get_transaction(
+        &self,
+        hash: ckb_types::H256,
+    ) -> Result<Option<ckb_jsonrpc_types::TransactionWithStatusResponse>, RpcError> {
+        match self {
+            Self::Rpc(client) => client.get_transaction(hash).await,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            Self::Sim(backend) => backend.get_transaction(hash).await,
+        }
+    }
+
+    async fn get_live_cell(
+        &self,
+        out_point: ckb_jsonrpc_types::OutPoint,
+        with_data: bool,
+    ) -> Result<ckb_jsonrpc_types::CellWithStatus, RpcError> {
+        match self {
+            Self::Rpc(client) => client.get_live_cell(out_point, with_data).await,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            Self::Sim(backend) => backend.get_live_cell(out_point, with_data).await,
+        }
+    }
+}
+
 impl TracingTask {
     fn spawn(self) {
         ractor::concurrency::spawn(async move { self.run().await });
@@ -406,8 +490,14 @@ impl TracingTask {
     }
 
     async fn run_inner(self) -> Result<(), Box<dyn std::error::Error>> {
-        let ckb_client = new_ckb_rpc_async_client(&self.rpc_url);
-        let tip_block_number: u64 = ckb_client.get_tip_block_number().await?.into();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let ckb_client = match self.simulated_backend {
+            Some(backend) => TracingClient::Sim(backend),
+            None => TracingClient::Rpc(new_ckb_rpc_async_client(&self.rpc_url)),
+        };
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+        let ckb_client = TracingClient::Rpc(new_ckb_rpc_async_client(&self.rpc_url));
+        let tip_block_number = ckb_client.get_tip_block_number().await?;
 
         for (tx_hash, watched_inputs) in self.targets {
             match ckb_client.get_transaction(tx_hash.into()).await {
@@ -463,7 +553,7 @@ impl TracingTask {
     }
 
     async fn check_watched_inputs_spent_by_other_tx(
-        ckb_client: &ckb_sdk::CkbRpcAsyncClient,
+        ckb_client: &TracingClient,
         tx_hash: Hash256,
         watched_inputs: &[OutPoint],
     ) -> Result<WatchedInputStatus, RpcError> {

@@ -8,8 +8,12 @@ use std::collections::HashSet;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::time::Instant;
 use tracing::{debug, error, info};
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 pub struct StoreActorInitializationParameter<S> {
     pub store: S,
@@ -75,7 +79,9 @@ where
         // Run a high-frequency tick (e.g., 1s) to act as the scheduler engine
         myself.send_interval(Duration::from_secs(1), || StoreActorMessage::PeriodicCheck);
 
-        let first_deadline = Instant::now() - Duration::from_secs(61);
+        let first_deadline = Instant::now()
+            .checked_sub(Duration::from_secs(61))
+            .unwrap_or_else(Instant::now);
 
         Ok(StoreActorState {
             store: args.store,
@@ -235,13 +241,14 @@ fn perform_key_backup_inner(
 
     if let Some(tenants_root) = tenant_store_root {
         if tenants_root.is_dir() {
-            let entries = std::fs::read_dir(tenants_root).map_err(|e| {
-                format!("Failed to read tenant store root {:?}: {}", tenants_root, e)
-            })?;
+            let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(tenants_root)
+                .map_err(|e| format!("Failed to read tenant store root {:?}: {}", tenants_root, e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to read tenant entry: {}", e))?;
+            entries.sort_by_key(|entry| entry.file_name());
             let dest_tenants_root = target_dir.join("tenants");
             let mut backed_up_tenants = 0usize;
             for entry in entries {
-                let entry = entry.map_err(|e| format!("Failed to read tenant entry: {}", e))?;
                 let file_type = entry.file_type().map_err(|e| {
                     format!("Failed to inspect tenant entry {:?}: {}", entry.path(), e)
                 })?;

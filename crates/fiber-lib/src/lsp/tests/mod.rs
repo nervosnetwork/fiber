@@ -709,24 +709,48 @@ impl TenantRuntimeFactory for FakeRuntimeFactory {
 async fn tenant_supervisor_hydrates_evicts_and_enforces_capacity() {
     let starts = Arc::new(AtomicUsize::new(0));
     let factory = Arc::new(FakeRuntimeFactory::new(starts.clone()));
-    let mut supervisor = TenantSupervisor::new(factory.clone(), 1);
+    let mut supervisor = TenantSupervisor::new(factory.clone(), 2);
     let u1 = factory.provision(&TenantId::new("u1").unwrap()).unwrap();
     let u2 = factory.provision(&TenantId::new("u2").unwrap()).unwrap();
+    let u3 = factory.provision(&TenantId::new("u3").unwrap()).unwrap();
 
     supervisor.ensure(&u1).await.unwrap();
     supervisor.ensure(&u1).await.unwrap();
     assert_eq!(starts.load(Ordering::Relaxed), 1);
     assert_eq!(supervisor.active_count(), 1);
-    assert_eq!(
-        supervisor.ensure(&u2).await,
-        Err("active tenant limit 1 reached".to_string())
-    );
+
+    supervisor.ensure(&u2).await.unwrap();
+    assert_eq!(supervisor.active_count(), 2);
+
+    // Touch u1 so u2 becomes the least-recently-used idle tenant.
+    supervisor.ensure(&u1).await.unwrap();
+    // Ensuring u3 at capacity automatically evicts LRU idle u2.
+    supervisor.ensure(&u3).await.unwrap();
+    assert!(supervisor.is_active(&u1.tenant_id));
+    assert!(!supervisor.is_active(&u2.tenant_id));
+    assert!(supervisor.is_active(&u3.tenant_id));
+    assert_eq!(supervisor.active_count(), 2);
+    assert_eq!(starts.load(Ordering::Relaxed), 3);
 
     assert!(supervisor.evict(&u1.tenant_id).await.unwrap());
     assert!(!supervisor.is_active(&u1.tenant_id));
-    supervisor.ensure(&u2).await.unwrap();
-    assert!(supervisor.is_active(&u2.tenant_id));
-    assert_eq!(starts.load(Ordering::Relaxed), 2);
+    assert_eq!(supervisor.active_count(), 1);
+
+    // When all active slots are busy, capacity enforcement still rejects cold tenants.
+    let busy_factory = Arc::new(BusyRuntimeFactory);
+    let mut busy_supervisor = TenantSupervisor::new(busy_factory.clone(), 1);
+    let b1 = busy_factory
+        .provision(&TenantId::new("b1").unwrap())
+        .unwrap();
+    let b2 = busy_factory
+        .provision(&TenantId::new("b2").unwrap())
+        .unwrap();
+    busy_supervisor.ensure(&b1).await.unwrap();
+    assert_eq!(
+        busy_supervisor.ensure(&b2).await,
+        Err("active tenant limit 1 reached".to_string())
+    );
+    assert!(busy_supervisor.is_active(&b1.tenant_id));
 }
 
 #[tokio::test]

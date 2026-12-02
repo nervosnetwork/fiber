@@ -870,7 +870,10 @@ async fn test_sync_channel_announcement_on_startup() {
         .output(
             CellOutput::new_builder()
                 .capacity(capacity)
-                .lock(ScriptBuilder::default().args(pubkey_hash.pack()).build())
+                .lock(crate::ckb::contracts::get_script_by_contract(
+                    crate::ckb::contracts::Contract::FundingLock,
+                    pubkey_hash,
+                ))
                 .build(),
         )
         .output_data([0u8; 8].pack())
@@ -924,7 +927,10 @@ async fn test_sync_historical_channel_announcement_on_startup_with_auto_announce
         .output(
             CellOutput::new_builder()
                 .capacity(capacity)
-                .lock(ScriptBuilder::default().args(pubkey_hash.pack()).build())
+                .lock(crate::ckb::contracts::get_script_by_contract(
+                    crate::ckb::contracts::Contract::FundingLock,
+                    pubkey_hash,
+                ))
                 .build(),
         )
         .output_data([0u8; 8].pack())
@@ -1000,7 +1006,10 @@ async fn test_sync_historical_channel_announcement_on_startup_with_auto_announce
         .output(
             CellOutput::new_builder()
                 .capacity(capacity)
-                .lock(ScriptBuilder::default().args(pubkey_hash.pack()).build())
+                .lock(crate::ckb::contracts::get_script_by_contract(
+                    crate::ckb::contracts::Contract::FundingLock,
+                    pubkey_hash,
+                ))
                 .build(),
         )
         .output_data([0u8; 8].pack())
@@ -1078,7 +1087,10 @@ async fn test_sync_historical_channel_announcement_after_restart_with_polluted_l
         .output(
             CellOutput::new_builder()
                 .capacity(capacity)
-                .lock(ScriptBuilder::default().args(pubkey_hash.pack()).build())
+                .lock(crate::ckb::contracts::get_script_by_contract(
+                    crate::ckb::contracts::Contract::FundingLock,
+                    pubkey_hash,
+                ))
                 .build(),
         )
         .output_data([0u8; 8].pack())
@@ -2029,7 +2041,7 @@ async fn test_persisting_bootnode() {
 }
 
 #[tokio::test]
-async fn test_exceeding_inbound_peer_budget_evicts_oldest_no_channel_peer_immediately() {
+async fn test_exceeding_inbound_peer_budget_evicts_newest_no_channel_peer_immediately() {
     init_tracing();
 
     let mut target = NetworkNode::new_with_config(
@@ -2046,7 +2058,7 @@ async fn test_exceeding_inbound_peer_budget_evicts_oldest_no_channel_peer_immedi
 
     peer1.connect_to(&mut target).await;
 
-    peer2.connect_to(&mut target).await;
+    peer2.connect_to_nonblocking(&target).await;
 
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
@@ -2062,8 +2074,8 @@ async fn test_exceeding_inbound_peer_budget_evicts_oldest_no_channel_peer_immedi
         "target should have already evicted one no-channel inbound peer before maintenance tick",
     );
     assert_eq!(
-        peers[0].pubkey, peer2.pubkey,
-        "target should retain the newest inbound no-channel peer"
+        peers[0].pubkey, peer1.pubkey,
+        "target should retain the established oldest inbound no-channel peer and evict the newest"
     );
 }
 
@@ -2160,16 +2172,16 @@ async fn test_inbound_peer_with_only_closed_channels_consumes_no_channel_peer_bu
     assert_eq!(
         peers.len(),
         1,
-        "a peer whose last channel is closed should count as a no-channel peer and be evicted when over budget",
+        "a peer whose last channel is closed should count as a no-channel peer so budget is full",
     );
     assert_eq!(
-        peers[0].pubkey, new_peer.pubkey,
-        "target should retain the newest inbound no-channel peer after the old peer's last channel closes",
+        peers[0].pubkey, peer_with_closed_channel.pubkey,
+        "target should retain the established inbound peer and evict the newest inbound peer when over budget",
     );
 }
 
 #[tokio::test]
-async fn test_new_inbound_peer_can_open_channel_after_replacing_oldest_no_channel_peer() {
+async fn test_established_inbound_peer_can_open_channel_after_newest_no_channel_peer_evicted() {
     init_tracing();
 
     let funding_amount = 10_000_000_000u128;
@@ -2190,9 +2202,9 @@ async fn test_new_inbound_peer_can_open_channel_after_replacing_oldest_no_channe
     let mut new_peer = NetworkNode::new().await;
 
     old_peer.connect_to(&mut target).await;
-    new_peer.connect_to(&mut target).await;
+    new_peer.connect_to_nonblocking(&target).await;
 
-    old_peer
+    new_peer
         .expect_event(
             |event| matches!(event, NetworkServiceEvent::PeerDisConnected(id, _reason) if id == &target.pubkey),
         )
@@ -2206,11 +2218,11 @@ async fn test_new_inbound_peer_can_open_channel_after_replacing_oldest_no_channe
     assert_eq!(
         peers.len(),
         1,
-        "target should only retain the newest inbound no-channel peer",
+        "target should only retain the established inbound no-channel peer",
     );
     assert_eq!(
-        peers[0].pubkey, new_peer.pubkey,
-        "target should retain the new inbound peer after evicting the oldest no-channel peer",
+        peers[0].pubkey, old_peer.pubkey,
+        "target should retain the established inbound peer after evicting the newest no-channel peer",
     );
 
     let target_pubkey = target.pubkey;
@@ -2236,13 +2248,13 @@ async fn test_new_inbound_peer_can_open_channel_after_replacing_oldest_no_channe
         ))
     };
 
-    call!(new_peer.network_actor, message)
-        .expect("new peer alive")
+    call!(old_peer.network_actor, message)
+        .expect("old peer alive")
         .expect("open channel");
     target
         .expect_event(|event| match event {
             NetworkServiceEvent::ChannelPendingToBeAccepted(pubkey, _channel_id) => {
-                assert_eq!(pubkey, &new_peer.pubkey);
+                assert_eq!(pubkey, &old_peer.pubkey);
                 true
             }
             _ => false,
@@ -2357,6 +2369,10 @@ async fn test_rate_limited_channel_update_from_no_channel_peer_triggers_disconne
     .await;
     let mut peer = NetworkNode::new().await;
     let channel_context = ChannelTestContext::gen().await;
+    target.store.save_channel_announcement(
+        now_timestamp_as_millis_u64(),
+        channel_context.channel_announcement.clone(),
+    );
     let update1 = channel_context.create_channel_update_of_node1(
         ChannelUpdateChannelFlags::empty(),
         42,
