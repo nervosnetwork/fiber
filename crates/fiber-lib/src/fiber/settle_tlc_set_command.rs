@@ -34,6 +34,15 @@ pub struct SettleOnChainFulfilledInvoiceCommand<'s, S> {
     store: &'s S,
 }
 
+#[derive(Default)]
+struct ExternalReceivedTlcs {
+    count: usize,
+    amount: u128,
+    first_total_amount: Option<Option<u128>>,
+    declared_total_amount: Option<u128>,
+    has_inconsistent_total_amount: bool,
+}
+
 #[derive(Debug)]
 pub struct TlcSettlementContext {
     channel_id: Hash256,
@@ -223,12 +232,11 @@ where
         if include_already_fulfilled && self.tlcs.is_empty() {
             return Vec::new();
         }
-        let (already_fulfilled_count, already_fulfilled_amount) =
-            self.counted_external_received_tlcs(&invoice, include_already_fulfilled);
+        let external = self.counted_external_received_tlcs(&invoice, include_already_fulfilled);
         let mut rejected = self.leave_just_fulfilled_tlcs_with_already_fulfilled(
             &invoice,
-            already_fulfilled_count,
-            already_fulfilled_amount,
+            external.count,
+            external.amount,
         );
         rejected.extend(pre_rejected);
         if self.tlcs.is_empty() {
@@ -236,10 +244,19 @@ where
             // channels awaiting on-chain settlement, still transition `Open -> Received` so the
             // operator can call `settle_invoice` and reveal the preimage to the watchtower.
             let onchain_complete = if invoice.allow_mpp() {
-                already_fulfilled_count > 0
-                    && already_fulfilled_amount >= invoice.amount().unwrap_or(0)
+                if external.count > 0 && !external.has_inconsistent_total_amount {
+                    if let Some(declared_total_amount) = external.declared_total_amount {
+                        let required_total = invoice.amount.unwrap_or(declared_total_amount);
+                        declared_total_amount >= invoice.amount.unwrap_or_default()
+                            && external.amount >= required_total
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
             } else {
-                already_fulfilled_count >= 1
+                external.count >= 1
             };
             if onchain_complete {
                 self.mark_invoice_as_received_if_still_open(&invoice_status);
@@ -288,7 +305,7 @@ where
         &self,
         invoice: &CkbInvoice,
         include_already_fulfilled: bool,
-    ) -> (usize, u128) {
+    ) -> ExternalReceivedTlcs {
         let in_current_set: HashSet<(Hash256, u64)> = self
             .tlcs
             .iter()
@@ -296,8 +313,7 @@ where
             .collect();
         let now = crate::now_timestamp_as_millis_u64();
         let required_amount = invoice.amount.unwrap_or_default();
-        let mut count = 0usize;
-        let mut amount = 0u128;
+        let mut external = ExternalReceivedTlcs::default();
         for channel_id in self
             .store
             .get_channel_ids_by_payment_hash(&self.payment_hash)
@@ -343,12 +359,24 @@ where
                     false
                 };
                 if is_fulfilling || is_closed_claimable {
-                    count += 1;
-                    amount = amount.saturating_add(tlc.amount);
+                    external.count += 1;
+                    external.amount = external.amount.saturating_add(tlc.amount);
+                    match external.first_total_amount {
+                        None => {
+                            external.first_total_amount = Some(tlc.total_amount);
+                            external.declared_total_amount =
+                                Some(tlc.total_amount.unwrap_or(tlc.amount));
+                        }
+                        Some(first_total_amount) => {
+                            if tlc.total_amount != first_total_amount {
+                                external.has_inconsistent_total_amount = true;
+                            }
+                        }
+                    }
                 }
             }
         }
-        (count, amount)
+        external
     }
 
     /// Leave just fulfilled tlcs, and reject the rest.
