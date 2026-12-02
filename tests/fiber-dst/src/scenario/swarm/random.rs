@@ -5,6 +5,9 @@ use anyhow::{ensure, Context, Result};
 use fnn::fiber::channel::ChannelActorStateStore;
 use fnn::fiber::payment::SendPaymentCommand;
 use fnn::fiber::{FiberActorCommand, Hash256, HashAlgorithm, PaymentStatus, Privkey};
+use fnn::fiber_types::schema::{
+    CKB_INVOICE_STATUS_PREFIX, HOLD_TLC_PREFIX, PAYMENT_SESSION_PREFIX, PREIMAGE_PREFIX,
+};
 use fnn::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
 use fnn::simulation;
 
@@ -307,13 +310,13 @@ impl Driver {
             }
             if fault_policy == RandomFaultPolicy::Continuous {
                 for order in &mut orders {
-                    // Mix ~15% manual hold invoices (Settle / Cancel / Expire) directly into
+                    // Mix ~25% manual hold invoices (Settle / Cancel / Expire) directly into
                     // the live continuous chaos wave so crashes, partitions, SQLite faults,
                     // clock skew, and PausePoints compose with hold-invoice recovery organically.
-                    if hold_rng.random_ratio(3, 20) {
-                        let action = match hold_rng.random_range(0..5) {
-                            0..=2 => HoldAction::Settle,
-                            3 => HoldAction::Cancel,
+                    if hold_rng.random_ratio(1, 4) {
+                        let action = match hold_rng.random_range(0..4) {
+                            0..=1 => HoldAction::Settle,
+                            2 => HoldAction::Cancel,
                             _ => HoldAction::Expire,
                         };
                         order.hold = Some(HoldPlan {
@@ -356,6 +359,7 @@ impl Driver {
                 is_relay,
                 stop + Duration::from_secs(5),
             )?;
+            let mut batch_armed_node = None;
             if let Some((from, target)) = storage_order.filter(|(_, target)| *target != node) {
                 let channel = edges
                     .iter()
@@ -378,6 +382,131 @@ impl Driver {
                         put_prefix: Some(mutable_key(channel)),
                         delete_prefix: None,
                     },
+                    "sqlite-batch",
+                    expires,
+                )?;
+                batch_armed_node = Some(target);
+            }
+            // Also arm a targeted SQLite metadata BatchTarget fault using a derived RNG so
+            // random seeds exercise split-write crash recovery across CKB_INVOICE_STATUS_PREFIX,
+            // HOLD_TLC_PREFIX, PREIMAGE_PREFIX, and PAYMENT_SESSION_PREFIX without disturbing
+            // existing seed streams.
+            let mut meta_batch_rng = StdRng::seed_from_u64(seed ^ 0x6d65_7461_7761_7665);
+            let meta_prefix_choice = (seed as usize) % 4;
+            let meta_excluded = |candidate: usize| {
+                candidate == node || batch_armed_node == Some(candidate)
+            };
+            let meta_arm = match meta_prefix_choice {
+                0 => {
+                    let target = batch
+                        .iter()
+                        .filter(|p| p.order.hold.is_some() && !meta_excluded(p.order.to))
+                        .choose(&mut meta_batch_rng)
+                        .or_else(|| {
+                            batch
+                                .iter()
+                                .filter(|p| !meta_excluded(p.order.to))
+                                .choose(&mut meta_batch_rng)
+                        })
+                        .map(|p| p.order.to);
+                    target.map(|t| {
+                        (
+                            t,
+                            "sqlite-batch-invoice-status",
+                            BatchTarget {
+                                put_prefix: Some(vec![CKB_INVOICE_STATUS_PREFIX]),
+                                delete_prefix: None,
+                            },
+                        )
+                    })
+                }
+                1 => {
+                    let target = batch
+                        .iter()
+                        .filter(|p| {
+                            (p.order.hold.is_some() || p.order.kind == Kind::Mpp)
+                                && !meta_excluded(p.order.to)
+                        })
+                        .choose(&mut meta_batch_rng)
+                        .map(|p| p.order.to);
+                    target.map(|t| {
+                        let batch_target = if meta_batch_rng.random_bool(0.5) {
+                            BatchTarget {
+                                put_prefix: Some(vec![HOLD_TLC_PREFIX]),
+                                delete_prefix: None,
+                            }
+                        } else {
+                            BatchTarget {
+                                put_prefix: None,
+                                delete_prefix: Some(vec![HOLD_TLC_PREFIX]),
+                            }
+                        };
+                        (t, "sqlite-batch-hold-tlc", batch_target)
+                    })
+                }
+                2 => {
+                    let target = batch
+                        .iter()
+                        .filter(|p| {
+                            !matches!(
+                                p.order.hold,
+                                Some(HoldPlan {
+                                    action: HoldAction::Cancel | HoldAction::Expire,
+                                    ..
+                                })
+                            ) && !meta_excluded(p.order.from)
+                        })
+                        .choose(&mut meta_batch_rng)
+                        .map(|p| p.order.from);
+                    target.map(|t| {
+                        (
+                            t,
+                            "sqlite-batch-preimage",
+                            BatchTarget {
+                                put_prefix: Some(vec![PREIMAGE_PREFIX]),
+                                delete_prefix: None,
+                            },
+                        )
+                    })
+                }
+                _ => {
+                    let target = batch
+                        .iter()
+                        .filter(|p| !meta_excluded(p.order.from))
+                        .choose(&mut meta_batch_rng)
+                        .map(|p| p.order.from);
+                    target.map(|t| {
+                        (
+                            t,
+                            "sqlite-batch-payment-session",
+                            BatchTarget {
+                                put_prefix: Some(vec![PAYMENT_SESSION_PREFIX]),
+                                delete_prefix: None,
+                            },
+                        )
+                    })
+                }
+            };
+            if let Some((target, label, batch_target)) = meta_arm {
+                const TORN_FAULTS: [DiskFault; 4] = [
+                    DiskFault::WriteIo,
+                    DiskFault::TornWrite,
+                    DiskFault::DiskFull,
+                    DiskFault::SyncIo,
+                ];
+                let fault = TORN_FAULTS[meta_batch_rng.random_range(0..TORN_FAULTS.len())];
+                let expires = stop + Duration::from_secs(2);
+                self.runtime.note(format_args!(
+                    "chaos arm {label} {} {fault:?}",
+                    NAMES[target]
+                ));
+                chaos.arm_sqlite_batch(
+                    &mut self.runtime,
+                    &self.coverage,
+                    target,
+                    fault,
+                    batch_target,
+                    label,
                     expires,
                 )?;
             }

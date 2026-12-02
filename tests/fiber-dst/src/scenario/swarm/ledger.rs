@@ -11,7 +11,7 @@ use fnn::simulation::{self, TlcSettlement};
 
 use crate::host::NAMES;
 
-use super::{Admission, Driver, Edge, Kind, Payment};
+use super::{Admission, Driver, Edge, HoldAction, HoldPlan, Kind, Payment};
 
 /// A channel's TLC counter is scoped to the offering endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -942,6 +942,22 @@ impl<'a> Ledger<'a> {
             invoice != CkbInvoiceStatus::Received,
             "invoice is still settling"
         );
+        if matches!(
+            payment.order.hold,
+            Some(HoldPlan {
+                action: HoldAction::Expire,
+                ..
+            })
+        ) {
+            ensure!(
+                !success,
+                "HoldAction::Expire manual hold invoice unexpectedly settled"
+            );
+            ensure!(
+                matches!(invoice, CkbInvoiceStatus::Open | CkbInvoiceStatus::Expired),
+                "HoldAction::Expire manual hold invoice converged to unexpected status {invoice:?}"
+            );
+        }
         ensure!(
             (invoice == CkbInvoiceStatus::Paid) == success,
             "payer and payee disagree: payment={status:?} invoice={invoice:?}"

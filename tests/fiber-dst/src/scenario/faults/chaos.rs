@@ -10,6 +10,9 @@ use fnn::fiber::types::{
     ReestablishChannelV2, RemoveTlc,
 };
 use fnn::fiber::Hash256;
+use fnn::fiber_types::schema::{
+    CKB_INVOICE_STATUS_PREFIX, HOLD_TLC_PREFIX, PAYMENT_SESSION_PREFIX, PREIMAGE_PREFIX,
+};
 use fnn::fiber_types::{HashAlgorithm, RemoveTlcFulfill, RemoveTlcReason};
 use rand::rngs::StdRng;
 use rand::seq::IteratorRandom;
@@ -63,6 +66,7 @@ pub(in crate::scenario) struct Chaos {
     long_delay_rng: Option<StdRng>,
     adversarial_rng: Option<StdRng>,
     storage_chaos_rng: Option<StdRng>,
+    batch_meta_rng: Option<StdRng>,
 }
 
 impl Chaos {
@@ -84,6 +88,7 @@ impl Chaos {
             long_delay_rng: super::long_delay_rng(seed),
             adversarial_rng: None,
             storage_chaos_rng: None,
+            batch_meta_rng: None,
         }
     }
 
@@ -94,6 +99,7 @@ impl Chaos {
 
     pub(in crate::scenario) fn with_storage_chaos(mut self, seed: u64) -> Self {
         self.storage_chaos_rng = Some(StdRng::seed_from_u64(seed ^ 0x7374_6f72_6167_6563));
+        self.batch_meta_rng = Some(StdRng::seed_from_u64(seed ^ 0x6d65_7461_6261_7463));
         self
     }
 
@@ -295,6 +301,7 @@ impl Chaos {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::scenario) fn arm_sqlite_batch(
         &mut self,
         harness: &mut Harness,
@@ -302,9 +309,10 @@ impl Chaos {
         node: usize,
         fault: DiskFault,
         batch: BatchTarget,
+        label: &'static str,
         expires: Duration,
     ) -> Result<()> {
-        coverage.arm("chaos:sqlite-batch");
+        coverage.arm(format!("chaos:{label}"));
         self.active.push(Active {
             target: Target::Node(node),
             ends: expires,
@@ -314,7 +322,7 @@ impl Chaos {
                 batch: Some(batch),
             }
             .inject(harness)?,
-            label: "sqlite-batch",
+            label,
         });
         Ok(())
     }
@@ -818,6 +826,68 @@ impl Chaos {
         ];
         let disk_fault = FAULTS[rng.random_range(0..FAULTS.len())];
         let length = rng.random_range(120..=260);
+        if let Some(meta_rng) = self.batch_meta_rng.as_mut() {
+            if meta_rng.random_ratio(1, 2) {
+                const TORN_FAULTS: [DiskFault; 4] = [
+                    DiskFault::WriteIo,
+                    DiskFault::TornWrite,
+                    DiskFault::DiskFull,
+                    DiskFault::SyncIo,
+                ];
+                let batch_fault = TORN_FAULTS[meta_rng.random_range(0..TORN_FAULTS.len())];
+                let (label, target) = match meta_rng.random_range(0..4) {
+                    0 => (
+                        "sqlite-batch-invoice-status",
+                        BatchTarget {
+                            put_prefix: Some(vec![CKB_INVOICE_STATUS_PREFIX]),
+                            delete_prefix: None,
+                        },
+                    ),
+                    1 => {
+                        let target = if meta_rng.random_bool(0.5) {
+                            BatchTarget {
+                                put_prefix: Some(vec![HOLD_TLC_PREFIX]),
+                                delete_prefix: None,
+                            }
+                        } else {
+                            BatchTarget {
+                                put_prefix: None,
+                                delete_prefix: Some(vec![HOLD_TLC_PREFIX]),
+                            }
+                        };
+                        ("sqlite-batch-hold-tlc", target)
+                    }
+                    2 => (
+                        "sqlite-batch-preimage",
+                        BatchTarget {
+                            put_prefix: Some(vec![PREIMAGE_PREFIX]),
+                            delete_prefix: None,
+                        },
+                    ),
+                    _ => (
+                        "sqlite-batch-payment-session",
+                        BatchTarget {
+                            put_prefix: Some(vec![PAYMENT_SESSION_PREFIX]),
+                            delete_prefix: None,
+                        },
+                    ),
+                };
+                harness.note(format_args!(
+                    "chaos {label} {} {batch_fault:?} duration={length}ms",
+                    NAMES[node]
+                ));
+                self.arm_sqlite_batch(
+                    harness,
+                    coverage,
+                    node,
+                    batch_fault,
+                    target,
+                    label,
+                    now + Duration::from_millis(length),
+                )?;
+                return Ok(true);
+            }
+        }
         harness.note(format_args!(
             "chaos sqlite {} {disk_fault:?} duration={length}ms",
             NAMES[node]

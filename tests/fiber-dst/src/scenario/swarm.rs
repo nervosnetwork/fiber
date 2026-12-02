@@ -337,6 +337,10 @@ impl Driver {
                                         }
                                         HoldAction::Expire => {
                                             self.coverage.hit("chaos_wave_manual_hold_expire");
+                                            if order.amountless {
+                                                self.coverage
+                                                    .hit("chaos_wave_amountless_hold_expire");
+                                            }
                                         }
                                     }
                                     payment.hold_state = HoldState::Dispatched(tick);
@@ -484,6 +488,7 @@ impl Driver {
                     ));
                 } else if let Some(target_ms) = self.next_expiring_hold_tlc_target(payments) {
                     self.advance_clock_past(target_ms);
+                    self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
                     max_ticks = (max_ticks + PHASE_TICKS).min(hard_max_ticks);
                     self.runtime.note(format_args!(
                         "swarm {phase} fast-forwarding virtual clock to {target_ms} for HoldAction::Expire"

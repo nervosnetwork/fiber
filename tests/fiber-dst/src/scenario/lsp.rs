@@ -2675,6 +2675,11 @@ impl Driver {
             crashes_injected += wave_crashes;
             sdk_faults_injected += wave_sdk_faults;
 
+            let (shared_succeeded, shared_cancelled) =
+                self.run_random_lsp_shared_hash_probe(seed, state, &public_peers)?;
+            succeeded += shared_succeeded;
+            cancelled_invoices += shared_cancelled;
+
             self.run_random_lsp_lifecycle_probe(state, &public_peers, &mut rng)?;
             succeeded += 1;
         }
@@ -2737,6 +2742,227 @@ impl Driver {
             concurrent_payments,
             self_funded_watchtower: false,
         })
+    }
+
+    /// Lightweight cross-tenant shared-`payment_hash` probe in random LSP Swarm:
+    /// two hosted tenants register hold invoices for the same `payment_hash` and receive
+    /// trampoline payments from two distinct public payers either concurrently (active hold
+    /// collision) or sequentially (settled-then-second-tenant collision).
+    fn run_random_lsp_shared_hash_probe(
+        &mut self,
+        seed: u64,
+        state: &RandomLspState,
+        public_peers: &[usize],
+    ) -> Result<(usize, usize)> {
+        let lsp_node = state.lsp_node;
+        let tenant_ids = &state.tenant_ids;
+        let tenant_channels = &state.tenant_channels;
+        let mut shared_rng = StdRng::seed_from_u64(seed ^ 0x7368_6172_6564_6861);
+
+        for wallet in 0..2 {
+            self.ensure_wallet_online(wallet)?;
+            let _ = self.lsp_call(|reply| {
+                LspServiceMessage::EnsureTenant(tenant_ids[wallet].clone(), reply)
+            })?;
+            self.wait_tenant_channel_online(&tenant_ids[wallet], tenant_channels[wallet])?;
+            self.wait_tenant_idle(&tenant_ids[wallet])?;
+        }
+
+        let first_wallet = shared_rng.random_range(0..2);
+        let second_wallet = 1 - first_wallet;
+        let first_tenant = &tenant_ids[first_wallet];
+        let second_tenant = &tenant_ids[second_wallet];
+
+        let mut pre_bytes = [0u8; 32];
+        shared_rng.fill(&mut pre_bytes);
+        let preimage = Hash256::from(pre_bytes);
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let amount_first = (shared_rng.random_range(100..=300) as u128) * 10_000_000;
+        let amount_second = (shared_rng.random_range(100..=300) as u128) * 10_000_000;
+
+        let inv_first: InvoiceResult =
+            self.wallet_call(first_wallet, |reply| WalletCommand::CreateHoldInvoice {
+                amount: amount_first,
+                payment_hash,
+                preimage,
+                reply,
+            })?;
+        let inv_second: InvoiceResult =
+            self.wallet_call(second_wallet, |reply| WalletCommand::CreateHoldInvoice {
+                amount: amount_second,
+                payment_hash,
+                preimage,
+                reply,
+            })?;
+
+        let mut candidates = public_peers.to_vec();
+        candidates.shuffle(&mut shared_rng);
+        let Some(payer_first) = self.pick_public_payer(&candidates, &inv_first.invoice_address)?
+        else {
+            return Ok((0, 0));
+        };
+        let remaining: Vec<usize> = candidates
+            .into_iter()
+            .filter(|&p| p != payer_first)
+            .collect();
+        let Some(payer_second) = self.pick_public_payer(&remaining, &inv_second.invoice_address)?
+        else {
+            return Ok((0, 0));
+        };
+
+        let concurrent_collision = shared_rng.random_bool(0.5);
+        let cancel_first = concurrent_collision && shared_rng.random_bool(0.5);
+
+        let _ = self.pay(
+            payer_first,
+            SendPaymentCommand {
+                invoice: Some(inv_first.invoice_address),
+                ..Default::default()
+            },
+        )?;
+        let first_received = self.until("shared-hash first tenant receives hold invoice", |s| {
+            if s.wallet_invoice_status_from_store(first_tenant, payment_hash)
+                .unwrap_or(None)
+                == Some(CkbInvoiceStatus::Received)
+            {
+                return Ok(Some(true));
+            }
+            if s.runtime.payment_status(payer_first, payment_hash) == Some(PaymentStatus::Failed) {
+                return Ok(Some(false));
+            }
+            Ok(None)
+        })?;
+        if !first_received {
+            return Ok((0, 0));
+        }
+
+        let mut succeeded = 0usize;
+        let mut cancelled = 0usize;
+
+        if !concurrent_collision {
+            // Sequential mode: settle first tenant before paying second tenant for the same hash.
+            self.wallet_call(first_wallet, |reply| WalletCommand::SettleInvoice {
+                payment_hash,
+                preimage,
+                reply,
+            })?;
+            self.until("shared-hash first tenant settles sequentially", |s| {
+                let store = s.runtime.store(lsp_node)?;
+                let lsp_store = store.namespaced(NodeNamespace::lsp_metadata());
+                let delivery_ok =
+                    fnn::lsp::LspPaymentDeliveryStore::list_lsp_payment_deliveries_by_payment_hash(
+                        &lsp_store,
+                        &payment_hash,
+                    )
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|d| {
+                        d.tenant_id == *first_tenant
+                            && matches!(d.status, LspPaymentDeliveryStatus::Succeeded)
+                    });
+                Ok((s.runtime.payment_status(payer_first, payment_hash)
+                    == Some(PaymentStatus::Success)
+                    && delivery_ok
+                    && s.wallet_invoice_status_from_store(first_tenant, payment_hash)
+                        .unwrap_or(None)
+                        == Some(CkbInvoiceStatus::Paid))
+                .then_some(()))
+            })?;
+            succeeded += 1;
+        }
+
+        // Now pay the second tenant for the SAME payment_hash (either while first is actively
+        // holding Received, or after first already settled).
+        let _ = self.pay(
+            payer_second,
+            SendPaymentCommand {
+                invoice: Some(inv_second.invoice_address),
+                ..Default::default()
+            },
+        )?;
+        self.until(
+            "shared-hash second tenant receives hold invoice without cross-tenant interference",
+            |s| {
+                if s.runtime.payment_status(payer_second, payment_hash)
+                    == Some(PaymentStatus::Failed)
+                {
+                    anyhow::bail!(
+                        "cross-tenant shared-hash violation: second tenant {} payment {payment_hash} failed (concurrent={concurrent_collision})",
+                        WALLET_HOSTS[second_wallet]
+                    );
+                }
+                let status = s
+                    .wallet_invoice_status_from_store(second_tenant, payment_hash)
+                    .unwrap_or(None);
+                Ok((status == Some(CkbInvoiceStatus::Received)).then_some(()))
+            },
+        )?;
+        self.wallet_call(second_wallet, |reply| WalletCommand::SettleInvoice {
+            payment_hash,
+            preimage,
+            reply,
+        })?;
+        self.until("shared-hash second tenant settles", |s| {
+            let store = s.runtime.store(lsp_node)?;
+            let lsp_store = store.namespaced(NodeNamespace::lsp_metadata());
+            let delivery_ok =
+                fnn::lsp::LspPaymentDeliveryStore::list_lsp_payment_deliveries_by_payment_hash(
+                    &lsp_store,
+                    &payment_hash,
+                )
+                .unwrap_or_default()
+                .into_iter()
+                .any(|d| {
+                    d.tenant_id == *second_tenant
+                        && matches!(d.status, LspPaymentDeliveryStatus::Succeeded)
+                });
+            Ok((s.runtime.payment_status(payer_second, payment_hash)
+                == Some(PaymentStatus::Success)
+                && delivery_ok
+                && s.wallet_invoice_status_from_store(second_tenant, payment_hash)
+                    .unwrap_or(None)
+                    == Some(CkbInvoiceStatus::Paid))
+            .then_some(()))
+        })?;
+        succeeded += 1;
+
+        if concurrent_collision {
+            if cancel_first {
+                let _ = self.wallet_call(first_wallet, |reply| WalletCommand::CancelInvoice {
+                    payment_hash,
+                    reply,
+                })?;
+                self.until("shared-hash first tenant cancel resolves cleanly", |s| {
+                    Ok((s.runtime.payment_status(payer_first, payment_hash)
+                        == Some(PaymentStatus::Failed))
+                    .then_some(()))
+                })?;
+                cancelled += 1;
+            } else {
+                self.wallet_call(first_wallet, |reply| WalletCommand::SettleInvoice {
+                    payment_hash,
+                    preimage,
+                    reply,
+                })?;
+                self.until("shared-hash first tenant settles concurrently", |s| {
+                    Ok((s.runtime.payment_status(payer_first, payment_hash)
+                        == Some(PaymentStatus::Success)
+                        && s.wallet_invoice_status_from_store(first_tenant, payment_hash)
+                            .unwrap_or(None)
+                            == Some(CkbInvoiceStatus::Paid))
+                    .then_some(()))
+                })?;
+                succeeded += 1;
+            }
+        }
+
+        self.wait_tenant_idle(first_tenant)?;
+        self.wait_tenant_idle(second_tenant)?;
+        self.coverage.hit("lsp_random_shared_payment_hash");
+        self.runtime.note(format_args!(
+            "lsp-random shared-hash probe passed hash={payment_hash} concurrent={concurrent_collision} cancel_first={cancel_first}"
+        ));
+        Ok((succeeded, cancelled))
     }
 
     #[allow(clippy::type_complexity)]
