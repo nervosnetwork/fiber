@@ -1,22 +1,24 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{hash_map::DefaultHasher, BTreeSet, VecDeque};
-use std::future::Future;
+use std::collections::{hash_map::DefaultHasher, BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use fnn::fiber::network::{
+    P2pMultiaddr, P2pProtocolId, P2pServiceControl, P2pSessionId, P2pTargetProtocol,
+    PeerFrameBytes, PeerSession,
+};
 use fnn::fiber::types::{BroadcastMessageWithTimestamp, FiberChannelMessage, FiberMessage};
 use fnn::fiber::{
-    FeatureVector, FiberActorCommand, FiberConfig, NetworkActorMessage, NetworkServiceEvent,
-    Privkey, Pubkey, PublicNetworkEvent,
+    FiberActorCommand, FiberConfig, NetworkActorMessage, NetworkServiceEvent, Privkey, Pubkey,
+    PublicNetworkEvent,
 };
 use fnn::fiber_types::Hash256;
-use fnn::simulation::SimulatedPeerSender;
 use fnn::store::{open_store_with_migration, Store};
 use fnn::watchtower::WatchtowerMessage;
 use ractor::ActorRef;
@@ -30,6 +32,106 @@ use crate::lsp::{serve_lsp_rpc, LspHandle, LspHostConfig};
 use crate::lsp_runtime::start_lsp_runtime;
 use crate::sqlite_vfs::SimulatedDisk;
 use crate::tower::{Tower, TowerMode};
+
+struct SimulatedSessionHandle {
+    sender: mpsc::Sender<PeerFrameBytes>,
+    blocked: Arc<AtomicU64>,
+    reset: watch::Sender<()>,
+}
+
+#[derive(Default)]
+struct SimulatedP2pControl {
+    next_session_id: AtomicU64,
+    sessions: Mutex<HashMap<P2pSessionId, SimulatedSessionHandle>>,
+}
+
+impl SimulatedP2pControl {
+    fn register_session(
+        &self,
+        sender: mpsc::Sender<PeerFrameBytes>,
+        blocked: Arc<AtomicU64>,
+        reset: watch::Sender<()>,
+    ) -> P2pSessionId {
+        let id =
+            P2pSessionId::from(self.next_session_id.fetch_add(1, Ordering::Relaxed) as usize + 1);
+        self.sessions
+            .lock()
+            .expect("simulated p2p sessions lock")
+            .insert(
+                id,
+                SimulatedSessionHandle {
+                    sender,
+                    blocked,
+                    reset,
+                },
+            );
+        id
+    }
+
+    fn unregister_session(&self, id: P2pSessionId) {
+        self.sessions
+            .lock()
+            .expect("simulated p2p sessions lock")
+            .remove(&id);
+    }
+}
+
+#[async_trait::async_trait]
+impl P2pServiceControl for SimulatedP2pControl {
+    async fn send_message_to(
+        &self,
+        session_id: P2pSessionId,
+        _proto_id: P2pProtocolId,
+        data: PeerFrameBytes,
+    ) -> fnn::Result<()> {
+        let target = {
+            let sessions = self.sessions.lock().expect("simulated p2p sessions lock");
+            sessions
+                .get(&session_id)
+                .map(|s| (s.sender.clone(), s.blocked.clone()))
+        };
+        let Some((sender, blocked)) = target else {
+            // Match Tentacle's async ServiceAsyncControl: sending to a concurrently-closed
+            // session before PeerDisconnected is processed does not error the actor.
+            return Ok(());
+        };
+        match sender.try_send(data) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(data)) => {
+                blocked.fetch_add(1, Ordering::Relaxed);
+                let _ = sender.send(data).await;
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
+        }
+    }
+
+    async fn disconnect(&self, session_id: P2pSessionId) -> fnn::Result<()> {
+        let reset = {
+            let sessions = self.sessions.lock().expect("simulated p2p sessions lock");
+            sessions.get(&session_id).map(|s| s.reset.clone())
+        };
+        if let Some(reset) = reset {
+            let _ = reset.send(());
+        }
+        Ok(())
+    }
+
+    async fn dial(&self, _address: P2pMultiaddr, _target: P2pTargetProtocol) -> fnn::Result<()> {
+        Ok(())
+    }
+
+    async fn close(&self) -> fnn::Result<()> {
+        let resets: Vec<_> = {
+            let mut sessions = self.sessions.lock().expect("simulated p2p sessions lock");
+            sessions.drain().map(|(_, s)| s.reset).collect()
+        };
+        for reset in resets {
+            let _ = reset.send(());
+        }
+        Ok(())
+    }
+}
 
 const PORT: u16 = 7100;
 const RECONNECT_DELAY: Duration = Duration::from_millis(25);
@@ -594,7 +696,6 @@ impl Host {
         if self.lsp.is_some() {
             config.set_simulation_announced_addr("/ip4/127.0.0.1/tcp/8228".to_string(), 1);
         }
-        let features = config.gen_node_features();
         let generation = {
             let mut nodes = self.nodes.borrow_mut();
             nodes[self.index].generation += 1;
@@ -604,6 +705,7 @@ impl Host {
         for (byte, generation_byte) in entropy.iter_mut().zip(generation.to_le_bytes()) {
             *byte ^= generation_byte;
         }
+        let p2p_control = Arc::new(SimulatedP2pControl::default());
         let mut runtime = self
             .chain
             .start_node(
@@ -612,6 +714,7 @@ impl Host {
                 entropy,
                 store.clone(),
                 self.access.clone(),
+                p2p_control.clone(),
             )
             .await?;
         {
@@ -703,12 +806,13 @@ impl Host {
         for peer in &self.peers {
             let host = self.clone();
             let actor = runtime.actor.clone();
-            let features = features.clone();
             let peer = peer.clone();
             let peer_policy = runtime.peer_policy.clone();
-            tasks.spawn_local(
-                async move { host.connection(&actor, features, peer, peer_policy).await },
-            );
+            let p2p_control = p2p_control.clone();
+            tasks.spawn_local(async move {
+                host.connection(&actor, peer, peer_policy, p2p_control)
+                    .await
+            });
         }
         loop {
             tokio::select! {
@@ -740,18 +844,6 @@ impl Host {
                 Some(result) = tasks.join_next() => {
                     result.context("Fiber host child task failed")??;
                     bail!("{} Fiber host child task exited", NAMES[self.index]);
-                }
-                Some(disconnected_pubkey) = runtime.peer_disconnects.recv() => {
-                    if let Some(peer) = self.peers.iter().find(|p| p.key == disconnected_pubkey) {
-                        record(
-                            &self.trace,
-                            format_args!(
-                                "{} policy/overflow disconnecting {}",
-                                NAMES[self.index], NAMES[peer.index]
-                            ),
-                        );
-                        let _ = peer.control.reset.send(());
-                    }
                 }
                 Some(broadcast) = runtime.broadcasts.recv() => {
                     self.nodes.borrow_mut()[self.index].broadcasts.extend(broadcast);
@@ -840,9 +932,9 @@ impl Host {
     async fn connection(
         &self,
         actor: &ActorRef<NetworkActorMessage>,
-        features: FeatureVector,
         peer: Peer,
         peer_policy: fnn::simulation::SimulatedPeerPolicy,
+        p2p_control: Arc<SimulatedP2pControl>,
     ) -> Result<()> {
         let port = PORT + self.index.min(peer.index) as u16;
         let listener = if self.index > peer.index {
@@ -884,37 +976,28 @@ impl Host {
                 }
             };
             reset.borrow_and_update();
+            let outbound = listener.is_none();
             let (outbox, outgoing) = mpsc::channel(QUEUE_FRAMES);
-            let (activate_reader, reader_gate) = oneshot::channel();
-            let setup = async {
-                ractor::call!(actor, |reply| NetworkActorMessage::new_command(
-                    FiberActorCommand::RegisterSimulatedPeer {
-                        pubkey: peer.key,
-                        sender: SimulatedPeerSender::new(outbox, peer.control.blocked.clone()),
-                        features: features.clone(),
-                        reply,
-                    }
-                ))
-                .map_err(|error| anyhow!(error.to_string()))?
-                .map_err(|error| anyhow!(error))?;
-                ractor::call!(actor, |reply| NetworkActorMessage::new_command(
-                    FiberActorCommand::ActivateSimulatedPeer(peer.key, reply)
-                ))
-                .map_err(|error| anyhow!(error.to_string()))?
-                .map_err(|error| anyhow!(error))
+            let session_id = p2p_control.register_session(
+                outbox,
+                peer.control.blocked.clone(),
+                peer.control.reset.clone(),
+            );
+            let session = PeerSession::from_raw(session_id.value(), outbound);
+            send(
+                actor,
+                NetworkActorMessage::new_event(PublicNetworkEvent::PeerConnected(
+                    peer.key,
+                    session.clone(),
+                )),
+            )?;
+            let wire = self.wire(&peer, socket, actor, outgoing, &peer_policy);
+            let result = tokio::select! {
+                biased;
+                _ = reset.changed() => Ok(()),
+                result = wire => result,
             };
-            let wire = self.wire(&peer, socket, actor, outgoing, reader_gate, &peer_policy);
-            let result = drive_connection(setup, wire, &mut reset, || {
-                self.nodes.borrow_mut()[self.index]
-                    .connected
-                    .insert(peer.index);
-                record(
-                    &self.trace,
-                    format_args!("{} connected to {}", NAMES[self.index], NAMES[peer.index]),
-                );
-                let _ = activate_reader.send(());
-            })
-            .await;
+            p2p_control.unregister_session(session_id);
 
             if self.disk.fatal_hit().is_some() {
                 return std::future::pending().await;
@@ -932,12 +1015,10 @@ impl Host {
                     ),
                 );
             }
-            // The old wire and its queue are already dropped, so an actor waiting
-            // to send can process this unregister before the next registration.
             send(
                 actor,
-                NetworkActorMessage::new_command(FiberActorCommand::UnregisterSimulatedPeer(
-                    peer.key,
+                NetworkActorMessage::new_event(PublicNetworkEvent::PeerDisconnected(
+                    peer.key, session,
                 )),
             )?;
             result?;
@@ -950,13 +1031,11 @@ impl Host {
         peer: &Peer,
         socket: TcpStream,
         actor: &ActorRef<NetworkActorMessage>,
-        mut outgoing: mpsc::Receiver<FiberMessage>,
-        reader_gate: oneshot::Receiver<()>,
+        mut outgoing: mpsc::Receiver<PeerFrameBytes>,
         peer_policy: &fnn::simulation::SimulatedPeerPolicy,
     ) -> Result<()> {
         let (mut reader, mut writer) = socket.into_split();
         let read = async {
-            reader_gate.await?;
             let mut deferred = tokio::task::JoinSet::new();
             let mut idle_rx = peer.control.idle_timeout.subscribe();
             loop {
@@ -1125,6 +1204,7 @@ impl Host {
                     });
                     continue;
                 }
+                let is_init = matches!(message, FiberMessage::Init(_));
                 record(
                     &self.trace,
                     format_args!(
@@ -1140,6 +1220,16 @@ impl Host {
                         Some(permit),
                     )),
                 )?;
+                if is_init
+                    && self.nodes.borrow_mut()[self.index]
+                        .connected
+                        .insert(peer.index)
+                {
+                    record(
+                        &self.trace,
+                        format_args!("{} connected to {}", NAMES[self.index], NAMES[peer.index]),
+                    );
+                }
             }
         };
         let write = async {
@@ -1189,7 +1279,7 @@ impl Host {
                     continue;
                 }
                 // Observe a newly paused writer or newly queued injected action while waiting for the next frame.
-                let message = tokio::select! {
+                let bytes = tokio::select! {
                     biased;
                     result = paused.changed() => {
                         result?;
@@ -1199,13 +1289,15 @@ impl Host {
                         result?;
                         continue;
                     }
-                    message = outgoing.recv() => {
-                        let Some(message) = message else {
+                    bytes = outgoing.recv() => {
+                        let Some(bytes) = bytes else {
                             return Ok(());
                         };
-                        message
+                        bytes
                     }
                 };
+                let message = FiberMessage::from_molecule_slice(&bytes)
+                    .map_err(|err| anyhow!("decode outbound FiberMessage: {err}"))?;
                 if let Some(delay) = peer
                     .control
                     .next_frame_delay()
@@ -1227,7 +1319,6 @@ impl Host {
                 peer.control.fail(TcpFault::Write)?;
                 let copies = peer.control.duplicate_copies(&message);
                 let duplicate_kind = (copies > 1).then(|| frame_kind(&message));
-                let bytes = message.to_molecule_bytes();
                 anyhow::ensure!(bytes.len() <= MAX_FRAME_SIZE, "oversized Fiber frame");
                 if let Some(kind) = duplicate_kind {
                     record(
@@ -1306,67 +1397,8 @@ fn frame_kind(message: &FiberMessage) -> String {
     }
 }
 
-async fn drive_connection(
-    setup: impl Future<Output = Result<()>>,
-    wire: impl Future<Output = Result<()>>,
-    reset: &mut watch::Receiver<()>,
-    on_activated: impl FnOnce(),
-) -> Result<()> {
-    tokio::pin!(wire);
-    // Once registered, the actor can fill the queue before it handles Activate.
-    // Poll the writer while setup waits for that actor's reply.
-    tokio::select! {
-        biased;
-        _ = reset.changed() => return Ok(()),
-        result = setup => result?,
-        result = &mut wire => return result,
-    }
-    on_activated();
-    tokio::select! {
-        biased;
-        _ = reset.changed() => Ok(()),
-        result = &mut wire => result,
-    }
-}
-
 pub(crate) fn send<M: ractor::Message>(actor: &ActorRef<M>, message: M) -> Result<()> {
     actor
         .send_message(message)
         .map_err(|error| anyhow!(error.to_string()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{drive_connection, Duration, QUEUE_FRAMES};
-    use tokio::sync::{mpsc, oneshot, watch};
-
-    #[tokio::test(start_paused = true)]
-    async fn full_outbox_drains_while_activation_is_pending() {
-        let (_reset, mut resets) = watch::channel(());
-        let (outbox, mut outgoing) = mpsc::channel(QUEUE_FRAMES);
-        let (activated, reader_gate) = oneshot::channel();
-        assert_eq!(QUEUE_FRAMES, 1);
-        outbox.try_send(1).expect("fill outbox before activation");
-
-        let setup = async {
-            // The network actor cannot reply to Activate until this send completes.
-            outbox.send(2).await?;
-            Ok(())
-        };
-        let wire = async {
-            assert_eq!(outgoing.recv().await, Some(1));
-            assert_eq!(outgoing.recv().await, Some(2));
-            reader_gate.await?;
-            Ok(())
-        };
-        tokio::time::timeout(
-            Duration::from_millis(100),
-            drive_connection(setup, wire, &mut resets, || {
-                activated.send(()).expect("open the reader gate");
-            }),
-        )
-        .await
-        .expect("the full outbox must not deadlock activation")
-        .expect("connection completes");
-    }
 }

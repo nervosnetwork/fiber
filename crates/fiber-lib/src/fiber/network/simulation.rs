@@ -95,8 +95,6 @@ pub struct SimulatedNode {
     pub chain_client: MockCkbChainClient,
     /// Shared production `PeerMessagePolicy` enforcing rate limits, bans, and ingress permits.
     pub peer_policy: SimulatedPeerPolicy,
-    /// Notifies the simulator transport whenever production policy or overflow disconnects a peer.
-    pub peer_disconnects: mpsc::UnboundedReceiver<Pubkey>,
 }
 
 impl Drop for SimulatedNode {
@@ -124,6 +122,7 @@ pub async fn start_node(
     chain_state: Arc<StdRwLock<MockChainState>>,
     chain_middleware: Box<dyn MockChainActorMiddleware>,
     client_hook: Arc<dyn SimulatedChainClientHook>,
+    control: Arc<dyn super::P2pServiceControl>,
 ) -> anyhow::Result<SimulatedNode> {
     anyhow::ensure!(
         crate::simulation::is_running(),
@@ -140,7 +139,6 @@ pub async fn start_node(
     let graph = NetworkGraph::new(store.clone(), private_key.pubkey(), true);
     let (sender, events) = mpsc::channel(512);
     let (broadcast, broadcasts) = mpsc::unbounded_channel();
-    let (peer_disconnect, peer_disconnects) = mpsc::unbounded_channel();
     let policy = Arc::new(StdMutex::new(PeerMessagePolicy::new(
         config.peer_message_policy,
     )));
@@ -159,7 +157,7 @@ pub async fn start_node(
         entropy,
         broadcast,
         policy: policy.clone(),
-        peer_disconnect,
+        control,
     });
     let (actor, task) = Actor::spawn(
         None,
@@ -180,7 +178,6 @@ pub async fn start_node(
         signing_events,
         chain_client,
         peer_policy: SimulatedPeerPolicy { policy },
-        peer_disconnects,
     })
 }
 
@@ -189,5 +186,5 @@ pub(super) struct SimulatedTransport {
     pub entropy: [u8; 32],
     pub broadcast: mpsc::UnboundedSender<Vec<BroadcastMessageWithTimestamp>>,
     pub policy: Arc<StdMutex<PeerMessagePolicy>>,
-    pub peer_disconnect: mpsc::UnboundedSender<Pubkey>,
+    pub control: Arc<dyn super::P2pServiceControl>,
 }

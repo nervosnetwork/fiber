@@ -4,9 +4,12 @@ use ckb_jsonrpc_types::{
 };
 use ckb_sdk::{
     rpc::ckb_indexer::{Cell, Order, Pagination, SearchKey, Tx},
+    traits::CellCollector,
     CkbRpcClient, RpcError,
 };
 use ckb_types::{packed::Script, H256};
+
+use crate::ckb::config::{new_default_cell_collector, CKB_RPC_TIMEOUT};
 
 macro_rules! watchtower_chain {
     ($(fn $method:ident($($arg:ident: $arg_type:ty),*) -> $result:ty;)+) => {
@@ -14,6 +17,9 @@ macro_rules! watchtower_chain {
         pub trait WatchtowerChain: Send + Sync {
             fn can_submit(&self) -> bool { true }
             fn as_rpc_client(&self) -> Option<&CkbRpcClient> { None }
+            fn cell_collector(&self) -> Box<dyn CellCollector + Send> {
+                unimplemented!("WatchtowerChain::cell_collector is only available on PeriodicCheck backends")
+            }
 
             $(async fn $method(&self, $($arg: $arg_type),*) -> Result<$result, RpcError>;)+
         }
@@ -28,6 +34,42 @@ macro_rules! watchtower_chain {
                 CkbRpcClient::$method(self, $($arg),*)
             })+
         }
+
+        pub(super) struct RpcWatchtowerChain {
+            rpc_url: String,
+            client: CkbRpcClient,
+        }
+
+        impl RpcWatchtowerChain {
+            pub(super) fn new(rpc_url: String) -> Self {
+                // One client for the round: building one loads the TLS root store (~6 ms CPU).
+                let client = CkbRpcClient::with_builder(&rpc_url, |builder| {
+                    builder.timeout(CKB_RPC_TIMEOUT).no_proxy()
+                })
+                .expect("create ckb rpc client should not fail");
+                Self { rpc_url, client }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl WatchtowerChain for RpcWatchtowerChain {
+            fn as_rpc_client(&self) -> Option<&CkbRpcClient> {
+                Some(&self.client)
+            }
+
+            fn cell_collector(&self) -> Box<dyn CellCollector + Send> {
+                // Each cell it picks is held at once, so an opening cannot pick it meanwhile (`held_cells`).
+                Box::new(crate::ckb::held_cells::TakingCollector::new(
+                    new_default_cell_collector(&self.rpc_url),
+                    crate::ckb::held_cells::Taker::Watchtower,
+                    self.rpc_url.clone(),
+                ))
+            }
+
+            $(async fn $method(&self, $($arg: $arg_type),*) -> Result<$result, RpcError> {
+                CkbRpcClient::$method(&self.client, $($arg),*)
+            })+
+        }
     };
 }
 
@@ -40,15 +82,6 @@ watchtower_chain! {
     fn get_cells(key: SearchKey, order: Order, limit: Uint32, after: Option<JsonBytes>) -> Pagination<Cell>;
     fn get_transactions(key: SearchKey, order: Order, limit: Uint32, after: Option<JsonBytes>) -> Pagination<Tx>;
     fn send_transaction(tx: Transaction, validator: Option<OutputsValidator>) -> H256;
-}
-
-/// Simulation backend injected into `WatchtowerActor` without coupling `fiber-lib` to a mock chain.
-#[cfg(feature = "simulation")]
-pub trait SimulatedWatchtowerBackend: WatchtowerChain {
-    /// Local signer used by the watchtower when building fee-bearing transactions.
-    fn signer(&self) -> crate::ckb::signer::LocalSigner;
-    /// Cell collector for fee inputs in a single watchtower periodic scan.
-    fn collector(&self) -> Box<dyn ckb_sdk::traits::CellCollector + Send>;
 }
 
 pub(super) async fn find_funding_spend(

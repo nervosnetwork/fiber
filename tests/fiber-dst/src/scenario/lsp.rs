@@ -1015,8 +1015,14 @@ impl Driver {
         // Also inject 2 transient failures into `LspDeliveryPort::decide_payment_outcome`
         // (dw-6e64ce074f) to verify the bounded retry loop recovers and reaches upstream settlement.
         self.coverage.arm("failpoint:decide_payment_outcome");
-        let outcome_fail_hits =
-            fnn::simulation::fail_lsp_payment_outcome(self.runtime.peers[lsp_node], hash3, 2);
+        let outcome_fail_hits = self
+            .runtime
+            .lsp_slot
+            .borrow()
+            .as_ref()
+            .expect("LSP runtime must be active")
+            ._runtime
+            .fail_payment_outcome(hash3, 2);
         // Exercise `DropResponseAfterCommit` on sibling mutating RPC `settle_invoice`.
         let drops_before_settle = self.wallet_rpc(0).responses_dropped();
         self.wallet_rpc(0)

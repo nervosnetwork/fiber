@@ -6,6 +6,7 @@ use ckb_types::{core::ScriptHashType, packed::Byte32, prelude::*};
 use fiber_types::TLCId;
 use secp256k1::SecretKey;
 
+use crate::ckb::config::new_default_cell_collector;
 use crate::fiber::onchain_tlc_reconcile::OnChainTlcSettlement;
 
 use super::*;

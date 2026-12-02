@@ -3,16 +3,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use fiber_types::{Hash256, Pubkey};
 use ractor::{ActorCell, ActorId};
 use rand::{rngs::StdRng, RngCore, SeedableRng};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
-use crate::fiber::types::FiberMessage;
 use crate::store::Store;
 
 pub use crate::fiber::gossip_policy::{
@@ -36,7 +33,6 @@ struct Environment {
     mailbox_delays: BTreeMap<ActorId, MailboxRule>,
     settlements: Option<Vec<TlcSettlement>>,
     nonce_rotations: BTreeMap<(Hash256, Pubkey, u64, u8), u64>,
-    lsp_outcome_failures: BTreeMap<(Pubkey, Hash256), (usize, Arc<AtomicUsize>)>,
 }
 
 struct Pause {
@@ -66,7 +62,6 @@ pub fn run<T>(seed: u64, clock: fn() -> Option<u64>, run: impl FnOnce() -> T) ->
             mailbox_delays: BTreeMap::new(),
             settlements: None,
             nonce_rotations: BTreeMap::new(),
-            lsp_outcome_failures: BTreeMap::new(),
         });
     });
     let _reset = Reset;
@@ -352,34 +347,6 @@ pub(crate) async fn before_actor_message(actor: ActorId) {
     if let Some(delay) = delay {
         // The handler owns this message while subsequent sends queue up in Ractor.
         tokio::time::sleep(delay).await;
-    }
-}
-
-/// A bounded simulation transport connected directly to the Fiber send path.
-#[derive(Clone, Debug)]
-pub struct SimulatedPeerSender {
-    sender: mpsc::Sender<FiberMessage>,
-    blocked: Arc<AtomicU64>,
-}
-
-impl SimulatedPeerSender {
-    /// Attach a bounded writer queue and count times a sender waits for capacity.
-    pub fn new(sender: mpsc::Sender<FiberMessage>, blocked: Arc<AtomicU64>) -> Self {
-        Self { sender, blocked }
-    }
-
-    pub(crate) async fn send(
-        &self,
-        message: FiberMessage,
-    ) -> Result<(), mpsc::error::SendError<FiberMessage>> {
-        match self.sender.try_send(message) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(message)) => {
-                self.blocked.fetch_add(1, Ordering::Relaxed);
-                self.sender.send(message).await
-            }
-            Err(mpsc::error::TrySendError::Closed(message)) => Err(mpsc::error::SendError(message)),
-        }
     }
 }
 
@@ -774,45 +741,6 @@ pub fn pause_after_funding_abort_deleted_before_watchtower_notify(
         channel,
         preceding_hits,
     )
-}
-
-/// Inject `failures` transient failures into `LspDeliveryPort::decide_payment_outcome` for `(node, payment_hash)`.
-/// Returns a counter incremented each time a simulated failure is injected.
-pub fn fail_lsp_payment_outcome(
-    node: Pubkey,
-    payment_hash: Hash256,
-    failures: usize,
-) -> Arc<AtomicUsize> {
-    let hits = Arc::new(AtomicUsize::new(0));
-    ENVIRONMENT.with_borrow_mut(|environment| {
-        environment
-            .as_mut()
-            .expect("active simulation")
-            .lsp_outcome_failures
-            .insert((node, payment_hash), (failures, hits.clone()));
-    });
-    hits
-}
-
-pub(crate) fn maybe_fail_lsp_payment_outcome(
-    node: Pubkey,
-    payment_hash: Hash256,
-) -> Option<&'static str> {
-    ENVIRONMENT.with_borrow_mut(|environment| {
-        let map = &mut environment.as_mut()?.lsp_outcome_failures;
-        let key = (node, payment_hash);
-        let entry = map.get_mut(&key)?;
-        if entry.0 == 0 {
-            map.remove(&key);
-            return None;
-        }
-        entry.0 -= 1;
-        entry.1.fetch_add(1, Ordering::Relaxed);
-        if entry.0 == 0 {
-            map.remove(&key);
-        }
-        Some("simulated transient decide_payment_outcome failure")
-    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

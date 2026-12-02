@@ -1059,20 +1059,6 @@ pub enum FiberActorCommand {
     ActivateInProcessPeer(Pubkey, RpcReplyPort<Result<(), String>>),
     /// Remove a previously registered co-located Fiber endpoint.
     UnregisterInProcessPeer(Pubkey),
-    /// Register the output queue for a simulated TCP link.
-    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-    RegisterSimulatedPeer {
-        pubkey: Pubkey,
-        sender: crate::simulation::SimulatedPeerSender,
-        features: FeatureVector,
-        reply: RpcReplyPort<Result<(), String>>,
-    },
-    /// Resume channels after the simulated peer link is ready.
-    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-    ActivateSimulatedPeer(Pubkey, RpcReplyPort<Result<(), String>>),
-    /// Disconnect channels from the simulated peer.
-    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-    UnregisterSimulatedPeer(Pubkey),
     /// Disconnect the peer of a local channel whose external-signing buffer overflowed.
     DisconnectPeerForChannelOverflow(Hash256),
     // Check hold tlcs that have expired and need to be removed.
@@ -1462,14 +1448,48 @@ pub enum NetworkServiceEvent {
     DebugEvent(DebugEvent),
 }
 
+/// Minimal session metadata carried by [`PublicNetworkEvent::PeerConnected`] and
+/// [`PublicNetworkEvent::PeerDisconnected`].
+#[derive(Clone, Debug)]
+pub struct PeerSession {
+    pub id: SessionId,
+    pub ty: SessionType,
+    pub address: Multiaddr,
+}
+
+impl PeerSession {
+    /// Construct session metadata from raw identifiers (used by simulated P2P transports).
+    pub fn from_raw(id: usize, outbound: bool) -> Self {
+        Self {
+            id: SessionId::from(id),
+            ty: if outbound {
+                SessionType::Outbound
+            } else {
+                SessionType::Inbound
+            },
+            address: Multiaddr::from_str("/ip4/127.0.0.1/tcp/0").expect("valid multiaddr"),
+        }
+    }
+}
+
+impl From<&SessionContext> for PeerSession {
+    fn from(session: &SessionContext) -> Self {
+        Self {
+            id: session.id,
+            ty: session.ty,
+            address: session.address.clone(),
+        }
+    }
+}
+
 /// Events owned by the public P2P runtime.
 ///
 /// In-process Fiber messages bypass this type and enter the data plane as
 /// [`FiberActorEvent::PeerMessage`].
 #[derive(Debug, AsRefStr)]
 pub enum PublicNetworkEvent {
-    PeerConnected(Pubkey, SessionContext),
-    PeerDisconnected(Pubkey, SessionContext),
+    PeerConnected(Pubkey, PeerSession),
+    PeerDisconnected(Pubkey, PeerSession),
     /// A Fiber protocol message from a peer. Network ingress messages carry a permit that keeps
     /// their global queue capacity occupied until handling completes; internally injected
     /// messages do not need one.
@@ -1823,7 +1843,7 @@ struct PublicNetworkRuntimeState {
     announced_addrs: Vec<Multiaddr>,
     auto_announce: bool,
     last_node_announcement_message: Option<NodeAnnouncement>,
-    control: ServiceAsyncControl,
+    control: Arc<dyn P2pServiceControl>,
     peer_message_policy: Arc<StdMutex<PeerMessagePolicy>>,
     #[cfg(not(target_arch = "wasm32"))]
     onion_service_token: Option<tokio_util::sync::CancellationToken>,
@@ -1917,13 +1937,6 @@ where
             p2p_peers: Default::default(),
             p2p_peer_features: Default::default(),
             in_process_peers: Default::default(),
-            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-            simulated_peers: Default::default(),
-            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-            simulated_peer_disconnect: self
-                .simulation
-                .as_ref()
-                .map(|sim| sim.peer_disconnect.clone()),
             peer_channel_index,
             channels: Default::default(),
             channels_funding_lock_script_cache: Default::default(),
@@ -3143,22 +3156,6 @@ where
             FiberActorCommand::UnregisterInProcessPeer(pubkey) => {
                 state.disconnect_in_process_peer(pubkey);
             }
-            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-            FiberActorCommand::RegisterSimulatedPeer {
-                pubkey,
-                sender,
-                features,
-                reply,
-            } => {
-                state
-                    .simulated_peers
-                    .insert(pubkey, SimulatedPeer { sender, features });
-                let _ = reply.send(Ok(()));
-            }
-            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-            FiberActorCommand::UnregisterSimulatedPeer(pubkey) => {
-                state.disconnect_simulated_peer(pubkey);
-            }
             FiberActorCommand::CheckChannelsShutdown => {
                 for (_pubkey, channel_id, channel_state) in self.store.get_channel_states(None) {
                     if matches!(
@@ -3462,10 +3459,6 @@ where
             | FiberActorCommand::DisconnectPeerForChannelOverflow(..)) => Box::pin(
                 Self::handle_network_peer_and_message_command(state, command),
             ),
-            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-            command @ FiberActorCommand::ActivateSimulatedPeer(..) => Box::pin(
-                Self::handle_network_peer_and_message_command(state, command),
-            ),
             #[cfg(test)]
             command @ FiberActorCommand::Test(crate::tests::TestCommand::ReleaseHeldMessages(
                 ..,
@@ -3581,27 +3574,6 @@ where
                 };
                 let _ = reply.send(result);
             }
-            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-            FiberActorCommand::ActivateSimulatedPeer(pubkey, reply) => {
-                let result = if state.simulated_peers.contains_key(&pubkey) {
-                    let mut channels: Vec<_> = state
-                        .peer_channel_index
-                        .get_channels(&pubkey)
-                        .into_iter()
-                        .flatten()
-                        .collect();
-                    channels.sort();
-                    for channel in channels {
-                        if let Err(error) = Box::pin(state.reestablish_channel(channel)).await {
-                            debug!(%error, %channel, "Unable to reestablish simulated peer channel");
-                        }
-                    }
-                    Ok(())
-                } else {
-                    Err(format!("simulated peer {pubkey:?} is not registered"))
-                };
-                let _ = reply.send(result);
-            }
             FiberActorCommand::DisconnectPeerForChannelOverflow(channel_id) => {
                 let Some(channel) = state.store.get_channel_actor_state(&channel_id) else {
                     return Ok(());
@@ -3616,15 +3588,8 @@ where
                     ));
                     state.disconnect_in_process_peer(pubkey);
                 }
-                if let Some(peer) = state.p2p_peers.get(&pubkey) {
+                if let Some(peer) = state.p2p_peers.get(&pubkey).cloned() {
                     Box::pin(peer.control.disconnect(peer.session_id)).await?;
-                }
-                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-                if state.simulated_peers.contains_key(&pubkey) {
-                    state.disconnect_simulated_peer(pubkey);
-                    if let Some(tx) = &state.simulated_peer_disconnect {
-                        let _ = tx.send(pubkey);
-                    }
                 }
             }
             _ => unreachable!("unexpected network peer/message command"),
@@ -7363,7 +7328,7 @@ where
                         if let Some(reply) = rpc_reply {
                             let _ = reply.send(Err(err.to_string()));
                         }
-                        return Err(err.into());
+                        return Err(err);
                     }
                 }
                 Ok(())
@@ -7751,10 +7716,6 @@ pub struct FiberActorState<S, C> {
     p2p_peers: HashMap<Pubkey, P2pFiberPeer>,
     p2p_peer_features: HashMap<Pubkey, FeatureVector>,
     in_process_peers: HashMap<Pubkey, InProcessPeer>,
-    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-    simulated_peers: HashMap<Pubkey, SimulatedPeer>,
-    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-    simulated_peer_disconnect: Option<mpsc::UnboundedSender<Pubkey>>,
     peer_channel_index: PeerChannelIndex,
     channels: HashMap<Hash256, ActorRef<ChannelActorMessage>>,
     // Channels funding lock script cache
@@ -7838,15 +7799,61 @@ struct InProcessPeer {
     features: FeatureVector,
 }
 
-#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-struct SimulatedPeer {
-    sender: crate::simulation::SimulatedPeerSender,
-    features: FeatureVector,
+/// Encoded Fiber frame bytes passed across a [`P2pServiceControl`].
+pub type PeerFrameBytes = Bytes;
+/// Re-exported Tentacle types used by [`P2pServiceControl`] implementations.
+pub use tentacle::{
+    multiaddr::Multiaddr as P2pMultiaddr, service::TargetProtocol as P2pTargetProtocol,
+    ProtocolId as P2pProtocolId, SessionId as P2pSessionId,
+};
+
+/// Bottom-layer P2P service control abstraction wrapping Tentacle's [`ServiceAsyncControl`].
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+pub trait P2pServiceControl: Send + Sync {
+    async fn send_message_to(
+        &self,
+        session_id: SessionId,
+        proto_id: ProtocolId,
+        data: PeerFrameBytes,
+    ) -> crate::Result<()>;
+    async fn disconnect(&self, session_id: SessionId) -> crate::Result<()>;
+    async fn dial(&self, address: Multiaddr, target: TargetProtocol) -> crate::Result<()>;
+    async fn close(&self) -> crate::Result<()>;
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl P2pServiceControl for ServiceAsyncControl {
+    async fn send_message_to(
+        &self,
+        session_id: SessionId,
+        proto_id: ProtocolId,
+        data: PeerFrameBytes,
+    ) -> crate::Result<()> {
+        ServiceAsyncControl::send_message_to(self, session_id, proto_id, data).await?;
+        Ok(())
+    }
+
+    async fn disconnect(&self, session_id: SessionId) -> crate::Result<()> {
+        ServiceAsyncControl::disconnect(self, session_id).await?;
+        Ok(())
+    }
+
+    async fn dial(&self, address: Multiaddr, target: TargetProtocol) -> crate::Result<()> {
+        ServiceAsyncControl::dial(self, address, target).await?;
+        Ok(())
+    }
+
+    async fn close(&self) -> crate::Result<()> {
+        ServiceAsyncControl::close(self).await?;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
 struct P2pFiberPeer {
-    control: ServiceAsyncControl,
+    control: Arc<dyn P2pServiceControl>,
     session_id: SessionId,
 }
 
@@ -8115,7 +8122,7 @@ where
             .schedule_peer_reconnect_backoff(peer_id.clone(), 0);
     }
 
-    async fn on_peer_connected(&mut self, remote_pubkey: Pubkey, session: &SessionContext) {
+    async fn on_peer_connected(&mut self, remote_pubkey: Pubkey, session: &PeerSession) {
         debug!("Peer {:?} connected", remote_pubkey);
         self.fiber.p2p_peers.insert(
             remote_pubkey,
@@ -8264,35 +8271,16 @@ where
     }
 
     async fn disconnect_peer_for_message_policy(&mut self, pubkey: Pubkey) {
-        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        if self.fiber.simulated_peers.contains_key(&pubkey) {
-            warn!(
-                peer = format!("{pubkey:?}"),
-                "Temporarily banning simulated peer after repeated invalid Fiber messages"
-            );
-            self.fiber.disconnect_simulated_peer(pubkey);
-            if let Some(tx) = &self.fiber.simulated_peer_disconnect {
-                let _ = tx.send(pubkey);
-            }
-            return;
-        }
-        let Some(session_id) = self
-            .public
-            .peer_session_map
-            .get(&pubkey)
-            .map(|peer| peer.session_id)
-        else {
+        let Some(peer) = self.fiber.p2p_peers.get(&pubkey).cloned() else {
             return;
         };
         warn!(
             peer = format!("{pubkey:?}"),
-            session = format!("{session_id:?}"),
             "Temporarily banning peer after repeated invalid Fiber messages"
         );
-        if let Err(err) = self.public.control.disconnect(session_id).await {
+        if let Err(err) = peer.control.disconnect(peer.session_id).await {
             error!(
                 peer = format!("{pubkey:?}"),
-                session = format!("{session_id:?}"),
                 %err,
                 "Failed to disconnect peer banned by Fiber message policy"
             );
@@ -8367,7 +8355,8 @@ where
         info.features = Some(init_msg.features);
         debug_event!(FiberActorRef::from_network(&myself), "PeerInit");
         if let Some(channels) = self.fiber.peer_channel_index.get_channels(&peer_pubkey) {
-            let channel_ids = channels.into_iter().collect::<Vec<_>>();
+            let mut channel_ids = channels.into_iter().collect::<Vec<_>>();
+            channel_ids.sort_unstable();
             if !channel_ids.is_empty() {
                 let session_id = self
                     .public
@@ -9209,10 +9198,6 @@ where
     }
 
     fn is_peer_available(&self, pubkey: &Pubkey) -> bool {
-        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        if self.simulated_peers.contains_key(pubkey) {
-            return true;
-        }
         self.p2p_peers.contains_key(pubkey) || self.in_process_peers.contains_key(pubkey)
     }
 
@@ -9281,15 +9266,10 @@ where
     }
 
     fn check_feature_compatibility(&self, pubkey: &Pubkey) -> ProcessingChannelResult {
-        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        let simulated_features = self.simulated_peers.get(pubkey).map(|peer| &peer.features);
-        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
-        let simulated_features: Option<&FeatureVector> = None;
         let peer_features = self
             .in_process_peers
             .get(pubkey)
             .map(|peer| &peer.features)
-            .or(simulated_features)
             .or_else(|| self.p2p_peer_features.get(pubkey));
         if let Some(peer_features) = peer_features {
             // check peer features
@@ -9608,23 +9588,15 @@ where
                 .map_err(|error| Error::InternalError(anyhow::anyhow!(error.to_string())))?;
             return Ok(());
         }
-        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        if let Some(peer) = self.simulated_peers.get(pubkey) {
-            return peer
-                .sender
-                .send(message)
-                .await
-                .map_err(|_| Error::PeerNotFound(*pubkey));
-        }
         if let Some(peer) = self.p2p_peers.get(pubkey) {
-            peer.control
+            return peer
+                .control
                 .send_message_to(
                     peer.session_id,
                     FIBER_PROTOCOL_ID,
                     message.to_molecule_bytes(),
                 )
-                .await?;
-            return Ok(());
+                .await;
         }
         Err(Error::PeerNotFound(*pubkey))
     }
@@ -10290,44 +10262,6 @@ where
         }
     }
 
-    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-    fn disconnect_simulated_peer(&mut self, pubkey: Pubkey) {
-        if self.simulated_peers.remove(&pubkey).is_none() {
-            return;
-        }
-        if self.p2p_peers.contains_key(&pubkey) || self.in_process_peers.contains_key(&pubkey) {
-            return;
-        }
-        if let Some(channel_ids) = self.peer_channel_index.get_channels(&pubkey) {
-            let mut channel_ids: Vec<_> = channel_ids.into_iter().collect();
-            channel_ids.sort_unstable();
-            for channel_id in channel_ids {
-                if let Some(channel) = self.channels.get(&channel_id) {
-                    if let Err(error) = channel
-                        .send_message(ChannelActorMessage::Event(ChannelEvent::PeerDisconnected))
-                    {
-                        error!(
-                            "Failed to disconnect simulated channel actor {:x}: {:?}",
-                            channel_id, error
-                        );
-                    }
-                }
-            }
-        }
-        let mut failed_channels = self
-            .to_be_accepted_channels
-            .map
-            .iter()
-            .filter(|(_, (peer_pubkey, _))| *peer_pubkey == pubkey)
-            .map(|(channel_id, _)| *channel_id)
-            .collect::<Vec<_>>();
-        failed_channels.sort_unstable();
-        for channel_id in failed_channels {
-            self.store.delete_channel_open_record(&channel_id);
-            self.to_be_accepted_channels.remove(&channel_id);
-        }
-    }
-
     fn prune_expired_to_be_accepted_channels(&mut self) {
         let now_ms = now_timestamp_as_millis_u64();
         let mut expired = self.to_be_accepted_channels.prune_expired(now_ms);
@@ -10837,19 +10771,7 @@ where
                     const MAX_ATTEMPTS: usize = 5;
                     let mut backoff = Duration::from_millis(500);
                     for attempt in 1..=MAX_ATTEMPTS {
-                        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-                        let decision_res = if let Some(sim_err) =
-                            crate::simulation::maybe_fail_lsp_payment_outcome(
-                                sim_node_pubkey,
-                                session_key.payment_hash,
-                            ) {
-                            Err(sim_err.to_string())
-                        } else {
-                            port.decide_payment_outcome(request.clone()).await
-                        };
-                        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
-                        let decision_res = port.decide_payment_outcome(request.clone()).await;
-                        match decision_res {
+                        match port.decide_payment_outcome(request.clone()).await {
                             Ok(PaymentOutcomeDecision::SettleUpstream) => {
                                 #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
                                 crate::simulation::before_lsp_settling_upstream(
@@ -11403,8 +11325,6 @@ where
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
         if let Some(simulation) = &self.core.simulation {
             let policy = simulation.policy.clone();
-            let service = ServiceBuilder::<SecioKeyPair>::default()
-                .build(NetworkServiceHandle::new(myself.clone(), policy.clone()));
             let private_key = simulation.key.clone();
             let features = config.gen_node_features();
             let state_to_be_persisted = self
@@ -11437,7 +11357,7 @@ where
                 announced_addrs,
                 auto_announce: config.auto_announce_node(),
                 last_node_announcement_message: None,
-                control: service.control().clone(),
+                control: simulation.control.clone(),
                 peer_message_policy: policy,
                 #[cfg(not(target_arch = "wasm32"))]
                 onion_service_token: None,
@@ -11752,7 +11672,7 @@ where
             announced_addrs,
             auto_announce: config.auto_announce_node(),
             last_node_announcement_message: None,
-            control,
+            control: Arc::new(control),
             peer_message_policy,
             #[cfg(not(target_arch = "wasm32"))]
             onion_service_token,
@@ -12048,7 +11968,7 @@ impl ServiceProtocol for FiberProtocolHandle {
                 &self.actor,
                 NetworkActorMessage::new_event(PublicNetworkEvent::PeerConnected(
                     pubkey,
-                    context.session.clone(),
+                    PeerSession::from(context.session),
                 )),
             );
         } else {
@@ -12063,7 +11983,7 @@ impl ServiceProtocol for FiberProtocolHandle {
                     &self.actor,
                     NetworkActorMessage::new_event(PublicNetworkEvent::PeerDisconnected(
                         super::types::pubkey_from_tentacle(pubkey.clone()),
-                        context.session.clone(),
+                        PeerSession::from(context.session),
                     )),
                 );
             }

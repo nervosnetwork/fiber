@@ -26,7 +26,7 @@ use tentacle::{
     async_trait as tasync_trait,
     builder::MetaBuilder,
     bytes::Bytes,
-    context::{ProtocolContext, ProtocolContextMutRef, SessionContext},
+    context::{ProtocolContext, ProtocolContextMutRef},
     multiaddr::Protocol,
     secio::PeerId,
     service::{ProtocolHandle, ProtocolMeta, ServiceAsyncControl, SessionType},
@@ -508,21 +508,20 @@ impl SimulatedGossipHandle {
         session_id: SessionId,
         outbound: bool,
     ) -> crate::Result<()> {
-        let ty = if outbound {
-            SessionType::Outbound
-        } else {
-            SessionType::Inbound
-        };
         self.actor
-            .send_message(GossipActorMessage::SimulatedPeerConnected(
-                peer, session_id, ty,
+            .send_message(GossipActorMessage::PeerConnected(
+                peer,
+                super::network::PeerSession::from_raw(session_id.value(), outbound),
             ))
             .map_err(|err| Error::InternalError(anyhow::anyhow!("gossip actor unavailable: {err}")))
     }
 
     pub fn peer_disconnected(&self, peer: Pubkey) -> crate::Result<()> {
         self.actor
-            .send_message(GossipActorMessage::SimulatedPeerDisconnected(peer))
+            .send_message(GossipActorMessage::PeerDisconnected(
+                peer,
+                super::network::PeerSession::from_raw(0, false),
+            ))
             .map_err(|err| Error::InternalError(anyhow::anyhow!("gossip actor unavailable: {err}")))
     }
 
@@ -568,14 +567,10 @@ pub(crate) enum GossipActorMessage {
     ReceivedControl(ServiceAsyncControl),
     #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
     SetSimulatedTransport(Arc<dyn SimulatedGossipTransport>),
-    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-    SimulatedPeerConnected(Pubkey, SessionId, SessionType),
-    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-    SimulatedPeerDisconnected(Pubkey),
 
     // Network events to be processed by this actor.
-    PeerConnected(Pubkey, SessionContext),
-    PeerDisconnected(Pubkey, SessionContext),
+    PeerConnected(Pubkey, super::network::PeerSession),
+    PeerDisconnected(Pubkey, super::network::PeerSession),
 
     // The function of TickNetworkMaintenance is to maintain the network state.
     // Currently it will do the following things:
@@ -4276,34 +4271,7 @@ where
                     myself.send_message(GossipActorMessage::TickNetworkMaintenance)?;
                 }
             }
-            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-            GossipActorMessage::SimulatedPeerConnected(pubkey, session_id, session_ty) => {
-                if state.is_peer_connected(&pubkey) {
-                    return Ok(());
-                }
-                state
-                    .peer_states
-                    .insert(pubkey, PeerState::new(session_id, session_ty));
-                if state
-                    .policy
-                    .is_banned(&pubkey, now_timestamp_as_millis_u64())
-                {
-                    state.disconnect_banned_peer_if_needed(&pubkey).await;
-                } else if state.has_transport() {
-                    myself.send_message(GossipActorMessage::TickNetworkMaintenance)?;
-                }
-            }
             GossipActorMessage::PeerDisconnected(pubkey, _session) => {
-                state.peer_states.remove(&pubkey);
-                state.drop_delayed_outbound_messages_for_peer(
-                    &pubkey,
-                    now_timestamp_as_millis_u64(),
-                );
-                state.policy.remove_outbound_peer(&pubkey);
-                state.schedule_next_delayed_flush();
-            }
-            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-            GossipActorMessage::SimulatedPeerDisconnected(pubkey) => {
                 state.peer_states.remove(&pubkey);
                 state.drop_delayed_outbound_messages_for_peer(
                     &pubkey,
@@ -4775,7 +4743,7 @@ impl ServiceProtocol for GossipProtocolHandle {
         if let Some(remote_pubkey) = context.session.remote_pubkey.clone() {
             let _ = self.actor.send_message(GossipActorMessage::PeerConnected(
                 super::types::pubkey_from_tentacle(remote_pubkey),
-                context.session.clone(),
+                super::network::PeerSession::from(context.session),
             ));
         } else {
             warn!("Peer connected without remote pubkey {:?}", context.session);
@@ -4797,7 +4765,7 @@ impl ServiceProtocol for GossipProtocolHandle {
                     .actor
                     .send_message(GossipActorMessage::PeerDisconnected(
                         super::types::pubkey_from_tentacle(remote_pubkey.clone()),
-                        context.session.clone(),
+                        super::network::PeerSession::from(context.session),
                     ));
             }
             None => {

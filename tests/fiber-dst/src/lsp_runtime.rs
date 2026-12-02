@@ -1,11 +1,18 @@
 //! Hosted LSP service and production Biscuit-authenticated JSON-RPC stack in-memory for Fiber DST.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use biscuit_auth::{macros::biscuit, Algorithm, KeyPair, PrivateKey};
 use ckb_types::packed::Script;
+use fnn::fiber::delivery::{
+    DeliveryDecision, HostedDeliveryPort, PaymentOutcomeDecision, PaymentOutcomeRequest,
+    SettledPaymentOutcome, TrampolineForwardingRequest,
+};
 use fnn::fiber::network::{NetworkActorMessage, PublicNetworkCommand};
+use fnn::fiber::types::{Hash256, Pubkey};
 use fnn::fiber::{FiberConfig, Privkey};
 use fnn::lsp::{
     BiscuitTokenIssuer, FiberTenantRuntimeFactory, LspConfig, LspDeliveryPort, LspService,
@@ -29,10 +36,84 @@ use jsonrpsee::RpcModule;
 use ractor::{Actor, ActorRef};
 use tower::Service;
 
+/// Decorator around `LspDeliveryPort` that injects transient failures into
+/// `decide_payment_outcome` at the `HostedDeliveryPort` trait boundary.
+#[derive(Debug)]
+struct FaultInjectingDeliveryPort {
+    inner: Arc<dyn HostedDeliveryPort>,
+    outcome_failures: Mutex<BTreeMap<Hash256, (usize, Arc<AtomicUsize>)>>,
+}
+
+impl FaultInjectingDeliveryPort {
+    fn new(inner: Arc<dyn HostedDeliveryPort>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            outcome_failures: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    fn fail_payment_outcome(&self, payment_hash: Hash256, failures: usize) -> Arc<AtomicUsize> {
+        let hits = Arc::new(AtomicUsize::new(0));
+        self.outcome_failures
+            .lock()
+            .expect("outcome_failures lock")
+            .insert(payment_hash, (failures, hits.clone()));
+        hits
+    }
+}
+
+#[async_trait::async_trait]
+impl HostedDeliveryPort for FaultInjectingDeliveryPort {
+    async fn accept_trampoline_delivery(
+        &self,
+        request: TrampolineForwardingRequest,
+    ) -> Result<DeliveryDecision, String> {
+        self.inner.accept_trampoline_delivery(request).await
+    }
+
+    async fn decide_payment_outcome(
+        &self,
+        request: PaymentOutcomeRequest,
+    ) -> Result<PaymentOutcomeDecision, String> {
+        let injected_err = {
+            let mut map = self.outcome_failures.lock().expect("outcome_failures lock");
+            if let Some(entry) = map.get_mut(&request.session_key.payment_hash) {
+                if entry.0 == 0 {
+                    map.remove(&request.session_key.payment_hash);
+                    None
+                } else {
+                    entry.0 -= 1;
+                    entry.1.fetch_add(1, Ordering::Relaxed);
+                    if entry.0 == 0 {
+                        map.remove(&request.session_key.payment_hash);
+                    }
+                    Some("simulated transient decide_payment_outcome failure".to_string())
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(err) = injected_err {
+            return Err(err);
+        }
+        self.inner.decide_payment_outcome(request).await
+    }
+
+    fn report_settled_payment(&self, outcome: SettledPaymentOutcome) {
+        self.inner.report_settled_payment(outcome);
+    }
+
+    fn report_tenant_channel(&self, tenant_pubkey: Pubkey, channel_id: Hash256, online: bool) {
+        self.inner
+            .report_tenant_channel(tenant_pubkey, channel_id, online);
+    }
+}
+
 /// Hosted LSP service and production Biscuit-authenticated JSON-RPC stack running in-memory.
 pub struct SimulatedLspRuntime {
     pub lsp_actor: ActorRef<LspServiceMessage>,
     pub admin_token: String,
+    delivery_port: Arc<FaultInjectingDeliveryPort>,
     methods: jsonrpsee::Methods,
     subscription_module: RpcModule<()>,
     auth: Arc<BiscuitAuth>,
@@ -53,6 +134,12 @@ impl Drop for SimulatedLspRuntime {
 }
 
 impl SimulatedLspRuntime {
+    /// Inject `failures` consecutive transient errors into `HostedDeliveryPort::decide_payment_outcome`.
+    pub fn fail_payment_outcome(&self, payment_hash: Hash256, failures: usize) -> Arc<AtomicUsize> {
+        self.delivery_port
+            .fail_payment_outcome(payment_hash, failures)
+    }
+
     /// Execute a single raw JSON-RPC request through production `BiscuitAuthMiddleware`
     /// and `build_rpc_server_config`, returning `(http_status_code, response_body)`.
     pub async fn call_rpc_with_status(
@@ -206,12 +293,11 @@ pub async fn start_lsp_runtime(
     )
     .await?;
 
+    let delivery_port =
+        FaultInjectingDeliveryPort::new(LspDeliveryPort::new(lsp_actor.clone(), store.clone()));
     node.actor
         .send_message(NetworkActorMessage::new_command(
-            PublicNetworkCommand::SetDeliveryPort(LspDeliveryPort::new(
-                lsp_actor.clone(),
-                store.clone(),
-            )),
+            PublicNetworkCommand::SetDeliveryPort(delivery_port.clone()),
         ))
         .map_err(|err| anyhow::anyhow!("attach LSP delivery port: {err}"))?;
 
@@ -290,6 +376,7 @@ pub async fn start_lsp_runtime(
     Ok(SimulatedLspRuntime {
         lsp_actor,
         admin_token,
+        delivery_port,
         methods: modules.into(),
         subscription_module,
         auth,

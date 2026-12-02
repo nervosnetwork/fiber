@@ -29,7 +29,6 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     ckb::{
-        config::{new_default_cell_collector, CKB_RPC_TIMEOUT},
         contracts::{get_cell_deps_sync, get_script_by_contract, Contract},
         signer::LocalSigner,
         CkbConfig,
@@ -39,7 +38,6 @@ use crate::{
         tracked_settlement_tlcs, verify_and_select_settlement_data_with_superseded,
         OnChainTlcSettlement, TrackedSettlementTlc,
     },
-    now_timestamp_as_millis_u64,
     utils::{
         actor::ActorHandleLogGuard,
         arithmetic::{
@@ -67,8 +65,8 @@ pub const DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECONDS: u64 = 60;
 pub struct WatchtowerActor<S> {
     signing_events: crate::signing::SigningEvents,
     store: S,
-    #[cfg(feature = "simulation")]
-    simulated_chain: Option<Arc<dyn super::chain::SimulatedWatchtowerBackend>>,
+    chain: Option<Arc<dyn WatchtowerChain>>,
+    signer: Option<LocalSigner>,
 }
 
 const ACTOR_HANDLE_WARN_THRESHOLD_MS: u64 = 15_000;
@@ -103,8 +101,8 @@ impl<S: WatchtowerStore> WatchtowerActor<S> {
         Self {
             store,
             signing_events: Default::default(),
-            #[cfg(feature = "simulation")]
-            simulated_chain: None,
+            chain: None,
+            signer: None,
         }
     }
 
@@ -114,12 +112,15 @@ impl<S: WatchtowerStore> WatchtowerActor<S> {
         self
     }
 
-    #[cfg(feature = "simulation")]
-    pub fn with_simulated_chain(
-        mut self,
-        chain: Arc<dyn super::chain::SimulatedWatchtowerBackend>,
-    ) -> Self {
-        self.simulated_chain = Some(chain);
+    /// Inject a custom `WatchtowerChain` backend instead of constructing an RPC client per check.
+    pub fn with_chain(mut self, chain: Arc<dyn WatchtowerChain>) -> Self {
+        self.chain = Some(chain);
+        self
+    }
+
+    /// Inject a `LocalSigner` directly instead of reading the key file from `CkbConfig`.
+    pub fn with_signer(mut self, signer: LocalSigner) -> Self {
+        self.signer = Some(signer);
         self
     }
 }
@@ -163,13 +164,10 @@ where
         _myself: ActorRef<Self::Msg>,
         config: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
-        #[cfg(feature = "simulation")]
-        let signer = match &self.simulated_chain {
-            Some(chain) => chain.signer(),
+        let signer = match &self.signer {
+            Some(signer) => signer.clone(),
             None => LocalSigner::new(config.read_secret_key()?),
         };
-        #[cfg(not(feature = "simulation"))]
-        let signer = LocalSigner::new(config.read_secret_key()?);
         Ok(Self::State {
             config,
             signer,
@@ -262,24 +260,6 @@ where
                 .store
                 .remove_watch_preimage(NodeId::local(), payment_hash),
             WatchtowerMessage::PeriodicCheck => {
-                #[cfg(feature = "simulation")]
-                if let Some(chain) = &self.simulated_chain {
-                    let mut channels = self.store.get_watch_channels_with_nodes();
-                    channels.sort_by_key(|(node, channel)| (node.to_string(), channel.channel_id));
-                    let now_ms = crate::now_timestamp_as_millis_u64();
-                    let mut collector = chain.collector();
-                    scan_channels(
-                        &self.signing_events,
-                        &self.store,
-                        &state.signer,
-                        chain.as_ref(),
-                        collector.as_mut(),
-                        channels,
-                        now_ms,
-                    )
-                    .await;
-                    return Ok(());
-                }
                 // Check if a periodic check is already running
                 if state
                     .periodic_check_running
@@ -289,19 +269,39 @@ where
                     info!("PeriodicCheck is already running, skipping this check");
                     return Ok(());
                 }
-                // Spawn the periodic check task
                 let events = self.signing_events.clone();
                 let store = self.store.clone();
                 let rpc_url = state.config.rpc_url.clone();
                 let periodic_check_running = state.periodic_check_running.clone();
                 let signer = state.signer.clone();
+                let chain = self.chain.clone();
+
+                #[cfg(feature = "simulation")]
+                {
+                    // Run inline on the single-threaded simulation runtime so virtual time,
+                    // RNG, and actor turn boundaries remain deterministic.
+                    let _guard = PeriodicCheckGuard(periodic_check_running);
+                    let chain: Arc<dyn WatchtowerChain> = chain.unwrap_or_else(|| {
+                        Arc::new(super::chain::RpcWatchtowerChain::new(rpc_url))
+                    });
+                    run_periodic_check_with_chain(&events, &store, &signer, chain.as_ref()).await;
+                }
+                #[cfg(not(feature = "simulation"))]
                 tokio::task::spawn_blocking(move || {
                     // Use RAII guard to ensure flag is reset even on panic
                     let _guard = PeriodicCheckGuard(periodic_check_running);
                     info!("PeriodicCheck started");
-                    let start = now_timestamp_as_millis_u64();
-                    run_periodic_check(&events, store, signer, rpc_url);
-                    let elapsed = now_timestamp_as_millis_u64().saturating_sub(start);
+                    let start = crate::now_timestamp_as_millis_u64();
+                    let chain: Arc<dyn WatchtowerChain> = chain.unwrap_or_else(|| {
+                        Arc::new(super::chain::RpcWatchtowerChain::new(rpc_url))
+                    });
+                    futures::executor::block_on(run_periodic_check_with_chain(
+                        &events,
+                        &store,
+                        &signer,
+                        chain.as_ref(),
+                    ));
+                    let elapsed = crate::now_timestamp_as_millis_u64().saturating_sub(start);
                     info!("PeriodicCheck finished elapsed: {}ms", elapsed);
                 });
             }
@@ -319,48 +319,39 @@ impl Drop for PeriodicCheckGuard {
     }
 }
 
-fn run_periodic_check<S>(
+async fn run_periodic_check_with_chain<S>(
     events: &crate::signing::SigningEvents,
-    store: S,
-    signer: LocalSigner,
-    rpc_url: String,
+    store: &S,
+    signer: &LocalSigner,
+    chain: &(impl WatchtowerChain + ?Sized),
 ) where
     S: WatchtowerStore + Send + Sync + 'static,
 {
-    // Each cell it picks is held at once, so an opening cannot pick it meanwhile (`held_cells`).
-    let mut cell_collector = crate::ckb::held_cells::TakingCollector::new(
-        new_default_cell_collector(&rpc_url),
-        crate::ckb::held_cells::Taker::Watchtower,
-        rpc_url.clone(),
-    );
-    let channels = store.get_watch_channels_with_nodes();
+    let mut cell_collector = chain.cell_collector();
+    let mut channels = store.get_watch_channels_with_nodes();
+    channels.sort_by_key(|(node, channel)| (node.to_string(), channel.channel_id));
     let now_ms = crate::now_timestamp_as_millis_u64();
     // Not the cells an opening put in its funding, nor those of this watchtower's own
     // transactions still in the pool (`held_cells`).
-    if let Err(err) = crate::ckb::held_cells::lock_held(&mut cell_collector, now_ms) {
+    if let Err(err) = crate::ckb::held_cells::lock_held(cell_collector.as_mut(), now_ms) {
         error!("Failed to lock held cells: {:?}", err);
     }
 
-    // One client for the round: building one loads the TLS root store, about 6 ms of CPU, and it
-    // was built for every watched channel.
-    let ckb_client = CkbRpcClient::with_builder(&rpc_url, |builder| {
-        builder.timeout(CKB_RPC_TIMEOUT).no_proxy()
-    })
-    .expect("create ckb rpc client should not fail");
     for (channel_node_id, channel_data) in channels {
         let channel_id = channel_data.channel_id;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            check_watch_channel(
+        let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+            check_watch_channel_on_chain(
                 events,
-                &store,
-                &signer,
-                &ckb_client,
-                &mut cell_collector,
+                store,
+                signer,
+                chain,
+                cell_collector.as_mut(),
                 channel_node_id,
                 channel_data,
                 now_ms,
-            );
-        }));
+            ),
+        ))
+        .await;
         if let Err(payload) = result {
             let msg = payload
                 .downcast_ref::<&str>()
@@ -376,32 +367,7 @@ fn run_periodic_check<S>(
     }
 }
 
-#[cfg(feature = "simulation")]
-#[allow(clippy::too_many_arguments)]
-async fn scan_channels<S: WatchtowerStore>(
-    events: &crate::signing::SigningEvents,
-    store: &S,
-    signer: &LocalSigner,
-    ckb_client: &(impl WatchtowerChain + ?Sized),
-    cell_collector: &mut dyn CellCollector,
-    channels: Vec<(NodeId, ChannelData)>,
-    now_ms: u64,
-) {
-    for (channel_node_id, channel_data) in channels {
-        check_watch_channel_on_chain(
-            events,
-            store,
-            signer,
-            ckb_client,
-            cell_collector,
-            channel_node_id,
-            channel_data,
-            now_ms,
-        )
-        .await;
-    }
-}
-
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn check_watch_channel<S: WatchtowerStore>(
     events: &crate::signing::SigningEvents,

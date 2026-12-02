@@ -50,6 +50,7 @@ impl SimulatedChain {
         entropy: [u8; 32],
         store: Store,
         access: SimulatedChainAccess,
+        control: Arc<dyn fnn::fiber::network::P2pServiceControl>,
     ) -> anyhow::Result<SimulatedNode> {
         fnn::simulation::start_node(
             config,
@@ -59,6 +60,7 @@ impl SimulatedChain {
             self.state.clone(),
             Box::new(access.clone()),
             Arc::new(access),
+            control,
         )
         .await
     }
@@ -82,7 +84,8 @@ impl SimulatedChain {
         )?);
         let actor = WatchtowerActor::new(store)
             .with_signing_events(signing_events)
-            .with_simulated_chain(chain);
+            .with_signer(chain.signer())
+            .with_chain(chain);
         Ok(Actor::spawn(None, actor, Default::default()).await?)
     }
 

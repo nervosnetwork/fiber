@@ -31,7 +31,7 @@ use fnn::ckb::{
     tests::test_utils::{CellStatus, MockChainState, SimulatedChainDriver},
 };
 use fnn::fiber_types::{Hash256, Privkey};
-use fnn::watchtower::{SimulatedWatchtowerBackend, WatchtowerChain};
+use fnn::watchtower::WatchtowerChain;
 
 use crate::chain_fault::{ChainEndpoint, SimulatedChainAccess};
 
@@ -255,18 +255,8 @@ impl SimulatedWatchtowerChain {
             .await
             .map_err(RpcError::Other)
     }
-}
-
-impl SimulatedWatchtowerBackend for SimulatedWatchtowerChain {
-    fn signer(&self) -> LocalSigner {
+    pub(crate) fn signer(&self) -> LocalSigner {
         self.signer.clone()
-    }
-
-    fn collector(&self) -> Box<dyn CellCollector + Send> {
-        Box::new(SimulatedFeeCollector {
-            state: self.state.clone(),
-            locked: BTreeSet::new(),
-        })
     }
 }
 
@@ -447,6 +437,13 @@ fn page<T>(
 impl WatchtowerChain for SimulatedWatchtowerChain {
     fn can_submit(&self) -> bool {
         self.can_submit
+    }
+
+    fn cell_collector(&self) -> Box<dyn CellCollector + Send> {
+        Box::new(SimulatedFeeCollector {
+            state: self.state.clone(),
+            locked: BTreeSet::new(),
+        })
     }
     async fn get_transaction(
         &self,
