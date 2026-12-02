@@ -201,6 +201,29 @@ impl InvoiceStore for MockStore {
     fn get_invoice_status(&self, id: &Hash256) -> Option<CkbInvoiceStatus> {
         self.invoice_statuses.borrow().get(id).cloned()
     }
+
+    fn expire_received_invoice_if_unsettled(&self, id: &Hash256) -> Result<bool, InvoiceError> {
+        if self.get_invoice_status(id) != Some(CkbInvoiceStatus::Received)
+            || self.preimages.borrow().contains_key(id)
+        {
+            return Ok(false);
+        }
+        self.invoice_statuses
+            .borrow_mut()
+            .insert(*id, CkbInvoiceStatus::Expired);
+        Ok(true)
+    }
+
+    fn list_received_invoice_hashes(&self) -> Vec<Hash256> {
+        let mut hashes: Vec<Hash256> = self
+            .invoice_statuses
+            .borrow()
+            .iter()
+            .filter_map(|(hash, status)| (*status == CkbInvoiceStatus::Received).then_some(*hash))
+            .collect();
+        hashes.sort_unstable();
+        hashes
+    }
 }
 
 impl PreimageStore for MockStore {
@@ -2549,5 +2572,339 @@ fn test_amountless_mpp_manual_invoice_onchain_uses_declared_total() {
     assert_eq!(
         store_complete.get_invoice_status(&payment_hash),
         Some(CkbInvoiceStatus::Received)
+    );
+}
+
+#[test]
+fn test_issue3_expire_received_invoice_does_not_overwrite_concurrent_cancel() {
+    use crate::fiber::settle_tlc_set_command::expire_received_invoice_if_unfulfillable;
+    use crate::store::{open_store_with_migration, Store};
+    use crate::tests::test_utils::TempDir;
+
+    struct CancelDuringHoldScanStore {
+        inner: Store,
+        target_hash: Hash256,
+        triggered: Cell<bool>,
+    }
+
+    impl InvoiceStore for CancelDuringHoldScanStore {
+        fn get_invoice(&self, id: &Hash256) -> Option<CkbInvoice> {
+            self.inner.get_invoice(id)
+        }
+
+        fn insert_invoice(
+            &self,
+            invoice: CkbInvoice,
+            preimage: Option<Hash256>,
+        ) -> Result<(), InvoiceError> {
+            self.inner.insert_invoice(invoice, preimage)
+        }
+
+        fn update_invoice_status(
+            &self,
+            id: &Hash256,
+            status: CkbInvoiceStatus,
+        ) -> Result<(), InvoiceError> {
+            self.inner.update_invoice_status(id, status)
+        }
+
+        fn get_invoice_status(&self, id: &Hash256) -> Option<CkbInvoiceStatus> {
+            self.inner.get_invoice_status(id)
+        }
+
+        fn has_invoice_preimage(&self, id: &Hash256) -> bool {
+            self.inner.has_invoice_preimage(id)
+        }
+
+        fn expire_received_invoice_if_unsettled(&self, id: &Hash256) -> Result<bool, InvoiceError> {
+            self.inner.expire_received_invoice_if_unsettled(id)
+        }
+
+        fn list_received_invoice_hashes(&self) -> Vec<Hash256> {
+            self.inner.list_received_invoice_hashes()
+        }
+    }
+
+    impl PreimageStore for CancelDuringHoldScanStore {
+        fn insert_preimage(&self, payment_hash: Hash256, preimage: Hash256) {
+            self.inner.insert_preimage(payment_hash, preimage);
+        }
+
+        fn remove_preimage(&self, payment_hash: &Hash256) {
+            self.inner.remove_preimage(payment_hash);
+        }
+
+        fn get_preimage(&self, payment_hash: &Hash256) -> Option<Hash256> {
+            self.inner.get_preimage(payment_hash)
+        }
+    }
+
+    impl ChannelActorStateStore for CancelDuringHoldScanStore {
+        fn get_ordinary_trampoline_context(
+            &self,
+            payment_hash: Hash256,
+        ) -> Option<fiber_types::TrampolineContext> {
+            self.inner.get_ordinary_trampoline_context(payment_hash)
+        }
+
+        fn trampoline_payment_session_for_tlc(
+            &self,
+            payment_hash: Hash256,
+            channel_id: Hash256,
+            tlc_id: u64,
+        ) -> Option<crate::fiber_types::PaymentSessionKey> {
+            self.inner
+                .trampoline_payment_session_for_tlc(payment_hash, channel_id, tlc_id)
+        }
+
+        fn get_channel_actor_state(&self, id: &Hash256) -> Option<ChannelActorState> {
+            self.inner.get_channel_actor_state(id)
+        }
+
+        fn insert_channel_actor_state(&self, state: ChannelActorState) {
+            self.inner.insert_channel_actor_state(state);
+        }
+
+        fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState) {
+            self.inner.move_channel_actor_state(old_id, state);
+        }
+
+        fn delete_channel_actor_state(&self, id: &Hash256) {
+            self.inner.delete_channel_actor_state(id);
+        }
+
+        fn get_channel_ids_by_pubkey(&self, pubkey: &Pubkey) -> Vec<Hash256> {
+            self.inner.get_channel_ids_by_pubkey(pubkey)
+        }
+
+        fn get_channel_states(
+            &self,
+            pubkey: Option<Pubkey>,
+        ) -> Vec<(Pubkey, Hash256, ChannelState)> {
+            self.inner.get_channel_states(pubkey)
+        }
+
+        fn get_channel_state_by_outpoint(&self, id: &OutPoint) -> Option<ChannelActorState> {
+            self.inner.get_channel_state_by_outpoint(id)
+        }
+
+        fn get_all_channel_states(&self) -> Vec<ChannelActorState> {
+            self.inner.get_all_channel_states()
+        }
+
+        fn get_channel_ids_by_payment_hash(&self, payment_hash: &Hash256) -> Vec<Hash256> {
+            self.inner.get_channel_ids_by_payment_hash(payment_hash)
+        }
+
+        fn insert_payment_custom_records(
+            &self,
+            payment_hash: &Hash256,
+            custom_records: PaymentCustomRecords,
+        ) {
+            self.inner
+                .insert_payment_custom_records(payment_hash, custom_records);
+        }
+
+        fn get_payment_custom_records(
+            &self,
+            payment_hash: &Hash256,
+        ) -> Option<PaymentCustomRecords> {
+            self.inner.get_payment_custom_records(payment_hash)
+        }
+
+        fn insert_payment_hold_tlc(&self, payment_hash: Hash256, hold_tlc: HoldTlc) {
+            self.inner.insert_payment_hold_tlc(payment_hash, hold_tlc);
+        }
+
+        fn get_payment_hold_tlcs(&self, payment_hash: Hash256) -> Vec<HoldTlc> {
+            if payment_hash == self.target_hash && !self.triggered.replace(true) {
+                self.inner
+                    .update_invoice_status(&payment_hash, CkbInvoiceStatus::Cancelled)
+                    .expect("concurrent cancel should succeed");
+            }
+            self.inner.get_payment_hold_tlcs(payment_hash)
+        }
+
+        fn get_node_hold_tlcs(&self) -> HashMap<Hash256, Vec<HoldTlc>> {
+            self.inner.get_node_hold_tlcs()
+        }
+
+        fn remove_payment_hold_tlc(
+            &self,
+            payment_hash: &Hash256,
+            channel_id: &Hash256,
+            tlc_id: u64,
+        ) {
+            self.inner
+                .remove_payment_hold_tlc(payment_hash, channel_id, tlc_id);
+        }
+
+        fn get_onchain_tlc_settlement(
+            &self,
+            channel_id: &Hash256,
+            tlc_id: TLCId,
+            payment_hash: &Hash256,
+        ) -> Option<OnChainTlcSettlement> {
+            self.inner
+                .get_onchain_tlc_settlement(channel_id, tlc_id, payment_hash)
+        }
+
+        fn store_shutdown_settlement_record(
+            &self,
+            channel_id: &Hash256,
+            record: &ShutdownSettlementRecord,
+        ) {
+            self.inner
+                .store_shutdown_settlement_record(channel_id, record);
+        }
+
+        fn get_shutdown_settlement_record(
+            &self,
+            channel_id: &Hash256,
+        ) -> Option<ShutdownSettlementRecord> {
+            self.inner.get_shutdown_settlement_record(channel_id)
+        }
+
+        fn delete_shutdown_settlement_record(&self, channel_id: &Hash256) {
+            self.inner.delete_shutdown_settlement_record(channel_id);
+        }
+
+        fn get_local_watch_channel(
+            &self,
+            channel_id: &Hash256,
+        ) -> Option<fiber_types::ChannelData> {
+            self.inner.get_local_watch_channel(channel_id)
+        }
+    }
+
+    let dir = TempDir::new("issue3-cancel-race");
+    let store =
+        open_store_with_migration(dir.as_ref(), false, 0, Box::new(|_| true), Box::new(|_| {}))
+            .expect("open store");
+
+    let payment_hash = gen_rand_sha256_hash();
+    let invoice = create_test_invoice(payment_hash, Some(1000), false);
+    store.insert_invoice(invoice, None).expect("insert invoice");
+    store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .expect("mark invoice received");
+
+    let wrapper = CancelDuringHoldScanStore {
+        inner: store,
+        target_hash: payment_hash,
+        triggered: Cell::new(false),
+    };
+
+    assert!(!expire_received_invoice_if_unfulfillable(
+        &wrapper,
+        payment_hash
+    ));
+    assert!(wrapper.triggered.get());
+    assert_eq!(
+        wrapper.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Cancelled)
+    );
+}
+
+#[test]
+fn test_issue4_reopen_store_recovers_expired_received_invoice_after_last_hold_removed() {
+    use crate::fiber::settle_tlc_set_command::reconcile_received_invoices_expiry;
+    use crate::store::open_store_with_migration;
+    use crate::store::sample::StoreSample;
+    use crate::tests::test_utils::TempDir;
+
+    let dir = TempDir::new("issue4-split-write-recovery");
+    let payment_hash = gen_rand_sha256_hash();
+    let channel_id = gen_rand_sha256_hash();
+    let tlc_id = 0u64;
+
+    {
+        let store =
+            open_store_with_migration(dir.as_ref(), false, 0, Box::new(|_| true), Box::new(|_| {}))
+                .expect("open store");
+
+        let invoice = create_test_invoice(payment_hash, Some(1000), false);
+        store.insert_invoice(invoice, None).expect("insert invoice");
+        store
+            .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+            .expect("mark invoice received");
+
+        let mut channel_state = ChannelActorState::samples(1)
+            .into_iter()
+            .next()
+            .expect("channel sample");
+        channel_state.core.id = channel_id;
+        channel_state.core.tlc_state = Default::default();
+        channel_state.core.session.remove_effects.clear();
+        channel_state
+            .core
+            .tlc_state
+            .received_tlcs
+            .tlcs
+            .push(TlcInfo {
+                status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+                tlc_id: TLCId::Received(tlc_id),
+                amount: 1000,
+                payment_hash,
+                attempt_id: None,
+                expiry: now_timestamp_as_millis_u64() + 3_600_000,
+                hash_algorithm: HashAlgorithm::Sha256,
+                onion_packet: None,
+                shared_secret: TEST_SHARED_SECRET,
+                created_at: CommitmentNumbers::default(),
+                removed_reason: None,
+                removed_confirmed_at: None,
+                forwarding_tlc: None,
+                total_amount: None,
+                payment_secret: None,
+                applied_flags: AppliedFlags::empty(),
+                upstream_tlc_key: None,
+                is_trampoline_hop: false,
+            });
+        store.insert_channel_actor_state_for_test(channel_state.clone());
+        store.insert_payment_hold_tlc(
+            payment_hash,
+            HoldTlc {
+                channel_id,
+                tlc_id,
+                hold_expire_at: now_timestamp_as_millis_u64() + 60_000,
+            },
+        );
+
+        // Simulate a crash after marking the TLC failed/removed and deleting its hold row,
+        // before the Received invoice could be transitioned to Expired.
+        channel_state.core.tlc_state.set_received_tlc_removed(
+            tlc_id,
+            RemoveTlcReason::RemoveTlcFail(fiber_types::TlcErrPacket::new(
+                TlcErr::new(TlcErrorCode::HoldTlcTimeout),
+                &TEST_SHARED_SECRET,
+            )),
+        );
+        store.insert_channel_actor_state(channel_state);
+        store.remove_payment_hold_tlc(&payment_hash, &channel_id, tlc_id);
+
+        assert!(store.get_node_hold_tlcs().is_empty());
+        assert_eq!(
+            store.get_invoice_status(&payment_hash),
+            Some(CkbInvoiceStatus::Received)
+        );
+    }
+
+    // Reopen the real Store from disk and run recovery.
+    let reopened =
+        open_store_with_migration(dir.as_ref(), false, 0, Box::new(|_| true), Box::new(|_| {}))
+            .expect("reopen store");
+
+    assert!(reopened.get_node_hold_tlcs().is_empty());
+    assert_eq!(
+        reopened.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Received)
+    );
+
+    let expired = reconcile_received_invoices_expiry(&reopened);
+    assert_eq!(expired, vec![payment_hash]);
+    assert_eq!(
+        reopened.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Expired)
     );
 }
