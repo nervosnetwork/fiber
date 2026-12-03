@@ -30,6 +30,7 @@ mod subsystems;
 mod swarm;
 mod two_node;
 mod udt;
+mod write_boundary;
 
 const PHASE_TICKS: usize = 6_000;
 
@@ -260,6 +261,8 @@ pub enum Scenario {
     /// On-chain timeout-vs-preimage race regression: adversarial payer force-closes near
     /// TLC expiry while payee reveals preimage; verify payee watchtower wins via preimage.
     OnchainTimeoutPreimageRace,
+    /// Deterministic write-boundary / Nth-write crash sweep across a multi-write protocol flow.
+    WriteBoundarySweep,
 }
 
 /// Exercise real Fiber actors and return the logical trace for cross-process replay.
@@ -377,6 +380,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                             | Scenario::AmountlessMppPartialOnchain
                             | Scenario::OnchainWatchtowerReorgResweep
                             | Scenario::OnchainTimeoutPreimageRace
+                            | Scenario::WriteBoundarySweep
                             | Scenario::HardeningProbe(
                                 HardeningProbe::SameNumberResignPreservesDeadline
                                     | HardeningProbe::IndependentCommitAndShutdownDeadlines
@@ -600,6 +604,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         driver.onchain_watchtower_reorg_resweep()
                     }
                     Scenario::OnchainTimeoutPreimageRace => driver.onchain_timeout_preimage_race(),
+                    Scenario::WriteBoundarySweep => driver.write_boundary_sweep(seed),
                     Scenario::CrashBeforeAck | Scenario::TwoNodeFaults => {
                         let channel = driver.open_channel()?;
                         match scenario {

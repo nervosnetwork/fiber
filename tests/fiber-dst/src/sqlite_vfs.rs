@@ -11,7 +11,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 
-use fiber_store::simulation::{register_vfs_resolver, BatchCommitHook, VfsBinding};
+use fiber_store::simulation::{BatchCommitHook, VfsBinding, register_vfs_resolver};
 use rusqlite::ffi::{
     self, sqlite3_file, sqlite3_filename, sqlite3_int64, sqlite3_io_methods, sqlite3_vfs,
 };
@@ -65,12 +65,21 @@ pub struct BatchTarget {
     pub delete_prefix: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NthFault {
+    op: VfsOp,
+    target_count: u64,
+    fault: DiskFault,
+}
+
 #[derive(Default)]
 struct DiskState {
     armed: Option<DiskFault>,
     batch: Option<BatchTarget>,
     skip_batches: u64,
     skip_syncs: u64,
+    nth_fault: Option<NthFault>,
+    sticky_fault: Option<DiskFault>,
     hit: Option<DiskFault>,
     fatal_hit: Option<DiskFault>,
     total_fault_hits: u64,
@@ -79,6 +88,8 @@ struct DiskState {
     read_ops: u64,
     batch_commits: u64,
     sync_ops: u64,
+    write_counter: u64,
+    sync_counter: u64,
     wal_path: Option<PathBuf>,
     synced_images: HashMap<PathBuf, Vec<u8>>,
     power_loss_active: bool,
@@ -172,6 +183,8 @@ impl SimulatedDisk {
         state.batch = None;
         state.skip_batches = 0;
         state.skip_syncs = 0;
+        state.nth_fault = None;
+        state.sticky_fault = None;
         state.hit = None;
         state.fatal_hit = None;
     }
@@ -189,6 +202,8 @@ impl SimulatedDisk {
         state.batch = Some(target);
         state.skip_batches = skip_batches;
         state.skip_syncs = 0;
+        state.nth_fault = None;
+        state.sticky_fault = None;
         state.hit = None;
         state.fatal_hit = None;
     }
@@ -215,8 +230,52 @@ impl SimulatedDisk {
         state.batch = None;
         state.skip_batches = 0;
         state.skip_syncs = skip_syncs;
+        state.nth_fault = None;
+        state.sticky_fault = None;
         state.hit = None;
         state.fatal_hit = None;
+    }
+
+    /// Deterministically fail the exact `nth` (1-based) `xSync` call from the current
+    /// `sync_count()` with `fault`, simulating power loss right between sync `nth - 1` and
+    /// sync `nth`. Once triggered, the disk stays faulted for all subsequent writes and syncs
+    /// until [`Self::clear`] is called on restart.
+    pub fn arm_fail_on_sync(&self, nth: u64, fault: DiskFault) {
+        let mut state = lock(&self.0.state);
+        state.armed = None;
+        state.batch = None;
+        state.skip_batches = 0;
+        state.skip_syncs = 0;
+        state.sticky_fault = None;
+        state.hit = None;
+        state.fatal_hit = None;
+        let target_count = state.sync_counter.saturating_add(nth.max(1));
+        state.nth_fault = Some(NthFault {
+            op: VfsOp::Sync,
+            target_count,
+            fault,
+        });
+    }
+
+    /// Deterministically fail the exact `nth` (1-based) `xWrite` call from the current
+    /// `write_count()` with `fault`, simulating power loss right between write `nth - 1` and
+    /// write `nth`. Once triggered, the disk stays faulted for all subsequent writes and syncs
+    /// until [`Self::clear`] is called on restart.
+    pub fn arm_fail_on_write(&self, nth: u64, fault: DiskFault) {
+        let mut state = lock(&self.0.state);
+        state.armed = None;
+        state.batch = None;
+        state.skip_batches = 0;
+        state.skip_syncs = 0;
+        state.sticky_fault = None;
+        state.hit = None;
+        state.fatal_hit = None;
+        let target_count = state.write_counter.saturating_add(nth.max(1));
+        state.nth_fault = Some(NthFault {
+            op: VfsOp::Write,
+            target_count,
+            fault,
+        });
     }
 
     /// Return the fault actually delivered to SQLite since the last `clear()`.
@@ -256,6 +315,24 @@ impl SimulatedDisk {
         lock(&self.0.state).sync_ops
     }
 
+    /// Resettable per-disk deterministic `xWrite` counter.
+    pub fn write_count(&self) -> u64 {
+        lock(&self.0.state).write_counter
+    }
+
+    /// Resettable per-disk deterministic `xSync` counter.
+    pub fn sync_count(&self) -> u64 {
+        lock(&self.0.state).sync_counter
+    }
+
+    /// Reset the per-disk `write_count()` and `sync_count()` counters to zero without
+    /// altering cumulative telemetry counters (`write_ops()` / `sync_ops()`).
+    pub fn reset_counters(&self) {
+        let mut state = lock(&self.0.state);
+        state.write_counter = 0;
+        state.sync_counter = 0;
+    }
+
     /// Clear the pending fault and receipt before restarting a node.
     pub fn clear(&self) {
         let mut state = lock(&self.0.state);
@@ -263,6 +340,8 @@ impl SimulatedDisk {
         state.batch = None;
         state.skip_batches = 0;
         state.skip_syncs = 0;
+        state.nth_fault = None;
+        state.sticky_fault = None;
         state.hit = None;
         state.fatal_hit = None;
         state.power_loss_active = false;
@@ -421,7 +500,7 @@ struct FileTail {
     is_main_db: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VfsOp {
     Read,
     Write,
@@ -640,10 +719,60 @@ unsafe extern "C" fn open(
 fn fault(disk: &Mutex<DiskState>, op: VfsOp) -> Option<(DiskFault, c_int)> {
     let mut state = lock(disk);
     match op {
-        VfsOp::Sync => state.sync_ops = state.sync_ops.saturating_add(1),
-        VfsOp::Write => state.write_ops = state.write_ops.saturating_add(1),
+        VfsOp::Sync => {
+            state.sync_ops = state.sync_ops.saturating_add(1);
+            state.sync_counter = state.sync_counter.saturating_add(1);
+        }
+        VfsOp::Write => {
+            state.write_ops = state.write_ops.saturating_add(1);
+            state.write_counter = state.write_counter.saturating_add(1);
+        }
         VfsOp::Read => state.read_ops = state.read_ops.saturating_add(1),
         VfsOp::Lock => {}
+    }
+    if let Some(latched) = state.sticky_fault {
+        let code = match op {
+            VfsOp::Write => match latched {
+                DiskFault::DiskFull => ffi::SQLITE_FULL,
+                _ => ffi::SQLITE_IOERR_WRITE,
+            },
+            VfsOp::Sync => ffi::SQLITE_IOERR_FSYNC,
+            VfsOp::Read | VfsOp::Lock => return None,
+        };
+        state.hit = Some(latched);
+        state.total_fault_hits = state.total_fault_hits.saturating_add(1);
+        if latched.is_fatal() {
+            state.fatal_hit = Some(latched);
+            state.fatal_fault_hits = state.fatal_fault_hits.saturating_add(1);
+        }
+        return Some((latched, code));
+    }
+    if let Some(nth) = state.nth_fault {
+        if nth.op == op {
+            let current = match op {
+                VfsOp::Write => state.write_counter,
+                VfsOp::Sync => state.sync_counter,
+                VfsOp::Read | VfsOp::Lock => 0,
+            };
+            if current >= nth.target_count {
+                let code = match (nth.fault, op) {
+                    (DiskFault::DiskFull, VfsOp::Write) => ffi::SQLITE_FULL,
+                    (_, VfsOp::Write) => ffi::SQLITE_IOERR_WRITE,
+                    (_, VfsOp::Sync) => ffi::SQLITE_IOERR_FSYNC,
+                    _ => return None,
+                };
+                state.nth_fault = None;
+                state.sticky_fault = Some(nth.fault);
+                state.hit = Some(nth.fault);
+                state.total_fault_hits = state.total_fault_hits.saturating_add(1);
+                if nth.fault.is_fatal() {
+                    state.fatal_hit = Some(nth.fault);
+                    state.fatal_fault_hits = state.fatal_fault_hits.saturating_add(1);
+                }
+                return Some((nth.fault, code));
+            }
+        }
+        return None;
     }
     let plan = state.armed?;
     if state.batch.is_some() && !ACTIVE_BATCH.with(|active| ptr::eq(active.get(), disk)) {
@@ -825,7 +954,7 @@ mod tests {
     use fiber_store::{BatchWriter, StorageBackend, Store};
     use rusqlite::{Connection, OpenFlags};
 
-    use super::{ffi, BatchTarget, DiskFault, SimulatedDisk, VFS_NAME};
+    use super::{BatchTarget, DiskFault, SimulatedDisk, VFS_NAME, ffi};
 
     #[test]
     fn simulated_sqlite_fault_matches_both_operations_in_one_batch() {
@@ -992,13 +1121,15 @@ mod tests {
         store.set_sync_writes(true);
         store.put(b"k/1", b"v1");
         disk.arm(DiskFault::TornWrite);
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut batch = store.batch();
-            batch.put(b"k/1", b"v2");
-            batch.put(b"k/2", b"v2");
-            batch.commit();
-        }))
-        .is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut batch = store.batch();
+                batch.put(b"k/1", b"v2");
+                batch.put(b"k/2", b"v2");
+                batch.commit();
+            }))
+            .is_err()
+        );
         assert_eq!(disk.hit(), Some(DiskFault::TornWrite));
         drop(store);
         disk.clear();
@@ -1016,10 +1147,12 @@ mod tests {
         );
         reopened.put(b"other/a", b"ok");
         assert_eq!(disk.hit(), None);
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            reopened.put(b"single/a", b"boom");
-        }))
-        .is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                reopened.put(b"single/a", b"boom");
+            }))
+            .is_err()
+        );
         assert_eq!(disk.hit(), Some(DiskFault::WriteIo));
         drop(reopened);
         disk.clear();
@@ -1111,5 +1244,138 @@ mod tests {
             Some(b"durable".as_slice())
         );
         assert_eq!(reopened_wrap.get([b'w', 7]), None);
+    }
+
+    #[test]
+    fn nth_sync_fault_fires_deterministically_stays_latched_and_resets_counters() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = SimulatedDisk::new(temp.path()).unwrap();
+        let mut store = Store::open_db(temp.path()).unwrap();
+        store.set_sync_writes(true);
+
+        // Counters increment during open/schema init and reset cleanly via `reset_counters()`.
+        assert!(disk.write_count() > 0);
+        assert!(disk.sync_count() > 0);
+        disk.reset_counters();
+        assert_eq!(disk.write_count(), 0);
+        assert_eq!(disk.sync_count(), 0);
+
+        // Measure exact sync count for one put.
+        store.put(b"nth_sync/base", b"v0");
+        let syncs_per_put = disk.sync_count();
+        assert!(syncs_per_put >= 1, "expected at least 1 xSync per put");
+
+        // Reset and arm to fail on the exact sync of the second put (after first put succeeds).
+        disk.reset_counters();
+        disk.arm_fail_on_sync(syncs_per_put + 1, DiskFault::SyncIo);
+
+        store.put(b"nth_sync/1", b"durable");
+        assert_eq!(disk.sync_count(), syncs_per_put);
+        assert_eq!(disk.hit(), None);
+
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store.put(b"nth_sync/2", b"must-fail");
+            }))
+            .is_err()
+        );
+        assert_eq!(disk.hit(), Some(DiskFault::SyncIo));
+        assert_eq!(disk.fatal_hit(), Some(DiskFault::SyncIo));
+
+        // Disk must stay faulted for subsequent writes/syncs until `clear()` on restart
+        // (open a fresh SQLite connection so Store's poisoned mutex doesn't short-circuit).
+        let hits_before = disk.total_fault_hits();
+        let conn = Connection::open_with_flags_and_vfs(
+            temp.path().join("data.sqlite"),
+            OpenFlags::default(),
+            VFS_NAME,
+        )
+        .unwrap();
+        let err = conn
+            .execute("INSERT OR REPLACE INTO kv_store VALUES (X'01', X'02')", [])
+            .unwrap_err();
+        assert_eq!(
+            err.sqlite_error().unwrap().extended_code,
+            ffi::SQLITE_IOERR_WRITE
+        );
+        assert!(disk.total_fault_hits() > hits_before);
+        drop(conn);
+
+        // Simulate abrupt power loss right at the failed N-th xSync so unsynced WAL frames
+        // written for `nth_sync/2` are discarded back to the last completed xSync (`nth_sync/1`).
+        let _ = disk.begin_power_loss().unwrap();
+        drop(store);
+        let (_, discarded) = disk.complete_power_loss().unwrap();
+        assert!(
+            discarded > 0,
+            "expected unsynced WAL frames from failed N-th xSync to be discarded on power loss"
+        );
+        disk.clear();
+        let reopened = Store::open_db(temp.path()).unwrap();
+        assert_eq!(
+            reopened.get(b"nth_sync/1").as_deref(),
+            Some(b"durable".as_slice())
+        );
+        assert_eq!(reopened.get(b"nth_sync/2"), None);
+        assert_eq!(reopened.get(b"\x01"), None);
+    }
+
+    #[test]
+    fn nth_write_fault_fires_on_exact_write_boundary_and_stays_latched() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = SimulatedDisk::new(temp.path()).unwrap();
+        let mut store = Store::open_db(temp.path()).unwrap();
+        store.set_sync_writes(true);
+
+        disk.reset_counters();
+        store.put(b"nth_write/base", b"v0");
+        let writes_per_put = disk.write_count();
+        assert!(writes_per_put >= 1, "expected at least 1 xWrite per put");
+
+        // Allow the first put's `writes_per_put` writes to succeed, then fail on the very first
+        // write of the second put.
+        disk.reset_counters();
+        disk.arm_fail_on_write(writes_per_put + 1, DiskFault::WriteIo);
+
+        store.put(b"nth_write/1", b"durable");
+        assert_eq!(disk.write_count(), writes_per_put);
+        assert_eq!(disk.hit(), None);
+
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store.put(b"nth_write/2", b"must-fail");
+            }))
+            .is_err()
+        );
+        assert_eq!(disk.hit(), Some(DiskFault::WriteIo));
+        assert_eq!(disk.write_count(), writes_per_put + 1);
+
+        // Stays latched until clear() (verified on a fresh SQLite connection).
+        let hits_before = disk.total_fault_hits();
+        let conn = Connection::open_with_flags_and_vfs(
+            temp.path().join("data.sqlite"),
+            OpenFlags::default(),
+            VFS_NAME,
+        )
+        .unwrap();
+        let err = conn
+            .execute("INSERT OR REPLACE INTO kv_store VALUES (X'03', X'04')", [])
+            .unwrap_err();
+        assert_eq!(
+            err.sqlite_error().unwrap().extended_code,
+            ffi::SQLITE_IOERR_WRITE
+        );
+        assert!(disk.total_fault_hits() > hits_before);
+        drop(conn);
+
+        drop(store);
+        disk.clear();
+        let reopened = Store::open_db(temp.path()).unwrap();
+        assert_eq!(
+            reopened.get(b"nth_write/1").as_deref(),
+            Some(b"durable".as_slice())
+        );
+        assert_eq!(reopened.get(b"nth_write/2"), None);
+        assert_eq!(reopened.get(b"\x03"), None);
     }
 }
