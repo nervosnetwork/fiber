@@ -499,18 +499,26 @@ fn check_watch_channel<S: WatchtowerStore>(
                 match tx.inner {
                     Either::Left(tx) => {
                         let tx: Transaction = tx.inner.into();
-                        if tx.raw().outputs().len() == 1 {
-                            let first_commitment_tx_out_point = OutPoint::new(tx.calc_tx_hash(), 0);
-                            let output = tx.raw().outputs().get(0).expect("get output 0 of tx");
+                        if let Some(output) = tx.raw().outputs().get(0) {
                             let commitment_lock = output.lock();
                             let lock_args = commitment_lock.args().raw_data();
                             if !valid_v2_commitment_args(&lock_args)
                                 || commitment_lock
                                     != get_script_by_contract(Contract::CommitmentLock, &lock_args)
                             {
-                                warn!(%channel_data.channel_id, "ignoring non-V2 commitment output");
+                                // Cooperative shutdown tx (or non-V2 output): ignore commitment handling.
+                                reconcile_and_expire_external_signing_requests(
+                                    events,
+                                    ckb_client,
+                                    store,
+                                    &channel_node_id,
+                                    &channel_data.channel_id,
+                                    &HashSet::new(),
+                                    now_ms,
+                                );
                                 return;
                             }
+                            let first_commitment_tx_out_point = OutPoint::new(tx.calc_tx_hash(), 0);
                             let pub_key_hash: [u8; 20] =
                                 lock_args[0..20].try_into().expect("checked length");
                             let commitment_number = u64::from_be_bytes(

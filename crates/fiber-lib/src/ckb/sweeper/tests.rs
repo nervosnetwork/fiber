@@ -369,3 +369,91 @@ fn sweeper_store_persists_and_recovers_bump_targets() {
     assert_eq!(store.find_bump_target_by_tracked_input(&tracked_op), None);
     assert!(store.get_all_bump_targets().is_empty());
 }
+
+#[tokio::test]
+async fn fund_commitment_tx_preserves_funding_sighash_v1_message_and_witness0() {
+    use fiber_types::channel_signer::{
+        build_funding_lock_witness, compute_funding_sighash_v1_message, FUNDING_SIGHASH_MODE_PREFIX,
+    };
+    use fiber_types::ChannelFeatures;
+
+    assert!(ChannelFeatures::V2_FLEXIBLE_COMMITMENT_FEE.supports_flexible_commitment_fee());
+    assert!(!ChannelFeatures::V2.supports_flexible_commitment_fee());
+    assert_eq!(
+        ChannelFeatures::V2_FLEXIBLE_COMMITMENT_FEE.onchain_commitment_lock_args_byte(),
+        1
+    );
+
+    let (signer, wallet_lock) = test_signer_and_lock();
+    let commitment_lock = test_lock(0xEE);
+    let witness0 = build_funding_lock_witness([0x11; 32], [0x22; 64], true, 1);
+    assert_eq!(witness0.len(), 114);
+    assert_eq!(
+        build_funding_lock_witness([0x11; 32], [0x22; 64], false, 1).len(),
+        112
+    );
+
+    let base_tx = Transaction::default()
+        .as_advanced_builder()
+        .input(
+            ckb_types::packed::CellInput::new_builder()
+                .previous_output(OutPoint::new([0x99; 32].pack(), 0))
+                .build(),
+        )
+        .output(
+            CellOutput::new_builder()
+                .lock(commitment_lock)
+                .capacity(200_0000_0000u64)
+                .build(),
+        )
+        .output_data(Bytes::from(vec![0x01; 16]).pack())
+        .witness(Bytes::from(witness0.clone()).pack())
+        .build();
+
+    let msg_before =
+        compute_funding_sighash_v1_message(&base_tx.data(), FUNDING_SIGHASH_MODE_PREFIX, 1)
+            .expect("compute sighash v1 before funding");
+
+    let fee_cell = LiveCell {
+        output: CellOutput::new_builder()
+            .lock(wallet_lock.clone())
+            .capacity(100_0000_0000u64)
+            .build(),
+        output_data: Bytes::default(),
+        out_point: OutPoint::new([0x88; 32].pack(), 0),
+        block_number: 5,
+        tx_index: 0,
+    };
+    let mut collector = MockCellCollector::new(vec![fee_cell]);
+
+    let (funded_tx, fee_inputs) = super::fund_commitment_tx_with_fee_inputs(
+        base_tx.clone(),
+        2_000,
+        &wallet_lock,
+        vec![CellDep::default()],
+        &signer,
+        &mut collector,
+    )
+    .await
+    .expect("fund commitment tx");
+
+    assert_eq!(fee_inputs.len(), 1);
+    assert_eq!(funded_tx.inputs().len(), 2);
+    assert_eq!(funded_tx.outputs().len(), 2);
+    assert_eq!(funded_tx.witnesses().len(), 2);
+    assert_eq!(
+        funded_tx.witnesses().get(0).unwrap().raw_data().as_ref(),
+        witness0.as_slice()
+    );
+    assert_ne!(funded_tx.hash(), base_tx.hash());
+
+    // Appending fee input + change output MUST keep funding-lock sighash v1 message identical!
+    let msg_after =
+        compute_funding_sighash_v1_message(&funded_tx.data(), FUNDING_SIGHASH_MODE_PREFIX, 1)
+            .expect("compute sighash v1 after funding");
+    assert_eq!(msg_before, msg_after);
+
+    // Output[1] is a local pure-CKB change cell, so Sweeper's find_bumpable_output picks it up!
+    let bumpable = find_bumpable_output(&funded_tx, &wallet_lock);
+    assert!(matches!(bumpable, Some((1, cap)) if cap < 100_0000_0000));
+}

@@ -358,7 +358,7 @@ async fn a_pool_conflict_leaves_a_closing_as_before() {
         spawn_test_actors_with(
             TxStatus::Unknown,
             Some(pool_conflict),
-            InFlightCkbTxKind::Closing(pubkey, Hash256::from([2; 32]), true),
+            InFlightCkbTxKind::Closing(pubkey, Hash256::from([2; 32]), true, None),
             false,
         )
         .await;

@@ -890,6 +890,9 @@ impl Actor for MockChainActor {
             ReportSendTxError(_, _) | SetSweeper(_) => {
                 // ignore
             }
+            FundCommitmentTx { tx, reply, .. } => {
+                let _ = reply.send(Ok(tx));
+            }
 
             Stop => {
                 myself.stop(Some("stop received".to_string()));

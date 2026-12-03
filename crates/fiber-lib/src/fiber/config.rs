@@ -467,6 +467,17 @@ pub struct FiberConfig {
     #[default(true)]
     pub reuse_port_for_websocket: bool,
 
+    /// Enable funding-lock partial sighash v1 negotiation (`ChannelFeatures::V2_FLEXIBLE_COMMITMENT_FEE`)
+    /// so force-close commitment transactions can attach live fee inputs at broadcast time.
+    /// Requires the upgraded `funding-lock` on-chain contract. [default: false]
+    #[arg(
+        name = "FIBER_ENABLE_FLEXIBLE_COMMITMENT_FEE",
+        long = "fiber-enable-flexible-commitment-fee",
+        env,
+        help = "Enable flexible commitment tx fee funding via funding-lock sighash v1 [default: false]"
+    )]
+    pub enable_flexible_commitment_fee: Option<bool>,
+
     /// Metrics address
     #[cfg(feature = "metrics")]
     #[arg(
@@ -692,12 +703,19 @@ impl FiberConfig {
             .unwrap_or(DEFAULT_STORE_CHANNEL_CACHE_CAPACITY)
     }
 
+    pub fn enable_flexible_commitment_fee(&self) -> bool {
+        self.enable_flexible_commitment_fee.unwrap_or(false)
+    }
+
     pub fn gen_node_features(&self) -> FeatureVector {
         // TODO: override default features from config settings
         // ...
         let mut fv = FeatureVector::default();
         // Channel V2 combines independent nonce sessions and full on-chain hashes.
         fv.set_channel_v2_required();
+        if self.enable_flexible_commitment_fee() {
+            fv.set_funding_sighash_v1_optional();
+        }
         fv
     }
 }

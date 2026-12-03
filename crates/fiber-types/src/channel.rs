@@ -1668,12 +1668,20 @@ pub struct ChannelFeatures(u8);
 
 impl ChannelFeatures {
     /// Channel V2 nonce sessions and full 32-byte TLC payment hashes on-chain.
-    pub const V2: Self = Self(1);
+    pub const V2: Self = Self(0b0000_0001);
+
+    /// Feature bit indicating that the funding-lock supports partial sighash v1
+    /// (`sighash_mode = 0x01`), locking `input[0]` and `output[0..output_count]` so
+    /// the broadcaster can attach live fee inputs and a change output at force-close time.
+    pub const FUNDING_SIGHASH_V1_BIT: u8 = 0b0000_0010;
+
+    /// Channel V2 with flexible commitment tx fee funding via funding-lock sighash v1.
+    pub const V2_FLEXIBLE_COMMITMENT_FEE: Self = Self(0b0000_0011);
 
     /// Accept only feature combinations supported by the current channel protocol.
     pub fn from_bits(bits: u8) -> Result<Self, String> {
         match bits {
-            1 => Ok(Self(bits)),
+            0b0000_0001 | 0b0000_0011 => Ok(Self(bits)),
             _ => Err(format!("unsupported channel features: 0x{bits:x}")),
         }
     }
@@ -1683,10 +1691,27 @@ impl ChannelFeatures {
         if args.len() != Self::LOCK_ARGS_LEN {
             return Err("invalid V2 commitment lock argument length".into());
         }
-        Self::from_bits(args[57])
+        if args[57] != Self::V2.0 {
+            return Err(format!(
+                "unsupported on-chain commitment lock feature byte: 0x{:x}",
+                args[57]
+            ));
+        }
+        Ok(Self::V2)
     }
 
-    /// Return the byte stored with the channel and appended to upgraded args.
+    /// Whether this channel negotiates funding-lock sighash v1 for flexible commitment tx fees.
+    pub fn supports_flexible_commitment_fee(self) -> bool {
+        self.0 & Self::FUNDING_SIGHASH_V1_BIT != 0
+    }
+
+    /// Feature byte written into `commitment_lock_script.args[57]`.
+    /// The on-chain `commitment-lock` contract requires exact equality `args[57] == 0x01`.
+    pub fn onchain_commitment_lock_args_byte(self) -> u8 {
+        Self::V2.0
+    }
+
+    /// Return the wire/persisted channel feature bitmap.
     pub fn bits(self) -> u8 {
         self.0
     }

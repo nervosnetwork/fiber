@@ -1,7 +1,7 @@
 use ckb_sdk::RpcError;
 use ckb_types::{
     core::{tx_pool::TxStatus, TransactionView},
-    packed::OutPoint,
+    packed::{OutPoint, Script},
 };
 use ractor::{concurrency::Duration, Actor, ActorProcessingErr, ActorRef};
 use strum::AsRefStr;
@@ -38,8 +38,13 @@ const DUMMY_FUNDING_TX_INDEX: u32 = 0;
 pub enum InFlightCkbTxKind {
     /// Funding(channel_id)
     Funding(Hash256),
-    /// Closing(pubkey, channel_id, force_closing)
-    Closing(Pubkey, Hash256, bool),
+    /// Closing(pubkey, channel_id, force_closing, funding_lock_script)
+    ///
+    /// When `funding_lock_script` is present, the actor also watches `tx.inputs()[0]`
+    /// (`funding_outpoint`) liveness so that if a fee-bumped/RBF replacement closing tx
+    /// commits under a different `tx_hash`, the actor resolves the actual committed tx
+    /// via `get_shutdown_tx(funding_lock_script)` instead of falsely failing.
+    Closing(Pubkey, Hash256, bool, Option<Script>),
 }
 
 pub struct InFlightCkbTxActor<C> {
@@ -116,14 +121,26 @@ where
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
         let mut watched_inputs = args.watched_inputs;
-        if matches!(self.tx_kind, InFlightCkbTxKind::Funding(_)) {
-            if let Some(tx) = args.transaction.as_ref() {
-                for input in tx.input_pts_iter() {
-                    if !watched_inputs.contains(&input) {
-                        watched_inputs.push(input);
+        match &self.tx_kind {
+            InFlightCkbTxKind::Funding(_) => {
+                if let Some(tx) = args.transaction.as_ref() {
+                    for input in tx.input_pts_iter() {
+                        if !watched_inputs.contains(&input) {
+                            watched_inputs.push(input);
+                        }
                     }
                 }
             }
+            InFlightCkbTxKind::Closing(_, _, _, Some(_)) => {
+                if let Some(tx) = args.transaction.as_ref() {
+                    if let Some(funding_outpoint) = tx.input_pts_iter().next() {
+                        if !watched_inputs.contains(&funding_outpoint) {
+                            watched_inputs.push(funding_outpoint);
+                        }
+                    }
+                }
+            }
+            InFlightCkbTxKind::Closing(_, _, _, None) => {}
         }
         Ok(InFlightCkbTxActorState {
             transaction: args.transaction,
@@ -447,7 +464,7 @@ where
                 }
             }
             (
-                InFlightCkbTxKind::Closing(pubkey, channel_id, force_closing),
+                InFlightCkbTxKind::Closing(pubkey, channel_id, force_closing, _),
                 TxStatus::Committed(..),
             ) => {
                 tracing::info!("Closing transaction {:?} confirmed", self.tx_hash);
@@ -462,7 +479,54 @@ where
                     close_by_us,
                 )
             }
-            (InFlightCkbTxKind::Closing(pubkey, channel_id, _force_closing), status) => {
+            (
+                InFlightCkbTxKind::Closing(
+                    pubkey,
+                    channel_id,
+                    force_closing,
+                    Some(funding_lock_script),
+                ),
+                status,
+            ) if result.watched_input_spent => {
+                // The funding cell output is no longer live (e.g. a fee-bumped / RBF replacement
+                // or counterparty closing tx committed under a different tx_hash). Resolve the
+                // actual committed spending transaction by funding_lock_script.
+                match self.chain_client.get_shutdown_tx(funding_lock_script).await {
+                    Ok(Some(crate::ckb::GetShutdownTxResponse {
+                        transaction: Some(actual_tx),
+                        tx_status: TxStatus::Committed(..),
+                    })) => {
+                        let actual_hash = actual_tx.hash();
+                        tracing::info!(
+                            "Funding cell spent on-chain by closing tx {:?} (original tracked tx {:?} status={:?})",
+                            actual_hash,
+                            self.tx_hash,
+                            status,
+                        );
+                        FiberActorEvent::ClosingTransactionConfirmed(
+                            pubkey,
+                            channel_id,
+                            actual_hash,
+                            force_closing,
+                            force_closing,
+                        )
+                    }
+                    other => {
+                        tracing::error!(
+                            "Closing transaction {:?} watched input spent (status={:?}) but failed to resolve committed spending tx: {:?}",
+                            self.tx_hash,
+                            status,
+                            other,
+                        );
+                        FiberActorEvent::ClosingTransactionFailed(
+                            pubkey,
+                            channel_id,
+                            self.tx_hash.into(),
+                        )
+                    }
+                }
+            }
+            (InFlightCkbTxKind::Closing(pubkey, channel_id, _force_closing, _), status) => {
                 tracing::error!(
                     "Closing transaction {:?} failed to be confirmed with final status {:?}",
                     self.tx_hash,

@@ -221,9 +221,13 @@ pub fn compute_next_child_fee(
     u64::try_from(needed_child_fee).ok()
 }
 
-/// Sign a CKB transaction whose inputs all belong to the same `secp256k1_blake160_sighash_all`
-/// lock script group, placing the signature in `witness[0]`.
-pub fn sign_secp256k1_group_tx(tx: TransactionView, signer: &LocalSigner) -> TransactionView {
+/// Sign a `secp256k1_blake160_sighash_all` lock group whose first input witness sits at
+/// `witness_index`, preserving all other witness entries in `tx`.
+pub fn sign_secp256k1_group_at_witness_index(
+    tx: TransactionView,
+    signer: &LocalSigner,
+    witness_index: usize,
+) -> TransactionView {
     let tx_data = tx.data();
     let placeholder = WitnessArgs::new_builder()
         .lock(Some(Bytes::from(vec![0u8; 65])).pack())
@@ -242,10 +246,157 @@ pub fn sign_secp256k1_group_tx(tx: TransactionView, signer: &LocalSigner) -> Tra
         .lock(Some(Bytes::from(sig.to_vec())).pack())
         .build();
 
+    let mut witnesses: Vec<ckb_types::packed::Bytes> = tx_data.witnesses().into_iter().collect();
+    if witnesses.len() <= witness_index {
+        witnesses.resize(witness_index + 1, ckb_types::packed::Bytes::default());
+    }
+    witnesses[witness_index] = signed_witness.as_bytes().pack();
+
     tx_data
         .as_advanced_builder()
-        .set_witnesses(vec![signed_witness.as_bytes().pack()])
+        .set_witnesses(witnesses)
         .build()
+}
+
+/// Sign a CKB transaction whose inputs all belong to the same `secp256k1_blake160_sighash_all`
+/// lock script group, placing the signature in `witness[0]`.
+pub fn sign_secp256k1_group_tx(tx: TransactionView, signer: &LocalSigner) -> TransactionView {
+    sign_secp256k1_group_at_witness_index(tx, signer, 0)
+}
+
+/// Attach local wallet pure-CKB fee inputs (`input[1..]`) and a change output (`output[1]`)
+/// to a partial-sighash (`funding-lock` sighash v1) commitment transaction at broadcast time.
+///
+/// The pre-signed `input[0]`, `output[0]`, `outputs_data[0]`, and `witness[0]` (114B 2-of-2
+/// Schnorr witness) are preserved verbatim; `witness[1]` is signed with `signer` for the
+/// appended `Secp256k1Lock` fee inputs.
+#[allow(clippy::too_many_arguments)]
+pub async fn fund_commitment_tx_with_fee_inputs<C: CellCollector>(
+    tx: TransactionView,
+    fee_rate: u64,
+    local_lock_script: &Script,
+    secp_cell_deps: Vec<CellDep>,
+    signer: &LocalSigner,
+    cell_collector: &mut C,
+) -> Result<(TransactionView, Vec<OutPoint>), anyhow::Error> {
+    let change_output_template = CellOutput::new_builder()
+        .lock(local_lock_script.clone())
+        .build();
+    let min_change_capacity = change_output_template
+        .occupied_capacity(Capacity::shannons(0))
+        .map_err(|err| anyhow!("failed to compute change occupied capacity: {err}"))?
+        .as_u64();
+
+    let placeholder_witness = WitnessArgs::new_builder()
+        .lock(Some(Bytes::from(vec![0u8; 65])).pack())
+        .build();
+
+    let base_cell_deps: Vec<CellDep> = {
+        let mut deps: Vec<CellDep> = tx.cell_deps().into_iter().collect();
+        for dep in secp_cell_deps {
+            if !deps.contains(&dep) {
+                deps.push(dep);
+            }
+        }
+        deps
+    };
+    let base_inputs: Vec<CellInput> = tx.inputs().into_iter().collect();
+    let base_outputs: Vec<CellOutput> = tx.outputs().into_iter().collect();
+    let base_outputs_data: Vec<ckb_types::packed::Bytes> = tx.outputs_data().into_iter().collect();
+    let witness0 = tx
+        .witnesses()
+        .get(0)
+        .ok_or_else(|| anyhow!("commitment tx missing witness[0]"))?;
+
+    let mut seen_outpoints: HashSet<OutPoint> =
+        base_inputs.iter().map(|i| i.previous_output()).collect();
+    let mut fee_inputs: Vec<OutPoint> = Vec::new();
+    let mut fee_inputs_capacity = 0u64;
+
+    let assemble_unsigned = |extras: &[OutPoint], change_cap: u64| -> TransactionView {
+        let mut builder = tx
+            .data()
+            .as_advanced_builder()
+            .set_cell_deps(base_cell_deps.clone())
+            .set_inputs(base_inputs.clone())
+            .set_outputs(base_outputs.clone())
+            .set_outputs_data(base_outputs_data.clone())
+            .set_witnesses(vec![
+                witness0.clone(),
+                placeholder_witness.as_bytes().pack(),
+            ]);
+        for op in extras {
+            builder = builder.input(CellInput::new_builder().previous_output(op.clone()).build());
+        }
+        builder
+            .output(
+                change_output_template
+                    .clone()
+                    .as_builder()
+                    .capacity(change_cap)
+                    .build(),
+            )
+            .output_data(Bytes::default().pack())
+            .build()
+    };
+
+    for _ in 0..=MAX_EXTRA_FEE_COLLECT_ROUNDS {
+        let probe_tx = assemble_unsigned(&fee_inputs, min_change_capacity);
+        let tx_size = u64::try_from(probe_tx.data().serialized_size_in_block())
+            .map_err(|_| anyhow!("funded commitment tx size does not fit into u64"))?;
+        let fee = u64::try_from(
+            u128::from(fee_rate.max(1))
+                .saturating_mul(u128::from(tx_size))
+                .div_ceil(1000),
+        )
+        .map_err(|_| anyhow!("funded commitment tx fee overflow"))?;
+        let required_capacity = min_change_capacity
+            .checked_add(fee)
+            .ok_or_else(|| anyhow!("funded commitment tx required capacity overflow"))?;
+
+        if fee_inputs_capacity >= required_capacity {
+            let change_capacity = fee_inputs_capacity - fee;
+            let unsigned = assemble_unsigned(&fee_inputs, change_capacity);
+            let signed = sign_secp256k1_group_at_witness_index(unsigned, signer, 1);
+            return Ok((signed, fee_inputs));
+        }
+
+        let deficit = required_capacity - fee_inputs_capacity;
+        let mut query = CellQueryOptions::new(local_lock_script.clone(), PrimaryScriptType::Lock);
+        query.script_search_mode = Some(SearchMode::Exact);
+        query.secondary_script_len_range = Some(ValueRangeOption::new_exact(0));
+        query.data_len_range = Some(ValueRangeOption::new_exact(0));
+        query.min_total_capacity = deficit;
+
+        let (cells, _) = cell_collector
+            .collect_live_cells_async(&query, true)
+            .await
+            .map_err(|err| anyhow!("failed to collect fee cells for commitment tx: {err}"))?;
+
+        let mut added_any = false;
+        for cell in cells {
+            if !seen_outpoints.insert(cell.out_point.clone()) {
+                continue;
+            }
+            let cap: u64 = cell.output.capacity().unpack();
+            fee_inputs_capacity = fee_inputs_capacity
+                .checked_add(cap)
+                .ok_or_else(|| anyhow!("commitment tx fee input capacity overflow"))?;
+            fee_inputs.push(cell.out_point);
+            added_any = true;
+        }
+        if !added_any {
+            return Err(anyhow!(
+                "insufficient local wallet capacity to fund commitment tx fee (have {}, need {})",
+                fee_inputs_capacity,
+                required_capacity
+            ));
+        }
+    }
+
+    Err(anyhow!(
+        "exceeded max fee collection rounds for commitment tx"
+    ))
 }
 
 /// Result of constructing a signed CPFP child transaction.
