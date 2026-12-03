@@ -13,5 +13,5 @@ The following binaries are built from https://github.com/nervosnetwork/ckb-produ
 
 and built the following binaries
 
-- funding-lock
+- funding-lock (updated from [fiber-scripts#35](https://github.com/nervosnetwork/fiber-scripts/pull/35) commit `085c61b` for partial sighash v1)
 - commitment-lock

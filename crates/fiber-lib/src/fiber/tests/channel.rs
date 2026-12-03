@@ -7018,6 +7018,129 @@ async fn test_force_close_channel_when_remote_is_offline() {
 }
 
 #[tokio::test]
+async fn test_flexible_commitment_fee_force_close_e2e_ckb_vm() {
+    init_tracing();
+
+    let mut nodes = NetworkNode::new_n_interconnected_nodes_with_config(2, |i| {
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some(format!("flex-fee-node-{i}")))
+            .fiber_config_updater(|config| {
+                config.enable_flexible_commitment_fee = Some(true);
+            })
+            .build()
+    })
+    .await;
+    let (mut node_a, mut node_b) = (nodes.remove(0), nodes.remove(0));
+
+    let (channel_id, _funding_tx_hash) = establish_channel_between_nodes(
+        &mut node_a,
+        &mut node_b,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: 111_800_000_000,
+            node_b_funding_amount: 11_800_000_000,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let node_a_state = node_a.get_channel_actor_state(channel_id);
+    assert!(
+        node_a_state
+            .channel_features
+            .supports_flexible_commitment_fee(),
+        "expected ChannelFeatures::V2_FLEXIBLE_COMMITMENT_FEE to be negotiated"
+    );
+
+    let presigned_tx = node_a_state
+        .latest_commitment_transaction()
+        .expect("latest commitment tx")
+        .clone()
+        .into_view();
+    let presigned_tx_hash: Hash256 = presigned_tx.hash().into();
+    assert_eq!(presigned_tx.inputs().len(), 1);
+    assert_eq!(presigned_tx.outputs().len(), 1);
+    let witness0 = presigned_tx
+        .witnesses()
+        .get(0)
+        .expect("witness[0]")
+        .raw_data();
+    assert_eq!(
+        witness0.len(),
+        114,
+        "expected 114-byte funding-lock partial sighash v1 witness"
+    );
+    assert_eq!(&witness0[112..114], &[0x01, 0x01]);
+
+    node_b.stop().await;
+    node_a
+        .expect_event(|event| matches!(event, NetworkServiceEvent::PeerDisConnected(_, _)))
+        .await;
+
+    let message = |rpc_reply| -> NetworkActorMessage {
+        NetworkActorMessage::new_command(FiberActorCommand::ControlFiberChannel(
+            ChannelCommandWithId {
+                channel_id,
+                command: ChannelCommand::Shutdown(
+                    ShutdownCommand {
+                        close_script: None,
+                        fee_rate: Some(FeeRate::from_u64(5_000)),
+                        force: true,
+                    },
+                    rpc_reply,
+                ),
+            },
+        ))
+    };
+
+    call!(node_a.network_actor, message)
+        .expect("node_a alive")
+        .expect("successfully force-closed channel with flexible commitment fee");
+
+    node_a
+        .expect_event(|event| {
+            matches!(
+                event,
+                NetworkServiceEvent::ChannelOffline(_, closed_id, _) if *closed_id == channel_id
+            )
+        })
+        .await;
+
+    let closed_state = node_a.get_channel_actor_state(channel_id);
+    assert_eq!(
+        closed_state.state,
+        ChannelState::Closed(
+            CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT
+        )
+    );
+    let closed_tx_hash: Hash256 = closed_state
+        .shutdown_transaction_hash
+        .clone()
+        .expect("shutdown_transaction_hash must be recorded after force close")
+        .into();
+
+    assert_ne!(
+        closed_tx_hash, presigned_tx_hash,
+        "funded commitment tx hash should differ from pre-signed tx hash after attaching fee input"
+    );
+
+    let committed_tx = node_a
+        .get_transaction_view_from_hash(closed_tx_hash)
+        .await
+        .expect("committed force-close tx must exist in mock chain");
+    assert_eq!(
+        committed_tx.inputs().len(),
+        2,
+        "expected funding input + attached wallet fee input"
+    );
+    assert_eq!(
+        committed_tx.outputs().len(),
+        2,
+        "expected commitment output + attached wallet change output"
+    );
+}
+
+#[tokio::test]
 async fn test_normal_shutdown_with_remove_tlc() {
     init_tracing();
 

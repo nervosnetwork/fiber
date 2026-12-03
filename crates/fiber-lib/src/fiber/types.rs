@@ -589,11 +589,9 @@ fn pub_nonce_opt_from_molecule(nonce: PubNonceOpt) -> Result<Option<PubNonce>, E
 }
 
 fn validate_v2_confirmation(features: u8) -> Result<u8, Error> {
-    if features != 1 {
-        return Err(
-            anyhow!("Invalid V2 channel_features confirmation: {features}, expected 1").into(),
-        );
-    }
+    fiber_types::ChannelFeatures::from_bits(features).map_err(|_| {
+        anyhow!("Invalid V2 channel_features confirmation: {features}, expected supported V2 flags")
+    })?;
     Ok(features)
 }
 
