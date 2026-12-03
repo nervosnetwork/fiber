@@ -22,9 +22,11 @@ use crate::cch::actions::{ActionDispatcher, CchOrderAction};
 use crate::cch::cch_fiber_agent::{CchFiberAgentActor, CchFiberAgentHttpBackend, CchFiberAgentRef};
 use crate::cch::order::CchOrderStateMachine;
 use crate::cch::scheduler::{CchOrderSchedulerActor, SchedulerArgs, SchedulerMessage};
+#[cfg(test)]
+use crate::cch::trackers::LND_NO_INVOICES_CREATED_ERROR;
 use crate::cch::trackers::{
-    CchTrackingEvent, InvoiceSource, InvoiceTrackingReservationResult, LndConnectionInfo,
-    LndTrackerActor, LndTrackerArgs, LndTrackerMessage, PaymentSource,
+    is_lnd_invoice_not_found, CchTrackingEvent, InvoiceSource, InvoiceTrackingReservationResult,
+    LndConnectionInfo, LndTrackerActor, LndTrackerArgs, LndTrackerMessage, PaymentSource,
     PaymentTrackingReservationResult, RedactedCchTrackingEvent, MAX_TRACKED_INVOICES,
     MAX_TRACKED_PAYMENTS,
 };
@@ -82,14 +84,6 @@ pub(crate) trait LndInvoiceClient: Send + Sync {
 
 struct TonicLndInvoiceClient {
     connection: LndConnectionInfo,
-}
-
-const LND_NO_INVOICES_CREATED_ERROR: &str = "there are no existing invoices";
-
-fn is_lnd_invoice_not_found(status: &tonic::Status) -> bool {
-    status.code() == tonic::Code::NotFound
-        || (status.code() == tonic::Code::Unknown
-            && status.message() == LND_NO_INVOICES_CREATED_ERROR)
 }
 
 #[async_trait::async_trait]
@@ -484,6 +478,27 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                     }
                 };
                 if state
+                    .active_receive_btc_creation_workers
+                    .contains(&payment_hash)
+                    || state
+                        .pending_receive_btc_creation_retries
+                        .contains(&payment_hash)
+                {
+                    let _ = port.send(Err(CchError::ConflictingSendBTCRequest(payment_hash)));
+                    return Ok(());
+                }
+                match state.get_receive_btc_order_creation_or_none(&payment_hash) {
+                    Ok(Some(_)) => {
+                        let _ = port.send(Err(CchError::ConflictingSendBTCRequest(payment_hash)));
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = port.send(Err(err));
+                        return Ok(());
+                    }
+                }
+                if state
                     .active_send_btc_creation_workers
                     .contains(&payment_hash)
                     || state
@@ -616,6 +631,28 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                         return Ok(());
                     }
                 };
+                if state
+                    .active_send_btc_creation_workers
+                    .contains(&payment_hash)
+                    || state
+                        .pending_send_btc_creation_retries
+                        .contains(&payment_hash)
+                {
+                    let _ = port.send(Err(CchError::ConflictingReceiveBTCRequest(payment_hash)));
+                    return Ok(());
+                }
+                match state.get_send_btc_order_creation_or_none(&payment_hash) {
+                    Ok(Some(_)) => {
+                        let _ =
+                            port.send(Err(CchError::ConflictingReceiveBTCRequest(payment_hash)));
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = port.send(Err(err));
+                        return Ok(());
+                    }
+                }
                 if state
                     .active_receive_btc_creation_workers
                     .contains(&payment_hash)
@@ -1332,6 +1369,12 @@ impl<S: CchOrderStore> CchState<S> {
                 .await
                 .map(|order| (order, true));
         }
+        if self
+            .get_receive_btc_order_creation_or_none(&payment_hash)?
+            .is_some()
+        {
+            return Err(CchError::ConflictingSendBTCRequest(payment_hash));
+        }
 
         let order_created_at = now_timestamp_as_millis_u64() / 1000;
 
@@ -1793,6 +1836,12 @@ impl<S: CchOrderStore> CchState<S> {
                 .await
                 .map(|order| (order, true));
         }
+        if self
+            .get_send_btc_order_creation_or_none(&payment_hash)?
+            .is_some()
+        {
+            return Err(CchError::ConflictingReceiveBTCRequest(payment_hash));
+        }
 
         // Validate that the CKB invoice currency matches the configured network (#982)
         if invoice.currency != self.currency {
@@ -2078,10 +2127,7 @@ impl<S: CchOrderStore> CchState<S> {
                 if !preflight_complete {
                     self.preflight_receive_btc_creation(&creation).await?;
                 }
-                (
-                    self.create_or_recover_lnd_invoice(&creation).await?,
-                    CchOrderStatus::Pending,
-                )
+                self.create_or_recover_lnd_invoice(&creation).await?
             }
         };
 
@@ -2109,12 +2155,26 @@ impl<S: CchOrderStore> CchState<S> {
             .store
             .complete_receive_btc_order_creation(order.clone())
         {
-            Ok(()) => Ok(order),
+            Ok(()) => {
+                if order.status == CchOrderStatus::IncomingAccepted {
+                    let _ = self
+                        .lnd_tracker
+                        .send_message(LndTrackerMessage::MarkInvoiceAccepted(order.payment_hash));
+                }
+                Ok(order)
+            }
             Err(CchStoreError::Duplicated(_)) => {
                 let existing = self.store.get_cch_order(&creation.payment_hash)?;
                 self.ensure_receive_btc_request_matches_order(&creation.fiber_pay_req, &existing)?;
                 self.store
                     .delete_receive_btc_order_creation(&creation.payment_hash);
+                if existing.status == CchOrderStatus::IncomingAccepted {
+                    let _ = self
+                        .lnd_tracker
+                        .send_message(LndTrackerMessage::MarkInvoiceAccepted(
+                            existing.payment_hash,
+                        ));
+                }
                 Ok(existing)
             }
             Err(err) => Err(err.into()),
@@ -2124,7 +2184,7 @@ impl<S: CchOrderStore> CchState<S> {
     async fn create_or_recover_lnd_invoice(
         &self,
         creation: &CchReceiveBtcOrderCreation,
-    ) -> Result<Bolt11Invoice, CchError> {
+    ) -> Result<(Bolt11Invoice, CchOrderStatus), CchError> {
         if receive_btc_order_creation_is_expired(creation, now_timestamp_as_millis_u64() / 1000) {
             return Err(CchError::ReceiveBTCOrderCreationExpired(
                 creation.payment_hash,
@@ -2150,7 +2210,10 @@ impl<S: CchOrderStore> CchState<S> {
             .add_hold_invoice(request.clone())
             .await
         {
-            Ok(response) => self.validate_lnd_payment_request(creation, &response.payment_request),
+            Ok(response) => Ok((
+                self.validate_lnd_payment_request(creation, &response.payment_request)?,
+                CchOrderStatus::Pending,
+            )),
             Err(add_error) => {
                 // AddHoldInvoice is not transactional with this process. Any transport error is
                 // ambiguous, so reconcile by hash before reporting the original failure.
@@ -2159,7 +2222,18 @@ impl<S: CchOrderStore> CchState<S> {
                     .lookup_invoice(creation.payment_hash)
                     .await
                 {
-                    Ok(Some(invoice)) => self.validate_recovered_lnd_invoice(creation, invoice),
+                    Ok(Some(invoice)) => {
+                        let initial_status = match invoice.state() {
+                            lnrpc::invoice::InvoiceState::Accepted => {
+                                CchOrderStatus::IncomingAccepted
+                            }
+                            _ => CchOrderStatus::Pending,
+                        };
+                        Ok((
+                            self.validate_recovered_lnd_invoice(creation, invoice)?,
+                            initial_status,
+                        ))
+                    }
                     Ok(None) => Err(add_error),
                     Err(lookup_error) => Err(CchError::LndRpcError(format!(
                         "{}; reconciliation lookup failed: {}",
@@ -2319,14 +2393,15 @@ impl<S: CchOrderStore> CchState<S> {
             }
         }
 
-        if CchOrderStateMachine::apply(&mut order, event.into())?.is_some() {
-            if matches!(&order.incoming_invoice, CchInvoice::Lightning(_))
-                && order.status == CchOrderStatus::IncomingAccepted
-            {
-                let _ = self
-                    .lnd_tracker
-                    .send_message(LndTrackerMessage::MarkInvoiceAccepted(order.payment_hash));
-            }
+        let transition = CchOrderStateMachine::apply(&mut order, event.into())?;
+        if matches!(&order.incoming_invoice, CchInvoice::Lightning(_))
+            && order.status == CchOrderStatus::IncomingAccepted
+        {
+            let _ = self
+                .lnd_tracker
+                .send_message(LndTrackerMessage::MarkInvoiceAccepted(order.payment_hash));
+        }
+        if transition.is_some() {
             self.store.update_cch_order(order.clone());
             Ok(Some(order))
         } else {
