@@ -58,7 +58,10 @@ trait InvoiceRpc {
         params: GetInvoiceParams,
     ) -> Result<GetInvoiceResult, ErrorObjectOwned>;
 
-    /// Cancels an invoice, only when invoice is in status `Open` can be canceled.
+    /// Cancels an `Open` or `Expired` invoice. A `Received` invoice can also be cancelled
+    /// if the node has not stored its payment preimage. `Paid` and `Cancelled` invoices
+    /// cannot be cancelled. On success, the invoice status is `Cancelled`. Pending TLCs
+    /// are failed asynchronously.
     #[method(name = "cancel_invoice", with_extensions)]
     async fn cancel_invoice(
         &self,
@@ -318,7 +321,10 @@ where
         backend.get_invoice(params).await
     }
 
-    /// Cancels an invoice, only when invoice is in status `Open` can be canceled.
+    /// Cancels an `Open` or `Expired` invoice. A `Received` invoice can also be cancelled
+    /// if the node has not stored its payment preimage. `Paid` and `Cancelled` invoices
+    /// cannot be cancelled. On success, the invoice status is `Cancelled`. Pending TLCs
+    /// are failed asynchronously.
     async fn cancel_invoice(
         &self,
         extensions: &Extensions,
