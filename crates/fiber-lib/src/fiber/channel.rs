@@ -9,9 +9,11 @@ use super::{
     types::ForwardTlcResult,
 };
 use crate::fiber::config::{CKB_SHANNONS, MILLI_SECONDS_PER_EPOCH};
+pub(crate) use crate::fiber::fee::MAX_TLC_FEE_PROPORTIONAL_MILLIONTHS;
 use crate::fiber::fee::{
     check_commitment_reserved_fee, check_open_channel_parameters, check_tlc_delta_with_epochs,
-    checked_calculate_commitment_tx_fee, checked_calculate_shutdown_tx_fee,
+    check_tlc_fee_proportional_millionths, checked_calculate_commitment_tx_fee,
+    checked_calculate_shutdown_tx_fee,
 };
 #[cfg(debug_assertions)]
 use crate::fiber::network::DebugEvent;
@@ -2446,6 +2448,14 @@ where
             tlc_fee_proportional_millionths,
         } = command;
 
+        if let Some(delta) = tlc_expiry_delta {
+            check_tlc_delta_with_epochs(delta, state.commitment_delay_epoch)?;
+        }
+
+        if let Some(fee) = tlc_fee_proportional_millionths {
+            check_tlc_fee_proportional_millionths(fee)?;
+        }
+
         let mut updated = false;
 
         if let Some(enabled) = enabled {
@@ -2453,7 +2463,6 @@ where
         }
 
         if let Some(delta) = tlc_expiry_delta {
-            check_tlc_delta_with_epochs(delta, state.commitment_delay_epoch)?;
             updated |= state.update_our_tlc_expiry_delta(delta);
         }
 
@@ -7582,6 +7591,7 @@ impl ChannelActorState {
         network: FiberActorRef,
         private_key: Privkey,
     ) -> ProcessingChannelResult<Box<Self>> {
+        check_tlc_fee_proportional_millionths(local_tlc_info.tlc_fee_proportional_millionths)?;
         let signer = channel_signer.local_material().cloned();
         let local_pubkeys = match (&signer, &public_material) {
             (Some(signer), None) => signer.get_base_public_keys(),

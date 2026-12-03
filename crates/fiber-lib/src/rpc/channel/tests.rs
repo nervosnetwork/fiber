@@ -234,3 +234,43 @@ fn v2_signer_material_rpc_enforces_batch_bounds() {
     let err = try_into_next_channel_signer_material(next_too_many_points).unwrap_err();
     assert!(err.contains("commitment_points batch size"), "{err}");
 }
+
+#[test]
+fn tlc_fee_proportional_millionths_rejects_values_above_u64_max() {
+    assert!(super::validate_tlc_fee_proportional_millionths(None).is_ok());
+    assert!(super::validate_tlc_fee_proportional_millionths(Some(0)).is_ok());
+    assert!(super::validate_tlc_fee_proportional_millionths(Some(u64::MAX as u128)).is_ok());
+
+    let err = super::validate_tlc_fee_proportional_millionths(Some(u64::MAX as u128 + 1))
+        .expect_err("fee above u64::MAX must be rejected");
+    assert!(
+        err.message().contains("tlc_fee_proportional_millionths"),
+        "{err:?}"
+    );
+
+    let pk = Privkey::from(&[7; 32]).pubkey();
+    let params = fiber_json_types::OpenChannelWithExternalFundingParams {
+        pubkey: pk.into(),
+        funding_amount: 100_000_000_000,
+        public: Some(true),
+        shutdown_script: ckb_types::packed::Script::default().into(),
+        funding_lock_script: ckb_types::packed::Script::default().into(),
+        funding_lock_script_cell_deps: None,
+        commitment_delay_epoch: None,
+        funding_udt_type_script: None,
+        commitment_fee_rate: None,
+        funding_fee_rate: None,
+        tlc_expiry_delta: None,
+        tlc_min_value: None,
+        tlc_fee_proportional_millionths: Some(u64::MAX as u128 + 1),
+        max_tlc_value_in_flight: None,
+        max_tlc_number_in_flight: None,
+        external_channel_signer: None,
+    };
+    let err = super::external_funding_command(&params)
+        .expect_err("external funding command must reject fee above u64::MAX");
+    assert!(
+        err.message().contains("tlc_fee_proportional_millionths"),
+        "{err:?}"
+    );
+}

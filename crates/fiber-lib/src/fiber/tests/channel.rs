@@ -15460,3 +15460,77 @@ async fn test_v2_crossed_rounds_do_not_storm_commitments() {
         "commitment rounds stormed: {max_rounds} rounds in 4s after the reconnect"
     );
 }
+
+#[tokio::test]
+async fn test_update_channel_rejects_fee_rate_above_u64_max_without_mutating_policy() {
+    init_tracing();
+
+    let (node_a, _node_b, channel_id, _) =
+        NetworkNode::new_2_nodes_with_established_channel(100_000_000_000, 100_000_000_000, true)
+            .await;
+
+    let before = node_a.get_channel_actor_state(channel_id);
+    let original_enabled = before.local_tlc_info.enabled;
+    let original_fee = before.local_tlc_info.tlc_fee_proportional_millionths;
+    assert!(original_enabled);
+
+    let err = ractor::call!(node_a.get_actor(), |reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::ControlFiberChannel(
+            ChannelCommandWithId {
+                channel_id,
+                command: ChannelCommand::Update(
+                    UpdateCommand {
+                        enabled: Some(false),
+                        tlc_expiry_delta: None,
+                        tlc_minimum_value: None,
+                        tlc_fee_proportional_millionths: Some(u64::MAX as u128 + 1),
+                    },
+                    reply,
+                ),
+            },
+        ))
+    })
+    .expect("network actor call")
+    .expect_err("update_channel must reject fee rate above u64::MAX");
+    assert!(
+        err.contains("TLC fee proportional millionths"),
+        "unexpected error: {err}"
+    );
+
+    // Local policy must not be partially mutated (enabled and fee remain unchanged).
+    let after_rejected = node_a.get_channel_actor_state(channel_id);
+    assert_eq!(after_rejected.local_tlc_info.enabled, original_enabled);
+    assert_eq!(
+        after_rejected
+            .local_tlc_info
+            .tlc_fee_proportional_millionths,
+        original_fee
+    );
+
+    // A subsequent valid disable update must still succeed.
+    ractor::call!(node_a.get_actor(), |reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::ControlFiberChannel(
+            ChannelCommandWithId {
+                channel_id,
+                command: ChannelCommand::Update(
+                    UpdateCommand {
+                        enabled: Some(false),
+                        tlc_expiry_delta: None,
+                        tlc_minimum_value: None,
+                        tlc_fee_proportional_millionths: Some(u64::MAX as u128),
+                    },
+                    reply,
+                ),
+            },
+        ))
+    })
+    .expect("network actor call")
+    .expect("valid update_channel should succeed");
+
+    let after_valid = node_a.get_channel_actor_state(channel_id);
+    assert!(!after_valid.local_tlc_info.enabled);
+    assert_eq!(
+        after_valid.local_tlc_info.tlc_fee_proportional_millionths,
+        u64::MAX as u128
+    );
+}

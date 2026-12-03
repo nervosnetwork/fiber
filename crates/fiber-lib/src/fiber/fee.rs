@@ -394,3 +394,17 @@ pub(crate) fn check_tlc_delta_with_epochs(
 
     Ok(())
 }
+
+pub const MAX_TLC_FEE_PROPORTIONAL_MILLIONTHS: u128 = u64::MAX as u128;
+
+pub(crate) fn check_tlc_fee_proportional_millionths(
+    tlc_fee_proportional_millionths: u128,
+) -> ProcessingChannelResult {
+    if tlc_fee_proportional_millionths > MAX_TLC_FEE_PROPORTIONAL_MILLIONTHS {
+        return Err(ProcessingChannelError::InvalidParameter(format!(
+            "TLC fee proportional millionths {} exceeds maximum allowed value {}",
+            tlc_fee_proportional_millionths, MAX_TLC_FEE_PROPORTIONAL_MILLIONTHS
+        )));
+    }
+    Ok(())
+}
