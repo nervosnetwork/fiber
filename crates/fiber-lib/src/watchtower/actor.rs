@@ -32,6 +32,7 @@ use crate::{
         config::{new_default_cell_collector, CKB_RPC_TIMEOUT},
         contracts::{get_cell_deps_sync, get_script_by_contract, Contract},
         signer::LocalSigner,
+        sweeper::{SweeperMessage, SweeperStore},
         CkbConfig,
     },
     fiber::channel::XUDT_COMPATIBLE_WITNESS,
@@ -66,6 +67,8 @@ pub struct WatchtowerActor<S> {
     store: S,
     // a node_id represent the watchtower itself
     node_id: NodeId,
+    sweeper: Option<ActorRef<SweeperMessage>>,
+    sweeper_store: Option<Arc<dyn SweeperStore + Send + Sync>>,
 }
 
 const ACTOR_HANDLE_WARN_THRESHOLD_MS: u64 = 15_000;
@@ -102,12 +105,26 @@ impl<S: WatchtowerStore> WatchtowerActor<S> {
             store,
             node_id,
             signing_events: Default::default(),
+            sweeper: None,
+            sweeper_store: None,
         }
     }
 
     /// Share the application's signing events with RPC subscribers.
     pub fn with_signing_events(mut self, events: crate::signing::SigningEvents) -> Self {
         self.signing_events = events;
+        self
+    }
+
+    /// Attach the CPFP sweeper actor and its store so locally signed watchtower transactions
+    /// are automatically tracked and bumped when unconfirmed.
+    pub fn with_sweeper(
+        mut self,
+        sweeper: ActorRef<SweeperMessage>,
+        sweeper_store: Arc<dyn SweeperStore + Send + Sync>,
+    ) -> Self {
+        self.sweeper = Some(sweeper);
+        self.sweeper_store = Some(sweeper_store);
         self
     }
 }
@@ -257,6 +274,9 @@ where
                 let store = self.store.clone();
                 let node_id = self.node_id.clone();
                 let rpc_url = state.config.rpc_url.clone();
+                let configured_fee_rate = state.config.watchtower_fee_rate;
+                let sweeper = self.sweeper.clone();
+                let sweeper_store = self.sweeper_store.clone();
                 let periodic_check_running = state.periodic_check_running.clone();
                 let signer = state.signer.clone();
                 tokio::task::spawn_blocking(move || {
@@ -264,7 +284,16 @@ where
                     let _guard = PeriodicCheckGuard(periodic_check_running);
                     info!("PeriodicCheck started");
                     let start = now_timestamp_as_millis_u64();
-                    run_periodic_check(&events, store, node_id, signer, rpc_url);
+                    run_periodic_check(
+                        &events,
+                        store,
+                        node_id,
+                        signer,
+                        rpc_url,
+                        configured_fee_rate,
+                        sweeper,
+                        sweeper_store,
+                    );
                     let elapsed = now_timestamp_as_millis_u64().saturating_sub(start);
                     info!("PeriodicCheck finished elapsed: {}ms", elapsed);
                 });
@@ -283,12 +312,50 @@ impl Drop for PeriodicCheckGuard {
     }
 }
 
+/// Resolve the initial fee rate (shannons/KB) for watchtower transactions by taking
+/// `max(configured_fee_rate, tx_pool_info.min_fee_rate)`.
+fn resolve_watchtower_fee_rate(ckb_client: &CkbRpcClient, configured_fee_rate: u64) -> u64 {
+    let base = configured_fee_rate.max(1);
+    match ckb_client.tx_pool_info() {
+        Ok(info) => base.max(info.min_fee_rate.value()),
+        Err(err) => {
+            tracing::debug!(
+                "Failed to query CKB tx_pool_info for watchtower fee rate; using configured {base}: {err:?}"
+            );
+            base
+        }
+    }
+}
+
+/// Check whether the sweeper is already tracking an in-flight parent tx for `commitment_outpoint`
+/// that is still `Pending` or `Proposed` in the CKB mempool.
+fn has_active_in_flight_watchtower_tx(
+    sweeper_store: Option<&(dyn SweeperStore + Send + Sync)>,
+    ckb_client: &CkbRpcClient,
+    commitment_outpoint: &OutPoint,
+) -> bool {
+    let Some(store) = sweeper_store else {
+        return false;
+    };
+    let Some(target) = store.find_bump_target_by_tracked_input(commitment_outpoint) else {
+        return false;
+    };
+    match ckb_client.get_transaction(target.parent_tx_hash.into()) {
+        Ok(Some(res)) => matches!(res.tx_status.status, Status::Pending | Status::Proposed),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_periodic_check<S>(
     events: &crate::signing::SigningEvents,
     store: S,
     _node_id: NodeId,
     signer: LocalSigner,
     rpc_url: String,
+    configured_fee_rate: u64,
+    sweeper: Option<ActorRef<SweeperMessage>>,
+    sweeper_store: Option<Arc<dyn SweeperStore + Send + Sync>>,
 ) where
     S: WatchtowerStore + Send + Sync + 'static,
 {
@@ -312,6 +379,7 @@ fn run_periodic_check<S>(
         builder.timeout(CKB_RPC_TIMEOUT).no_proxy()
     })
     .expect("create ckb rpc client should not fail");
+    let fee_rate = resolve_watchtower_fee_rate(&ckb_client, configured_fee_rate);
     for (channel_node_id, channel_data) in channels {
         let channel_id = channel_data.channel_id;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -324,6 +392,9 @@ fn run_periodic_check<S>(
                 channel_node_id,
                 channel_data,
                 now_ms,
+                fee_rate,
+                sweeper.as_ref(),
+                sweeper_store.as_deref(),
             );
         }));
         if let Err(payload) = result {
@@ -351,6 +422,9 @@ fn check_watch_channel<S: WatchtowerStore>(
     channel_node_id: NodeId,
     channel_data: ChannelData,
     now_ms: u64,
+    fee_rate: u64,
+    sweeper: Option<&ActorRef<SweeperMessage>>,
+    sweeper_store: Option<&(dyn SweeperStore + Send + Sync)>,
 ) {
     let tx_hash = match crate::ckb::client::find_first_input_tx_hash(
         ckb_client,
@@ -466,6 +540,17 @@ fn check_watch_channel<S: WatchtowerStore>(
                                         ) {
                                             Ok(cell_with_status) => {
                                                 if cell_with_status.status == "live" {
+                                                    if has_active_in_flight_watchtower_tx(
+                                                        sweeper_store,
+                                                        ckb_client,
+                                                        &first_commitment_tx_out_point,
+                                                    ) {
+                                                        tracing::debug!(
+                                                            channel_id = %channel_data.channel_id,
+                                                            "Revocation tx already in mempool for commitment cell; delegating fee bumping to sweeper"
+                                                        );
+                                                        return;
+                                                    }
                                                     warn!("Found an old version commitment tx submitted by remote: {:#x}", tx.calc_tx_hash());
                                                     let stored_commitment_number =
                                                         revocation_data.commitment_number;
@@ -474,11 +559,12 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                         .raw_data()
                                                         .len();
                                                     match build_revocation_tx(
-                                                        first_commitment_tx_out_point,
+                                                        first_commitment_tx_out_point.clone(),
                                                         revocation_data,
                                                         x_only_aggregated_pubkey,
                                                         signer,
                                                         cell_collector,
+                                                        fee_rate,
                                                     ) {
                                                         Ok(tx) => {
                                                             match ckb_client.send_transaction(
@@ -488,18 +574,44 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                                 Ok(tx_hash) => {
                                                                     info!("Revocation tx: {:?} sent, tx_hash: {:?}", tx, tx_hash);
                                                                     hold_sent(&tx, cell_collector);
+                                                                    if let Some(sweeper) = sweeper {
+                                                                        let _ = sweeper.send_message(SweeperMessage::RegisterParentTx {
+                                                                            tx: tx.clone(),
+                                                                            parent_fee: None,
+                                                                            tracked_input: Some(first_commitment_tx_out_point),
+                                                                        });
+                                                                    }
                                                                 }
                                                                 Err(err) => {
-                                                                    crate::ckb::held_cells::release_for_watchtower(tx.input_pts_iter());
-                                                                    error!(
-                                                                        channel_id = %channel_data.channel_id,
-                                                                        stored_commitment_number,
-                                                                        on_chain_commitment_number = commitment_number,
-                                                                        output_data_len,
-                                                                        "Failed to send revocation tx: {:?}, error: {:?}",
-                                                                        tx,
-                                                                        err
-                                                                    );
+                                                                    if matches!(
+                                                                        &err,
+                                                                        ckb_sdk::RpcError::Rpc(e) if e.code.code() == -1107
+                                                                    ) {
+                                                                        tracing::debug!(
+                                                                            "Revocation tx {:#x} already in mempool",
+                                                                            tx.hash()
+                                                                        );
+                                                                        if let Some(sweeper) =
+                                                                            sweeper
+                                                                        {
+                                                                            let _ = sweeper.send_message(SweeperMessage::RegisterParentTx {
+                                                                                tx: tx.clone(),
+                                                                                parent_fee: None,
+                                                                                tracked_input: Some(first_commitment_tx_out_point),
+                                                                            });
+                                                                        }
+                                                                    } else {
+                                                                        crate::ckb::held_cells::release_for_watchtower(tx.input_pts_iter());
+                                                                        error!(
+                                                                            channel_id = %channel_data.channel_id,
+                                                                            stored_commitment_number,
+                                                                            on_chain_commitment_number = commitment_number,
+                                                                            output_data_len,
+                                                                            "Failed to send revocation tx: {:?}, error: {:?}",
+                                                                            tx,
+                                                                            err
+                                                                        );
+                                                                    }
                                                                 }
                                                             }
                                                         }
@@ -534,6 +646,9 @@ fn check_watch_channel<S: WatchtowerStore>(
                                             store,
                                             channel_node_id.clone(),
                                             first_commitment_block_number,
+                                            fee_rate,
+                                            sweeper,
+                                            sweeper_store,
                                         );
                                     }
                                 }
@@ -550,6 +665,9 @@ fn check_watch_channel<S: WatchtowerStore>(
                                     store,
                                     channel_node_id.clone(),
                                     first_commitment_block_number,
+                                    fee_rate,
+                                    sweeper,
+                                    sweeper_store,
                                 );
                             }
                         } else {
@@ -1017,6 +1135,7 @@ fn build_revocation_tx(
     x_only_aggregated_pubkey: [u8; 32],
     signer: &LocalSigner,
     cell_collector: &mut impl CellCollector,
+    fee_rate: u64,
 ) -> Result<TransactionView, Box<dyn std::error::Error>> {
     let witness = [
         XUDT_COMPATIBLE_WITNESS.to_vec(),
@@ -1059,8 +1178,7 @@ fn build_revocation_tx(
         .output_data(Bytes::default())
         .witness(placeholder_witness.as_bytes().pack());
 
-    // TODO: move it to config or use https://github.com/nervosnetwork/ckb/pull/4477
-    let fee_calculator = FeeCalculator::new(1000);
+    let fee_calculator = FeeCalculator::new(fee_rate);
     // use two inputs as the maximum fee provider cell inputs
     let fee = fee_calculator.fee(tx_size_with_extra_inputs(&tx_builder, 2)?);
     let min_total_capacity = checked_add_u64(
@@ -1131,6 +1249,9 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
     store: &S,
     self_node_id: NodeId,
     first_commitment_block_number: u64,
+    fee_rate: u64,
+    sweeper: Option<&ActorRef<SweeperMessage>>,
+    sweeper_store: Option<&(dyn SweeperStore + Send + Sync)>,
 ) {
     // Keep the snapshot verified against the original commitment lock throughout
     // settlement. Successor cells have different witness hashes after each unlock.
@@ -1357,7 +1478,22 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                             }
                         }
                     };
-                    match build_settlement_tx(
+                    let commitment_outpoint: OutPoint = cell.out_point.clone().into();
+                    let is_local_signer = channel_data.local_settlement_key.is_some();
+                    if is_local_signer
+                        && has_active_in_flight_watchtower_tx(
+                            sweeper_store,
+                            ckb_client,
+                            &commitment_outpoint,
+                        )
+                    {
+                        tracing::debug!(
+                            channel_id = %channel_data.channel_id,
+                            "Settlement tx already in mempool for commitment cell; delegating fee bumping to sweeper"
+                        );
+                        continue;
+                    }
+                    match build_settlement_tx_with_fee_rate(
                         events,
                         cell,
                         cell_header_epoch,
@@ -1372,14 +1508,23 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                         signer,
                         cell_collector,
                         store,
+                        fee_rate,
                     ) {
                         Ok(Some(tx)) => {
-                            let is_local_signer = channel_data.local_settlement_key.is_some();
                             match ckb_client.send_transaction(tx.data().into(), None) {
                                 Ok(tx_hash) => {
                                     info!("Settlement tx: {:?} sent, tx_hash: {:#x}", tx, tx_hash);
                                     if is_local_signer {
                                         hold_sent(&tx, cell_collector);
+                                        if let Some(sweeper) = sweeper {
+                                            let _ = sweeper.send_message(
+                                                SweeperMessage::RegisterParentTx {
+                                                    tx: tx.clone(),
+                                                    parent_fee: None,
+                                                    tracked_input: Some(commitment_outpoint),
+                                                },
+                                            );
+                                        }
                                     } else {
                                         clear_channel_external_retry_backoff(
                                             events,
@@ -1400,6 +1545,15 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                                                 "Settlement tx {:#x} already in mempool",
                                                 tx.hash()
                                             );
+                                            if let Some(sweeper) = sweeper {
+                                                let _ = sweeper.send_message(
+                                                    SweeperMessage::RegisterParentTx {
+                                                        tx: tx.clone(),
+                                                        parent_fee: None,
+                                                        tracked_input: Some(commitment_outpoint),
+                                                    },
+                                                );
+                                            }
                                         } else {
                                             crate::ckb::held_cells::release_for_watchtower(
                                                 tx.input_pts_iter(),
@@ -2509,6 +2663,7 @@ fn verified_watch_preimage<S: WatchtowerStore>(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_settlement_tx<S: WatchtowerStore>(
     events: &crate::signing::SigningEvents,
@@ -2525,6 +2680,43 @@ fn build_settlement_tx<S: WatchtowerStore>(
     signer: &LocalSigner,
     cell_collector: &mut dyn CellCollector,
     store: &S,
+) -> Result<Option<TransactionView>, Box<dyn std::error::Error>> {
+    build_settlement_tx_with_fee_rate(
+        events,
+        commitment_cell,
+        cell_header_epoch,
+        current_epoch,
+        current_time,
+        self_node_id,
+        for_remote,
+        channel_data,
+        settlement_data,
+        settlement_witness,
+        tracked_tlcs,
+        signer,
+        cell_collector,
+        store,
+        crate::ckb::config::DEFAULT_WATCHTOWER_FEE_RATE,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_settlement_tx_with_fee_rate<S: WatchtowerStore>(
+    events: &crate::signing::SigningEvents,
+    commitment_cell: Cell,
+    cell_header_epoch: EpochNumberWithFraction,
+    current_epoch: EpochNumberWithFraction,
+    current_time: u64,
+    self_node_id: &NodeId,
+    for_remote: bool,
+    channel_data: ChannelData,
+    settlement_data: &SettlementData,
+    settlement_witness: Option<SettlementWitness>,
+    tracked_tlcs: &[TrackedSettlementTlc],
+    signer: &LocalSigner,
+    cell_collector: &mut dyn CellCollector,
+    store: &S,
+    fee_rate: u64,
 ) -> Result<Option<TransactionView>, Box<dyn std::error::Error>> {
     let cell_output: CellOutput = commitment_cell.output.clone().into();
     let lock_script_args = cell_output.lock().args().raw_data();
@@ -3272,8 +3464,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
             placeholder_witness_for_change,
         );
 
-        // TODO: move it to config or use https://github.com/nervosnetwork/ckb/pull/4477
-        let fee_calculator = FeeCalculator::new(1000);
+        let fee_calculator = FeeCalculator::new(fee_rate);
         // use two inputs as the maximum fee provider cell inputs
         let fee = fee_calculator.fee(tx_size_with_extra_inputs(&tx_builder, 2)?);
         let min_outputs_plus_change = checked_add_u64(
@@ -3552,8 +3743,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
             placeholder_witness_for_change,
         );
 
-        // TODO: move it to config or use https://github.com/nervosnetwork/ckb/pull/4477
-        let fee_calculator = FeeCalculator::new(1000);
+        let fee_calculator = FeeCalculator::new(fee_rate);
         // use two inputs as the maximum fee provider cell inputs
         let fee = fee_calculator.fee(tx_size_with_extra_inputs(&tx_builder, 2)?);
 

@@ -59,6 +59,9 @@ pub const WATCHTOWER_TLC_SETTLED_PREFIX: u8 = 200;
 pub const CHANNEL_OPEN_RECORD_PREFIX: u8 = 201;
 /// Single pending or frozen opening in a tenant's namespaced store.
 pub const TENANT_CHANNEL_OPENING_PREFIX: u8 = 202;
+/// In-flight CPFP sweeper bump targets persisted across node restarts.
+/// Key: [PREFIX, parent_tx_hash(32)], Value: BumpTarget
+pub const SWEEPER_BUMP_TARGET_PREFIX: u8 = 203;
 /// Original keys and bytes of safely retired V1 records; never loaded by the V2 runtime.
 pub const ARCHIVED_V1_PREFIX: u8 = 240;
 #[cfg(feature = "watchtower")]
