@@ -25,6 +25,7 @@ mod historical;
 mod liveness;
 mod lsp;
 mod onchain;
+mod review_repros;
 mod routes;
 mod subsystems;
 mod swarm;
@@ -120,6 +121,16 @@ pub enum HardeningProbe {
     OversizedPeerCloseScriptInflatesFee,
     /// PR #1798 #7: Backup-restored `ChannelState::Stale` channel must not publish `Received` on hold recovery.
     StaleChannelHoldRecovery,
+    /// PR #1798 Review #1: Underpaid MPP manual hold invoice must reject `settle_invoice` without leaking preimage.
+    PartialMppPreimageLeak,
+    /// PR #1798 Review #2: Queued `RemoveTlcFail` competitor must not hide valid committed single-path winner on restart.
+    SinglePathQueuedFailWinnerRecovery,
+    /// PR #1798 Review #3: Hosted tenant in `ShuttingDown` cooperative close must not be evicted as idle.
+    LspEvictDuringCoopClose,
+    /// PR #1798 Review #4: Stale hold row on stopped closed channel with `RemoveTlcFail` (no `AppliedFlags::REMOVE`) must be retired.
+    StoppedChannelHoldExpiryLoop,
+    /// PR #1798 Review #8: Replayed `ChannelClosed` after crash must still clean up watchtower watch.
+    ActorlessCloseWatchtowerLeak,
 }
 
 /// The scenario whose execution the seed controls.
@@ -326,8 +337,12 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     Scenario::SinglePathDoublePay => &[(0, 2), (1, 2)],
                     Scenario::HardeningProbe(
                         HardeningProbe::MppSplitWriteHoldRecovery
-                        | HardeningProbe::CrossAssetForceCloseMppSettlement,
+                        | HardeningProbe::CrossAssetForceCloseMppSettlement
+                        | HardeningProbe::PartialMppPreimageLeak,
                     ) => &[(0, 1), (0, 2), (2, 1)],
+                    Scenario::HardeningProbe(
+                        HardeningProbe::SinglePathQueuedFailWinnerRecovery,
+                    ) => &[(0, 1), (2, 1)],
                     Scenario::ByzantineStaleAndTamper => &[(0, 1), (0, 2)],
                     Scenario::LspCrossTenantDeliveryIsolation => &[(0, 1), (2, 1)],
                     Scenario::Mpp | Scenario::Swarm | Scenario::ForceCloseAdversarial => {
@@ -353,6 +368,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         | Scenario::HardeningProbe(
                             HardeningProbe::FinalizedForceCloseHostedTenantIdle
                                 | HardeningProbe::HostedTenantPendingDeliveryBlocksEviction
+                                | HardeningProbe::LspEvictDuringCoopClose
                         )
                 );
                 let random_has_lsp = matches!(scenario, Scenario::Random { lsp: true, .. });
@@ -396,6 +412,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                             | HardeningProbe::UpstreamForceClosePreimageRelay
                             | HardeningProbe::CoopCloseReorgPreservesWatch
                             | HardeningProbe::SingleCloseNotificationOnDualObservation
+                            | HardeningProbe::ActorlessCloseWatchtowerLeak
                     )
                 ) {
                     Some(TowerMode::External)

@@ -493,6 +493,21 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "hardening-stale-channel-hold-recovery" => {
             Scenario::HardeningProbe(HardeningProbe::StaleChannelHoldRecovery)
         }
+        "hardening-partial-mpp-preimage-leak" => {
+            Scenario::HardeningProbe(HardeningProbe::PartialMppPreimageLeak)
+        }
+        "hardening-single-path-queued-fail-winner-recovery" => {
+            Scenario::HardeningProbe(HardeningProbe::SinglePathQueuedFailWinnerRecovery)
+        }
+        "hardening-lsp-evict-during-coop-close" => {
+            Scenario::HardeningProbe(HardeningProbe::LspEvictDuringCoopClose)
+        }
+        "hardening-stopped-channel-hold-expiry-loop" => {
+            Scenario::HardeningProbe(HardeningProbe::StoppedChannelHoldExpiryLoop)
+        }
+        "hardening-actorless-close-watchtower-leak" => {
+            Scenario::HardeningProbe(HardeningProbe::ActorlessCloseWatchtowerLeak)
+        }
         other => bail!("unknown corpus fixture scenario: {other}"),
     })
 }

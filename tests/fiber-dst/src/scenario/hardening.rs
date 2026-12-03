@@ -103,6 +103,17 @@ impl Driver {
                 self.probe_oversized_peer_close_script_inflates_fee()
             }
             HardeningProbe::StaleChannelHoldRecovery => self.probe_stale_channel_hold_recovery(),
+            HardeningProbe::PartialMppPreimageLeak => self.probe_partial_mpp_preimage_leak(),
+            HardeningProbe::SinglePathQueuedFailWinnerRecovery => {
+                self.probe_single_path_queued_fail_winner_recovery()
+            }
+            HardeningProbe::LspEvictDuringCoopClose => self.probe_lsp_evict_during_coop_close(),
+            HardeningProbe::StoppedChannelHoldExpiryLoop => {
+                self.probe_stopped_channel_hold_expiry_loop()
+            }
+            HardeningProbe::ActorlessCloseWatchtowerLeak => {
+                self.probe_actorless_close_watchtower_leak()
+            }
         }
     }
 
