@@ -14,11 +14,12 @@ pub fn restore(
     tenant_store_root: Option<&Path>,
 ) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
-    if base_path.exists() {
+    if super::store_marker(base_path).is_file() {
         // Probe the existing store before overwriting keys or moving `base_path`
         // so a running node holding the store lock aborts restore. Drop the
         // handle before `restore_db` swaps the directory so closing it cannot
-        // touch restored SST files.
+        // touch restored SST files. A folder without a store has nothing to
+        // probe: opening it would only create a store for the restore to move aside.
         drop(fiber_store::Store::open_db(base_path).map_err(Error::DBInternalError)?);
     }
     #[cfg(not(target_arch = "wasm32"))]
