@@ -1,4 +1,5 @@
 mod payment_preimage;
+mod relayed_tlc;
 
 use std::{sync::Arc, time::Duration};
 

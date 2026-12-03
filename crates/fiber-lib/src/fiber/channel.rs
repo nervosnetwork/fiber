@@ -2184,6 +2184,14 @@ where
         state: &mut ChannelActorState,
         command: &AddTlcCommand,
     ) -> Result<u64, ProcessingChannelError> {
+        // A hosted tenant channel is paid only by its LSP's own delivery, which adds TLCs without
+        // an upstream TLC. A relayed one cannot be authorized by the tenant's signer and stalls the
+        // channel, so refuse it here rather than at each relaying call site.
+        if command.previous_tlc.is_some() && state.ephemeral_config.is_internal_channel {
+            return Err(ProcessingChannelError::InvalidParameter(
+                "refusing to relay a TLC into a hosted tenant channel".to_string(),
+            ));
+        }
         let tlc_id = self.add_tlc_update(state, command)?;
         self.handle_commitment_signed_command(myself, state).await?;
         Ok(tlc_id)
