@@ -788,7 +788,12 @@ pub(crate) fn collect_onchain_received_timeout_settled_tlcs(
         .received_tlcs
         .tlcs
         .iter()
-        .filter(|tlc| can_reconcile_onchain_fulfillment(tlc))
+        .filter(|tlc| {
+            tlc.removed_confirmed_at.is_none()
+                && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                && (can_reconcile_onchain_fulfillment(tlc)
+                    || matches!(tlc.removed_reason, Some(RemoveTlcReason::RemoveTlcFail(_))))
+        })
         .filter(|tlc| {
             matches!(
                 resolve_onchain_tlc(

@@ -3895,17 +3895,42 @@ where
 
     fn finalize_onchain_timed_out_received_tlcs(&self, state: &mut ChannelActorState) {
         let channel_id = state.get_id();
+        let mut reconcile_invoice_hashes = std::collections::BTreeSet::new();
         for tlc in collect_onchain_received_timeout_settled_tlcs(state, &self.store) {
-            let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                TlcErr::new(TlcErrorCode::ExpiryTooSoon),
-                &NO_SHARED_SECRET,
-            ));
-            let payment_hash = state.tlc_state.set_received_tlc_removed(tlc.tlc_id, reason);
+            let tlc_id = TLCId::Received(tlc.tlc_id);
+            let payment_hash = if state
+                .tlc_state
+                .get(&tlc_id)
+                .is_some_and(|existing| existing.removed_reason.is_none())
+            {
+                let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+                    TlcErr::new(TlcErrorCode::ExpiryTooSoon),
+                    &NO_SHARED_SECRET,
+                ));
+                state.tlc_state.set_received_tlc_removed(tlc.tlc_id, reason)
+            } else if let Some(existing) = state.tlc_state.get(&tlc_id) {
+                existing.payment_hash
+            } else {
+                continue;
+            };
+            if let Some(existing) = state.tlc_state.get_mut(&tlc_id) {
+                existing.applied_flags.insert(AppliedFlags::REMOVE);
+            }
             self.store
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc.tlc_id);
-            let _ = self.network.send_message(FiberActorMessage::new_command(
-                FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash),
-            ));
+            reconcile_invoice_hashes.insert(payment_hash);
+        }
+        if !reconcile_invoice_hashes.is_empty() {
+            // Persist the removed_reason and AppliedFlags::REMOVE before notifying FiberActor so
+            // expire_received_invoice_if_unfulfillable reads the finalized channel state.
+            let signing_update = self.signing_events.prepare(state);
+            self.store.insert_channel_actor_state(state.clone());
+            signing_update.publish();
+            for payment_hash in reconcile_invoice_hashes {
+                let _ = self.network.send_message(FiberActorMessage::new_command(
+                    FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash),
+                ));
+            }
         }
     }
 
@@ -3989,6 +4014,24 @@ where
         self.store.insert_channel_actor_state(state.clone());
         let now = now_timestamp_as_millis_u64();
         if self.reconcile_onchain_tlcs(state, now).await && !state.has_pending_tlc_delivery() {
+            let channel_id = state.get_id();
+            let mut reconcile_invoice_hashes = std::collections::BTreeSet::new();
+            for tlc in &mut state.tlc_state.received_tlcs.tlcs {
+                if tlc.forwarding_tlc.is_none()
+                    && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                    && !matches!(
+                        tlc.removed_reason,
+                        Some(RemoveTlcReason::RemoveTlcFulfill(_))
+                    )
+                {
+                    if let TLCId::Received(id) = tlc.tlc_id {
+                        self.store
+                            .remove_payment_hold_tlc(&tlc.payment_hash, &channel_id, id);
+                    }
+                    tlc.applied_flags.insert(AppliedFlags::REMOVE);
+                    reconcile_invoice_hashes.insert(tlc.payment_hash);
+                }
+            }
             flags.remove(
                 CloseFlags::WAITING_ONCHAIN_SETTLEMENT | CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED,
             );
@@ -3998,6 +4041,11 @@ where
             // cannot leave a waiting channel without its snapshot.
             self.store
                 .delete_shutdown_settlement_record(&state.get_id());
+            for payment_hash in reconcile_invoice_hashes {
+                let _ = self.network.send_message(FiberActorMessage::new_command(
+                    FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash),
+                ));
+            }
             info!("Channel {:?} on-chain settlement completed", state.get_id());
             myself.stop(Some("OnChainSettlementCompleted".to_string()));
         } else {

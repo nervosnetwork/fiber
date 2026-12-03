@@ -1296,6 +1296,41 @@ fn collect_received_timeout_skips_uncommitted_tlc_with_same_hash() {
 }
 
 #[test]
+fn collect_received_timeout_includes_local_fail_until_remove_applied() {
+    let channel_id = gen_rand_sha256_hash();
+    let payment_hash = gen_rand_sha256_hash();
+    let hash_algorithm = HashAlgorithm::CkbHash;
+    let mut local_failed = tlc_info(
+        TLCId::Received(0),
+        TlcStatus::Inbound(InboundTlcStatus::LocalRemoved),
+        payment_hash,
+        hash_algorithm,
+    );
+    local_failed.removed_reason = Some(RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+        TlcErr::new(TlcErrorCode::ExpiryTooSoon),
+        &TEST_SHARED_SECRET,
+    )));
+
+    let mut state = empty_channel_state(channel_id);
+    state.tlc_state.received_tlcs.tlcs = vec![local_failed];
+    let store = MockStore::new().with_onchain_settled(
+        channel_id,
+        TLCId::Received(0),
+        payment_hash,
+        hash_algorithm,
+    );
+
+    let settled = collect_onchain_received_timeout_settled_tlcs(&state, &store);
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].tlc_id, 0);
+
+    state.tlc_state.received_tlcs.tlcs[0]
+        .applied_flags
+        .insert(AppliedFlags::REMOVE);
+    assert!(collect_onchain_received_timeout_settled_tlcs(&state, &store).is_empty());
+}
+
+#[test]
 fn collect_timeout_uses_exact_tlc_identity_for_shared_prefixes() {
     let snapshot_store = MockStore::new();
     let channel_id = gen_rand_sha256_hash();

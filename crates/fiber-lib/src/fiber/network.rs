@@ -5017,13 +5017,27 @@ where
         // record and advance any unfulfillable Received manual hold invoice to Expired.
         let mut timed_out_received_hashes = HashSet::new();
         for tlc in collect_onchain_received_timeout_settled_tlcs(actor_state, &self.store) {
-            let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                TlcErr::new(TlcErrorCode::ExpiryTooSoon),
-                &NO_SHARED_SECRET,
-            ));
-            let payment_hash = actor_state
+            let tlc_id = TLCId::Received(tlc.tlc_id);
+            let payment_hash = if actor_state
                 .tlc_state
-                .set_received_tlc_removed(tlc.tlc_id, reason);
+                .get(&tlc_id)
+                .is_some_and(|existing| existing.removed_reason.is_none())
+            {
+                let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+                    TlcErr::new(TlcErrorCode::ExpiryTooSoon),
+                    &NO_SHARED_SECRET,
+                ));
+                actor_state
+                    .tlc_state
+                    .set_received_tlc_removed(tlc.tlc_id, reason)
+            } else if let Some(existing) = actor_state.tlc_state.get(&tlc_id) {
+                existing.payment_hash
+            } else {
+                continue;
+            };
+            if let Some(existing) = actor_state.tlc_state.get_mut(&tlc_id) {
+                existing.applied_flags.insert(AppliedFlags::REMOVE);
+            }
             self.store
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc.tlc_id);
             timed_out_received_hashes.insert(payment_hash);
@@ -5106,6 +5120,23 @@ where
             }
         } else if let ChannelState::Closed(mut flags) = actor_state.state {
             if flags.contains(CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED) {
+                let mut completed_unfulfilled_hashes = std::collections::BTreeSet::new();
+                for tlc in &mut actor_state.tlc_state.received_tlcs.tlcs {
+                    if tlc.forwarding_tlc.is_none()
+                        && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                        && !matches!(
+                            tlc.removed_reason,
+                            Some(RemoveTlcReason::RemoveTlcFulfill(_))
+                        )
+                    {
+                        if let TLCId::Received(id) = tlc.tlc_id {
+                            self.store
+                                .remove_payment_hold_tlc(&tlc.payment_hash, &channel_id, id);
+                        }
+                        tlc.applied_flags.insert(AppliedFlags::REMOVE);
+                        completed_unfulfilled_hashes.insert(tlc.payment_hash);
+                    }
+                }
                 flags.remove(
                     CloseFlags::WAITING_ONCHAIN_SETTLEMENT
                         | CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED,
@@ -5115,6 +5146,9 @@ where
                 self.store.insert_channel_actor_state(actor_state.clone());
                 signing_update.publish();
                 self.store.delete_shutdown_settlement_record(&channel_id);
+                for payment_hash in completed_unfulfilled_hashes {
+                    self.reconcile_received_invoice_expiry(&state.network, payment_hash);
+                }
                 if let Some(ref store_actor) = state.store_actor {
                     if let Err(err) = store_actor.cast(StoreActorMessage::RequestBackup) {
                         error!("Failed to request store backup after on-chain settlement finalization: {err}");
