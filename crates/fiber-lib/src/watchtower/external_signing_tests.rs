@@ -5994,6 +5994,7 @@ fn external_unsigned_requests_expire_on_chain_lookup_errors_without_backoff() {
             fixture.node_id.clone(),
             fixture.channel.clone(),
             after_ttl_ms,
+            &CancellationToken::new(),
         );
         server.join().expect("mock rpc server finished");
 
