@@ -340,6 +340,11 @@ impl Driver {
             } else {
                 None
             };
+            // Disarm any leftover startup-chaos SQLite faults before the driver inserts
+            // wave invoices directly into node stores on the host thread.
+            for disk in &self.runtime.disks {
+                disk.clear();
+            }
             let mut batch = self.prepare_payments(orders, &mut invoices, &mut ledger)?;
             let mut chaos = self.chaos.take().unwrap_or_else(|| {
                 Chaos::new(seed)
@@ -534,7 +539,12 @@ impl Driver {
                     }
                     payment
                 });
-                let mut batch = self.prepare_payments(orders, &mut invoices, &mut ledger)?;
+                // Disarm any leftover startup-chaos SQLite faults before the driver inserts
+            // wave invoices directly into node stores on the host thread.
+            for disk in &self.runtime.disks {
+                disk.clear();
+            }
+            let mut batch = self.prepare_payments(orders, &mut invoices, &mut ledger)?;
                 let mut windows =
                     schedule_fault_windows(&mut faults, links, topology.nodes, fault_probability);
                 if Some(phase) == delay_phase {
@@ -3703,6 +3713,18 @@ impl Driver {
                                 pending_delta
                             );
                             self.coverage.hit("swarm_net07_unaccepted_offer_cap_chaos");
+                            // Expire the synthetic unaccepted flood offers so subsequent probes
+                            // (e.g. UDT channel open from a neighbor) are not rate-limited by
+                            // the per-peer pending offer cap.
+                            let offer_ttl_ms = fnn::FiberConfig::default()
+                                .funding_timeout_seconds
+                                .saturating_add(60)
+                                .saturating_mul(1_000);
+                            self.advance_clock_by(offer_ttl_ms);
+                            let pending_reply = self
+                                .runtime
+                                .request(victim, FiberActorCommand::GetPendingAcceptChannels)?;
+                            let _ = self.reply("prune expired NET-07 flood offers", pending_reply)?;
                         }
                     }
                 }
