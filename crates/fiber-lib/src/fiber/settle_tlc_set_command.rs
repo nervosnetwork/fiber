@@ -321,6 +321,9 @@ where
             let Some(state) = self.store.get_channel_actor_state(&channel_id) else {
                 continue;
             };
+            if state.ensure_v2_not_quarantined().is_err() {
+                continue;
+            }
             let awaiting_onchain = is_closed_awaiting_onchain_settlement(&state);
             for tlc in &state.core.tlc_state.received_tlcs.tlcs {
                 if tlc.payment_hash != self.payment_hash
@@ -854,7 +857,7 @@ fn make_sttlement_context<S: ChannelActorStateStore>(
     store: &S,
 ) -> Option<TlcSettlementContext> {
     let state = store.get_channel_actor_state(&channel_id)?;
-    if state.is_closed() {
+    if state.is_closed() || state.ensure_v2_not_quarantined().is_err() {
         return None;
     }
     let tlc_id = TLCId::Received(tlc_id);

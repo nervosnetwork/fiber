@@ -2908,3 +2908,91 @@ fn test_issue4_reopen_store_recovers_expired_received_invoice_after_last_hold_re
         Some(CkbInvoiceStatus::Expired)
     );
 }
+
+#[test]
+fn test_quarantined_stale_channel_excluded_from_settle_tlc_set_command() {
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash = HashAlgorithm::CkbHash.hash(preimage.as_ref()).into();
+
+    // 1. Single-path Open manual hold invoice with a TLC on a quarantined (Stale) channel
+    // must NOT transition to Received via SettleTlcSetCommand (hold or immediate).
+    let invoice = create_test_invoice(payment_hash, Some(1000), false);
+    let ch_stale = gen_rand_sha256_hash();
+    let mut st_stale = create_test_channel_state_with_tlc(ch_stale, 0, 1000, payment_hash, None);
+    st_stale.core.state = ChannelState::Stale;
+
+    let store_single = MockStore::new()
+        .with_invoice(invoice, CkbInvoiceStatus::Open)
+        .with_hold_tlc(payment_hash, ch_stale, 0)
+        .with_channel_state(st_stale);
+
+    let settlements = SettleTlcSetCommand::new_hold_tlc_set(payment_hash, &store_single).run();
+    assert!(settlements.is_empty());
+    assert_eq!(
+        store_single.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Open),
+        "quarantined Stale channel must not mark an Open hold invoice Received"
+    );
+
+    let settlements = SettleTlcSetCommand::new_immediate_tlc_set(
+        payment_hash,
+        vec![(ch_stale, 0)],
+        &store_single,
+    )
+    .run();
+    assert!(settlements.is_empty());
+    assert_eq!(
+        store_single.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Open),
+        "quarantined Stale channel must not mark an Open immediate invoice Received"
+    );
+
+    // 2. MPP invoice with one shard on a ChannelReady channel (500) and the completing shard on
+    // a quarantined Stale channel (500) must stay Open (not Received), even if the Stale channel
+    // has a queued RemoveTlcFulfill that counted_external_received_tlcs would otherwise inspect.
+    let mpp_preimage = gen_rand_sha256_hash();
+    let mpp_hash = HashAlgorithm::CkbHash.hash(mpp_preimage.as_ref()).into();
+    let mpp_invoice = create_test_invoice(mpp_hash, Some(1000), true);
+    let ch_ready = gen_rand_sha256_hash();
+    let ch_stale_mpp = gen_rand_sha256_hash();
+    let st_ready = create_test_channel_state_with_tlc(ch_ready, 1, 500, mpp_hash, Some(1000));
+    let mut st_stale_mpp =
+        create_test_channel_state_with_tlc(ch_stale_mpp, 2, 500, mpp_hash, Some(1000));
+    st_stale_mpp.core.state = ChannelState::Stale;
+    st_stale_mpp
+        .retryable_tlc_operations
+        .push_back(fiber_types::RetryableTlcOperation::RemoveTlc(
+            TLCId::Received(2),
+            RemoveTlcReason::RemoveTlcFulfill(fiber_types::RemoveTlcFulfill {
+                payment_preimage: mpp_preimage,
+            }),
+        ));
+
+    let store_mpp = MockStore::new()
+        .with_invoice(mpp_invoice, CkbInvoiceStatus::Open)
+        .with_hold_tlc(mpp_hash, ch_ready, 1)
+        .with_hold_tlc(mpp_hash, ch_stale_mpp, 2)
+        .with_channel_state(st_ready)
+        .with_channel_state(st_stale_mpp);
+
+    let settlements = SettleTlcSetCommand::new_hold_tlc_set(mpp_hash, &store_mpp).run();
+    assert!(settlements.is_empty());
+    assert_eq!(
+        store_mpp.get_invoice_status(&mpp_hash),
+        Some(CkbInvoiceStatus::Open),
+        "MPP shard on quarantined Stale channel must not complete an Open invoice"
+    );
+
+    // Even with a preimage already present and Received status, a fulfilling TLC on a Stale
+    // channel must not count as external fulfilled amount in counted_external_received_tlcs.
+    store_mpp
+        .update_invoice_status(&mpp_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+    let store_mpp_with_preimage = store_mpp.with_preimage(mpp_hash, mpp_preimage);
+    let settlements =
+        SettleTlcSetCommand::new_received_hold_tlc_set(mpp_hash, &store_mpp_with_preimage).run();
+    assert!(
+        settlements.is_empty(),
+        "Stale channel fulfilling TLC must not count toward completing MPP settlement"
+    );
+}

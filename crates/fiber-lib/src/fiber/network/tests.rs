@@ -534,6 +534,555 @@ fn onchain_upstream_relay_already_handled_accepts_closed_upstream_channel() {
     ));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct RecordingActor<M>(std::marker::PhantomData<fn(M)>);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[async_trait::async_trait]
+impl<M: Send + 'static> Actor for RecordingActor<M> {
+    type Msg = M;
+    type State = mpsc::UnboundedSender<M>;
+    type Arguments = mpsc::UnboundedSender<M>;
+
+    async fn pre_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        tx: Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(tx)
+    }
+
+    async fn handle(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        let _ = state.send(message);
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn make_valid_open_channel_v2(channel_id: Hash256, peer: Pubkey) -> OpenChannelV2 {
+    OpenChannelV2 {
+        chain_hash: get_chain_hash(),
+        channel_id,
+        funding_udt_type_script: None,
+        funding_amount: 100_000_000_000,
+        shutdown_script: Script::default(),
+        reserved_ckb_amount: 10_000_000_000,
+        funding_fee_rate: crate::fiber::channel::DEFAULT_FEE_RATE,
+        commitment_fee_rate: crate::fiber::channel::DEFAULT_COMMITMENT_FEE_RATE,
+        commitment_delay_epoch: EpochNumberWithFraction::new(
+            crate::fiber::config::DEFAULT_COMMITMENT_DELAY_EPOCHS,
+            0,
+            1,
+        )
+        .full_value(),
+        max_tlc_value_in_flight: 100_000_000_000,
+        max_tlc_number_in_flight: 16,
+        funding_pubkey: peer,
+        tlc_basepoint: peer,
+        first_per_commitment_point: peer,
+        second_per_commitment_point: peer,
+        channel_announcement_nonce: None,
+        initial_commitment_nonce: test_pub_nonce(peer),
+        channel_flags: crate::fiber::types::ChannelFlags::empty(),
+        channel_features: 1,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn on_open_channel_checks_admission_before_evicting_and_emits_offer_expired() {
+    use crate::tests::NetworkNode;
+
+    let node = NetworkNode::new_with_node_name("open-channel-evict-admission").await;
+    let (net_tx, mut net_rx) = mpsc::unbounded_channel::<NetworkActorMessage>();
+    let (net_actor, _net_handle) = Actor::spawn(
+        None,
+        RecordingActor::<NetworkActorMessage>(std::marker::PhantomData),
+        net_tx,
+    )
+    .await
+    .expect("spawn recording network actor");
+
+    let config = FiberConfig {
+        auto_accept_channel_ckb_funding_amount: Some(0),
+        pending_channels_number_limit: Some(4), // unaccepted_limit = 2
+        to_be_accepted_channels_number_limit: Some(4),
+        to_be_accepted_channels_bytes_limit: Some(1024 * 1024),
+        ..Default::default()
+    };
+
+    let core = FiberActorCore::new(
+        mpsc::channel(1).0,
+        node.chain_actor.clone(),
+        node.store.clone(),
+        None,
+        node.network_graph.clone(),
+        node.chain_client.clone(),
+    );
+    let mut state = core.build_actor_state(
+        &config,
+        FiberActorStateArgs {
+            private_key: Privkey::from_slice(&[51u8; 32]),
+            entropy: [51u8; 32],
+            default_shutdown_script: Script::default(),
+            network: FiberActorRef::from_network(&net_actor),
+            peer_channel_index: PeerChannelIndex::default(),
+            features: FeatureVector::default(),
+        },
+    );
+
+    let peer_a = Privkey::from_slice(&[61u8; 32]).pubkey();
+    let peer_b = Privkey::from_slice(&[62u8; 32]).pubkey();
+    let peer_c = Privkey::from_slice(&[63u8; 32]).pubkey();
+    let mut peer_features = FeatureVector::default();
+    peer_features.set_channel_v2_optional();
+    state
+        .p2p_peer_features
+        .insert(peer_a, peer_features.clone());
+    state
+        .p2p_peer_features
+        .insert(peer_b, peer_features.clone());
+    state.p2p_peer_features.insert(peer_c, peer_features);
+
+    // Fill unaccepted queue (limit 2) with two offers from peer_a.
+    let now_ms = now_timestamp_as_millis_u64();
+    let offer_a1 = Hash256::from([1u8; 32]);
+    let offer_a2 = Hash256::from([2u8; 32]);
+    state
+        .on_open_channel_msg(peer_a, make_valid_open_channel_v2(offer_a1, peer_a))
+        .await
+        .expect("offer_a1 must be accepted");
+    // Ensure deterministic ordering so offer_a1 is strictly older than offer_a2 (but not expired).
+    state
+        .to_be_accepted_channels
+        .map
+        .get_mut(&offer_a1)
+        .expect("offer_a1 inserted")
+        .1
+        .created_at = now_ms.saturating_sub(2_000);
+    state
+        .on_open_channel_msg(peer_a, make_valid_open_channel_v2(offer_a2, peer_a))
+        .await
+        .expect("offer_a2 must be accepted");
+    state
+        .to_be_accepted_channels
+        .map
+        .get_mut(&offer_a2)
+        .expect("offer_a2 inserted")
+        .1
+        .created_at = now_ms.saturating_sub(1_000);
+    state
+        .orphaned_inbound_offers
+        .insert(offer_a1, now_ms.saturating_sub(2_000));
+    while net_rx.try_recv().is_ok() {}
+
+    // Case 1: Global pending channel limit fails even after projected eviction
+    // (3 opening channels + 1 remaining unaccepted + 1 incoming = 5 > global limit 4).
+    for i in 0u8..3 {
+        let opening_id = Hash256::from([100u8 + i; 32]);
+        state.peer_channel_index.add_channel(peer_c, opening_id);
+        state.peer_channel_index.mark_channel_opening(opening_id);
+    }
+    let offer_b_rejected_global = Hash256::from([3u8; 32]);
+    let err = state
+        .on_open_channel_msg(
+            peer_b,
+            make_valid_open_channel_v2(offer_b_rejected_global, peer_b),
+        )
+        .await
+        .expect_err("must reject when global pending limit exceeded even after eviction");
+    assert!(matches!(
+        err,
+        ProcessingChannelError::ToBeAcceptedChannelsExceedLimit(_)
+    ));
+    assert!(
+        state.to_be_accepted_channels.map.contains_key(&offer_a1),
+        "existing offer must not be evicted when replacement fails global pending limit"
+    );
+    assert!(
+        state.store.get_channel_open_record(&offer_a1).is_some(),
+        "existing offer record must remain in store when replacement is rejected"
+    );
+    assert!(state.orphaned_inbound_offers.contains_key(&offer_a1));
+    tokio::task::yield_now().await;
+    while let Ok(msg) = net_rx.try_recv() {
+        assert!(
+            !matches!(
+                msg,
+                NetworkActorMessage::Fiber(FiberActorMessage::Notification(
+                    NetworkServiceEvent::PendingChannelOfferExpired(_)
+                        | NetworkServiceEvent::ChannelAbandon(_)
+                ))
+            ),
+            "rejected replacement must not emit offer expiry or abandon notification"
+        );
+    }
+
+    // Clear extra opening channels so global limit passes, then fail incoming peer's byte limit.
+    for i in 0u8..3 {
+        let opening_id = Hash256::from([100u8 + i; 32]);
+        state
+            .peer_channel_index
+            .remove_channel(&peer_c, &opening_id);
+    }
+    state.to_be_accepted_channels.total_bytes_limit = 1;
+    let offer_b_rejected_bytes = Hash256::from([4u8; 32]);
+    let err = state
+        .on_open_channel_msg(
+            peer_b,
+            make_valid_open_channel_v2(offer_b_rejected_bytes, peer_b),
+        )
+        .await
+        .expect_err("must reject when incoming offer exceeds peer byte limit");
+    assert!(matches!(
+        err,
+        ProcessingChannelError::ToBeAcceptedChannelsExceedLimit(_)
+    ));
+    assert!(
+        state.to_be_accepted_channels.map.contains_key(&offer_a1),
+        "existing offer must not be evicted when replacement fails byte limit"
+    );
+    assert!(state.store.get_channel_open_record(&offer_a1).is_some());
+    assert!(state.orphaned_inbound_offers.contains_key(&offer_a1));
+    tokio::task::yield_now().await;
+    while let Ok(msg) = net_rx.try_recv() {
+        assert!(!matches!(
+            msg,
+            NetworkActorMessage::Fiber(FiberActorMessage::Notification(
+                NetworkServiceEvent::PendingChannelOfferExpired(_)
+                    | NetworkServiceEvent::ChannelAbandon(_)
+            ))
+        ));
+    }
+
+    // Case 3: Restore byte limit so admission succeeds; oldest offer from peer_a is evicted
+    // and emits PendingChannelOfferExpired (never ChannelAbandon).
+    state.to_be_accepted_channels.total_bytes_limit = 1024 * 1024;
+    let offer_b_accepted = Hash256::from([5u8; 32]);
+    state
+        .on_open_channel_msg(peer_b, make_valid_open_channel_v2(offer_b_accepted, peer_b))
+        .await
+        .expect("offer_b_accepted must be accepted");
+    assert!(!state.to_be_accepted_channels.map.contains_key(&offer_a1));
+    assert!(state.to_be_accepted_channels.map.contains_key(&offer_a2));
+    assert!(state
+        .to_be_accepted_channels
+        .map
+        .contains_key(&offer_b_accepted));
+    assert!(state.store.get_channel_open_record(&offer_a1).is_none());
+    assert!(!state.orphaned_inbound_offers.contains_key(&offer_a1));
+
+    tokio::task::yield_now().await;
+    let mut saw_offer_expired = false;
+    let mut saw_channel_abandon = false;
+    while let Ok(msg) = net_rx.try_recv() {
+        match msg {
+            NetworkActorMessage::Fiber(FiberActorMessage::Notification(
+                NetworkServiceEvent::PendingChannelOfferExpired(id),
+            )) if id == offer_a1 => {
+                saw_offer_expired = true;
+            }
+            NetworkActorMessage::Fiber(FiberActorMessage::Notification(
+                NetworkServiceEvent::ChannelAbandon(id),
+            )) if id == offer_a1 => {
+                saw_channel_abandon = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_offer_expired,
+        "capacity eviction must emit PendingChannelOfferExpired"
+    );
+    assert!(
+        !saw_channel_abandon,
+        "capacity eviction must never emit ChannelAbandon"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn retry_hold_tlc_sets_excludes_quarantined_stale_channel() {
+    use crate::{
+        fiber::tests::create_test_channel_state_with_tlc,
+        fiber::types::HoldTlc,
+        invoice::{CkbInvoice, Currency, InvoiceBuilder},
+        tests::NetworkNode,
+    };
+
+    let node = NetworkNode::new_with_node_name("retry-hold-stale-channel").await;
+    let (fiber_tx, mut fiber_rx) = mpsc::unbounded_channel::<FiberActorMessage>();
+    let (fiber_actor, _fiber_handle) = Actor::spawn(
+        None,
+        RecordingActor::<FiberActorMessage>(std::marker::PhantomData),
+        fiber_tx,
+    )
+    .await
+    .expect("spawn recording fiber actor");
+    let myself = FiberActorRef::from_fiber(&fiber_actor);
+
+    let core = FiberActorCore::new(
+        mpsc::channel(1).0,
+        node.chain_actor.clone(),
+        node.store.clone(),
+        None,
+        node.network_graph.clone(),
+        node.chain_client.clone(),
+    );
+
+    let make_invoice = |payment_hash: Hash256| -> CkbInvoice {
+        InvoiceBuilder::new(Currency::Fibb)
+            .amount(Some(1000))
+            .payment_hash(payment_hash)
+            .expiry_time(Duration::from_secs(3600))
+            .build()
+            .expect("build invoice")
+    };
+
+    // 1. Open manual hold invoice with TLC on a quarantined Stale channel:
+    // retry_hold_tlc_sets must NOT send SettleHoldTlcSet / SettleReceivedHoldTlcSet / TimeoutHoldTlc.
+    let open_hash = Hash256::from([71u8; 32]);
+    let ch_stale_open = Hash256::from([72u8; 32]);
+    let mut st_open = create_test_channel_state_with_tlc(ch_stale_open, 0, 1000, open_hash, None);
+    st_open.core.state = ChannelState::Stale;
+    node.store
+        .insert_invoice(make_invoice(open_hash), None)
+        .unwrap();
+    node.store
+        .insert_channel_actor_state_for_test(st_open.clone());
+    node.store.insert_payment_hold_tlc(
+        open_hash,
+        HoldTlc {
+            channel_id: ch_stale_open,
+            tlc_id: 0,
+            hold_expire_at: now_timestamp_as_millis_u64() + 60_000,
+        },
+    );
+
+    // 2. Received manual hold invoice without preimage on a Stale channel:
+    // retry_hold_tlc_sets must expire it via reconcile_received_invoice_expiry.
+    let recv_hash = Hash256::from([73u8; 32]);
+    let ch_stale_recv = Hash256::from([74u8; 32]);
+    let mut st_recv = create_test_channel_state_with_tlc(ch_stale_recv, 0, 1000, recv_hash, None);
+    st_recv.core.state = ChannelState::Stale;
+    node.store
+        .insert_invoice(make_invoice(recv_hash), None)
+        .unwrap();
+    node.store
+        .update_invoice_status(&recv_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+    node.store.insert_channel_actor_state_for_test(st_recv);
+    node.store.insert_payment_hold_tlc(
+        recv_hash,
+        HoldTlc {
+            channel_id: ch_stale_recv,
+            tlc_id: 0,
+            hold_expire_at: now_timestamp_as_millis_u64() + 60_000,
+        },
+    );
+
+    core.retry_hold_tlc_sets(&myself, true);
+    tokio::task::yield_now().await;
+
+    while let Ok(msg) = fiber_rx.try_recv() {
+        match msg {
+            FiberActorMessage::Command(FiberActorCommand::SettleHoldTlcSet(hash))
+            | FiberActorMessage::Command(FiberActorCommand::SettleReceivedHoldTlcSet(hash))
+            | FiberActorMessage::Command(FiberActorCommand::TimeoutHoldTlc(hash, _, _)) => {
+                assert_ne!(
+                    hash, open_hash,
+                    "retry_hold_tlc_sets must not schedule settlement or timeout for Open invoice on Stale channel"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        node.store.get_invoice_status(&open_hash),
+        Some(CkbInvoiceStatus::Open)
+    );
+    assert_eq!(
+        node.store.get_invoice_status(&recv_hash),
+        Some(CkbInvoiceStatus::Expired)
+    );
+
+    // 3. rebuild_missing_hold_tlc_rows must also skip quarantined Stale channels.
+    node.store
+        .remove_payment_hold_tlc(&open_hash, &ch_stale_open, 0);
+    let state = core.build_actor_state(
+        &FiberConfig::default(),
+        FiberActorStateArgs {
+            private_key: Privkey::from_slice(&[75u8; 32]),
+            entropy: [75u8; 32],
+            default_shutdown_script: Script::default(),
+            network: myself,
+            peer_channel_index: PeerChannelIndex::default(),
+            features: FeatureVector::default(),
+        },
+    );
+    state.rebuild_missing_hold_tlc_rows(&[st_open]);
+    assert!(
+        node.store.get_payment_hold_tlcs(open_hash).is_empty(),
+        "rebuild_missing_hold_tlc_rows must not recreate hold rows for Stale channels"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn restore_persisted_offline_channels_failed_open_record_cleans_up_tenant_opening() {
+    use crate::{
+        fiber::channel::TenantChannelOpening, store::sample::StoreSample, tests::NetworkNode,
+    };
+    use ckb_types::core::TransactionBuilder;
+
+    let node = NetworkNode::new_with_node_name("restore-failed-open-cleanup").await;
+    let (fiber_tx, mut fiber_rx) = mpsc::unbounded_channel::<FiberActorMessage>();
+    let (fiber_actor, _fiber_handle) = Actor::spawn(
+        None,
+        RecordingActor::<FiberActorMessage>(std::marker::PhantomData),
+        fiber_tx,
+    )
+    .await
+    .expect("spawn recording fiber actor");
+    let (chain_tx, mut chain_rx) = mpsc::unbounded_channel::<CkbChainMessage>();
+    let (chain_actor, _chain_handle) = Actor::spawn(
+        None,
+        RecordingActor::<CkbChainMessage>(std::marker::PhantomData),
+        chain_tx,
+    )
+    .await
+    .expect("spawn recording chain actor");
+
+    let mut channel_state = ChannelActorState::samples(29)
+        .into_iter()
+        .next()
+        .expect("sample channel");
+    let channel_id = channel_state.get_id();
+    let funding_tx = TransactionBuilder::default().build().data();
+    let expected_funding_tx_hash: Hash256 = funding_tx.calc_tx_hash().into();
+    channel_state.state =
+        ChannelState::NegotiatingFunding(fiber_types::NegotiatingFundingFlags::THEIR_INIT_SENT);
+    channel_state.funding_tx = Some(funding_tx);
+    node.store.insert_channel_actor_state(channel_state.clone());
+
+    let mut open_record =
+        ChannelOpenRecord::new(channel_id, channel_state.remote_pubkey, 100_000_000_000);
+    open_record.fail("funding aborted before Closed(FUNDING_ABORTED) persisted".to_string());
+    node.store.insert_channel_open_record(open_record);
+
+    node.store.put_tenant_channel_opening(TenantChannelOpening {
+        channel_id,
+        command: OpenChannelWithExternalFundingCommand {
+            pubkey: channel_state.remote_pubkey,
+            funding_amount: 100_000_000_000,
+            public: false,
+            shutdown_script: Script::default(),
+            funding_lock_script: Script::default(),
+            funding_lock_script_cell_deps: vec![],
+            funding_udt_type_script: None,
+            commitment_fee_rate: None,
+            commitment_delay_epoch: None,
+            funding_fee_rate: None,
+            tlc_expiry_delta: None,
+            tlc_min_value: None,
+            tlc_fee_proportional_millionths: None,
+            max_tlc_value_in_flight: None,
+            max_tlc_number_in_flight: None,
+            external_channel_signer: None,
+        },
+        result: None,
+        terminated: false,
+    });
+
+    let core = FiberActorCore::new(
+        mpsc::channel(1).0,
+        chain_actor,
+        node.store.clone(),
+        None,
+        node.network_graph.clone(),
+        node.chain_client.clone(),
+    );
+    let mut state = core.build_actor_state(
+        &FiberConfig::default(),
+        FiberActorStateArgs {
+            private_key: Privkey::from_slice(&[81u8; 32]),
+            entropy: [81u8; 32],
+            default_shutdown_script: Script::default(),
+            network: FiberActorRef::from_fiber(&fiber_actor),
+            peer_channel_index: PeerChannelIndex::default(),
+            features: FeatureVector::default(),
+        },
+    );
+
+    // build_actor_state populates pending_external_funding_replies from unterminated tenant openings.
+    assert!(state
+        .pending_external_funding_replies
+        .contains_key(&channel_id));
+    assert_eq!(state.hosted_tenant_activity().pending_channel_operations, 1);
+
+    let (tenant_reply_tx, tenant_reply_rx) = tokio::sync::oneshot::channel();
+    state
+        .pending_tenant_opening_replies
+        .entry(channel_id)
+        .or_default()
+        .push(tenant_reply_tx.into());
+
+    state.restore_persisted_offline_channels().await;
+
+    assert!(
+        node.store.get_channel_actor_state(&channel_id).is_none(),
+        "failed open record recovery must delete non-closed channel actor state"
+    );
+    assert!(
+        node.store.get_tenant_channel_opening(&channel_id).is_none(),
+        "failed open record recovery must delete unterminated tenant_channel_opening"
+    );
+    assert!(state.pending_external_funding_replies.is_empty());
+    assert!(state.pending_tenant_opening_replies.is_empty());
+    assert_eq!(
+        state.hosted_tenant_activity().pending_channel_operations,
+        0,
+        "hosted tenant must be able to idle-evict after failed open record cleanup"
+    );
+    assert!(
+        tenant_reply_rx.await.expect("reply sent").is_err(),
+        "pending tenant opening reply must receive an error"
+    );
+
+    tokio::task::yield_now().await;
+    let mut saw_funding_aborted = false;
+    while let Ok(msg) = fiber_rx.try_recv() {
+        if matches!(
+            msg,
+            FiberActorMessage::Notification(NetworkServiceEvent::ChannelFundingAborted(id))
+                if id == channel_id
+        ) {
+            saw_funding_aborted = true;
+        }
+    }
+    assert!(
+        saw_funding_aborted,
+        "failed open record recovery must emit ChannelFundingAborted"
+    );
+
+    let mut saw_remove_funding_tx = false;
+    while let Ok(msg) = chain_rx.try_recv() {
+        if matches!(msg, CkbChainMessage::RemoveFundingTx(hash) if hash == expected_funding_tx_hash)
+        {
+            saw_remove_funding_tx = true;
+        }
+    }
+    assert!(
+        saw_remove_funding_tx,
+        "failed open record recovery must remove funding tx tracking from chain actor"
+    );
+}
+
 /// Test-only state carried by `FiberActorState`.
 #[derive(Default)]
 pub(crate) struct TestState {

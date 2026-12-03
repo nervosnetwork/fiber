@@ -5224,7 +5224,16 @@ where
                     live_hold_tlcs.push(hold_tlc);
                 }
             }
-            if live_hold_tlcs.is_empty() {
+            let eligible_hold_tlcs: Vec<_> = live_hold_tlcs
+                .into_iter()
+                .filter(|hold_tlc| {
+                    channel_cache
+                        .get(&hold_tlc.channel_id)
+                        .and_then(|c| c.as_ref())
+                        .is_some_and(|channel| channel.ensure_v2_not_quarantined().is_ok())
+                })
+                .collect();
+            if eligible_hold_tlcs.is_empty() {
                 self.reconcile_received_invoice_expiry(myself, payment_hash);
                 continue;
             }
@@ -5247,7 +5256,7 @@ where
             // Preserve set-wide expiry for hold invoices that don't have a preimage yet.
             let check_now = now_timestamp_as_millis_u64();
             let hold_set_expired = !has_preimage
-                && live_hold_tlcs
+                && eligible_hold_tlcs
                     .iter()
                     .any(|hold_tlc| check_now >= hold_tlc.hold_expire_at);
 
@@ -5261,7 +5270,7 @@ where
                     ))
                     .expect(ASSUME_NETWORK_MYSELF_ALIVE);
             }
-            for hold_tlc in live_hold_tlcs {
+            for hold_tlc in eligible_hold_tlcs {
                 let timeout = move || {
                     FiberActorMessage::new_command(FiberActorCommand::TimeoutHoldTlc(
                         payment_hash,
@@ -9074,10 +9083,15 @@ where
         &self,
         peer_pubkey: Pubkey,
         auto_accept: bool,
+        evicted_unaccepted: usize,
     ) -> ProcessingChannelResult {
         let global_limit = self.pending_channels_number_limit;
-        let total_count = self.peer_channel_index.opening_channel_count()
-            + self.to_be_accepted_channels.map.len();
+        let projected_unaccepted = self
+            .to_be_accepted_channels
+            .map
+            .len()
+            .saturating_sub(evicted_unaccepted);
+        let total_count = self.peer_channel_index.opening_channel_count() + projected_unaccepted;
 
         if total_count.saturating_add(1) > global_limit {
             return Err(ProcessingChannelError::ToBeAcceptedChannelsExceedLimit(
@@ -9087,7 +9101,7 @@ where
 
         if !auto_accept {
             let unaccepted_limit = self.unaccepted_channel_global_limit();
-            if self.to_be_accepted_channels.map.len().saturating_add(1) > unaccepted_limit {
+            if projected_unaccepted.saturating_add(1) > unaccepted_limit {
                 return Err(ProcessingChannelError::ToBeAcceptedChannelsExceedLimit(
                     format!(
                         "Global unaccepted channel offer count exceeds the limit {unaccepted_limit}"
@@ -9873,14 +9887,15 @@ where
             {
                 // Finish a recorded funding abort that crashed between writing
                 // `ChannelOpeningStatus::Failed` and persisting `Closed(FUNDING_ABORTED)`.
-                let signing_update = self.signing_events.prepare_removed(channel_id);
-                self.store.delete_channel_actor_state(&channel_id);
-                signing_update.publish();
-                self.network
-                    .send_message(FiberActorMessage::new_notification(
-                        NetworkServiceEvent::ChannelFundingAborted(channel_id),
-                    ))
-                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+                if self
+                    .store
+                    .get_tenant_channel_opening(&channel_id)
+                    .is_some_and(|opening| !opening.terminated)
+                {
+                    self.store.delete_tenant_channel_opening(&channel_id);
+                }
+                self.on_channel_actor_stopped(channel_id, StopReason::AbortFunding)
+                    .await;
                 continue;
             }
             if channel_actor_state.offline_restore_mode().is_none() {
@@ -9962,6 +9977,9 @@ where
             open_channels.iter().map(|ch| (ch.get_id(), ch)).collect();
 
         for channel in open_channels {
+            if channel.ensure_v2_not_quarantined().is_err() {
+                continue;
+            }
             let channel_id = channel.get_id();
             for tlc in &channel.tlc_state.received_tlcs.tlcs {
                 if tlc.removed_reason.is_some()
@@ -10406,25 +10424,33 @@ where
                 )
             })
             .and_then(|_| {
+                let mut evicted_candidate = None;
                 if !self.to_be_accepted_channels.map.contains_key(&id) {
                     let auto_accept = self.will_auto_accept_open_channel(&open_channel);
                     if !auto_accept {
                         self.check_peer_pending_channel_limit(peer_pubkey)?;
                         let unaccepted_limit = self.unaccepted_channel_global_limit();
-                        if let Some(evicted_id) = self
+                        evicted_candidate = self
                             .to_be_accepted_channels
-                            .evict_oldest_from_heaviest_peer(&peer_pubkey, unaccepted_limit)
-                        {
-                            self.store.delete_channel_open_record(&evicted_id);
-                            self.orphaned_inbound_offers.remove(&evicted_id);
-                            let _ = self
-                                .network
-                                .send_message(FiberActorMessage::new_notification(
-                                    NetworkServiceEvent::ChannelAbandon(evicted_id),
-                                ));
-                        }
+                            .select_eviction_candidate(&peer_pubkey, unaccepted_limit);
                     }
-                    self.check_pending_channel_limit(peer_pubkey, auto_accept)?;
+                    self.check_pending_channel_limit(
+                        peer_pubkey,
+                        auto_accept,
+                        usize::from(evicted_candidate.is_some()),
+                    )?;
+                }
+                self.to_be_accepted_channels
+                    .check_can_insert(&id, &peer_pubkey, &open_channel)?;
+                if let Some(evicted_id) = evicted_candidate {
+                    self.to_be_accepted_channels.remove(&evicted_id);
+                    self.store.delete_channel_open_record(&evicted_id);
+                    self.orphaned_inbound_offers.remove(&evicted_id);
+                    let _ = self
+                        .network
+                        .send_message(FiberActorMessage::new_notification(
+                            NetworkServiceEvent::PendingChannelOfferExpired(evicted_id),
+                        ));
                 }
                 self.to_be_accepted_channels
                     .try_insert(id, peer_pubkey, open_channel)
@@ -12101,10 +12127,11 @@ impl ToBeAcceptedChannels {
     }
 
     /// When the unaccepted offer queue has reached `global_unaccepted_limit`, deterministically
-    /// evict the oldest offer belonging to the peer holding the most unaccepted offers if the
+    /// select the oldest offer belonging to the peer holding the most unaccepted offers if the
     /// incoming peer holds strictly fewer offers (`incoming_count + 1 < max_count`).
-    fn evict_oldest_from_heaviest_peer(
-        &mut self,
+    /// Does not mutate the queue so callers can verify admission before committing eviction.
+    fn select_eviction_candidate(
+        &self,
         incoming_peer: &Pubkey,
         global_unaccepted_limit: usize,
     ) -> Option<Hash256> {
@@ -12120,27 +12147,23 @@ impl ToBeAcceptedChannels {
         if incoming_count.saturating_add(1) >= max_count {
             return None;
         }
-        let victim_id = self
-            .map
+        self.map
             .iter()
             .filter(|(_, (peer, _))| counts.get(peer).copied().unwrap_or(0) == max_count)
             .min_by_key(|(id, (_, entry))| (entry.created_at, **id))
-            .map(|(id, _)| *id)?;
-        self.map.remove(&victim_id);
-        Some(victim_id)
+            .map(|(id, _)| *id)
     }
 
-    // insert and apply throttle control
-    fn try_insert(
-        &mut self,
-        id: Hash256,
-        pubkey: Pubkey,
-        open_channel: OpenChannelV2,
+    fn check_can_insert(
+        &self,
+        id: &Hash256,
+        pubkey: &Pubkey,
+        open_channel: &OpenChannelV2,
     ) -> ProcessingChannelResult {
-        if let Some(existing_value) = self.map.get(&id) {
+        if let Some(existing_value) = self.map.get(id) {
             let err_message = format!(
                 "A channel from {:?} of id {:?} is already awaiting to be accepted",
-                &pubkey, &id,
+                pubkey, id,
             );
             warn!("{}: {:?}", err_message, existing_value);
             return Err(ProcessingChannelError::RepeatedProcessing(err_message));
@@ -12151,7 +12174,7 @@ impl ToBeAcceptedChannels {
         let (total_number, total_bytes) = self
             .map
             .values()
-            .filter(|(saved_pubkey, _)| *saved_pubkey == pubkey)
+            .filter(|(saved_pubkey, _)| saved_pubkey == pubkey)
             .fold(
                 (1, open_channel.mem_size()),
                 |(count, size), (_, saved_open_channel)| {
@@ -12169,6 +12192,18 @@ impl ToBeAcceptedChannels {
                 format!("Total bytes exceeds the limit {}", self.total_bytes_limit),
             ));
         }
+
+        Ok(())
+    }
+
+    // insert and apply throttle control
+    fn try_insert(
+        &mut self,
+        id: Hash256,
+        pubkey: Pubkey,
+        open_channel: OpenChannelV2,
+    ) -> ProcessingChannelResult {
+        self.check_can_insert(&id, &pubkey, &open_channel)?;
 
         debug!(
             "Channel from {:?} of id {:?} is now awaiting to be accepted: {:?}",
