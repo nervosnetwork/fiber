@@ -252,6 +252,12 @@ pub enum Scenario {
     /// to start must still clear the evicted tenant's `ready_tenants` entry so its status
     /// never reports `Cold` with `channel.online == true`.
     LspEvictionStartFailure,
+    /// Watchtower reorg resubmission regression: evict confirmed watchtower settlement tx
+    /// via chain reorg while keeping commitment confirmed, and verify autonomous resweep.
+    OnchainWatchtowerReorgResweep,
+    /// On-chain timeout-vs-preimage race regression: adversarial payer force-closes near
+    /// TLC expiry while payee reveals preimage; verify payee watchtower wins via preimage.
+    OnchainTimeoutPreimageRace,
 }
 
 /// Exercise real Fiber actors and return the logical trace for cross-process replay.
@@ -367,6 +373,8 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                             | Scenario::WatchtowerTerminalSweepPendingHtlc
                             | Scenario::WatchtowerCombinedTerminalWitness
                             | Scenario::AmountlessMppPartialOnchain
+                            | Scenario::OnchainWatchtowerReorgResweep
+                            | Scenario::OnchainTimeoutPreimageRace
                             | Scenario::HardeningProbe(
                                 HardeningProbe::SameNumberResignPreservesDeadline
                                     | HardeningProbe::IndependentCommitAndShutdownDeadlines
@@ -586,6 +594,10 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         driver.gossip_stale_spent_announcement()
                     }
                     Scenario::LspEvictionStartFailure => driver.lsp_eviction_start_failure(),
+                    Scenario::OnchainWatchtowerReorgResweep => {
+                        driver.onchain_watchtower_reorg_resweep()
+                    }
+                    Scenario::OnchainTimeoutPreimageRace => driver.onchain_timeout_preimage_race(),
                     Scenario::CrashBeforeAck | Scenario::TwoNodeFaults => {
                         let channel = driver.open_channel()?;
                         match scenario {

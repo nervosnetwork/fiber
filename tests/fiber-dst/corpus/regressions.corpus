@@ -68,3 +68,5 @@ fixture hold-expiry-split-write-crash 42 # PR #1798 Issue #4: crash after remove
 fixture cch-restart-accepted-eviction 42 # PR #1798 Issue #5: restarted IncomingAccepted ReceiveBTC order must not be evicted as unpaid under LND tracker capacity pressure
 fixture gossip-stale-spent-announcement 42 # PR #1798 Issue #6: drop stale spent-cell ChannelAnnouncement without banning honest peer or stalling active sync
 fixture lsp-eviction-start-failure 42 # PR #1798 Issue #8: evicting an idle tenant before replacement startup failure must still mark its channels offline
+fixture onchain-watchtower-reorg-resweep 42 # P1: watchtower re-detects unspent commitment after settlement reorg and re-sweeps on new canonical fork
+fixture onchain-timeout-preimage-race 42 # P1: payee watchtower wins on-chain preimage claim race against adversarial payer force-close near TLC expiry

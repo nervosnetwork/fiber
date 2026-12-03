@@ -27,8 +27,8 @@ use tokio::sync::oneshot;
 use crate::chain_fault::{ChainEndpoint, ChainFault};
 use crate::host::{send, NAMES};
 use crate::lsp::{
-    LspRpcFault, LspTamperKind, RefusalTarget, RpcFloodKind, RpcFloodSpec, SdkSignerFault,
-    WalletCommand, WALLET_HOSTS,
+    ClientSignerAttack, LspRpcFault, LspTamperKind, RefusalTarget, RpcFloodKind, RpcFloodSpec,
+    SdkSignerFault, WalletCommand, WALLET_HOSTS,
 };
 use crate::sqlite_vfs::DiskFault;
 
@@ -597,10 +597,7 @@ impl Driver {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&tenant_b_sk, std::fs::Permissions::from_mode(0o600))
                 .with_context(|| {
-                    format!(
-                        "make Tenant B key file writable {}",
-                        tenant_b_sk.display()
-                    )
+                    format!("make Tenant B key file writable {}", tenant_b_sk.display())
                 })?;
         }
         std::fs::write(&tenant_b_sk, b"corrupted-tenant-b-secret-key")
@@ -623,8 +620,9 @@ impl Driver {
             .send_message(LspServiceMessage::ListTenants(list_tx.into()))
             .map_err(|err| anyhow!("send ListTenants after failed EnsureTenant: {err}"))?;
 
-        let activate_res =
-            self.until("EnsureTenant(Tenant B) reply", |_| receive(&mut activate_rx))?;
+        let activate_res = self.until("EnsureTenant(Tenant B) reply", |_| {
+            receive(&mut activate_rx)
+        })?;
         ensure!(
             activate_res.is_err(),
             "expected EnsureTenant(Tenant B) to fail with corrupted key, got Ok({:?})",
@@ -1371,6 +1369,23 @@ impl Driver {
             &self.coverage,
         )?;
         self.verify_lsp_indexes(&[PUBLIC_PAYER_A, lsp_node], &[tenant_id])?;
+        let nonce_audits: u64 = self
+            .runtime
+            .wallets
+            .borrow()
+            .iter()
+            .map(|w| w.musig2_nonce_audits)
+            .sum();
+        for (idx, w) in self.runtime.wallets.borrow().iter().enumerate() {
+            ensure!(
+                w.fatal_nonce_reuse.is_none(),
+                "MuSig2 nonce reuse recorded on {}: {:?}",
+                WALLET_HOSTS[idx],
+                w.fatal_nonce_reuse
+            );
+        }
+        self.coverage
+            .add("musig2_nonce_audit_checked", nonce_audits);
         Ok(())
     }
 
@@ -1784,6 +1799,23 @@ impl Driver {
             &self.coverage,
         )?;
         self.verify_lsp_indexes(&[PUBLIC_PAYER_A, lsp_node], &[tenant_id])?;
+        let nonce_audits: u64 = self
+            .runtime
+            .wallets
+            .borrow()
+            .iter()
+            .map(|w| w.musig2_nonce_audits)
+            .sum();
+        for (idx, w) in self.runtime.wallets.borrow().iter().enumerate() {
+            ensure!(
+                w.fatal_nonce_reuse.is_none(),
+                "MuSig2 nonce reuse recorded on {}: {:?}",
+                WALLET_HOSTS[idx],
+                w.fatal_nonce_reuse
+            );
+        }
+        self.coverage
+            .add("musig2_nonce_audit_checked", nonce_audits);
         Ok(())
     }
 
@@ -1910,20 +1942,46 @@ impl Driver {
         let public_peers: Vec<usize> = (0..public_nodes).filter(|&n| n != lsp_node).collect();
         let mut rng = StdRng::seed_from_u64(seed ^ 0x6c73_702d_6473);
         let mut adv_rng = StdRng::seed_from_u64(seed ^ 0x6164_766c_7370_6473);
+        let mut client_adv_rng = StdRng::seed_from_u64(seed ^ 0x6d61_6c73_646b_6164);
+        let mut client_attack_order = [0u8, 1, 2];
+        client_attack_order.shuffle(&mut client_adv_rng);
         let slow_window = (chaos && payments > 0).then(|| {
             let start = adv_rng.random_range(0..payments);
             let end = (start + adv_rng.random_range(2..=3)).min(payments);
             let wallet = adv_rng.random_range(0..2);
             (start, end, wallet)
         });
-        let rejections_before: u64 = self
-            .runtime
-            .wallets
-            .borrow()
-            .iter()
-            .take(2)
-            .map(|w| w.sdk_rejections_verified)
-            .sum();
+        let (
+            rejections_before,
+            bad_sig_before,
+            replay_before,
+            withhold_before,
+            nonce_audits_before,
+        ) = {
+            let wallets = self.runtime.wallets.borrow();
+            let rejections: u64 = wallets
+                .iter()
+                .take(2)
+                .map(|w| w.sdk_rejections_verified)
+                .sum();
+            let bad_sig: u64 = wallets
+                .iter()
+                .take(2)
+                .map(|w| w.malicious_sdk_bad_sig_rejected)
+                .sum();
+            let replay: u64 = wallets
+                .iter()
+                .take(2)
+                .map(|w| w.malicious_sdk_replay_rejected)
+                .sum();
+            let withhold: u64 = wallets
+                .iter()
+                .take(2)
+                .map(|w| w.malicious_sdk_withhold_handled)
+                .sum();
+            let nonce_audits: u64 = wallets.iter().map(|w| w.musig2_nonce_audits).sum();
+            (rejections, bad_sig, replay, withhold, nonce_audits)
+        };
         let mut succeeded = 0usize;
         let mut cancelled_invoices = 0usize;
         let mut expired_long_offline = 0usize;
@@ -2040,6 +2098,16 @@ impl Driver {
                     } else {
                         99
                     };
+                    if chaos && fault_roll != 0 && fault_roll != 8 {
+                        self.maybe_arm_client_signer_attack(
+                            wallet,
+                            &mut client_adv_rng,
+                            &client_attack_order,
+                            bad_sig_before,
+                            replay_before,
+                            withhold_before,
+                        );
+                    }
                     match fault_roll {
                         // Long offline past buffer_deadline!
                         0 => {
@@ -2694,6 +2762,16 @@ impl Driver {
                         if chaos && adv_rng.random_ratio(1, 3) {
                             self.arm_random_channel_tamper(wallet, &mut adv_rng);
                         }
+                        if chaos {
+                            self.maybe_arm_client_signer_attack(
+                                wallet,
+                                &mut client_adv_rng,
+                                &client_attack_order,
+                                bad_sig_before,
+                                replay_before,
+                                withhold_before,
+                            );
+                        }
                         match self.wallet_call(wallet, |reply| WalletCommand::SendPayment {
                             channel_id: tenant_channels[wallet],
                             invoice: invoice_str,
@@ -2791,6 +2869,16 @@ impl Driver {
                     if chaos && adv_rng.random_ratio(1, 3) {
                         self.arm_random_channel_tamper(to_wallet, &mut adv_rng);
                     }
+                    if chaos {
+                        self.maybe_arm_client_signer_attack(
+                            to_wallet,
+                            &mut client_adv_rng,
+                            &client_attack_order,
+                            bad_sig_before,
+                            replay_before,
+                            withhold_before,
+                        );
+                    }
                     self.run_tenant_to_tenant_payment(
                         seq,
                         from_wallet,
@@ -2875,22 +2963,63 @@ impl Driver {
         self.wait_payment_actor(lsp_node)?;
         let all_public: Vec<usize> = (0..public_nodes).collect();
         self.verify_lsp_indexes(&all_public, tenant_ids)?;
-        let token_refreshes: usize = self
-            .runtime
-            .wallets
-            .borrow()
-            .iter()
-            .map(|w| w.token_refreshes as usize)
-            .sum();
-        let closing_sigs_applied: usize = self
-            .runtime
-            .wallets
-            .borrow()
-            .iter()
-            .map(|w| w.closing_sigs_applied as usize)
-            .sum();
+        let (
+            bad_sig_delta,
+            replay_delta,
+            withhold_delta,
+            nonce_audits_delta,
+            token_refreshes,
+            closing_sigs_applied,
+        ) = {
+            let wallets = self.runtime.wallets.borrow();
+            for (idx, w) in wallets.iter().enumerate() {
+                ensure!(
+                    w.fatal_nonce_reuse.is_none(),
+                    "MuSig2 nonce reuse recorded on {}: {:?}",
+                    WALLET_HOSTS[idx],
+                    w.fatal_nonce_reuse
+                );
+            }
+            let bad_sig_after: u64 = wallets
+                .iter()
+                .take(2)
+                .map(|w| w.malicious_sdk_bad_sig_rejected)
+                .sum();
+            let replay_after: u64 = wallets
+                .iter()
+                .take(2)
+                .map(|w| w.malicious_sdk_replay_rejected)
+                .sum();
+            let withhold_after: u64 = wallets
+                .iter()
+                .take(2)
+                .map(|w| w.malicious_sdk_withhold_handled)
+                .sum();
+            let nonce_audits_after: u64 = wallets.iter().map(|w| w.musig2_nonce_audits).sum();
+            let token_refreshes: usize = wallets.iter().map(|w| w.token_refreshes as usize).sum();
+            let closing_sigs_applied: usize = wallets
+                .iter()
+                .map(|w| w.closing_sigs_applied as usize)
+                .sum();
+            (
+                bad_sig_after.saturating_sub(bad_sig_before),
+                replay_after.saturating_sub(replay_before),
+                withhold_after.saturating_sub(withhold_before),
+                nonce_audits_after.saturating_sub(nonce_audits_before),
+                token_refreshes,
+                closing_sigs_applied,
+            )
+        };
+        self.coverage
+            .add("malicious_sdk_bad_sig_rejected", bad_sig_delta);
+        self.coverage
+            .add("malicious_sdk_replay_rejected", replay_delta);
+        self.coverage
+            .add("malicious_sdk_withhold_handled", withhold_delta);
+        self.coverage
+            .add("musig2_nonce_audit_checked", nonce_audits_delta);
         self.runtime.note(format_args!(
-            "lsp-random reconciled payments={payments} succeeded={succeeded} concurrent={concurrent_payments} cancelled={cancelled_invoices} expired_long_offline={expired_long_offline} crashes={crashes_injected} lsp_crashes={lsp_crashes_injected} sdk_faults={sdk_faults_injected} token_refreshes={token_refreshes} closing_sigs={closing_sigs_applied} duplicates={duplicates_injected} responses_dropped={responses_dropped}"
+            "lsp-random reconciled payments={payments} succeeded={succeeded} concurrent={concurrent_payments} cancelled={cancelled_invoices} expired_long_offline={expired_long_offline} crashes={crashes_injected} lsp_crashes={lsp_crashes_injected} sdk_faults={sdk_faults_injected} token_refreshes={token_refreshes} closing_sigs={closing_sigs_applied} duplicates={duplicates_injected} responses_dropped={responses_dropped} bad_sig_rejected={bad_sig_delta} replay_rejected={replay_delta} withhold_handled={withhold_delta} musig2_nonce_audits={nonce_audits_delta}"
         ));
         Ok(RandomLspSummary {
             payments,
@@ -4313,6 +4442,66 @@ impl Driver {
         policy.lsp_tamper = Some(kind);
     }
 
+    fn maybe_arm_client_signer_attack(
+        &self,
+        wallet: usize,
+        rng: &mut StdRng,
+        order: &[u8; 3],
+        bad_sig_before: u64,
+        replay_before: u64,
+        withhold_before: u64,
+    ) {
+        let wallets = self.runtime.wallets.borrow();
+        let Some(slot) = wallets.get(wallet) else {
+            return;
+        };
+        if slot.sdk_fault.get().is_some() {
+            return;
+        }
+        let mut policy = slot.sdk_policy.borrow_mut();
+        if policy.client_attack.is_some() {
+            return;
+        }
+        let bad_sig_done = wallets
+            .iter()
+            .take(2)
+            .map(|w| w.malicious_sdk_bad_sig_rejected)
+            .sum::<u64>()
+            > bad_sig_before;
+        let replay_done = wallets
+            .iter()
+            .take(2)
+            .map(|w| w.malicious_sdk_replay_rejected)
+            .sum::<u64>()
+            > replay_before;
+        let withhold_done = wallets
+            .iter()
+            .take(2)
+            .map(|w| w.malicious_sdk_withhold_handled)
+            .sum::<u64>()
+            > withhold_before;
+
+        let chosen = order
+            .iter()
+            .copied()
+            .find(|&kind| match kind {
+                0 => !bad_sig_done,
+                1 => !replay_done,
+                _ => !withhold_done,
+            })
+            .or_else(|| rng.random_ratio(1, 3).then(|| rng.random_range(0..3)));
+        let Some(kind) = chosen else {
+            return;
+        };
+        policy.client_attack = Some(match kind {
+            0 => ClientSignerAttack::CorruptSignature,
+            1 => ClientSignerAttack::ReplayStaleRequestId,
+            _ => ClientSignerAttack::WithholdMidPayment {
+                remaining_polls: rng.random_range(2..=4),
+            },
+        });
+    }
+
     fn clear_sdk_policies(&self) {
         let wallets = self.runtime.wallets.borrow();
         for slot in wallets.iter() {
@@ -4322,6 +4511,7 @@ impl Driver {
             policy.sign_delay = Duration::ZERO;
             policy.watchtower_delay = Duration::ZERO;
             policy.lsp_tamper = None;
+            policy.client_attack = None;
         }
     }
 }

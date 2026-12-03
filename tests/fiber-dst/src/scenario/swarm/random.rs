@@ -717,6 +717,7 @@ impl Driver {
             self.run_random_network_types_chaos(seed, topology, &edges)?;
             self.run_seeded_cch_chaos_probe(seed)?;
             self.run_seeded_gossip_stale_spent_chaos_probe(seed)?;
+            self.run_seeded_revoked_commitment_breach_probe(seed, &edges, &excluded)?;
         }
         ensure!(reconciled == payments);
         if let Some(lsp_summary) = lsp_summary {

@@ -1551,4 +1551,403 @@ impl Driver {
         ));
         Ok(())
     }
+
+    /// Watchtower reorg resubmission regression (`onchain-watchtower-reorg-resweep`):
+    /// Open a channel with a held TLC, force-close, reveal the preimage so the watchtower
+    /// broadcasts and confirms its settlement tx on chain, then reorg the chain to evict
+    /// the watchtower's settlement tx(s) back out of the canonical chain while keeping the
+    /// commitment tx confirmed. Verify the watchtower re-detects the unspent commitment cell
+    /// and re-broadcasts + confirms settlement on the new canonical fork with zero stranded funds.
+    pub(super) fn onchain_watchtower_reorg_resweep(&mut self) -> Result<()> {
+        use ckb_types::core::tx_pool::TxStatus;
+
+        self.start_watchtowers([0, 1])?;
+        let preimage = Hash256::from([0xC2; 32]);
+        let [payer, payee] = [0usize, 1usize];
+        let wallet_capacity = |node: usize, driver: &Driver| {
+            driver
+                .runtime
+                .chain
+                .watchtower_wallet_capacity(fnn::fiber::Privkey::from([(node + 1) as u8; 32]))
+        };
+        let initial = [payer, payee].map(|node| wallet_capacity(node, self));
+
+        let channel = self.open_channel()?;
+        let [from, to] = [payer, payee].map(|node| {
+            self.runtime
+                .channel(node, &channel)
+                .context("missing channel state")
+        });
+        let from = from?;
+        let to = to?;
+        let funding = from
+            .get_funding_transaction_outpoint()
+            .context("funding output")?;
+        let amount = (1_000 * 100_000_000).min(from.get_local_balance());
+        ensure!(amount > 0, "no available balance for reorg resweep probe");
+        let expected = [
+            from.get_local_balance() + u128::from(from.local_reserved_ckb_amount) - amount,
+            to.get_local_balance() + u128::from(to.local_reserved_ckb_amount) + amount,
+        ];
+
+        let payment: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let payee_key = fnn::fiber::Privkey::from([(payee + 1) as u8; 32]);
+        let invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(amount))
+            .payment_hash(payment)
+            .payee_pub_key(self.runtime.peers[payee].into())
+            .build_with_sign(|message| {
+                secp256k1::SECP256K1.sign_ecdsa_recoverable(message, &payee_key.0)
+            })?;
+        let invoice_string = invoice.to_string();
+        let mut reply = self.runtime.request(payee, |reply| {
+            FiberActorCommand::AddInvoice(invoice, None, reply)
+        })?;
+        self.until("reorg resweep hold invoice recorded", |_| {
+            receive(&mut reply)?.transpose().map_err(Into::into)
+        })?;
+        let reply = self.runtime.request(payer, |reply| {
+            FiberActorCommand::SendPaymentWithRouter(
+                SendPaymentWithRouterCommand {
+                    invoice: Some(invoice_string),
+                    router: vec![RouterHop {
+                        target: self.runtime.peers[payee],
+                        channel_outpoint: funding.clone(),
+                        amount_received: amount,
+                        incoming_tlc_expiry: DEFAULT_FINAL_TLC_EXPIRY_DELTA,
+                    }],
+                    ..Default::default()
+                },
+                reply,
+            )
+        })?;
+        ensure!(
+            self.reply("submit reorg resweep payment", reply)?
+                .payment_hash
+                == payment
+        );
+
+        let tlc_id = self.until("both nodes committed held payment for reorg resweep", |s| {
+            let received = s.runtime.nodes.borrow()[payee]
+                .node
+                .as_ref()
+                .and_then(|node| node.store.get_invoice_status(&payment))
+                == Some(CkbInvoiceStatus::Received);
+            let [f, t] = [payer, payee].map(|node| s.runtime.channel(node, &channel));
+            let Some((f, t)) = f.zip(t) else {
+                return Ok(None);
+            };
+            if !received || f.tlc_state.waiting_ack || t.tlc_state.waiting_ack {
+                return Ok(None);
+            }
+            let found = t
+                .tlc_state
+                .all_tlcs()
+                .find(|tlc| tlc.payment_hash == payment)
+                .map(|tlc| tlc.tlc_id);
+            Ok(found)
+        })?;
+
+        let commitment = self.confirm_force_close(channel, payer, payee)?;
+        ensure!(self.runtime.chain.confirmed_spend(&funding) == Some(commitment));
+
+        // Reveal preimage on payee and advance past commitment delay so watchtower broadcasts
+        // and confirms its settlement transaction on the initial canonical fork.
+        self.reveal_preimage(payee, payment, preimage)?;
+        self.advance_clock_by(10_000);
+
+        let first_spend = self.until(
+            "watchtower confirms initial settlement tx before reorg",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(25) {
+                    s.watchtower_check(payee)?;
+                }
+                Ok(s.runtime.chain.commitment_spend(commitment))
+            },
+        )?;
+        let first_block = match self.runtime.chain.tx_status(first_spend) {
+            Some(TxStatus::Committed(block_num, ..)) => block_num,
+            other => anyhow::bail!(
+                "expected initial watchtower settlement {first_spend} to be Committed, got {other:?}"
+            ),
+        };
+
+        // Reorg ALL confirmed settlement transactions descending from `commitment` (in reverse
+        // chain order) so the commitment cell becomes unspent again while `commitment` itself
+        // remains confirmed on chain.
+        let mut settlement_chain = Vec::new();
+        let mut cursor = first_spend;
+        loop {
+            settlement_chain.push(cursor);
+            let next_spend = self
+                .runtime
+                .chain
+                .confirmed_spend(&ckb_types::packed::OutPoint::new(cursor.into(), 0));
+            match next_spend {
+                Some(next) if next != cursor => cursor = next,
+                _ => break,
+            }
+        }
+        for tx_hash in settlement_chain.iter().rev() {
+            let reorged = self.runtime.chain.reorg_committed_tx(*tx_hash);
+            ensure!(
+                reorged,
+                "expected simulated chain to reorg watchtower settlement tx {tx_hash}"
+            );
+        }
+
+        ensure!(
+            matches!(
+                self.runtime.chain.tx_status(commitment),
+                Some(TxStatus::Committed(..))
+            ),
+            "commitment tx {commitment} must remain confirmed across settlement reorg"
+        );
+        ensure!(
+            self.runtime.chain.commitment_spend(commitment).is_none()
+                && !self.runtime.chain.commitment_settled(commitment),
+            "commitment cell must be live/unspent immediately after settlement reorg"
+        );
+        self.runtime.note(format_args!(
+            "reorged watchtower settlement chain={settlement_chain:?} (first_block={first_block}); commitment={commitment} remains confirmed"
+        ));
+
+        // Advance the chain clock past `WATCHTOWER_HOLD_MS` (30 min, well before the 24h HTLC
+        // expiry) so the watchtower's single genesis fee cell leaves its mempool-hold window and
+        // the new canonical fork is at a strictly higher block number, then let the watchtowers
+        // re-detect the unspent commitment cell and re-sweep cleanly.
+        self.advance_clock_by(31 * 60 * 1000);
+        let reswept_spend = self.finish_onchain_close([payer, payee], channel, commitment)?;
+        let reswept_block = match self.runtime.chain.tx_status(reswept_spend) {
+            Some(TxStatus::Committed(block_num, ..)) => block_num,
+            other => anyhow::bail!(
+                "expected reswept watchtower settlement {reswept_spend} to be Committed, got {other:?}"
+            ),
+        };
+        ensure!(
+            reswept_spend != first_spend || reswept_block > first_block,
+            "watchtower settlement was not re-confirmed on a new canonical block: first=({first_spend}@{first_block}) reswept=({reswept_spend}@{reswept_block})"
+        );
+        ensure!(
+            self.runtime.chain.commitment_settled(commitment),
+            "commitment {commitment} is not fully settled after reorg resweep"
+        );
+
+        self.until(
+            "Fiber reconciles on-chain payment after reorg resweep",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([payer, payee])?;
+                }
+                let settled = s.runtime.payment_status(payer, payment)
+                    == Some(PaymentStatus::Success)
+                    && s.runtime.nodes.borrow()[payee]
+                        .node
+                        .as_ref()
+                        .and_then(|node| node.store.get_invoice_status(&payment))
+                        == Some(CkbInvoiceStatus::Paid);
+                Ok(settled.then_some(()))
+            },
+        )?;
+        let receipt = self.runtime.nodes.borrow()[payee]
+            .node
+            .as_ref()
+            .context("payee offline")?
+            .store
+            .get_onchain_tlc_settlement(&NodeId::local(), &channel, tlc_id, &payment)
+            .context("missing on-chain TLC settlement receipt after reorg resweep")?;
+        ensure!(
+            receipt.preimage == Some(preimage),
+            "reorg resweep recorded wrong preimage: expected {preimage}, got {:?}",
+            receipt.preimage
+        );
+
+        let payout =
+            [payer, payee].map(|node| wallet_capacity(node, self).checked_sub(initial[node]));
+        let [Some(payer_payout), Some(payee_payout)] = payout else {
+            anyhow::bail!("reorg resweep did not credit both wallets: {payout:?}");
+        };
+        for (actual, exp) in [payer_payout, payee_payout].into_iter().zip(expected) {
+            ensure!(
+                actual <= exp && exp - actual < 100_000_000,
+                "unexpected on-chain payout {actual} for expected {exp} after reorg resweep"
+            );
+        }
+
+        self.coverage.hit("onchain_watchtower_reorg_reswept");
+        self.runtime.note(format_args!(
+            "onchain_watchtower_reorg_resweep passed: commitment={commitment} first={first_spend}@{first_block} reswept={reswept_spend}@{reswept_block} payouts=[{payer_payout}, {payee_payout}]"
+        ));
+        Ok(())
+    }
+
+    /// On-chain timeout-vs-preimage race regression (`onchain-timeout-preimage-race`):
+    /// Open a channel, commit a held TLC with known preimage, have the adversarial payer
+    /// force-close while the TLC is live and close to expiry while the payee reveals the
+    /// preimage to its watchtower. Verify the payee's watchtower wins the race by claiming
+    /// the TLC via preimage on-chain BEFORE the timeout branch can reclaim it, reaching
+    /// `Paid` with zero fund loss.
+    pub(super) fn onchain_timeout_preimage_race(&mut self) -> Result<()> {
+        self.start_watchtowers([0, 1])?;
+        let preimage = Hash256::from([0xD3; 32]);
+        let [payer, payee] = [0usize, 1usize];
+        let wallet_capacity = |node: usize, driver: &Driver| {
+            driver
+                .runtime
+                .chain
+                .watchtower_wallet_capacity(fnn::fiber::Privkey::from([(node + 1) as u8; 32]))
+        };
+        let initial = [payer, payee].map(|node| wallet_capacity(node, self));
+
+        let channel = self.open_channel()?;
+        let [from, to] = [payer, payee].map(|node| {
+            self.runtime
+                .channel(node, &channel)
+                .context("missing channel state")
+        });
+        let from = from?;
+        let to = to?;
+        let funding = from
+            .get_funding_transaction_outpoint()
+            .context("funding output")?;
+        let amount = (1_000 * 100_000_000).min(from.get_local_balance());
+        ensure!(amount > 0, "no available balance for timeout-preimage race");
+        let expected = [
+            from.get_local_balance() + u128::from(from.local_reserved_ckb_amount) - amount,
+            to.get_local_balance() + u128::from(to.local_reserved_ckb_amount) + amount,
+        ];
+
+        let payment: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let payee_key = fnn::fiber::Privkey::from([(payee + 1) as u8; 32]);
+        let invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(amount))
+            .payment_hash(payment)
+            .payee_pub_key(self.runtime.peers[payee].into())
+            .build_with_sign(|message| {
+                secp256k1::SECP256K1.sign_ecdsa_recoverable(message, &payee_key.0)
+            })?;
+        let invoice_string = invoice.to_string();
+        let mut reply = self.runtime.request(payee, |reply| {
+            FiberActorCommand::AddInvoice(invoice, None, reply)
+        })?;
+        self.until("timeout-preimage race hold invoice recorded", |_| {
+            receive(&mut reply)?.transpose().map_err(Into::into)
+        })?;
+        let reply = self.runtime.request(payer, |reply| {
+            FiberActorCommand::SendPaymentWithRouter(
+                SendPaymentWithRouterCommand {
+                    invoice: Some(invoice_string),
+                    router: vec![RouterHop {
+                        target: self.runtime.peers[payee],
+                        channel_outpoint: funding.clone(),
+                        amount_received: amount,
+                        incoming_tlc_expiry: DEFAULT_FINAL_TLC_EXPIRY_DELTA,
+                    }],
+                    ..Default::default()
+                },
+                reply,
+            )
+        })?;
+        ensure!(
+            self.reply("submit timeout-preimage race payment", reply)?
+                .payment_hash
+                == payment
+        );
+
+        let (tlc_id, tlc_expiry) = self.until("both nodes committed held TLC for race", |s| {
+            let received = s.runtime.nodes.borrow()[payee]
+                .node
+                .as_ref()
+                .and_then(|node| node.store.get_invoice_status(&payment))
+                == Some(CkbInvoiceStatus::Received);
+            let [f, t] = [payer, payee].map(|node| s.runtime.channel(node, &channel));
+            let Some((f, t)) = f.zip(t) else {
+                return Ok(None);
+            };
+            if !received || f.tlc_state.waiting_ack || t.tlc_state.waiting_ack {
+                return Ok(None);
+            }
+            let found = t
+                .tlc_state
+                .all_tlcs()
+                .find(|tlc| tlc.payment_hash == payment)
+                .map(|tlc| (tlc.tlc_id, tlc.expiry));
+            Ok(found)
+        })?;
+
+        // Adversarial payer force-closes while the TLC is live.
+        let commitment = self.confirm_force_close(channel, payer, payee)?;
+        ensure!(self.runtime.chain.confirmed_spend(&funding) == Some(commitment));
+
+        // Advance virtual clock close to TLC expiry (5 seconds remaining) so the timeout branch
+        // is imminent while the TLC is still claimable via preimage.
+        let race_target = tlc_expiry.saturating_sub(5_000);
+        let now = self.clock_ms();
+        if race_target > now {
+            self.advance_clock_by(race_target - now);
+        }
+        ensure!(
+            self.clock_ms() < tlc_expiry,
+            "virtual clock must remain strictly before tlc_expiry={tlc_expiry} at race start"
+        );
+
+        // Adversarial payer triggers its watchtower while payee reveals the preimage to its
+        // watchtower; payee's watchtower must win the race via preimage claim before timeout.
+        self.watchtower_check(payer)?;
+        self.reveal_preimage(payee, payment, preimage)?;
+        self.scan_onchain([payer, payee])?;
+
+        let spend = self.finish_onchain_close([payer, payee], channel, commitment)?;
+        ensure!(
+            self.runtime.chain.commitment_settled(commitment),
+            "commitment {commitment} not settled in timeout-vs-preimage race"
+        );
+        self.until(
+            "payee wins timeout-vs-preimage race and reconciles Paid",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([payer, payee])?;
+                }
+                let paid = s.runtime.nodes.borrow()[payee]
+                    .node
+                    .as_ref()
+                    .and_then(|node| node.store.get_invoice_status(&payment))
+                    == Some(CkbInvoiceStatus::Paid);
+                let payer_ok =
+                    s.runtime.payment_status(payer, payment) == Some(PaymentStatus::Success);
+                Ok((paid && payer_ok).then_some(()))
+            },
+        )?;
+
+        let receipt = self.runtime.nodes.borrow()[payee]
+            .node
+            .as_ref()
+            .context("payee offline")?
+            .store
+            .get_onchain_tlc_settlement(&NodeId::local(), &channel, tlc_id, &payment)
+            .context("missing payee on-chain TLC settlement receipt in race")?;
+        ensure!(
+            receipt.preimage == Some(preimage),
+            "timeout branch unexpectedly beat preimage claim: expected Some({preimage}), got {:?}",
+            receipt.preimage
+        );
+
+        let payout =
+            [payer, payee].map(|node| wallet_capacity(node, self).checked_sub(initial[node]));
+        let [Some(payer_payout), Some(payee_payout)] = payout else {
+            anyhow::bail!("timeout-preimage race did not credit both wallets: {payout:?}");
+        };
+        for (actual, exp) in [payer_payout, payee_payout].into_iter().zip(expected) {
+            ensure!(
+                actual <= exp && exp - actual < 100_000_000,
+                "unexpected on-chain payout {actual} for expected {exp} in timeout-preimage race"
+            );
+        }
+
+        self.coverage.hit("onchain_timeout_preimage_race_won");
+        self.runtime.note(format_args!(
+            "onchain_timeout_preimage_race passed: commitment={commitment} spend={spend} tlc_expiry={tlc_expiry} payouts=[{payer_payout}, {payee_payout}]"
+        ));
+        Ok(())
+    }
 }

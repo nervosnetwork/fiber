@@ -424,6 +424,8 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "cch-restart-accepted-eviction" => Scenario::CchRestartAcceptedEviction,
         "gossip-stale-spent-announcement" => Scenario::GossipStaleSpentAnnouncement,
         "lsp-eviction-start-failure" => Scenario::LspEvictionStartFailure,
+        "onchain-watchtower-reorg-resweep" => Scenario::OnchainWatchtowerReorgResweep,
+        "onchain-timeout-preimage-race" => Scenario::OnchainTimeoutPreimageRace,
         "hardening-split-write-hold-crash" => {
             Scenario::HardeningProbe(HardeningProbe::SplitWriteHoldCrash)
         }

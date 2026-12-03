@@ -6,12 +6,14 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, ensure, Context as _, Result};
+use ckb_types::packed::{CellOutput, OutPoint, Script};
+use ckb_types::prelude::Unpack;
 use fnn::fiber::channel::{ChannelActorState, ChannelActorStateStore};
 use fnn::fiber::graph::NetworkGraphStateStore;
 use fnn::fiber::payment::PaymentSessionExt;
 use fnn::fiber::{ChannelState, Hash256, PaymentStatus};
-use fnn::fiber_types::{CloseFlags, NodeId, TlcErrorCode};
-use fnn::invoice::{CkbInvoiceStatus, InvoiceStore};
+use fnn::fiber_types::{CloseFlags, NodeId, ShuttingDownFlags, TlcErrorCode};
+use fnn::invoice::{CkbInvoiceStatus, InvoiceStore, PreimageStore};
 use fnn::lsp::{LspPaymentDeliveryStatus, LspPaymentDeliveryStore, TenantId};
 use fnn::simulation;
 use fnn::store::{NodeNamespace, Store};
@@ -1137,8 +1139,328 @@ impl LivenessOracle {
                 );
             }
         }
+        OnChainConservationOracle::audit(harness)?;
         Ok(())
     }
+}
+
+/// Maximum tolerated on-chain fee per closing/settlement/penalty transaction (10 CKB).
+/// Every valid CKB cell requires at least 61 CKB (`6_100_000_000` shannons), so any dropped
+/// output cell or unexpected CKB destruction immediately violates this bound while still
+/// accommodating legitimate high-fee-rate closing and settlement transactions.
+const MAX_ONCHAIN_TX_FEE_SHANNONS: u128 = 1_000_000_000;
+
+/// Universal On-Chain UTXO Liquidation Conservation Oracle.
+///
+/// For every `Closed` channel on online public nodes and hosted tenants whose funding transaction
+/// is confirmed on-chain and settled (`!is_waiting_onchain_settlement()`):
+/// 1. Asserts ZERO funds remain stranded in unspent `CommitmentLock` cells for that channel.
+/// 2. Audits exact UDT conservation (0 tokens lost or inflated) and bounded-fee CKB conservation
+///    (no CKB inflation or unexpected destruction) across the full spend lineage:
+///    `funding output -> commitment/closing tx -> settlement/penalty-sweep outputs`.
+pub(crate) struct OnChainConservationOracle;
+
+impl OnChainConservationOracle {
+    pub(crate) fn audit(harness: &Harness) -> Result<()> {
+        let (_, commitment_lock_template, _) = harness.chain.opening_network_scripts();
+        let mut audited_funding_outpoints: BTreeSet<(Hash256, u32)> = BTreeSet::new();
+
+        for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
+            if !harness.node_available(node) {
+                continue;
+            }
+            let store = harness.store(node)?;
+            let scope = format!("node {name}");
+            for state in store.get_all_channel_states() {
+                Self::audit_channel(
+                    harness,
+                    &scope,
+                    &state,
+                    &commitment_lock_template,
+                    &mut audited_funding_outpoints,
+                )?;
+            }
+        }
+
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                let store = harness.store(lsp_node)?;
+                for ns in store.hosted_tenant_namespaces() {
+                    let tenant_store = store.namespaced(ns.clone());
+                    let scope = format!("tenant {ns:?}");
+                    for state in tenant_store.get_all_channel_states() {
+                        Self::audit_channel(
+                            harness,
+                            &scope,
+                            &state,
+                            &commitment_lock_template,
+                            &mut audited_funding_outpoints,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn audit_channel(
+        harness: &Harness,
+        scope: &str,
+        state: &ChannelActorState,
+        commitment_lock_template: &Script,
+        audited: &mut BTreeSet<(Hash256, u32)>,
+    ) -> Result<()> {
+        if !state.is_closed() || state.is_waiting_onchain_settlement() {
+            return Ok(());
+        }
+        let Some(funding_outpoint) = state.get_funding_transaction_outpoint() else {
+            return Ok(());
+        };
+        let funding_tx_hash: Hash256 = funding_outpoint.tx_hash().into();
+        let funding_index: u32 = funding_outpoint.index().unpack();
+        if !audited.insert((funding_tx_hash, funding_index)) {
+            return Ok(());
+        }
+
+        let Some(funding_tx) = harness.chain.confirmed_transaction(funding_tx_hash) else {
+            return Ok(());
+        };
+        let Some(funding_output) = funding_tx.output(funding_index as usize) else {
+            bail!(
+                "OnChainConservationOracle: {scope} channel {} confirmed funding tx {funding_tx_hash} missing output #{funding_index}",
+                state.get_id()
+            );
+        };
+        let funding_output_data = funding_tx
+            .outputs_data()
+            .get(funding_index as usize)
+            .map(|d| d.raw_data().to_vec())
+            .unwrap_or_default();
+
+        let channel_id = state.get_id();
+        let aborted_or_abandoned = matches!(
+            state.state,
+            ChannelState::Closed(flags)
+                if flags.contains(CloseFlags::FUNDING_ABORTED)
+                    || flags.contains(CloseFlags::ABANDONED)
+        );
+        let Some(close_tx_hash) = harness.chain.confirmed_spend(&funding_outpoint) else {
+            if aborted_or_abandoned {
+                return Ok(());
+            }
+            bail!(
+                "OnChainConservationOracle: {scope} settled Closed channel {channel_id} ({:?}) funding outpoint {funding_tx_hash}:{funding_index} is still unspent on chain",
+                state.state
+            );
+        };
+        let close_tx = harness
+            .chain
+            .confirmed_transaction(close_tx_hash)
+            .with_context(|| {
+                format!(
+                    "OnChainConservationOracle: {scope} channel {channel_id} missing confirmed close tx {close_tx_hash}"
+                )
+            })?;
+
+        let funding_ckb = u128::from(Unpack::<u64>::unpack(&funding_output.capacity()));
+        let udt_type = funding_output.type_().to_opt();
+        let funding_udt =
+            decode_cell_udt_amount(udt_type.as_ref(), &funding_output, &funding_output_data);
+
+        let is_commitment_lock = |lock: &Script| -> bool {
+            lock.code_hash() == commitment_lock_template.code_hash()
+                && lock.hash_type() == commitment_lock_template.hash_type()
+        };
+
+        // Walk the confirmed spend lineage starting from `close_tx` through any intermediate
+        // `CommitmentLock` settlement successors.
+        let mut lineage: Vec<(Hash256, ckb_types::core::TransactionView)> =
+            vec![(close_tx_hash, close_tx.clone())];
+        let mut visited: BTreeSet<Hash256> = BTreeSet::from([close_tx_hash]);
+        let mut internal_outpoints: BTreeSet<(Hash256, u32)> =
+            BTreeSet::from([(funding_tx_hash, funding_index)]);
+
+        if let Some(first_output) = close_tx.output(0) {
+            let first_lock = first_output.lock();
+            if is_commitment_lock(&first_lock) {
+                ensure!(
+                    harness.chain.commitment_settled(close_tx_hash),
+                    "OnChainConservationOracle: {scope} channel {channel_id} still has stranded unspent CommitmentLock cell(s) descending from commitment {close_tx_hash}"
+                );
+                let args = first_lock.args().raw_data();
+                if let Some(prefix) = args.get(..36) {
+                    let mut cursor_tx = close_tx_hash;
+                    let mut cursor_idx: u32 = 0;
+                    loop {
+                        let cursor_outpoint = OutPoint::new(cursor_tx.into(), cursor_idx);
+                        let Some(next_hash) = harness.chain.confirmed_spend(&cursor_outpoint)
+                        else {
+                            break;
+                        };
+                        internal_outpoints.insert((cursor_tx, cursor_idx));
+                        if !visited.insert(next_hash) {
+                            break;
+                        }
+                        let Some(next_tx) = harness.chain.confirmed_transaction(next_hash) else {
+                            bail!(
+                                "OnChainConservationOracle: {scope} channel {channel_id} missing confirmed settlement tx {next_hash}"
+                            );
+                        };
+                        let successor = next_tx.outputs().into_iter().position(|output| {
+                            let next_lock = output.lock();
+                            is_commitment_lock(&next_lock)
+                                && next_lock.args().raw_data().starts_with(prefix)
+                        });
+                        lineage.push((next_hash, next_tx));
+                        match successor {
+                            Some(idx) => {
+                                cursor_tx = next_hash;
+                                cursor_idx = idx as u32;
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+        }
+
+        let authorized_fee_rate = state
+            .commitment_fee_rate
+            .max(
+                state
+                    .local_shutdown_info
+                    .as_ref()
+                    .map(|info| info.fee_rate)
+                    .unwrap_or(0),
+            )
+            .max(
+                state
+                    .remote_shutdown_info
+                    .as_ref()
+                    .map(|info| info.fee_rate)
+                    .unwrap_or(0),
+            );
+        let mut max_lineage_fees: u128 = 0;
+
+        let mut extra_in_ckb: u128 = 0;
+        let mut extra_in_udt: u128 = 0;
+        let mut terminal_out_ckb: u128 = 0;
+        let mut terminal_out_udt: u128 = 0;
+
+        for (tx_hash, tx) in &lineage {
+            let mut tx_in_ckb: u128 = 0;
+            let mut tx_in_udt: u128 = 0;
+            for input in tx.inputs() {
+                let prev = input.previous_output();
+                let prev_hash: Hash256 = prev.tx_hash().into();
+                let prev_idx: u32 = prev.index().unpack();
+                let prev_tx = harness
+                    .chain
+                    .confirmed_transaction(prev_hash)
+                    .with_context(|| {
+                        format!(
+                            "OnChainConservationOracle: {scope} channel {channel_id} tx {tx_hash} input {prev_hash}:{prev_idx} missing from confirmed chain"
+                        )
+                    })?;
+                let prev_output = prev_tx.output(prev_idx as usize).with_context(|| {
+                    format!(
+                        "OnChainConservationOracle: {scope} channel {channel_id} tx {tx_hash} input {prev_hash}:{prev_idx} output index out of bounds"
+                    )
+                })?;
+                let prev_data = prev_tx
+                    .outputs_data()
+                    .get(prev_idx as usize)
+                    .map(|d| d.raw_data().to_vec())
+                    .unwrap_or_default();
+                let in_ckb = u128::from(Unpack::<u64>::unpack(&prev_output.capacity()));
+                let in_udt = decode_cell_udt_amount(udt_type.as_ref(), &prev_output, &prev_data);
+                tx_in_ckb = tx_in_ckb.saturating_add(in_ckb);
+                tx_in_udt = tx_in_udt.saturating_add(in_udt);
+                if !internal_outpoints.contains(&(prev_hash, prev_idx)) {
+                    extra_in_ckb = extra_in_ckb.saturating_add(in_ckb);
+                    extra_in_udt = extra_in_udt.saturating_add(in_udt);
+                }
+            }
+
+            let mut tx_out_ckb: u128 = 0;
+            let mut tx_out_udt: u128 = 0;
+            for (idx, output) in tx.outputs().into_iter().enumerate() {
+                let out_idx = idx as u32;
+                let outpoint = OutPoint::new((*tx_hash).into(), out_idx);
+                if is_commitment_lock(&output.lock()) {
+                    ensure!(
+                        harness.chain.live_cell(&outpoint).is_none(),
+                        "OnChainConservationOracle: {scope} channel {channel_id} left live CommitmentLock cell {tx_hash}:{out_idx} stranded after convergence"
+                    );
+                }
+                let out_data = tx
+                    .outputs_data()
+                    .get(idx)
+                    .map(|d| d.raw_data().to_vec())
+                    .unwrap_or_default();
+                let out_ckb = u128::from(Unpack::<u64>::unpack(&output.capacity()));
+                let out_udt = decode_cell_udt_amount(udt_type.as_ref(), &output, &out_data);
+                tx_out_ckb = tx_out_ckb.saturating_add(out_ckb);
+                tx_out_udt = tx_out_udt.saturating_add(out_udt);
+                if !internal_outpoints.contains(&(*tx_hash, out_idx)) {
+                    terminal_out_ckb = terminal_out_ckb.saturating_add(out_ckb);
+                    terminal_out_udt = terminal_out_udt.saturating_add(out_udt);
+                }
+            }
+
+            ensure!(
+                tx_in_ckb >= tx_out_ckb,
+                "OnChainConservationOracle: {scope} channel {channel_id} tx {tx_hash} inflated CKB (in={tx_in_ckb} < out={tx_out_ckb})"
+            );
+            let tx_fee = tx_in_ckb - tx_out_ckb;
+            let tx_size_bytes = tx.data().serialized_size_in_block() as u128;
+            let authorized_tx_fee = u128::from(authorized_fee_rate)
+                .saturating_mul(tx_size_bytes)
+                .div_ceil(1_000)
+                .saturating_add(MAX_ONCHAIN_TX_FEE_SHANNONS);
+            max_lineage_fees = max_lineage_fees.saturating_add(authorized_tx_fee);
+            ensure!(
+                tx_fee <= authorized_tx_fee,
+                "OnChainConservationOracle: {scope} channel {channel_id} tx {tx_hash} excessive CKB fee/destruction {tx_fee} > authorized {authorized_tx_fee} (rate={authorized_fee_rate}, size={tx_size_bytes})"
+            );
+            ensure!(
+                tx_out_udt == tx_in_udt,
+                "OnChainConservationOracle: {scope} channel {channel_id} tx {tx_hash} violated UDT conservation (in={tx_in_udt} != out={tx_out_udt})"
+            );
+        }
+
+        let expected_udt = funding_udt.saturating_add(extra_in_udt);
+        ensure!(
+            terminal_out_udt == expected_udt,
+            "OnChainConservationOracle: {scope} channel {channel_id} lineage UDT conservation violated (funding={funding_udt}, extra_in={extra_in_udt}, terminal_out={terminal_out_udt})"
+        );
+        let total_in_ckb = funding_ckb.saturating_add(extra_in_ckb);
+        ensure!(
+            total_in_ckb >= terminal_out_ckb,
+            "OnChainConservationOracle: {scope} channel {channel_id} lineage inflated CKB (funding={funding_ckb}, extra_in={extra_in_ckb}, terminal_out={terminal_out_ckb})"
+        );
+        let total_fees = total_in_ckb - terminal_out_ckb;
+        ensure!(
+            total_fees <= max_lineage_fees,
+            "OnChainConservationOracle: {scope} channel {channel_id} lineage fees {total_fees} exceeded bound {max_lineage_fees} across {} tx(s)",
+            lineage.len()
+        );
+        Ok(())
+    }
+}
+
+fn decode_cell_udt_amount(udt_type: Option<&Script>, output: &CellOutput, data: &[u8]) -> u128 {
+    let Some(expected_udt) = udt_type else {
+        return 0;
+    };
+    if output.type_().to_opt().as_ref() != Some(expected_udt) {
+        return 0;
+    }
+    data.get(..16)
+        .and_then(|slice| <[u8; 16]>::try_from(slice).ok())
+        .map(u128::from_le_bytes)
+        .unwrap_or(0)
 }
 
 /// Deterministic resource & DoS-bound snapshot collected from `Harness`.
@@ -2413,6 +2735,77 @@ impl HostedChannelConservationOracle {
                 );
             }
         }
+
+        // Cross-channel hosted delivery net conservation on Public T (LSP host):
+        // every finalized LspPaymentDelivery must agree with both Public T's downstream payment
+        // session and the upstream TLC outcome (no uncompensated LSP loss or paying upstream
+        // without downstream success).
+        let lsp_meta = lsp_store.namespaced(NodeNamespace::lsp_metadata());
+        let deliveries = lsp_meta.list_lsp_payment_deliveries().map_err(|err| {
+            anyhow::anyhow!("HostedChannelConservationOracle: list_lsp_payment_deliveries: {err}")
+        })?;
+        for delivery in deliveries {
+            if !delivery.status.is_final() {
+                continue;
+            }
+            let session_key = delivery.request.hosted_session_key();
+            let downstream_status = lsp_store
+                .get_payment_session(session_key)
+                .map(|s| s.effective_status(&lsp_store));
+            let delivery_key = delivery.key();
+            let upstream_tlc = lsp_store
+                .get_channel_actor_state(&delivery_key.incoming_channel_id)
+                .and_then(|ch| {
+                    ch.tlc_state
+                        .get(&fnn::fiber_types::TLCId::Received(
+                            delivery_key.incoming_tlc_id,
+                        ))
+                        .cloned()
+                });
+            match &delivery.status {
+                LspPaymentDeliveryStatus::Succeeded => {
+                    if downstream_status == Some(PaymentStatus::Failed) {
+                        coverage.record_never_violation("never:balance_conservation_violation");
+                        bail!(
+                            "HostedChannelConservationOracle: finalized Succeeded LSP delivery {} (tenant={}, upstream=({},{})) has Failed downstream payment session",
+                            delivery.payment_hash,
+                            delivery.tenant_id,
+                            delivery_key.incoming_channel_id,
+                            delivery_key.incoming_tlc_id,
+                        );
+                    }
+                    if let Some(tlc) = upstream_tlc.as_ref() {
+                        if matches!(
+                            tlc.removed_reason,
+                            Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFail(_))
+                        ) {
+                            coverage.record_never_violation("never:balance_conservation_violation");
+                            bail!(
+                                "HostedChannelConservationOracle: finalized Succeeded LSP delivery {} (tenant={}, upstream=({},{})) has Failed upstream TLC ({:?})",
+                                delivery.payment_hash,
+                                delivery.tenant_id,
+                                delivery_key.incoming_channel_id,
+                                delivery_key.incoming_tlc_id,
+                                tlc.removed_reason,
+                            );
+                        }
+                    }
+                }
+                LspPaymentDeliveryStatus::Failed { reason }
+                    if downstream_status == Some(PaymentStatus::Success) =>
+                {
+                    coverage.record_never_violation("never:balance_conservation_violation");
+                    bail!(
+                        "HostedChannelConservationOracle: finalized Failed LSP delivery {} (tenant={}, upstream=({},{}), reason={reason}) has Success downstream payment session — uncompensated LSP loss",
+                        delivery.payment_hash,
+                        delivery.tenant_id,
+                        delivery_key.incoming_channel_id,
+                        delivery_key.incoming_tlc_id,
+                    );
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 }
@@ -2503,6 +2896,7 @@ impl WatchtowerWatchSetOracle {
                 .map(|(_, data)| (data.channel_id, data))
                 .collect();
             let node_store = harness.store(node)?;
+            let mut has_closing_channel = false;
             for state in node_store.get_all_channel_states() {
                 let channel_id = state.get_id();
                 if state.state == ChannelState::ChannelReady {
@@ -2520,6 +2914,30 @@ impl WatchtowerWatchSetOracle {
                     )?;
                 } else if matches!(
                     state.state,
+                    ChannelState::Closed(flags)
+                        if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+                ) || matches!(
+                    state.state,
+                    ChannelState::ShuttingDown(flags)
+                        if flags.contains(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION)
+                ) {
+                    has_closing_channel = true;
+                    ensure!(
+                        watched_map.contains_key(&channel_id),
+                        "WatchtowerWatchSetOracle: node {} closing channel {channel_id} ({:?}) was prematurely removed from {} watchtower store before on-chain settlement completed",
+                        NAMES[node],
+                        state.state,
+                        tower.name(),
+                    );
+                    audit_closing_channel_watch_preimages(
+                        &format!("node {}", NAMES[node]),
+                        &state,
+                        &node_store,
+                        &tower_store,
+                        &NodeId::local(),
+                    )?;
+                } else if matches!(
+                    state.state,
                     ChannelState::Closed(flags) if flags.contains(CloseFlags::FUNDING_ABORTED)
                 ) {
                     ensure!(
@@ -2529,6 +2947,13 @@ impl WatchtowerWatchSetOracle {
                         tower.name(),
                     );
                 }
+            }
+            if has_closing_channel {
+                audit_watchtower_preimage_preservation(
+                    harness,
+                    &node_store,
+                    &format!("node {}", NAMES[node]),
+                )?;
             }
             if harness.lsp_node == Some(node) {
                 use fnn::lsp::TenantRegistryStore;
@@ -2559,6 +2984,30 @@ impl WatchtowerWatchSetOracle {
                                     &format!("hosted tenant {}", tenant.tenant_id),
                                     &state,
                                     watch_data,
+                                )?;
+                            } else if matches!(
+                                state.state,
+                                ChannelState::Closed(flags)
+                                    if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+                            ) || matches!(
+                                state.state,
+                                ChannelState::ShuttingDown(flags)
+                                    if flags.contains(
+                                        ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION
+                                    )
+                            ) {
+                                ensure!(
+                                    tenant_watched.contains_key(&channel_id),
+                                    "WatchtowerWatchSetOracle: hosted tenant {} closing channel {channel_id} ({:?}) was prematurely removed from LSP watchtower store under {tenant_node_id:?} before on-chain settlement completed",
+                                    tenant.tenant_id,
+                                    state.state,
+                                );
+                                audit_closing_channel_watch_preimages(
+                                    &format!("hosted tenant {}", tenant.tenant_id),
+                                    &state,
+                                    &tenant_store,
+                                    &node_store,
+                                    &tenant_node_id,
                                 )?;
                             } else if matches!(
                                 state.state,
@@ -2695,6 +3144,114 @@ fn audit_watchtower_preimage_preservation(
     Ok(())
 }
 
+/// Verify that for a channel awaiting on-chain settlement or commitment confirmation, any
+/// revealed preimage in `channel_store` for an unresolved received TLC is preserved in
+/// `watchtower_store` under `owner_node_id`.
+fn audit_closing_channel_watch_preimages(
+    scope: &str,
+    state: &ChannelActorState,
+    channel_store: &Store,
+    watchtower_store: &Store,
+    owner_node_id: &NodeId,
+) -> Result<()> {
+    let channel_id = state.get_id();
+    for tlc in &state.tlc_state.received_tlcs.tlcs {
+        if tlc.removed_reason.is_some() {
+            continue;
+        }
+        let Some(preimage) = channel_store.get_preimage(&tlc.payment_hash) else {
+            continue;
+        };
+        let watched = watchtower_store.get_watch_preimage(owner_node_id, &tlc.payment_hash);
+        ensure!(
+            watched == Some(preimage),
+            "WatchtowerWatchSetOracle: {scope} closing channel {channel_id} unresolved received TLC {} revealed preimage for payment {} is missing/mismatched in watchtower store (got={watched:?})",
+            tlc.id(),
+            tlc.payment_hash,
+        );
+    }
+    Ok(())
+}
+
+/// Cryptographic MuSig2 nonce non-reuse ledger preventing private-key extraction from signing
+/// two distinct messages with the same `(signer_key, pubnonce)` pair.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Musig2NonceLedger {
+    records: BTreeMap<(Vec<u8>, Vec<u8>), Hash256>,
+}
+
+#[allow(dead_code)]
+impl Musig2NonceLedger {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a MuSig2 partial signature for `(signer_key, pubnonce)` over `msg_digest`.
+    /// Immediately errors if the same `(signer_key, pubnonce)` is ever asked to sign two
+    /// different `msg_digest` values.
+    pub(crate) fn record_signature(
+        &mut self,
+        signer_key: impl Into<Vec<u8>>,
+        pubnonce: impl Into<Vec<u8>>,
+        msg_digest: Hash256,
+    ) -> Result<()> {
+        let key = (signer_key.into(), pubnonce.into());
+        ensure!(
+            !key.0.is_empty() && !key.1.is_empty(),
+            "Musig2NonceReuseOracle: empty signer_key or pubnonce for digest {msg_digest}"
+        );
+        if let Some(&prev_digest) = self.records.get(&key) {
+            ensure!(
+                prev_digest == msg_digest,
+                "Musig2NonceReuseOracle: signer {} reused pubnonce {} across distinct messages ({prev_digest} != {msg_digest})",
+                hex::encode(&key.0),
+                hex::encode(&key.1),
+            );
+        } else {
+            self.records.insert(key, msg_digest);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn records(&self) -> &BTreeMap<(Vec<u8>, Vec<u8>), Hash256> {
+        &self.records
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
+/// Audit a log of `(signer_key, pubnonce, msg_digest)` MuSig2 signing events and fail if any
+/// `(signer_key, pubnonce)` pair was reused across two different message digests.
+#[allow(dead_code)]
+pub(crate) fn audit_no_musig2_nonce_reuse(events: &[(Vec<u8>, Vec<u8>, Hash256)]) -> Result<()> {
+    let mut ledger = Musig2NonceLedger::new();
+    for (signer_key, pubnonce, msg_digest) in events {
+        ledger.record_signature(signer_key.clone(), pubnonce.clone(), *msg_digest)?;
+    }
+    Ok(())
+}
+
+/// Validate a pre-aggregated MuSig2 nonce registry map (non-empty signer keys and pubnonces).
+#[allow(dead_code)]
+pub(crate) fn check_musig2_nonce_registry(
+    records: &BTreeMap<(Vec<u8>, Vec<u8>), Hash256>,
+) -> Result<()> {
+    for ((signer_key, pubnonce), digest) in records {
+        ensure!(
+            !signer_key.is_empty() && !pubnonce.is_empty(),
+            "Musig2NonceReuseOracle: malformed empty signer_key or pubnonce entry for digest {digest}"
+        );
+    }
+    Ok(())
+}
+
 /// Hosted LSP tenant lifecycle oracle verifying that finalized force-closed channels do not pin
 /// a hosted tenant in an active/non-evictable state.
 #[allow(dead_code)]
@@ -2728,8 +3285,12 @@ impl HostedTenantIdleOracle {
 #[cfg(test)]
 mod tests {
     use fiber_store::StorageBackend;
+    use fnn::fiber::Hash256;
 
-    use super::{digest_sqlite_kv_readonly, with_error_oracle, CoverageTracker};
+    use super::{
+        audit_no_musig2_nonce_reuse, check_musig2_nonce_registry, digest_sqlite_kv_readonly,
+        with_error_oracle, CoverageTracker, Musig2NonceLedger,
+    };
 
     #[test]
     fn error_oracle_catches_secret_in_structured_tracing_field() {
@@ -2760,6 +3321,49 @@ mod tests {
         assert!(
             digest.is_some(),
             "digest_sqlite_kv_readonly must hash real kv_store table"
+        );
+    }
+
+    #[test]
+    fn musig2_nonce_ledger_detects_cross_message_reuse() {
+        let mut ledger = Musig2NonceLedger::new();
+        let signer = vec![0x02u8; 33];
+        let nonce_a = vec![0x11u8; 66];
+        let nonce_b = vec![0x22u8; 66];
+        let msg_1 = Hash256::from([0xaa; 32]);
+        let msg_2 = Hash256::from([0xbb; 32]);
+
+        ledger
+            .record_signature(signer.clone(), nonce_a.clone(), msg_1)
+            .expect("first signing must succeed");
+        // Idempotent replay over identical digest is safe.
+        ledger
+            .record_signature(signer.clone(), nonce_a.clone(), msg_1)
+            .expect("same message replay must succeed");
+        // Fresh pubnonce for a new message is safe.
+        ledger
+            .record_signature(signer.clone(), nonce_b.clone(), msg_2)
+            .expect("distinct pubnonce must succeed");
+        check_musig2_nonce_registry(ledger.records()).expect("registry must be well-formed");
+        assert_eq!(ledger.len(), 2);
+
+        // Reusing `nonce_a` over `msg_2` MUST fail immediately.
+        let err = ledger
+            .record_signature(signer.clone(), nonce_a.clone(), msg_2)
+            .expect_err("reusing pubnonce on distinct message must fail");
+        assert!(
+            err.to_string().contains("reused pubnonce"),
+            "unexpected error: {err}"
+        );
+
+        let batch_err = audit_no_musig2_nonce_reuse(&[
+            (signer.clone(), nonce_a.clone(), msg_1),
+            (signer, nonce_a, msg_2),
+        ])
+        .expect_err("batch audit must catch nonce reuse");
+        assert!(
+            batch_err.to_string().contains("reused pubnonce"),
+            "unexpected batch error: {batch_err}"
         );
     }
 }

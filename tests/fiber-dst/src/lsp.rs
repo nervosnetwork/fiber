@@ -452,8 +452,24 @@ pub(crate) enum LspTamperKind {
     OpeningFundingOutputTamper,
 }
 
+/// Adversarial client-side attacks (malicious external SDK signer -> LSP Host).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClientSignerAttack {
+    /// Flip bits in the returned partial signature sent back to the LSP Host; assert Host
+    /// rejects the invalid signature and never advances channel state with it.
+    CorruptSignature,
+    /// Replay an earlier completed signing response / stale `request_id` while a new signing
+    /// request is pending; assert Host rejects/ignores it and never advances channel state.
+    ReplayStaleRequestId,
+    /// Refuse/stall external signing during an active hosted payment/revocation window for
+    /// `remaining_polls` poll ticks, verifying Host does not corrupt state or double-settle
+    /// and recovers cleanly once the signer resumes.
+    WithholdMidPayment { remaining_polls: u32 },
+}
+
 /// Persistent adversarial policy controlling `WalletHost` refusal, slow-signer delays,
-/// and Byzantine LSP response tampering.
+/// Byzantine LSP response tampering, and malicious external-signer client attacks.
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SdkAdversarialPolicy {
@@ -462,6 +478,7 @@ pub(crate) struct SdkAdversarialPolicy {
     pub sign_delay: Duration,
     pub watchtower_delay: Duration,
     pub lsp_tamper: Option<LspTamperKind>,
+    pub client_attack: Option<ClientSignerAttack>,
 }
 
 /// Payload generator for concurrent TCP JSON-RPC flood attacks against the simulated LSP.
@@ -547,6 +564,13 @@ pub(crate) struct WalletSlot {
     pub last_watchtower_sig: Option<SubmitWatchtowerSignatureParams>,
     pub clock_skew_ms: Rc<Cell<i64>>,
     pub skip_proactive_token_refresh: Rc<Cell<bool>>,
+    pub malicious_sdk_bad_sig_rejected: u64,
+    pub malicious_sdk_replay_rejected: u64,
+    pub malicious_sdk_withhold_handled: u64,
+    pub musig2_nonce_audits: u64,
+    pub musig2_nonce_ledger: crate::oracle::Musig2NonceLedger,
+    pub completed_channel_sigs: BTreeMap<Hash256, Vec<SubmitChannelSignatureParams>>,
+    pub fatal_nonce_reuse: Option<String>,
 }
 
 impl Default for WalletSlot {
@@ -579,6 +603,13 @@ impl Default for WalletSlot {
             last_watchtower_sig: None,
             clock_skew_ms: Rc::new(Cell::new(0)),
             skip_proactive_token_refresh: Rc::new(Cell::new(false)),
+            malicious_sdk_bad_sig_rejected: 0,
+            malicious_sdk_replay_rejected: 0,
+            malicious_sdk_withhold_handled: 0,
+            musig2_nonce_audits: 0,
+            musig2_nonce_ledger: crate::oracle::Musig2NonceLedger::new(),
+            completed_channel_sigs: BTreeMap::new(),
+            fatal_nonce_reuse: None,
         }
     }
 }
@@ -1898,7 +1929,7 @@ impl WalletHost {
         let sdk_fault = self.wallets.borrow()[self.index].sdk_fault.clone();
         let sdk_policy = self.wallets.borrow()[self.index].sdk_policy.clone();
         for _ in 0..400 {
-            if let Ok(true) = self
+            match self
                 .poll_channel(
                     session,
                     store,
@@ -1914,7 +1945,14 @@ impl WalletHost {
                 )
                 .await
             {
-                bail!("simulated SDK signer crash during channel opening {channel_id}");
+                Ok(true) => {
+                    bail!("simulated SDK signer crash during channel opening {channel_id}");
+                }
+                Ok(false) => {}
+                Err(err) if err.to_string().contains("ORACLE VIOLATION") => {
+                    return Err(err);
+                }
+                Err(_) => {}
             }
             let signer = session
                 .channel_signer(channel_id)
@@ -2315,6 +2353,33 @@ impl WalletHost {
                 );
                 return Ok(false);
             }
+            let withhold_next = {
+                let mut policy = sdk_policy.borrow_mut();
+                match policy.client_attack {
+                    Some(ClientSignerAttack::WithholdMidPayment { remaining_polls })
+                        if remaining_polls > 0 =>
+                    {
+                        let next = remaining_polls - 1;
+                        policy.client_attack =
+                            (next > 0).then_some(ClientSignerAttack::WithholdMidPayment {
+                                remaining_polls: next,
+                            });
+                        Some(next)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(remaining) = withhold_next {
+                self.wallets.borrow_mut()[self.index].malicious_sdk_withhold_handled += 1;
+                record(
+                    &self.trace,
+                    format_args!(
+                        "{} malicious SDK WithholdMidPayment stalled transition={transition:?} channel={channel_id} remaining_polls={remaining}",
+                        WALLET_HOSTS[self.index]
+                    ),
+                );
+                return Ok(false);
+            }
         }
 
         let is_closing = matches!(
@@ -2434,6 +2499,22 @@ impl WalletHost {
             }
         }
 
+        let musig2_audit_info: Option<(Vec<u8>, [u8; 32])> = match &status {
+            ChannelSigningStatus::SignatureRequired { content, .. } => {
+                fiber_lsp_sdk::json::musig2_from_rpc(content.clone())
+                    .ok()
+                    .map(|m| {
+                        let pubnonce =
+                            m.v2.as_ref()
+                                .map(|v2| v2.public_nonce.serialize().to_vec())
+                                .unwrap_or_else(|| m.agg_nonce.serialize().to_vec());
+                        let digest = m.content.signing_message();
+                        (pubnonce, digest)
+                    })
+            }
+            ChannelSigningStatus::NoSignatureRequired => None,
+        };
+
         let store_before = store
             .snapshot()
             .map_err(|err| anyhow!("snapshot signer store before handle_channel_status: {err}"))?;
@@ -2473,6 +2554,12 @@ impl WalletHost {
                 return Err(anyhow!("SDK handle_channel_status({channel_id}): {err}"));
             }
         };
+        if matches!(
+            outcome,
+            ProcessOutcome::ReadyToSubmit(SubmitParams::Channel(_))
+        ) {
+            self.record_musig2_signature_audit(channel_id, musig2_audit_info.clone())?;
+        }
         if matches!(
             outcome,
             ProcessOutcome::ReadyToSubmit(SubmitParams::Channel(_))
@@ -2545,33 +2632,10 @@ impl WalletHost {
                     );
                     return Ok(true);
                 }
-                let sign_delay = sdk_policy.borrow().sign_delay;
-                if !sign_delay.is_zero() {
-                    tokio::time::sleep(sign_delay).await;
-                }
-                self.wallets.borrow_mut()[self.index].last_channel_sig = Some(params.clone());
-                let res: SubmitChannelSignatureResult = rpc
-                    .call(Some(token), "submit_channel_signature", json!([params]))
-                    .await?;
-                let mut wallets = self.wallets.borrow_mut();
-                match res {
-                    SubmitChannelSignatureResult::Applied => {
-                        wallets[self.index].channel_sigs_applied += 1;
-                        if is_closing {
-                            wallets[self.index].closing_sigs_applied += 1;
-                        }
-                    }
-                    SubmitChannelSignatureResult::AlreadyApplied => {
-                        wallets[self.index].channel_sigs_already_applied += 1;
-                    }
-                }
-                record(
-                    &self.trace,
-                    format_args!(
-                        "{} submit_channel_signature channel={channel_id} -> {res:?}",
-                        WALLET_HOSTS[self.index]
-                    ),
-                );
+                self.submit_channel_signature_checked(
+                    rpc, token, channel_id, params, is_closing, sdk_policy,
+                )
+                .await?;
                 Ok(false)
             }
             ProcessOutcome::NeedConfirmation(pending) => {
@@ -2583,6 +2647,7 @@ impl WalletHost {
                 else {
                     bail!("expected channel submit params");
                 };
+                self.record_musig2_signature_audit(channel_id, musig2_audit_info)?;
                 if matches!(
                     sdk_fault.get(),
                     Some(
@@ -2645,33 +2710,10 @@ impl WalletHost {
                     local_initiated_close,
                     session_file,
                 )?;
-                let sign_delay = sdk_policy.borrow().sign_delay;
-                if !sign_delay.is_zero() {
-                    tokio::time::sleep(sign_delay).await;
-                }
-                self.wallets.borrow_mut()[self.index].last_channel_sig = Some(params.clone());
-                let res: SubmitChannelSignatureResult = rpc
-                    .call(Some(token), "submit_channel_signature", json!([params]))
-                    .await?;
-                let mut wallets = self.wallets.borrow_mut();
-                match res {
-                    SubmitChannelSignatureResult::Applied => {
-                        wallets[self.index].channel_sigs_applied += 1;
-                        if is_closing {
-                            wallets[self.index].closing_sigs_applied += 1;
-                        }
-                    }
-                    SubmitChannelSignatureResult::AlreadyApplied => {
-                        wallets[self.index].channel_sigs_already_applied += 1;
-                    }
-                }
-                record(
-                    &self.trace,
-                    format_args!(
-                        "{} submit_channel_signature channel={channel_id} -> {res:?}",
-                        WALLET_HOSTS[self.index]
-                    ),
-                );
+                self.submit_channel_signature_checked(
+                    rpc, token, channel_id, params, is_closing, sdk_policy,
+                )
+                .await?;
                 Ok(false)
             }
             ProcessOutcome::Denied => bail!("SDK denied channel signing request"),
@@ -2679,6 +2721,257 @@ impl WalletHost {
                 bail!("unexpected watchtower params for channel status")
             }
         }
+    }
+
+    fn record_musig2_signature_audit(
+        &self,
+        channel_id: Hash256,
+        audit_info: Option<(Vec<u8>, [u8; 32])>,
+    ) -> Result<()> {
+        let Some((pubnonce, digest)) = audit_info else {
+            return Ok(());
+        };
+        let mut wallets = self.wallets.borrow_mut();
+        let slot = &mut wallets[self.index];
+        slot.musig2_nonce_audits += 1;
+        if let Err(err) = slot.musig2_nonce_ledger.record_signature(
+            channel_id.as_ref(),
+            pubnonce,
+            Hash256::from(digest),
+        ) {
+            let msg = format!(
+                "ORACLE VIOLATION: MuSig2 nonce reuse detected on {} channel={channel_id}: {err}",
+                WALLET_HOSTS[self.index],
+            );
+            slot.fatal_nonce_reuse = Some(msg.clone());
+            record(&self.trace, &msg);
+            bail!("{msg}");
+        }
+        Ok(())
+    }
+
+    async fn submit_channel_signature_checked(
+        &self,
+        rpc: &LspRpcClient,
+        token: &str,
+        channel_id: Hash256,
+        params: SubmitChannelSignatureParams,
+        is_closing: bool,
+        sdk_policy: &RefCell<SdkAdversarialPolicy>,
+    ) -> Result<()> {
+        let attack = sdk_policy.borrow().client_attack;
+        match attack {
+            Some(ClientSignerAttack::CorruptSignature) => {
+                sdk_policy.borrow_mut().client_attack = None;
+                let mut bad_params = params.clone();
+                // Flip the low-order bit of the scalar so deserialization succeeds and exercises
+                // full cryptographic MuSig2 partial-signature verification on the LSP Host.
+                bad_params.partial_signature[31] ^= 0x01;
+                match rpc
+                    .call::<SubmitChannelSignatureResult>(
+                        Some(token),
+                        "submit_channel_signature",
+                        json!([bad_params]),
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        bail!(
+                            "ORACLE VIOLATION: LSP Host accepted CorruptSignature (res={res:?}) channel={channel_id} request_id={}",
+                            bad_params.request_id
+                        );
+                    }
+                    Err(err)
+                        if err
+                            .to_string()
+                            .contains("RPC submit_channel_signature error") =>
+                    {
+                        if let Ok(after_status) = rpc
+                            .call::<GetChannelSigningStatusResult>(
+                                Some(token),
+                                "get_channel_signing_status",
+                                json!([GetChannelSigningStatusParams {
+                                    channel_id: channel_id.into(),
+                                }]),
+                            )
+                            .await
+                        {
+                            match after_status.status {
+                                ChannelSigningStatus::SignatureRequired { request_id, .. }
+                                    if request_id == params.request_id => {}
+                                other => {
+                                    bail!(
+                                        "ORACLE VIOLATION: LSP Host advanced/mutated signing status after rejecting CorruptSignature channel={channel_id}: expected request_id={}, got {other:?}",
+                                        params.request_id
+                                    );
+                                }
+                            }
+                        }
+                        self.wallets.borrow_mut()[self.index].malicious_sdk_bad_sig_rejected += 1;
+                        record(
+                            &self.trace,
+                            format_args!(
+                                "{} malicious SDK CorruptSignature rejected by LSP Host channel={channel_id} request_id={} err={err}",
+                                WALLET_HOSTS[self.index], params.request_id
+                            ),
+                        );
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        // Transient transport/auth failure: re-arm so the attack still executes.
+                        sdk_policy.borrow_mut().client_attack =
+                            Some(ClientSignerAttack::CorruptSignature);
+                        return Err(err);
+                    }
+                }
+            }
+            Some(ClientSignerAttack::ReplayStaleRequestId) => {
+                let stale_opt = self.wallets.borrow()[self.index]
+                    .completed_channel_sigs
+                    .get(&channel_id)
+                    .and_then(|hist| {
+                        hist.iter()
+                            .find(|sig| sig.request_id != params.request_id)
+                            .cloned()
+                    });
+                if let Some(stale_params) = stale_opt {
+                    sdk_policy.borrow_mut().client_attack = None;
+                    match rpc
+                        .call::<SubmitChannelSignatureResult>(
+                            Some(token),
+                            "submit_channel_signature",
+                            json!([stale_params]),
+                        )
+                        .await
+                    {
+                        Ok(SubmitChannelSignatureResult::Applied) => {
+                            bail!(
+                                "ORACLE VIOLATION: LSP Host Applied replayed stale request_id={} while pending request_id={} on channel={channel_id}",
+                                stale_params.request_id,
+                                params.request_id
+                            );
+                        }
+                        Ok(SubmitChannelSignatureResult::AlreadyApplied) => {
+                            if let Ok(after_status) = rpc
+                                .call::<GetChannelSigningStatusResult>(
+                                    Some(token),
+                                    "get_channel_signing_status",
+                                    json!([GetChannelSigningStatusParams {
+                                        channel_id: channel_id.into(),
+                                    }]),
+                                )
+                                .await
+                            {
+                                match after_status.status {
+                                    ChannelSigningStatus::SignatureRequired {
+                                        request_id, ..
+                                    } if request_id == params.request_id => {}
+                                    other => {
+                                        bail!(
+                                            "ORACLE VIOLATION: LSP Host advanced/mutated signing status after ReplayStaleRequestId (AlreadyApplied) channel={channel_id}: expected request_id={}, got {other:?}",
+                                            params.request_id
+                                        );
+                                    }
+                                }
+                            }
+                            self.wallets.borrow_mut()[self.index].malicious_sdk_replay_rejected +=
+                                1;
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} malicious SDK ReplayStaleRequestId ignored (AlreadyApplied) without advancing pending request_id={} channel={channel_id}",
+                                    WALLET_HOSTS[self.index], params.request_id
+                                ),
+                            );
+                            return Ok(());
+                        }
+                        Err(err)
+                            if err
+                                .to_string()
+                                .contains("RPC submit_channel_signature error") =>
+                        {
+                            if let Ok(after_status) = rpc
+                                .call::<GetChannelSigningStatusResult>(
+                                    Some(token),
+                                    "get_channel_signing_status",
+                                    json!([GetChannelSigningStatusParams {
+                                        channel_id: channel_id.into(),
+                                    }]),
+                                )
+                                .await
+                            {
+                                match after_status.status {
+                                    ChannelSigningStatus::SignatureRequired {
+                                        request_id, ..
+                                    } if request_id == params.request_id => {}
+                                    other => {
+                                        bail!(
+                                            "ORACLE VIOLATION: LSP Host advanced/mutated signing status after rejecting ReplayStaleRequestId channel={channel_id}: expected request_id={}, got {other:?}",
+                                            params.request_id
+                                        );
+                                    }
+                                }
+                            }
+                            self.wallets.borrow_mut()[self.index].malicious_sdk_replay_rejected +=
+                                1;
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} malicious SDK ReplayStaleRequestId rejected by LSP Host channel={channel_id} stale_request_id={} err={err}",
+                                    WALLET_HOSTS[self.index], stale_params.request_id
+                                ),
+                            );
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            sdk_policy.borrow_mut().client_attack =
+                                Some(ClientSignerAttack::ReplayStaleRequestId);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let sign_delay = sdk_policy.borrow().sign_delay;
+        if !sign_delay.is_zero() {
+            tokio::time::sleep(sign_delay).await;
+        }
+        self.wallets.borrow_mut()[self.index].last_channel_sig = Some(params.clone());
+        let res: SubmitChannelSignatureResult = rpc
+            .call(Some(token), "submit_channel_signature", json!([params]))
+            .await?;
+        {
+            let mut wallets = self.wallets.borrow_mut();
+            let slot = &mut wallets[self.index];
+            match res {
+                SubmitChannelSignatureResult::Applied => {
+                    slot.channel_sigs_applied += 1;
+                    if is_closing {
+                        slot.closing_sigs_applied += 1;
+                    }
+                }
+                SubmitChannelSignatureResult::AlreadyApplied => {
+                    slot.channel_sigs_already_applied += 1;
+                }
+            }
+            let hist = slot.completed_channel_sigs.entry(channel_id).or_default();
+            if !hist.iter().any(|sig| sig.request_id == params.request_id) {
+                hist.push(params);
+                if hist.len() > 4 {
+                    hist.remove(0);
+                }
+            }
+        }
+        record(
+            &self.trace,
+            format_args!(
+                "{} submit_channel_signature channel={channel_id} -> {res:?}",
+                WALLET_HOSTS[self.index]
+            ),
+        );
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

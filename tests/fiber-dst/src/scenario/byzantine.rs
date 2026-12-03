@@ -1,19 +1,24 @@
 use anyhow::{ensure, Context, Result};
 use ckb_types::prelude::Unpack;
 use fnn::fiber::channel::{ChannelCommand, ChannelCommandWithId, ShutdownCommand};
-use fnn::fiber::payment::SendPaymentCommand;
+use fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
+use fnn::fiber::payment::{SendPaymentCommand, SendPaymentWithRouterCommand};
 use fnn::fiber::{ChannelState, FiberActorCommand, Hash256, PaymentStatus, Privkey};
-use fnn::fiber_types::{CloseFlags, HashAlgorithm, NodeId};
-use fnn::invoice::CkbInvoiceStatus;
+use fnn::fiber_types::{CloseFlags, HashAlgorithm, NodeId, RouterHop};
+use fnn::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder};
 use fnn::lsp::{LspPaymentDeliveryStore, LspServiceMessage};
 use fnn::store::NodeNamespace;
 use fnn::watchtower::WatchtowerStore;
+use rand::seq::IndexedRandom;
+use rand::{rngs::StdRng, Rng, SeedableRng};
 
+use crate::host::NAMES;
 use crate::lsp::{LspTamperKind, WalletCommand};
 use crate::oracle::{ConsistencyOracle, Endpoint, LivenessOracle};
 
-use super::funding::OpeningFault;
-use super::{Driver, FUNDING_AMOUNT};
+use super::faults::Fault;
+use super::funding::{Edge, OpeningFault};
+use super::{receive, Driver, FUNDING_AMOUNT};
 
 const TENANT_FUNDING_AMOUNT: u128 = 50_000 * 100_000_000;
 
@@ -565,6 +570,359 @@ impl Driver {
         self.runtime.note(format_args!(
             "byzantine_stale_and_tamper passed: {}",
             self.coverage.format_summary()
+        ));
+        Ok(())
+    }
+
+    /// Seeded Swarm chaos probe: broadcast a revoked local commitment transaction directly to
+    /// `SimulatedChain` on a live mesh channel (optionally bouncing the victim node first) and
+    /// verify the victim's watchtower autonomously executes a full revocation penalty sweep
+    /// before `commitment_delay_epoch`, leaving the cheater with zero unentitled gain.
+    pub(super) fn run_seeded_revoked_commitment_breach_probe(
+        &mut self,
+        seed: u64,
+        edges: &[Edge],
+        excluded: &[Hash256],
+    ) -> Result<()> {
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x7265_766f_6b65_6431);
+        let min_payment = 100 * 100_000_000u128;
+
+        // Collect online, idle candidate channels from the surviving mesh, preferring channels
+        // that have already advanced past commitment number 2.
+        let mut mature_candidates: Vec<(usize, usize, Hash256)> = Vec::new();
+        let mut fresh_candidates: Vec<(usize, usize, Hash256)> = Vec::new();
+        for edge in edges {
+            if excluded.contains(&edge.channel)
+                || !self
+                    .runtime
+                    .channel_online(edge.sender, edge.receiver, &edge.channel)
+            {
+                continue;
+            }
+            let Some(st_a) = self.runtime.channel(edge.sender, &edge.channel) else {
+                continue;
+            };
+            let Some(st_b) = self.runtime.channel(edge.receiver, &edge.channel) else {
+                continue;
+            };
+            if st_a.tlc_state.waiting_ack
+                || st_a.any_tlc_pending()
+                || st_b.tlc_state.waiting_ack
+                || st_b.any_tlc_pending()
+            {
+                continue;
+            }
+            if st_a.get_local_balance() >= min_payment {
+                if st_a.commitment_numbers.local > 2 {
+                    mature_candidates.push((edge.sender, edge.receiver, edge.channel));
+                } else {
+                    fresh_candidates.push((edge.sender, edge.receiver, edge.channel));
+                }
+            } else if st_b.get_local_balance() >= min_payment {
+                if st_b.commitment_numbers.local > 2 {
+                    mature_candidates.push((edge.receiver, edge.sender, edge.channel));
+                } else {
+                    fresh_candidates.push((edge.receiver, edge.sender, edge.channel));
+                }
+            }
+        }
+
+        let (cheater, victim, ch) = if let Some(&picked) = mature_candidates.choose(&mut rng) {
+            picked
+        } else if let Some(&picked) = fresh_candidates.choose(&mut rng) {
+            picked
+        } else {
+            let opened = self.open_between(0, 1, FUNDING_AMOUNT, 0, true, OpeningFault::None)?;
+            self.wait_online(0, 1, &opened.channel)?;
+            (0usize, 1usize, opened.channel)
+        };
+
+        self.start_watchtowers([cheater, victim])?;
+        self.drain_external_watchtowers()?;
+
+        // Snapshot cheater's current signed local commitment before advancing state.
+        let stale_tx = self.runtime.snapshot_commitment_tx(cheater, &ch)?;
+        let stale_output0 = stale_tx
+            .output(0)
+            .context("swarm revoked commitment missing output 0")?;
+        let stale_capacity = u128::from(Unpack::<u64>::unpack(&stale_output0.capacity()));
+        let stale_commit_num = {
+            let args = stale_output0.lock().args().raw_data();
+            ensure!(
+                args.len() >= 36,
+                "unexpected stale commitment lock args length {}",
+                args.len()
+            );
+            u64::from_be_bytes(args[28..36].try_into().expect("8-byte commitment number"))
+        };
+
+        // Advance `ch` with a direct immediate payment so `stale_tx` becomes revoked and
+        // `victim`'s watchtower persists the corresponding `RevocationData`.
+        let funding = self
+            .runtime
+            .channel(cheater, &ch)
+            .context("missing cheater channel state")?
+            .get_funding_transaction_outpoint()
+            .context("missing funding outpoint")?;
+        let preimage = Hash256::from(rng.random::<[u8; 32]>());
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let victim_key = Privkey::from([(victim + 1) as u8; 32]);
+        let invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(min_payment))
+            .payment_hash(payment_hash)
+            .payee_pub_key(self.runtime.peers[victim].into())
+            .build_with_sign(|msg| {
+                secp256k1::SECP256K1.sign_ecdsa_recoverable(msg, &victim_key.0)
+            })?;
+        let invoice_str = invoice.to_string();
+        let mut add_reply = self.runtime.request(victim, |reply| {
+            FiberActorCommand::AddInvoice(invoice, Some(preimage), reply)
+        })?;
+        self.until("swarm breach probe invoice recorded", |_| {
+            receive(&mut add_reply)?.transpose().map_err(Into::into)
+        })?;
+
+        let pay_reply = self.runtime.request(cheater, |reply| {
+            FiberActorCommand::SendPaymentWithRouter(
+                SendPaymentWithRouterCommand {
+                    invoice: Some(invoice_str),
+                    router: vec![RouterHop {
+                        target: self.runtime.peers[victim],
+                        channel_outpoint: funding,
+                        amount_received: min_payment,
+                        incoming_tlc_expiry: DEFAULT_FINAL_TLC_EXPIRY_DELTA,
+                    }],
+                    ..Default::default()
+                },
+                reply,
+            )
+        })?;
+        ensure!(
+            self.reply("swarm breach advance payment", pay_reply)?
+                .payment_hash
+                == payment_hash
+        );
+        self.until("swarm breach advance payment settles cleanly", |s| {
+            let ok =
+                s.runtime.payment_status(cheater, payment_hash) == Some(PaymentStatus::Success);
+            let idle = [cheater, victim].into_iter().all(|n| {
+                s.runtime
+                    .channel(n, &ch)
+                    .is_some_and(|st| !st.tlc_state.waiting_ack && !st.any_tlc_pending())
+            });
+            Ok((ok && idle).then_some(()))
+        })?;
+        self.wait_payment_actor(cheater)?;
+
+        self.until(
+            "victim watchtower persists revocation data for swarm breach",
+            |s| {
+                let towers = s
+                    .runtime
+                    .watchtowers
+                    .as_ref()
+                    .context("watchtower controls missing")?;
+                let store = towers[victim].store.borrow();
+                let has_revocation = store.as_ref().is_some_and(|store| {
+                    store
+                        .get_watch_channels_with_nodes()
+                        .into_iter()
+                        .find(|(owner, item)| *owner == NodeId::local() && item.channel_id == ch)
+                        .and_then(|(_, item)| item.revocation_data)
+                        .is_some_and(|rev| rev.commitment_number >= stale_commit_num)
+                });
+                Ok(has_revocation.then_some(()))
+            },
+        )?;
+        self.drain_external_watchtowers()?;
+
+        // Randomly bounce the victim node before broadcasting the revoked commitment so Swarm
+        // chaos exercises penalty-sweep recovery across watchtower/node restarts. Wait for
+        // surviving channels on victim and cheater to finish `ReestablishChannelV2` before
+        // broadcasting the out-of-band breach so neither sibling channels nor cheater's view of
+        // `ch` (which `handle_remote_channel_shutdown` does not close on an out-of-band local
+        // commitment) is left stuck in `reestablishing`.
+        let bounced = rng.random_bool(0.5);
+        if bounced {
+            let crash = Fault::Crash(victim).inject(&mut self.runtime)?;
+            for _ in 0..5 {
+                self.step()?;
+            }
+            crash.heal(&mut self.runtime);
+            self.until("victim node restarts after swarm breach bounce", |s| {
+                Ok(s.runtime.node_available(victim).then_some(()))
+            })?;
+            self.start_watchtowers([victim, cheater])?;
+            self.until(
+                "victim and cheater finish reestablishing after swarm breach bounce",
+                |s| {
+                    use fnn::fiber::channel::ChannelActorStateStore;
+                    for node in [victim, cheater] {
+                        let any_reestablishing = s
+                            .runtime
+                            .store(node)?
+                            .get_channel_states(None)
+                            .into_iter()
+                            .any(|(_, cid, _)| {
+                                s.runtime.channel(node, &cid).is_some_and(|st| {
+                                    !st.is_closed()
+                                        && st.reestablishing
+                                        && s.runtime
+                                            .peers
+                                            .iter()
+                                            .position(|pk| *pk == st.remote_pubkey)
+                                            .is_some_and(|peer| s.runtime.node_available(peer))
+                                })
+                            });
+                        if any_reestablishing {
+                            return Ok(None);
+                        }
+                    }
+                    Ok(Some(()))
+                },
+            )?;
+        }
+
+        let cheater_key = Privkey::from([(cheater + 1) as u8; 32]);
+        let victim_key = Privkey::from([(victim + 1) as u8; 32]);
+        let cheater_shutdown_lock = self
+            .runtime
+            .channel(cheater, &ch)
+            .context("missing cheater channel state")?
+            .get_local_shutdown_script();
+        let victim_shutdown_lock = self
+            .runtime
+            .channel(victim, &ch)
+            .context("missing victim channel state")?
+            .get_local_shutdown_script();
+        let cheater_lock_before = self.runtime.chain.lock_capacity(&cheater_shutdown_lock);
+        let cheater_wt_before = self
+            .runtime
+            .chain
+            .watchtower_wallet_capacity(cheater_key.clone());
+        let victim_wt_before = self
+            .runtime
+            .chain
+            .watchtower_wallet_capacity(victim_key.clone());
+
+        let stale_hash = self.runtime.chain.submit_raw_transaction(stale_tx)?;
+        self.runtime.note(format_args!(
+            "swarm revoked-commitment breach {}->{} channel={ch} num={stale_commit_num} bounced={bounced} tx={stale_hash}",
+            NAMES[cheater], NAMES[victim]
+        ));
+
+        // Scan honest victim immediately so the revocation penalty sweep executes before
+        // `commitment_delay_epoch` elapses.
+        self.scan_onchain([victim])?;
+        self.until(
+            "victim watchtower penalty-sweeps revoked commitment in swarm chaos",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(25) {
+                    s.scan_onchain([victim])?;
+                }
+                let settled = s.runtime.chain.commitment_settled(stale_hash);
+                let victim_closed = s.runtime.channel(victim, &ch).is_some_and(|state| {
+                    matches!(
+                        state.state,
+                        ChannelState::Closed(flags)
+                            if flags.contains(CloseFlags::UNCOOPERATIVE_REMOTE)
+                    ) && state
+                        .shutdown_transaction_hash
+                        .as_ref()
+                        .map(|h| Hash256::from(h.clone()))
+                        == Some(stale_hash)
+                        && !state.is_waiting_onchain_settlement()
+                });
+                Ok((settled && victim_closed).then_some(()))
+            },
+        )?;
+
+        let spend_hash = self
+            .runtime
+            .chain
+            .commitment_spend(stale_hash)
+            .context("missing penalty sweep spend for swarm revoked commitment")?;
+        let spend_tx = self
+            .runtime
+            .chain
+            .confirmed_transaction(spend_hash)
+            .context("missing confirmed penalty sweep transaction")?;
+        let penalty_output = spend_tx
+            .output(0)
+            .context("penalty sweep transaction missing output 0")?;
+        ensure!(
+            penalty_output.lock() == victim_shutdown_lock,
+            "swarm penalty sweep output 0 did not pay to honest victim shutdown lock"
+        );
+        let penalty_gain = u128::from(Unpack::<u64>::unpack(&penalty_output.capacity()));
+        ensure!(
+            penalty_gain + 100_000_000 >= stale_capacity,
+            "swarm victim penalty sweep output {penalty_gain} too small for commitment capacity {stale_capacity}"
+        );
+        let witness0 = spend_tx
+            .witnesses()
+            .get(0)
+            .context("swarm penalty sweep missing commitment witness")?;
+        ensure!(
+            witness0.raw_data().get(16) == Some(&0x00),
+            "swarm penalty sweep witness did not use revocation unlock_count=0x00"
+        );
+        let cheater_lock_after = self.runtime.chain.lock_capacity(&cheater_shutdown_lock);
+        if cheater_shutdown_lock != victim_shutdown_lock {
+            ensure!(
+                cheater_lock_after <= cheater_lock_before,
+                "cheater gained unentitled funds from revoked commitment: before={cheater_lock_before} after={cheater_lock_after}"
+            );
+        }
+        let cheater_wt_after = self.runtime.chain.watchtower_wallet_capacity(cheater_key);
+        let victim_wt_after = self.runtime.chain.watchtower_wallet_capacity(victim_key);
+        ensure!(
+            victim_wt_after < victim_wt_before,
+            "honest victim watchtower did not fund the revocation tx: before={victim_wt_before} after={victim_wt_after}"
+        );
+        ensure!(
+            cheater_wt_after == cheater_wt_before,
+            "cheating node watchtower unexpectedly spent or received funds: before={cheater_wt_before} after={cheater_wt_after}"
+        );
+
+        // Run a final on-chain scan on both nodes and verify no surviving online channel on
+        // victim or cheater is left reestablishing.
+        self.scan_onchain([cheater, victim])?;
+        if bounced {
+            self.until(
+                "surviving channels on victim and cheater finish reestablishing",
+                |s| {
+                    use fnn::fiber::channel::ChannelActorStateStore;
+                    for node in [victim, cheater] {
+                        let any_reestablishing = s
+                            .runtime
+                            .store(node)?
+                            .get_channel_states(None)
+                            .into_iter()
+                            .any(|(_, cid, _)| {
+                                s.runtime.channel(node, &cid).is_some_and(|st| {
+                                    !st.is_closed()
+                                        && st.reestablishing
+                                        && s.runtime
+                                            .peers
+                                            .iter()
+                                            .position(|pk| *pk == st.remote_pubkey)
+                                            .is_some_and(|peer| s.runtime.node_available(peer))
+                                })
+                            });
+                        if any_reestablishing {
+                            return Ok(None);
+                        }
+                    }
+                    Ok(Some(()))
+                },
+            )?;
+        }
+
+        self.coverage.hit("swarm_revoked_commitment_penalty_swept");
+        self.runtime.note(format_args!(
+            "swarm revoked-commitment breach passed: {} swept {} gain={penalty_gain} spend={spend_hash}",
+            NAMES[victim], stale_hash
         ));
         Ok(())
     }
