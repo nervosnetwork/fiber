@@ -157,3 +157,56 @@ fn test_restore_over_existing_store_moves_it_aside() {
     let old = open_moved_aside(&moved[0], root);
     assert_eq!(old.get_preimage(&old_hash), Some(old_preimage));
 }
+
+/// While a running node holds the store's lock, on `store.lock` beside the store folder, a
+/// restore fails as busy before it changes anything: the key files and the store stay as they
+/// were. Once the lock is released, the same restore goes through.
+#[test]
+fn test_restore_fails_while_the_store_is_locked() {
+    let dir = TempDir::new("test-restore-while-locked");
+    let root: &Path = dir.as_ref();
+    let (backup_hash, backup_preimage) = random_preimage();
+    let (live_hash, live_preimage) = random_preimage();
+    let backup = backup_with(root, &[(backup_hash, backup_preimage)]);
+    std::fs::write(backup.join("sk"), "backup fiber key").expect("write backup fiber key");
+    std::fs::write(backup.join("key"), "backup ckb key").expect("write backup ckb key");
+
+    let store_path = root.join("store");
+    let live = open_store(&store_path).expect("open live store");
+    live.insert_preimage(live_hash, live_preimage);
+    drop(live);
+    let (fiber_key, ckb_key) = (root.join("sk"), root.join("key"));
+    std::fs::write(&fiber_key, "live fiber key").expect("write fiber key");
+    std::fs::write(&ckb_key, "live ckb key").expect("write ckb key");
+
+    // Locked the way a running node locks it.
+    let lock_path = root.join("store.lock");
+    let lock = std::fs::File::create(&lock_path).expect("create lock file");
+    lock.try_lock().expect("lock the store");
+
+    let err = restore(&backup, &store_path, &fiber_key, &ckb_key, None)
+        .expect_err("restore while the store is locked");
+    assert!(
+        err.to_string().contains(&lock_path.display().to_string()),
+        "not the busy error: {err}"
+    );
+    assert_eq!(std::fs::read(&fiber_key).expect("read"), b"live fiber key");
+    assert_eq!(std::fs::read(&ckb_key).expect("read"), b"live ckb key");
+    let moved = moved_aside(&store_path);
+    assert!(moved.is_empty(), "the store was moved aside: {moved:?}");
+    let store = open_store(&store_path).expect("open the store");
+    assert_eq!(store.get_preimage(&live_hash), Some(live_preimage));
+    assert_eq!(store.get_preimage(&backup_hash), None);
+    drop(store);
+
+    drop(lock);
+    restore(&backup, &store_path, &fiber_key, &ckb_key, None).expect("restore once unlocked");
+    assert_eq!(
+        std::fs::read(&fiber_key).expect("read"),
+        b"backup fiber key"
+    );
+    assert_eq!(std::fs::read(&ckb_key).expect("read"), b"backup ckb key");
+    let store = open_store(&store_path).expect("open restored store");
+    assert_eq!(store.get_preimage(&backup_hash), Some(backup_preimage));
+    assert_eq!(store.get_preimage(&live_hash), None);
+}
