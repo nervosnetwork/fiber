@@ -139,7 +139,10 @@ async fn test_auth_notify_rejects_context_scoped_watchtower_notifications() {
             Some(Cow::Owned(params.clone())),
         ))
         .await;
-    assert!(resp.is_error(), "watchtower notification must return error");
+    assert!(
+        resp.is_notification(),
+        "rejected watchtower notification must remain silent per JSON-RPC 2.0"
+    );
     assert!(
         inner.notifications.lock().unwrap().is_empty(),
         "inner service must never receive watchtower notification"
@@ -149,13 +152,17 @@ async fn test_auth_notify_rejects_context_scoped_watchtower_notifications() {
         Cow::Borrowed("create_watch_channel"),
         Some(Cow::Owned(params.clone())),
     )))]);
-    let _ = mw.batch(batch).await;
+    let batch_resp = mw.batch(batch).await;
+    assert!(
+        batch_resp.is_notification(),
+        "batch of only rejected notifications must remain silent without Invalid request"
+    );
     assert!(
         inner.notifications.lock().unwrap().is_empty(),
         "inner service must never receive batched watchtower notification"
     );
 
-    // 2. Local unauthenticated mode: watchtower notifications must also be rejected.
+    // 2. Local unauthenticated mode: watchtower notifications must also be silently dropped.
     let local_inner = RecordingRpcService::default();
     let local_mw = BiscuitAuthMiddleware {
         headers: HeaderMap::new(),
@@ -170,8 +177,8 @@ async fn test_auth_notify_rejects_context_scoped_watchtower_notifications() {
         ))
         .await;
     assert!(
-        local_resp.is_error(),
-        "local watchtower notification must return error"
+        local_resp.is_notification(),
+        "local rejected watchtower notification must remain silent per JSON-RPC 2.0"
     );
     assert!(
         local_inner.notifications.lock().unwrap().is_empty(),
