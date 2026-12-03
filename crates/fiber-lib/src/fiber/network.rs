@@ -5193,9 +5193,15 @@ where
         match channel.tlc_state.get(&TLCId::Received(hold_tlc.tlc_id)) {
             None => true,
             Some(tlc) => {
+                let channel_permanently_closed = matches!(
+                    channel.state,
+                    ChannelState::Closed(flags)
+                        if !flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+                );
                 tlc.forwarding_tlc.is_some()
                     || (tlc.removed_reason.is_some()
-                        && tlc.applied_flags.contains(AppliedFlags::REMOVE))
+                        && (tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                            || channel_permanently_closed))
             }
         }
     }
@@ -8288,19 +8294,20 @@ where
 {
     #[cfg(not(target_arch = "wasm32"))]
     fn hosted_tenant_activity(&self) -> HostedTenantActivity {
-        let active_tlcs = self
-            .store
-            .get_all_channel_states()
-            .into_iter()
-            .map(|channel| count_active_hosted_tlcs(&channel))
-            .sum();
+        let all_channels = self.store.get_all_channel_states();
+        let active_tlcs = all_channels.iter().map(count_active_hosted_tlcs).sum();
+        let closing_channels = all_channels
+            .iter()
+            .filter(|channel| matches!(channel.state, ChannelState::ShuttingDown(_)))
+            .count();
         HostedTenantActivity {
             inflight_payments: self.inflight_payments.len(),
             active_tlcs,
             pending_channel_operations: self.pending_channels.len()
                 + self.to_be_accepted_channels.map.len()
                 + self.pending_external_funding_replies.len()
-                + self.pending_remove_tlcs.len(),
+                + self.pending_remove_tlcs.len()
+                + closing_channels,
         }
     }
 
@@ -10081,13 +10088,38 @@ where
                     continue;
                 };
                 // #3: For single-path invoices, preserve an already-selected durable winner.
+                // Exclude rows whose TLC is already failed or has a queued RemoveTlcFail so a
+                // rejected competitor cannot mask a valid committed winner on restart.
                 if !invoice.allow_mpp()
                     && existing_rows.is_some_and(|rows| {
                         rows.iter().any(|row| {
-                            !FiberActorCore::<S, C>::is_hold_tlc_row_stale_in_channel(
-                                channel_map.get(&row.channel_id).copied(),
+                            let Some(row_channel) = channel_map.get(&row.channel_id).copied()
+                            else {
+                                return false;
+                            };
+                            if FiberActorCore::<S, C>::is_hold_tlc_row_stale_in_channel(
+                                Some(row_channel),
                                 row,
-                            )
+                            ) {
+                                return false;
+                            }
+                            let row_tlc_id = TLCId::Received(row.tlc_id);
+                            let failed_or_queued =
+                                row_channel.tlc_state.get(&row_tlc_id).is_some_and(|t| {
+                                    matches!(
+                                        t.removed_reason,
+                                        Some(RemoveTlcReason::RemoveTlcFail(_))
+                                    )
+                                }) || row_channel.retryable_tlc_operations.iter().any(|op| {
+                                    matches!(
+                                        op,
+                                        RetryableTlcOperation::RemoveTlc(
+                                            queued,
+                                            RemoveTlcReason::RemoveTlcFail(_)
+                                        ) if *queued == row_tlc_id
+                                    )
+                                });
+                            !failed_or_queued
                         })
                     })
                 {
@@ -10266,6 +10298,7 @@ where
         close_by_us: bool,
     ) {
         let already_durably_closed = !force
+            && !self.store.has_watch_channel(channel_id)
             && self
                 .store
                 .get_channel_actor_state(channel_id)

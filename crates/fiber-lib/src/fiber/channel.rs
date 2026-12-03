@@ -11123,6 +11123,11 @@ pub trait ChannelActorStateStore {
     /// Delete the shutdown settlement record snapshot for a closed channel
     fn delete_shutdown_settlement_record(&self, channel_id: &Hash256);
 
+    /// Returns true if the local watchtower store still holds an active watch entry for `channel_id`.
+    fn has_watch_channel(&self, _channel_id: &Hash256) -> bool {
+        false
+    }
+
     /// Get watched channel data by channel ID for the local node, if available
     fn get_local_watch_channel(&self, _channel_id: &Hash256) -> Option<fiber_types::ChannelData> {
         None

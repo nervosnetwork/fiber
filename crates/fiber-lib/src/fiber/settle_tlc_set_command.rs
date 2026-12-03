@@ -672,6 +672,8 @@ where
         return false;
     };
     let now = crate::now_timestamp_as_millis_u64();
+    let mut seen = HashSet::new();
+    let mut claimable_tlcs: Vec<(u128, Option<u128>)> = Vec::new();
 
     for hold in store.get_payment_hold_tlcs(payment_hash) {
         let Some(state) = store.get_channel_actor_state(&hold.channel_id) else {
@@ -691,8 +693,10 @@ where
             continue;
         }
         let delay_epoch = EpochNumberWithFraction::from_full_value(state.commitment_delay_epoch);
-        if tlc.expiry > now.saturating_add(tlc_expiry_delay(&delay_epoch)) {
-            return false;
+        if tlc.expiry > now.saturating_add(tlc_expiry_delay(&delay_epoch))
+            && seen.insert((hold.channel_id, tlc.tlc_id))
+        {
+            claimable_tlcs.push((tlc.amount, tlc.total_amount));
         }
     }
 
@@ -718,22 +722,56 @@ where
             {
                 continue;
             }
-            let claimable = match resolve_onchain_tlc(
+            match resolve_onchain_tlc(
                 &channel_id,
                 store,
                 tlc.tlc_id,
                 tlc.payment_hash,
                 tlc.hash_algorithm,
             ) {
-                OnChainTlcResolution::Fulfilled(_) => true,
-                OnChainTlcResolution::Unknown => tlc.expiry > now,
-                OnChainTlcResolution::SettledWithoutPreimage
-                | OnChainTlcResolution::SettledWithInvalidPreimage => false,
-            };
-            if claimable {
-                return false;
+                OnChainTlcResolution::Fulfilled(_) => return false,
+                OnChainTlcResolution::Unknown if tlc.expiry > now => {
+                    if seen.insert((channel_id, tlc.tlc_id)) {
+                        claimable_tlcs.push((tlc.amount, tlc.total_amount));
+                    }
+                }
+                OnChainTlcResolution::Unknown
+                | OnChainTlcResolution::SettledWithoutPreimage
+                | OnChainTlcResolution::SettledWithInvalidPreimage => {}
             }
         }
+    }
+
+    let still_fulfillable = if invoice.allow_mpp() {
+        if let Some(required_amount) = invoice.amount() {
+            claimable_tlcs
+                .iter()
+                .fold(0u128, |acc, (amt, _)| acc.saturating_add(*amt))
+                >= required_amount
+        } else {
+            // Amountless MPP: check whether any declared total_amount group can still reach its
+            // declared total (matching SettleTlcSetCommand's amount check).
+            let mut totals_by_declared: std::collections::HashMap<u128, u128> =
+                std::collections::HashMap::new();
+            for (amt, declared_total) in &claimable_tlcs {
+                let target = declared_total.unwrap_or(*amt);
+                if target > 0 {
+                    let entry = totals_by_declared.entry(target).or_insert(0);
+                    *entry = entry.saturating_add(*amt);
+                }
+            }
+            totals_by_declared
+                .into_iter()
+                .any(|(target, sum)| sum >= target)
+        }
+    } else {
+        let required_amount = invoice.amount().unwrap_or(1);
+        claimable_tlcs
+            .iter()
+            .any(|(amt, _)| *amt >= required_amount)
+    };
+    if still_fulfillable {
+        return false;
     }
 
     match store.expire_received_invoice_if_unsettled(&payment_hash) {
