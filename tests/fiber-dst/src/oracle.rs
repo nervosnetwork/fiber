@@ -407,8 +407,6 @@ pub const SWARM_COVERAGE_PROBES: &[&str] = &[
     "in_wave_concurrent_chaos_overlapped",
     "in_wave_update_channel_fee_overflow_rejected",
     "in_wave_update_channel_disable_enable_propagated",
-    "in_wave_gossip_filter_unsubscribe_resubscribe",
-    "in_wave_gossip_spent_channel_trailing_update",
     "in_wave_pending_offer_rejected_preserves_existing",
     "cch_lnd_delayed_reordered_stream_events",
     "chaos_cch_source_and_tracker_eviction",

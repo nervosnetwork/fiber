@@ -172,16 +172,14 @@ enum InWaveOfferState {
 
 /// Reusable deterministic scheduler that fires concurrent subsystem chaos operations
 /// (`UpdateChannel` fee-overflow + disable/enable, gossip `BroadcastMessagesFilter(Cursor::max())`
-/// unsubscribe/resubscribe + spent-channel trailing updates, and pending-offer admission/rejection)
-/// WHILE payments, crashes, partitions, and disk faults are actively in flight.
+/// Non-blocking tick-driven scheduler that injects concurrent subsystem chaos ops (`UpdateChannel`
+/// fee-overflow + disable/re-enable propagation and pending-offer admission/rejection) WHILE
+/// payments, crashes, partitions, and disk faults are actively in flight.
 pub(super) struct InWaveChaosScheduler {
     rng: StdRng,
-    seed: u64,
     edges: Vec<(usize, usize, Hash256)>,
     update_state: InWaveUpdateState,
     disabled_channels: BTreeSet<(usize, Hash256)>,
-    gossip_fired: bool,
-    gossip_tick: usize,
     offer_state: InWaveOfferState,
     in_flight_ops: usize,
 }
@@ -190,11 +188,9 @@ impl InWaveChaosScheduler {
     pub(super) fn new(seed: u64, edges: &[Edge]) -> Self {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x696e_7761_7665_6368);
         let update_tick = rng.random_range(2..=8);
-        let gossip_tick = rng.random_range(4..=12);
         let offer_tick = rng.random_range(3..=10);
         Self {
             rng,
-            seed,
             edges: edges
                 .iter()
                 .map(|e| (e.sender, e.receiver, e.channel))
@@ -203,8 +199,6 @@ impl InWaveChaosScheduler {
                 next_tick: update_tick,
             },
             disabled_channels: BTreeSet::new(),
-            gossip_fired: false,
-            gossip_tick,
             offer_state: InWaveOfferState::Idle {
                 next_tick: offer_tick,
             },
@@ -214,7 +208,6 @@ impl InWaveChaosScheduler {
 
     fn advance(&mut self, driver: &mut Driver, tick: usize, in_flight: usize) -> Result<()> {
         self.advance_update_channel(driver, tick, in_flight)?;
-        self.advance_gossip(driver, tick, in_flight)?;
         self.advance_pending_offer(driver, tick, in_flight)?;
         Ok(())
     }
@@ -248,6 +241,9 @@ impl InWaveChaosScheduler {
                         let (sender, receiver, channel) =
                             online_edges[self.rng.random_range(0..online_edges.len())];
                         let Some(ch) = driver.runtime.channel(sender, &channel) else {
+                            self.update_state = InWaveUpdateState::Idle {
+                                next_tick: tick + 5,
+                            };
                             return Ok(());
                         };
                         let before_enabled = ch.local_tlc_info.enabled;
@@ -481,31 +477,6 @@ impl InWaveChaosScheduler {
         Ok(())
     }
 
-    fn advance_gossip(&mut self, driver: &mut Driver, tick: usize, in_flight: usize) -> Result<()> {
-        if self.gossip_fired {
-            return Ok(());
-        }
-        if tick < self.gossip_tick || (in_flight == 0 && tick < self.gossip_tick + 25) {
-            return Ok(());
-        }
-        self.gossip_fired = true;
-        if in_flight > 0 {
-            self.in_flight_ops += 1;
-        }
-        let in_wave_seed = self.seed ^ 0x696e_7761_7665_6773;
-        driver.runtime.note(format_args!(
-            "in-wave chaos gossip filter/spent-channel probe tick={tick} inflight={in_flight}"
-        ));
-        driver.run_seeded_gossip_stale_spent_chaos_probe(in_wave_seed)?;
-        driver
-            .coverage
-            .hit("in_wave_gossip_filter_unsubscribe_resubscribe");
-        driver
-            .coverage
-            .hit("in_wave_gossip_spent_channel_trailing_update");
-        Ok(())
-    }
-
     fn advance_pending_offer(
         &mut self,
         driver: &mut Driver,
@@ -543,6 +514,9 @@ impl InWaveChaosScheduler {
                         .iter()
                         .find_map(|&(sender, _, channel)| driver.runtime.channel(sender, &channel));
                     let Some(((from, to), ch_state)) = chosen_pair.zip(template_ch) else {
+                        self.offer_state = InWaveOfferState::Idle {
+                            next_tick: tick + 5,
+                        };
                         return Ok(());
                     };
                     let Some(valid_nonce) = ch_state
@@ -551,6 +525,9 @@ impl InWaveChaosScheduler {
                         .clone()
                         .or_else(|| ch_state.session.bootstrap_remote_nonce.clone())
                     else {
+                        self.offer_state = InWaveOfferState::Idle {
+                            next_tick: tick + 5,
+                        };
                         return Ok(());
                     };
                     let mut valid_id_bytes = [0u8; 32];

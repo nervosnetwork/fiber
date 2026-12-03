@@ -666,7 +666,7 @@ fn fuzz_settle_tlc_set_command_mixed_state_invariants() {
             })
             .collect();
 
-        let external_claimable_amount: u128 = records
+        let external_claimable_records: Vec<&FuzzTlcRecord> = records
             .values()
             .filter(|r| {
                 !active_keys.contains(&(r.channel_id, r.tlc_id))
@@ -685,6 +685,9 @@ fn fuzz_settle_tlc_set_command_mixed_state_invariants() {
                     && (allow_mpp || r.amount >= invoice.amount.unwrap_or_default())
                     && r.expiry > now
             })
+            .collect();
+        let external_claimable_amount: u128 = external_claimable_records
+            .iter()
             .fold(0u128, |acc, r| acc.saturating_add(r.amount));
 
         // Invariant 5: If all non-stale channels have no eligible claimable TLCs, Open stays Open.
@@ -731,6 +734,28 @@ fn fuzz_settle_tlc_set_command_mixed_state_invariants() {
                 let first_rec = &records[&(fulfilled[0].channel_id(), fulfilled[0].tlc_id())];
                 let declared_total = first_rec.total_amount.unwrap_or(first_rec.amount);
                 let required = invoice.amount.unwrap_or(declared_total);
+
+                // PR #1798 #5: All fulfilled open shards AND counted external/closed shards must
+                // agree on declared `total_amount`.
+                for s in &fulfilled {
+                    let rec = &records[&(s.channel_id(), s.tlc_id())];
+                    assert_eq!(
+                        rec.total_amount, first_rec.total_amount,
+                        "seed={seed}: fulfilled open MPP shards disagreed on total_amount"
+                    );
+                }
+                for ext in &external_claimable_records {
+                    assert_eq!(
+                        ext.total_amount, first_rec.total_amount,
+                        "seed={seed}: PR #1798 #5: open and closed MPP shards disagreed on total_amount (open={:?}, closed={:?})",
+                        first_rec.total_amount, ext.total_amount
+                    );
+                    assert_eq!(
+                        ext.total_amount.unwrap_or(ext.amount),
+                        declared_total,
+                        "seed={seed}: PR #1798 #5: open and closed MPP shards disagreed on effective declared_total"
+                    );
+                }
 
                 assert!(
                     declared_total >= invoice.amount.unwrap_or_default(),

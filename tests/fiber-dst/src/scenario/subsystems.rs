@@ -458,6 +458,15 @@ impl SimLndBackend {
         let state = self.state.lock().unwrap();
         state.queued_invoice_events.len() + state.queued_payment_events.len()
     }
+
+    fn has_payment_subscriber(&self, payment_hash: &Hash256) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .payment_subscribers
+            .get(payment_hash)
+            .is_some_and(|subs| !subs.is_empty())
+    }
 }
 
 #[async_trait::async_trait]
@@ -3274,14 +3283,10 @@ impl Driver {
         )?;
         ensure!(opp_order.status == CchOrderStatus::Pending);
 
-        // Enqueue both `InFlight` and `Succeeded` on the same tick; with `reorder_events = true`,
-        // `Succeeded` is delivered BEFORE `InFlight` when flushed.
-        sim_lnd.emit_payment_update(opp_hash, lnd_lnrpc::payment::PaymentStatus::InFlight, None);
-        sim_lnd.emit_payment_update(
-            opp_hash,
-            lnd_lnrpc::payment::PaymentStatus::Succeeded,
-            Some(opp_preimage),
-        );
+        // First notify CCH that the incoming Fiber invoice is Received so LndTrackerActor
+        // subscribes to `track_payment_v2` for `opp_hash`, then enqueue out-of-order `InFlight`
+        // and `Succeeded` updates (with `reorder_events = true`, `Succeeded` is delivered BEFORE
+        // `InFlight` when flushed).
         cch_actor.send_message(CchMessage::TrackingEvent(
             CchTrackingEvent::InvoiceChanged {
                 payment_hash: opp_hash,
@@ -3290,6 +3295,19 @@ impl Driver {
                 failure_reason: None,
             },
         ))?;
+        self.until(
+            "chaos CCH-delay: SendBTC subscribed to track_payment_v2",
+            |_| {
+                tick_rt(&rt, Duration::from_millis(10));
+                Ok(sim_lnd.has_payment_subscriber(&opp_hash).then_some(()))
+            },
+        )?;
+        sim_lnd.emit_payment_update(opp_hash, lnd_lnrpc::payment::PaymentStatus::InFlight, None);
+        sim_lnd.emit_payment_update(
+            opp_hash,
+            lnd_lnrpc::payment::PaymentStatus::Succeeded,
+            Some(opp_preimage),
+        );
 
         let mut flushed_total = 0usize;
         for _ in 0..(delay_ticks + 4) {
@@ -3315,9 +3333,23 @@ impl Driver {
             recv_after.status != CchOrderStatus::Pending,
             "ReceiveBTC remained Pending after delayed Accepted flush"
         );
-        let _opp_after = cch_store
-            .get_cch_order(&opp_hash)
-            .map_err(|e| anyhow::anyhow!(e))?;
+        let opp_after = self.until(
+            "chaos CCH-delay: SendBTC reached terminal state after reordered Succeeded->InFlight",
+            |_| {
+                tick_rt(&rt, Duration::from_millis(10));
+                let order = cch_store
+                    .get_cch_order(&opp_hash)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                Ok((order.status == CchOrderStatus::OutgoingSuccess
+                    || order.status == CchOrderStatus::Success)
+                    .then_some(order))
+            },
+        )?;
+        ensure!(
+            opp_after.payment_preimage == Some(opp_preimage),
+            "SendBTC did not record preimage after reordered Succeeded->InFlight stream events: {:?}",
+            opp_after.status
+        );
         self.coverage.hit("cch_lnd_delayed_reordered_stream_events");
 
         token.cancel();
