@@ -1800,15 +1800,36 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         }
     }
 
-    fn is_stale_channel_update_for_spent_outpoint(&self, message: &BroadcastMessage) -> bool {
+    async fn is_stale_channel_update_for_spent_outpoint(
+        &mut self,
+        message: &BroadcastMessage,
+    ) -> bool {
         let BroadcastMessage::ChannelUpdate(channel_update) = message else {
             return false;
         };
-        channel_update.chain_hash == get_chain_hash()
-            && channel_update.timestamp <= max_acceptable_gossip_message_timestamp()
-            && self
+        if channel_update.chain_hash != get_chain_hash()
+            || channel_update.timestamp > max_acceptable_gossip_message_timestamp()
+            || !self
                 .verified_spent_channel_outpoints
                 .contains(&channel_update.channel_outpoint)
+        {
+            return false;
+        }
+        // Revalidate cached spent outpoints against current CKB chain state before dropping a
+        // ChannelUpdate or advancing the sync cursor: a reorganization may have restored the cell.
+        match self
+            .chain_client
+            .is_live_cell(channel_update.channel_outpoint.clone())
+            .await
+        {
+            Ok(false) => true,
+            Ok(true) => {
+                self.verified_spent_channel_outpoints
+                    .remove(&channel_update.channel_outpoint);
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     fn remove_pending_channel_updates_for_outpoint(&mut self, outpoint: &OutPoint) {
@@ -2403,7 +2424,10 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         let mut duplicate_pending_channel_updates: Vec<ChannelUpdate> = Vec::new();
 
         for message in messages {
-            if self.is_stale_channel_update_for_spent_outpoint(&message) {
+            if self
+                .is_stale_channel_update_for_spent_outpoint(&message)
+                .await
+            {
                 self.remove_pending_message(&message, &[*peer]);
                 observe_rejected_broadcast_message("verify_stale_channel_announcement");
                 trace!(
@@ -2946,7 +2970,10 @@ impl<
             ExtendedGossipMessageStoreMessage::SaveMessages(peer, messages) => {
                 let now_ms = now_timestamp_as_millis_u64();
                 for message in messages {
-                    if state.is_stale_channel_update_for_spent_outpoint(&message) {
+                    if state
+                        .is_stale_channel_update_for_spent_outpoint(&message)
+                        .await
+                    {
                         state.remove_pending_message(&message, &[peer]);
                         observe_rejected_broadcast_message("verify_stale_channel_announcement");
                         trace!(
