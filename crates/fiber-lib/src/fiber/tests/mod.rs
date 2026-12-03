@@ -29,6 +29,7 @@ mod serde_utils;
 mod settle_tlc_set_command_tests;
 mod settlement_data;
 pub(crate) use settle_tlc_set_command_tests::{create_test_channel_state_with_tlc, MockStore};
+mod stateful_fuzz;
 #[cfg(not(target_arch = "wasm32"))]
 mod store_sync_writes;
 mod tlc_op;
