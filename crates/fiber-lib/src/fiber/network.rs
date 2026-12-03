@@ -109,9 +109,9 @@ use crate::fiber::onchain_tlc_reconcile::{
     collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_fulfilled_tlcs,
     collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
-    confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs, onchain_fulfilled_preimage,
-    recover_shutdown_settlement_data_with_superseded, verify_and_select_settlement_data,
-    OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
+    confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs,
+    onchain_confirmed_received_fulfill_preimage, recover_shutdown_settlement_data_with_superseded,
+    verify_and_select_settlement_data, OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
 };
 use crate::fiber::payment::{
     PaymentActor, PaymentActorArguments, PaymentActorMessage, PaymentSessionExt, PaymentStartError,
@@ -4904,7 +4904,8 @@ where
                 let Some(RemoveTlcReason::RemoveTlcFulfill(fulfill)) = &tlc.removed_reason else {
                     return None;
                 };
-                let preimage = onchain_fulfilled_preimage(&channel_id, &self.store, tlc)?;
+                let preimage =
+                    onchain_confirmed_received_fulfill_preimage(actor_state, &self.store, tlc)?;
                 if preimage != fulfill.payment_preimage {
                     warn!(
                         "Skipping already-fulfilled TLC {:?} in channel {:?}: local preimage does not match on-chain preimage",
@@ -5094,11 +5095,23 @@ where
                         payment_preimage: tlc.preimage,
                     });
                     self.store.insert_preimage(tlc.payment_hash, tlc.preimage);
-                    actor_state.tlc_state.set_received_tlc_removed(id, fulfill);
+                    if actor_state
+                        .tlc_state
+                        .get(&tlc.tlc_id)
+                        .is_some_and(|existing| existing.removed_reason.is_none())
+                    {
+                        actor_state.tlc_state.set_received_tlc_removed(id, fulfill);
+                        actor_state_changed = true;
+                    }
+                    if let Some(existing) = actor_state.tlc_state.get_mut(&tlc.tlc_id) {
+                        if !existing.applied_flags.contains(AppliedFlags::REMOVE) {
+                            existing.applied_flags.insert(AppliedFlags::REMOVE);
+                            actor_state_changed = true;
+                        }
+                    }
                     self.store
                         .remove_payment_hold_tlc(&tlc.payment_hash, &channel_id, id);
                     invoice_hashes.push(tlc.payment_hash);
-                    actor_state_changed = true;
                 }
             }
         }
@@ -5367,7 +5380,14 @@ where
                     ))
                     .expect(ASSUME_NETWORK_MYSELF_ALIVE);
             }
-            if invoice_status == Some(CkbInvoiceStatus::Received) {
+            if invoice_status == Some(CkbInvoiceStatus::Received)
+                || (has_preimage
+                    && invoice_status == Some(CkbInvoiceStatus::Paid)
+                    && self
+                        .store
+                        .get_invoice(&payment_hash)
+                        .is_some_and(|invoice| invoice.allow_mpp()))
+            {
                 continue;
             }
 
@@ -5491,10 +5511,18 @@ where
             return;
         }
 
-        if self.store.get_invoice_status(&payment_hash) == Some(CkbInvoiceStatus::Received) {
-            // When invoice is marked as received, we ignore the hold TLC timeout and only
-            // remove the TLC when it actually expires. Once it is close enough to expiry,
-            // the live ChannelActor removes it during periodic TLC maintenance.
+        let invoice_status = self.store.get_invoice_status(&payment_hash);
+        if invoice_status == Some(CkbInvoiceStatus::Received)
+            || (invoice_status == Some(CkbInvoiceStatus::Paid)
+                && self.store.get_preimage(&payment_hash).is_some()
+                && self
+                    .store
+                    .get_invoice(&payment_hash)
+                    .is_some_and(|invoice| invoice.allow_mpp()))
+        {
+            // When invoice is marked as received (or a selected multipart fulfill is replaying
+            // after a sibling shard marked the invoice Paid), ignore the hold TLC timeout and only
+            // remove the TLC when it actually expires.
             return;
         }
 
@@ -10213,8 +10241,9 @@ where
                 if already_indexed {
                     continue;
                 }
+                let invoice_status = self.store.get_invoice_status(&tlc.payment_hash);
                 if !matches!(
-                    self.store.get_invoice_status(&tlc.payment_hash),
+                    invoice_status,
                     Some(CkbInvoiceStatus::Open | CkbInvoiceStatus::Received)
                 ) {
                     continue;
@@ -10235,8 +10264,9 @@ where
                 let Some(invoice) = self.store.get_invoice(&tlc.payment_hash) else {
                     continue;
                 };
-                // #3: For single-path invoices, preserve an already-selected durable winner.
-                if !invoice.allow_mpp()
+                // #3: Preserve an already-selected durable winner set for single-path invoices,
+                // and for Received multipart invoices whose selected holds are already persisted.
+                if (!invoice.allow_mpp() || invoice_status == Some(CkbInvoiceStatus::Received))
                     && existing_rows.is_some_and(|rows| {
                         rows.iter().any(|row| {
                             !FiberActorCore::<S, C>::is_hold_tlc_row_stale_in_channel(

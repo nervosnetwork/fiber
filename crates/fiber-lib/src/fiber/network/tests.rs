@@ -1031,6 +1031,96 @@ async fn retry_hold_tlc_sets_excludes_quarantined_stale_channel() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
+async fn retry_hold_tlc_sets_replays_paid_mpp_selected_hold_without_arming_timeout() {
+    use crate::{
+        fiber::{tests::create_test_channel_state_with_tlc, types::HoldTlc},
+        fiber_types::HashAlgorithm,
+        invoice::{CkbInvoice, CkbInvoiceStatus, Currency, InvoiceBuilder},
+        tests::NetworkNode,
+    };
+
+    let node = NetworkNode::new_with_node_name("retry-paid-mpp-hold").await;
+    let (fiber_tx, mut fiber_rx) = mpsc::unbounded_channel::<FiberActorMessage>();
+    let (fiber_actor, _fiber_handle) = Actor::spawn(
+        None,
+        RecordingActor::<FiberActorMessage>(std::marker::PhantomData),
+        fiber_tx,
+    )
+    .await
+    .expect("spawn recording fiber actor");
+    let myself = FiberActorRef::from_fiber(&fiber_actor);
+    let core = FiberActorCore::new(
+        mpsc::channel(1).0,
+        node.chain_actor.clone(),
+        node.store.clone(),
+        None,
+        node.network_graph.clone(),
+        node.chain_client.clone(),
+    );
+
+    let preimage = Hash256::from([81u8; 32]);
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage.as_ref()).into();
+    let invoice: CkbInvoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1000))
+        .payment_hash(payment_hash)
+        .payment_secret(Hash256::from([83u8; 32]))
+        .allow_mpp(true)
+        .expiry_time(Duration::from_secs(3600))
+        .build()
+        .expect("build mpp invoice");
+    node.store
+        .insert_invoice(invoice, Some(preimage))
+        .expect("insert invoice");
+    node.store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .expect("mark Received");
+    node.store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Paid)
+        .expect("mark Paid");
+
+    let ch_b = Hash256::from([82u8; 32]);
+    let st_b = create_test_channel_state_with_tlc(ch_b, 1, 500, payment_hash, Some(1000));
+    node.store.insert_channel_actor_state_for_test(st_b);
+    node.store.insert_payment_hold_tlc(
+        payment_hash,
+        HoldTlc {
+            channel_id: ch_b,
+            tlc_id: 1,
+            // Already past the original hold deadline to prove retry_hold_tlc_sets does not
+            // emit TimeoutHoldTlc for a Paid MPP selected fulfill.
+            hold_expire_at: now_timestamp_as_millis_u64().saturating_sub(1_000),
+        },
+    );
+
+    core.retry_hold_tlc_sets(&myself, true);
+    tokio::task::yield_now().await;
+
+    let mut saw_settle_received = false;
+    while let Ok(msg) = fiber_rx.try_recv() {
+        match msg {
+            FiberActorMessage::Command(FiberActorCommand::SettleReceivedHoldTlcSet(hash))
+                if hash == payment_hash =>
+            {
+                saw_settle_received = true;
+            }
+            FiberActorMessage::Command(FiberActorCommand::TimeoutHoldTlc(hash, _, _))
+                if hash == payment_hash =>
+            {
+                panic!(
+                    "retry_hold_tlc_sets must not emit TimeoutHoldTlc for a Paid MPP selected hold"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_settle_received,
+        "retry_hold_tlc_sets must dispatch SettleReceivedHoldTlcSet for a Paid MPP selected hold"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
 async fn restore_persisted_offline_channels_failed_open_record_cleans_up_tenant_opening() {
     use crate::{
         fiber::channel::TenantChannelOpening, store::sample::StoreSample, tests::NetworkNode,

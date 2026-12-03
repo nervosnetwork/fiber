@@ -658,8 +658,41 @@ pub(crate) fn collect_onchain_excluded_tlcs(
         .collect()
 }
 
-/// Offered fulfillments already folded into a confirmed commitment's balances before the
-/// off-chain remove handshake finished must still settle upstream or notify the payer.
+/// Returns the verified fulfillment preimage for a received TLC that is either:
+/// - proven claimed on-chain via a channel-scoped `OnChainTlcSettlement` record, or
+/// - already folded into a verified, non-revoked confirmed commitment's balances
+///   (or already marked `AppliedFlags::REMOVE` after a prior confirmation pass).
+pub(crate) fn onchain_confirmed_received_fulfill_preimage(
+    state: &ChannelActorState,
+    store: &impl ChannelActorStateStore,
+    tlc: &TlcInfo,
+) -> Option<Hash256> {
+    let channel_id = state.get_id();
+    if let Some(preimage) = onchain_fulfilled_preimage(&channel_id, store, tlc) {
+        return Some(preimage);
+    }
+    if tlc.is_offered() {
+        return None;
+    }
+    let Some(RemoveTlcReason::RemoveTlcFulfill(fulfill)) = &tlc.removed_reason else {
+        return None;
+    };
+    if Hash256::from(tlc.hash_algorithm.hash(fulfill.payment_preimage)) != tlc.payment_hash {
+        return None;
+    }
+    if tlc.applied_flags.contains(AppliedFlags::REMOVE) {
+        return Some(fulfill.payment_preimage);
+    }
+    let record = verified_non_revoked_shutdown_record(state, store)?;
+    if settlement_record_includes_tlc(&record, tlc.tlc_id) {
+        return None;
+    }
+    Some(fulfill.payment_preimage)
+}
+
+/// Fulfillments already folded into a confirmed commitment's balances before the
+/// off-chain remove handshake finished must still settle upstream, notify the payer,
+/// or settle the payee's invoice.
 pub(crate) fn collect_onchain_excluded_fulfilled_tlcs(
     state: &ChannelActorState,
     store: &impl ChannelActorStateStore,
@@ -669,14 +702,12 @@ pub(crate) fn collect_onchain_excluded_fulfilled_tlcs(
     };
     state
         .tlc_state
-        .offered_tlcs
-        .tlcs
-        .iter()
+        .all_tlcs()
         .filter_map(|tlc| {
             if tlc.applied_flags.contains(AppliedFlags::REMOVE) {
                 return None;
             }
-            // Check `RemoveTlcFulfill` before scanning the snapshot so unfulfilled offers are
+            // Check `RemoveTlcFulfill` before scanning the snapshot so unfulfilled TLCs are
             // skipped in O(1) rather than scanning `record.settlement_data.tlcs`.
             let Some(RemoveTlcReason::RemoveTlcFulfill(fulfill)) = &tlc.removed_reason else {
                 return None;

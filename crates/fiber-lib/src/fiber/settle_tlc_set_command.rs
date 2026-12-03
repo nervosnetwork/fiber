@@ -7,7 +7,7 @@ use crate::{
     fiber::{
         channel::{tlc_expiry_delay, ChannelActorState, ChannelActorStateStore, RemoveTlcCommand},
         onchain_tlc_reconcile::{
-            onchain_fulfilled_preimage, resolve_onchain_tlc, OnChainTlcResolution,
+            onchain_confirmed_received_fulfill_preimage, resolve_onchain_tlc, OnChainTlcResolution,
         },
         types::HoldTlc,
     },
@@ -183,6 +183,13 @@ where
             return self.skip_all();
         }
 
+        if invoice_status == CkbInvoiceStatus::Paid && self.is_selected_paid_mpp_replay(&invoice) {
+            // Selected multipart shards persisted in `payment_hold_tlcs` before the invoice
+            // became `Received`/`Paid` must still be replayed after restart even if a sibling
+            // channel already settled and marked the invoice `Paid`.
+            return self.try_settle_all();
+        }
+
         // For immediate single-path invoices, persist the selected `(channel_id, tlc_id)` in
         // `payment_hold_tlcs` before transitioning the invoice from `Open` to `Received`.
         // If a crash occurred between persisting that selection and marking the invoice `Received`,
@@ -233,11 +240,8 @@ where
             return Vec::new();
         }
         let external = self.counted_external_received_tlcs(&invoice, include_already_fulfilled);
-        let mut rejected = self.leave_just_fulfilled_tlcs_with_already_fulfilled(
-            &invoice,
-            external.count,
-            external.amount,
-        );
+        let mut rejected =
+            self.leave_just_fulfilled_tlcs_with_already_fulfilled(&invoice, &external);
         rejected.extend(pre_rejected);
         if self.tlcs.is_empty() {
             // If all remaining claimable parts of a complete manual invoice live on force-closed
@@ -259,18 +263,32 @@ where
                 external.count >= 1
             };
             if onchain_complete {
+                if invoice.allow_mpp() {
+                    for settlement in &rejected {
+                        self.store.remove_payment_hold_tlc(
+                            &self.payment_hash,
+                            &settlement.channel_id(),
+                            settlement.tlc_id(),
+                        );
+                    }
+                }
                 self.mark_invoice_as_received_if_still_open(&invoice_status);
             }
             return rejected;
         }
 
-        // Persist the selected TLC for immediate single-path invoices before marking the invoice
-        // `Received` so crash recovery via `SettleReceivedHoldTlcSet` can only ever recover this
-        // exact selection, while any competing TLC arriving after `Received` is always rejected.
-        if !self.is_hold_tlc_set && !invoice.allow_mpp() && invoice_status == CkbInvoiceStatus::Open
-        {
+        // Persist the selected TLC(s) in `payment_hold_tlcs` (and prune any non-selected/overpaid
+        // multipart TLCs) before marking the invoice `Received`, so crash recovery via
+        // `SettleReceivedHoldTlcSet` replays every selected fulfill (even if a sibling shard
+        // already marked an MPP invoice `Paid`) while competing TLCs are rejected.
+        if !self.is_hold_tlc_set && invoice_status == CkbInvoiceStatus::Open {
+            let existing_holds = if invoice.allow_mpp() {
+                self.store.get_payment_hold_tlcs(self.payment_hash)
+            } else {
+                persisted_single_path_holds
+            };
             for tlc in &self.tlcs {
-                if !persisted_single_path_holds
+                if !existing_holds
                     .iter()
                     .any(|hold| hold.channel_id == tlc.channel_id && hold.tlc_id == tlc.id)
                 {
@@ -283,6 +301,15 @@ where
                         },
                     );
                 }
+            }
+        }
+        if invoice.allow_mpp() {
+            for settlement in &rejected {
+                self.store.remove_payment_hold_tlc(
+                    &self.payment_hash,
+                    &settlement.channel_id(),
+                    settlement.tlc_id(),
+                );
             }
         }
 
@@ -371,7 +398,10 @@ where
                                 Some(tlc.total_amount.unwrap_or(tlc.amount));
                         }
                         Some(first_total_amount) => {
-                            if tlc.total_amount != first_total_amount {
+                            let tlc_declared_total = tlc.total_amount.unwrap_or(tlc.amount);
+                            if tlc.total_amount != first_total_amount
+                                || external.declared_total_amount != Some(tlc_declared_total)
+                            {
                                 external.has_inconsistent_total_amount = true;
                             }
                         }
@@ -395,26 +425,37 @@ where
     fn leave_just_fulfilled_tlcs_with_already_fulfilled(
         &mut self,
         invoice: &CkbInvoice,
-        already_fulfilled_count: usize,
-        already_fulfilled_amount: u128,
+        external: &ExternalReceivedTlcs,
     ) -> Vec<TlcSettlement> {
         if invoice.allow_mpp() {
-            self.leave_just_fulfilled_tlcs_for_mpp_invoice(invoice, already_fulfilled_amount)
+            self.leave_just_fulfilled_tlcs_for_mpp_invoice(invoice, external)
         } else {
-            self.leave_just_fulfilled_tlcs_for_non_mpp_invoice(invoice, already_fulfilled_count)
+            self.leave_just_fulfilled_tlcs_for_non_mpp_invoice(invoice, external.count)
         }
     }
 
     fn leave_just_fulfilled_tlcs_for_mpp_invoice(
         &mut self,
         invoice: &CkbInvoice,
-        already_fulfilled_amount: u128,
+        external: &ExternalReceivedTlcs,
     ) -> Vec<TlcSettlement> {
         let Some(first_tlc) = self.tlcs.first() else {
             return Vec::new();
         };
 
         let declared_total_amount = first_tlc.total_amount_or_amount();
+        if external.count > 0 {
+            let external_consistent = !external.has_inconsistent_total_amount
+                && external.first_total_amount == Some(first_tlc.total_amount)
+                && external.declared_total_amount == Some(declared_total_amount);
+            if !external_consistent {
+                tracing::error!(
+                    "TLCs have inconsistent total_amount across open and external shards for payment hash {}",
+                    self.payment_hash
+                );
+                return self.reject_all(TlcErrorCode::IncorrectOrUnknownPaymentDetails);
+            }
+        }
         if declared_total_amount < invoice.amount.unwrap_or_default() {
             return self.reject_all(TlcErrorCode::IncorrectOrUnknownPaymentDetails);
         }
@@ -423,7 +464,7 @@ where
         // persisted before acceptance-time validation was added.
         let total_amount = invoice.amount.unwrap_or(declared_total_amount);
 
-        let mut accumulated_amount = already_fulfilled_amount;
+        let mut accumulated_amount = external.amount;
         // Remove overpaid TLCs
         let mut retain_len: usize = 0;
         for tlc in self.tlcs.iter() {
@@ -522,8 +563,21 @@ where
             }
             CkbInvoiceStatus::Expired => Err(TlcErrorCode::InvoiceExpired),
             CkbInvoiceStatus::Cancelled => Err(TlcErrorCode::InvoiceCancelled),
-            CkbInvoiceStatus::Paid => Err(TlcErrorCode::HoldTlcTimeout),
+            CkbInvoiceStatus::Paid => {
+                if self.is_selected_paid_mpp_replay(invoice) {
+                    Ok(())
+                } else {
+                    Err(TlcErrorCode::HoldTlcTimeout)
+                }
+            }
         }
+    }
+
+    fn is_selected_paid_mpp_replay(&self, invoice: &CkbInvoice) -> bool {
+        self.is_hold_tlc_set
+            && self.allow_received_invoice
+            && invoice.allow_mpp()
+            && self.store.get_preimage(&self.payment_hash).is_some()
     }
 
     fn should_skip_received_hold_set(&self, invoice_status: &CkbInvoiceStatus) -> bool {
@@ -774,7 +828,6 @@ fn collect_onchain_fulfilled_received_tlcs(
         .into_iter()
         .filter_map(|channel_id| store.get_channel_actor_state(&channel_id))
         .flat_map(|state| {
-            let channel_id = state.get_id();
             let eligible_tlcs: Vec<TlcInfo> = state
                 .core
                 .tlc_state
@@ -782,23 +835,21 @@ fn collect_onchain_fulfilled_received_tlcs(
                 .tlcs
                 .iter()
                 .filter(|tlc| {
-                    tlc.forwarding_tlc.is_none()
+                    tlc.payment_hash == payment_hash
+                        && tlc.forwarding_tlc.is_none()
                         && !state.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
                         && is_tlc_eligible_for_invoice(&state, tlc, invoice)
                 })
-                .cloned()
+                .filter_map(|tlc| {
+                    let Some(RemoveTlcReason::RemoveTlcFulfill(fulfill)) = &tlc.removed_reason
+                    else {
+                        return None;
+                    };
+                    let preimage = onchain_confirmed_received_fulfill_preimage(&state, store, tlc)?;
+                    (preimage == fulfill.payment_preimage).then(|| tlc.clone())
+                })
                 .collect();
-            eligible_tlcs.into_iter().map(move |tlc| (channel_id, tlc))
-        })
-        .filter_map(|(channel_id, tlc)| {
-            if tlc.payment_hash != payment_hash {
-                return None;
-            }
-            let Some(RemoveTlcReason::RemoveTlcFulfill(fulfill)) = &tlc.removed_reason else {
-                return None;
-            };
-            let preimage = onchain_fulfilled_preimage(&channel_id, store, &tlc)?;
-            (preimage == fulfill.payment_preimage).then_some(tlc)
+            eligible_tlcs
         })
         .collect()
 }

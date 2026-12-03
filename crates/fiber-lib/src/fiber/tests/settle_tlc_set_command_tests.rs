@@ -2996,3 +2996,172 @@ fn test_quarantined_stale_channel_excluded_from_settle_tlc_set_command() {
         "Stale channel fulfilling TLC must not count toward completing MPP settlement"
     );
 }
+
+#[test]
+fn test_amountless_mpp_rejects_inconsistent_declared_totals_across_open_and_closed_shards() {
+    use fiber_types::CloseFlags;
+
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage.as_ref()).into();
+    let invoice = create_test_invoice(payment_hash, None, true);
+
+    let ch_closed = gen_rand_sha256_hash();
+    let ch_open = gen_rand_sha256_hash();
+
+    // Case 1: Closed shard of 600 declaring total 1200 + open shard of 400 declaring total 1000.
+    // Must reject the open shard as inconsistent rather than settling at 1000.
+    let mut st_closed =
+        create_test_channel_state_with_tlc(ch_closed, 0, 600, payment_hash, Some(1200));
+    st_closed.core.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    let st_open = create_test_channel_state_with_tlc(ch_open, 1, 400, payment_hash, Some(1000));
+
+    let store = MockStore::new()
+        .with_invoice(invoice.clone(), CkbInvoiceStatus::Open)
+        .with_preimage(payment_hash, preimage)
+        .with_channel_state(st_closed.clone())
+        .with_channel_state(st_open.clone())
+        .with_hold_tlc(payment_hash, ch_open, 1);
+
+    let settlements = SettleTlcSetCommand::new_hold_tlc_set(payment_hash, &store).run();
+    assert_eq!(settlements.len(), 1);
+    assert_eq!(settlements[0].channel_id(), ch_open);
+    assert_eq!(
+        get_error_code(&settlements[0]),
+        Some(TlcErrorCode::IncorrectOrUnknownPaymentDetails),
+        "open shard declaring 1000 must be rejected when closed shard declares 1200"
+    );
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Open),
+        "invoice must stay Open when open and closed shards disagree on declared total"
+    );
+
+    // Case 2: Two closed shards with inconsistent declared totals (1200 vs 1000) + open shard
+    // declaring 1000 must also reject rather than counting the inconsistent closed set.
+    let ch_closed_2 = gen_rand_sha256_hash();
+    let mut st_closed_2 =
+        create_test_channel_state_with_tlc(ch_closed_2, 2, 200, payment_hash, Some(1000));
+    st_closed_2.core.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    let store_inconsistent_closed = MockStore::new()
+        .with_invoice(invoice.clone(), CkbInvoiceStatus::Open)
+        .with_preimage(payment_hash, preimage)
+        .with_channel_state(st_closed)
+        .with_channel_state(st_closed_2)
+        .with_channel_state(st_open.clone())
+        .with_hold_tlc(payment_hash, ch_open, 1);
+
+    let settlements =
+        SettleTlcSetCommand::new_hold_tlc_set(payment_hash, &store_inconsistent_closed).run();
+    assert_eq!(settlements.len(), 1);
+    assert_eq!(
+        get_error_code(&settlements[0]),
+        Some(TlcErrorCode::IncorrectOrUnknownPaymentDetails)
+    );
+    assert_eq!(
+        store_inconsistent_closed.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Open)
+    );
+
+    // Case 3 (positive control): Closed shard of 600 declaring 1000 + open shard of 400
+    // declaring 1000 agree on declared total and settle.
+    let mut st_closed_consistent =
+        create_test_channel_state_with_tlc(ch_closed, 0, 600, payment_hash, Some(1000));
+    st_closed_consistent.core.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    let store_consistent = MockStore::new()
+        .with_invoice(invoice, CkbInvoiceStatus::Open)
+        .with_preimage(payment_hash, preimage)
+        .with_channel_state(st_closed_consistent)
+        .with_channel_state(st_open)
+        .with_hold_tlc(payment_hash, ch_open, 1);
+
+    let settlements = SettleTlcSetCommand::new_hold_tlc_set(payment_hash, &store_consistent).run();
+    assert_eq!(settlements.len(), 1);
+    assert_eq!(settlements[0].channel_id(), ch_open);
+    assert!(is_fulfill_settlement(&settlements[0]));
+    assert_eq!(
+        store_consistent.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Received)
+    );
+}
+
+#[test]
+fn test_mpp_replays_selected_fulfills_after_sibling_marks_invoice_paid_and_rejects_competing_tlc() {
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage.as_ref()).into();
+    let invoice = create_test_invoice(payment_hash, Some(1000), true);
+
+    let ch_a = gen_rand_sha256_hash();
+    let ch_b = gen_rand_sha256_hash();
+    let ch_c = gen_rand_sha256_hash();
+
+    let st_a = create_test_channel_state_with_tlc(ch_a, 0, 500, payment_hash, Some(1000));
+    let st_b = create_test_channel_state_with_tlc(ch_b, 1, 500, payment_hash, Some(1000));
+    let st_c = create_test_channel_state_with_tlc(ch_c, 2, 500, payment_hash, Some(1000));
+
+    let store = MockStore::new()
+        .with_invoice(invoice, CkbInvoiceStatus::Open)
+        .with_preimage(payment_hash, preimage)
+        .with_channel_state(st_a)
+        .with_channel_state(st_b)
+        .with_channel_state(st_c)
+        .with_hold_tlc(payment_hash, ch_a, 0)
+        .with_hold_tlc(payment_hash, ch_b, 1)
+        .with_hold_tlc(payment_hash, ch_c, 2);
+
+    // 1. Initial settlement selects ch_a + ch_b, rejects overpaid ch_c, and prunes ch_c from
+    //    payment_hold_tlcs before marking the invoice Received.
+    let settlements = SettleTlcSetCommand::new_hold_tlc_set(payment_hash, &store).run();
+    assert_eq!(settlements.len(), 3);
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Received)
+    );
+    let persisted_holds: Vec<(Hash256, u64)> = store
+        .get_payment_hold_tlcs(payment_hash)
+        .into_iter()
+        .map(|h| (h.channel_id, h.tlc_id))
+        .collect();
+    assert_eq!(
+        persisted_holds,
+        vec![(ch_a, 0), (ch_b, 1)],
+        "payment_hold_tlcs must retain only the selected multipart fulfill set"
+    );
+
+    // 2. Simulate ch_a completing its fulfill and marking the invoice Paid (removing ch_a's TLC
+    //    and hold row) before ch_b persisted its fulfill, followed by a restart.
+    store.remove_payment_hold_tlc(&payment_hash, &ch_a, 0);
+    let mut st_a_after = store.get_channel_actor_state(&ch_a).unwrap();
+    st_a_after.tlc_state.received_tlcs.tlcs.clear();
+    store.insert_channel_actor_state(st_a_after);
+    store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Paid)
+        .unwrap();
+
+    // 3. Restart recovery runs SettleReceivedHoldTlcSet: must replay ch_b's fulfill even though
+    //    the invoice is already Paid and ch_b alone is only 500 < 1000.
+    let replay = SettleTlcSetCommand::new_received_hold_tlc_set(payment_hash, &store).run();
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0].channel_id(), ch_b);
+    assert_eq!(replay[0].tlc_id(), 1);
+    assert!(
+        is_fulfill_settlement(&replay[0]),
+        "remaining selected MPP shard must be replayed as fulfill even after invoice is Paid"
+    );
+
+    // 4. Non-selected competing TLC ch_c must still be rejected with HoldTlcTimeout.
+    let competing =
+        SettleTlcSetCommand::new_immediate_tlc_set(payment_hash, vec![(ch_c, 2)], &store).run();
+    assert_eq!(competing.len(), 1);
+    assert_eq!(competing[0].channel_id(), ch_c);
+    assert_eq!(
+        get_error_code(&competing[0]),
+        Some(TlcErrorCode::HoldTlcTimeout),
+        "non-selected competing TLC on Paid MPP invoice must be rejected"
+    );
+}

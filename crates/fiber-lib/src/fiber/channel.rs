@@ -24,7 +24,8 @@ use crate::fiber::onchain_tlc_reconcile::{
     collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_fulfilled_tlcs,
     collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
-    confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs, onchain_fulfilled_preimage,
+    confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs,
+    onchain_confirmed_received_fulfill_preimage, onchain_fulfilled_preimage,
     OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole, OnChainTlcSettlement,
 };
 use crate::fiber::session::{allocate_nonce, bind_context, guarded_sign, new_session};
@@ -1583,6 +1584,16 @@ where
                 error!("payment hash {:?} invoice cancelled", tlc.payment_hash);
                 RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
                     TlcErr::new(TlcErrorCode::InvoiceCancelled),
+                    &tlc.shared_secret,
+                ))
+            }
+            CkbInvoiceStatus::Received => {
+                error!(
+                    "payment hash {:?} invoice already received, rejecting competing tlc",
+                    tlc.payment_hash
+                );
+                RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+                    TlcErr::new(TlcErrorCode::HoldTlcTimeout),
                     &tlc.shared_secret,
                 ))
             }
@@ -3799,7 +3810,16 @@ where
                 }
                 TLCId::Received(id) => {
                     self.store.insert_preimage(tlc.payment_hash, tlc.preimage);
-                    state.tlc_state.set_received_tlc_removed(id, fulfill);
+                    if state
+                        .tlc_state
+                        .get(&tlc.tlc_id)
+                        .is_some_and(|existing| existing.removed_reason.is_none())
+                    {
+                        state.tlc_state.set_received_tlc_removed(id, fulfill);
+                    }
+                    if let Some(existing) = state.tlc_state.get_mut(&tlc.tlc_id) {
+                        existing.applied_flags.insert(AppliedFlags::REMOVE);
+                    }
                     self.store
                         .remove_payment_hold_tlc(&tlc.payment_hash, &state.id, id);
                     onchain_fulfilled_invoice_hashes.insert(tlc.payment_hash);
@@ -3923,6 +3943,8 @@ where
             .filter(|tlc| {
                 self.onchain_confirmed_fulfill_reason(&channel_id, tlc)
                     .is_some()
+                    || onchain_confirmed_received_fulfill_preimage(state, &self.store, tlc)
+                        .is_some()
             })
             .map(|tlc| tlc.payment_hash)
             .filter(|payment_hash| {
@@ -5736,10 +5758,19 @@ where
         // take the pending settlement tlc set
         let pending_notify_tlcs = std::mem::take(&mut state.pending_notify_settle_tlcs);
         let channel_id = state.get_id();
+        let pending_hold_eligible: Vec<bool> = pending_notify_tlcs
+            .iter()
+            .map(|pending| {
+                pending.pending_notify_should_hold()
+                    && self.store.get_invoice_status(&pending.payment_hash)
+                        == Some(CkbInvoiceStatus::Open)
+            })
+            .collect();
         let hold_tlcs: Vec<(Hash256, HoldTlc)> = pending_notify_tlcs
             .iter()
-            .filter(|pending| pending.pending_notify_should_hold())
-            .map(|pending| {
+            .zip(pending_hold_eligible.iter().copied())
+            .filter(|(_, should_hold)| *should_hold)
+            .map(|(pending, _)| {
                 (
                     pending.payment_hash,
                     HoldTlc {
@@ -5776,9 +5807,11 @@ where
         let mut immediate_tlc_sets = BTreeMap::<Hash256, Vec<(Hash256, u64)>>::new();
         let mut hold_tlc_sets = BTreeSet::new();
         // try to settle down tlc set
-        for pending_notify_tlc in pending_notify_tlcs {
+        for (pending_notify_tlc, should_hold) in
+            pending_notify_tlcs.into_iter().zip(pending_hold_eligible)
+        {
             // Hold the tlc
-            if pending_notify_tlc.pending_notify_should_hold() {
+            if should_hold {
                 let expiry_duration = pending_notify_tlc
                     .pending_notify_hold_expiry_duration(now_timestamp_as_millis_u64());
                 let timeout_command = move || {
