@@ -25,13 +25,13 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll, RawWaker, RawWakerVTable, Waker};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use ckb_types::core::tx_pool::TxStatus;
 use ckb_types::packed::{Script, Transaction};
 use ckb_types::prelude::AsTransactionBuilder;
 use fnn::fiber::channel::{
     ChannelActorState, ChannelActorStateStore, ChannelCommand, ChannelCommandWithId,
-    ShutdownCommand, DEFAULT_COMMITMENT_FEE_RATE, PEER_CHANNEL_RESPONSE_TIMEOUT,
+    DEFAULT_COMMITMENT_FEE_RATE, PEER_CHANNEL_RESPONSE_TIMEOUT, ShutdownCommand,
 };
 use fnn::fiber::channel_signer::SubmitChannelSignatureCommand;
 use fnn::fiber::config::{DEFAULT_FUNDING_TIMEOUT_SECONDS, MILLI_SECONDS_PER_EPOCH};
@@ -59,7 +59,7 @@ use crate::sqlite_vfs::{BatchTarget, DiskFault};
 
 use super::faults::{Fault, ProtocolPoint};
 use super::funding::OpeningFault;
-use super::{receive, Driver, FUNDING_AMOUNT};
+use super::{Driver, FUNDING_AMOUNT, receive};
 
 const TENANT_FUNDING_AMOUNT: u128 = 50_000 * 100_000_000;
 
@@ -2440,6 +2440,143 @@ impl Driver {
 
         self.runtime
             .note("Probe OversizedPeerCloseScriptInflatesFee passed");
+        Ok(())
+    }
+
+    /// PR #1798 #7 standalone probe: backup restore (`ChannelState::Stale`) + hold invoice startup
+    /// recovery must NOT publish `CkbInvoiceStatus::Received` for TLCs on a quarantined `Stale`
+    /// channel.
+    pub(super) fn probe_stale_channel_hold_recovery(&mut self) -> Result<()> {
+        let edge = self.public_edge(0, 1, FUNDING_AMOUNT, 0)?;
+        self.run_random_stale_channel_hold_recovery_probe(&[edge], 0x57A1_E007)?;
+        self.runtime.note("Probe StaleChannelHoldRecovery passed");
+        Ok(())
+    }
+
+    /// Reusable Swarm chaos probe for PR #1798 #7: persist a `ChannelState::Stale` channel (as
+    /// produced by backup restore) holding a received TLC for an `Open` manual hold invoice,
+    /// restart the node, and verify startup recovery does NOT publish `CkbInvoiceStatus::Received`.
+    pub(super) fn run_random_stale_channel_hold_recovery_probe(
+        &mut self,
+        edges: &[crate::scenario::funding::Edge],
+        seed: u64,
+    ) -> Result<()> {
+        use fnn::fiber::types::HoldTlc;
+        use fnn::fiber_types::{InboundTlcStatus, TLCId, TlcInfo, TlcStatus};
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+        use std::time::Duration;
+
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x5354_414c_4548_4f4c);
+        let Some(edge) = edges.iter().find(|e| {
+            self.runtime.node_available(e.receiver)
+                && self
+                    .runtime
+                    .channel(e.receiver, &e.channel)
+                    .is_some_and(|st| st.is_ready() && !st.reestablishing)
+        }) else {
+            return Ok(());
+        };
+        let node = edge.receiver;
+        let Some(orig_ch_rc) = self.runtime.channel(node, &edge.channel) else {
+            return Ok(());
+        };
+        let orig_ch = (*orig_ch_rc).clone();
+        let mut stale_ch = orig_ch.clone();
+        let stale_ch_id = edge.channel;
+
+        let mut pre_bytes = [0u8; 32];
+        let mut sec_bytes = [0u8; 32];
+        rng.fill(&mut pre_bytes);
+        rng.fill(&mut sec_bytes);
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(Hash256::from(pre_bytes)).into();
+        let amount = 10_000u128;
+
+        let payee_key = Privkey::from([(node + 1) as u8; 32]);
+        let invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(amount))
+            .payment_hash(payment_hash)
+            .payment_secret(Hash256::from(sec_bytes))
+            .expiry_time(Duration::from_secs(3600))
+            .payee_pub_key(payee_key.pubkey().into())
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+
+        let created_at = stale_ch.get_current_commitment_numbers();
+        let synth_tlc_id = stale_ch.tlc_state.received_tlcs.next_tlc_id;
+        stale_ch.state = ChannelState::Stale;
+        stale_ch.tlc_state.received_tlcs.tlcs.push(TlcInfo {
+            status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+            tlc_id: TLCId::Received(synth_tlc_id),
+            amount,
+            payment_hash,
+            attempt_id: None,
+            expiry: self.clock_ms() + 3_600_000,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            onion_packet: None,
+            shared_secret: [0u8; 32],
+            created_at,
+            removed_reason: None,
+            forwarding_tlc: None,
+            removed_confirmed_at: None,
+            applied_flags: fnn::fiber::AppliedFlags::ADD,
+            total_amount: Some(amount),
+            payment_secret: Some(Hash256::from(sec_bytes)),
+            is_trampoline_hop: false,
+            upstream_tlc_key: None,
+        });
+
+        let store = self.runtime.store(node)?;
+        store.insert_invoice(invoice, None)?;
+        store.insert_channel_actor_state(stale_ch);
+        store.insert_payment_hold_tlc(
+            payment_hash,
+            HoldTlc {
+                channel_id: stale_ch_id,
+                tlc_id: synth_tlc_id,
+                hold_expire_at: self.clock_ms() + 60_000,
+            },
+        );
+        drop(store);
+
+        // Restart `node` so startup recovery runs `retry_hold_tlc_sets` and
+        // `restore_persisted_offline_channels` over the `ChannelState::Stale` channel.
+        self.runtime.crash(node);
+        self.step()?;
+        self.runtime.restart(node);
+        self.until("node recovers after stale-channel hold restart", |s| {
+            Ok(s.runtime.node_available(node).then_some(()))
+        })?;
+        for _ in 0..20 {
+            self.step()?;
+        }
+
+        let reopened_store = self.runtime.store(node)?;
+        let inv_status = reopened_store.get_invoice_status(&payment_hash);
+        ensure!(
+            inv_status != Some(CkbInvoiceStatus::Received),
+            "PR #1798 #7: quarantined ChannelState::Stale channel erroneously published CkbInvoiceStatus::Received on startup recovery (status={inv_status:?})"
+        );
+
+        // Restore the original channel state and clean up the synthetic hold row.
+        reopened_store.insert_channel_actor_state(orig_ch);
+        reopened_store.remove_payment_hold_tlc(&payment_hash, &stale_ch_id, synth_tlc_id);
+        drop(reopened_store);
+        self.runtime.crash(node);
+        self.step()?;
+        self.runtime.restart(node);
+        self.until(
+            "node recovers and reestablishes channel after restoring original channel state",
+            |s| {
+                let online = s.runtime.node_available(node)
+                    && s.runtime
+                        .channel(node, &stale_ch_id)
+                        .is_none_or(|st| !st.reestablishing)
+                    && s.runtime
+                        .channel(edge.sender, &stale_ch_id)
+                        .is_none_or(|st| !st.reestablishing);
+                Ok(online.then_some(()))
+            },
+        )?;
+        self.coverage.hit("stale_channel_hold_recovery_no_received");
         Ok(())
     }
 }

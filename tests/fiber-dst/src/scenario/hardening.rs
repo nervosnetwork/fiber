@@ -11,7 +11,7 @@
 //! 6. `FinalizedForceCloseHostedTenantIdle`: finalized force-closed hosted tenant channel with a
 //!    retained TLC settled on-chain must allow the tenant to become idle and be evicted.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use ckb_types::core::EpochNumberWithFraction;
 use fnn::fiber::channel::{
     ChannelActorStateStore, ChannelCommand, ChannelCommandWithId, DEFAULT_COMMITMENT_FEE_RATE,
@@ -25,8 +25,8 @@ use fnn::fiber::{
     ChannelConnectivityState, ChannelState, FiberActorCommand, Hash256, HashAlgorithm,
     PaymentStatus, Privkey,
 };
-use fnn::fiber_types::schema::{CHANNEL_ACTOR_STATE_PREFIX, CKB_INVOICE_STATUS_PREFIX};
 use fnn::fiber_types::CloseFlags;
+use fnn::fiber_types::schema::{CHANNEL_ACTOR_STATE_PREFIX, CKB_INVOICE_STATUS_PREFIX};
 use fnn::invoice::{CkbInvoiceStatus, InvoiceStore};
 use fnn::lsp::LspServiceMessage;
 
@@ -39,7 +39,7 @@ use crate::sqlite_vfs::{BatchTarget, DiskFault};
 
 use super::faults::Fault;
 use super::funding::OpeningFault;
-use super::{Driver, HardeningProbe, FUNDING_AMOUNT};
+use super::{Driver, FUNDING_AMOUNT, HardeningProbe};
 
 const TENANT_FUNDING_AMOUNT: u128 = 50_000 * 100_000_000;
 const MANUAL_ACCEPT_WAIT_MS: u64 = 6 * 60 * 1_000;
@@ -102,6 +102,7 @@ impl Driver {
             HardeningProbe::OversizedPeerCloseScriptInflatesFee => {
                 self.probe_oversized_peer_close_script_inflates_fee()
             }
+            HardeningProbe::StaleChannelHoldRecovery => self.probe_stale_channel_hold_recovery(),
         }
     }
 
@@ -434,7 +435,7 @@ impl Driver {
         let trigger_id = Hash256::from([0xCC; 32]);
         let trigger_open = OpenChannelV2 {
             channel_id: trigger_id,
-            ..forged_open
+            ..forged_open.clone()
         };
         let sent_before_trigger = self.runtime.links[&(1, 0)].injected_sent();
         let trigger_flood = Fault::FloodWire {
@@ -463,7 +464,354 @@ impl Driver {
         // Step 5: Drain external watchtower RPCs and verify active `ch01` is STILL watched on Node 0!
         self.drain_external_watchtowers()?;
         WatchtowerWatchSetOracle::audit(&self.runtime)?;
+
+        // Step 6 (#11): Send a rejected replacement OpenChannelV2 (invalid funding_amount = 0)
+        // reusing `trigger_id` and verify the existing valid offer `trigger_id` is preserved!
+        let invalid_replacement = OpenChannelV2 {
+            channel_id: trigger_id,
+            funding_amount: 0,
+            ..forged_open
+        };
+        let sent_before_invalid = self.runtime.links[&(1, 0)].injected_sent();
+        let invalid_flood = Fault::FloodWire {
+            from: 1,
+            to: 0,
+            actions: vec![InjectedWireAction::SendFrame(
+                FiberMessage::open_channel_v2(invalid_replacement),
+            )],
+            allow_malformed_disconnect: false,
+        }
+        .inject(&mut self.runtime)?;
+        self.until(
+            "invalid replacement OpenChannelV2 delivered to Node 0",
+            |s| Ok((s.runtime.links[&(1, 0)].injected_sent() > sent_before_invalid).then_some(())),
+        )?;
+        for _ in 0..10 {
+            self.step()?;
+        }
+        invalid_flood.heal(&mut self.runtime);
+        ensure!(
+            self.runtime.nodes.borrow()[0]
+                .pending_channels
+                .contains(&trigger_id),
+            "PR #1798 #11: rejected replacement OpenChannelV2 evicted existing valid pending offer {trigger_id}"
+        );
+        self.coverage
+            .hit("pending_offer_eviction_preserves_watchtower_and_existing");
         self.runtime.note("Probe OfferCollisionWatchtower passed");
+        Ok(())
+    }
+
+    /// Reusable Swarm chaos probe for PR #1798 #2 (capacity-evicting a pending offer must NOT
+    /// delete an independent watchtower record sharing that channel ID) and #11 (a replacement
+    /// `OpenChannelV2` that triggers capacity-eviction selection but fails `check_can_insert`
+    /// byte limits must preserve the existing victim offer).
+    pub(super) fn run_random_pending_offer_eviction_probe(
+        &mut self,
+        edges: &[crate::scenario::funding::Edge],
+        seed: u64,
+    ) -> Result<()> {
+        use ckb_types::prelude::{Builder, Entity, Pack};
+        use fnn::fiber_types::{NodeId, SettlementKey, WatchChannelKeys};
+        use fnn::watchtower::WatchtowerStore;
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x004f_4646_4552_4556);
+        let node_count = self.runtime.nodes.borrow().len();
+
+        // Find a live target node `to` with at least 3 distinct live connected peers so we can
+        // saturate `unaccepted_channel_global_limit() == 50` (20 + 20 + 10) while keeping a
+        // strictly lighter peer (`p3`, 10 + 1 < 20) to trigger real `select_eviction_candidate`.
+        let mut target_setup: Option<(usize, usize, usize, usize, usize)> = None;
+        for candidate_to in 0..node_count {
+            if !self.runtime.node_available(candidate_to) {
+                continue;
+            }
+            let peers: Vec<usize> = (0..node_count)
+                .filter(|&p| {
+                    p != candidate_to
+                        && self.runtime.node_available(p)
+                        && self.runtime.link(p, candidate_to)
+                })
+                .collect();
+            if peers.len() >= 3 {
+                if let Some(edge_idx) = edges
+                    .iter()
+                    .position(|e| self.runtime.channel(e.sender, &e.channel).is_some())
+                {
+                    target_setup = Some((candidate_to, peers[0], peers[1], peers[2], edge_idx));
+                    break;
+                }
+            }
+        }
+        let Some((to, p1, p2, p3, edge_idx)) = target_setup else {
+            return Ok(());
+        };
+        let edge = &edges[edge_idx];
+        let Some(ch_state) = self.runtime.channel(edge.sender, &edge.channel) else {
+            return Ok(());
+        };
+        let Some(valid_nonce) = ch_state
+            .session
+            .remote_nonce
+            .clone()
+            .or_else(|| ch_state.session.bootstrap_remote_nonce.clone())
+        else {
+            return Ok(());
+        };
+        let shutdown_script = ch_state.get_local_shutdown_script();
+        let reserved_ckb_amount = ch_state.local_reserved_ckb_amount;
+        let commitment_delay_epoch =
+            EpochNumberWithFraction::new(MIN_COMMITMENT_DELAY_EPOCHS, 0, 1).full_value();
+
+        let to_store = self.runtime.store(to)?;
+        let Some(existing_watch) = to_store.get_watch_channels().into_iter().next() else {
+            return Ok(());
+        };
+
+        // Prune any stale pending offers first so we know exact capacity headroom.
+        let pending_reply = self
+            .runtime
+            .request(to, FiberActorCommand::GetPendingAcceptChannels)?;
+        let existing_pending = self
+            .reply(
+                "query pending offers before capacity eviction probe",
+                pending_reply,
+            )?
+            .len();
+        const UNACCEPTED_GLOBAL_LIMIT: usize = 50;
+        const PEER_OFFER_LIMIT: usize = 20;
+        if existing_pending > 10 {
+            return Ok(());
+        }
+
+        let mut offer_0_bytes = [0u8; 32];
+        rng.fill(&mut offer_0_bytes);
+        offer_0_bytes[0] = 0xE7;
+        let offer_0 = Hash256::from(offer_0_bytes);
+
+        let independent_node_id = NodeId::local();
+        let local_settlement = if let Some(privkey) = existing_watch.local_settlement_key {
+            SettlementKey::local(privkey)
+        } else if let Some(pubkey) = existing_watch.local_settlement_key_pubkey {
+            SettlementKey::external(pubkey)
+        } else {
+            SettlementKey::external(existing_watch.local_funding_pubkey)
+        };
+        let watch_keys = WatchChannelKeys {
+            local_settlement,
+            remote_settlement: existing_watch.remote_settlement_key,
+            local_funding: existing_watch.local_funding_pubkey,
+            remote_funding: existing_watch.remote_funding_pubkey,
+        };
+        to_store.insert_watch_channel(
+            independent_node_id.clone(),
+            offer_0,
+            existing_watch.funding_udt_type_script.clone(),
+            watch_keys,
+            existing_watch.local_settlement_data.clone(),
+            existing_watch.channel_features,
+        );
+
+        let base_open = OpenChannelV2 {
+            chain_hash: get_chain_hash(),
+            channel_id: offer_0,
+            funding_udt_type_script: None,
+            funding_amount: FUNDING_AMOUNT,
+            shutdown_script: shutdown_script.clone(),
+            reserved_ckb_amount,
+            funding_fee_rate: DEFAULT_FEE_RATE,
+            commitment_fee_rate: DEFAULT_COMMITMENT_FEE_RATE,
+            commitment_delay_epoch,
+            max_tlc_value_in_flight: FUNDING_AMOUNT,
+            max_tlc_number_in_flight: MAX_TLC_NUMBER_IN_FLIGHT,
+            funding_pubkey: Privkey::from([0x65; 32]).pubkey(),
+            tlc_basepoint: Privkey::from([0x66; 32]).pubkey(),
+            first_per_commitment_point: Privkey::from([0x67; 32]).pubkey(),
+            second_per_commitment_point: Privkey::from([0x68; 32]).pubkey(),
+            channel_announcement_nonce: None,
+            initial_commitment_nonce: valid_nonce,
+            channel_flags: ChannelFlags::empty(),
+            channel_features: 1,
+        };
+
+        // 1. Insert `offer_0` first from `p1`, then advance 1 tick so `offer_0` has strictly
+        //    the smallest `created_at` among `p1`'s offers and is the deterministic eviction victim.
+        let sent_before_0 = self.runtime.links[&(p1, to)].injected_sent();
+        let flood_0 = Fault::FloodWire {
+            from: p1,
+            to,
+            actions: vec![InjectedWireAction::SendFrame(
+                FiberMessage::open_channel_v2(base_open.clone()),
+            )],
+            allow_malformed_disconnect: false,
+        }
+        .inject(&mut self.runtime)?;
+        self.until("swarm victim offer_0 inserted", |s| {
+            Ok((s.runtime.links[&(p1, to)].injected_sent() > sent_before_0
+                && s.runtime.nodes.borrow()[to]
+                    .pending_channels
+                    .contains(&offer_0))
+            .then_some(()))
+        })?;
+        flood_0.heal(&mut self.runtime);
+        self.step()?;
+
+        // 2. Fill remaining slots to reach `UNACCEPTED_GLOBAL_LIMIT` (50):
+        //    19 more from `p1` (total 20 = heaviest), 20 from `p2`, remainder from `p3` (<= 10).
+        let p3_count =
+            UNACCEPTED_GLOBAL_LIMIT.saturating_sub(existing_pending + 2 * PEER_OFFER_LIMIT);
+        let fill_plan = [
+            (p1, PEER_OFFER_LIMIT - 1, 0xE1u8),
+            (p2, PEER_OFFER_LIMIT, 0xE2u8),
+            (p3, p3_count, 0xE3u8),
+        ];
+        for (peer, count, tag) in fill_plan {
+            if count == 0 {
+                continue;
+            }
+            let mut actions = Vec::with_capacity(count);
+            let mut last_id = Hash256::default();
+            for i in 0..count {
+                let mut id_bytes = [0u8; 32];
+                rng.fill(&mut id_bytes);
+                id_bytes[0] = tag;
+                id_bytes[1] = i as u8;
+                let id = Hash256::from(id_bytes);
+                last_id = id;
+                actions.push(InjectedWireAction::SendFrame(
+                    FiberMessage::open_channel_v2(OpenChannelV2 {
+                        channel_id: id,
+                        ..base_open.clone()
+                    }),
+                ));
+            }
+            let sent_before = self.runtime.links[&(peer, to)].injected_sent();
+            let flood = Fault::FloodWire {
+                from: peer,
+                to,
+                actions,
+                allow_malformed_disconnect: false,
+            }
+            .inject(&mut self.runtime)?;
+            self.until("swarm fill pending offers to global capacity", |s| {
+                Ok(
+                    (s.runtime.links[&(peer, to)].injected_sent() >= sent_before + count as u64
+                        && s.runtime.nodes.borrow()[to]
+                            .pending_channels
+                            .contains(&last_id))
+                    .then_some(()),
+                )
+            })?;
+            flood.heal(&mut self.runtime);
+        }
+
+        // 3. (#11) Queue is now at global capacity (50), with `p1` heaviest (20) and `p3` strictly
+        //    lighter (<= 10). Send a NEW `channel_id` offer from `p3` whose `shutdown_script`
+        //    exceeds `DEFAULT_TO_BE_ACCEPTED_CHANNELS_BYTES_LIMIT` (51,200 bytes) while passing
+        //    `check_open_channel_parameters` (`reserved_ckb_amount >= occupied_capacity`).
+        //    `select_eviction_candidate` picks `offer_0`, then `check_can_insert` rejects the
+        //    oversized offer — `offer_0` MUST NOT be evicted!
+        let mut oversized_id_bytes = [0u8; 32];
+        rng.fill(&mut oversized_id_bytes);
+        oversized_id_bytes[0] = 0xE9;
+        let oversized_id = Hash256::from(oversized_id_bytes);
+        let oversized_script = shutdown_script
+            .as_builder()
+            .args(vec![0xAAu8; 52_000].pack())
+            .build();
+        let oversized_open = OpenChannelV2 {
+            channel_id: oversized_id,
+            shutdown_script: oversized_script,
+            reserved_ckb_amount: 6_000_000_000_000,
+            funding_amount: 7_000_000_000_000,
+            max_tlc_value_in_flight: 7_000_000_000_000,
+            ..base_open.clone()
+        };
+        let sent_before_oversized = self.runtime.links[&(p3, to)].injected_sent();
+        let oversized_flood = Fault::FloodWire {
+            from: p3,
+            to,
+            actions: vec![InjectedWireAction::SendFrame(
+                FiberMessage::open_channel_v2(oversized_open),
+            )],
+            allow_malformed_disconnect: false,
+        }
+        .inject(&mut self.runtime)?;
+        self.until("swarm oversized replacement offer delivered", |s| {
+            Ok((s.runtime.links[&(p3, to)].injected_sent() > sent_before_oversized).then_some(()))
+        })?;
+        for _ in 0..8 {
+            self.step()?;
+        }
+        oversized_flood.heal(&mut self.runtime);
+        {
+            let nodes = self.runtime.nodes.borrow();
+            ensure!(
+                !nodes[to].pending_channels.contains(&oversized_id),
+                "swarm PR #1798 #11: oversized offer {oversized_id} unexpectedly admitted"
+            );
+            ensure!(
+                nodes[to].pending_channels.contains(&offer_0),
+                "swarm PR #1798 #11: rejected oversized replacement evicted existing victim offer {offer_0}!"
+            );
+        }
+
+        // 4. (#2) Without advancing the clock (pure CAPACITY eviction, NOT TTL expiry!), send a
+        //    valid normal-sized offer `trigger_id` from lighter peer `p3`. This MUST capacity-evict
+        //    `offer_0` AND preserve the independent watchtower record sharing `offer_0`!
+        let mut trigger_bytes = [0u8; 32];
+        rng.fill(&mut trigger_bytes);
+        trigger_bytes[0] = 0xE8;
+        let trigger_id = Hash256::from(trigger_bytes);
+        let trigger_open = OpenChannelV2 {
+            channel_id: trigger_id,
+            ..base_open
+        };
+        let sent_before_trigger = self.runtime.links[&(p3, to)].injected_sent();
+        let trigger_flood = Fault::FloodWire {
+            from: p3,
+            to,
+            actions: vec![InjectedWireAction::SendFrame(
+                FiberMessage::open_channel_v2(trigger_open),
+            )],
+            allow_malformed_disconnect: false,
+        }
+        .inject(&mut self.runtime)?;
+        self.until(
+            "swarm capacity-eviction replaced victim offer_0 with trigger_id",
+            |s| {
+                let nodes = s.runtime.nodes.borrow();
+                Ok(
+                    (s.runtime.links[&(p3, to)].injected_sent() > sent_before_trigger
+                        && nodes[to].pending_channels.contains(&trigger_id)
+                        && !nodes[to].pending_channels.contains(&offer_0))
+                    .then_some(()),
+                )
+            },
+        )?;
+        trigger_flood.heal(&mut self.runtime);
+        self.drain_external_watchtowers()?;
+
+        let watch_survived = to_store
+            .get_watch_channels()
+            .into_iter()
+            .any(|w| w.channel_id == offer_0);
+        ensure!(
+            watch_survived,
+            "swarm PR #1798 #2: capacity-evicting pending offer {offer_0} deleted an independent watchtower record!"
+        );
+
+        // Clean up synthetic offers and synthetic watchtower record so downstream oracles stay clean.
+        let expire_ms = (fnn::fiber::config::DEFAULT_FUNDING_TIMEOUT_SECONDS + 5) * 1_000;
+        self.advance_clock_by(expire_ms);
+        let prune_reply = self
+            .runtime
+            .request(to, FiberActorCommand::GetPendingAcceptChannels)?;
+        let _ = self.reply("prune synthetic capacity-eviction offers", prune_reply)?;
+        to_store.remove_watch_channel(independent_node_id, offer_0);
+        self.coverage
+            .hit("pending_offer_eviction_preserves_watchtower_and_existing");
         Ok(())
     }
 
@@ -869,6 +1217,7 @@ impl Driver {
                 )
             },
         )?;
+        drop(tenant_ctx);
         let _ = public_edge;
 
         // Now that ch_ok is finalized (shutdown_settlement_record deleted, settled TLC retained),

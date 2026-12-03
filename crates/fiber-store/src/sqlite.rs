@@ -103,11 +103,10 @@ impl StorageBackend for Store {
 
     fn get<K: AsRef<[u8]>>(&self, key: K) -> Option<Vec<u8>> {
         let conn = self.conn.lock().expect("lock poisoned");
-        match conn.query_row(
-            "SELECT value FROM kv_store WHERE key = ?1",
-            [key.as_ref()],
-            |row| row.get(0),
-        ) {
+        let mut stmt = conn
+            .prepare_cached("SELECT value FROM kv_store WHERE key = ?1")
+            .expect("prepare should be OK");
+        match stmt.query_row([key.as_ref()], |row| row.get(0)) {
             Ok(value) => Some(value),
             Err(rusqlite::Error::QueryReturnedNoRows) => None,
             Err(e) => panic!("get failed: {e}"),
@@ -149,11 +148,11 @@ impl StorageBackend for Store {
         let _batch_scope = self.batch_faults.as_ref().and_then(|faults| {
             faults.enter_batch(&|prefix| key_bytes.starts_with(prefix), &|_| false)
         });
-        conn.execute(
-            "INSERT OR REPLACE INTO kv_store (key, value) VALUES (?1, ?2)",
-            rusqlite::params![key_bytes, value.as_ref()],
-        )
-        .expect("put should be ok");
+        let mut stmt = conn
+            .prepare_cached("INSERT OR REPLACE INTO kv_store (key, value) VALUES (?1, ?2)")
+            .expect("prepare should be ok");
+        stmt.execute(rusqlite::params![key_bytes, value.as_ref()])
+            .expect("put should be ok");
     }
 
     fn delete<K: AsRef<[u8]>>(&self, key: K) {
@@ -163,8 +162,10 @@ impl StorageBackend for Store {
         let _batch_scope = self.batch_faults.as_ref().and_then(|faults| {
             faults.enter_batch(&|_| false, &|prefix| key_bytes.starts_with(prefix))
         });
-        conn.execute("DELETE FROM kv_store WHERE key = ?1", [key_bytes])
-            .expect("delete should be ok");
+        let mut stmt = conn
+            .prepare_cached("DELETE FROM kv_store WHERE key = ?1")
+            .expect("prepare should be ok");
+        stmt.execute([key_bytes]).expect("delete should be ok");
     }
 
     fn batch(&self) -> Self::Batch {
@@ -199,7 +200,7 @@ impl StorageBackend for Store {
         };
         let sql_limit: i64 = if limit == 0 { -1 } else { limit as i64 };
 
-        let mut stmt = conn.prepare(sql).expect("prepare should be ok");
+        let mut stmt = conn.prepare_cached(sql).expect("prepare should be ok");
         let mut rows = stmt
             .query(rusqlite::params![start.as_slice(), sql_limit])
             .expect("query should be ok");

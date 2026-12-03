@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 
-use crate::{run_with_report, HardeningProbe, RandomFaultPolicy, Scenario};
+use crate::{HardeningProbe, RandomFaultPolicy, Scenario, run_with_report};
 
 /// Minimized reproduction parameters produced by [`shrink_random_seed`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -488,6 +488,9 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         }
         "hardening-oversized-peer-close-script-inflates-fee" => {
             Scenario::HardeningProbe(HardeningProbe::OversizedPeerCloseScriptInflatesFee)
+        }
+        "hardening-stale-channel-hold-recovery" => {
+            Scenario::HardeningProbe(HardeningProbe::StaleChannelHoldRecovery)
         }
         other => bail!("unknown corpus fixture scenario: {other}"),
     })

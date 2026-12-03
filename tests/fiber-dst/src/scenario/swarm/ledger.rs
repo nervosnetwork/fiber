@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use fnn::fiber::channel::{ChannelActorState, ChannelActorStateStore};
 use fnn::fiber::{
     AppliedFlags, Attempt, ChannelConnectivityState, ChannelState, Hash256, PaymentStatus, Pubkey,
@@ -28,6 +28,7 @@ struct Fulfillment {
 }
 
 struct InvoiceIntent {
+    sender: usize,
     recipient: usize,
     amount: u128,
     delivered: u128,
@@ -40,6 +41,8 @@ pub(super) struct Ledger<'a> {
     high_water: Vec<[(u64, u64, u64, u64); 2]>,
     final_payment_statuses: BTreeMap<(usize, Hash256), PaymentStatus>,
     final_invoice_statuses: BTreeMap<(usize, Hash256), CkbInvoiceStatus>,
+    node_available_prev: Vec<bool>,
+    observe_calls: u64,
     payments: BTreeMap<Hash256, InvoiceIntent>,
     tlcs: BTreeMap<TlcKey, Fulfillment>,
     consumed: BTreeSet<TlcKey>,
@@ -54,6 +57,8 @@ impl<'a> Ledger<'a> {
             high_water: vec![[(0, 0, 0, 0); 2]; edges.len()],
             final_payment_statuses: BTreeMap::new(),
             final_invoice_statuses: BTreeMap::new(),
+            node_available_prev: Vec::new(),
+            observe_calls: 0,
             payments: BTreeMap::new(),
             tlcs: BTreeMap::new(),
             consumed: BTreeSet::new(),
@@ -64,10 +69,12 @@ impl<'a> Ledger<'a> {
     pub(super) fn register(
         &mut self,
         payment: Hash256,
+        sender: usize,
         recipient: usize,
         amount: u128,
     ) -> Result<()> {
         let intent = InvoiceIntent {
+            sender,
             recipient,
             amount,
             delivered: 0,
@@ -80,7 +87,22 @@ impl<'a> Ledger<'a> {
         Ok(())
     }
 
+    pub(super) fn fulfillment_count(&self) -> usize {
+        self.tlcs
+            .values()
+            .map(|f| usize::from(f.offered.is_some()) + usize::from(f.received.is_some()))
+            .sum()
+    }
+
     pub(super) fn observe(&mut self, driver: &Driver) -> Result<()> {
+        self.observe_inner(driver, false)
+    }
+
+    pub(super) fn observe_full(&mut self, driver: &Driver) -> Result<()> {
+        self.observe_inner(driver, true)
+    }
+
+    fn observe_inner(&mut self, driver: &Driver, force_full_ryw: bool) -> Result<()> {
         for receipt in simulation::take_tlc_settlements() {
             let (key, node) = self
                 .record(&driver.runtime.peers, &receipt)
@@ -167,89 +189,113 @@ impl<'a> Ledger<'a> {
         }
         // Monotonicity & Read-Your-Writes durability check for finalized payment & invoice
         // statuses across crashes/restarts.
+        let peer_count = driver.runtime.peers.len();
+        if self.node_available_prev.len() != peer_count {
+            self.node_available_prev = vec![false; peer_count];
+        }
+        let node_available_now: Vec<bool> = (0..peer_count)
+            .map(|node| driver.runtime.node_available(node))
+            .collect();
+        self.observe_calls += 1;
+        let periodic_full = self.observe_calls.is_multiple_of(50);
+
         for (&payment_hash, intent) in &self.payments {
-            for (node, name) in NAMES.iter().enumerate().take(driver.runtime.peers.len()) {
-                if !driver.runtime.node_available(node) {
-                    continue;
-                }
-                match driver.runtime.payment_status(node, payment_hash) {
-                    Some(status) => {
-                        if let Some(&prev) = self.final_payment_statuses.get(&(node, payment_hash))
-                        {
-                            if status != prev {
+            let sender = intent.sender;
+            if sender < peer_count && node_available_now[sender] {
+                let sender_restarted = !self.node_available_prev[sender];
+                let sender_finalized = self
+                    .final_payment_statuses
+                    .contains_key(&(sender, payment_hash));
+                if !sender_finalized || force_full_ryw || periodic_full || sender_restarted {
+                    let name = NAMES[sender];
+                    match driver.runtime.payment_status(sender, payment_hash) {
+                        Some(status) => {
+                            if let Some(&prev) =
+                                self.final_payment_statuses.get(&(sender, payment_hash))
+                            {
+                                if status != prev {
+                                    driver
+                                        .coverage
+                                        .record_never_violation("never:monotonicity_regression");
+                                    anyhow::bail!(
+                                        "payment status regression on {name} payment {payment_hash}: final {prev:?} reverted to {status:?}"
+                                    );
+                                }
+                            } else if status.is_final() {
+                                self.final_payment_statuses
+                                    .insert((sender, payment_hash), status);
+                            }
+                        }
+                        None => {
+                            if let Some(&prev) =
+                                self.final_payment_statuses.get(&(sender, payment_hash))
+                            {
                                 driver
                                     .coverage
                                     .record_never_violation("never:monotonicity_regression");
                                 anyhow::bail!(
-                                    "payment status regression on {name} payment {payment_hash}: final {prev:?} reverted to {status:?}"
+                                    "payment RYW loss on {name} payment {payment_hash}: finalized {prev:?} vanished after crash/restart"
                                 );
                             }
-                        } else if status.is_final() {
-                            self.final_payment_statuses
-                                .insert((node, payment_hash), status);
-                        }
-                    }
-                    None => {
-                        if let Some(&prev) = self.final_payment_statuses.get(&(node, payment_hash))
-                        {
-                            driver
-                                .coverage
-                                .record_never_violation("never:monotonicity_regression");
-                            anyhow::bail!(
-                                "payment RYW loss on {name} payment {payment_hash}: finalized {prev:?} vanished after crash/restart"
-                            );
                         }
                     }
                 }
             }
             let recipient = intent.recipient;
-            if driver.runtime.node_available(recipient) {
-                let inv_status = driver
-                    .runtime
-                    .store(recipient)
-                    .ok()
-                    .and_then(|store| store.get_invoice_status(&payment_hash));
-                match inv_status {
-                    Some(status) => {
-                        let is_final = matches!(
-                            status,
-                            CkbInvoiceStatus::Paid
-                                | CkbInvoiceStatus::Cancelled
-                                | CkbInvoiceStatus::Expired
-                        );
-                        if let Some(&prev) =
-                            self.final_invoice_statuses.get(&(recipient, payment_hash))
-                        {
-                            if status != prev {
+            if recipient < peer_count && node_available_now[recipient] {
+                let recipient_restarted = !self.node_available_prev[recipient];
+                let recipient_finalized = self
+                    .final_invoice_statuses
+                    .contains_key(&(recipient, payment_hash));
+                if !recipient_finalized || force_full_ryw || periodic_full || recipient_restarted {
+                    let inv_status = driver
+                        .runtime
+                        .store(recipient)
+                        .ok()
+                        .and_then(|store| store.get_invoice_status(&payment_hash));
+                    match inv_status {
+                        Some(status) => {
+                            let is_final = matches!(
+                                status,
+                                CkbInvoiceStatus::Paid
+                                    | CkbInvoiceStatus::Cancelled
+                                    | CkbInvoiceStatus::Expired
+                            );
+                            if let Some(&prev) =
+                                self.final_invoice_statuses.get(&(recipient, payment_hash))
+                            {
+                                if status != prev {
+                                    driver
+                                        .coverage
+                                        .record_never_violation("never:monotonicity_regression");
+                                    anyhow::bail!(
+                                        "invoice status regression on {} payment {payment_hash}: final {prev:?} reverted to {status:?}",
+                                        NAMES[recipient]
+                                    );
+                                }
+                            } else if is_final {
+                                self.final_invoice_statuses
+                                    .insert((recipient, payment_hash), status);
+                            }
+                        }
+                        None => {
+                            if let Some(&prev) =
+                                self.final_invoice_statuses.get(&(recipient, payment_hash))
+                            {
                                 driver
                                     .coverage
                                     .record_never_violation("never:monotonicity_regression");
                                 anyhow::bail!(
-                                    "invoice status regression on {} payment {payment_hash}: final {prev:?} reverted to {status:?}",
+                                    "invoice RYW loss on {} payment {payment_hash}: finalized {prev:?} vanished after crash/restart",
                                     NAMES[recipient]
                                 );
                             }
-                        } else if is_final {
-                            self.final_invoice_statuses
-                                .insert((recipient, payment_hash), status);
-                        }
-                    }
-                    None => {
-                        if let Some(&prev) =
-                            self.final_invoice_statuses.get(&(recipient, payment_hash))
-                        {
-                            driver
-                                .coverage
-                                .record_never_violation("never:monotonicity_regression");
-                            anyhow::bail!(
-                                "invoice RYW loss on {} payment {payment_hash}: finalized {prev:?} vanished after crash/restart",
-                                NAMES[recipient]
-                            );
                         }
                     }
                 }
             }
         }
+        self.node_available_prev = node_available_now;
         Ok(())
     }
 
@@ -1199,7 +1245,7 @@ mod tests {
             fee: 0,
         }];
         let mut ledger = Ledger::new(&edges);
-        ledger.register(payment, 1, 100).unwrap();
+        ledger.register(payment, 0, 1, 100).unwrap();
         let mut receipt = TlcSettlement {
             node: peers[0],
             channel,
@@ -1211,36 +1257,44 @@ mod tests {
             previous: None,
         };
         ledger.record(&peers, &receipt).unwrap();
-        assert!(ledger
-            .record(&peers, &receipt)
-            .unwrap_err()
-            .to_string()
-            .contains("duplicate durable fulfillment"));
+        assert!(
+            ledger
+                .record(&peers, &receipt)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate durable fulfillment")
+        );
 
         receipt.id = 1;
-        assert!(ledger
-            .record(&peers, &receipt)
-            .unwrap_err()
-            .to_string()
-            .contains("fulfilled attempt 1 more than once"));
+        assert!(
+            ledger
+                .record(&peers, &receipt)
+                .unwrap_err()
+                .to_string()
+                .contains("fulfilled attempt 1 more than once")
+        );
 
         receipt.node = peers[1];
         receipt.offered = false;
         receipt.attempt = None;
         receipt.id = 0;
         receipt.amount = 99;
-        assert!(ledger
-            .record(&peers, &receipt)
-            .unwrap_err()
-            .to_string()
-            .contains("channel endpoints disagree"));
+        assert!(
+            ledger
+                .record(&peers, &receipt)
+                .unwrap_err()
+                .to_string()
+                .contains("channel endpoints disagree")
+        );
         receipt.amount = 100;
         ledger.record(&peers, &receipt).unwrap();
         receipt.id = 1;
-        assert!(ledger
-            .record(&peers, &receipt)
-            .unwrap_err()
-            .to_string()
-            .contains("overpaid invoice"));
+        assert!(
+            ledger
+                .record(&peers, &receipt)
+                .unwrap_err()
+                .to_string()
+                .contains("overpaid invoice")
+        );
     }
 }

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, ensure};
 use fiber_json_types::{
     ChannelSigningTransition, CkbInvoiceStatus as JsonInvoiceStatus, GetInvoiceResult,
     GetPaymentCommandResult, InvoiceResult, PaymentStatus as JsonPaymentStatus,
@@ -21,19 +21,19 @@ use fnn::lsp::{
 use fnn::simulation;
 use fnn::store::NodeNamespace;
 use rand::seq::SliceRandom;
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use tokio::sync::oneshot;
 
 use crate::chain_fault::{ChainEndpoint, ChainFault};
-use crate::host::{send, NAMES};
+use crate::host::{NAMES, send};
 use crate::lsp::{
     ClientSignerAttack, LspRpcFault, LspTamperKind, RefusalTarget, RpcFloodKind, RpcFloodSpec,
-    SdkSignerFault, WalletCommand, WALLET_HOSTS,
+    SdkSignerFault, WALLET_HOSTS, WalletCommand,
 };
 use crate::sqlite_vfs::DiskFault;
 
 use super::funding::OpeningFault;
-use super::{receive, Driver, FUNDING_AMOUNT};
+use super::{Driver, FUNDING_AMOUNT, receive};
 
 const FIXTURE_LSP_NODE: usize = 1;
 const PUBLIC_PAYER_A: usize = 0;
@@ -521,9 +521,180 @@ impl Driver {
             Ok(drained.then_some(()))
         })?;
 
+        // Phase 4 (#9) & Phase 5 (#10): Runtime RPC lease protection across async yield and
+        // hosted tenant failed-opening half-crash cleanup -> restart -> ensure_idle().
+        self.probe_lsp_runtime_lease_and_failed_opening_recovery(&[
+            t0.clone(),
+            t1.clone(),
+            t2.clone(),
+        ])?;
+
         self.coverage.hit("lsp_active_tenant_lru_eviction");
         self.runtime
             .note(format_args!("lsp_active_tenant_lru_eviction passed"));
+        Ok(())
+    }
+
+    /// Reusable DST probe for PR #1798 #9 (LSP runtime lease blocks mid-RPC eviction across async
+    /// yields until dropped) and #10 (hosted tenant funding-abort half-crash with
+    /// `ChannelOpeningStatus::Failed` + non-closed actor state + unterminated opening recovers on
+    /// restart so the tenant can `ensure_idle()`).
+    pub(super) fn probe_lsp_runtime_lease_and_failed_opening_recovery(
+        &mut self,
+        tenant_ids: &[TenantId],
+    ) -> Result<()> {
+        use ckb_types::packed::Script;
+        use fnn::fiber::channel::{
+            ChannelActorStateStore, ChannelOpenRecordStore, TenantChannelOpening,
+        };
+        use fnn::fiber::network::OpenChannelWithExternalFundingCommand;
+        use fnn::fiber_types::{ChannelOpenRecord, NegotiatingFundingFlags};
+
+        let Some(t0) = tenant_ids.first().cloned() else {
+            return Ok(());
+        };
+        let lsp_node = self.lsp_node()?;
+
+        // --- Part 1 (#9): HostedTenantRpcContext runtime lease blocks mid-RPC eviction ---
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(t0.clone(), reply))?;
+        self.wait_tenant_idle(&t0)?;
+        let leased_ctx =
+            self.lsp_call(|reply| LspServiceMessage::GetTenantRpcContext(t0.clone(), reply))?;
+
+        // Yield across multiple simulation ticks while holding the RPC context lease.
+        for _ in 0..5 {
+            self.step()?;
+        }
+
+        // Direct eviction MUST fail while the lease is held.
+        let evict_while_leased =
+            self.lsp_call_raw(|reply| LspServiceMessage::EvictTenant(t0.clone(), reply))?;
+        ensure!(
+            evict_while_leased.is_err(),
+            "PR #1798 #9: EvictTenant succeeded while HostedTenantRpcContext lease was still held!"
+        );
+
+        // If we have >= 3 tenants (with max_active_tenants = 2), hold leases on BOTH active
+        // tenants and verify a 3rd tenant arriving at capacity cannot evict either mid-RPC.
+        if tenant_ids.len() >= 3 {
+            let t1 = tenant_ids[1].clone();
+            let t2 = tenant_ids[2].clone();
+            let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(t2.clone(), reply))?;
+            self.wait_tenant_idle(&t2)?;
+            let leased_ctx2 =
+                self.lsp_call(|reply| LspServiceMessage::GetTenantRpcContext(t2.clone(), reply))?;
+            for _ in 0..5 {
+                self.step()?;
+            }
+            let ensure_t1_blocked =
+                self.lsp_call_raw(|reply| LspServiceMessage::EnsureTenant(t1.clone(), reply))?;
+            ensure!(
+                ensure_t1_blocked.is_err(),
+                "PR #1798 #9: EnsureTenant({t1}) evicted a tenant holding an active HostedTenantRpcContext lease!"
+            );
+            // Release t2's lease while keeping t0's lease: t1 must now activate by evicting t2,
+            // leaving leased t0 Active!
+            drop(leased_ctx2);
+            let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(t1.clone(), reply))?;
+            let statuses = self.lsp_call(LspServiceMessage::ListTenants)?;
+            let t0_active = statuses.iter().any(|s| {
+                s.record.tenant_id == t0
+                    && s.runtime_status == fnn::lsp::TenantRuntimeStatus::Active
+            });
+            ensure!(
+                t0_active,
+                "PR #1798 #9: leased tenant {t0} was evicted when cold tenant {t1} activated!"
+            );
+        }
+
+        // Drop the lease: now t0 can be evicted cleanly!
+        drop(leased_ctx);
+        for _ in 0..3 {
+            self.step()?;
+        }
+        let _ = self
+            .lsp_call(|reply| LspServiceMessage::EvictTenant(t0.clone(), reply))
+            .context("PR #1798 #9: EvictTenant should succeed after HostedTenantRpcContext lease is dropped")?;
+        self.coverage
+            .hit("lsp_runtime_lease_blocks_mid_rpc_eviction");
+
+        // --- Part 2 (#10): Funding-abort half-crash -> restart -> ensure_idle() ---
+        // Tenant t0 is now Cold. Persist a non-closed ChannelActorState + Failed ChannelOpenRecord
+        // + unterminated TenantChannelOpening into t0's namespaced store, then restart t0.
+        let tenant_store = self
+            .runtime
+            .store(lsp_node)?
+            .namespaced(NodeNamespace::hosted_tenant(t0.as_str()));
+        if let Some(mut sample_ch) = tenant_store.get_all_channel_states().into_iter().next() {
+            let synthetic_ch_id = Hash256::from([0xF1; 32]);
+            sample_ch.id = synthetic_ch_id;
+            sample_ch.state =
+                ChannelState::NegotiatingFunding(NegotiatingFundingFlags::THEIR_INIT_SENT);
+            sample_ch.signing_context.v2_allocations.clear();
+            sample_ch.session.own.channel_id = synthetic_ch_id;
+            sample_ch.session.own_retired.clear();
+            sample_ch.session.outgoing = None;
+            sample_ch.session.incoming = None;
+            sample_ch.session.closing = None;
+            sample_ch.session.last_ack = None;
+            sample_ch.session.remote_number = 0;
+            let remote_pubkey = sample_ch.remote_pubkey;
+            tenant_store.insert_channel_actor_state(sample_ch);
+
+            let mut open_record =
+                ChannelOpenRecord::new(synthetic_ch_id, remote_pubkey, TENANT_FUNDING_AMOUNT);
+            open_record.fail("simulated half-crash before Closed(FUNDING_ABORTED)".to_string());
+            tenant_store.insert_channel_open_record(open_record);
+
+            tenant_store.put_tenant_channel_opening(TenantChannelOpening {
+                channel_id: synthetic_ch_id,
+                command: OpenChannelWithExternalFundingCommand {
+                    pubkey: remote_pubkey,
+                    funding_amount: TENANT_FUNDING_AMOUNT,
+                    public: false,
+                    shutdown_script: Script::default(),
+                    funding_lock_script: Script::default(),
+                    funding_lock_script_cell_deps: vec![],
+                    funding_udt_type_script: None,
+                    commitment_fee_rate: None,
+                    commitment_delay_epoch: None,
+                    funding_fee_rate: None,
+                    tlc_expiry_delta: None,
+                    tlc_min_value: None,
+                    tlc_fee_proportional_millionths: None,
+                    max_tlc_value_in_flight: None,
+                    max_tlc_number_in_flight: None,
+                    external_channel_signer: None,
+                },
+                result: None,
+                terminated: false,
+            });
+
+            // Restart t0: startup recovery must clean up both the non-closed actor state and the
+            // unterminated TenantChannelOpening so t0 can become idle and evict cleanly.
+            let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(t0.clone(), reply))?;
+            self.until(
+                "PR #1798 #10: tenant startup recovery cleans up failed half-crash opening",
+                |_| {
+                    let ch_gone = tenant_store
+                        .get_channel_actor_state(&synthetic_ch_id)
+                        .is_none();
+                    let opening_gone = tenant_store
+                        .get_tenant_channel_opening(&synthetic_ch_id)
+                        .is_none();
+                    Ok((ch_gone && opening_gone).then_some(()))
+                },
+            )?;
+            self.wait_tenant_idle(&t0)?;
+            let _ = self
+                .lsp_call(|reply| LspServiceMessage::EvictTenant(t0.clone(), reply))
+                .context("PR #1798 #10: tenant failed to ensure_idle/evict after failed-opening half-crash recovery")?;
+            // Leave t0 active again if callers expect tenants online.
+            let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(t0, reply))?;
+            self.coverage
+                .hit("hosted_tenant_failed_opening_half_crash_idle");
+        }
+
         Ok(())
     }
 
@@ -800,7 +971,9 @@ impl Driver {
             "RPC-01 VIOLATION: tenant notification deleted host NodeId::local() watchtower preimage"
         );
         ensure!(
-            store.get_watch_preimage(&NodeId::local(), &spoof_hash).is_none(),
+            store
+                .get_watch_preimage(&NodeId::local(), &spoof_hash)
+                .is_none(),
             "RPC-01 VIOLATION: tenant notification created spoofed preimage in host NodeId::local() namespace"
         );
         ensure!(
@@ -3018,6 +3191,9 @@ impl Driver {
             .add("malicious_sdk_withhold_handled", withhold_delta);
         self.coverage
             .add("musig2_nonce_audit_checked", nonce_audits_delta);
+        // Exercise PR #1798 #9 (runtime lease) & #10 (failed-opening half-crash cleanup) in Swarm.
+        self.probe_lsp_runtime_lease_and_failed_opening_recovery(&state.tenant_ids)?;
+
         self.runtime.note(format_args!(
             "lsp-random reconciled payments={payments} succeeded={succeeded} concurrent={concurrent_payments} cancelled={cancelled_invoices} expired_long_offline={expired_long_offline} crashes={crashes_injected} lsp_crashes={lsp_crashes_injected} sdk_faults={sdk_faults_injected} token_refreshes={token_refreshes} closing_sigs={closing_sigs_applied} duplicates={duplicates_injected} responses_dropped={responses_dropped} bad_sig_rejected={bad_sig_delta} replay_rejected={replay_delta} withhold_handled={withhold_delta} musig2_nonce_audits={nonce_audits_delta}"
         ));
@@ -4006,6 +4182,7 @@ impl Driver {
                 Ok((settled && all_payers_ok && signed && lsp_closed && tenant_closed).then_some(()))
             },
         )?;
+        drop(tenant_ctx);
         self.clear_sdk_policies();
         let wt_rejections_delta = self.runtime.wallets.borrow()[0]
             .sdk_watchtower_rejections_verified

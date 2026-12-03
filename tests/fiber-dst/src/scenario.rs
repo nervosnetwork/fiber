@@ -2,13 +2,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use fnn::fiber::payment::SendPaymentCommand;
 use fnn::fiber::{FiberActorCommand, Hash256};
 use fnn::simulation;
 use tokio::sync::oneshot;
 
-use crate::harness::{Harness, HarnessOptions, LspSetup, EPOCH, TICK};
+use crate::harness::{EPOCH, Harness, HarnessOptions, LspSetup, TICK};
 use crate::host::Trace;
 use crate::tower::TowerMode;
 
@@ -117,6 +117,8 @@ pub enum HardeningProbe {
     UnboundedCommitmentFeeRateBlocksShutdown,
     /// CH-04: Oversized peer `close_script` in `ShutdownV2` must not inflate initiator fee past local budget.
     OversizedPeerCloseScriptInflatesFee,
+    /// PR #1798 #7: Backup-restored `ChannelState::Stale` channel must not publish `Received` on hold recovery.
+    StaleChannelHoldRecovery,
 }
 
 /// The scenario whose execution the seed controls.

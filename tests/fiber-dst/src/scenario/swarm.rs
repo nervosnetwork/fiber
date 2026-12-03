@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use fnn::fiber::channel::ChannelActorStateStore;
 use fnn::fiber::config::DEFAULT_HOLD_TLC_TIMEOUT;
 use fnn::fiber::graph::NetworkGraphStateStore;
@@ -12,16 +12,16 @@ use fnn::fiber::{
 };
 use fnn::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
 use fnn::simulation;
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use secp256k1::SECP256K1;
 use tokio::sync::oneshot;
 
 use crate::host::NAMES;
 
 use super::{
-    faults::{schedule_fault_windows, FaultWindow},
-    funding::Edge,
     Driver, FUNDING_AMOUNT, PHASE_TICKS, TICK,
+    faults::{FaultWindow, schedule_fault_windows},
+    funding::Edge,
 };
 
 mod ledger;
@@ -212,7 +212,7 @@ impl Driver {
                 .context("payee offline while preparing workload")?
                 .store
                 .insert_invoice(invoice.clone(), (!is_manual_hold).then_some(preimage))?;
-            ledger.register(hash, order.to, order.amount)?;
+            ledger.register(hash, order.from, order.to, order.amount)?;
             payments.push(Payment {
                 order,
                 hash,
@@ -265,6 +265,9 @@ impl Driver {
         let mut faults_during_payment = false;
         let mut completed = vec![false; payments.len()];
         let mut tick = 0;
+        let mut quiet_ticks = 0usize;
+        let mut last_progress_sig = (0usize, 0usize, 0usize, 0usize, (0usize, usize::MAX, false));
+        const QUIET_FAST_FORWARD_TICKS: usize = 400;
         while tick < max_ticks {
             for window in faults.iter_mut() {
                 window.advance(tick, &mut self.runtime, &self.coverage)?;
@@ -465,7 +468,7 @@ impl Driver {
                 for node in 0..self.runtime.peers.len() {
                     self.wait_payment_actor(node)?;
                 }
-                ledger.observe(self)?;
+                ledger.observe_full(self)?;
                 self.runtime.note(format_args!(
                     "swarm {phase} drained peak_inflight={peak} faults_during_payment={faults_during_payment}"
                 ));
@@ -474,25 +477,72 @@ impl Driver {
                     fault_overlapped_payment: faults_during_payment,
                 });
             }
+            let completed_count = completed.iter().filter(|&&done| done).count();
+            let onchain_sig = if self.runtime.watchtowers.is_some() {
+                self.onchain_drain_state()
+            } else {
+                (0, 0, false)
+            };
+            let progress_sig = (
+                completed_count,
+                pending,
+                in_flight,
+                ledger.fulfillment_count(),
+                onchain_sig,
+            );
+            if tick >= last_fault && tick >= last_order && chaos_drained {
+                if progress_sig != last_progress_sig {
+                    last_progress_sig = progress_sig;
+                    quiet_ticks = 0;
+                } else {
+                    quiet_ticks += 1;
+                }
+            } else {
+                last_progress_sig = progress_sig;
+                quiet_ticks = 0;
+            }
+            let hold_action_pending = payments
+                .iter()
+                .any(|p| matches!(p.hold_state, HoldState::TriggeredAt(_)));
+            let non_hold_pending = payments
+                .iter()
+                .zip(&completed)
+                .any(|(p, &done)| !done && p.order.hold.is_none() && p.order.kind != Kind::Mpp);
             tick += 1;
-            if tick == max_ticks
+            let quiet_hold_ready = quiet_ticks >= QUIET_FAST_FORWARD_TICKS
+                && !hold_action_pending
+                && !non_hold_pending
+                && !onchain_sig.2;
+            let quiet_onchain_ready =
+                quiet_ticks >= QUIET_FAST_FORWARD_TICKS && !hold_action_pending && onchain_sig.2;
+            if (tick == max_ticks || quiet_hold_ready || quiet_onchain_ready)
                 && tick >= last_fault
                 && chaos_drained
                 && max_ticks < hard_max_ticks
             {
-                if let Some(target_ms) = self.next_pending_hold_expire_at(payments) {
-                    self.advance_clock_past(target_ms);
-                    max_ticks = (max_ticks + PHASE_TICKS).min(hard_max_ticks);
-                    self.runtime.note(format_args!(
-                        "swarm {phase} fast-forwarding virtual clock to {target_ms} for pending hold TLC timeout"
-                    ));
-                } else if let Some(target_ms) = self.next_expiring_hold_tlc_target(payments) {
-                    self.advance_clock_past(target_ms);
-                    self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
-                    max_ticks = (max_ticks + PHASE_TICKS).min(hard_max_ticks);
-                    self.runtime.note(format_args!(
-                        "swarm {phase} fast-forwarding virtual clock to {target_ms} for HoldAction::Expire"
-                    ));
+                if (tick == max_ticks || quiet_hold_ready)
+                    && self.next_pending_hold_expire_at(payments).is_some()
+                {
+                    if let Some(target_ms) = self.next_pending_hold_expire_at(payments) {
+                        self.advance_clock_past(target_ms);
+                        quiet_ticks = 0;
+                        max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
+                        self.runtime.note(format_args!(
+                            "swarm {phase} fast-forwarding virtual clock to {target_ms} for pending hold TLC timeout"
+                        ));
+                    }
+                } else if (tick == max_ticks || quiet_hold_ready)
+                    && self.next_expiring_hold_tlc_target(payments).is_some()
+                {
+                    if let Some(target_ms) = self.next_expiring_hold_tlc_target(payments) {
+                        self.advance_clock_past(target_ms);
+                        self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
+                        quiet_ticks = 0;
+                        max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
+                        self.runtime.note(format_args!(
+                            "swarm {phase} fast-forwarding virtual clock to {target_ms} for HoldAction::Expire"
+                        ));
+                    }
                 } else if self.runtime.watchtowers.is_some() {
                     if let Some(expiry) = ledger.next_onchain_expiry(self) {
                         // The fault schedule uses Turmoil elapsed time. Only the Unix clock
@@ -500,8 +550,9 @@ impl Driver {
                         last_onchain_state = self.onchain_drain_state();
                         nudged_final_delay = false;
                         self.advance_clock_past(expiry);
-                        max_ticks = (max_ticks + PHASE_TICKS).min(hard_max_ticks);
-                    } else {
+                        quiet_ticks = 0;
+                        max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
+                    } else if tick == max_ticks {
                         let current = self.onchain_drain_state();
                         if current.0 > last_onchain_state.0
                             || (current.2 && current.1 < last_onchain_state.1)
@@ -542,8 +593,11 @@ impl Driver {
                 (payment.hash, status, unfinished_attempts)
             })
             .collect();
-        bail!("swarm {phase} failed to drain after {} virtual ms\npayments (hash, status, attempts for non-final sessions): {states:?}\nchannels: {:#?}",
-            TICK.as_millis() * (max_ticks - last_order) as u128, ledger.channel_diagnostics(self))
+        bail!(
+            "swarm {phase} failed to drain after {} virtual ms\npayments (hash, status, attempts for non-final sessions): {states:?}\nchannels: {:#?}",
+            TICK.as_millis() * (max_ticks - last_order) as u128,
+            ledger.channel_diagnostics(self)
+        )
     }
 
     fn swarm_session(&self, payment: &Payment) -> Option<PaymentSession> {

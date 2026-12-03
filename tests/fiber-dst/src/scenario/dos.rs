@@ -1,4 +1,4 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use ckb_types::core::EpochNumberWithFraction;
 use fiber_json_types::{
     ListChannelsParams, ListLspTenantsResult, LspPaymentDelivery as JsonLspPaymentDelivery,
@@ -26,12 +26,12 @@ use secp256k1::SECP256K1;
 use serde_json::json;
 
 use crate::host::{FrameKindFilter, FrameMatcher, InjectedWireAction, NAMES};
-use crate::lsp::{RpcFloodKind, RpcFloodReport, RpcFloodSpec, WalletCommand, WALLET_HOSTS};
+use crate::lsp::{RpcFloodKind, RpcFloodReport, RpcFloodSpec, WALLET_HOSTS, WalletCommand};
 use crate::oracle::{ConsistencyOracle, Endpoint, LivenessOracle, ResourceLimits};
 
 use super::faults::Fault;
 use super::funding::OpeningFault;
-use super::{receive, Driver, FUNDING_AMOUNT};
+use super::{Driver, FUNDING_AMOUNT, receive};
 
 const TENANT_FUNDING_AMOUNT: u128 = 50_000 * 100_000_000;
 const P2P_OVERSIZED_FRAME_LEN: u32 =
@@ -1723,7 +1723,7 @@ impl Driver {
         use ckb_types::core::{ScriptHashType, TransactionBuilder};
         use ckb_types::packed::{Bytes, CellInput, CellOutput, OutPoint, Script};
         use ckb_types::prelude::*;
-        use fnn::ckb::contracts::{get_script_by_contract, Contract};
+        use fnn::ckb::contracts::{Contract, get_script_by_contract};
         use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
         use fnn::fiber::gossip::GossipMessageStore;
         use fnn::fiber::network::{
@@ -2018,7 +2018,9 @@ impl Driver {
         }
         let saved_cu = store.get_latest_channel_update(&honest_outpoint, true);
         ensure!(
-            saved_cu.as_ref().is_some_and(|cu| cu.timestamp == last_honest_ts),
+            saved_cu
+                .as_ref()
+                .is_some_and(|cu| cu.timestamp == last_honest_ts),
             "NET-01: honest peer's valid ChannelUpdate was dropped after attacker limiter flood (saved={saved_cu:?})"
         );
         self.coverage.hit("dos_gossip_net01_limiter_isolation");
@@ -2358,8 +2360,10 @@ impl Driver {
         {
             let recorded = disconnects.lock().unwrap();
             ensure!(
-                recorded.iter().any(|(pk, reason)| *pk == backlog_attacker_pk
-                    && matches!(reason, PeerDisconnectReason::Banned)),
+                recorded
+                    .iter()
+                    .any(|(pk, reason)| *pk == backlog_attacker_pk
+                        && matches!(reason, PeerDisconnectReason::Banned)),
                 "NET-03: NodeAnnouncement backlog flood (3000 pending messages) was not capped/banned: {recorded:?}"
             );
         }
@@ -2435,7 +2439,7 @@ impl Driver {
         use ckb_types::core::TransactionBuilder;
         use ckb_types::packed::{Bytes, CellOutput, OutPoint, Script};
         use ckb_types::prelude::*;
-        use fnn::ckb::contracts::{get_script_by_contract, Contract};
+        use fnn::ckb::contracts::{Contract, get_script_by_contract};
         use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
         use fnn::fiber::config::FiberConfig;
         use fnn::fiber::gossip::GossipMessageStore;
@@ -3062,15 +3066,16 @@ impl Driver {
         use ckb_types::core::{ScriptHashType, TransactionBuilder};
         use ckb_types::packed::{Bytes, CellInput, CellOutput, OutPoint, Script};
         use ckb_types::prelude::*;
-        use fnn::ckb::contracts::{get_script_by_contract, Contract};
+        use fnn::ckb::contracts::{Contract, get_script_by_contract};
         use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
         use fnn::fiber::gossip::GossipMessageStore;
         use fnn::fiber::network::{
             NetworkActorMessage, PeerDisconnectReason, PublicNetworkCommand,
         };
         use fnn::fiber::types::{
-            BroadcastMessage, BroadcastMessagesFilterResult, ChannelAnnouncement,
-            GetBroadcastMessagesResult,
+            BroadcastMessage, BroadcastMessagesFilter, BroadcastMessagesFilterResult,
+            ChannelAnnouncement, ChannelUpdate, ChannelUpdateChannelFlags,
+            ChannelUpdateMessageFlags, Cursor, GetBroadcastMessagesResult,
         };
         use fnn::fiber::{Pubkey, SchnorrSignature};
         use fnn::simulation::{
@@ -3227,29 +3232,28 @@ impl Driver {
         let ch_node1_key = Privkey::from([0x61; 32]);
         let ch_node2_key = Privkey::from([0x62; 32]);
 
-        let make_signed_ca =
-            |outpoint: OutPoint, ckb_kp: &secp256k1::Keypair, capacity: u128| {
-                let mut ca = ChannelAnnouncement {
-                    node1_signature: None,
-                    node2_signature: None,
-                    ckb_signature: None,
-                    features: 0,
-                    chain_hash,
-                    channel_outpoint: outpoint,
-                    node1_id: ch_node1_key.pubkey(),
-                    node2_id: ch_node2_key.pubkey(),
-                    ckb_key: ckb_kp.x_only_public_key().0,
-                    capacity,
-                    udt_type_script: None,
-                };
-                let msg = ca.message_to_sign();
-                ca.node1_signature = Some(ch_node1_key.sign(msg));
-                ca.node2_signature = Some(ch_node2_key.sign(msg));
-                ca.ckb_signature = Some(SchnorrSignature(
-                    SECP256K1.sign_schnorr_no_aux_rand(&msg, ckb_kp),
-                ));
-                ca
+        let make_signed_ca = |outpoint: OutPoint, ckb_kp: &secp256k1::Keypair, capacity: u128| {
+            let mut ca = ChannelAnnouncement {
+                node1_signature: None,
+                node2_signature: None,
+                ckb_signature: None,
+                features: 0,
+                chain_hash,
+                channel_outpoint: outpoint,
+                node1_id: ch_node1_key.pubkey(),
+                node2_id: ch_node2_key.pubkey(),
+                ckb_key: ckb_kp.x_only_public_key().0,
+                capacity,
+                udt_type_script: None,
             };
+            let msg = ca.message_to_sign();
+            ca.node1_signature = Some(ch_node1_key.sign(msg));
+            ca.node2_signature = Some(ch_node2_key.sign(msg));
+            ca.ckb_signature = Some(SchnorrSignature(
+                SECP256K1.sign_schnorr_no_aux_rand(&msg, ckb_kp),
+            ));
+            ca
+        };
 
         let commit_mock_tx = |tx: ckb_types::core::TransactionView| {
             let hash: Hash256 = tx.hash().into();
@@ -3454,6 +3458,20 @@ impl Driver {
             &ckb_kp_active_live,
             1_000 * 100_000_000,
         );
+        // Trailing ChannelUpdate for the verified spent channel (#12): active sync must advance
+        // its cursor past this update without stalling or banning the honest relaying peer.
+        let mut stale_active_cu = ChannelUpdate {
+            signature: None,
+            chain_hash,
+            channel_outpoint: stale_active_outpoint.clone(),
+            timestamp: self.clock_ms() + 1_000,
+            message_flags: ChannelUpdateMessageFlags::UPDATE_OF_NODE1,
+            channel_flags: ChannelUpdateChannelFlags::empty(),
+            tlc_expiry_delta: 60 * 60 * 1000,
+            tlc_minimum_value: 1_000,
+            tlc_fee_proportional_millionths: 1_000,
+        };
+        stale_active_cu.signature = Some(ch_node1_key.sign(stale_active_cu.message_to_sign()));
 
         handle
             .receive_message(
@@ -3463,6 +3481,7 @@ impl Driver {
                     messages: vec![
                         BroadcastMessage::ChannelAnnouncement(live_active_before_ca),
                         BroadcastMessage::ChannelAnnouncement(stale_active_ca),
+                        BroadcastMessage::ChannelUpdate(stale_active_cu.clone()),
                         BroadcastMessage::ChannelAnnouncement(live_active_ca),
                     ],
                 }),
@@ -3471,6 +3490,209 @@ impl Driver {
         for _ in 0..20 {
             handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
             tick_rt(&rt, Duration::from_millis(50));
+        }
+
+        // Also send a batch whose LAST message is a ChannelUpdate for the verified spent channel
+        // (#12) to verify the active-sync cursor advances past it and issues a follow-up request.
+        let followup_req_id = {
+            let sent = sent_messages.lock().unwrap();
+            sent.iter().rev().find_map(|(sid, msg)| {
+                if *sid == active_session {
+                    if let GossipMessage::GetBroadcastMessages(req) = msg {
+                        if req.id != active_req_id {
+                            return Some(req.id);
+                        }
+                    }
+                }
+                None
+            })
+        };
+        if let Some(req2_id) = followup_req_id {
+            let mut trailing_spent_cu = ChannelUpdate {
+                signature: None,
+                chain_hash,
+                channel_outpoint: stale_active_outpoint.clone(),
+                timestamp: self.clock_ms() + 2_000,
+                message_flags: ChannelUpdateMessageFlags::UPDATE_OF_NODE1,
+                channel_flags: ChannelUpdateChannelFlags::empty(),
+                tlc_expiry_delta: 60 * 60 * 1000,
+                tlc_minimum_value: 1_000,
+                tlc_fee_proportional_millionths: 1_000,
+            };
+            trailing_spent_cu.signature =
+                Some(ch_node1_key.sign(trailing_spent_cu.message_to_sign()));
+            let trailing_cursor =
+                BroadcastMessageWithTimestamp::ChannelUpdate(trailing_spent_cu.clone()).cursor();
+            handle
+                .receive_message(
+                    honest_active_pk,
+                    GossipMessage::GetBroadcastMessagesResult(GetBroadcastMessagesResult {
+                        id: req2_id,
+                        messages: vec![BroadcastMessage::ChannelUpdate(trailing_spent_cu)],
+                    }),
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+            for _ in 0..20 {
+                handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+                tick_rt(&rt, Duration::from_millis(50));
+            }
+            let advanced_past_cu = {
+                let sent = sent_messages.lock().unwrap();
+                sent.iter().any(|(sid, msg)| {
+                    *sid == active_session
+                        && matches!(
+                            msg,
+                            GossipMessage::GetBroadcastMessages(req)
+                                if req.id != active_req_id
+                                    && req.id != req2_id
+                                    && req.after_cursor >= trailing_cursor
+                        )
+                })
+            };
+            if !advanced_past_cu {
+                failures.push(
+                    "PR #1798 #12: active-sync cursor stalled on trailing ChannelUpdate for verified spent channel"
+                        .to_owned(),
+                );
+            } else {
+                self.coverage
+                    .hit("gossip_stale_spent_trailing_channel_update");
+            }
+        }
+
+        // =====================================================================
+        // Case 1c (#14): BroadcastMessagesFilter(Cursor::max()) unsubscribe stops
+        //          pushing new gossip AND allows peer to resubscribe cleanly.
+        // =====================================================================
+        let passive_session = TentacleSessionId::from(102);
+        let make_signed_na = |key_byte: u8, ts: u64| -> NodeAnnouncement {
+            let k = Privkey::from([key_byte; 32]);
+            NodeAnnouncement::new_signed(
+                AnnouncedNodeName::from_string(&format!("na-{key_byte}")).unwrap(),
+                FeatureVector::default(),
+                vec![],
+                &k,
+                chain_hash,
+                ts,
+                0,
+                UdtCfgInfos::default(),
+                "0.1.0".to_string(),
+            )
+        };
+        handle
+            .receive_message(
+                honest_passive_pk,
+                GossipMessage::BroadcastMessagesFilter(BroadcastMessagesFilter {
+                    chain_hash,
+                    after_cursor: Cursor::default(),
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..8 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(25));
+        }
+        let na1 = make_signed_na(0x91, self.clock_ms() + 10_000);
+        store.save_node_announcement(na1.clone());
+        for _ in 0..10 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+        let pushed_before_unsub = sent_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(sid, msg)| {
+                *sid == passive_session
+                    && matches!(msg, GossipMessage::BroadcastMessagesFilterResult(_))
+            })
+            .count();
+        if pushed_before_unsub == 0 {
+            failures.push(
+                "PR #1798 #14: subscribed peer did not receive initial gossip before unsubscribe"
+                    .to_owned(),
+            );
+        }
+        // Unsubscribe with Cursor::max() -> old filter actor must stop pushing new gossip.
+        handle
+            .receive_message(
+                honest_passive_pk,
+                GossipMessage::BroadcastMessagesFilter(BroadcastMessagesFilter {
+                    chain_hash,
+                    after_cursor: Cursor::max(),
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..10 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(25));
+        }
+        let count_at_unsub = sent_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(sid, msg)| {
+                *sid == passive_session
+                    && matches!(msg, GossipMessage::BroadcastMessagesFilterResult(_))
+            })
+            .count();
+        let na2 = make_signed_na(0x92, self.clock_ms() + 20_000);
+        store.save_node_announcement(na2);
+        for _ in 0..12 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+        let count_after_unsub = sent_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(sid, msg)| {
+                *sid == passive_session
+                    && matches!(msg, GossipMessage::BroadcastMessagesFilterResult(_))
+            })
+            .count();
+        if count_after_unsub > count_at_unsub {
+            failures.push(
+                "PR #1798 #14: unsubscribed peer (Cursor::max()) still received pushed gossip from old filter actor"
+                    .to_owned(),
+            );
+        }
+        // Resubscribe with Cursor::default() -> peer must receive new gossip again!
+        handle
+            .receive_message(
+                honest_passive_pk,
+                GossipMessage::BroadcastMessagesFilter(BroadcastMessagesFilter {
+                    chain_hash,
+                    after_cursor: Cursor::default(),
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..8 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(25));
+        }
+        let na3 = make_signed_na(0x93, self.clock_ms() + 30_000);
+        store.save_node_announcement(na3);
+        for _ in 0..12 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+        let count_after_resub = sent_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(sid, msg)| {
+                *sid == passive_session
+                    && matches!(msg, GossipMessage::BroadcastMessagesFilterResult(_))
+            })
+            .count();
+        if count_after_resub <= count_after_unsub {
+            failures.push(
+                "PR #1798 #14: peer failed to receive gossip after resubscribing following Cursor::max() unsubscribe"
+                    .to_owned(),
+            );
+        } else {
+            self.coverage.hit("gossip_filter_unsubscribe_resubscribe");
         }
 
         if store
@@ -3603,9 +3825,8 @@ impl Driver {
             .get_latest_channel_announcement(&forged_cap_outpoint)
             .is_some()
         {
-            failures.push(
-                "control: forged capacity-mismatched spent CA was saved to store".to_owned(),
-            );
+            failures
+                .push("control: forged capacity-mismatched spent CA was saved to store".to_owned());
         }
         {
             let recorded = disconnects.lock().unwrap();
@@ -3646,15 +3867,16 @@ impl Driver {
         use ckb_types::core::{ScriptHashType, TransactionBuilder};
         use ckb_types::packed::{Bytes, CellInput, CellOutput, OutPoint, Script};
         use ckb_types::prelude::*;
-        use fnn::ckb::contracts::{get_script_by_contract, Contract};
+        use fnn::ckb::contracts::{Contract, get_script_by_contract};
         use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
         use fnn::fiber::gossip::GossipMessageStore;
         use fnn::fiber::network::{
             NetworkActorMessage, PeerDisconnectReason, PublicNetworkCommand,
         };
         use fnn::fiber::types::{
-            BroadcastMessage, BroadcastMessagesFilterResult, ChannelAnnouncement,
-            GetBroadcastMessagesResult,
+            BroadcastMessage, BroadcastMessagesFilter, BroadcastMessagesFilterResult,
+            ChannelAnnouncement, ChannelUpdate, ChannelUpdateChannelFlags,
+            ChannelUpdateMessageFlags, Cursor, GetBroadcastMessagesResult,
         };
         use fnn::fiber::{Pubkey, SchnorrSignature};
         use fnn::simulation::{
@@ -3663,7 +3885,7 @@ impl Driver {
         };
         use fnn::store::open_store_with_migration;
         use ractor::{Actor, ActorProcessingErr, ActorRef};
-        use rand::{rngs::StdRng, Rng, SeedableRng};
+        use rand::{Rng, SeedableRng, rngs::StdRng};
         use std::sync::{Arc, Mutex, RwLock};
         use std::time::Duration;
 
@@ -3926,6 +4148,21 @@ impl Driver {
         let (live_active_op, live_active_ca) =
             build_funding_and_ca(&ckb_active_live, cap_active, cap_active - 200, false);
 
+        let mut stale_active_cu = ChannelUpdate {
+            signature: None,
+            chain_hash,
+            channel_outpoint: stale_active_op.clone(),
+            timestamp: self.clock_ms() + 1_000,
+            message_flags: ChannelUpdateMessageFlags::UPDATE_OF_NODE1,
+            channel_flags: ChannelUpdateChannelFlags::empty(),
+            tlc_expiry_delta: 60 * 60 * 1000,
+            tlc_minimum_value: 1_000,
+            tlc_fee_proportional_millionths: 1_000,
+        };
+        stale_active_cu.signature = Some(n1.sign(stale_active_cu.message_to_sign()));
+        let trailing_cu_cursor =
+            BroadcastMessageWithTimestamp::ChannelUpdate(stale_active_cu.clone()).cursor();
+
         handle
             .receive_message(
                 honest_passive_pk,
@@ -3942,6 +4179,7 @@ impl Driver {
                     messages: vec![
                         BroadcastMessage::ChannelAnnouncement(stale_active_ca),
                         BroadcastMessage::ChannelAnnouncement(live_active_ca),
+                        BroadcastMessage::ChannelUpdate(stale_active_cu),
                     ],
                 }),
             )
@@ -3970,6 +4208,150 @@ impl Driver {
                 .is_some(),
             "swarm stale gossip probe: trailing live CA in active-sync batch was not saved"
         );
+        {
+            let sent = sent_messages.lock().unwrap();
+            let advanced = sent.iter().any(|(sid, msg)| {
+                *sid == active_session
+                    && matches!(
+                        msg,
+                        GossipMessage::GetBroadcastMessages(req)
+                            if req.id != active_req_id && req.after_cursor >= trailing_cu_cursor
+                    )
+            });
+            ensure!(
+                advanced,
+                "swarm stale gossip probe (#12): active sync did not advance cursor past trailing ChannelUpdate for spent channel"
+            );
+        }
+        self.coverage
+            .hit("gossip_stale_spent_trailing_channel_update");
+
+        // Swarm #14: BroadcastMessagesFilter(Cursor::max()) unsubscribe + resubscribe probe.
+        let passive_session = TentacleSessionId::from(202);
+        let na_a = NodeAnnouncement::new_signed(
+            AnnouncedNodeName::from_string("swarm-na-a").unwrap(),
+            FeatureVector::default(),
+            vec![],
+            &n1,
+            chain_hash,
+            self.clock_ms() + 10_000,
+            0,
+            UdtCfgInfos::default(),
+            "0.1.0".to_string(),
+        );
+        handle
+            .receive_message(
+                honest_passive_pk,
+                GossipMessage::BroadcastMessagesFilter(BroadcastMessagesFilter {
+                    chain_hash,
+                    after_cursor: Cursor::default(),
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..8 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(25));
+        }
+        store.save_node_announcement(na_a);
+        for _ in 0..10 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+        handle
+            .receive_message(
+                honest_passive_pk,
+                GossipMessage::BroadcastMessagesFilter(BroadcastMessagesFilter {
+                    chain_hash,
+                    after_cursor: Cursor::max(),
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..10 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(25));
+        }
+        let pushed_at_unsub = sent_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(sid, msg)| {
+                *sid == passive_session
+                    && matches!(msg, GossipMessage::BroadcastMessagesFilterResult(_))
+            })
+            .count();
+        let na_b = NodeAnnouncement::new_signed(
+            AnnouncedNodeName::from_string("swarm-na-b").unwrap(),
+            FeatureVector::default(),
+            vec![],
+            &n2,
+            chain_hash,
+            self.clock_ms() + 20_000,
+            0,
+            UdtCfgInfos::default(),
+            "0.1.0".to_string(),
+        );
+        store.save_node_announcement(na_b);
+        for _ in 0..10 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+        let pushed_after_unsub = sent_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(sid, msg)| {
+                *sid == passive_session
+                    && matches!(msg, GossipMessage::BroadcastMessagesFilterResult(_))
+            })
+            .count();
+        ensure!(
+            pushed_after_unsub == pushed_at_unsub,
+            "swarm gossip probe (#14): unsubscribed peer still received gossip pushes"
+        );
+        handle
+            .receive_message(
+                honest_passive_pk,
+                GossipMessage::BroadcastMessagesFilter(BroadcastMessagesFilter {
+                    chain_hash,
+                    after_cursor: Cursor::default(),
+                }),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..8 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(25));
+        }
+        let na_c = NodeAnnouncement::new_signed(
+            AnnouncedNodeName::from_string("swarm-na-c").unwrap(),
+            FeatureVector::default(),
+            vec![],
+            &n1,
+            chain_hash,
+            self.clock_ms() + 30_000,
+            0,
+            UdtCfgInfos::default(),
+            "0.1.0".to_string(),
+        );
+        store.save_node_announcement(na_c);
+        for _ in 0..10 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+        let pushed_after_resub = sent_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(sid, msg)| {
+                *sid == passive_session
+                    && matches!(msg, GossipMessage::BroadcastMessagesFilterResult(_))
+            })
+            .count();
+        ensure!(
+            pushed_after_resub > pushed_after_unsub,
+            "swarm gossip probe (#14): resubscribed peer did not receive new gossip"
+        );
+        self.coverage.hit("gossip_filter_unsubscribe_resubscribe");
+
         {
             let recorded = disconnects.lock().unwrap();
             ensure!(

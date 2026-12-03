@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::time::Duration;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use fnn::fiber::channel::ChannelActorStateStore;
 use fnn::fiber::payment::SendPaymentCommand;
 use fnn::fiber::{FiberActorCommand, Hash256, HashAlgorithm, PaymentStatus, Privkey};
@@ -13,19 +13,19 @@ use fnn::simulation;
 
 use crate::sqlite_vfs::{BatchTarget, DiskFault};
 use rand::seq::{IndexedRandom, IteratorRandom, SliceRandom};
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use secp256k1::SECP256K1;
 
-use crate::host::{TcpFault, NAMES};
+use crate::host::{NAMES, TcpFault};
 
 use crate::scenario::faults::{
-    long_delay_rng, sample_long_delay, schedule_fault_windows, Chaos, Fault, FaultWindow,
+    Chaos, Fault, FaultWindow, long_delay_rng, sample_long_delay, schedule_fault_windows,
 };
-use crate::scenario::funding::{mutable_key, BatchFault, FundingOrder, OpeningFault};
+use crate::scenario::funding::{BatchFault, FundingOrder, OpeningFault, mutable_key};
 use crate::scenario::{RandomFaultPolicy, TICK};
 
 use super::{
-    Driver, Edge, HoldAction, HoldPlan, Kind, Ledger, Order, FUNDING_AMOUNT, MPP_AMOUNT,
+    Driver, Edge, FUNDING_AMOUNT, HoldAction, HoldPlan, Kind, Ledger, MPP_AMOUNT, Order,
     RELAY_FEE_PPM,
 };
 
@@ -217,8 +217,9 @@ impl Driver {
         } else {
             None
         };
-        // Exercise dynamic `UpdateChannel` fee mutation on one live core edge before constructing
-        // the workload `Ledger` so both channel announcements and ledger expectations stay in sync.
+        // Exercise dynamic `UpdateChannel` fee mutation + PR #1798 #15 fee-rate boundary check on
+        // one live core edge before constructing the workload `Ledger` so both channel
+        // announcements and ledger expectations stay in sync.
         if continuous {
             if let Some(chaos) = self.chaos.as_mut() {
                 chaos.release_cuts(&mut self.runtime);
@@ -229,6 +230,81 @@ impl Driver {
                     .runtime
                     .channel_online(edge.sender, edge.receiver, &edge.channel)
                 {
+                    // #15: Inject `tlc_fee_proportional_millionths > u64::MAX` together with
+                    // `enabled: Some(false)` — must reject WITHOUT mutating policy!
+                    let fee_before = edge.fee;
+                    let mut overflow_reply = self.runtime.request(edge.sender, |reply| {
+                        fnn::fiber::FiberActorCommand::ControlFiberChannel(
+                            fnn::fiber::channel::ChannelCommandWithId {
+                                channel_id: edge.channel,
+                                command: fnn::fiber::channel::ChannelCommand::Update(
+                                    fnn::fiber::channel::UpdateCommand {
+                                        enabled: Some(false),
+                                        tlc_expiry_delta: None,
+                                        tlc_minimum_value: None,
+                                        tlc_fee_proportional_millionths: Some(
+                                            u128::from(u64::MAX) + 1,
+                                        ),
+                                    },
+                                    reply,
+                                ),
+                            },
+                        )
+                    })?;
+                    let overflow_res = self.until("overflow update_channel reply", |_| {
+                        crate::scenario::receive(&mut overflow_reply)
+                    })?;
+                    ensure!(
+                        overflow_res.is_err(),
+                        "PR #1798 #15: UpdateChannel accepted tlc_fee_proportional_millionths > u64::MAX!"
+                    );
+                    let ch_after_overflow = self
+                        .runtime
+                        .channel(edge.sender, &edge.channel)
+                        .context("missing channel after rejected overflow update")?;
+                    ensure!(
+                        ch_after_overflow.local_tlc_info.enabled
+                            && ch_after_overflow
+                                .local_tlc_info
+                                .tlc_fee_proportional_millionths
+                                == fee_before,
+                        "PR #1798 #15: rejected overflow UpdateChannel mutated channel policy (enabled={}, fee={})",
+                        ch_after_overflow.local_tlc_info.enabled,
+                        ch_after_overflow
+                            .local_tlc_info
+                            .tlc_fee_proportional_millionths
+                    );
+
+                    // Verify subsequent valid `disable` propagates cleanly, then re-enable with
+                    // `new_fee` for the Swarm payment workload.
+                    let disable_reply = self.runtime.request(edge.sender, |reply| {
+                        fnn::fiber::FiberActorCommand::ControlFiberChannel(
+                            fnn::fiber::channel::ChannelCommandWithId {
+                                channel_id: edge.channel,
+                                command: fnn::fiber::channel::ChannelCommand::Update(
+                                    fnn::fiber::channel::UpdateCommand {
+                                        enabled: Some(false),
+                                        tlc_expiry_delta: None,
+                                        tlc_minimum_value: None,
+                                        tlc_fee_proportional_millionths: None,
+                                    },
+                                    reply,
+                                ),
+                            },
+                        )
+                    })?;
+                    self.reply("disable channel after rejected fee overflow", disable_reply)?;
+                    let ch_after_disable = self
+                        .runtime
+                        .channel(edge.sender, &edge.channel)
+                        .context("missing channel after disable update")?;
+                    ensure!(
+                        !ch_after_disable.local_tlc_info.enabled,
+                        "PR #1798 #15: subsequent disable UpdateChannel did not propagate!"
+                    );
+                    self.coverage
+                        .hit("chaos_update_channel_fee_overflow_rejected");
+
                     let new_fee = edge.fee + 50;
                     let reply = self.runtime.request(edge.sender, |reply| {
                         fnn::fiber::FiberActorCommand::ControlFiberChannel(
@@ -398,9 +474,8 @@ impl Driver {
             // existing seed streams.
             let mut meta_batch_rng = StdRng::seed_from_u64(seed ^ 0x6d65_7461_7761_7665);
             let meta_prefix_choice = (seed as usize) % 4;
-            let meta_excluded = |candidate: usize| {
-                candidate == node || batch_armed_node == Some(candidate)
-            };
+            let meta_excluded =
+                |candidate: usize| candidate == node || batch_armed_node == Some(candidate);
             let meta_arm = match meta_prefix_choice {
                 0 => {
                     let target = batch
@@ -540,11 +615,11 @@ impl Driver {
                     payment
                 });
                 // Disarm any leftover startup-chaos SQLite faults before the driver inserts
-            // wave invoices directly into node stores on the host thread.
-            for disk in &self.runtime.disks {
-                disk.clear();
-            }
-            let mut batch = self.prepare_payments(orders, &mut invoices, &mut ledger)?;
+                // wave invoices directly into node stores on the host thread.
+                for disk in &self.runtime.disks {
+                    disk.clear();
+                }
+                let mut batch = self.prepare_payments(orders, &mut invoices, &mut ledger)?;
                 let mut windows =
                     schedule_fault_windows(&mut faults, links, topology.nodes, fault_probability);
                 if Some(phase) == delay_phase {
@@ -557,11 +632,7 @@ impl Driver {
                         .map_or_else(
                             || {
                                 let &(a, b) = links.choose(rng).expect("funded topology");
-                                if rng.random() {
-                                    (a, b, 0)
-                                } else {
-                                    (b, a, 0)
-                                }
+                                if rng.random() { (a, b, 0) } else { (b, a, 0) }
                             },
                             |order| (order.from, order.to, order.tick),
                         );
@@ -718,6 +789,8 @@ impl Driver {
             self.run_seeded_cch_chaos_probe(seed)?;
             self.run_seeded_gossip_stale_spent_chaos_probe(seed)?;
             self.run_seeded_revoked_commitment_breach_probe(seed, &edges, &excluded)?;
+            self.run_random_stale_channel_hold_recovery_probe(&edges, seed)?;
+            self.run_random_pending_offer_eviction_probe(&edges, seed)?;
         }
         ensure!(reconciled == payments);
         if let Some(lsp_summary) = lsp_summary {
@@ -2296,8 +2369,8 @@ impl Driver {
         lsp_state: &crate::scenario::lsp::RandomLspState,
         node_count: usize,
     ) -> Result<()> {
-        use fnn::fiber::channel::ChannelActorStateStore;
         use fnn::fiber::ChannelState;
+        use fnn::fiber::channel::ChannelActorStateStore;
         use fnn::fiber_types::{HashAlgorithm, NodeId};
         use fnn::invoice::CkbInvoiceStatus;
         use fnn::lsp::LspServiceMessage;
@@ -2386,7 +2459,9 @@ impl Driver {
                 })?;
             let batch_json: serde_json::Value =
                 serde_json::from_str(&batch_resp).with_context(|| {
-                    format!("chaos RPC-01: batch watchtower notification accepted (body={batch_resp:?})")
+                    format!(
+                        "chaos RPC-01: batch watchtower notification accepted (body={batch_resp:?})"
+                    )
                 })?;
             ensure!(
                 batch_json.get("error").is_some(),
@@ -2590,10 +2665,10 @@ impl Driver {
         core: [usize; 4],
         rng: &mut StdRng,
     ) -> Result<()> {
-        use fnn::fiber::channel::{
-            ChannelCommand, ChannelCommandWithId, ShutdownCommand, DEFAULT_COMMITMENT_FEE_RATE,
-        };
         use fnn::fiber::ChannelState;
+        use fnn::fiber::channel::{
+            ChannelCommand, ChannelCommandWithId, DEFAULT_COMMITMENT_FEE_RATE, ShutdownCommand,
+        };
         use fnn::fiber_types::{InboundTlcStatus, ShuttingDownFlags, TlcStatus};
         use fnn::invoice::PreimageStore;
 
@@ -2831,11 +2906,11 @@ impl Driver {
         use ckb_types::core::{ScriptHashType, TransactionBuilder};
         use ckb_types::packed::{Bytes, CellInput, CellOutput, OutPoint, Script};
         use ckb_types::prelude::*;
-        use fnn::ckb::contracts::{get_script_by_contract, Contract};
+        use fnn::ckb::contracts::{Contract, get_script_by_contract};
         use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
         use fnn::fiber::gossip::GossipMessageStore;
         use fnn::fiber::network::{
-            get_chain_hash, NetworkActorMessage, PeerDisconnectReason, PublicNetworkCommand,
+            NetworkActorMessage, PeerDisconnectReason, PublicNetworkCommand, get_chain_hash,
         };
         use fnn::fiber::types::{
             BroadcastMessage, BroadcastMessagesFilter, BroadcastMessagesFilterResult,
@@ -3354,7 +3429,7 @@ impl Driver {
         use ckb_types::core::{EpochNumberWithFraction, TransactionBuilder};
         use ckb_types::packed::{Bytes, CellOutput, OutPoint, Script};
         use ckb_types::prelude::*;
-        use fnn::ckb::contracts::{get_script_by_contract, Contract};
+        use fnn::ckb::contracts::{Contract, get_script_by_contract};
         use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
         use fnn::fiber::channel::{
             DEFAULT_COMMITMENT_FEE_RATE, DEFAULT_FEE_RATE, MAX_TLC_NUMBER_IN_FLIGHT,
@@ -3364,8 +3439,8 @@ impl Driver {
         use fnn::fiber::gossip::GossipMessageStore;
         use fnn::fiber::graph::NetworkGraph;
         use fnn::fiber::network::{
-            get_chain_hash, NetworkActor, NetworkActorMessage, NetworkActorStartArguments,
-            NetworkServiceEvent, OpenChannelCommand, PeerConnectSource, PublicNetworkCommand,
+            NetworkActor, NetworkActorMessage, NetworkActorStartArguments, NetworkServiceEvent,
+            OpenChannelCommand, PeerConnectSource, PublicNetworkCommand, get_chain_hash,
         };
         use fnn::fiber::types::{
             BroadcastMessage, BroadcastMessagesFilterResult, ChannelAnnouncement, ChannelUpdate,
@@ -3725,7 +3800,8 @@ impl Driver {
                             let pending_reply = self
                                 .runtime
                                 .request(victim, FiberActorCommand::GetPendingAcceptChannels)?;
-                            let _ = self.reply("prune expired NET-07 flood offers", pending_reply)?;
+                            let _ =
+                                self.reply("prune expired NET-07 flood offers", pending_reply)?;
                         }
                     }
                 }
@@ -4137,8 +4213,8 @@ impl Driver {
         use ckb_types::packed::{CellOutput, Script};
         use ckb_types::prelude::{Builder, Entity, Pack};
         use fnn::fiber::channel::{
-            ChannelActorStateStore, ChannelCommand, ChannelCommandWithId, ShutdownCommand,
-            DEFAULT_FEE_RATE, MAX_TLC_NUMBER_IN_FLIGHT, MIN_COMMITMENT_DELAY_EPOCHS,
+            ChannelActorStateStore, ChannelCommand, ChannelCommandWithId, DEFAULT_FEE_RATE,
+            MAX_TLC_NUMBER_IN_FLIGHT, MIN_COMMITMENT_DELAY_EPOCHS, ShutdownCommand,
         };
         use fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
         use fnn::fiber::network::get_chain_hash;
