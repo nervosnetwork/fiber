@@ -1557,3 +1557,101 @@ async fn test_gossip_store_prune_channel_update() {
         vec![]
     );
 }
+
+#[tokio::test]
+async fn test_max_cursor_filter_stops_peer_filter_actor_and_allows_resubscribe() {
+    use crate::fiber::{
+        network::GossipMessageWithTarget,
+        types::{BroadcastMessagesFilter, GossipMessage},
+    };
+
+    let mut node_a = NetworkNode::new().await;
+    let mut node_b = NetworkNode::new().await;
+    node_b.connect_to(&mut node_a).await;
+
+    // Stop node_b's gossip actor so it does not race by sending its own
+    // BroadcastMessagesFilter while we drive subscribe/unsubscribe/resubscribe on node_a.
+    if let Some(b_gossip) = node_b.gossip_actor.as_ref() {
+        b_gossip.stop(Some("test control".to_string()));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let peer_b = node_b.pubkey;
+    let actor_name = format!(
+        "peer filter actor for peer {:?} supervised by {:?}",
+        &peer_b,
+        node_a.gossip_actor.as_ref().expect("gossip actor").get_id(),
+    );
+
+    // Subscribe peer_b with an initial cursor.
+    node_a.send_message_to_gossip_actor(GossipActorMessage::GossipMessageReceived(
+        GossipMessageWithTarget {
+            target: peer_b,
+            message: GossipMessage::BroadcastMessagesFilter(BroadcastMessagesFilter {
+                chain_hash: get_chain_hash(),
+                after_cursor: Cursor::default(),
+            }),
+        },
+    ));
+
+    let mut first_actor = None;
+    for _ in 0..40 {
+        if let Some(cell) = ractor::registry::where_is(actor_name.clone()) {
+            first_actor = Some(cell);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let first_actor = first_actor.expect("peer filter actor should be spawned on subscribe");
+
+    // Unsubscribe peer_b with Cursor::max() — must stop the actor and release its registered name.
+    node_a.send_message_to_gossip_actor(GossipActorMessage::GossipMessageReceived(
+        GossipMessageWithTarget {
+            target: peer_b,
+            message: GossipMessage::BroadcastMessagesFilter(BroadcastMessagesFilter {
+                chain_hash: get_chain_hash(),
+                after_cursor: Cursor::max(),
+            }),
+        },
+    ));
+
+    let mut stopped = false;
+    for _ in 0..40 {
+        if ractor::registry::where_is(actor_name.clone()).is_none() {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        stopped,
+        "peer filter actor must stop and release its registered name on Cursor::max() unsubscribe"
+    );
+
+    // Resubscribe peer_b — a fresh peer filter actor should spawn cleanly.
+    node_a.send_message_to_gossip_actor(GossipActorMessage::GossipMessageReceived(
+        GossipMessageWithTarget {
+            target: peer_b,
+            message: GossipMessage::BroadcastMessagesFilter(BroadcastMessagesFilter {
+                chain_hash: get_chain_hash(),
+                after_cursor: Cursor::default(),
+            }),
+        },
+    ));
+
+    let mut second_actor = None;
+    for _ in 0..40 {
+        if let Some(cell) = ractor::registry::where_is(actor_name.clone()) {
+            second_actor = Some(cell);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let second_actor =
+        second_actor.expect("peer filter actor should be spawned cleanly on resubscribe");
+    assert_ne!(
+        first_actor.get_id(),
+        second_actor.get_id(),
+        "resubscription must spawn a new peer filter actor instance"
+    );
+}

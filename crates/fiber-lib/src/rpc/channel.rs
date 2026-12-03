@@ -572,6 +572,7 @@ where
         &self,
         params: OpenChannelParams,
     ) -> Result<OpenChannelResult, ErrorObjectOwned> {
+        validate_tlc_fee_proportional_millionths(params.tlc_fee_proportional_millionths)?;
         let pubkey = Pubkey::try_from(params.pubkey).rpc_err()?;
         let message = |rpc_reply| {
             FiberActorMessage::new_command(FiberActorCommand::OpenChannel(
@@ -608,6 +609,7 @@ where
         &self,
         params: AcceptChannelParams,
     ) -> Result<AcceptChannelResult, ErrorObjectOwned> {
+        validate_tlc_fee_proportional_millionths(params.tlc_fee_proportional_millionths)?;
         let temp_channel_id = params.temporary_channel_id.into();
         let message = |rpc_reply| {
             FiberActorMessage::new_command(FiberActorCommand::AcceptChannel(
@@ -898,6 +900,7 @@ where
         &self,
         params: UpdateChannelParams,
     ) -> Result<(), ErrorObjectOwned> {
+        validate_tlc_fee_proportional_millionths(params.tlc_fee_proportional_millionths)?;
         let channel_id = params.channel_id.into();
         let message = |rpc_reply| -> FiberActorMessage {
             FiberActorMessage::new_command(FiberActorCommand::ControlFiberChannel(
@@ -1357,9 +1360,23 @@ fn validate_tenant_opening_params(
     Ok(())
 }
 
+fn validate_tlc_fee_proportional_millionths(fee: Option<u128>) -> Result<(), ErrorObjectOwned> {
+    if let Some(fee) = fee {
+        if fee > crate::fiber::channel::MAX_TLC_FEE_PROPORTIONAL_MILLIONTHS {
+            return Err(rpc_error(format!(
+                "tlc_fee_proportional_millionths {} exceeds maximum allowed value {}",
+                fee,
+                crate::fiber::channel::MAX_TLC_FEE_PROPORTIONAL_MILLIONTHS
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn external_funding_command(
     params: &OpenChannelWithExternalFundingParams,
 ) -> Result<OpenChannelWithExternalFundingCommand, ErrorObjectOwned> {
+    validate_tlc_fee_proportional_millionths(params.tlc_fee_proportional_millionths)?;
     let pubkey = Pubkey::try_from(params.pubkey).rpc_err()?;
     let funding_lock_script_cell_deps: Vec<packed::CellDep> = params
         .funding_lock_script_cell_deps

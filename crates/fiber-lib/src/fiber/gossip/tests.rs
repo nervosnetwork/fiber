@@ -478,3 +478,138 @@ async fn test_forged_spent_channel_announcement_still_penalized() {
         "attacker relaying a forged spent non-FundingLock announcement must still be penalized"
     );
 }
+
+#[tokio::test]
+async fn test_active_sync_advances_past_channel_update_for_verified_spent_channel() {
+    use crate::fiber::types::ChannelUpdateChannelFlags;
+    use crate::now_timestamp_as_millis_u64;
+
+    let dir = TempDir::new("test-spent-cu-active-sync");
+    let store = open_store(dir).expect("create store");
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let chain_actor = Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+        .await
+        .expect("start mock chain actor")
+        .0;
+    let chain_client = MockCkbChainClient::new(shared_state.clone());
+
+    let violations = Arc::new(Mutex::new(Vec::new()));
+    let gossip_actor = Actor::spawn(
+        None,
+        RecordingGossipActor {
+            violations: violations.clone(),
+        },
+        (),
+    )
+    .await
+    .expect("start recording gossip actor")
+    .0;
+
+    let extended_store = ExtendedGossipMessageStore::new(
+        Duration::from_secs(60),
+        true,
+        ChannelUpdateRateLimitConfig::default(),
+        store.clone(),
+        gossip_actor.clone(),
+        Arc::new(AtomicU64::new(0)),
+        chain_actor.clone(),
+        chain_client.clone(),
+        gossip_actor.get_cell(),
+    )
+    .await;
+
+    let stale_channel = ChannelTestContext::gen().await;
+    let channel_outpoint = stale_channel.channel_outpoint().clone();
+
+    submit_tx(chain_actor.clone(), stale_channel.funding_tx.clone()).await;
+    mark_outpoint_spent(&shared_state, channel_outpoint.clone());
+    assert!(
+        !chain_client
+            .is_live_cell(channel_outpoint.clone())
+            .await
+            .expect("is_live_cell"),
+        "stale channel funding cell should be spent"
+    );
+
+    let now = now_timestamp_as_millis_u64() + 1_000;
+    let cu1 = stale_channel.create_channel_update_of_node1(
+        ChannelUpdateChannelFlags::empty(),
+        144,
+        0,
+        0,
+        Some(now),
+    );
+    let cu2 = stale_channel.create_channel_update_of_node2(
+        ChannelUpdateChannelFlags::empty(),
+        144,
+        0,
+        0,
+        Some(now + 1),
+    );
+
+    let peer = gen_rand_fiber_public_key();
+
+    // Batch 1: CA(spent) followed by CU1(spent) in the same batch.
+    // Both should be treated as stale and cursor must advance past CU1.
+    let result1 = call!(
+        extended_store.actor,
+        ExtendedGossipMessageStoreMessage::SaveActiveSyncMessages,
+        peer,
+        vec![
+            BroadcastMessage::ChannelAnnouncement(stale_channel.channel_announcement.clone()),
+            BroadcastMessage::ChannelUpdate(cu1.clone()),
+        ]
+    )
+    .expect("extended store actor alive");
+
+    assert_eq!(
+        match result1 {
+            ActiveSyncSaveMessagesResult::Validated(cursor) => Some(cursor),
+            other => std::panic!(
+                "expected Validated for spent CA + CU batch, got {:?}",
+                other
+            ),
+        },
+        Some(cu1.cursor()),
+        "active sync must advance cursor past dependent ChannelUpdate of a verified spent channel"
+    );
+
+    // Batch 2: Another CU2(spent) for the same spent outpoint arrives in a subsequent batch.
+    // The cached spent-outpoint decision must discard it as stale and advance the cursor.
+    let result2 = call!(
+        extended_store.actor,
+        ExtendedGossipMessageStoreMessage::SaveActiveSyncMessages,
+        peer,
+        vec![BroadcastMessage::ChannelUpdate(cu2.clone())]
+    )
+    .expect("extended store actor alive");
+
+    assert_eq!(
+        match result2 {
+            ActiveSyncSaveMessagesResult::Validated(cursor) => Some(cursor),
+            other => std::panic!("expected Validated for follow-up spent CU, got {:?}", other),
+        },
+        Some(cu2.cursor()),
+        "active sync must advance cursor past follow-up ChannelUpdate of a verified spent channel"
+    );
+
+    assert_eq!(
+        store.get_latest_channel_announcement(&channel_outpoint),
+        None
+    );
+    assert_eq!(
+        store.get_latest_channel_update(&channel_outpoint, true),
+        None
+    );
+    assert_eq!(
+        store.get_latest_channel_update(&channel_outpoint, false),
+        None
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        violations.lock().unwrap().is_empty(),
+        "relaying ChannelUpdate for a verified spent channel must not penalize the peer: {:?}",
+        violations.lock().unwrap()
+    );
+}
