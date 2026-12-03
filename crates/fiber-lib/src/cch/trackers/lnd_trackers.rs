@@ -587,6 +587,33 @@ impl LndTrackerState {
     }
 
     pub(crate) async fn evict_stale_unpaid_invoice_tracker(&mut self, now_secs: u64) -> bool {
+        let client = self.invoices_client.clone();
+        self.evict_stale_unpaid_invoice_tracker_with_lookup(now_secs, |lookup_req| {
+            let mut client = client.clone();
+            async move {
+                timeout(
+                    SUBSCRIBE_ATTEMPT_TIMEOUT,
+                    client.lookup_invoice_v2(lookup_req),
+                )
+                .await
+                .map(|res| res.map(|resp| resp.into_inner()))
+                .map_err(|_| ())
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn evict_stale_unpaid_invoice_tracker_with_lookup<F, Fut>(
+        &mut self,
+        now_secs: u64,
+        mut lookup: F,
+    ) -> bool
+    where
+        F: FnMut(invoicesrpc::LookupInvoiceMsg) -> Fut,
+        Fut: std::future::Future<
+            Output = std::result::Result<std::result::Result<lnrpc::Invoice, tonic::Status>, ()>,
+        >,
+    {
         let mut candidates: Vec<(u64, Hash256, InvoiceTrackingState)> = self
             .invoice_trackers
             .iter()
@@ -612,12 +639,7 @@ impl LndTrackerState {
                     candidate_hash.as_ref().to_vec(),
                 )),
             };
-            match timeout(
-                SUBSCRIBE_ATTEMPT_TIMEOUT,
-                self.invoices_client.lookup_invoice_v2(lookup_req),
-            )
-            .await
-            {
+            match lookup(lookup_req).await {
                 Ok(Ok(invoice)) => match invoice.state() {
                     lnrpc::invoice::InvoiceState::Accepted
                     | lnrpc::invoice::InvoiceState::Settled => {
@@ -665,7 +687,7 @@ impl LndTrackerState {
                     );
                     break;
                 }
-                Err(_) => {
+                Err(()) => {
                     tracing::warn!(
                         "Timed out reconciling stale invoice {:x} with LND before eviction",
                         candidate_hash

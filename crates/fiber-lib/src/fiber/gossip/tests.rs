@@ -199,8 +199,7 @@ struct RecordingGossipActor {
     violations: Arc<Mutex<Vec<(Pubkey, GossipViolation)>>>,
 }
 
-#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[async_trait::async_trait]
 impl Actor for RecordingGossipActor {
     type Msg = GossipActorMessage;
     type State = ();

@@ -88,9 +88,8 @@ fn rebuild_namespace(store: &dyn MigrationStore, namespace_prefix: &[u8]) -> Res
             .deserialize(&value)
             .map_err(|error| format!("Failed to decode hosted payment delivery header: {error}"))?;
 
-        let mut index_key = Vec::with_capacity(
-            hash_index_prefix.len() + 32 + 33 + UPSTREAM_TLC_KEY_LEN,
-        );
+        let mut index_key =
+            Vec::with_capacity(hash_index_prefix.len() + 32 + 33 + UPSTREAM_TLC_KEY_LEN);
         index_key.extend_from_slice(&hash_index_prefix);
         index_key.extend_from_slice(header.payment_hash.as_ref());
         index_key.extend_from_slice(&header.next_node_id.serialize());

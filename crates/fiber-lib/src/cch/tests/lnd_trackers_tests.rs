@@ -5,14 +5,14 @@ use std::{
 
 use crate::cch::trackers::{
     CchTrackingEvent, InvoiceSource, InvoiceTrackingReservationResult, LndConnectionInfo,
-    LndInvoiceStream, LndInvoicesRpcClient, LndPaymentStream, LndRouterRpcClient, LndTrackerActor,
-    LndTrackerArgs, LndTrackerMessage, LndTrackerState, PaymentTrackingReservationResult,
-    MAX_TRACKED_INVOICES, MAX_TRACKED_PAYMENTS, UNPAID_TRACKER_RESERVATION_TTL_SECS,
+    LndTrackerActor, LndTrackerArgs, LndTrackerMessage, LndTrackerState,
+    PaymentTrackingReservationResult, MAX_TRACKED_INVOICES, MAX_TRACKED_PAYMENTS,
+    UNPAID_TRACKER_RESERVATION_TTL_SECS,
 };
 use crate::invoice::CkbInvoiceStatus;
 use crate::now_timestamp_as_millis_u64;
 use fiber_types::Hash256;
-use lnd_grpc_tonic_client::{invoicesrpc, lnrpc, routerrpc};
+use lnd_grpc_tonic_client::{invoicesrpc, lnrpc};
 use ractor::{
     concurrency::Duration as RactorDuration, port::OutputPortSubscriberTrait as _, Actor, ActorRef,
     OutputPort,
@@ -663,11 +663,7 @@ impl MockLndInvoicesClient {
             .unwrap()
             .insert(payment_hash, Err(status));
     }
-}
-
-#[async_trait::async_trait]
-impl LndInvoicesRpcClient for MockLndInvoicesClient {
-    async fn lookup_invoice_v2(
+    fn lookup(
         &self,
         request: invoicesrpc::LookupInvoiceMsg,
     ) -> std::result::Result<lnrpc::Invoice, tonic::Status> {
@@ -685,74 +681,25 @@ impl LndInvoicesRpcClient for MockLndInvoicesClient {
             .cloned()
             .unwrap_or_else(|| Err(tonic::Status::not_found("unable to locate invoice")))
     }
-
-    async fn add_hold_invoice(
-        &self,
-        _request: invoicesrpc::AddHoldInvoiceRequest,
-    ) -> std::result::Result<invoicesrpc::AddHoldInvoiceResp, tonic::Status> {
-        Err(tonic::Status::unimplemented("not used"))
-    }
-
-    async fn settle_invoice(
-        &self,
-        _request: invoicesrpc::SettleInvoiceMsg,
-    ) -> std::result::Result<invoicesrpc::SettleInvoiceResp, tonic::Status> {
-        Err(tonic::Status::unimplemented("not used"))
-    }
-
-    async fn cancel_invoice(
-        &self,
-        _request: invoicesrpc::CancelInvoiceMsg,
-    ) -> std::result::Result<invoicesrpc::CancelInvoiceResp, tonic::Status> {
-        Err(tonic::Status::unimplemented("not used"))
-    }
-
-    async fn subscribe_single_invoice(
-        &self,
-        _request: invoicesrpc::SubscribeSingleInvoiceRequest,
-    ) -> std::result::Result<LndInvoiceStream, tonic::Status> {
-        Err(tonic::Status::unavailable("mock stream unavailable"))
-    }
 }
 
-struct MockLndRouterClient;
-
-#[async_trait::async_trait]
-impl LndRouterRpcClient for MockLndRouterClient {
-    async fn send_payment_v2(
-        &self,
-        _request: routerrpc::SendPaymentRequest,
-    ) -> std::result::Result<LndPaymentStream, tonic::Status> {
-        Err(tonic::Status::unimplemented("not used"))
-    }
-
-    async fn track_payment_v2(
-        &self,
-        _request: routerrpc::TrackPaymentRequest,
-    ) -> std::result::Result<LndPaymentStream, tonic::Status> {
-        Err(tonic::Status::unimplemented("not used"))
-    }
+async fn evict_with_mock(
+    state: &mut LndTrackerState,
+    now_secs: u64,
+    client: &MockLndInvoicesClient,
+) -> bool {
+    state
+        .evict_stale_unpaid_invoice_tracker_with_lookup(now_secs, |req| {
+            let res = client.lookup(req);
+            async move { Ok(res) }
+        })
+        .await
 }
 
-fn create_test_args_with_invoices_client(
-    invoices_client: Arc<dyn LndInvoicesRpcClient>,
-) -> (LndTrackerArgs, Arc<OutputPort<CchTrackingEvent>>) {
-    let port = Arc::new(OutputPort::default());
-    let tracker = TaskTracker::new();
-    let token = CancellationToken::new();
-    let lnd_connection =
-        LndConnectionInfo::new("https://localhost:10009".parse().unwrap(), None, None)
-            .with_clients(invoices_client, Arc::new(MockLndRouterClient));
-
-    (
-        LndTrackerArgs {
-            port: port.clone(),
-            lnd_connection,
-            token,
-            tracker,
-        },
-        port,
-    )
+fn create_test_args_with_port() -> (LndTrackerArgs, Arc<OutputPort<CchTrackingEvent>>) {
+    let args = create_test_args();
+    let port = args.port.clone();
+    (args, port)
 }
 
 struct EventCollector;
@@ -784,8 +731,8 @@ impl Actor for EventCollector {
 
 #[tokio::test]
 async fn test_restored_accepted_invoice_is_protected_from_stale_unpaid_eviction() {
-    let client = Arc::new(MockLndInvoicesClient::default());
-    let (args, _port) = create_test_args_with_invoices_client(client.clone());
+    let client = MockLndInvoicesClient::default();
+    let (args, _port) = create_test_args_with_port();
     let mut state = LndTrackerState::new_for_test(args).await;
 
     // Fill capacity with MAX_TRACKED_INVOICES restored accepted invoices.
@@ -800,7 +747,7 @@ async fn test_restored_accepted_invoice_is_protected_from_stale_unpaid_eviction(
 
     // Even after the unpaid reservation TTL elapses under full capacity,
     // none of the restored accepted invoices may be evicted.
-    assert!(!state.evict_stale_unpaid_invoice_tracker(after_ttl).await);
+    assert!(!evict_with_mock(&mut state, after_ttl, &client).await);
     for value in 0..MAX_TRACKED_INVOICES {
         let hash = test_payment_hash(value as u8);
         assert!(state.has_invoice_tracker(&hash));
@@ -809,8 +756,8 @@ async fn test_restored_accepted_invoice_is_protected_from_stale_unpaid_eviction(
 
     // Now test a table with (MAX_TRACKED_INVOICES - 1) accepted + 1 unpaid restored invoice
     // that LND confirms is canceled: only the canceled unpaid invoice is evicted once TTL elapses.
-    let mixed_client = Arc::new(MockLndInvoicesClient::default());
-    let (mixed_args, _mixed_port) = create_test_args_with_invoices_client(mixed_client.clone());
+    let mixed_client = MockLndInvoicesClient::default();
+    let (mixed_args, _mixed_port) = create_test_args_with_port();
     let mut mixed_state = LndTrackerState::new_for_test(mixed_args).await;
     let unpaid_hash = test_payment_hash(0);
     mixed_client.set_invoice_state(unpaid_hash, lnrpc::invoice::InvoiceState::Canceled);
@@ -820,18 +767,10 @@ async fn test_restored_accepted_invoice_is_protected_from_stale_unpaid_eviction(
     }
 
     let before_ttl = now_secs + UNPAID_TRACKER_RESERVATION_TTL_SECS - 1;
-    assert!(
-        !mixed_state
-            .evict_stale_unpaid_invoice_tracker(before_ttl)
-            .await
-    );
+    assert!(!evict_with_mock(&mut mixed_state, before_ttl, &mixed_client).await);
     assert!(mixed_state.has_invoice_tracker(&unpaid_hash));
 
-    assert!(
-        mixed_state
-            .evict_stale_unpaid_invoice_tracker(after_ttl)
-            .await
-    );
+    assert!(evict_with_mock(&mut mixed_state, after_ttl, &mixed_client).await);
     assert!(!mixed_state.has_invoice_tracker(&unpaid_hash));
     for value in 1..MAX_TRACKED_INVOICES {
         let hash = test_payment_hash(value as u8);
@@ -839,17 +778,13 @@ async fn test_restored_accepted_invoice_is_protected_from_stale_unpaid_eviction(
         assert!(mixed_state.is_invoice_accepted(&hash));
     }
     // No further eviction is possible once only accepted invoices remain.
-    assert!(
-        !mixed_state
-            .evict_stale_unpaid_invoice_tracker(after_ttl + 60)
-            .await
-    );
+    assert!(!evict_with_mock(&mut mixed_state, after_ttl + 60, &mixed_client).await);
 }
 
 #[tokio::test]
 async fn test_evict_stale_unpaid_invoice_reconciles_with_lnd_before_eviction() {
-    let client = Arc::new(MockLndInvoicesClient::default());
-    let (args, port) = create_test_args_with_invoices_client(client.clone());
+    let client = MockLndInvoicesClient::default();
+    let (args, port) = create_test_args_with_port();
     let events = Arc::new(Mutex::new(Vec::new()));
     let (collector, _collector_handle) = Actor::spawn(None, EventCollector, events.clone())
         .await
@@ -879,7 +814,7 @@ async fn test_evict_stale_unpaid_invoice_reconciles_with_lnd_before_eviction() {
     state.restore_invoice_tracking(open_hash, false);
     state.restore_invoice_tracking(accepted_hash, false);
     state.restore_invoice_tracking(settled_hash, false);
-    assert!(!state.evict_stale_unpaid_invoice_tracker(after_ttl).await);
+    assert!(!evict_with_mock(&mut state, after_ttl, &client).await);
     assert!(state.has_invoice_tracker(&open_hash));
     assert!(!state.is_invoice_accepted(&open_hash));
     assert!(state.has_invoice_tracker(&accepted_hash));
@@ -889,11 +824,11 @@ async fn test_evict_stale_unpaid_invoice_reconciles_with_lnd_before_eviction() {
 
     // 2. Transient LND RPC error must fail closed (do NOT evict).
     state.restore_invoice_tracking(rpc_err_hash, false);
-    assert!(!state.evict_stale_unpaid_invoice_tracker(after_ttl).await);
+    assert!(!evict_with_mock(&mut state, after_ttl, &client).await);
     assert!(state.has_invoice_tracker(&rpc_err_hash));
 
     // 3. LND-confirmed Canceled invoice IS evicted and emits Cancelled (not synthetic Expired).
-    let (canceled_args, canceled_port) = create_test_args_with_invoices_client(client.clone());
+    let (canceled_args, canceled_port) = create_test_args_with_port();
     let canceled_events = Arc::new(Mutex::new(Vec::new()));
     let (canceled_collector, _handle2) =
         Actor::spawn(None, EventCollector, canceled_events.clone())
@@ -902,11 +837,7 @@ async fn test_evict_stale_unpaid_invoice_reconciles_with_lnd_before_eviction() {
     canceled_collector.subscribe_to_port(&canceled_port);
     let mut canceled_state = LndTrackerState::new_for_test(canceled_args).await;
     canceled_state.restore_invoice_tracking(canceled_hash, false);
-    assert!(
-        canceled_state
-            .evict_stale_unpaid_invoice_tracker(after_ttl)
-            .await
-    );
+    assert!(evict_with_mock(&mut canceled_state, after_ttl, &client).await);
     assert!(!canceled_state.has_invoice_tracker(&canceled_hash));
     tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
     {
@@ -924,7 +855,7 @@ async fn test_evict_stale_unpaid_invoice_reconciles_with_lnd_before_eviction() {
     }
 
     // 4. Unissued reservation (LND NotFound) IS reclaimed without emitting synthetic Expired.
-    let (unissued_args, unissued_port) = create_test_args_with_invoices_client(client.clone());
+    let (unissued_args, unissued_port) = create_test_args_with_port();
     let unissued_events = Arc::new(Mutex::new(Vec::new()));
     let (unissued_collector, _handle3) =
         Actor::spawn(None, EventCollector, unissued_events.clone())
@@ -933,11 +864,7 @@ async fn test_evict_stale_unpaid_invoice_reconciles_with_lnd_before_eviction() {
     unissued_collector.subscribe_to_port(&unissued_port);
     let mut unissued_state = LndTrackerState::new_for_test(unissued_args).await;
     unissued_state.restore_invoice_tracking(unissued_hash, false);
-    assert!(
-        unissued_state
-            .evict_stale_unpaid_invoice_tracker(after_ttl)
-            .await
-    );
+    assert!(evict_with_mock(&mut unissued_state, after_ttl, &client).await);
     assert!(!unissued_state.has_invoice_tracker(&unissued_hash));
     tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
     assert!(
