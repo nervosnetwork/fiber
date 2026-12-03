@@ -189,11 +189,68 @@ struct SimLndState {
     sent_payments: Vec<(Hash256, i32, i64)>,
     add_hold_invoice_gate: Option<Arc<tokio::sync::Notify>>,
     add_hold_invoice_entered: Option<Arc<tokio::sync::Notify>>,
+    /// Deterministic virtual tick counter for delayed/reordered LND stream delivery.
+    current_tick: u64,
+    /// When true, ready events flushed on the same tick are delivered in reverse order
+    /// (simulating out-of-order async gRPC stream notifications).
+    reorder_events: bool,
+    /// Per-payment-hash deterministic delay (in ticks) for `subscribe_single_invoice` events.
+    invoice_delay_ticks: BTreeMap<Hash256, u64>,
+    /// Per-payment-hash deterministic delay (in ticks) for `track_payment_v2` events.
+    payment_delay_ticks: BTreeMap<Hash256, u64>,
+    /// Queued `(deliver_at_tick, payment_hash, invoice_proto)` notifications.
+    queued_invoice_events: Vec<(u64, Hash256, lnd_lnrpc::Invoice)>,
+    /// Queued `(deliver_at_tick, payment_hash, payment_proto)` notifications.
+    queued_payment_events: Vec<(u64, Hash256, lnd_lnrpc::Payment)>,
+    /// Latest simulated LND payment state per hash for late `track_payment_v2` subscribers.
+    last_payment_updates: BTreeMap<Hash256, lnd_lnrpc::Payment>,
 }
 
 impl SimLndState {
     fn broadcast_invoice_update(&mut self, payment_hash: Hash256, proto: lnd_lnrpc::Invoice) {
+        let delay = self
+            .invoice_delay_ticks
+            .get(&payment_hash)
+            .copied()
+            .unwrap_or(0);
+        if delay > 0 {
+            self.queued_invoice_events.push((
+                self.current_tick.saturating_add(delay),
+                payment_hash,
+                proto,
+            ));
+            return;
+        }
+        self.deliver_invoice_now(payment_hash, proto);
+    }
+
+    fn deliver_invoice_now(&mut self, payment_hash: Hash256, proto: lnd_lnrpc::Invoice) {
         if let Some(subs) = self.invoice_subscribers.get_mut(&payment_hash) {
+            subs.retain(|tx| tx.unbounded_send(Ok(proto.clone())).is_ok());
+        }
+    }
+
+    fn broadcast_payment_update(&mut self, payment_hash: Hash256, proto: lnd_lnrpc::Payment) {
+        self.last_payment_updates
+            .insert(payment_hash, proto.clone());
+        let delay = self
+            .payment_delay_ticks
+            .get(&payment_hash)
+            .copied()
+            .unwrap_or(0);
+        if delay > 0 {
+            self.queued_payment_events.push((
+                self.current_tick.saturating_add(delay),
+                payment_hash,
+                proto,
+            ));
+            return;
+        }
+        self.deliver_payment_now(payment_hash, proto);
+    }
+
+    fn deliver_payment_now(&mut self, payment_hash: Hash256, proto: lnd_lnrpc::Payment) {
+        if let Some(subs) = self.payment_subscribers.get_mut(&payment_hash) {
             subs.retain(|tx| tx.unbounded_send(Ok(proto.clone())).is_ok());
         }
     }
@@ -300,6 +357,106 @@ impl SimLndBackend {
             .invoice_subscribers
             .get(payment_hash)
             .is_some_and(|subs| subs.iter().any(|tx| !tx.is_closed()))
+    }
+
+    /// Configure a deterministic delay (in ticks) for `subscribe_single_invoice` stream events
+    /// belonging to `payment_hash`.
+    fn set_invoice_delay(&self, payment_hash: Hash256, delay_ticks: u64) {
+        let mut state = self.state.lock().unwrap();
+        if delay_ticks == 0 {
+            state.invoice_delay_ticks.remove(&payment_hash);
+        } else {
+            state.invoice_delay_ticks.insert(payment_hash, delay_ticks);
+        }
+    }
+
+    /// Configure a deterministic delay (in ticks) for `track_payment_v2` stream events
+    /// belonging to `payment_hash`.
+    fn set_payment_delay(&self, payment_hash: Hash256, delay_ticks: u64) {
+        let mut state = self.state.lock().unwrap();
+        if delay_ticks == 0 {
+            state.payment_delay_ticks.remove(&payment_hash);
+        } else {
+            state.payment_delay_ticks.insert(payment_hash, delay_ticks);
+        }
+    }
+
+    /// Toggle deterministic out-of-order delivery for ready queued stream events.
+    fn set_reorder_events(&self, reorder: bool) {
+        self.state.lock().unwrap().reorder_events = reorder;
+    }
+
+    /// Emit a simulated `track_payment_v2` status update (subject to configured delay/reordering).
+    fn emit_payment_update(
+        &self,
+        payment_hash: Hash256,
+        status: lnd_lnrpc::payment::PaymentStatus,
+        preimage: Option<Hash256>,
+    ) {
+        let proto = lnd_lnrpc::Payment {
+            payment_hash: hex::encode(payment_hash.as_ref()),
+            payment_preimage: preimage
+                .map(|p| hex::encode(p.as_ref()))
+                .unwrap_or_default(),
+            status: status as i32,
+            ..Default::default()
+        };
+        self.state
+            .lock()
+            .unwrap()
+            .broadcast_payment_update(payment_hash, proto);
+    }
+
+    /// Advance the deterministic LND stream queue by one tick and flush all ready invoice/payment
+    /// notifications (reversing ready batches when `reorder_events` is enabled).
+    fn tick_events(&self) -> usize {
+        let mut state = self.state.lock().unwrap();
+        state.current_tick = state.current_tick.saturating_add(1);
+        let now = state.current_tick;
+        let reorder = state.reorder_events;
+
+        let mut ready_invoices = Vec::new();
+        let mut remaining_invoices = Vec::new();
+        for ev in state.queued_invoice_events.drain(..) {
+            if ev.0 <= now {
+                ready_invoices.push(ev);
+            } else {
+                remaining_invoices.push(ev);
+            }
+        }
+        state.queued_invoice_events = remaining_invoices;
+        if reorder {
+            ready_invoices.reverse();
+        }
+        let mut delivered = ready_invoices.len();
+        for (_, hash, proto) in ready_invoices {
+            state.deliver_invoice_now(hash, proto);
+        }
+
+        let mut ready_payments = Vec::new();
+        let mut remaining_payments = Vec::new();
+        for ev in state.queued_payment_events.drain(..) {
+            if ev.0 <= now {
+                ready_payments.push(ev);
+            } else {
+                remaining_payments.push(ev);
+            }
+        }
+        state.queued_payment_events = remaining_payments;
+        if reorder {
+            ready_payments.reverse();
+        }
+        delivered += ready_payments.len();
+        for (_, hash, proto) in ready_payments {
+            state.deliver_payment_now(hash, proto);
+        }
+        delivered
+    }
+
+    /// Number of stream notifications currently held in the deterministic delay/reorder queue.
+    fn pending_event_count(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        state.queued_invoice_events.len() + state.queued_payment_events.len()
     }
 }
 
@@ -434,7 +591,20 @@ impl LndInvoicesRpcClient for SimLndBackend {
         let mut state = self.state.lock().unwrap();
         state.tracked_invoices.insert(payment_hash);
         if let Some(inv) = state.invoices.get(&payment_hash) {
-            let _ = tx.unbounded_send(Ok(inv.to_proto()));
+            let proto = inv.to_proto();
+            let delay = state
+                .invoice_delay_ticks
+                .get(&payment_hash)
+                .copied()
+                .unwrap_or(0);
+            if delay > 0 {
+                let deliver_at = state.current_tick.saturating_add(delay);
+                state
+                    .queued_invoice_events
+                    .push((deliver_at, payment_hash, proto));
+            } else {
+                let _ = tx.unbounded_send(Ok(proto));
+            }
         }
         state
             .invoice_subscribers
@@ -482,6 +652,21 @@ impl LndRouterRpcClient for SimLndBackend {
         let (tx, rx) = futures_mpsc::unbounded();
         let mut state = self.state.lock().unwrap();
         state.tracked_payments.insert(payment_hash);
+        if let Some(pay) = state.last_payment_updates.get(&payment_hash).cloned() {
+            let delay = state
+                .payment_delay_ticks
+                .get(&payment_hash)
+                .copied()
+                .unwrap_or(0);
+            if delay > 0 {
+                let deliver_at = state.current_tick.saturating_add(delay);
+                state
+                    .queued_payment_events
+                    .push((deliver_at, payment_hash, pay));
+            } else {
+                let _ = tx.unbounded_send(Ok(pay));
+            }
+        }
         state
             .payment_subscribers
             .entry(payment_hash)
@@ -2067,7 +2252,7 @@ impl Driver {
             fnn::ckb::contracts::Contract::SimpleUDT,
             &[31u8; 32],
         );
-        let wrapped_btc_json: ckb_jsonrpc_types::Script = udt_script.into();
+        let wrapped_btc_json: ckb_jsonrpc_types::Script = udt_script.clone().into();
         let sim_lnd = Arc::new(SimLndBackend::new(Currency::Fibd));
         // Configure order_expiry_delta_seconds near ckb_final_tlc_expiry_delta_seconds so an
         // incoming Fiber hold invoice accepted near order expiry leaves remaining in 2..=1198s
@@ -2221,7 +2406,7 @@ impl Driver {
             fnn::ckb::contracts::Contract::SimpleUDT,
             &[31u8; 32],
         );
-        let wrapped_btc_json: ckb_jsonrpc_types::Script = udt_script.into();
+        let wrapped_btc_json: ckb_jsonrpc_types::Script = udt_script.clone().into();
         let sim_lnd = Arc::new(SimLndBackend::new(Currency::Fibd));
         let cch_config = CchConfig {
             wrapped_btc_type_script: Some(serde_json::to_string(&wrapped_btc_json)?),
@@ -2704,7 +2889,7 @@ impl Driver {
             fnn::ckb::contracts::Contract::SimpleUDT,
             &[31u8; 32],
         );
-        let wrapped_btc_json: ckb_jsonrpc_types::Script = udt_script.into();
+        let wrapped_btc_json: ckb_jsonrpc_types::Script = udt_script.clone().into();
         let sim_lnd = Arc::new(SimLndBackend::new(Currency::Fibd));
         let cch_config = CchConfig {
             wrapped_btc_type_script: Some(serde_json::to_string(&wrapped_btc_json)?),
@@ -2957,6 +3142,183 @@ impl Driver {
             },
         )?;
         ensure!(admitted.status == CchOrderStatus::Pending);
+
+        // Pillar 2 (External Async Delay & Out-of-Order LND Stream Queue):
+        // Hold a ReceiveBTC `Accepted` notification in SimLndBackend's deterministic delay queue
+        // while an opposite-direction `SendBTC` call and out-of-order `track_payment_v2` stream
+        // updates (`Succeeded` reordered before `InFlight`) execute concurrently.
+        cch_actor.send_message(CchMessage::TrackingEvent(
+            CchTrackingEvent::InvoiceChanged {
+                payment_hash: valid_hash,
+                source: InvoiceSource::Fiber,
+                status: CkbInvoiceStatus::Cancelled,
+                failure_reason: None,
+            },
+        ))?;
+        self.until(
+            "chaos CCH-delay: release slot for concurrent opposite-direction SendBTC",
+            |_| {
+                tick_rt(&rt, Duration::from_millis(10));
+                let order = cch_store
+                    .get_cch_order(&valid_hash)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                Ok((order.status == CchOrderStatus::Failed).then_some(()))
+            },
+        )?;
+
+        let peer_idx = (1..self.runtime.peers.len())
+            .find(|&b| self.runtime.link(0, b))
+            .unwrap_or(1);
+        let _udt_ch = self.open_udt_channel(0, peer_idx, 100_000, 0, udt_script.clone())?;
+        self.step()?;
+
+        let mut recv_preimage_bytes = [0u8; 32];
+        let mut recv_secret_bytes = [0u8; 32];
+        rng.fill(&mut recv_preimage_bytes);
+        rng.fill(&mut recv_secret_bytes);
+        let recv_preimage = Hash256::from(recv_preimage_bytes);
+        let recv_hash: Hash256 = HashAlgorithm::Sha256.hash(recv_preimage).into();
+        let recv_payee_key = Privkey::from([(peer_idx + 1) as u8; 32]);
+        let recv_fiber_invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(10_000))
+            .udt_type_script(udt_script.clone())
+            .payment_hash(recv_hash)
+            .hash_algorithm(HashAlgorithm::Sha256)
+            .payment_secret(Hash256::from(recv_secret_bytes))
+            .expiry_time(Duration::from_secs(72 * 3600))
+            .final_expiry_delta(6 * 3600 * 1000)
+            .payee_pub_key(recv_payee_key.pubkey().into())
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &recv_payee_key.0))?;
+        let (rtx, mut rrx) = tokio::sync::oneshot::channel();
+        cch_actor.send_message(CchMessage::ReceiveBTC(
+            ReceiveBTC {
+                fiber_pay_req: recv_fiber_invoice.to_string(),
+            },
+            rtx.into(),
+        ))?;
+        let recv_order = self.until("chaos CCH-delay: ReceiveBTC created", |_| {
+            tick_rt(&rt, Duration::from_millis(10));
+            match rrx.try_recv() {
+                Ok(res) => Ok(Some(res.map_err(|e| anyhow::anyhow!("ReceiveBTC: {e}"))?)),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                Err(e) => Err(anyhow::anyhow!("ReceiveBTC closed: {e}")),
+            }
+        })?;
+        ensure!(recv_order.status == CchOrderStatus::Pending);
+        self.until(
+            "chaos CCH-delay: ReceiveBTC invoice subscriber active",
+            |_| {
+                tick_rt(&rt, Duration::from_millis(10));
+                Ok(sim_lnd
+                    .has_active_invoice_subscriber(&recv_hash)
+                    .then_some(()))
+            },
+        )?;
+
+        let delay_ticks: u64 = rng.random_range(3..=6);
+        sim_lnd.set_reorder_events(true);
+        sim_lnd.set_invoice_delay(recv_hash, delay_ticks);
+        sim_lnd.accept_invoice(recv_hash);
+        ensure!(
+            sim_lnd.pending_event_count() >= 1,
+            "SimLndBackend delay queue must hold Accepted notification for {delay_ticks} ticks"
+        );
+        for _ in 0..3 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+        ensure!(
+            cch_store
+                .get_cch_order(&recv_hash)
+                .map_err(|e| anyhow::anyhow!(e))?
+                .status
+                == CchOrderStatus::Pending,
+            "ReceiveBTC order advanced before delayed Accepted notification was flushed"
+        );
+
+        // While ReceiveBTC `Accepted` is held in the delay queue, run a concurrent opposite-
+        // direction `SendBTC` call with delayed/reordered `track_payment_v2` stream events.
+        let mut opp_preimage_bytes = [0u8; 32];
+        rng.fill(&mut opp_preimage_bytes);
+        let opp_preimage = Hash256::from(opp_preimage_bytes);
+        let opp_hash: Hash256 = HashAlgorithm::Sha256.hash(opp_preimage).into();
+        let opp_now = fnn::now_timestamp_as_millis_u64() / 1_000;
+        let opp_pay_req = build_simulated_bolt11_invoice(
+            Currency::Fibd,
+            opp_hash,
+            10_000_000,
+            24,
+            72 * 3600,
+            opp_now,
+        );
+        sim_lnd.set_payment_delay(opp_hash, 2);
+        let (otx, mut orx) = tokio::sync::oneshot::channel();
+        cch_actor.send_message(CchMessage::SendBTC(
+            SendBTC {
+                btc_pay_req: opp_pay_req,
+                currency: Currency::Fibd,
+            },
+            otx.into(),
+        ))?;
+        let opp_order = self.until(
+            "chaos CCH-delay: concurrent opposite SendBTC created",
+            |_| {
+                tick_rt(&rt, Duration::from_millis(10));
+                match orx.try_recv() {
+                    Ok(res) => Ok(Some(
+                        res.map_err(|e| anyhow::anyhow!("concurrent SendBTC: {e}"))?,
+                    )),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                    Err(e) => Err(anyhow::anyhow!("concurrent SendBTC closed: {e}")),
+                }
+            },
+        )?;
+        ensure!(opp_order.status == CchOrderStatus::Pending);
+
+        // Enqueue both `InFlight` and `Succeeded` on the same tick; with `reorder_events = true`,
+        // `Succeeded` is delivered BEFORE `InFlight` when flushed.
+        sim_lnd.emit_payment_update(opp_hash, lnd_lnrpc::payment::PaymentStatus::InFlight, None);
+        sim_lnd.emit_payment_update(
+            opp_hash,
+            lnd_lnrpc::payment::PaymentStatus::Succeeded,
+            Some(opp_preimage),
+        );
+        cch_actor.send_message(CchMessage::TrackingEvent(
+            CchTrackingEvent::InvoiceChanged {
+                payment_hash: opp_hash,
+                source: InvoiceSource::Fiber,
+                status: CkbInvoiceStatus::Received,
+                failure_reason: None,
+            },
+        ))?;
+
+        let mut flushed_total = 0usize;
+        for _ in 0..(delay_ticks + 4) {
+            flushed_total += sim_lnd.tick_events();
+            tick_rt(&rt, Duration::from_millis(15));
+        }
+        ensure!(
+            flushed_total >= 3 && sim_lnd.pending_event_count() == 0,
+            "SimLndBackend delayed/reordered queue did not drain cleanly (flushed={flushed_total}, pending={})",
+            sim_lnd.pending_event_count()
+        );
+        let recv_after = self.until(
+            "chaos CCH-delay: ReceiveBTC advanced after delayed Accepted",
+            |_| {
+                tick_rt(&rt, Duration::from_millis(10));
+                let order = cch_store
+                    .get_cch_order(&recv_hash)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                Ok((order.status != CchOrderStatus::Pending).then_some(order))
+            },
+        )?;
+        ensure!(
+            recv_after.status != CchOrderStatus::Pending,
+            "ReceiveBTC remained Pending after delayed Accepted flush"
+        );
+        let _opp_after = cch_store
+            .get_cch_order(&opp_hash)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        self.coverage.hit("cch_lnd_delayed_reordered_stream_events");
 
         token.cancel();
         cch_actor.stop(None);

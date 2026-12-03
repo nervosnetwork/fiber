@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{bail, ensure, Context as _, Result};
+use anyhow::{Context as _, Result, bail, ensure};
 use ckb_types::packed::{CellOutput, OutPoint, Script};
 use ckb_types::prelude::Unpack;
 use fnn::fiber::channel::{ChannelActorState, ChannelActorStateStore};
@@ -20,8 +20,8 @@ use fnn::store::{NodeNamespace, Store};
 use fnn::watchtower::WatchtowerStore;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
-use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::Layer;
+use tracing_subscriber::layer::{Context, SubscriberExt};
 
 use crate::harness::Harness;
 use crate::host::NAMES;
@@ -401,8 +401,35 @@ pub struct FaultTelemetry {
     pub fired: u64,
 }
 
+/// Canonical registry of key Swarm coverage probes tracked by the Coverage Gap / Zero-Hit
+/// Reporter so soak runs immediately surface any 0-hit state transitions.
+pub const SWARM_COVERAGE_PROBES: &[&str] = &[
+    "in_wave_concurrent_chaos_overlapped",
+    "in_wave_update_channel_fee_overflow_rejected",
+    "in_wave_update_channel_disable_enable_propagated",
+    "in_wave_gossip_filter_unsubscribe_resubscribe",
+    "in_wave_gossip_spent_channel_trailing_update",
+    "in_wave_pending_offer_rejected_preserves_existing",
+    "cch_lnd_delayed_reordered_stream_events",
+    "chaos_cch_source_and_tracker_eviction",
+    "cch_restart_accepted_under_pressure",
+    "cch_send_btc_open_invoice_protected",
+    "chaos_update_channel_fee_overflow_rejected",
+    "chaos_dynamic_update_channel",
+    "chaos_per_node_clock_skew_and_ntp_step",
+    "chaos_wave_amountless_invoice",
+    "chaos_wave_manual_hold_settle",
+    "chaos_wave_manual_hold_cancel",
+    "chaos_wave_manual_hold_expire",
+    "gossip_filter_unsubscribe_resubscribe",
+    "gossip_stale_spent_trailing_channel_update",
+    "gossip_stale_spent_announcement_no_ban",
+    "global_oracle_failed_op_atomicity_checked",
+    "global_oracle_resource_lifecycle_checked",
+];
+
 /// Machine-readable report emitted by `--report-json` for mechanical telemetry and determinism gates.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug)]
 pub struct RunReport {
     /// Human-readable scenario name.
     pub scenario: String,
@@ -420,7 +447,41 @@ pub struct RunReport {
     pub never_gates: BTreeMap<String, u64>,
 }
 
+impl serde::Serialize for RunReport {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let zero_hit = self.zero_hit_probes();
+        let mut st = serializer.serialize_struct("RunReport", 8)?;
+        st.serialize_field("scenario", &self.scenario)?;
+        st.serialize_field("seed", &self.seed)?;
+        st.serialize_field("trace_digest", &self.trace_digest)?;
+        st.serialize_field("state_digest", &self.state_digest)?;
+        st.serialize_field("faults", &self.faults)?;
+        st.serialize_field("coverage", &self.coverage)?;
+        st.serialize_field("never_gates", &self.never_gates)?;
+        st.serialize_field("zero_hit_probes", &zero_hit)?;
+        st.end()
+    }
+}
+
 impl RunReport {
+    /// Return all registered Swarm coverage probe keys that had zero hits during this run.
+    pub fn zero_hit_probes(&self) -> Vec<&'static str> {
+        SWARM_COVERAGE_PROBES
+            .iter()
+            .copied()
+            .filter(|&key| self.coverage.get(key).copied().unwrap_or(0) == 0)
+            .collect()
+    }
+
+    /// Format the zero-hit probe summary (`zero_hit_probes=[...]`) for human-readable reports.
+    pub fn format_zero_hit_summary(&self) -> String {
+        format!("zero_hit_probes=[{}]", self.zero_hit_probes().join(", "))
+    }
+
     /// Enforce honesty telemetry: zero vacuous faults (`armed > 0 && fired == 0`)
     /// and zero `never!` negative gate violations.
     pub fn assert_coverage(&self) -> Result<()> {
@@ -522,6 +583,8 @@ impl CoverageTracker {
             "never:orphan_hold_tlc_row",
             "never:stale_opening_record",
             "never:hold_deadline_regression",
+            "never:failed_op_atomicity_violation",
+            "never:resource_lifecycle_violation",
         ] {
             self.register_never_gate(gate);
         }
@@ -556,6 +619,19 @@ impl CoverageTracker {
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    pub(crate) fn zero_hit_probes(&self) -> Vec<&'static str> {
+        let hits = self.hits.borrow();
+        SWARM_COVERAGE_PROBES
+            .iter()
+            .copied()
+            .filter(|&key| hits.get(key).copied().unwrap_or(0) == 0)
+            .collect()
+    }
+
+    pub(crate) fn format_zero_hit_summary(&self) -> String {
+        format!("zero_hit_probes=[{}]", self.zero_hit_probes().join(", "))
     }
 }
 
@@ -1678,9 +1754,10 @@ impl ConsistencyOracle {
                         }
                         if !deliveries.is_empty() {
                             ensure!(
-                                deliveries
-                                    .iter()
-                                    .any(|d| matches!(d.status, LspPaymentDeliveryStatus::Succeeded)),
+                                deliveries.iter().any(|d| matches!(
+                                    d.status,
+                                    LspPaymentDeliveryStatus::Succeeded
+                                )),
                                 "ConsistencyOracle: succeeded tenant payment {payment_hash} has no Succeeded LSP delivery"
                             );
                             ensure!(
@@ -2110,7 +2187,10 @@ pub(crate) fn audit_invoice_settlement_integrity(
                             .windows(2)
                             .all(|w| w[0].total_amount == w[1].total_amount),
                         "ConsistencyOracle: {label} Received MPP invoice {payment_hash} has inconsistent total_amount across claimable TLCs: {:?}",
-                        claimable.iter().map(|t| (t.id(), t.amount, t.total_amount)).collect::<Vec<_>>()
+                        claimable
+                            .iter()
+                            .map(|t| (t.id(), t.amount, t.total_amount))
+                            .collect::<Vec<_>>()
                     );
                     let declared_total_amount =
                         claimable[0].total_amount.unwrap_or(claimable[0].amount);
@@ -2157,7 +2237,10 @@ pub(crate) fn audit_invoice_settlement_integrity(
                             .windows(2)
                             .all(|w| w[0].total_amount == w[1].total_amount),
                         "ConsistencyOracle: {label} Paid MPP invoice {payment_hash} has inconsistent total_amount across fulfilled TLCs: {:?}",
-                        fulfilled.iter().map(|t| (t.id(), t.amount, t.total_amount)).collect::<Vec<_>>()
+                        fulfilled
+                            .iter()
+                            .map(|t| (t.id(), t.amount, t.total_amount))
+                            .collect::<Vec<_>>()
                     );
                 }
                 if no_channel_pruned_received_tlcs && !fulfilled.is_empty() {
@@ -2487,14 +2570,13 @@ impl StorageIntegrityOracle {
                         tenant.tenant_id
                     );
                     if let Some(root_pk) = tenant.root_signer_pubkey.as_ref() {
-                        let by_root =
-                            lsp_meta
-                                .tenant_id_by_root_signer_pubkey(root_pk)
-                                .map_err(|err| {
-                                    anyhow::anyhow!(
+                        let by_root = lsp_meta.tenant_id_by_root_signer_pubkey(root_pk).map_err(
+                            |err| {
+                                anyhow::anyhow!(
                                     "StorageIntegrityOracle: tenant_id_by_root_signer_pubkey: {err}"
                                 )
-                                })?;
+                            },
+                        )?;
                         ensure!(
                             by_root.as_ref() == Some(&tenant.tenant_id),
                             "StorageIntegrityOracle: root signer index mismatch for {}: got {by_root:?}",
@@ -3282,14 +3364,244 @@ impl HostedTenantIdleOracle {
     }
 }
 
+/// Global oracle verifying Failed-Op Atomicity: rejected RPCs/frames (e.g. `UpdateChannel` fee
+/// overflow, oversized `OpenChannelV2` offers) must never leave corrupted channel policy or offer
+/// state in durable storage across public nodes or hosted tenants.
+pub(crate) struct FailedOpAtomicityOracle;
+
+impl FailedOpAtomicityOracle {
+    pub(crate) fn audit(harness: &Harness, coverage: &CoverageTracker) -> Result<()> {
+        let check_store = |scope: &str, store: &Store| -> Result<()> {
+            for state in store.get_all_channel_states() {
+                if state.local_tlc_info.tlc_fee_proportional_millionths > u128::from(u64::MAX) {
+                    coverage.record_never_violation("never:failed_op_atomicity_violation");
+                    bail!(
+                        "FailedOpAtomicityOracle: {scope} channel {} persisted unrepresentable local_tlc_info.tlc_fee_proportional_millionths={}",
+                        state.get_id(),
+                        state.local_tlc_info.tlc_fee_proportional_millionths
+                    );
+                }
+                if let Some(remote) = state.remote_tlc_info.as_ref() {
+                    if remote.tlc_fee_proportional_millionths > u128::from(u64::MAX) {
+                        coverage.record_never_violation("never:failed_op_atomicity_violation");
+                        bail!(
+                            "FailedOpAtomicityOracle: {scope} channel {} persisted unrepresentable remote_tlc_info.tlc_fee_proportional_millionths={}",
+                            state.get_id(),
+                            remote.tlc_fee_proportional_millionths
+                        );
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
+            if !harness.node_available(node) {
+                continue;
+            }
+            if let Ok(store) = harness.store(node) {
+                check_store(name, &store)?;
+            }
+        }
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                if let Ok(store) = harness.store(lsp_node) {
+                    for ns in store.hosted_tenant_namespaces() {
+                        let tstore = store.namespaced(ns.clone());
+                        check_store(&format!("tenant:{ns:?}"), &tstore)?;
+                    }
+                }
+            }
+        }
+
+        let never_snapshot = coverage.snapshot_never_gates();
+        if never_snapshot
+            .get("never:failed_op_atomicity_violation")
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            bail!("FailedOpAtomicityOracle: failed-op atomicity violation recorded during run");
+        }
+        coverage.hit("global_oracle_failed_op_atomicity_checked");
+        Ok(())
+    }
+}
+
+/// Global Resource & Lifecycle oracle asserting at end of Swarm runs:
+/// 1. Zero leaked pending offers past `DEFAULT_TO_BE_ACCEPTED_CHANNEL_TTL_MS` (300s).
+/// 2. Every closed channel has no lingering `reestablishing` flag, and non-uncooperative closed
+///    channels have zero pending TLCs (while finalized uncooperative closed channels retain zero
+///    lingering `payment_hold_tlc` rows for their TLCs).
+/// 3. Hosted LSP tenants whose openings and channels are all terminal are idle-evictable
+///    (`ensure_idle` / `EvictTenant` succeeds).
+pub(crate) struct ResourceLifecycleOracle;
+
+impl ResourceLifecycleOracle {
+    const PENDING_OFFER_TTL_MS: u64 = 300_000;
+
+    /// Identify all hosted LSP tenants whose channels are all finalized-closed, whose opening
+    /// records are all terminal (`ChannelReady` or `Failed`), and that have zero pending LSP
+    /// payment deliveries.
+    pub(crate) fn terminal_hosted_tenants(harness: &Harness) -> Result<Vec<TenantId>> {
+        use fnn::fiber::channel::ChannelOpenRecordStore;
+        use fnn::fiber_types::ChannelOpeningStatus;
+        use fnn::lsp::TenantRegistryStore;
+
+        let Some(lsp_node) = harness.lsp_node else {
+            return Ok(Vec::new());
+        };
+        if !harness.node_available(lsp_node) {
+            return Ok(Vec::new());
+        }
+        let store = harness.store(lsp_node)?;
+        let lsp_meta = store.namespaced(NodeNamespace::lsp_metadata());
+        let tenants = lsp_meta
+            .list_tenants()
+            .map_err(|e| anyhow::anyhow!("ResourceLifecycleOracle: list_tenants: {e}"))?;
+        let pending_deliveries = lsp_meta
+            .list_pending_lsp_payment_deliveries()
+            .map_err(|e| {
+                anyhow::anyhow!("ResourceLifecycleOracle: list_pending_deliveries: {e}")
+            })?;
+
+        let mut terminal = Vec::new();
+        for tenant in tenants {
+            if pending_deliveries
+                .iter()
+                .any(|d| d.tenant_id == tenant.tenant_id)
+            {
+                continue;
+            }
+            let tstore = store.namespaced(NodeNamespace::hosted_tenant(tenant.tenant_id.as_str()));
+            let channels = tstore.get_all_channel_states();
+            let all_channels_terminal = channels
+                .iter()
+                .all(|ch| ch.is_closed() && !ch.is_waiting_onchain_settlement());
+            let all_openings_terminal = tstore.get_channel_open_records().into_iter().all(|rec| {
+                matches!(
+                    rec.status,
+                    ChannelOpeningStatus::ChannelReady | ChannelOpeningStatus::Failed
+                )
+            });
+            if all_channels_terminal && all_openings_terminal {
+                terminal.push(tenant.tenant_id);
+            }
+        }
+        Ok(terminal)
+    }
+
+    pub(crate) fn audit(
+        harness: &Harness,
+        pending_offers_by_node: &[(usize, Vec<fnn::fiber::network::PendingAcceptChannel>)],
+        now_ms: u64,
+        terminal_tenant_evict_errors: &[(TenantId, String)],
+        coverage: &CoverageTracker,
+    ) -> Result<()> {
+        // 1. Zero leaked pending offers past TTL (300s).
+        for (node, pending) in pending_offers_by_node {
+            for offer in pending {
+                let age_ms = now_ms.saturating_sub(offer.created_at);
+                if age_ms > Self::PENDING_OFFER_TTL_MS {
+                    coverage.record_never_violation("never:resource_lifecycle_violation");
+                    bail!(
+                        "ResourceLifecycleOracle: node {} leaked pending offer {} past TTL (age={}ms > {}ms)",
+                        NAMES[*node],
+                        offer.channel_id,
+                        age_ms,
+                        Self::PENDING_OFFER_TTL_MS
+                    );
+                }
+            }
+        }
+
+        // 2. Closed channels must not linger in `reestablishing` or hold pending TLCs.
+        let check_closed_channels = |scope: &str, store: &Store| -> Result<()> {
+            for state in store.get_all_channel_states() {
+                if !state.is_closed() {
+                    continue;
+                }
+                if state.reestablishing {
+                    coverage.record_never_violation("never:resource_lifecycle_violation");
+                    bail!(
+                        "ResourceLifecycleOracle: {scope} closed channel {} ({:?}) has lingering reestablishing=true",
+                        state.get_id(),
+                        state.state
+                    );
+                }
+                if let ChannelState::Closed(flags) = state.state {
+                    let is_uncooperative = flags.intersects(
+                        CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::UNCOOPERATIVE_REMOTE,
+                    );
+                    if !is_uncooperative && state.any_tlc_pending() {
+                        coverage.record_never_violation("never:resource_lifecycle_violation");
+                        bail!(
+                            "ResourceLifecycleOracle: {scope} closed channel {} ({flags:?}) has lingering pending TLCs",
+                            state.get_id()
+                        );
+                    }
+                    if is_uncooperative && !state.is_waiting_onchain_settlement() {
+                        for tlc in state.tlc_state.all_tlcs() {
+                            let lingering = store
+                                .get_payment_hold_tlcs(tlc.payment_hash)
+                                .into_iter()
+                                .any(|row| row.channel_id == state.get_id());
+                            if lingering {
+                                coverage
+                                    .record_never_violation("never:resource_lifecycle_violation");
+                                bail!(
+                                    "ResourceLifecycleOracle: {scope} finalized uncooperative closed channel {} still has lingering payment_hold_tlc row for {}",
+                                    state.get_id(),
+                                    tlc.payment_hash
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
+            if !harness.node_available(node) {
+                continue;
+            }
+            if let Ok(store) = harness.store(node) {
+                check_closed_channels(name, &store)?;
+            }
+        }
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                if let Ok(store) = harness.store(lsp_node) {
+                    for ns in store.hosted_tenant_namespaces() {
+                        let tstore = store.namespaced(ns.clone());
+                        check_closed_channels(&format!("tenant:{ns:?}"), &tstore)?;
+                    }
+                }
+            }
+        }
+
+        // 3. Hosted tenant idle-evictability (`ensure_idle`) when all openings/channels are terminal.
+        if let Some((tenant_id, err)) = terminal_tenant_evict_errors.first() {
+            coverage.record_never_violation("never:resource_lifecycle_violation");
+            bail!(
+                "ResourceLifecycleOracle: terminal hosted tenant {tenant_id} failed idle eviction (ensure_idle): {err}"
+            );
+        }
+
+        coverage.hit("global_oracle_resource_lifecycle_checked");
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use fiber_store::StorageBackend;
     use fnn::fiber::Hash256;
 
     use super::{
-        audit_no_musig2_nonce_reuse, check_musig2_nonce_registry, digest_sqlite_kv_readonly,
-        with_error_oracle, CoverageTracker, Musig2NonceLedger,
+        CoverageTracker, Musig2NonceLedger, audit_no_musig2_nonce_reuse,
+        check_musig2_nonce_registry, digest_sqlite_kv_readonly, with_error_oracle,
     };
 
     #[test]
@@ -3364,6 +3676,48 @@ mod tests {
         assert!(
             batch_err.to_string().contains("reused pubnonce"),
             "unexpected batch error: {batch_err}"
+        );
+    }
+
+    #[test]
+    fn run_report_emits_zero_hit_probes_in_json_and_summary() {
+        let coverage = CoverageTracker::default();
+        coverage.hit("in_wave_concurrent_chaos_overlapped");
+        coverage.hit("global_oracle_failed_op_atomicity_checked");
+
+        let zero_before = coverage.zero_hit_probes();
+        assert!(!zero_before.contains(&"in_wave_concurrent_chaos_overlapped"));
+        assert!(!zero_before.contains(&"global_oracle_failed_op_atomicity_checked"));
+        assert!(zero_before.contains(&"cch_lnd_delayed_reordered_stream_events"));
+        assert!(
+            coverage
+                .format_zero_hit_summary()
+                .starts_with("zero_hit_probes=[")
+        );
+
+        let report = super::RunReport {
+            scenario: "Random".to_owned(),
+            seed: 42,
+            trace_digest: "00".to_owned(),
+            state_digest: "11".to_owned(),
+            faults: Vec::new(),
+            coverage: coverage.snapshot_hits(),
+            never_gates: coverage.snapshot_never_gates(),
+        };
+        let json = serde_json::to_value(&report).expect("serialize RunReport");
+        let zero_arr = json
+            .get("zero_hit_probes")
+            .and_then(|v| v.as_array())
+            .expect("zero_hit_probes array in JSON report");
+        assert!(
+            zero_arr
+                .iter()
+                .any(|v| v.as_str() == Some("cch_lnd_delayed_reordered_stream_events"))
+        );
+        assert!(
+            !zero_arr
+                .iter()
+                .any(|v| v.as_str() == Some("in_wave_concurrent_chaos_overlapped"))
         );
     }
 }

@@ -25,8 +25,8 @@ use crate::scenario::funding::{BatchFault, FundingOrder, OpeningFault, mutable_k
 use crate::scenario::{RandomFaultPolicy, TICK};
 
 use super::{
-    Driver, Edge, FUNDING_AMOUNT, HoldAction, HoldPlan, Kind, Ledger, MPP_AMOUNT, Order,
-    RELAY_FEE_PPM,
+    Driver, Edge, FUNDING_AMOUNT, HoldAction, HoldPlan, InWaveChaosScheduler, Kind, Ledger,
+    MPP_AMOUNT, Order, RELAY_FEE_PPM,
 };
 
 /// The seeded peer graph contains a two-path core and two peers for each added node.
@@ -592,8 +592,14 @@ impl Driver {
             }
             chaos.stop_at(stop);
             self.chaos = Some(chaos);
-            let outcome =
-                self.drive_payment_wave("continuous workload", &mut batch, &mut [], &mut ledger)?;
+            let mut in_wave_chaos = InWaveChaosScheduler::new(seed, &edges);
+            let outcome = self.drive_payment_wave_with_chaos(
+                "continuous workload",
+                &mut batch,
+                &mut [],
+                &mut ledger,
+                Some(&mut in_wave_chaos),
+            )?;
             settled = ledger.check_payments(self, &batch, false)?;
             reconciled = batch.len();
             overlaps = usize::from(outcome.fault_overlapped_payment);
@@ -648,8 +654,18 @@ impl Driver {
                     "{name} orders={count} fault_windows={}",
                     windows.len()
                 ));
-                let outcome =
-                    self.drive_payment_wave(&name, &mut batch, &mut windows, &mut ledger)?;
+                let outcome = if phase == 0 {
+                    let mut in_wave_chaos = InWaveChaosScheduler::new(seed, &edges);
+                    self.drive_payment_wave_with_chaos(
+                        &name,
+                        &mut batch,
+                        &mut windows,
+                        &mut ledger,
+                        Some(&mut in_wave_chaos),
+                    )?
+                } else {
+                    self.drive_payment_wave(&name, &mut batch, &mut windows, &mut ledger)?
+                };
                 settled += ledger.check_payments(self, &batch, false)?;
                 reconciled += batch.len();
                 overlaps += usize::from(outcome.fault_overlapped_payment);
@@ -792,13 +808,62 @@ impl Driver {
             self.run_seeded_revoked_commitment_breach_probe(seed, &edges, &excluded)?;
             self.run_random_pending_offer_eviction_probe(&edges, seed)?;
         }
-        ensure!(reconciled == payments);
-        if let Some(lsp_summary) = lsp_summary {
-            let coverage_summary = self.coverage.format_summary();
-            if !coverage_summary.is_empty() {
-                self.runtime
-                    .note(format_args!("random coverage {coverage_summary}"));
+        // Pillar 4 Global Oracles: Failed-Op Atomicity + Resource & Lifecycle invariants.
+        crate::oracle::FailedOpAtomicityOracle::audit(&self.runtime, &self.coverage)?;
+        let mut pending_offers_by_node = Vec::new();
+        for node in 0..topology.nodes {
+            if !self.runtime.node_available(node) {
+                continue;
             }
+            if let Ok(reply) = self
+                .runtime
+                .request(node, FiberActorCommand::GetPendingAcceptChannels)
+            {
+                if let Ok(pending) = self.reply("global oracle query pending offers", reply) {
+                    pending_offers_by_node.push((node, pending));
+                }
+            }
+        }
+        let terminal_tenants =
+            crate::oracle::ResourceLifecycleOracle::terminal_hosted_tenants(&self.runtime)?;
+        let mut terminal_tenant_evict_errors = Vec::new();
+        for tenant_id in terminal_tenants {
+            if let Ok(actor) = self.runtime.lsp_actor() {
+                let (tx, mut rx) = tokio::sync::oneshot::channel();
+                if let Err(err) = actor.send_message(fnn::lsp::LspServiceMessage::EvictTenant(
+                    tenant_id.clone(),
+                    tx.into(),
+                )) {
+                    terminal_tenant_evict_errors.push((tenant_id, err.to_string()));
+                    continue;
+                }
+                match self.until("global oracle evict terminal hosted tenant", |_| {
+                    crate::scenario::receive(&mut rx)
+                }) {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => terminal_tenant_evict_errors.push((tenant_id, err)),
+                    Err(err) => terminal_tenant_evict_errors.push((tenant_id, err.to_string())),
+                }
+            }
+        }
+        crate::oracle::ResourceLifecycleOracle::audit(
+            &self.runtime,
+            &pending_offers_by_node,
+            self.clock_ms(),
+            &terminal_tenant_evict_errors,
+            &self.coverage,
+        )?;
+
+        ensure!(reconciled == payments);
+        let coverage_summary = self.coverage.format_summary();
+        let zero_hit_summary = self.coverage.format_zero_hit_summary();
+        if !coverage_summary.is_empty() {
+            self.runtime
+                .note(format_args!("random coverage {coverage_summary}"));
+        }
+        self.runtime
+            .note(format_args!("random coverage_gaps {zero_hit_summary}"));
+        if let Some(lsp_summary) = lsp_summary {
             self.runtime.note(format_args!(
                 "random reconciled workload={reconciled} successful={settled} phases={phases} fault_overlaps={overlaps} peak_inflight={peak} recovery_probes={} lsp_payments={} lsp_succeeded={} lsp_concurrent={} lsp_cancelled={} lsp_long_offline={} lsp_crashes={} lsp_node_crashes={} lsp_sdk_faults={} lsp_token_refreshes={} lsp_closing_sigs={} lsp_duplicates={} lsp_responses_dropped={} lsp_self_funded_watchtower={}",
                 recovery.len(),

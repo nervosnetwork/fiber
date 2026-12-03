@@ -2,11 +2,17 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use fnn::fiber::channel::ChannelActorStateStore;
+use ckb_types::core::EpochNumberWithFraction;
+use ckb_types::prelude::{Builder, Entity, Pack};
+use fnn::fiber::channel::{
+    ChannelActorStateStore, ChannelCommand, ChannelCommandWithId, DEFAULT_COMMITMENT_FEE_RATE,
+    DEFAULT_FEE_RATE, MAX_TLC_NUMBER_IN_FLIGHT, MIN_COMMITMENT_DELAY_EPOCHS, UpdateCommand,
+};
 use fnn::fiber::config::DEFAULT_HOLD_TLC_TIMEOUT;
 use fnn::fiber::graph::NetworkGraphStateStore;
-use fnn::fiber::network::SendPaymentResponse;
+use fnn::fiber::network::{SendPaymentResponse, get_chain_hash};
 use fnn::fiber::payment::{PaymentSessionExt, SendPaymentCommand};
+use fnn::fiber::types::{ChannelFlags, FiberMessage, OpenChannelV2};
 use fnn::fiber::{
     FiberActorCommand, Hash256, HashAlgorithm, PaymentSession, PaymentStatus, Privkey,
 };
@@ -16,11 +22,11 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use secp256k1::SECP256K1;
 use tokio::sync::oneshot;
 
-use crate::host::NAMES;
+use crate::host::{InjectedWireAction, NAMES};
 
 use super::{
     Driver, FUNDING_AMOUNT, PHASE_TICKS, TICK,
-    faults::{FaultWindow, schedule_fault_windows},
+    faults::{Fault, FaultWindow, Injection, schedule_fault_windows},
     funding::Edge,
 };
 
@@ -92,6 +98,756 @@ enum Admission {
 struct WaveResult {
     peak: usize,
     fault_overlapped_payment: bool,
+}
+
+enum InWaveUpdateState {
+    Idle {
+        next_tick: usize,
+    },
+    AwaitOverflow {
+        sender: usize,
+        receiver: usize,
+        channel: Hash256,
+        before_enabled: bool,
+        before_fee: u128,
+        rx: oneshot::Receiver<Result<(), String>>,
+        deadline_tick: usize,
+    },
+    AwaitDisable {
+        sender: usize,
+        receiver: usize,
+        channel: Hash256,
+        rx: oneshot::Receiver<Result<(), String>>,
+        deadline_tick: usize,
+    },
+    AwaitEnable {
+        sender: usize,
+        receiver: usize,
+        channel: Hash256,
+        rx: oneshot::Receiver<Result<(), String>>,
+        deadline_tick: usize,
+    },
+    Done,
+}
+
+enum InWaveOfferState {
+    Idle {
+        next_tick: usize,
+    },
+    AwaitValidInject {
+        from: usize,
+        to: usize,
+        valid_offer_id: Hash256,
+        invalid_offer_id: Hash256,
+        base_open: Box<OpenChannelV2>,
+        sent_before: u64,
+        guard: Option<Injection>,
+        deadline_tick: usize,
+    },
+    AwaitValidAdmitted {
+        from: usize,
+        to: usize,
+        valid_offer_id: Hash256,
+        invalid_offer_id: Hash256,
+        base_open: Box<OpenChannelV2>,
+        deadline_tick: usize,
+    },
+    AwaitInvalidInject {
+        from: usize,
+        to: usize,
+        valid_offer_id: Hash256,
+        invalid_offer_id: Hash256,
+        sent_before: u64,
+        guard: Option<Injection>,
+        deadline_tick: usize,
+    },
+    AwaitInvalidChecked {
+        to: usize,
+        valid_offer_id: Hash256,
+        invalid_offer_id: Hash256,
+        check_tick: usize,
+    },
+    Done,
+}
+
+/// Reusable deterministic scheduler that fires concurrent subsystem chaos operations
+/// (`UpdateChannel` fee-overflow + disable/enable, gossip `BroadcastMessagesFilter(Cursor::max())`
+/// unsubscribe/resubscribe + spent-channel trailing updates, and pending-offer admission/rejection)
+/// WHILE payments, crashes, partitions, and disk faults are actively in flight.
+pub(super) struct InWaveChaosScheduler {
+    rng: StdRng,
+    seed: u64,
+    edges: Vec<(usize, usize, Hash256)>,
+    update_state: InWaveUpdateState,
+    disabled_channels: BTreeSet<(usize, Hash256)>,
+    gossip_fired: bool,
+    gossip_tick: usize,
+    offer_state: InWaveOfferState,
+    in_flight_ops: usize,
+}
+
+impl InWaveChaosScheduler {
+    pub(super) fn new(seed: u64, edges: &[Edge]) -> Self {
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x696e_7761_7665_6368);
+        let update_tick = rng.random_range(2..=8);
+        let gossip_tick = rng.random_range(4..=12);
+        let offer_tick = rng.random_range(3..=10);
+        Self {
+            rng,
+            seed,
+            edges: edges
+                .iter()
+                .map(|e| (e.sender, e.receiver, e.channel))
+                .collect(),
+            update_state: InWaveUpdateState::Idle {
+                next_tick: update_tick,
+            },
+            disabled_channels: BTreeSet::new(),
+            gossip_fired: false,
+            gossip_tick,
+            offer_state: InWaveOfferState::Idle {
+                next_tick: offer_tick,
+            },
+            in_flight_ops: 0,
+        }
+    }
+
+    fn advance(&mut self, driver: &mut Driver, tick: usize, in_flight: usize) -> Result<()> {
+        self.advance_update_channel(driver, tick, in_flight)?;
+        self.advance_gossip(driver, tick, in_flight)?;
+        self.advance_pending_offer(driver, tick, in_flight)?;
+        Ok(())
+    }
+
+    fn advance_update_channel(
+        &mut self,
+        driver: &mut Driver,
+        tick: usize,
+        in_flight: usize,
+    ) -> Result<()> {
+        let current = std::mem::replace(&mut self.update_state, InWaveUpdateState::Done);
+        self.update_state = match current {
+            InWaveUpdateState::Done => InWaveUpdateState::Done,
+            InWaveUpdateState::Idle { next_tick } => {
+                if tick < next_tick || (in_flight == 0 && tick < next_tick + 25) {
+                    InWaveUpdateState::Idle { next_tick }
+                } else {
+                    let online_edges: Vec<(usize, usize, Hash256)> = self
+                        .edges
+                        .iter()
+                        .copied()
+                        .filter(|&(sender, receiver, channel)| {
+                            driver.runtime.channel_online(sender, receiver, &channel)
+                        })
+                        .collect();
+                    if online_edges.is_empty() {
+                        InWaveUpdateState::Idle {
+                            next_tick: tick + 5,
+                        }
+                    } else {
+                        let (sender, receiver, channel) =
+                            online_edges[self.rng.random_range(0..online_edges.len())];
+                        let Some(ch) = driver.runtime.channel(sender, &channel) else {
+                            return Ok(());
+                        };
+                        let before_enabled = ch.local_tlc_info.enabled;
+                        let before_fee = ch.local_tlc_info.tlc_fee_proportional_millionths;
+                        match driver.runtime.request(sender, |reply| {
+                            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                                channel_id: channel,
+                                command: ChannelCommand::Update(
+                                    UpdateCommand {
+                                        enabled: Some(false),
+                                        tlc_expiry_delta: None,
+                                        tlc_minimum_value: None,
+                                        tlc_fee_proportional_millionths: Some(
+                                            u128::from(u64::MAX) + 1,
+                                        ),
+                                    },
+                                    reply,
+                                ),
+                            })
+                        }) {
+                            Ok(rx) => {
+                                if in_flight > 0 {
+                                    self.in_flight_ops += 1;
+                                }
+                                driver.runtime.note(format_args!(
+                                    "in-wave chaos UpdateChannel overflow probe {}->{} ch={} inflight={in_flight}",
+                                    NAMES[sender], NAMES[receiver], channel
+                                ));
+                                InWaveUpdateState::AwaitOverflow {
+                                    sender,
+                                    receiver,
+                                    channel,
+                                    before_enabled,
+                                    before_fee,
+                                    rx,
+                                    deadline_tick: tick + 30,
+                                }
+                            }
+                            Err(_) => InWaveUpdateState::Idle {
+                                next_tick: tick + 5,
+                            },
+                        }
+                    }
+                }
+            }
+            InWaveUpdateState::AwaitOverflow {
+                sender,
+                receiver,
+                channel,
+                before_enabled,
+                before_fee,
+                mut rx,
+                deadline_tick,
+            } => match rx.try_recv() {
+                Ok(Ok(())) => {
+                    driver
+                        .coverage
+                        .record_never_violation("never:failed_op_atomicity_violation");
+                    bail!(
+                        "in-wave Failed-Op Atomicity violated: UpdateChannel accepted tlc_fee_proportional_millionths > u64::MAX on {} ch={channel}",
+                        NAMES[sender]
+                    );
+                }
+                Ok(Err(_)) => {
+                    if let Some(ch) = driver.runtime.channel(sender, &channel) {
+                        if ch.local_tlc_info.enabled != before_enabled
+                            || ch.local_tlc_info.tlc_fee_proportional_millionths != before_fee
+                        {
+                            driver
+                                .coverage
+                                .record_never_violation("never:failed_op_atomicity_violation");
+                            bail!(
+                                "in-wave Failed-Op Atomicity violated: rejected overflow UpdateChannel mutated policy on {} ch={channel} (enabled {} -> {}, fee {} -> {})",
+                                NAMES[sender],
+                                before_enabled,
+                                ch.local_tlc_info.enabled,
+                                before_fee,
+                                ch.local_tlc_info.tlc_fee_proportional_millionths
+                            );
+                        }
+                    }
+                    driver
+                        .coverage
+                        .hit("in_wave_update_channel_fee_overflow_rejected");
+                    match driver.runtime.request(sender, |reply| {
+                        FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                            channel_id: channel,
+                            command: ChannelCommand::Update(
+                                UpdateCommand {
+                                    enabled: Some(false),
+                                    tlc_expiry_delta: None,
+                                    tlc_minimum_value: None,
+                                    tlc_fee_proportional_millionths: None,
+                                },
+                                reply,
+                            ),
+                        })
+                    }) {
+                        Ok(disable_rx) => {
+                            self.disabled_channels.insert((sender, channel));
+                            InWaveUpdateState::AwaitDisable {
+                                sender,
+                                receiver,
+                                channel,
+                                rx: disable_rx,
+                                deadline_tick: tick + 30,
+                            }
+                        }
+                        Err(_) => InWaveUpdateState::Idle {
+                            next_tick: tick + 5,
+                        },
+                    }
+                }
+                Err(oneshot::error::TryRecvError::Closed) => InWaveUpdateState::Idle {
+                    next_tick: tick + 5,
+                },
+                Err(oneshot::error::TryRecvError::Empty) if tick > deadline_tick => {
+                    InWaveUpdateState::Idle {
+                        next_tick: tick + 5,
+                    }
+                }
+                Err(oneshot::error::TryRecvError::Empty) => InWaveUpdateState::AwaitOverflow {
+                    sender,
+                    receiver,
+                    channel,
+                    before_enabled,
+                    before_fee,
+                    rx,
+                    deadline_tick,
+                },
+            },
+            InWaveUpdateState::AwaitDisable {
+                sender,
+                receiver,
+                channel,
+                mut rx,
+                deadline_tick,
+            } => match rx.try_recv() {
+                Ok(Ok(())) => {
+                    if let Some(ch) = driver.runtime.channel(sender, &channel) {
+                        ensure!(
+                            !ch.local_tlc_info.enabled,
+                            "in-wave UpdateChannel: subsequent disable did not propagate on {} ch={channel}",
+                            NAMES[sender]
+                        );
+                    }
+                    match driver.runtime.request(sender, |reply| {
+                        FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                            channel_id: channel,
+                            command: ChannelCommand::Update(
+                                UpdateCommand {
+                                    enabled: Some(true),
+                                    tlc_expiry_delta: None,
+                                    tlc_minimum_value: None,
+                                    tlc_fee_proportional_millionths: None,
+                                },
+                                reply,
+                            ),
+                        })
+                    }) {
+                        Ok(enable_rx) => InWaveUpdateState::AwaitEnable {
+                            sender,
+                            receiver,
+                            channel,
+                            rx: enable_rx,
+                            deadline_tick: tick + 30,
+                        },
+                        Err(_) => InWaveUpdateState::Idle {
+                            next_tick: tick + 5,
+                        },
+                    }
+                }
+                Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => InWaveUpdateState::Idle {
+                    next_tick: tick + 5,
+                },
+                Err(oneshot::error::TryRecvError::Empty) if tick > deadline_tick => {
+                    InWaveUpdateState::Idle {
+                        next_tick: tick + 5,
+                    }
+                }
+                Err(oneshot::error::TryRecvError::Empty) => InWaveUpdateState::AwaitDisable {
+                    sender,
+                    receiver,
+                    channel,
+                    rx,
+                    deadline_tick,
+                },
+            },
+            InWaveUpdateState::AwaitEnable {
+                sender,
+                receiver,
+                channel,
+                mut rx,
+                deadline_tick,
+            } => match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.disabled_channels.remove(&(sender, channel));
+                    if let Some(ch) = driver.runtime.channel(sender, &channel) {
+                        ensure!(
+                            ch.local_tlc_info.enabled,
+                            "in-wave UpdateChannel: subsequent re-enable did not propagate on {} ch={channel}",
+                            NAMES[sender]
+                        );
+                    }
+                    driver
+                        .coverage
+                        .hit("in_wave_update_channel_disable_enable_propagated");
+                    driver.runtime.note(format_args!(
+                        "in-wave chaos UpdateChannel passed {}->{} ch={channel}",
+                        NAMES[sender], NAMES[receiver]
+                    ));
+                    InWaveUpdateState::Done
+                }
+                Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => InWaveUpdateState::Idle {
+                    next_tick: tick + 5,
+                },
+                Err(oneshot::error::TryRecvError::Empty) if tick > deadline_tick => {
+                    InWaveUpdateState::Idle {
+                        next_tick: tick + 5,
+                    }
+                }
+                Err(oneshot::error::TryRecvError::Empty) => InWaveUpdateState::AwaitEnable {
+                    sender,
+                    receiver,
+                    channel,
+                    rx,
+                    deadline_tick,
+                },
+            },
+        };
+        Ok(())
+    }
+
+    fn advance_gossip(&mut self, driver: &mut Driver, tick: usize, in_flight: usize) -> Result<()> {
+        if self.gossip_fired {
+            return Ok(());
+        }
+        if tick < self.gossip_tick || (in_flight == 0 && tick < self.gossip_tick + 25) {
+            return Ok(());
+        }
+        self.gossip_fired = true;
+        if in_flight > 0 {
+            self.in_flight_ops += 1;
+        }
+        let in_wave_seed = self.seed ^ 0x696e_7761_7665_6773;
+        driver.runtime.note(format_args!(
+            "in-wave chaos gossip filter/spent-channel probe tick={tick} inflight={in_flight}"
+        ));
+        driver.run_seeded_gossip_stale_spent_chaos_probe(in_wave_seed)?;
+        driver
+            .coverage
+            .hit("in_wave_gossip_filter_unsubscribe_resubscribe");
+        driver
+            .coverage
+            .hit("in_wave_gossip_spent_channel_trailing_update");
+        Ok(())
+    }
+
+    fn advance_pending_offer(
+        &mut self,
+        driver: &mut Driver,
+        tick: usize,
+        in_flight: usize,
+    ) -> Result<()> {
+        let current = std::mem::replace(&mut self.offer_state, InWaveOfferState::Done);
+        self.offer_state = match current {
+            InWaveOfferState::Done => InWaveOfferState::Done,
+            InWaveOfferState::Idle { next_tick } => {
+                if tick < next_tick || (in_flight == 0 && tick < next_tick + 25) {
+                    InWaveOfferState::Idle { next_tick }
+                } else {
+                    let node_count = driver.runtime.peers.len();
+                    let mut chosen_pair = None;
+                    for to in 0..node_count {
+                        if !driver.runtime.node_available(to) {
+                            continue;
+                        }
+                        for from in 0..node_count {
+                            if from != to
+                                && driver.runtime.node_available(from)
+                                && driver.runtime.link(from, to)
+                            {
+                                chosen_pair = Some((from, to));
+                                break;
+                            }
+                        }
+                        if chosen_pair.is_some() {
+                            break;
+                        }
+                    }
+                    let template_ch = self
+                        .edges
+                        .iter()
+                        .find_map(|&(sender, _, channel)| driver.runtime.channel(sender, &channel));
+                    let Some(((from, to), ch_state)) = chosen_pair.zip(template_ch) else {
+                        return Ok(());
+                    };
+                    let Some(valid_nonce) = ch_state
+                        .session
+                        .remote_nonce
+                        .clone()
+                        .or_else(|| ch_state.session.bootstrap_remote_nonce.clone())
+                    else {
+                        return Ok(());
+                    };
+                    let mut valid_id_bytes = [0u8; 32];
+                    let mut invalid_id_bytes = [0u8; 32];
+                    self.rng.fill(&mut valid_id_bytes);
+                    self.rng.fill(&mut invalid_id_bytes);
+                    valid_id_bytes[0] = 0xE1;
+                    invalid_id_bytes[0] = 0xE2;
+                    let valid_offer_id = Hash256::from(valid_id_bytes);
+                    let invalid_offer_id = Hash256::from(invalid_id_bytes);
+                    let commitment_delay_epoch =
+                        EpochNumberWithFraction::new(MIN_COMMITMENT_DELAY_EPOCHS, 0, 1)
+                            .full_value();
+                    let base_open = OpenChannelV2 {
+                        chain_hash: get_chain_hash(),
+                        channel_id: valid_offer_id,
+                        funding_udt_type_script: None,
+                        funding_amount: FUNDING_AMOUNT,
+                        shutdown_script: ch_state.get_local_shutdown_script(),
+                        reserved_ckb_amount: ch_state.local_reserved_ckb_amount,
+                        funding_fee_rate: DEFAULT_FEE_RATE,
+                        commitment_fee_rate: DEFAULT_COMMITMENT_FEE_RATE,
+                        commitment_delay_epoch,
+                        max_tlc_value_in_flight: FUNDING_AMOUNT,
+                        max_tlc_number_in_flight: MAX_TLC_NUMBER_IN_FLIGHT,
+                        funding_pubkey: Privkey::from([0x65; 32]).pubkey(),
+                        tlc_basepoint: Privkey::from([0x66; 32]).pubkey(),
+                        first_per_commitment_point: Privkey::from([0x67; 32]).pubkey(),
+                        second_per_commitment_point: Privkey::from([0x68; 32]).pubkey(),
+                        channel_announcement_nonce: None,
+                        initial_commitment_nonce: valid_nonce,
+                        channel_flags: ChannelFlags::empty(),
+                        channel_features: 1,
+                    };
+                    let sent_before = driver.runtime.links[&(from, to)].injected_sent();
+                    let guard = Fault::FloodWire {
+                        from,
+                        to,
+                        actions: vec![InjectedWireAction::SendFrame(
+                            FiberMessage::open_channel_v2(base_open.clone()),
+                        )],
+                        allow_malformed_disconnect: false,
+                    }
+                    .inject(&mut driver.runtime)?;
+                    if in_flight > 0 {
+                        self.in_flight_ops += 1;
+                    }
+                    driver.runtime.note(format_args!(
+                        "in-wave chaos pending-offer probe {}->{} valid={} inflight={in_flight}",
+                        NAMES[from], NAMES[to], valid_offer_id
+                    ));
+                    InWaveOfferState::AwaitValidInject {
+                        from,
+                        to,
+                        valid_offer_id,
+                        invalid_offer_id,
+                        base_open: Box::new(base_open),
+                        sent_before,
+                        guard: Some(guard),
+                        deadline_tick: tick + 25,
+                    }
+                }
+            }
+            InWaveOfferState::AwaitValidInject {
+                from,
+                to,
+                valid_offer_id,
+                invalid_offer_id,
+                base_open,
+                sent_before,
+                mut guard,
+                deadline_tick,
+            } => {
+                if driver.runtime.links[&(from, to)].injected_sent() > sent_before {
+                    if let Some(g) = guard.take() {
+                        g.heal(&mut driver.runtime);
+                    }
+                    InWaveOfferState::AwaitValidAdmitted {
+                        from,
+                        to,
+                        valid_offer_id,
+                        invalid_offer_id,
+                        base_open,
+                        deadline_tick: tick + 20,
+                    }
+                } else if tick > deadline_tick || !driver.runtime.node_available(to) {
+                    if let Some(g) = guard.take() {
+                        g.heal(&mut driver.runtime);
+                    }
+                    InWaveOfferState::Idle {
+                        next_tick: tick + 5,
+                    }
+                } else {
+                    InWaveOfferState::AwaitValidInject {
+                        from,
+                        to,
+                        valid_offer_id,
+                        invalid_offer_id,
+                        base_open,
+                        sent_before,
+                        guard,
+                        deadline_tick,
+                    }
+                }
+            }
+            InWaveOfferState::AwaitValidAdmitted {
+                from,
+                to,
+                valid_offer_id,
+                invalid_offer_id,
+                base_open,
+                deadline_tick,
+            } => {
+                if !driver.runtime.node_available(to) || tick > deadline_tick {
+                    InWaveOfferState::Idle {
+                        next_tick: tick + 5,
+                    }
+                } else if driver.runtime.nodes.borrow()[to]
+                    .pending_channels
+                    .contains(&valid_offer_id)
+                {
+                    let oversized_script = base_open
+                        .shutdown_script
+                        .clone()
+                        .as_builder()
+                        .args(vec![0xAAu8; 52_000].pack())
+                        .build();
+                    let invalid_open = OpenChannelV2 {
+                        channel_id: invalid_offer_id,
+                        shutdown_script: oversized_script,
+                        reserved_ckb_amount: 6_000_000_000_000,
+                        funding_amount: 7_000_000_000_000,
+                        max_tlc_value_in_flight: 7_000_000_000_000,
+                        ..(*base_open).clone()
+                    };
+                    let sent_before = driver.runtime.links[&(from, to)].injected_sent();
+                    let guard = Fault::FloodWire {
+                        from,
+                        to,
+                        actions: vec![InjectedWireAction::SendFrame(
+                            FiberMessage::open_channel_v2(invalid_open),
+                        )],
+                        allow_malformed_disconnect: false,
+                    }
+                    .inject(&mut driver.runtime)?;
+                    InWaveOfferState::AwaitInvalidInject {
+                        from,
+                        to,
+                        valid_offer_id,
+                        invalid_offer_id,
+                        sent_before,
+                        guard: Some(guard),
+                        deadline_tick: tick + 25,
+                    }
+                } else {
+                    InWaveOfferState::AwaitValidAdmitted {
+                        from,
+                        to,
+                        valid_offer_id,
+                        invalid_offer_id,
+                        base_open,
+                        deadline_tick,
+                    }
+                }
+            }
+            InWaveOfferState::AwaitInvalidInject {
+                from,
+                to,
+                valid_offer_id,
+                invalid_offer_id,
+                sent_before,
+                mut guard,
+                deadline_tick,
+            } => {
+                if driver.runtime.links[&(from, to)].injected_sent() > sent_before {
+                    if let Some(g) = guard.take() {
+                        g.heal(&mut driver.runtime);
+                    }
+                    InWaveOfferState::AwaitInvalidChecked {
+                        to,
+                        valid_offer_id,
+                        invalid_offer_id,
+                        check_tick: tick + 6,
+                    }
+                } else if tick > deadline_tick || !driver.runtime.node_available(to) {
+                    if let Some(g) = guard.take() {
+                        g.heal(&mut driver.runtime);
+                    }
+                    InWaveOfferState::Idle {
+                        next_tick: tick + 5,
+                    }
+                } else {
+                    InWaveOfferState::AwaitInvalidInject {
+                        from,
+                        to,
+                        valid_offer_id,
+                        invalid_offer_id,
+                        sent_before,
+                        guard,
+                        deadline_tick,
+                    }
+                }
+            }
+            InWaveOfferState::AwaitInvalidChecked {
+                to,
+                valid_offer_id,
+                invalid_offer_id,
+                check_tick,
+            } => {
+                if !driver.runtime.node_available(to) {
+                    InWaveOfferState::Idle {
+                        next_tick: tick + 5,
+                    }
+                } else if tick < check_tick {
+                    InWaveOfferState::AwaitInvalidChecked {
+                        to,
+                        valid_offer_id,
+                        invalid_offer_id,
+                        check_tick,
+                    }
+                } else {
+                    let nodes = driver.runtime.nodes.borrow();
+                    if nodes[to].pending_channels.contains(&invalid_offer_id) {
+                        driver
+                            .coverage
+                            .record_never_violation("never:failed_op_atomicity_violation");
+                        bail!(
+                            "in-wave Failed-Op Atomicity violated: oversized offer {invalid_offer_id} was unexpectedly admitted on {}",
+                            NAMES[to]
+                        );
+                    }
+                    if !nodes[to].pending_channels.contains(&valid_offer_id) {
+                        driver
+                            .coverage
+                            .record_never_violation("never:failed_op_atomicity_violation");
+                        bail!(
+                            "in-wave Failed-Op Atomicity violated: rejected oversized offer {invalid_offer_id} dropped existing pending offer {valid_offer_id} on {}",
+                            NAMES[to]
+                        );
+                    }
+                    drop(nodes);
+                    driver
+                        .coverage
+                        .hit("in_wave_pending_offer_rejected_preserves_existing");
+                    driver.runtime.note(format_args!(
+                        "in-wave chaos pending-offer passed on {} valid={valid_offer_id} rejected={invalid_offer_id}",
+                        NAMES[to]
+                    ));
+                    InWaveOfferState::Done
+                }
+            }
+        };
+        Ok(())
+    }
+
+    fn finish(&mut self, driver: &mut Driver) -> Result<()> {
+        // Heal any lingering wire-injection guard if the wave drained early.
+        match std::mem::replace(&mut self.offer_state, InWaveOfferState::Done) {
+            InWaveOfferState::AwaitValidInject { mut guard, .. }
+            | InWaveOfferState::AwaitInvalidInject { mut guard, .. } => {
+                if let Some(g) = guard.take() {
+                    g.heal(&mut driver.runtime);
+                }
+            }
+            _ => {}
+        }
+        // Re-enable any channel that was temporarily disabled by the in-wave UpdateChannel probe
+        // if a concurrent crash prevented the in-wave re-enable from completing.
+        let disabled: Vec<(usize, Hash256)> = self.disabled_channels.iter().copied().collect();
+        for (sender, channel) in disabled {
+            if let Some(ch) = driver.runtime.channel(sender, &channel) {
+                if ch.is_ready() && !ch.local_tlc_info.enabled {
+                    if let Ok(reply) = driver.runtime.request(sender, |reply| {
+                        FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                            channel_id: channel,
+                            command: ChannelCommand::Update(
+                                UpdateCommand {
+                                    enabled: Some(true),
+                                    tlc_expiry_delta: None,
+                                    tlc_minimum_value: None,
+                                    tlc_fee_proportional_millionths: None,
+                                },
+                                reply,
+                            ),
+                        })
+                    }) {
+                        let _ = driver.reply("in-wave cleanup re-enable channel", reply);
+                    }
+                }
+            }
+        }
+        self.disabled_channels.clear();
+        if self.in_flight_ops > 0 {
+            driver.coverage.hit("in_wave_concurrent_chaos_overlapped");
+        }
+        Ok(())
+    }
 }
 
 impl Driver {
@@ -235,6 +991,17 @@ impl Driver {
         payments: &mut [Payment],
         faults: &mut [FaultWindow],
         ledger: &mut Ledger<'_>,
+    ) -> Result<WaveResult> {
+        self.drive_payment_wave_with_chaos(phase, payments, faults, ledger, None)
+    }
+
+    fn drive_payment_wave_with_chaos(
+        &mut self,
+        phase: &str,
+        payments: &mut [Payment],
+        faults: &mut [FaultWindow],
+        ledger: &mut Ledger<'_>,
+        mut in_wave_chaos: Option<&mut InWaveChaosScheduler>,
     ) -> Result<WaveResult> {
         self.runtime.note(format_args!("swarm {phase} starts"));
         let last_fault = faults
@@ -448,6 +1215,9 @@ impl Driver {
                     !unfinished && !active && self.runtime.node_available(payment.order.from);
             }
             peak = peak.max(in_flight);
+            if let Some(scheduler) = in_wave_chaos.as_deref_mut() {
+                scheduler.advance(self, tick, in_flight)?;
+            }
             let (chaos_active, chaos_drained) =
                 self.chaos.as_mut().map_or((false, true), |chaos| {
                     chaos.set_relays(relays);
@@ -465,6 +1235,9 @@ impl Driver {
                 && in_flight == 0
                 && ledger.channels_drained(self)
             {
+                if let Some(scheduler) = in_wave_chaos.as_deref_mut() {
+                    scheduler.finish(self)?;
+                }
                 for node in 0..self.runtime.peers.len() {
                     self.wait_payment_actor(node)?;
                 }
