@@ -2291,13 +2291,14 @@ fn test_expire_received_invoice_after_hold_tlc_removed() {
         Some(CkbInvoiceStatus::Expired)
     );
 
-    // 2. MPP manual hold invoice with a remaining live shard stays Received (partial MPP
-    // settlement in CCH/trampoline can still fulfill the surviving shard).
+    // 2a. MPP manual hold invoice whose surviving shard (600) is below the invoice amount (1000)
+    // is unfulfillable and MUST expire so `settle_invoice` cannot reveal the preimage without
+    // being able to settle the invoice.
     let mpp_hash = gen_rand_sha256_hash();
     let mpp_invoice = create_test_invoice(mpp_hash, Some(1000), true);
     let ch2 = gen_rand_sha256_hash();
     let mpp_store = MockStore::new()
-        .with_invoice(mpp_invoice, CkbInvoiceStatus::Received)
+        .with_invoice(mpp_invoice.clone(), CkbInvoiceStatus::Received)
         .with_hold_tlc(mpp_hash, ch2, 0)
         .with_channel_state(create_test_channel_state_with_tlc(
             ch2,
@@ -2306,11 +2307,40 @@ fn test_expire_received_invoice_after_hold_tlc_removed() {
             mpp_hash,
             Some(1000),
         ));
-    assert!(!expire_received_invoice_if_unfulfillable(
+    assert!(expire_received_invoice_if_unfulfillable(
         &mpp_store, mpp_hash
     ));
     assert_eq!(
         mpp_store.get_invoice_status(&mpp_hash),
+        Some(CkbInvoiceStatus::Expired)
+    );
+
+    // 2b. MPP manual hold invoice whose live shards still sum to >= invoice amount stays Received.
+    let ch3 = gen_rand_sha256_hash();
+    let mpp_full_store = MockStore::new()
+        .with_invoice(mpp_invoice, CkbInvoiceStatus::Received)
+        .with_hold_tlc(mpp_hash, ch2, 0)
+        .with_hold_tlc(mpp_hash, ch3, 0)
+        .with_channel_state(create_test_channel_state_with_tlc(
+            ch2,
+            0,
+            600,
+            mpp_hash,
+            Some(1000),
+        ))
+        .with_channel_state(create_test_channel_state_with_tlc(
+            ch3,
+            0,
+            400,
+            mpp_hash,
+            Some(1000),
+        ));
+    assert!(!expire_received_invoice_if_unfulfillable(
+        &mpp_full_store,
+        mpp_hash
+    ));
+    assert_eq!(
+        mpp_full_store.get_invoice_status(&mpp_hash),
         Some(CkbInvoiceStatus::Received)
     );
 
