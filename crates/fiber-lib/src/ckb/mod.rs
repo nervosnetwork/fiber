@@ -24,7 +24,7 @@ pub(crate) use funding::{
 };
 pub use funding::{FundingRequest, FundingTx};
 pub use signer::LocalSigner;
-pub use sweeper::{BumpTarget, BumpTargetKind, SweeperActor, SweeperMessage, SweeperStore};
+pub use sweeper::{BumpTarget, SweeperActor, SweeperMessage, SweeperStore};
 pub(crate) use tx_tracing_actor::{
     is_permanent_send_tx_error, is_pool_conflict, is_pool_conflict_code,
 };

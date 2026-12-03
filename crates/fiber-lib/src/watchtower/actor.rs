@@ -32,7 +32,7 @@ use crate::{
         config::{new_default_cell_collector, CKB_RPC_TIMEOUT},
         contracts::{get_cell_deps_sync, get_script_by_contract, Contract},
         signer::LocalSigner,
-        sweeper::{BumpTargetKind, SweeperMessage, SweeperStore},
+        sweeper::{SweeperMessage, SweeperStore},
         CkbConfig,
     },
     fiber::channel::XUDT_COMPATIBLE_WITNESS,
@@ -578,7 +578,6 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                                         let _ = sweeper.send_message(SweeperMessage::RegisterParentTx {
                                                                             tx: tx.clone(),
                                                                             parent_fee: None,
-                                                                            kind: BumpTargetKind::WatchtowerRevocation,
                                                                             tracked_input: Some(first_commitment_tx_out_point),
                                                                         });
                                                                     }
@@ -598,7 +597,6 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                                             let _ = sweeper.send_message(SweeperMessage::RegisterParentTx {
                                                                                 tx: tx.clone(),
                                                                                 parent_fee: None,
-                                                                                kind: BumpTargetKind::WatchtowerRevocation,
                                                                                 tracked_input: Some(first_commitment_tx_out_point),
                                                                             });
                                                                         }
@@ -1523,7 +1521,6 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                                                 SweeperMessage::RegisterParentTx {
                                                     tx: tx.clone(),
                                                     parent_fee: None,
-                                                    kind: BumpTargetKind::WatchtowerSettlement,
                                                     tracked_input: Some(commitment_outpoint),
                                                 },
                                             );
@@ -1553,7 +1550,6 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                                                     SweeperMessage::RegisterParentTx {
                                                         tx: tx.clone(),
                                                         parent_fee: None,
-                                                        kind: BumpTargetKind::WatchtowerSettlement,
                                                         tracked_input: Some(commitment_outpoint),
                                                     },
                                                 );

@@ -11,8 +11,8 @@ use fiber_types::Hash256;
 use secp256k1::SecretKey;
 
 use super::{
-    build_cpfp_child_tx, compute_next_child_fee, find_bumpable_output, BumpTarget, BumpTargetKind,
-    ChildBumpState, ExtraFeeInput, SweeperStore,
+    build_cpfp_child_tx, compute_next_child_fee, find_bumpable_output, BumpTarget, ChildBumpState,
+    ExtraFeeInput, SweeperStore,
 };
 use crate::ckb::signer::LocalSigner;
 
@@ -227,7 +227,6 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
         parent_fee: Some(600),
         bump_output_index: 1,
         bump_output_capacity: min_change + 10_000_000,
-        kind: BumpTargetKind::WatchtowerSettlement,
         tracked_input: None,
         registered_at_ms: 1_000,
         bump_count: 0,
@@ -340,7 +339,6 @@ fn sweeper_store_persists_and_recovers_bump_targets() {
         parent_fee: Some(1_000),
         bump_output_index: 1,
         bump_output_capacity: 100_0000_0000,
-        kind: BumpTargetKind::WatchtowerRevocation,
         tracked_input: Some((Hash256::from([0x55; 32]), 0)),
         registered_at_ms: 123_456,
         bump_count: 1,

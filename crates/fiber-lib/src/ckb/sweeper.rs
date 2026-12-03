@@ -49,15 +49,6 @@ const ACTOR_HANDLE_WARN_THRESHOLD_MS: u64 = 15_000;
 const FALLBACK_MIN_FEE_RATE: u64 = 1000;
 const MAX_EXTRA_FEE_COLLECT_ROUNDS: usize = 8;
 
-/// Category of parent transaction tracked by the sweeper.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BumpTargetKind {
-    Funding,
-    Shutdown,
-    WatchtowerRevocation,
-    WatchtowerSettlement,
-}
-
 /// An extra local wallet cell added to a CPFP child transaction when the parent's
 /// bumpable output alone does not have enough excess capacity to cover the target fee.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,7 +82,6 @@ pub struct BumpTarget {
     pub parent_fee: Option<u64>,
     pub bump_output_index: u32,
     pub bump_output_capacity: u64,
-    pub kind: BumpTargetKind,
     /// Optional watched parent input (e.g. a commitment cell outpoint for watchtower txs)
     /// used to detect that an in-flight transaction already exists for the same input.
     pub tracked_input: Option<(Hash256, u32)>,
@@ -429,7 +419,6 @@ pub enum SweeperMessage {
     RegisterParentTx {
         tx: TransactionView,
         parent_fee: Option<u64>,
-        kind: BumpTargetKind,
         tracked_input: Option<OutPoint>,
     },
     /// Periodic check to inspect all tracked parent transactions and bump stuck ones.
@@ -516,7 +505,6 @@ where
             SweeperMessage::RegisterParentTx {
                 tx,
                 parent_fee,
-                kind,
                 tracked_input,
             } => {
                 if !state.config.sweeper_enabled {
@@ -531,7 +519,6 @@ where
                 else {
                     debug!(
                         %parent_tx_hash,
-                        ?kind,
                         "No local pure-CKB output available for CPFP; skipping sweeper registration"
                     );
                     return Ok(());
@@ -546,7 +533,6 @@ where
                     parent_fee,
                     bump_output_index,
                     bump_output_capacity,
-                    kind,
                     tracked_input: tracked_input
                         .map(|op| (op.tx_hash().into(), op.index().unpack())),
                     registered_at_ms: crate::now_timestamp_as_millis_u64(),
@@ -555,7 +541,6 @@ where
                 };
                 debug!(
                     %parent_tx_hash,
-                    ?kind,
                     bump_output_index,
                     bump_output_capacity,
                     parent_size,
@@ -807,7 +792,6 @@ async fn run_sweep_tick<S: SweeperStore>(
                     child_fee = built.fee,
                     child_size = built.size,
                     bump_count = target.bump_count,
-                    kind = ?target.kind,
                     "Broadcast CPFP child transaction"
                 );
                 store.insert_bump_target(target);

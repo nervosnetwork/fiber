@@ -22,7 +22,7 @@ use serde_with::serde_as;
 use super::{
     funding::{FundingContext, LiveCellsExclusionMap},
     signer::LocalSigner,
-    sweeper::{BumpTargetKind, SweeperMessage},
+    sweeper::SweeperMessage,
     tx_tracing_actor::{
         CkbTxTracer, CkbTxTracingActor, CkbTxTracingArguments, CkbTxTracingMessage,
     },
@@ -443,15 +443,9 @@ impl Actor for CkbChainActor {
                 };
                 if result.is_ok() {
                     if let Some(sweeper) = state.sweeper.as_ref() {
-                        let kind = if state.local_funded_inputs_by_tx.contains_key(&tx.hash()) {
-                            BumpTargetKind::Funding
-                        } else {
-                            BumpTargetKind::Shutdown
-                        };
                         let _ = sweeper.send_message(SweeperMessage::RegisterParentTx {
                             tx,
                             parent_fee: None,
-                            kind,
                             tracked_input: None,
                         });
                     }
