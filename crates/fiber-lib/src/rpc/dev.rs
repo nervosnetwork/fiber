@@ -305,13 +305,13 @@ impl DevRpcServerImpl {
     ) -> Result<(), ErrorObjectOwned> {
         let channel_id = params.channel_id.into();
         #[cfg(not(target_arch = "wasm32"))]
-        let actor = if let Some(context) =
-            crate::rpc::tenant::resolve_tenant_rpc_context(extensions, &self.lsp_actor).await?
-        {
-            context.fiber_actor
-        } else {
-            FiberActorRef::from_network(&self.network_actor)
-        };
+        let tenant_context =
+            crate::rpc::tenant::resolve_tenant_rpc_context(extensions, &self.lsp_actor).await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let actor = tenant_context
+            .as_ref()
+            .map(|context| context.fiber_actor.clone())
+            .unwrap_or_else(|| FiberActorRef::from_network(&self.network_actor));
         #[cfg(target_arch = "wasm32")]
         let actor = FiberActorRef::from_network(&self.network_actor);
         let message = |rpc_reply| {
@@ -320,7 +320,10 @@ impl DevRpcServerImpl {
             ))
         };
 
-        handle_actor_call!(actor, message, params)
+        let result = handle_actor_call!(actor, message, params);
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(tenant_context);
+        result
     }
 
     pub async fn sign_external_funding_tx(

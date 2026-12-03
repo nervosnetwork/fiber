@@ -1214,6 +1214,7 @@ pub(super) async fn create_lsp_test_network_inner(
                     fiber_actor: FiberActorRef::from_network(&tenant.network_actor),
                     public_node_id: nodes[*lsp_node_index].pubkey,
                     store: tenant.store.clone(),
+                    runtime_lease: None,
                 }),
             },
         );
@@ -1714,6 +1715,7 @@ async fn production_factory_activates_one_tenant_runtime_via_rpc() {
     )
     .expect("hosted tenant survives linked child termination");
     assert!(activity.is_idle());
+    drop(tenant_rpc_context);
 
     let impostor = Actor::spawn(None, NoopNetworkActor, ())
         .await
@@ -3347,6 +3349,7 @@ async fn hosted_tenant_restart_resumes_persisted_inflight_payment() {
         .get_name()
         .expect("hosted tenant actor name")
         .starts_with("HostedTenant "));
+    drop(tenant_rpc_context);
 
     // Evict the hosted tenant so we can persist an in-flight payment that needs
     // startup re-drive when HostedTenantActor restarts.

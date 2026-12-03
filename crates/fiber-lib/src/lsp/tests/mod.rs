@@ -4748,6 +4748,7 @@ async fn hosted_channel_admission_quota_releases_closed_channels_enforces_global
                 fiber_actor: crate::fiber::FiberActorRef::from_network(&actor),
                 store: tenant_store,
                 config: crate::FiberConfig::default(),
+                runtime_lease: None,
             };
             Ok(
                 HostedTenantRuntime::network_backed(record.tenant_pubkey, actor)
@@ -5400,6 +5401,7 @@ async fn hosted_channel_admission_quota_serializes_concurrent_opens_and_releases
                 fiber_actor: crate::fiber::FiberActorRef::from_network(&actor),
                 store: tenant_store,
                 config: crate::FiberConfig::default(),
+                runtime_lease: None,
             };
             Ok(
                 HostedTenantRuntime::network_backed(record.tenant_pubkey, actor)

@@ -1,6 +1,12 @@
 #[cfg(feature = "watchtower")]
 use std::sync::OnceLock;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 use async_trait::async_trait;
 use ckb_types::packed::Script;
@@ -23,7 +29,7 @@ use crate::fiber::{
 use crate::fiber_types::Pubkey;
 use crate::store::{NodeNamespace, Store};
 
-use crate::rpc::tenant::HostedTenantRpcContext;
+use crate::rpc::tenant::{HostedTenantRpcContext, TenantRuntimeLease};
 
 use super::{HostedTenantRecord, LspConfig, TenantId};
 
@@ -326,6 +332,7 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
             fiber_actor: actor,
             public_node_id,
             store,
+            runtime_lease: None,
         });
         Ok(runtime)
     }
@@ -342,6 +349,19 @@ pub struct EnsureTenantOutcome {
 struct ManagedTenantRuntime {
     runtime: HostedTenantRuntime,
     last_active_seq: u64,
+    active_leases: Arc<AtomicUsize>,
+}
+
+impl ManagedTenantRuntime {
+    fn active_lease_count(&self) -> usize {
+        self.active_leases.load(Ordering::Acquire)
+    }
+
+    fn rpc_context(&self) -> Result<HostedTenantRpcContext, String> {
+        let mut context = self.runtime.rpc_context()?;
+        context.runtime_lease = Some(TenantRuntimeLease::acquire(Arc::clone(&self.active_leases)));
+        Ok(context)
+    }
 }
 
 /// Owns the bounded set of currently active tenant runtimes.
@@ -428,7 +448,14 @@ impl TenantSupervisor {
                 }
                 let is_idle = match self.runtimes.get(&candidate_id) {
                     Some(entry) if !entry.runtime.is_running() => true,
-                    Some(entry) => entry.runtime.ensure_idle().await.is_ok(),
+                    Some(entry) if entry.active_lease_count() > 0 => false,
+                    Some(entry) => {
+                        entry.runtime.ensure_idle().await.is_ok()
+                            && self
+                                .runtimes
+                                .get(&candidate_id)
+                                .is_some_and(|entry| entry.active_lease_count() == 0)
+                    }
                     None => continue,
                 };
                 if is_idle {
@@ -463,6 +490,7 @@ impl TenantSupervisor {
             ManagedTenantRuntime {
                 runtime,
                 last_active_seq: seq,
+                active_leases: Arc::new(AtomicUsize::new(0)),
             },
         );
         EnsureTenantOutcome {
@@ -476,7 +504,21 @@ impl TenantSupervisor {
             return Ok(false);
         };
         if entry.runtime.is_running() {
+            let active_leases = entry.active_lease_count();
+            if active_leases > 0 {
+                return Err(format!(
+                    "hosted tenant runtime is busy: {active_leases} active RPC lease(s)"
+                ));
+            }
             entry.runtime.ensure_idle().await?;
+            if let Some(entry) = self.runtimes.get(tenant_id) {
+                let active_leases = entry.active_lease_count();
+                if active_leases > 0 {
+                    return Err(format!(
+                        "hosted tenant runtime is busy: {active_leases} active RPC lease(s)"
+                    ));
+                }
+            }
         }
         if let Some(entry) = self.runtimes.remove(tenant_id) {
             entry.runtime.stop();
@@ -500,11 +542,12 @@ impl TenantSupervisor {
     }
 
     pub fn rpc_context(&self, tenant_id: &TenantId) -> Result<HostedTenantRpcContext, String> {
-        self.runtimes
+        let entry = self
+            .runtimes
             .get(tenant_id)
-            .ok_or_else(|| format!("hosted tenant {tenant_id} runtime is not active"))?
-            .runtime
-            .rpc_context()
+            .filter(|entry| entry.runtime.is_running())
+            .ok_or_else(|| format!("hosted tenant {tenant_id} runtime is not active"))?;
+        entry.rpc_context()
     }
 
     fn remove_stopped_runtimes(&mut self) -> Vec<TenantId> {
