@@ -131,6 +131,12 @@ pub enum HardeningProbe {
     StoppedChannelHoldExpiryLoop,
     /// PR #1798 Review #8: Replayed `ChannelClosed` after crash must still clean up watchtower watch.
     ActorlessCloseWatchtowerLeak,
+    /// PR #1798 Review #9: Rejected context-scoped JSON-RPC notifications must stay silent.
+    RpcNotificationSilent,
+    /// PR #1798 Review #10: CKB reorg restoring a spent funding cell must not drop its ChannelUpdate.
+    GossipReorgSpentFundingCell,
+    /// PR #1798 Reviews #5/#6/#7: CCH LND capacity eviction, live creator reservation, and bounded reconciliation.
+    CchLndCapacityEviction,
 }
 
 /// The scenario whose execution the seed controls.

@@ -508,6 +508,15 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "hardening-actorless-close-watchtower-leak" => {
             Scenario::HardeningProbe(HardeningProbe::ActorlessCloseWatchtowerLeak)
         }
+        "hardening-rpc-notification-silent" => {
+            Scenario::HardeningProbe(HardeningProbe::RpcNotificationSilent)
+        }
+        "hardening-gossip-reorg-spent-funding-cell" => {
+            Scenario::HardeningProbe(HardeningProbe::GossipReorgSpentFundingCell)
+        }
+        "hardening-cch-lnd-capacity-eviction" => {
+            Scenario::HardeningProbe(HardeningProbe::CchLndCapacityEviction)
+        }
         other => bail!("unknown corpus fixture scenario: {other}"),
     })
 }

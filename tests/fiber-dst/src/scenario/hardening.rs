@@ -114,6 +114,11 @@ impl Driver {
             HardeningProbe::ActorlessCloseWatchtowerLeak => {
                 self.probe_actorless_close_watchtower_leak()
             }
+            HardeningProbe::RpcNotificationSilent => self.probe_rpc_notification_silent(),
+            HardeningProbe::GossipReorgSpentFundingCell => {
+                self.probe_gossip_reorg_spent_funding_cell()
+            }
+            HardeningProbe::CchLndCapacityEviction => self.probe_cch_lnd_capacity_eviction(),
         }
     }
 

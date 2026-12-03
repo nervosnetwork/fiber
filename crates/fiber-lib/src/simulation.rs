@@ -12,6 +12,11 @@ use tokio::sync::oneshot;
 
 use crate::store::Store;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::cch::trackers::{
+    InvoiceTrackingReservationResult, LndConnectionInfo, LndTrackerActor, LndTrackerArgs,
+    LndTrackerMessage,
+};
 pub use crate::fiber::gossip_policy::{
     ByteRateLimitConfig, ChannelUpdateLimiter, ChannelUpdateLimiterKey,
     ChannelUpdateRateLimitConfig, GossipBanConfig, GossipPolicyConfig, GossipPolicyState,

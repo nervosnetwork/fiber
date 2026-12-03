@@ -14,7 +14,7 @@ pub use cch_fiber_agent::{
 mod error;
 pub use error::{CchError, CchResult, CchStoreError};
 
-mod trackers;
+pub(crate) mod trackers;
 #[cfg(test)]
 pub(crate) use trackers::LndTrackerMessage;
 

@@ -516,4 +516,674 @@ impl Driver {
             .note("Probe ActorlessCloseWatchtowerLeak passed");
         Ok(())
     }
+
+    /// Review #9: Rejected JSON-RPC notifications targeting context-scoped methods must stay
+    /// silent (no `id: null` error frame on single notifications, and no `Invalid request` error
+    /// on notification-only batches).
+    pub(super) fn probe_rpc_notification_silent(&mut self) -> Result<()> {
+        use fnn::rpc::biscuit::BiscuitAuth;
+        use fnn::rpc::middleware::BiscuitAuthMiddleware;
+        use jsonrpsee::MethodResponse;
+        use jsonrpsee::core::middleware::{Batch, BatchEntry, Notification};
+        use jsonrpsee::server::middleware::rpc::RpcServiceT;
+        use jsonrpsee::types::{ErrorCode, Id, Request};
+        use std::sync::Arc;
+
+        #[derive(Clone)]
+        struct StubRpcService;
+        #[allow(clippy::manual_async_fn)]
+        impl RpcServiceT for StubRpcService {
+            type MethodResponse = MethodResponse;
+            type BatchResponse = MethodResponse;
+            type NotificationResponse = MethodResponse;
+
+            fn call<'a>(
+                &self,
+                req: Request<'a>,
+            ) -> impl std::future::Future<Output = Self::MethodResponse> + Send + 'a {
+                async move {
+                    MethodResponse::response(
+                        req.id,
+                        jsonrpsee::ResponsePayload::success("ok"),
+                        usize::MAX,
+                    )
+                }
+            }
+
+            fn batch<'a>(
+                &self,
+                batch: Batch<'a>,
+            ) -> impl std::future::Future<Output = Self::BatchResponse> + Send + 'a {
+                async move {
+                    if batch.is_empty() {
+                        // Matches jsonrpsee's real RpcService: an empty batch yields InvalidRequest.
+                        MethodResponse::error(Id::Null, ErrorCode::InvalidRequest)
+                    } else {
+                        MethodResponse::notification()
+                    }
+                }
+            }
+
+            fn notification<'a>(
+                &self,
+                _n: Notification<'a>,
+            ) -> impl std::future::Future<Output = Self::NotificationResponse> + Send + 'a
+            {
+                async move { MethodResponse::notification() }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+
+        let auth = Arc::new(BiscuitAuth::without_pubkey());
+        let middleware = BiscuitAuthMiddleware {
+            headers: Default::default(),
+            inner: StubRpcService,
+            auth,
+            enable_auth: false,
+        };
+
+        // Case 1: Single notification targeting context-scoped `create_watch_channel` must be silent.
+        let single_resp = rt.block_on(async {
+            let notif = Notification::new("create_watch_channel".into(), None);
+            middleware.notification(notif).await
+        });
+        ensure!(
+            single_resp.is_notification(),
+            "BUG REPRODUCED (Review #9): rejected JSON-RPC notification emitted a wire response instead of staying silent: {}",
+            single_resp.as_json().get()
+        );
+
+        // Case 2: Notification-only batch targeting context-scoped `create_watch_channel` must be silent
+        // (must NOT emit `Invalid request` for an empty filtered batch).
+        let batch_resp = rt.block_on(async {
+            let batch = Batch::from(vec![Ok(BatchEntry::Notification(Notification::new(
+                "create_watch_channel".into(),
+                None,
+            )))]);
+            middleware.batch(batch).await
+        });
+        ensure!(
+            batch_resp.is_notification(),
+            "BUG REPRODUCED (Review #9): batch of only rejected JSON-RPC notifications emitted an error response instead of staying silent: {}",
+            batch_resp.as_json().get()
+        );
+
+        self.runtime.note("Probe RpcNotificationSilent passed");
+        Ok(())
+    }
+
+    /// Review #10: If a funding cell was previously cached as spent in
+    /// `verified_spent_channel_outpoints`, and a CKB reorganization restores that funding cell,
+    /// a subsequent sync page carrying the restored `ChannelAnnouncement` + `ChannelUpdate` must
+    /// NOT drop the `ChannelUpdate` using the stale spent cache.
+    pub(super) fn probe_gossip_reorg_spent_funding_cell(&mut self) -> Result<()> {
+        use ckb_types::core::TransactionBuilder;
+        use ckb_types::packed::{Bytes, CellInput, CellOutput, OutPoint};
+        use ckb_types::prelude::*;
+        use fnn::ckb::contracts::{Contract, get_script_by_contract};
+        use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+        use fnn::fiber::SchnorrSignature;
+        use fnn::fiber::gossip::GossipMessageStore;
+        use fnn::fiber::network::get_chain_hash;
+        use fnn::fiber::types::{
+            BroadcastMessage, ChannelAnnouncement, ChannelUpdate, ChannelUpdateChannelFlags,
+            ChannelUpdateMessageFlags, Cursor,
+        };
+        use fnn::simulation::{
+            GossipConfig, GossipMessage, GossipPolicyConfig, GossipService,
+            SimulatedGossipTransport, TentacleSessionId,
+        };
+        use fnn::store::open_store_with_migration;
+        use ractor::{Actor, ActorProcessingErr, ActorRef};
+        use std::sync::{Arc, RwLock};
+        use std::time::Duration;
+
+        struct NoopSup;
+        #[async_trait::async_trait]
+        impl Actor for NoopSup {
+            type Msg = ();
+            type State = ();
+            type Arguments = ();
+            async fn pre_start(
+                &self,
+                _myself: ActorRef<Self::Msg>,
+                _args: Self::Arguments,
+            ) -> std::result::Result<Self::State, ActorProcessingErr> {
+                Ok(())
+            }
+        }
+        struct NoopTransport;
+        impl SimulatedGossipTransport for NoopTransport {
+            fn send_gossip(
+                &self,
+                _session_id: TentacleSessionId,
+                _message: GossipMessage,
+            ) -> fnn::Result<()> {
+                Ok(())
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()?;
+        let tick_rt = |rt: &tokio::runtime::Runtime, dur: Duration| {
+            rt.block_on(async {
+                tokio::task::yield_now().await;
+                tokio::time::sleep(dur).await;
+                tokio::task::yield_now().await;
+            });
+        };
+
+        let gossip_dir = self.runtime.storage_root.join("gossip-reorg-spent");
+        std::fs::create_dir_all(&gossip_dir)?;
+        let _disk =
+            crate::sqlite_vfs::SimulatedDisk::new(&gossip_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let store =
+            open_store_with_migration(&gossip_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|e| anyhow::anyhow!("open_store_with_migration failed: {e}"))?;
+        let mock_chain_state = Arc::new(RwLock::new(MockChainState::new()));
+        let chain_client = MockCkbChainClient::new(mock_chain_state.clone());
+
+        let victim_pk = Privkey::from([0x11; 32]).pubkey();
+        let peer_pk = Privkey::from([0x21; 32]).pubkey();
+
+        let (_sup, _sup_h, _chain_actor, _chain_h, _svc, handle) = rt.block_on(async {
+            let (sup, sup_h) = Actor::spawn(None, NoopSup, ()).await?;
+            let (chain_actor, chain_h) = Actor::spawn(
+                None,
+                MockChainActor::new(),
+                (None, mock_chain_state.clone()),
+            )
+            .await?;
+            let cfg = GossipConfig::simulation(
+                victim_pk,
+                Duration::from_millis(200),
+                GossipPolicyConfig::default(),
+            );
+            let (svc, handle) = GossipService::start_simulated(
+                cfg,
+                store.clone(),
+                chain_actor.clone(),
+                chain_client.clone(),
+                None,
+                sup.get_cell(),
+                Arc::new(NoopTransport),
+            )
+            .await;
+            Ok::<_, anyhow::Error>((sup, sup_h, chain_actor, chain_h, svc, handle))
+        })?;
+
+        let chain_hash = get_chain_hash();
+        let ch_node1_key = Privkey::from([0x61; 32]);
+        let ch_node2_key = Privkey::from([0x62; 32]);
+        let ckb_kp = secp256k1::Keypair::from_secret_key(SECP256K1, &Privkey::from([0x71; 32]).0);
+        let pubkey_hash = HashAlgorithm::CkbHash.hash(ckb_kp.x_only_public_key().0.serialize());
+        let funding_lock = get_script_by_contract(Contract::FundingLock, &pubkey_hash[0..20]);
+        let capacity = 1000 * 100_000_000u64;
+
+        let funding_tx = TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(capacity)
+                    .lock(funding_lock)
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        let outpoint = OutPoint::new(funding_tx.hash(), 0);
+        let spend_tx = TransactionBuilder::default()
+            .input(CellInput::new(outpoint.clone(), 0))
+            .output(CellOutput::new_builder().capacity(capacity).build())
+            .output_data(Bytes::default())
+            .build();
+        let spend_hash: Hash256 = spend_tx.hash().into();
+
+        // 1. Commit funding tx AND spend tx so the funding cell is initially spent.
+        {
+            let mut st = mock_chain_state.write().unwrap();
+            let f_hash: Hash256 = funding_tx.hash().into();
+            st.txs.insert(
+                f_hash,
+                fnn::ckb::client::GetTxResponse {
+                    transaction: Some(funding_tx.clone()),
+                    tx_status: ckb_types::core::tx_pool::TxStatus::Committed(
+                        1,
+                        ckb_types::H256([1; 32]),
+                        1000,
+                    ),
+                },
+            );
+            st.txs.insert(
+                spend_hash,
+                fnn::ckb::client::GetTxResponse {
+                    transaction: Some(spend_tx.clone()),
+                    tx_status: ckb_types::core::tx_pool::TxStatus::Committed(
+                        2,
+                        ckb_types::H256([2; 32]),
+                        2000,
+                    ),
+                },
+            );
+        }
+
+        let mut ca = ChannelAnnouncement {
+            node1_signature: None,
+            node2_signature: None,
+            ckb_signature: None,
+            features: 0,
+            chain_hash,
+            channel_outpoint: outpoint.clone(),
+            node1_id: ch_node1_key.pubkey(),
+            node2_id: ch_node2_key.pubkey(),
+            ckb_key: ckb_kp.x_only_public_key().0,
+            capacity: capacity as u128,
+            udt_type_script: None,
+        };
+        let ca_msg = ca.message_to_sign();
+        ca.node1_signature = Some(ch_node1_key.sign(ca_msg));
+        ca.node2_signature = Some(ch_node2_key.sign(ca_msg));
+        ca.ckb_signature = Some(SchnorrSignature(
+            SECP256K1.sign_schnorr_no_aux_rand(&ca_msg, &ckb_kp),
+        ));
+
+        let now_ms = self.clock_ms();
+        let mut cu = ChannelUpdate {
+            signature: None,
+            chain_hash,
+            channel_outpoint: outpoint.clone(),
+            timestamp: now_ms,
+            message_flags: ChannelUpdateMessageFlags::UPDATE_OF_NODE1,
+            channel_flags: ChannelUpdateChannelFlags::empty(),
+            tlc_expiry_delta: 14_400_000,
+            tlc_minimum_value: 0,
+            tlc_fee_proportional_millionths: 1000,
+        };
+        cu.signature = Some(ch_node1_key.sign(cu.message_to_sign()));
+
+        // Connect peer and deliver ChannelAnnouncement while funding cell is spent -> caches
+        // `outpoint` in `verified_spent_channel_outpoints`.
+        let session_id = TentacleSessionId::new(1);
+        handle
+            .peer_connected(peer_pk, session_id, false)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..5 {
+            tick_rt(&rt, Duration::from_millis(20));
+        }
+        handle
+            .receive_message(
+                peer_pk,
+                GossipMessage::BroadcastMessagesFilterResult(
+                    fnn::fiber::types::BroadcastMessagesFilterResult {
+                        messages: vec![BroadcastMessage::ChannelAnnouncement(ca.clone())],
+                    },
+                ),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..10 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+
+        // 2. CKB chain reorg rolls back `spend_tx`, restoring `outpoint` as a live funding cell!
+        {
+            let mut st = mock_chain_state.write().unwrap();
+            st.txs.remove(&spend_hash);
+        }
+
+        // 3. Peer delivers a sync page with ChannelUpdate + ChannelAnnouncement for the restored
+        //    funding cell. `ChannelUpdate` must NOT be dropped using the stale spent cache!
+        handle
+            .receive_message(
+                peer_pk,
+                GossipMessage::BroadcastMessagesFilterResult(
+                    fnn::fiber::types::BroadcastMessagesFilterResult {
+                        messages: vec![
+                            BroadcastMessage::ChannelUpdate(cu.clone()),
+                            BroadcastMessage::ChannelAnnouncement(ca.clone()),
+                        ],
+                    },
+                ),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+        for _ in 0..15 {
+            handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+
+        let saved_ca = store.get_latest_channel_announcement(&outpoint);
+        let saved_cu = store.get_latest_channel_update(&outpoint, true);
+        let _ = Cursor::default();
+        ensure!(
+            saved_ca.is_some() && saved_cu.is_some(),
+            "BUG REPRODUCED (Review #10): stale verified_spent_channel_outpoints dropped ChannelUpdate after CKB reorg restored the funding cell (saved_ca={}, saved_cu={})",
+            saved_ca.is_some(),
+            saved_cu.is_some()
+        );
+        self.runtime
+            .note("Probe GossipReorgSpentFundingCell passed");
+        Ok(())
+    }
+
+    /// Reviews #5, #6, #7: CCH LND tracker capacity-cliff tests:
+    /// - #7: Evicting an active tracker when 101 restored invoices exist must immediately start
+    ///   the queued 101st invoice tracker (not stall at 99 active + 1 queued).
+    /// - #6: A live creator's `Reserved` slot must NOT be reclaimed on `NotFound` past 15m while
+    ///   the creator is still awaiting LND.
+    /// - #5: Reconciliation pass at full capacity with slow (600ms) `Open` LND lookups must stay
+    ///   bounded under the 1s RPC budget instead of sequentially awaiting all 100 invoices.
+    pub(super) fn probe_cch_lnd_capacity_eviction(&mut self) -> Result<()> {
+        use fnn::cch::{
+            CchTrackingEvent, LndInvoiceStream, LndInvoicesRpcClient, LndPaymentStream,
+            LndRouterRpcClient,
+        };
+        use fnn::simulation::{
+            CancellationToken, InvoiceTrackingReservationResult, LndConnectionInfo,
+            LndTrackerActor, LndTrackerArgs, LndTrackerMessage, TaskTracker, futures_mpsc,
+            lnd_invoicesrpc, lnd_lnrpc, lnd_routerrpc, tonic,
+        };
+        use ractor::{Actor, OutputPort};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        #[derive(Clone, Default)]
+        struct CapacityMockLnd {
+            states: Arc<Mutex<HashMap<Hash256, lnd_lnrpc::invoice::InvoiceState>>>,
+            lookup_delay: Arc<Mutex<Duration>>,
+            subscribed: Arc<Mutex<Vec<Hash256>>>,
+            lookup_count: Arc<Mutex<usize>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LndInvoicesRpcClient for CapacityMockLnd {
+            async fn add_hold_invoice(
+                &self,
+                _req: lnd_invoicesrpc::AddHoldInvoiceRequest,
+            ) -> std::result::Result<lnd_invoicesrpc::AddHoldInvoiceResp, tonic::Status>
+            {
+                Ok(lnd_invoicesrpc::AddHoldInvoiceResp::default())
+            }
+            async fn settle_invoice(
+                &self,
+                _req: lnd_invoicesrpc::SettleInvoiceMsg,
+            ) -> std::result::Result<lnd_invoicesrpc::SettleInvoiceResp, tonic::Status>
+            {
+                Ok(lnd_invoicesrpc::SettleInvoiceResp::default())
+            }
+            async fn cancel_invoice(
+                &self,
+                _req: lnd_invoicesrpc::CancelInvoiceMsg,
+            ) -> std::result::Result<lnd_invoicesrpc::CancelInvoiceResp, tonic::Status>
+            {
+                Ok(lnd_invoicesrpc::CancelInvoiceResp::default())
+            }
+            async fn lookup_invoice_v2(
+                &self,
+                req: lnd_invoicesrpc::LookupInvoiceMsg,
+            ) -> std::result::Result<lnd_lnrpc::Invoice, tonic::Status> {
+                *self.lookup_count.lock().unwrap() += 1;
+                let delay = *self.lookup_delay.lock().unwrap();
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let hash = match req.invoice_ref {
+                    Some(lnd_invoicesrpc::lookup_invoice_msg::InvoiceRef::PaymentHash(bytes))
+                        if bytes.len() == 32 =>
+                    {
+                        Hash256::from(<[u8; 32]>::try_from(bytes).unwrap())
+                    }
+                    _ => return Err(tonic::Status::invalid_argument("missing hash")),
+                };
+                match self.states.lock().unwrap().get(&hash).copied() {
+                    Some(st) => Ok(lnd_lnrpc::Invoice {
+                        state: st as i32,
+                        ..Default::default()
+                    }),
+                    None => Err(tonic::Status::not_found("unable to locate invoice")),
+                }
+            }
+            async fn subscribe_single_invoice(
+                &self,
+                req: lnd_invoicesrpc::SubscribeSingleInvoiceRequest,
+            ) -> std::result::Result<LndInvoiceStream, tonic::Status> {
+                if req.r_hash.len() == 32 {
+                    let hash = Hash256::from(<[u8; 32]>::try_from(req.r_hash).unwrap());
+                    self.subscribed.lock().unwrap().push(hash);
+                }
+                let (_tx, rx) = futures_mpsc::unbounded();
+                Ok(Box::pin(rx))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl LndRouterRpcClient for CapacityMockLnd {
+            async fn send_payment_v2(
+                &self,
+                _req: lnd_routerrpc::SendPaymentRequest,
+            ) -> std::result::Result<LndPaymentStream, tonic::Status> {
+                let (_tx, rx) = futures_mpsc::unbounded();
+                Ok(Box::pin(rx))
+            }
+            async fn track_payment_v2(
+                &self,
+                _req: lnd_routerrpc::TrackPaymentRequest,
+            ) -> std::result::Result<LndPaymentStream, tonic::Status> {
+                let (_tx, rx) = futures_mpsc::unbounded();
+                Ok(Box::pin(rx))
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()?;
+
+        let make_hash = |i: u16| -> Hash256 {
+            let mut b = [0u8; 32];
+            b[0] = (i >> 8) as u8;
+            b[1] = (i & 0xff) as u8;
+            Hash256::from(b)
+        };
+
+        // --- Part 1 (Review #7): 101 restored invoices -> evict 1 active -> 101st MUST start ---
+        {
+            let client = Arc::new(CapacityMockLnd::default());
+            for i in 1..=101u16 {
+                client
+                    .states
+                    .lock()
+                    .unwrap()
+                    .insert(make_hash(i), lnd_lnrpc::invoice::InvoiceState::Open);
+            }
+            // Mark invoice #1 as Canceled so eviction frees its active slot.
+            client
+                .states
+                .lock()
+                .unwrap()
+                .insert(make_hash(1), lnd_lnrpc::invoice::InvoiceState::Canceled);
+
+            let port = Arc::new(OutputPort::<CchTrackingEvent>::default());
+            let (actor, _handle) = rt.block_on(async {
+                Actor::spawn(
+                    None,
+                    LndTrackerActor,
+                    LndTrackerArgs {
+                        port,
+                        lnd_connection: LndConnectionInfo::new(
+                            "https://127.0.0.1:10009".parse().unwrap(),
+                            None,
+                            None,
+                        )
+                        .with_clients(client.clone(), client.clone()),
+                        token: CancellationToken::new(),
+                        tracker: TaskTracker::new(),
+                    },
+                )
+                .await
+            })?;
+
+            for i in 1..=101u16 {
+                let h = make_hash(i);
+                actor.send_message(LndTrackerMessage::RestoreInvoiceTracking {
+                    payment_hash: h,
+                    accepted: false,
+                })?;
+                actor.send_message(LndTrackerMessage::TrackInvoice(h))?;
+            }
+            rt.block_on(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            });
+            ensure!(
+                !client.subscribed.lock().unwrap().contains(&make_hash(101)),
+                "101st restored invoice should initially be queued behind 100 active trackers"
+            );
+
+            // Advance virtual Unix clock past the 15-minute unpaid TTL, then trigger eviction.
+            self.advance_clock_by(16 * 60 * 1000);
+            let _res = rt.block_on(async {
+                ractor::call_t!(
+                    actor,
+                    |reply| LndTrackerMessage::ReserveInvoiceTracking(make_hash(200), reply),
+                    5_000
+                )
+            })?;
+            rt.block_on(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            });
+            ensure!(
+                client.subscribed.lock().unwrap().contains(&make_hash(101)),
+                "BUG REPRODUCED (Review #7): evicting active invoice #1 did NOT drain invoice_queue to start the 101st restored invoice!"
+            );
+        }
+
+        // --- Part 2 (Review #6): Live creator Reserved slot must NOT be reclaimed on NotFound ---
+        {
+            let client = Arc::new(CapacityMockLnd::default());
+            // Fill 99 restored Open invoices + 1 live creator Reserved invoice (absent in LND -> NotFound).
+            for i in 1..=99u16 {
+                client
+                    .states
+                    .lock()
+                    .unwrap()
+                    .insert(make_hash(i), lnd_lnrpc::invoice::InvoiceState::Open);
+            }
+            let live_creator_hash = make_hash(100);
+            // live_creator_hash is intentionally absent from `client.states` -> returns NotFound!
+
+            let port = Arc::new(OutputPort::<CchTrackingEvent>::default());
+            let (actor, _handle) = rt.block_on(async {
+                Actor::spawn(
+                    None,
+                    LndTrackerActor,
+                    LndTrackerArgs {
+                        port,
+                        lnd_connection: LndConnectionInfo::new(
+                            "https://127.0.0.1:10009".parse().unwrap(),
+                            None,
+                            None,
+                        )
+                        .with_clients(client.clone(), client.clone()),
+                        token: CancellationToken::new(),
+                        tracker: TaskTracker::new(),
+                    },
+                )
+                .await
+            })?;
+
+            for i in 1..=99u16 {
+                let h = make_hash(i);
+                actor.send_message(LndTrackerMessage::RestoreInvoiceTracking {
+                    payment_hash: h,
+                    accepted: false,
+                })?;
+                actor.send_message(LndTrackerMessage::TrackInvoice(h))?;
+            }
+            let live_res = rt.block_on(async {
+                ractor::call_t!(
+                    actor,
+                    |reply| LndTrackerMessage::ReserveInvoiceTracking(live_creator_hash, reply),
+                    5_000
+                )
+            })?;
+            ensure!(live_res == InvoiceTrackingReservationResult::Reserved);
+
+            // Advance past 15-minute TTL while live_creator_hash is still awaiting LND creation.
+            self.advance_clock_by(16 * 60 * 1000);
+            let thief_res = rt.block_on(async {
+                ractor::call_t!(
+                    actor,
+                    |reply| LndTrackerMessage::ReserveInvoiceTracking(make_hash(201), reply),
+                    5_000
+                )
+            })?;
+            ensure!(
+                thief_res == InvoiceTrackingReservationResult::CapacityExceeded,
+                "BUG REPRODUCED (Review #6): live invoice creator's Reserved slot was reclaimed on NotFound while creator was still awaiting LND (thief_res={thief_res:?})!"
+            );
+        }
+
+        // --- Part 3 (Review #5): Slow 600ms LND lookups at capacity must stay bounded (< 1s) ---
+        {
+            let client = Arc::new(CapacityMockLnd::default());
+            *client.lookup_delay.lock().unwrap() = Duration::from_millis(600);
+            for i in 1..=100u16 {
+                client
+                    .states
+                    .lock()
+                    .unwrap()
+                    .insert(make_hash(i), lnd_lnrpc::invoice::InvoiceState::Open);
+            }
+
+            let port = Arc::new(OutputPort::<CchTrackingEvent>::default());
+            let (actor, _handle) = rt.block_on(async {
+                Actor::spawn(
+                    None,
+                    LndTrackerActor,
+                    LndTrackerArgs {
+                        port,
+                        lnd_connection: LndConnectionInfo::new(
+                            "https://127.0.0.1:10009".parse().unwrap(),
+                            None,
+                            None,
+                        )
+                        .with_clients(client.clone(), client.clone()),
+                        token: CancellationToken::new(),
+                        tracker: TaskTracker::new(),
+                    },
+                )
+                .await
+            })?;
+
+            for i in 1..=100u16 {
+                let h = make_hash(i);
+                actor.send_message(LndTrackerMessage::RestoreInvoiceTracking {
+                    payment_hash: h,
+                    accepted: false,
+                })?;
+                actor.send_message(LndTrackerMessage::TrackInvoice(h))?;
+            }
+            self.advance_clock_by(16 * 60 * 1000);
+
+            // Must reply within the 1-second receive_btc RPC budget!
+            let call_res = rt.block_on(async {
+                ractor::call_t!(
+                    actor,
+                    |reply| LndTrackerMessage::ReserveInvoiceTracking(make_hash(202), reply),
+                    1_000
+                )
+            });
+            ensure!(
+                call_res.is_ok(),
+                "BUG REPRODUCED (Review #5): sequential 600ms LND reconciliation lookups exceeded the 1s RPC deadline and stalled LndTrackerActor mailbox (lookups={})!",
+                *client.lookup_count.lock().unwrap()
+            );
+        }
+
+        self.runtime.note("Probe CchLndCapacityEviction passed");
+        Ok(())
+    }
 }
