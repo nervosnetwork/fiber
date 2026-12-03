@@ -2468,7 +2468,12 @@ impl Driver {
 
         let mut rng = StdRng::seed_from_u64(seed ^ 0x5354_414c_4548_4f4c);
         let Some(edge) = edges.iter().find(|e| {
-            self.runtime.node_available(e.receiver)
+            self.runtime.node_available(e.sender)
+                && self.runtime.node_available(e.receiver)
+                && self
+                    .runtime
+                    .channel(e.sender, &e.channel)
+                    .is_some_and(|st| st.is_ready() && !st.reestablishing)
                 && self
                     .runtime
                     .channel(e.receiver, &e.channel)
@@ -2537,6 +2542,16 @@ impl Driver {
         );
         drop(store);
 
+        // Isolate `node` from `edge.sender` while `stale_ch` is loaded so the peer never sees a
+        // synthetic `ChannelState::Stale` reestablish frame and desyncs before `orig_ch` is
+        // restored.
+        let peer_partition = Fault::Partition {
+            from: node,
+            to: edge.sender,
+            one_way: false,
+        }
+        .inject(&mut self.runtime)?;
+
         // Restart `node` so startup recovery runs `retry_hold_tlc_sets` and
         // `restore_persisted_offline_channels` over the `ChannelState::Stale` channel.
         self.runtime.crash(node);
@@ -2556,24 +2571,47 @@ impl Driver {
             "PR #1798 #7: quarantined ChannelState::Stale channel erroneously published CkbInvoiceStatus::Received on startup recovery (status={inv_status:?})"
         );
 
-        // Restore the original channel state and clean up the synthetic hold row.
+        // Restore the original channel state, heal the partition, and wait for ALL live channels
+        // on `node` (and their peer counterparts) to finish reestablishing so LivenessOracle sees
+        // a clean post-probe mesh.
         reopened_store.insert_channel_actor_state(orig_ch);
         reopened_store.remove_payment_hold_tlc(&payment_hash, &stale_ch_id, synth_tlc_id);
         drop(reopened_store);
         self.runtime.crash(node);
         self.step()?;
+        peer_partition.heal(&mut self.runtime);
         self.runtime.restart(node);
+        let node_count = self.runtime.nodes.borrow().len();
         self.until(
-            "node recovers and reestablishes channel after restoring original channel state",
+            "node recovers and reestablishes all channels after restoring original channel state",
             |s| {
-                let online = s.runtime.node_available(node)
-                    && s.runtime
-                        .channel(node, &stale_ch_id)
-                        .is_none_or(|st| !st.reestablishing)
-                    && s.runtime
-                        .channel(edge.sender, &stale_ch_id)
-                        .is_none_or(|st| !st.reestablishing);
-                Ok(online.then_some(()))
+                if !s.runtime.node_available(node) {
+                    return Ok(None);
+                }
+                let node_store = s.runtime.store(node)?;
+                let all_reestablished =
+                    node_store
+                        .get_channel_states(None)
+                        .into_iter()
+                        .all(|(_, ch_id, _)| {
+                            let Some(st) = s.runtime.channel(node, &ch_id) else {
+                                return true;
+                            };
+                            if st.is_closed() {
+                                return true;
+                            }
+                            if st.reestablishing {
+                                return false;
+                            }
+                            // Also ensure the remote peer side (if open) finished reestablishing.
+                            (0..node_count).all(|peer| {
+                                peer == node
+                                    || s.runtime
+                                        .channel(peer, &ch_id)
+                                        .is_none_or(|pst| pst.is_closed() || !pst.reestablishing)
+                            })
+                        });
+                Ok(all_reestablished.then_some(()))
             },
         )?;
         self.coverage.hit("stale_channel_hold_recovery_no_received");

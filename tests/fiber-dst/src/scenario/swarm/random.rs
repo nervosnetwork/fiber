@@ -788,8 +788,8 @@ impl Driver {
             self.run_random_network_types_chaos(seed, topology, &edges)?;
             self.run_seeded_cch_chaos_probe(seed)?;
             self.run_seeded_gossip_stale_spent_chaos_probe(seed)?;
-            self.run_seeded_revoked_commitment_breach_probe(seed, &edges, &excluded)?;
             self.run_random_stale_channel_hold_recovery_probe(&edges, seed)?;
+            self.run_seeded_revoked_commitment_breach_probe(seed, &edges, &excluded)?;
             self.run_random_pending_offer_eviction_probe(&edges, seed)?;
         }
         ensure!(reconciled == payments);
