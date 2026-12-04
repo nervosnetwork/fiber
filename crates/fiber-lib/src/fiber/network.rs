@@ -7958,19 +7958,41 @@ where
 {
     #[cfg(not(target_arch = "wasm32"))]
     fn hosted_tenant_activity(&self) -> HostedTenantActivity {
-        let active_tlcs = self
-            .store
-            .get_all_channel_states()
-            .into_iter()
-            .map(|channel| channel.tlc_state.all_tlcs().count())
+        let all_channels = self.store.get_all_channel_states();
+        let active_tlcs = all_channels
+            .iter()
+            .map(|channel| {
+                let pending_delivery = usize::from(channel.has_pending_tlc_delivery());
+                if matches!(
+                    channel.state,
+                    ChannelState::Closed(flags)
+                        if !flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+                ) {
+                    return pending_delivery;
+                }
+                let live_tlcs = channel
+                    .tlc_state
+                    .all_tlcs()
+                    .filter(|tlc| {
+                        !(tlc.removed_confirmed_at.is_some()
+                            && tlc.applied_flags.contains(AppliedFlags::REMOVE))
+                    })
+                    .count();
+                live_tlcs + pending_delivery
+            })
             .sum();
+        let closing_channels = all_channels
+            .iter()
+            .filter(|channel| matches!(channel.state, ChannelState::ShuttingDown(_)))
+            .count();
         HostedTenantActivity {
             inflight_payments: self.inflight_payments.len(),
             active_tlcs,
             pending_channel_operations: self.pending_channels.len()
                 + self.to_be_accepted_channels.map.len()
                 + self.pending_external_funding_replies.len()
-                + self.pending_remove_tlcs.len(),
+                + self.pending_remove_tlcs.len()
+                + closing_channels,
         }
     }
 
