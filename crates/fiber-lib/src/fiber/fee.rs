@@ -33,6 +33,16 @@ const FEE_RATE_WEIGHT_SCALE: u128 = 1000;
 /// of room for legitimate fee spikes while keeping the worst-case fee tiny.
 pub(crate) const MAX_FUNDING_FEE_RATE: u64 = DEFAULT_FEE_RATE * 100;
 
+/// Maximum commitment fee rate a peer may request.
+///
+/// The commitment fee rate is supplied by the channel opener and also acts as
+/// the lower bound on cooperative shutdown fee rates (`check_shutdown_fee_rate`).
+/// Without an upper bound a malicious opener with a large reserve can force an
+/// acceptor with a default reserve into a channel it can never cooperatively
+/// close. 100x the default rate leaves ample room for legitimate fee spikes
+/// while keeping the worst-case commitment fee well below the default reserve.
+pub(crate) const MAX_COMMITMENT_FEE_RATE: u64 = DEFAULT_COMMITMENT_FEE_RATE * 100;
+
 fn commitment_tx_size(udt_type_script: &Option<Script>) -> usize {
     let commitment_lock_args_len = ChannelFeatures::LOCK_ARGS_LEN;
     let commitment_lock_script = get_script_by_contract(
@@ -290,6 +300,12 @@ pub(crate) fn check_open_channel_parameters(
             ))
         })?;
     check_commitment_reserved_fee(commitment_fee_rate, udt_type_script, reserved_fee)?;
+    if commitment_fee_rate > MAX_COMMITMENT_FEE_RATE {
+        return Err(ProcessingChannelError::InvalidParameter(format!(
+            "Commitment fee rate {} is greater than the maximum {}",
+            commitment_fee_rate, MAX_COMMITMENT_FEE_RATE,
+        )));
+    }
 
     // commitment_delay_epoch
     let epoch = EpochNumberWithFraction::from_full_value_unchecked(commitment_delay_epoch);
@@ -376,5 +392,19 @@ pub(crate) fn check_tlc_delta_with_epochs(
         )));
     }
 
+    Ok(())
+}
+
+pub const MAX_TLC_FEE_PROPORTIONAL_MILLIONTHS: u128 = u64::MAX as u128;
+
+pub(crate) fn check_tlc_fee_proportional_millionths(
+    tlc_fee_proportional_millionths: u128,
+) -> ProcessingChannelResult {
+    if tlc_fee_proportional_millionths > MAX_TLC_FEE_PROPORTIONAL_MILLIONTHS {
+        return Err(ProcessingChannelError::InvalidParameter(format!(
+            "TLC fee proportional millionths {} exceeds maximum allowed value {}",
+            tlc_fee_proportional_millionths, MAX_TLC_FEE_PROPORTIONAL_MILLIONTHS
+        )));
+    }
     Ok(())
 }

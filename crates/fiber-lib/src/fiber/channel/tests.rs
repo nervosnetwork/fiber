@@ -148,7 +148,7 @@ async fn test_review_unchanged_tlc_does_not_republish_payment() {
         store,
         None,
     );
-    state.notify_payment_hash_v2(hash);
+    state.pending_payment_notifications.insert(hash.into());
     for _ in 0..3 {
         actor.persist_state_and_publish_pending_effects(&mut state);
     }
@@ -786,6 +786,7 @@ fn reject_invalid_script_hash_type_in_channel_validation_and_tenant_opening() {
         DEFAULT_COMMITMENT_FEE_RATE,
         &None,
         &invalid_script,
+        &Script::default(),
         1,
         1,
     )
@@ -799,6 +800,7 @@ fn reject_invalid_script_hash_type_in_channel_validation_and_tenant_opening() {
         14_200_000_000,
         DEFAULT_COMMITMENT_FEE_RATE,
         &Some(invalid_script.clone()),
+        &Script::default(),
         &Script::default(),
         1,
         1,
