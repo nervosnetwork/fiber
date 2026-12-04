@@ -717,16 +717,13 @@ async fn tenant_supervisor_hydrates_evicts_and_enforces_capacity() {
     supervisor.ensure(&u1).await.unwrap();
     assert_eq!(starts.load(Ordering::Relaxed), 1);
     assert_eq!(supervisor.active_count(), 1);
-    assert_eq!(
-        supervisor.ensure(&u2).await,
-        Err("active tenant limit 1 reached".to_string())
-    );
-
-    assert!(supervisor.evict(&u1.tenant_id).await.unwrap());
-    assert!(!supervisor.is_active(&u1.tenant_id));
+    // Idle u1 is automatically evicted when u2 activates at capacity 1.
     supervisor.ensure(&u2).await.unwrap();
+    assert!(!supervisor.is_active(&u1.tenant_id));
     assert!(supervisor.is_active(&u2.tenant_id));
     assert_eq!(starts.load(Ordering::Relaxed), 2);
+    assert!(supervisor.evict(&u2.tenant_id).await.unwrap());
+    assert!(!supervisor.is_active(&u2.tenant_id));
 }
 
 #[tokio::test]
@@ -3696,10 +3693,11 @@ async fn transient_payment_outcome_retries_delivery_before_deadline() {
             ))
             .unwrap();
         // The query is ordered after the notification in the service mailbox.
-        let after = ractor::call!(service, |reply| LspServiceMessage::GetPaymentDelivery(
+        let after = ractor::call!(service, |reply| LspServiceMessage::GetPaymentDelivery {
             payment_hash,
-            reply
-        ))
+            tenant_id: None,
+            reply,
+        })
         .unwrap()
         .unwrap()
         .unwrap();
@@ -4723,6 +4721,7 @@ async fn hosted_channel_admission_quota_releases_closed_channels_enforces_global
                 fiber_actor: crate::fiber::FiberActorRef::from_network(&actor),
                 store: tenant_store,
                 config: crate::FiberConfig::default(),
+                runtime_lease: None,
             };
             Ok(
                 HostedTenantRuntime::network_backed(record.tenant_pubkey, actor)
@@ -5375,6 +5374,7 @@ async fn hosted_channel_admission_quota_serializes_concurrent_opens_and_releases
                 fiber_actor: crate::fiber::FiberActorRef::from_network(&actor),
                 store: tenant_store,
                 config: crate::FiberConfig::default(),
+                runtime_lease: None,
             };
             Ok(
                 HostedTenantRuntime::network_backed(record.tenant_pubkey, actor)
