@@ -1864,11 +1864,7 @@ where
             return Err(Error::SendPaymentError(error));
         }
 
-        for attempt in &result {
-            session.append_attempt(attempt.clone());
-        }
-
-        return Ok(result);
+        Ok(result)
     }
 
     async fn apply_trampoline_forwarding_fee(
@@ -2046,11 +2042,16 @@ where
         error: &str,
         retryable: bool,
     ) {
-        if !retryable && !session.active_attempts().iter().any(|a| a.id != attempt.id) {
+        let should_retry = retryable && session.can_retry();
+        attempt.set_failed_status(error, should_retry);
+        let terminal_session = attempt.is_failed()
+            && !session.status.is_final()
+            && !session.active_attempts().iter().any(|a| a.id != attempt.id);
+        // Persist the terminal session decision before updating the attempt so a crash between
+        // writes cannot restore a non-retryable failure as `Created` with 0 active attempts.
+        if terminal_session {
             self.set_payment_fail_with_error(session, error, error_code);
         }
-
-        attempt.set_failed_status(error, retryable && session.can_retry());
         if !session.is_dry_run() {
             self.store.insert_attempt(attempt.clone());
         }
@@ -2155,6 +2156,9 @@ where
             })?;
 
         for attempt in attempts.iter_mut() {
+            // A dispatch error can end this loop. Later planned shards must not
+            // count as active work when deciding how to handle that error.
+            session.append_attempt(attempt.clone());
             self.send_attempt(myself.clone(), state, &mut session, attempt)
                 .await?;
         }
@@ -2785,7 +2789,10 @@ where
         // will not store the payment session and send the onion packet
         if payment_data.dry_run {
             let mut payment_session = PaymentSession::new_session(&self.store, payment_data, 0);
-            self.build_payment_routes(&mut payment_session).await?;
+            let routes = self.build_payment_routes(&mut payment_session).await?;
+            for attempt in routes {
+                payment_session.append_attempt(attempt);
+            }
             return Ok(SendPaymentResponse::from_session(
                 payment_session,
                 &self.store,
