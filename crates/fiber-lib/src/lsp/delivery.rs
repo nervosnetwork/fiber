@@ -198,13 +198,7 @@ pub trait LspPaymentDeliveryStore: Clone + Send + Sync + 'static {
         &self,
         tenant_pubkey: &Pubkey,
         payment_hash: &Hash256,
-    ) -> Result<Vec<LspPaymentDelivery>, String> {
-        Ok(self
-            .list_lsp_payment_deliveries_by_payment_hash(payment_hash)?
-            .into_iter()
-            .filter(|delivery| delivery.request.next_node_id == *tenant_pubkey)
-            .collect())
-    }
+    ) -> Result<Vec<LspPaymentDelivery>, String>;
 }
 
 fn append_upstream_tlc_key(bytes: &mut Vec<u8>, key: &LspPaymentDeliveryKey) {
