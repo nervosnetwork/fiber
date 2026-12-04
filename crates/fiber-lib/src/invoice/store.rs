@@ -23,6 +23,24 @@ pub trait InvoiceStore {
         let _ = id;
         false
     }
+
+    /// Atomically transition a `Received` invoice without a preimage to `Expired`.
+    ///
+    /// Returns `Ok(true)` if the invoice was in `Received` status (with no preimage) and was
+    /// transitioned to `Expired`, or `Ok(false)` if it was already in another status or had a
+    /// preimage.
+    fn expire_received_invoice_if_unsettled(&self, id: &Hash256) -> Result<bool, InvoiceError> {
+        if self.get_invoice_status(id) != Some(CkbInvoiceStatus::Received) {
+            return Ok(false);
+        }
+        self.update_invoice_status(id, CkbInvoiceStatus::Expired)?;
+        Ok(true)
+    }
+
+    /// Return payment hashes of all invoices currently in `Received` status.
+    fn list_received_invoice_hashes(&self) -> Vec<Hash256> {
+        Vec::new()
+    }
 }
 
 pub trait PreimageStore {

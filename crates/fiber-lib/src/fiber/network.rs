@@ -118,7 +118,10 @@ use crate::fiber::types::{
     TxSignatures,
 };
 use crate::fiber::{
-    settle_tlc_set_command::{SettleOnChainFulfilledInvoiceCommand, TlcSettlement},
+    settle_tlc_set_command::{
+        expire_received_invoice_if_unfulfillable, reconcile_received_invoices_expiry,
+        SettleOnChainFulfilledInvoiceCommand, TlcSettlement,
+    },
     SettleTlcSetCommand,
 };
 use crate::invoice::{
@@ -1010,6 +1013,8 @@ pub enum FiberActorCommand {
     SettleReceivedHoldTlcSet(Hash256),
     // Settle an invoice from received TLCs already reconciled as fulfilled on-chain.
     SettleOnChainFulfilledInvoice(Hash256),
+    // Expire a Received manual invoice if no claimable received TLCs remain.
+    ReconcileReceivedInvoiceExpiry(Hash256),
     /// Reconcile one origin-payer attempt from a channel-scoped on-chain fulfill proof.
     ReconcileOnChainPayerTlc {
         channel_id: Hash256,
@@ -3111,6 +3116,9 @@ where
             FiberActorCommand::SettleOnChainFulfilledInvoice(payment_hash) => {
                 self.settle_onchain_fulfilled_invoice(payment_hash);
             }
+            FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash) => {
+                self.reconcile_received_invoice_expiry(&myself, payment_hash);
+            }
             FiberActorCommand::GetV2PaymentExecution(hash, attempt_id, reply) => {
                 let execution = attempt_id
                     .and_then(|id| self.store.get_attempt(hash, id))
@@ -3468,7 +3476,7 @@ where
                     }
                 }
 
-                self.retry_hold_tlc_sets(&myself);
+                self.retry_hold_tlc_sets(&myself, false);
             }
             FiberActorCommand::OpenChannel(open_channel, reply) => {
                 let network_graph = self.network_graph.clone();
@@ -5021,35 +5029,156 @@ where
         SettleOnChainFulfilledInvoiceCommand::new(payment_hash, &self.store).run();
     }
 
-    fn retry_hold_tlc_sets(&self, myself: &FiberActorRef) {
-        let current_time = now_timestamp_as_millis_u64();
-        for (payment_hash, hold_tlcs) in self.store.get_node_hold_tlcs() {
-            if self.store.get_preimage(&payment_hash).is_some() {
+    fn is_hold_tlc_row_stale_in_channel(
+        channel: Option<&ChannelActorState>,
+        hold_tlc: &crate::fiber::types::HoldTlc,
+    ) -> bool {
+        let Some(channel) = channel else {
+            return true;
+        };
+        match channel.tlc_state.get(&TLCId::Received(hold_tlc.tlc_id)) {
+            None => true,
+            Some(tlc) => {
+                let channel_permanently_closed = matches!(
+                    channel.state,
+                    ChannelState::Closed(flags)
+                        if !flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+                );
+                tlc.forwarding_tlc.is_some()
+                    || (tlc.removed_reason.is_some()
+                        && (tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                            || channel_permanently_closed))
+            }
+        }
+    }
+
+    fn reconcile_received_invoice_expiry(&self, myself: &FiberActorRef, payment_hash: Hash256) {
+        if expire_received_invoice_if_unfulfillable(&self.store, payment_hash)
+            && !self.store.get_payment_hold_tlcs(payment_hash).is_empty()
+        {
+            let _ = myself.send_message(FiberActorMessage::new_command(
+                FiberActorCommand::SettleHoldTlcSet(payment_hash),
+            ));
+        }
+    }
+
+    fn reconcile_received_invoices_without_holds(&self, myself: &FiberActorRef) {
+        for payment_hash in reconcile_received_invoices_expiry(&self.store) {
+            if !self.store.get_payment_hold_tlcs(payment_hash).is_empty() {
+                let _ = myself.send_message(FiberActorMessage::new_command(
+                    FiberActorCommand::SettleHoldTlcSet(payment_hash),
+                ));
+            }
+        }
+    }
+
+    fn retry_hold_tlc_sets(&self, myself: &FiberActorRef, rearm_timeouts: bool) {
+        let mut hold_sets: Vec<_> = self.store.get_node_hold_tlcs().into_iter().collect();
+        hold_sets.sort_unstable_by_key(|(payment_hash, _)| *payment_hash);
+        if hold_sets.is_empty() {
+            if rearm_timeouts {
+                self.reconcile_received_invoices_without_holds(myself);
+            }
+            return;
+        }
+
+        // Load each referenced channel at most once per sweep (#14).
+        let mut channel_cache: HashMap<Hash256, Option<ChannelActorState>> = HashMap::new();
+        for (_, hold_tlcs) in &hold_sets {
+            for hold_tlc in hold_tlcs {
+                channel_cache
+                    .entry(hold_tlc.channel_id)
+                    .or_insert_with(|| self.store.get_channel_actor_state(&hold_tlc.channel_id));
+            }
+        }
+
+        for (payment_hash, hold_tlcs) in hold_sets {
+            // Reconcile stale hold rows left behind by a crash between saving a failed removal
+            // and deleting the hold row, even when the invoice is `Received` without a preimage.
+            let mut live_hold_tlcs = Vec::with_capacity(hold_tlcs.len());
+            for hold_tlc in hold_tlcs {
+                let channel = channel_cache
+                    .get(&hold_tlc.channel_id)
+                    .and_then(|c| c.as_ref());
+                if Self::is_hold_tlc_row_stale_in_channel(channel, &hold_tlc) {
+                    self.store.remove_payment_hold_tlc(
+                        &payment_hash,
+                        &hold_tlc.channel_id,
+                        hold_tlc.tlc_id,
+                    );
+                } else {
+                    live_hold_tlcs.push(hold_tlc);
+                }
+            }
+            let eligible_hold_tlcs: Vec<_> = live_hold_tlcs
+                .into_iter()
+                .filter(|hold_tlc| {
+                    channel_cache
+                        .get(&hold_tlc.channel_id)
+                        .and_then(|c| c.as_ref())
+                        .is_some_and(|channel| channel.ensure_v2_not_quarantined().is_ok())
+                })
+                .collect();
+            if eligible_hold_tlcs.is_empty() {
+                self.reconcile_received_invoice_expiry(myself, payment_hash);
+                continue;
+            }
+
+            let has_preimage = self.store.get_preimage(&payment_hash).is_some();
+            let invoice_status = self.store.get_invoice_status(&payment_hash);
+            if has_preimage {
+                // Give a complete set the chance to enter Received before handling timeouts.
+                // An incomplete MPP set can also have a preimage while its invoice is Open.
                 myself
                     .send_message(FiberActorMessage::new_command(
                         FiberActorCommand::SettleReceivedHoldTlcSet(payment_hash),
                     ))
                     .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            }
+            if invoice_status == Some(CkbInvoiceStatus::Received) {
                 continue;
             }
 
-            let already_timeout = hold_tlcs
-                .iter()
-                .any(|hold_tlc| current_time >= hold_tlc.hold_expire_at);
-            if already_timeout {
-                debug!("Timeout {payment_hash} hold tlcs {}", hold_tlcs.len());
-                for hold_tlc in hold_tlcs {
+            // Preserve set-wide expiry for hold invoices that don't have a preimage yet.
+            let check_now = now_timestamp_as_millis_u64();
+            let hold_set_expired = !has_preimage
+                && eligible_hold_tlcs
+                    .iter()
+                    .any(|hold_tlc| check_now >= hold_tlc.hold_expire_at);
+
+            // Recover receipt of a complete, unexpired manual hold invoice (Open -> Received)
+            // after a crash between persisting the final shard and processing its notification (#4).
+            if !has_preimage && !hold_set_expired && invoice_status == Some(CkbInvoiceStatus::Open)
+            {
+                myself
+                    .send_message(FiberActorMessage::new_command(
+                        FiberActorCommand::SettleHoldTlcSet(payment_hash),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            }
+            for hold_tlc in eligible_hold_tlcs {
+                let timeout = move || {
+                    FiberActorMessage::new_command(FiberActorCommand::TimeoutHoldTlc(
+                        payment_hash,
+                        hold_tlc.channel_id,
+                        hold_tlc.tlc_id,
+                    ))
+                };
+                let arm_now = now_timestamp_as_millis_u64();
+                if hold_set_expired || arm_now >= hold_tlc.hold_expire_at {
                     myself
-                        .send_message(FiberActorMessage::new_command(
-                            FiberActorCommand::TimeoutHoldTlc(
-                                payment_hash,
-                                hold_tlc.channel_id,
-                                hold_tlc.tlc_id,
-                            ),
-                        ))
+                        .send_message(timeout())
                         .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+                } else if rearm_timeouts {
+                    myself.send_after(
+                        Duration::from_millis(hold_tlc.hold_expire_at - arm_now),
+                        timeout,
+                    );
                 }
             }
+        }
+        if rearm_timeouts {
+            self.reconcile_received_invoices_without_holds(myself);
         }
     }
 
@@ -5059,8 +5188,8 @@ where
         state: &mut FiberActorState<S, C>,
         payment_hashes: HashSet<PaymentSessionKey>,
     ) {
-        // Trigger hold tlc fulfill retry and timeout checks at startup.
-        self.retry_hold_tlc_sets(myself);
+        // Restore hold timers lost on restart using their original deadlines.
+        self.retry_hold_tlc_sets(myself, true);
         // Recover only channel-owned work and indexed attempts. Scanning payment
         // history here makes every restart grow with the node's lifetime traffic.
         for payment_hash in payment_hashes {
@@ -5594,10 +5723,13 @@ where
             return Err(SettleInvoiceError::HashMismatch);
         }
 
-        // Allow only settling Received invoice. When the invoice is Received, it's safe to notify
-        // that the preimage can be revealed.
+        // Allow only settling Received invoice
         match self.store.get_invoice_status(&payment_hash) {
-            Some(CkbInvoiceStatus::Received) => {}
+            Some(CkbInvoiceStatus::Received) => {
+                if expire_received_invoice_if_unfulfillable(&self.store, payment_hash) {
+                    return Err(SettleInvoiceError::InvoiceAlreadyExpired);
+                }
+            }
             Some(CkbInvoiceStatus::Open) => {
                 if invoice.is_expired() {
                     return Err(SettleInvoiceError::InvoiceAlreadyExpired);
