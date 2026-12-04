@@ -774,6 +774,13 @@ where
         return false;
     }
 
+    // For an unexpired MPP invoice with remaining claimable shards, keep the invoice in
+    // `Received` while the remaining shards are still held (the payer may retry a failed
+    // shard). Only auto-expire once no claimable shards remain or the invoice has expired.
+    if invoice.allow_mpp() && !claimable_tlcs.is_empty() && !invoice.is_expired() {
+        return false;
+    }
+
     match store.expire_received_invoice_if_unsettled(&payment_hash) {
         Ok(expired) => expired,
         Err(err) => {
