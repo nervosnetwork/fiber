@@ -285,7 +285,8 @@ pub async fn fiber(
                 network_graph.clone(),
                 default_shutdown_script,
             )
-            .await;
+            .await
+            .map_err(|error| exit_to_js(ExitMessage(error)))?;
 
             if fiber_config.standalone_watchtower_rpc_url.is_none()
                 && fiber_config.disable_built_in_watchtower.unwrap_or_default()
