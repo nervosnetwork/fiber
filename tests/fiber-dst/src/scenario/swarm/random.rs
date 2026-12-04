@@ -2494,12 +2494,9 @@ impl Driver {
                 raw_payload: standalone,
                 reply,
             })?;
-            let resp_json: serde_json::Value = serde_json::from_str(&resp).with_context(|| {
-                format!("chaos RPC-01: standalone watchtower notification accepted (body={resp:?})")
-            })?;
             ensure!(
-                resp_json.get("error").is_some(),
-                "chaos RPC-01: standalone watchtower notification not rejected: {resp_json}"
+                resp.trim().is_empty() || resp.trim() == "null",
+                "chaos RPC-01: rejected standalone watchtower notification must remain silent per JSON-RPC 2.0 (body={resp:?})"
             );
 
             let batch = json!([
@@ -2522,15 +2519,9 @@ impl Driver {
                     raw_payload: batch,
                     reply,
                 })?;
-            let batch_json: serde_json::Value =
-                serde_json::from_str(&batch_resp).with_context(|| {
-                    format!(
-                        "chaos RPC-01: batch watchtower notification accepted (body={batch_resp:?})"
-                    )
-                })?;
             ensure!(
-                batch_json.get("error").is_some(),
-                "chaos RPC-01: batch watchtower notification not rejected: {batch_json}"
+                batch_resp.trim().is_empty() || batch_resp.trim() == "null",
+                "chaos RPC-01: batch of only rejected watchtower notifications must remain silent per JSON-RPC 2.0 (body={batch_resp:?})"
             );
 
             let store = self.runtime.store(lsp_node)?;
