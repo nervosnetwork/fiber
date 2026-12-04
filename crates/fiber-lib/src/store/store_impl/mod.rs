@@ -75,6 +75,7 @@ pub struct Store {
     watchtower_quota_counts: Arc<parking_lot::Mutex<WatchtowerQuotaCounts>>,
     #[cfg(feature = "watchtower")]
     onchain_tlc_settlement_write_lock: Arc<parking_lot::Mutex<()>>,
+    invoice_status_write_lock: Arc<parking_lot::Mutex<()>>,
 }
 
 #[cfg(feature = "watchtower")]
@@ -191,6 +192,7 @@ impl Store {
             watchtower_quota_counts: self.watchtower_quota_counts.clone(),
             #[cfg(feature = "watchtower")]
             onchain_tlc_settlement_write_lock: self.onchain_tlc_settlement_write_lock.clone(),
+            invoice_status_write_lock: self.invoice_status_write_lock.clone(),
         }
     }
 
@@ -752,6 +754,7 @@ pub(crate) fn open_store_with_migrations<P: AsRef<Path>>(
         ),
         #[cfg(feature = "watchtower")]
         onchain_tlc_settlement_write_lock: Arc::new(parking_lot::Mutex::new(())),
+        invoice_status_write_lock: Arc::new(parking_lot::Mutex::new(())),
     })
 }
 
@@ -804,6 +807,7 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
         ),
         #[cfg(feature = "watchtower")]
         onchain_tlc_settlement_write_lock: Arc::new(parking_lot::Mutex::new(())),
+        invoice_status_write_lock: Arc::new(parking_lot::Mutex::new(())),
     };
     let mut errors = HashSet::new();
 
@@ -1734,6 +1738,15 @@ impl ChannelActorStateStore for Store {
         self.channel_states().insert(state)
     }
 
+    fn insert_channel_actor_state_with_hold_tlcs(
+        &self,
+        state: ChannelActorState,
+        hold_tlcs: &[(Hash256, HoldTlc)],
+    ) {
+        self.channel_states()
+            .insert_with_hold_tlcs(state, hold_tlcs)
+    }
+
     fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState) {
         self.channel_states().move_to(old_id, state)
     }
@@ -1777,6 +1790,23 @@ impl ChannelActorStateStore for Store {
                 (pubkey, channel_id.into(), state)
             })
             .collect()
+    }
+
+    fn get_channel_ids_by_payment_hash(&self, payment_hash: &Hash256) -> Vec<Hash256> {
+        let prefix = [&[PAYMENT_HASH_CHANNEL_ID_PREFIX][..], payment_hash.as_ref()].concat();
+        let take_prefix = prefix.clone();
+        self.collect_iterator(
+            prefix,
+            IteratorDirection::Forward,
+            Box::new(move |key| key.starts_with(&take_prefix)),
+            0,
+        )
+        .into_iter()
+        .filter_map(|kv| {
+            let channel_id: [u8; 32] = kv.key.get(33..)?.try_into().ok()?;
+            Some(channel_id.into())
+        })
+        .collect()
     }
 
     fn other_channel_has_pending_payment_hash(
@@ -2136,11 +2166,14 @@ impl InvoiceStore for Store {
         id: &Hash256,
         status: crate::invoice::CkbInvoiceStatus,
     ) -> Result<(), InvoiceError> {
-        self.get_invoice(id).ok_or(InvoiceError::InvoiceNotFound)?;
-        let mut batch = self.batch();
-        let kv = KeyValue::CkbInvoiceStatus(*id, status);
-        batch.put(kv.key(), kv.value());
-        batch.commit();
+        {
+            let _guard = self.invoice_status_write_lock.lock();
+            self.get_invoice(id).ok_or(InvoiceError::InvoiceNotFound)?;
+            let mut batch = self.batch();
+            let kv = KeyValue::CkbInvoiceStatus(*id, status);
+            batch.put(kv.key(), kv.value());
+            batch.commit();
+        }
         self.notify(StoreChange::PutCkbInvoiceStatus {
             payment_hash: *id,
             invoice_status: status,
@@ -2158,34 +2191,97 @@ impl InvoiceStore for Store {
         let key = [&[INVOICE_PREIMAGE_PREFIX], id.as_ref()].concat();
         self.get(key).is_some()
     }
+
+    fn expire_received_invoice_if_unsettled(&self, id: &Hash256) -> Result<bool, InvoiceError> {
+        {
+            let _guard = self.invoice_status_write_lock.lock();
+            self.get_invoice(id).ok_or(InvoiceError::InvoiceNotFound)?;
+            if self.get_invoice_status(id) != Some(CkbInvoiceStatus::Received)
+                || self.get_preimage(id).is_some()
+            {
+                return Ok(false);
+            }
+            let mut batch = self.batch();
+            let kv = KeyValue::CkbInvoiceStatus(*id, CkbInvoiceStatus::Expired);
+            batch.put(kv.key(), kv.value());
+            batch.commit();
+        }
+        self.notify(StoreChange::PutCkbInvoiceStatus {
+            payment_hash: *id,
+            invoice_status: CkbInvoiceStatus::Expired,
+        });
+        Ok(true)
+    }
+
+    fn list_received_invoice_hashes(&self) -> Vec<Hash256> {
+        const PAGE_SIZE: usize = 256;
+        let prefix = [CKB_INVOICE_STATUS_PREFIX];
+        let mut hashes = Vec::new();
+        let mut last_key: Option<Vec<u8>> = None;
+        loop {
+            let options = match last_key.as_deref() {
+                Some(key) => PrefixIterOptions::new()
+                    .start_key(key)
+                    .start_key_exclusive()
+                    .limit(PAGE_SIZE),
+                None => PrefixIterOptions::new().limit(PAGE_SIZE),
+            };
+            let page = self.collect_by_prefix_with(&prefix, options);
+            let page_len = page.len();
+            if let Some(last) = page.last() {
+                last_key = Some(last.key.clone());
+            }
+            for kv in page {
+                if let Some(raw) = kv
+                    .key
+                    .get(1..)
+                    .and_then(|slice| <[u8; 32]>::try_from(slice).ok())
+                {
+                    let status: CkbInvoiceStatus = deserialize_from(&kv.value, "CkbInvoiceStatus");
+                    if status == CkbInvoiceStatus::Received {
+                        hashes.push(Hash256::from(raw));
+                    }
+                }
+            }
+            if page_len < PAGE_SIZE {
+                break;
+            }
+        }
+        hashes.sort_unstable();
+        hashes
+    }
 }
 
 impl PreimageStore for Store {
     fn insert_preimage(&self, payment_hash: Hash256, preimage: Hash256) {
         let kv = KeyValue::Preimage(payment_hash, preimage);
         let key = kv.key();
-        if let Some(existing) = self
-            .get(&key)
-            .map(|v| deserialize_from::<Hash256>(v.as_ref(), "Preimage"))
         {
-            if existing == preimage {
-                // Watchers are in-memory. Replaying the same persisted preimage after restart must
-                // still emit PutPreimage so CCH/payment tracking can recover success events.
-                self.notify(StoreChange::PutPreimage {
-                    payment_hash,
-                    payment_preimage: preimage,
-                });
-                return;
+            let _guard = self.invoice_status_write_lock.lock();
+            if let Some(existing) = self
+                .get(&key)
+                .map(|v| deserialize_from::<Hash256>(v.as_ref(), "Preimage"))
+            {
+                if existing == preimage {
+                    drop(_guard);
+                    // Watchers are in-memory. Replaying the same persisted preimage after restart must
+                    // still emit PutPreimage so CCH/payment tracking can recover success events.
+                    self.notify(StoreChange::PutPreimage {
+                        payment_hash,
+                        payment_preimage: preimage,
+                    });
+                    return;
+                }
+                tracing::warn!(
+                    "Overwriting preimage for payment hash {:?}: existing value differs",
+                    payment_hash
+                );
             }
-            tracing::warn!(
-                "Overwriting preimage for payment hash {:?}: existing value differs",
-                payment_hash
-            );
-        }
 
-        let mut batch = self.batch();
-        batch.put(key, kv.value());
-        batch.commit();
+            let mut batch = self.batch();
+            batch.put(key, kv.value());
+            batch.commit();
+        }
         self.notify(StoreChange::PutPreimage {
             payment_hash,
             payment_preimage: preimage,

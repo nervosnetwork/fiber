@@ -201,6 +201,29 @@ impl InvoiceStore for MockStore {
     fn get_invoice_status(&self, id: &Hash256) -> Option<CkbInvoiceStatus> {
         self.invoice_statuses.borrow().get(id).cloned()
     }
+
+    fn expire_received_invoice_if_unsettled(&self, id: &Hash256) -> Result<bool, InvoiceError> {
+        if self.get_invoice_status(id) != Some(CkbInvoiceStatus::Received)
+            || self.preimages.borrow().contains_key(id)
+        {
+            return Ok(false);
+        }
+        self.invoice_statuses
+            .borrow_mut()
+            .insert(*id, CkbInvoiceStatus::Expired);
+        Ok(true)
+    }
+
+    fn list_received_invoice_hashes(&self) -> Vec<Hash256> {
+        let mut hashes: Vec<Hash256> = self
+            .invoice_statuses
+            .borrow()
+            .iter()
+            .filter_map(|(hash, status)| (*status == CkbInvoiceStatus::Received).then_some(*hash))
+            .collect();
+        hashes.sort_unstable();
+        hashes
+    }
 }
 
 impl PreimageStore for MockStore {
@@ -395,7 +418,7 @@ pub(crate) fn create_test_channel_state_with_tlc(
         created_at: CommitmentNumbers::default(),
         removed_reason: None,
         removed_confirmed_at: None,
-        applied_flags: AppliedFlags::empty(),
+        applied_flags: AppliedFlags::ADD,
         forwarding_tlc: None,
     };
 
@@ -460,6 +483,7 @@ pub(crate) fn create_test_channel_state_with_tlc(
         network: None,
         scheduled_channel_update_handle: None,
         pending_notify_settle_tlcs: vec![],
+        pending_removed_hold_tlcs: vec![],
         pending_remove_effects_v2: 0,
         pending_payment_notifications: Default::default(),
         replayed_tlc_updates_v2: 0,

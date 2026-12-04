@@ -577,10 +577,31 @@ where
     }
 
     fn persist_state_and_publish_pending_effects(&self, state: &mut ChannelActorState) {
+        self.persist_state_with_hold_tlcs_and_publish_pending_effects(state, &[]);
+    }
+
+    fn persist_state_with_hold_tlcs_and_publish_pending_effects(
+        &self,
+        state: &mut ChannelActorState,
+        hold_tlcs: &[(Hash256, HoldTlc)],
+    ) {
         let count = std::mem::take(&mut state.pending_remove_effects_v2);
+        let removed_hold_tlcs = std::mem::take(&mut state.pending_removed_hold_tlcs);
         let signing_update = self.signing_events.prepare(state);
-        self.store.insert_channel_actor_state(state.clone());
+        if hold_tlcs.is_empty() {
+            self.store.insert_channel_actor_state(state.clone());
+        } else {
+            self.store
+                .insert_channel_actor_state_with_hold_tlcs(state.clone(), hold_tlcs);
+        }
         signing_update.publish();
+        for (payment_hash, tlc_id) in removed_hold_tlcs {
+            self.store
+                .remove_payment_hold_tlc(&payment_hash, &state.id, tlc_id);
+            let _ = self.network.send_message(FiberActorMessage::new_command(
+                FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash),
+            ));
+        }
         let updated_payments = std::mem::take(&mut state.pending_payment_notifications);
         for payment_hash in updated_payments {
             self.network
@@ -2326,8 +2347,11 @@ where
         if let RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill { payment_preimage }) = &reason {
             self.store_preimage(payment_hash, *payment_preimage);
         }
-        self.store
-            .remove_payment_hold_tlc(&payment_hash, &state.id, command.id);
+        // Keep the invoice hold durable until the updated channel state carrying this removal
+        // has been persisted, so a crash before channel save can still recover settlement.
+        state
+            .pending_removed_hold_tlcs
+            .push((payment_hash, command.id));
 
         let remove_tlc = RemoveTlc {
             channel_id: state.get_id(),
@@ -5678,11 +5702,26 @@ where
 
         // take the pending settlement tlc set
         let pending_notify_tlcs = std::mem::take(&mut state.pending_notify_settle_tlcs);
+        let channel_id = state.get_id();
+        let hold_tlcs: Vec<(Hash256, HoldTlc)> = pending_notify_tlcs
+            .iter()
+            .filter(|pending| pending.pending_notify_should_hold())
+            .map(|pending| {
+                (
+                    pending.payment_hash,
+                    HoldTlc {
+                        channel_id,
+                        tlc_id: pending.tlc_id,
+                        hold_expire_at: pending.hold_expire_at.unwrap_or_default(),
+                    },
+                )
+            })
+            .collect();
 
         if state.ephemeral_config.external_funding.enabled {
             state.persist_external_funding_state();
         }
-        self.persist_state_and_publish_pending_effects(state);
+        self.persist_state_with_hold_tlcs_and_publish_pending_effects(state, &hold_tlcs);
         if matches!(state.state, ChannelState::Closed(_))
             && !state.is_waiting_onchain_settlement()
             && !state.has_pending_tlc_delivery()
@@ -5699,7 +5738,6 @@ where
             state.needs_backup = false;
         }
 
-        let channel_id = state.get_id();
         let mut immediate_tlc_sets = HashMap::<Hash256, Vec<(Hash256, u64)>>::new();
         let mut hold_tlc_sets = HashSet::new();
         // try to settle down tlc set
@@ -5708,14 +5746,6 @@ where
             if pending_notify_tlc.pending_notify_should_hold() {
                 let expiry_duration = pending_notify_tlc
                     .pending_notify_hold_expiry_duration(now_timestamp_as_millis_u64());
-                self.store.insert_payment_hold_tlc(
-                    pending_notify_tlc.payment_hash,
-                    HoldTlc {
-                        channel_id,
-                        tlc_id: pending_notify_tlc.tlc_id,
-                        hold_expire_at: pending_notify_tlc.hold_expire_at.unwrap_or_default(),
-                    },
-                );
                 let timeout_command = move || {
                     FiberActorMessage::new_command(FiberActorCommand::TimeoutHoldTlc(
                         pending_notify_tlc.payment_hash,
@@ -5974,6 +6004,10 @@ pub struct ChannelActorState {
     #[doc = "skip_store"]
     pub pending_notify_settle_tlcs: Vec<PendingNotifySettleTlc>,
 
+    /// Hold-TLC entries to delete only after the channel state recording their removal is saved.
+    #[doc = "skip_store"]
+    pub pending_removed_hold_tlcs: Vec<(Hash256, u64)>,
+
     /// Ready outbox prefix to publish after saving; excludes later failed application intents.
     #[doc = "skip_store"]
     pub pending_remove_effects_v2: usize,
@@ -6096,6 +6130,7 @@ impl From<ChannelActorData> for ChannelActorState {
             network: None,
             scheduled_channel_update_handle: None,
             pending_notify_settle_tlcs: vec![],
+            pending_removed_hold_tlcs: vec![],
             defer_peer_tlc_updates: false,
             deferred_peer_tlc_updates: VecDeque::new(),
             ephemeral_config: Default::default(),
@@ -7550,6 +7585,7 @@ impl ChannelActorState {
             recovery_peer_v2: None,
             scheduled_channel_update_handle: None,
             pending_notify_settle_tlcs: vec![],
+            pending_removed_hold_tlcs: vec![],
             defer_peer_tlc_updates: false,
             deferred_peer_tlc_updates: VecDeque::new(),
             ephemeral_config: Default::default(),
@@ -7682,6 +7718,7 @@ impl ChannelActorState {
             recovery_peer_v2: None,
             scheduled_channel_update_handle: None,
             pending_notify_settle_tlcs: vec![],
+            pending_removed_hold_tlcs: vec![],
             defer_peer_tlc_updates: false,
             deferred_peer_tlc_updates: VecDeque::new(),
             ephemeral_config: Default::default(),
@@ -10977,6 +11014,18 @@ pub trait ChannelActorStateStore {
     /// opening path writes it, and test fixtures go through
     /// `Store::insert_channel_actor_state_for_test`).
     fn insert_channel_actor_state(&self, state: ChannelActorState);
+    /// Persist a channel state together with newly indexed hold TLC rows in one atomic batch
+    /// when the backend supports batched writes.
+    fn insert_channel_actor_state_with_hold_tlcs(
+        &self,
+        state: ChannelActorState,
+        hold_tlcs: &[(Hash256, HoldTlc)],
+    ) {
+        self.insert_channel_actor_state(state);
+        for (payment_hash, hold_tlc) in hold_tlcs {
+            self.insert_payment_hold_tlc(*payment_hash, hold_tlc.clone());
+        }
+    }
 
     /// Atomically move a channel state (and any opening records keyed by `old_id`) to `state.id`.
     fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState);
@@ -10994,6 +11043,14 @@ pub trait ChannelActorStateStore {
             .collect()
     }
     fn get_channel_states(&self, pubkey: Option<Pubkey>) -> Vec<(Pubkey, Hash256, ChannelState)>;
+    /// Return channel IDs that currently index `payment_hash` (any TLC or pending V2 remove
+    /// effect with that hash). Defaults to scanning all stored channels for test stores.
+    fn get_channel_ids_by_payment_hash(&self, _payment_hash: &Hash256) -> Vec<Hash256> {
+        self.get_channel_states(None)
+            .into_iter()
+            .map(|(_, channel_id, _)| channel_id)
+            .collect()
+    }
     /// Whether a stored channel other than `channel_id` records a TLC or a V2 remove effect
     /// with this payment hash. This default reads every stored channel.
     fn other_channel_has_pending_payment_hash(
