@@ -9526,20 +9526,12 @@ where
             }
         }
         let mut payment_hashes = self.store.reconcile_attempts_channel_index();
-        let mut live_open_channels: Vec<ChannelActorState> = Vec::new();
         for (pubkey, channel_id, _channel_state) in self.store.get_channel_states(None) {
             let Some(channel_actor_state) = self.store.get_channel_actor_state(&channel_id) else {
                 continue;
             };
             // Recover final outcomes from live upstream TLCs, not completed payment history.
             if !channel_actor_state.is_closed() {
-                if channel_actor_state
-                    .tlc_state
-                    .all_tlcs()
-                    .any(|tlc| tlc.removed_reason.is_none())
-                {
-                    live_open_channels.push(channel_actor_state.clone());
-                }
                 for tlc in channel_actor_state
                     .tlc_state
                     .received_tlcs
@@ -9664,172 +9656,7 @@ where
                 );
             }
         }
-        // Repair any missing validated final-hop hold rows using the already-loaded open channels
-        // without reloading closed channel history (#1, #2, #3, #5, #13).
-        self.rebuild_missing_hold_tlc_rows(&live_open_channels);
         payment_hashes
-    }
-
-    fn rebuild_missing_hold_tlc_rows(&self, open_channels: &[ChannelActorState]) {
-        if open_channels.is_empty() {
-            return;
-        }
-        let mut existing_holds = self.store.get_node_hold_tlcs();
-        let now = now_timestamp_as_millis_u64();
-        let default_expire_at = now.saturating_add(crate::fiber::config::DEFAULT_HOLD_TLC_TIMEOUT);
-
-        // Collect all upstream (channel_id, tlc_id) pairs that are actively forwarded downstream (#1).
-        let mut forwarded_upstream: HashSet<(Hash256, u64)> = HashSet::new();
-        for channel in open_channels {
-            for offered in &channel.tlc_state.offered_tlcs.tlcs {
-                if let Some((up_ch, up_tlc)) = offered.forwarding_tlc {
-                    forwarded_upstream.insert((up_ch, up_tlc));
-                }
-            }
-        }
-
-        let channel_map: HashMap<Hash256, &ChannelActorState> =
-            open_channels.iter().map(|ch| (ch.get_id(), ch)).collect();
-
-        for channel in open_channels {
-            if channel.ensure_v2_not_quarantined().is_err() {
-                continue;
-            }
-            let channel_id = channel.get_id();
-            for tlc in &channel.tlc_state.received_tlcs.tlcs {
-                if tlc.removed_reason.is_some()
-                    || tlc.status
-                        != fiber_types::TlcStatus::Inbound(fiber_types::InboundTlcStatus::Committed)
-                {
-                    continue;
-                }
-                // #2: Wait for final-hop validation (AppliedFlags::ADD) before recovering settlement.
-                if !tlc.applied_flags.contains(AppliedFlags::ADD) {
-                    continue;
-                }
-                // #6: Skip shards that already have a queued `RemoveTlcFail` in
-                // `retryable_tlc_operations` so recovery never recreates a hold row for them.
-                if channel.retryable_tlc_operations.iter().any(|op| {
-                    matches!(
-                        op,
-                        fiber_types::RetryableTlcOperation::RemoveTlc(
-                            id,
-                            RemoveTlcReason::RemoveTlcFail(_)
-                        ) if *id == tlc.tlc_id
-                    )
-                }) {
-                    continue;
-                }
-                let TLCId::Received(tlc_id) = tlc.tlc_id else {
-                    continue;
-                };
-                // Fast path (pure in-memory): skip active/queued forwards and already-indexed
-                // hold rows before touching the store.
-                if tlc.forwarding_tlc.is_some()
-                    || forwarded_upstream.contains(&(channel_id, tlc_id))
-                    || channel.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
-                {
-                    continue;
-                }
-                let existing_rows = existing_holds.get(&tlc.payment_hash);
-                let already_indexed = existing_rows.is_some_and(|rows| {
-                    rows.iter()
-                        .any(|row| row.channel_id == channel_id && row.tlc_id == tlc_id)
-                });
-                if already_indexed {
-                    continue;
-                }
-                if !matches!(
-                    self.store.get_invoice_status(&tlc.payment_hash),
-                    Some(CkbInvoiceStatus::Open | CkbInvoiceStatus::Received)
-                ) {
-                    continue;
-                }
-                // #1: Only on an unindexed TLC matching a local Open/Received invoice, check
-                // trampoline and hosted-LSP ownership so forwarded TLCs never collide with local holds.
-                if self
-                    .store
-                    .has_trampoline_payment_for_tlc(tlc.payment_hash, channel_id, tlc_id)
-                    || self.store.has_active_hosted_delivery_for_tlc(
-                        tlc.payment_hash,
-                        channel_id,
-                        tlc_id,
-                    )
-                {
-                    continue;
-                }
-                let Some(invoice) = self.store.get_invoice(&tlc.payment_hash) else {
-                    continue;
-                };
-                // #3: For single-path invoices, preserve an already-selected durable winner.
-                // Exclude rows whose TLC is already failed or has a queued RemoveTlcFail so a
-                // rejected competitor cannot mask a valid committed winner on restart.
-                if !invoice.allow_mpp()
-                    && existing_rows.is_some_and(|rows| {
-                        rows.iter().any(|row| {
-                            let Some(row_channel) = channel_map.get(&row.channel_id).copied()
-                            else {
-                                return false;
-                            };
-                            if FiberActorCore::<S, C>::is_hold_tlc_row_stale_in_channel(
-                                Some(row_channel),
-                                row,
-                            ) {
-                                return false;
-                            }
-                            let row_tlc_id = TLCId::Received(row.tlc_id);
-                            let failed_or_queued =
-                                row_channel.tlc_state.get(&row_tlc_id).is_some_and(|t| {
-                                    matches!(
-                                        t.removed_reason,
-                                        Some(RemoveTlcReason::RemoveTlcFail(_))
-                                    )
-                                }) || row_channel.retryable_tlc_operations.iter().any(|op| {
-                                    matches!(
-                                        op,
-                                        RetryableTlcOperation::RemoveTlc(
-                                            queued,
-                                            RemoveTlcReason::RemoveTlcFail(_)
-                                        ) if *queued == row_tlc_id
-                                    )
-                                });
-                            !failed_or_queued
-                        })
-                    })
-                {
-                    continue;
-                }
-                // #5: Restore the original hold deadline (exact invoice/tlc bound for manual holds).
-                // For known-preimage MPP shards, always use this node's own fresh hold window
-                // (`default_expire_at`) instead of copying an earlier shard's deadline.
-                let has_preimage = self.store.get_preimage(&tlc.payment_hash).is_some();
-                let hold_expire_at = if !has_preimage {
-                    match invoice.expiry_time() {
-                        Some(invoice_expiry) => u64::try_from(
-                            invoice_expiry
-                                .as_millis()
-                                .saturating_add(invoice.data.timestamp)
-                                .min(tlc.expiry.into()),
-                        )
-                        .unwrap_or(u64::MAX),
-                        None => tlc.expiry,
-                    }
-                } else {
-                    default_expire_at
-                };
-                let hold_tlc = crate::fiber::types::HoldTlc {
-                    channel_id,
-                    tlc_id,
-                    hold_expire_at,
-                };
-                self.store
-                    .insert_payment_hold_tlc(tlc.payment_hash, hold_tlc.clone());
-                existing_holds
-                    .entry(tlc.payment_hash)
-                    .or_default()
-                    .push(hold_tlc);
-            }
-        }
     }
 
     fn disconnect_in_process_peer(&mut self, pubkey: Pubkey) {
