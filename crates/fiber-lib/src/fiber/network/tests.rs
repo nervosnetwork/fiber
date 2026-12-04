@@ -3,6 +3,39 @@ use crate::tests::TestCommand;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
+async fn network_listen_failure_is_returned_to_caller() {
+    use crate::tests::{get_fiber_config, get_test_root_actor, NetworkNode};
+
+    let node = NetworkNode::new().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = get_fiber_config(dir.path(), Some("listen-error"));
+    config.listening_addr = Some(format!("/ip4/127.0.0.1/tcp/{port}"));
+    let (events, _) = mpsc::channel(1);
+    let root = get_test_root_actor().await;
+
+    let error = start_network(
+        node.signing_events.channels(None),
+        config,
+        node.chain_client.clone(),
+        node.chain_actor.clone(),
+        events,
+        crate::tasks::new_tokio_task_tracker(),
+        root.get_cell(),
+        node.store.clone(),
+        None,
+        node.network_graph.clone(),
+        Default::default(),
+    )
+    .await
+    .expect_err("occupied listen port must fail startup without panicking");
+    assert!(error.contains("failed to listen"), "{error}");
+    assert!(error.contains(&port.to_string()), "{error}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
 async fn get_payment_stored_preimage_respects_status_and_namespace() {
     use crate::{
         fiber::payment::SendPaymentDataBuilder, fiber_types::HashAlgorithm, store::NodeNamespace,

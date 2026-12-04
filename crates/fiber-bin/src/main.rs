@@ -436,7 +436,8 @@ async fn run_node_inner(
                 network_graph.clone(),
                 default_shutdown_script.clone(),
             )
-            .await;
+            .await
+            .map_err(ExitMessage)?;
 
             #[cfg(feature = "lsp")]
             if let Some(lsp_config) = config.lsp.clone() {

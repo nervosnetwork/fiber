@@ -10640,7 +10640,13 @@ where
             }
             let mut listening_addr = vec![];
             for addr in addresses_to_listen.into_iter() {
-                let mut current_addr = service.listen(addr).await.expect("listen tentacle");
+                let mut current_addr =
+                    service
+                        .listen(addr.clone())
+                        .await
+                        .map_err(|error| -> ActorProcessingErr {
+                            anyhow::anyhow!("failed to listen on {addr}: {error}").into()
+                        })?;
 
                 current_addr.push(Protocol::P2P(Cow::Owned(my_peer_id.clone().into_bytes())));
                 if config.announce_listening_addr() {
@@ -11237,6 +11243,7 @@ fn try_send_actor_message(actor: &ActorRef<NetworkActorMessage>, message: Networ
     let _ = actor.send_message(message);
 }
 
+/// Start a public network actor, returning startup errors to callers that can shut down cleanly.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_network<
     S: NetworkActorStateStore
@@ -11263,7 +11270,7 @@ pub async fn start_network<
     store_actor: Option<ActorRef<StoreActorMessage>>,
     network_graph: Arc<RwLock<NetworkGraph<S>>>,
     default_shutdown_script: Script,
-) -> ActorRef<NetworkActorMessage> {
+) -> Result<ActorRef<NetworkActorMessage>, String> {
     let my_pubkey = config.public_key();
 
     let (actor, _handle) = Actor::spawn_linked(
@@ -11285,9 +11292,9 @@ pub async fn start_network<
         root_actor,
     )
     .await
-    .expect("Failed to start network actor");
+    .map_err(|error| format!("failed to start network actor: {error}"))?;
 
-    actor
+    Ok(actor)
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]

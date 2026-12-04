@@ -1,3 +1,4 @@
+use std::sync::atomic::AtomicUsize;
 use std::sync::{mpsc, Mutex};
 
 use fiber_types::SettlementKey;
@@ -19,6 +20,7 @@ type TimerProbe = (
 #[derive(Clone, Default)]
 struct TestWatchtowerStore {
     channels: Arc<Mutex<Vec<(NodeId, ChannelData)>>>,
+    channel_reads: Arc<AtomicUsize>,
     settlements: Arc<Mutex<Vec<(Hash256, TLCId, OnChainTlcSettlement)>>>,
     preimages: Arc<Mutex<Vec<(NodeId, Hash256, Hash256)>>>,
     registered_features: Arc<Mutex<Vec<ChannelFeatures>>>,
@@ -41,8 +43,19 @@ impl TestWatchtowerStore {
     }
 }
 
+#[test]
+fn watchtower_constructor_uses_process_shutdown_handles() {
+    let actor = WatchtowerActor::new(TestWatchtowerStore::default());
+    assert!(TaskTracker::ptr_eq(
+        &actor.tracker,
+        &new_tokio_task_tracker()
+    ));
+    assert_eq!(actor.cancellation, new_tokio_cancellation_token());
+}
+
 impl WatchtowerStore for TestWatchtowerStore {
     fn get_watch_channels_with_nodes(&self) -> Vec<(NodeId, ChannelData)> {
+        self.channel_reads.fetch_add(1, Ordering::SeqCst);
         if let Some(gate) = &self.channels_gate {
             let (started, release) = gate.as_ref();
             started.send(()).expect("signal periodic check started");
@@ -369,11 +382,12 @@ fn shutdown_does_not_wait_for_a_queued_periodic_check() {
     let cancellation = CancellationToken::new();
     let running = Arc::new(AtomicBool::new(true));
     let _enter = runtime.enter();
-    spawn_periodic_check(
+    let store = TestWatchtowerStore::default();
+    let check = spawn_periodic_check(
         Default::default(),
-        TestWatchtowerStore::default(),
+        store.clone(),
         LocalSigner::new(SecretKey::from_slice(&[1u8; 32]).expect("secret key")),
-        "not-a-url".to_string(),
+        "http://127.0.0.1:8114".to_string(),
         running.clone(),
         tracker.clone(),
         cancellation.clone(),
@@ -389,6 +403,8 @@ fn shutdown_does_not_wait_for_a_queued_periodic_check() {
 
     release_tx.send(()).expect("release blocking pool");
     runtime.block_on(blocker).expect("blocking thread exited");
+    runtime.block_on(check).expect("queued check exited");
+    assert_eq!(store.channel_reads.load(Ordering::SeqCst), 0);
     runtime.shutdown_timeout(std::time::Duration::from_secs(5));
     assert!(!running.load(Ordering::SeqCst));
 }
@@ -398,13 +414,15 @@ fn cancelled_periodic_check_does_not_start_rpc() {
     let cancellation = CancellationToken::new();
     cancellation.cancel();
     let signer = LocalSigner::new(SecretKey::from_slice(&[1u8; 32]).expect("secret key"));
+    let store = TestWatchtowerStore::default();
     run_periodic_check(
         &Default::default(),
-        TestWatchtowerStore::default(),
+        store.clone(),
         signer,
-        "not-a-url".to_string(),
+        "http://127.0.0.1:8114".to_string(),
         &cancellation,
     );
+    assert_eq!(store.channel_reads.load(Ordering::SeqCst), 0);
 }
 
 fn watched_channel(channel_id: u8) -> (NodeId, ChannelData) {
@@ -517,6 +535,41 @@ fn cancelled_check_does_not_query_the_next_channel() {
         .expect("first channel reached RPC");
     cancellation.cancel();
     release_tx.send(()).expect("release first RPC");
+    worker.join().expect("periodic check completed");
+    done_tx.send(()).expect("stop mock server");
+    assert_eq!(server.join().expect("mock server completed"), 1);
+}
+
+#[test]
+fn cancelled_check_stops_funding_history_pagination() {
+    let _serial = crate::ckb::held_cells::TEST_SERIAL.blocking_lock();
+    let funding_hash = format!("{:#x}", Byte32::from([0x11; 32]));
+    let output_page = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"result":{{"objects":[{{"tx_hash":"{funding_hash}","block_number":"0x1","tx_index":"0x0","cells":[["output","0x0"]]}}],"last_cursor":"0x01"}}}}"#
+    );
+    let empty_page = r#"{"jsonrpc":"2.0","id":1,"result":{"objects":[],"last_cursor":"0x02"}}"#;
+    let (url, started_rx, release_tx, done_tx, server) =
+        spawn_gated_rpc(vec![output_page, empty_page.to_string()], 1);
+    let store = TestWatchtowerStore {
+        channels: Arc::new(Mutex::new(vec![watched_channel(1)])),
+        ..Default::default()
+    };
+    let cancellation = CancellationToken::new();
+    let worker_token = cancellation.clone();
+    let worker = std::thread::spawn(move || {
+        run_periodic_check(
+            &Default::default(),
+            store,
+            GatedCheckFixture::signer(),
+            url,
+            &worker_token,
+        );
+    });
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("funding-history lookup reached RPC");
+    cancellation.cancel();
+    release_tx.send(()).expect("release funding-history RPC");
     worker.join().expect("periodic check completed");
     done_tx.send(()).expect("stop mock server");
     assert_eq!(server.join().expect("mock server completed"), 1);

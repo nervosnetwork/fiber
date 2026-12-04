@@ -4922,6 +4922,7 @@ fn external_empty_spent_inputs_reconciles_committed_signed_tx_past_ttl() {
                 Ok(None)
             }
         },
+        &CancellationToken::new(),
     );
 
     let WatchtowerSignerState::External(ext) = fixture
@@ -4961,8 +4962,49 @@ fn external_empty_spent_inputs_reconciles_committed_signed_tx_past_ttl() {
             rpc_calls.set(rpc_calls.get() + 1);
             Ok(None)
         },
+        &CancellationToken::new(),
     );
     assert_eq!(rpc_calls.get(), 0);
+}
+
+#[test]
+fn cancelled_external_signing_reconciliation_does_not_expire_pending_request() {
+    let fixture = Fixture::new(true, true, true, false);
+    assert!(fixture.build().expect("queue").is_none());
+    let (request_id, _) = fixture.pending_request();
+    let cancellation = CancellationToken::new();
+    let rpc_calls = std::cell::Cell::new(0);
+    let after_ttl_ms =
+        crate::now_timestamp_as_millis_u64() + crate::ckb::held_cells::WATCHTOWER_HOLD_MS + 10_000;
+
+    reconcile_and_expire_external_signing_requests_with_lookups(
+        &fixture.events,
+        &fixture.store,
+        &fixture.node_id,
+        &fixture.channel.channel_id,
+        &HashSet::new(),
+        after_ttl_ms,
+        |_| {
+            if cancellation.is_cancelled() {
+                return Err(());
+            }
+            rpc_calls.set(rpc_calls.get() + 1);
+            cancellation.cancel();
+            Ok("live".to_string())
+        },
+        |_| Err(()),
+        &cancellation,
+    );
+
+    assert_eq!(rpc_calls.get(), 1);
+    let WatchtowerSignerState::External(external) = fixture
+        .store
+        .get_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id)
+    else {
+        panic!("external signer");
+    };
+    assert!(external.pending_requests.contains_key(&request_id));
+    assert_eq!(external.consecutive_expired_requests, 0);
 }
 
 #[test]
