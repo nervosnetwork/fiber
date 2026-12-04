@@ -1,6 +1,12 @@
 #[cfg(feature = "watchtower")]
 use std::sync::OnceLock;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 use async_trait::async_trait;
 use ckb_types::packed::Script;
@@ -23,7 +29,7 @@ use crate::fiber::{
 use crate::fiber_types::Pubkey;
 use crate::store::{NodeNamespace, Store};
 
-use crate::rpc::tenant::HostedTenantRpcContext;
+use crate::rpc::tenant::{HostedTenantRpcContext, TenantRuntimeLease};
 
 use super::{HostedTenantRecord, LspConfig, TenantId};
 
@@ -326,8 +332,35 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
             fiber_actor: actor,
             public_node_id,
             store,
+            runtime_lease: None,
         });
         Ok(runtime)
+    }
+}
+
+/// Outcome of ensuring a tenant runtime is active, preserving any evicted
+/// tenant IDs even when starting the requested tenant fails.
+#[derive(Debug)]
+pub struct EnsureTenantOutcome {
+    pub evicted: Vec<TenantId>,
+    pub result: Result<(), String>,
+}
+
+struct ManagedTenantRuntime {
+    runtime: HostedTenantRuntime,
+    last_active_seq: u64,
+    active_leases: Arc<AtomicUsize>,
+}
+
+impl ManagedTenantRuntime {
+    fn active_lease_count(&self) -> usize {
+        self.active_leases.load(Ordering::Acquire)
+    }
+
+    fn rpc_context(&self) -> Result<HostedTenantRpcContext, String> {
+        let mut context = self.runtime.rpc_context()?;
+        context.runtime_lease = Some(TenantRuntimeLease::acquire(Arc::clone(&self.active_leases)));
+        Ok(context)
     }
 }
 
@@ -335,7 +368,8 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
 pub struct TenantSupervisor {
     factory: Arc<dyn TenantRuntimeFactory>,
     max_active_tenants: usize,
-    runtimes: HashMap<TenantId, HostedTenantRuntime>,
+    runtimes: HashMap<TenantId, ManagedTenantRuntime>,
+    activity_seq: u64,
 }
 
 impl TenantSupervisor {
@@ -344,7 +378,13 @@ impl TenantSupervisor {
             factory,
             max_active_tenants,
             runtimes: HashMap::new(),
+            activity_seq: 0,
         }
+    }
+
+    fn next_activity_seq(&mut self) -> u64 {
+        self.activity_seq = self.activity_seq.wrapping_add(1);
+        self.activity_seq
     }
 
     pub fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
@@ -352,34 +392,136 @@ impl TenantSupervisor {
     }
 
     pub async fn ensure(&mut self, record: &HostedTenantRecord) -> Result<(), String> {
+        self.ensure_evicting_idle(record, |_| true).await.result
+    }
+
+    /// Ensures `record` has an active runtime, bumping its LRU recency sequence.
+    /// When `max_active_tenants` is reached, automatically evicts least-recently-used
+    /// idle runtimes permitted by `can_evict` and returns all evicted tenant IDs
+    /// alongside the activation result so callers can clean up evicted state even if
+    /// starting `record` fails.
+    pub async fn ensure_evicting_idle<F>(
+        &mut self,
+        record: &HostedTenantRecord,
+        mut can_evict: F,
+    ) -> EnsureTenantOutcome
+    where
+        F: FnMut(&TenantId) -> bool,
+    {
         if self
             .runtimes
             .get(&record.tenant_id)
-            .is_some_and(HostedTenantRuntime::is_running)
+            .is_some_and(|entry| entry.runtime.is_running())
         {
-            return Ok(());
+            let seq = self.next_activity_seq();
+            if let Some(entry) = self.runtimes.get_mut(&record.tenant_id) {
+                entry.last_active_seq = seq;
+            }
+            return EnsureTenantOutcome {
+                evicted: Vec::new(),
+                result: Ok(()),
+            };
         }
-        self.remove_stopped_runtimes();
+        let mut evicted = self.remove_stopped_runtimes();
+        if self.max_active_tenants == 0 {
+            return EnsureTenantOutcome {
+                evicted,
+                result: Err(format!(
+                    "active tenant limit {} reached",
+                    self.max_active_tenants
+                )),
+            };
+        }
         if self.runtimes.len() >= self.max_active_tenants {
-            return Err(format!(
-                "active tenant limit {} reached",
-                self.max_active_tenants
-            ));
+            let mut candidates: Vec<(u64, TenantId)> = self
+                .runtimes
+                .iter()
+                .map(|(tenant_id, entry)| (entry.last_active_seq, tenant_id.clone()))
+                .collect();
+            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, candidate_id) in candidates {
+                if self.runtimes.len() < self.max_active_tenants {
+                    break;
+                }
+                if !can_evict(&candidate_id) {
+                    continue;
+                }
+                let is_idle = match self.runtimes.get(&candidate_id) {
+                    Some(entry) if !entry.runtime.is_running() => true,
+                    Some(entry) if entry.active_lease_count() > 0 => false,
+                    Some(entry) => {
+                        entry.runtime.ensure_idle().await.is_ok()
+                            && self
+                                .runtimes
+                                .get(&candidate_id)
+                                .is_some_and(|entry| entry.active_lease_count() == 0)
+                    }
+                    None => continue,
+                };
+                if is_idle {
+                    if let Some(entry) = self.runtimes.remove(&candidate_id) {
+                        entry.runtime.stop();
+                        evicted.push(candidate_id);
+                    }
+                }
+            }
         }
-        let runtime = self.factory.start(record).await?;
-        self.runtimes.insert(record.tenant_id.clone(), runtime);
-        Ok(())
+        if self.runtimes.len() >= self.max_active_tenants {
+            return EnsureTenantOutcome {
+                evicted,
+                result: Err(format!(
+                    "active tenant limit {} reached",
+                    self.max_active_tenants
+                )),
+            };
+        }
+        let runtime = match self.factory.start(record).await {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                return EnsureTenantOutcome {
+                    evicted,
+                    result: Err(error),
+                };
+            }
+        };
+        let seq = self.next_activity_seq();
+        self.runtimes.insert(
+            record.tenant_id.clone(),
+            ManagedTenantRuntime {
+                runtime,
+                last_active_seq: seq,
+                active_leases: Arc::new(AtomicUsize::new(0)),
+            },
+        );
+        EnsureTenantOutcome {
+            evicted,
+            result: Ok(()),
+        }
     }
 
     pub async fn evict(&mut self, tenant_id: &TenantId) -> Result<bool, String> {
-        let Some(runtime) = self.runtimes.get(tenant_id) else {
+        let Some(entry) = self.runtimes.get(tenant_id) else {
             return Ok(false);
         };
-        if runtime.is_running() {
-            runtime.ensure_idle().await?;
+        if entry.runtime.is_running() {
+            let active_leases = entry.active_lease_count();
+            if active_leases > 0 {
+                return Err(format!(
+                    "hosted tenant runtime is busy: {active_leases} active RPC lease(s)"
+                ));
+            }
+            entry.runtime.ensure_idle().await?;
+            if let Some(entry) = self.runtimes.get(tenant_id) {
+                let active_leases = entry.active_lease_count();
+                if active_leases > 0 {
+                    return Err(format!(
+                        "hosted tenant runtime is busy: {active_leases} active RPC lease(s)"
+                    ));
+                }
+            }
         }
-        if let Some(runtime) = self.runtimes.remove(tenant_id) {
-            runtime.stop();
+        if let Some(entry) = self.runtimes.remove(tenant_id) {
+            entry.runtime.stop();
             Ok(true)
         } else {
             Ok(false)
@@ -389,34 +531,39 @@ impl TenantSupervisor {
     pub fn is_active(&self, tenant_id: &TenantId) -> bool {
         self.runtimes
             .get(tenant_id)
-            .is_some_and(HostedTenantRuntime::is_running)
+            .is_some_and(|entry| entry.runtime.is_running())
     }
 
     pub fn active_count(&self) -> usize {
         self.runtimes
             .values()
-            .filter(|runtime| runtime.is_running())
+            .filter(|entry| entry.runtime.is_running())
             .count()
     }
 
     pub fn rpc_context(&self, tenant_id: &TenantId) -> Result<HostedTenantRpcContext, String> {
-        self.runtimes
+        let entry = self
+            .runtimes
             .get(tenant_id)
-            .ok_or_else(|| format!("hosted tenant {tenant_id} runtime is not active"))?
-            .rpc_context()
+            .filter(|entry| entry.runtime.is_running())
+            .ok_or_else(|| format!("hosted tenant {tenant_id} runtime is not active"))?;
+        entry.rpc_context()
     }
 
-    fn remove_stopped_runtimes(&mut self) {
+    fn remove_stopped_runtimes(&mut self) -> Vec<TenantId> {
         let stopped = self
             .runtimes
             .iter()
-            .filter_map(|(tenant_id, runtime)| (!runtime.is_running()).then_some(tenant_id.clone()))
+            .filter_map(|(tenant_id, entry)| {
+                (!entry.runtime.is_running()).then_some(tenant_id.clone())
+            })
             .collect::<Vec<_>>();
-        for tenant_id in stopped {
-            if let Some(runtime) = self.runtimes.remove(&tenant_id) {
-                runtime.stop();
+        for tenant_id in &stopped {
+            if let Some(entry) = self.runtimes.remove(tenant_id) {
+                entry.runtime.stop();
             }
         }
+        stopped
     }
 }
 
