@@ -2722,9 +2722,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 if !local_balance_unsettled && our_slot != [0u8; 20] {
                     return Ok(None);
                 }
-                two_parties_all_settled = local_balance_unsettled
-                    && other_slot == [0u8; 20]
-                    && sw.pending_htlcs.is_empty();
+                two_parties_all_settled = local_balance_unsettled && other_slot == [0u8; 20];
                 if two_parties_all_settled {
                     (
                         Unlock {
