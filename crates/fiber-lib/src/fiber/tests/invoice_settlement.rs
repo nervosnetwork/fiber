@@ -530,6 +530,28 @@ async fn test_settle_invoice_status_checks() {
         .update_invoice_status(&payment_hash_success, CkbInvoiceStatus::Received)
         .unwrap();
 
+    let hold_channel_id = gen_rand_sha256_hash();
+    let hold_expiry = crate::now_timestamp_as_millis_u64() + 24 * 3600 * 1000;
+    let mut hold_channel_state =
+        crate::fiber::tests::settle_tlc_set_command_tests::create_test_channel_state_with_tlc(
+            hold_channel_id,
+            0,
+            1000,
+            payment_hash_success,
+            None,
+        );
+    hold_channel_state.tlc_state.received_tlcs.tlcs[0].expiry = hold_expiry;
+    node.store
+        .insert_channel_actor_state_for_test(hold_channel_state);
+    node.store.insert_payment_hold_tlc(
+        payment_hash_success,
+        crate::fiber::types::HoldTlc {
+            channel_id: hold_channel_id,
+            tlc_id: 0,
+            hold_expire_at: hold_expiry,
+        },
+    );
+
     let res = node
         .settle_invoice(&payment_hash_success, preimage_success)
         .await;
@@ -591,6 +613,27 @@ async fn test_settle_invoice_status_checks() {
     node.store
         .update_invoice_status(&payment_hash_success_expired, CkbInvoiceStatus::Received)
         .unwrap();
+
+    let hold_channel_id_2 = gen_rand_sha256_hash();
+    let mut hold_channel_state_2 =
+        crate::fiber::tests::settle_tlc_set_command_tests::create_test_channel_state_with_tlc(
+            hold_channel_id_2,
+            0,
+            1000,
+            payment_hash_success_expired,
+            None,
+        );
+    hold_channel_state_2.tlc_state.received_tlcs.tlcs[0].expiry = hold_expiry;
+    node.store
+        .insert_channel_actor_state_for_test(hold_channel_state_2);
+    node.store.insert_payment_hold_tlc(
+        payment_hash_success_expired,
+        crate::fiber::types::HoldTlc {
+            channel_id: hold_channel_id_2,
+            tlc_id: 0,
+            hold_expire_at: hold_expiry,
+        },
+    );
 
     assert!(invoice_success_expired.is_expired());
     let res = node
