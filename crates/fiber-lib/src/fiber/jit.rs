@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use ckb_types::packed::Script;
+
 use fiber_types::{
     Hash256, PersistedJit, PersistedJitOpen, PersistedJitQueue, PersistedJitReservation, Pubkey,
 };
@@ -14,6 +16,9 @@ const FUNDING_SETUP_SLACK_MS: u64 = 3 * 60 * 1000;
 /// Time after the funding transaction is confirmed for the payment to be forwarded and settled.
 const POST_READY_SLACK_MS: u64 = 2 * 60 * 1000;
 
+/// CKB funding total, in shannons: payment plus reserved cell capacity, plus the cushion when it fits.
+///
+/// Do not call this for a UDT payment. A token count must not be added to shannons.
 pub(crate) fn jit_channel_funding_amount(
     payment: u128,
     reserved: u128,
@@ -95,7 +100,7 @@ impl JitSession {
 
     pub(crate) fn outbound_register(&self) -> JitChannelRegister {
         JitChannelRegister {
-            funding_udt_type_script: None,
+            funding_udt_type_script: self.config.udt_type_script.clone(),
             max_amount: self.config.max_amount.unwrap_or(0),
             open_fee: 0,
         }
@@ -123,9 +128,12 @@ impl JitSession {
 
     pub(crate) fn accept_lsp(&mut self, peer: Pubkey, register: &JitChannelRegister) -> bool {
         let expected = self.config.max_amount.unwrap_or(0);
-        if register.funding_udt_type_script.is_some()
+        // A UDT acknowledgement must echo the registered script and charge no open fee.
+        // The CKB fee is not a token amount and must not be quoted on a UDT invoice.
+        if register.funding_udt_type_script != self.config.udt_type_script
             || register.max_amount != expected
             || register.open_fee > self.config.max_open_fee.unwrap_or(0)
+            || (self.config.udt_type_script.is_some() && register.open_fee != 0)
         {
             return false;
         }
@@ -144,12 +152,17 @@ impl JitSession {
         self.registrations.insert(peer, register);
     }
 
-    pub(crate) fn is_registered(&self, peer: &Pubkey) -> bool {
-        self.registrations.contains_key(peer)
+    /// The peer registered for this asset. An empty script is CKB.
+    pub(crate) fn serves_asset(&self, peer: &Pubkey, asset: &Option<Script>) -> bool {
+        self.registrations
+            .get(peer)
+            .is_some_and(|register| &register.funding_udt_type_script == asset)
     }
 
     pub(crate) fn allows_zero_open_fee(&self, next: &Pubkey) -> bool {
-        self.config.service_enabled && self.config.open_fee == Some(0) && self.is_registered(next)
+        self.config.service_enabled
+            && self.config.open_fee == Some(0)
+            && self.serves_asset(next, &None)
     }
 
     pub(crate) fn amount_exceeds_registration(&self, peer: &Pubkey, amount: u128) -> bool {
@@ -158,11 +171,16 @@ impl JitSession {
             .is_some_and(|register| amount > register.max_amount)
     }
 
-    // Inbound the receiver checks is the payment plus this cushion, capped by max_amount.
+    /// Extra CKB shannons locked beyond a CKB payment, capped by the registration.
+    ///
+    /// Callers must not add this to a UDT amount.
     pub(crate) fn inbound_cushion_within_registration(&self, peer: &Pubkey, payment: u128) -> u128 {
         let Some(register) = self.registrations.get(peer) else {
             return 0;
         };
+        if register.funding_udt_type_script.is_some() {
+            return 0;
+        }
         self.config
             .inbound_cushion
             .min(register.max_amount.saturating_sub(payment))
@@ -186,13 +204,15 @@ impl JitSession {
         if self.config.lsp_pubkey != Some(peer) || self.registered_lsp != Some(peer) {
             return JitInboundOpen::Pass;
         }
-        if open_channel.funding_udt_type_script.is_some()
+        // CKB registration (empty script) aborts a UDT open. A UDT registration
+        // aborts a CKB open and any other script.
+        if open_channel.funding_udt_type_script != self.config.udt_type_script
             || open_channel.is_public()
             || open_channel.is_one_way()
             || open_channel.is_external_funding()
         {
             return JitInboundOpen::Abort(
-                "JIT receiver only accepts a two-way private CKB channel",
+                "JIT receiver only accepts a two-way private channel of the registered asset",
             );
         }
         if another_open_in_progress {
@@ -203,6 +223,9 @@ impl JitSession {
         let Some(max_amount) = self.config.max_amount else {
             return JitInboundOpen::Abort("JIT receiver has no funding maximum");
         };
+        if open_channel.funding_amount == 0 {
+            return JitInboundOpen::Abort("JIT channel funding amount must be positive");
+        }
         if open_channel.funding_amount > max_amount {
             return JitInboundOpen::Abort("JIT channel funding exceeds receiver maximum");
         }
@@ -530,6 +553,7 @@ mod tests {
     use crate::fiber::types::{JitChannelRegister, OpenChannelV2};
     use crate::{gen_rand_fiber_private_key, gen_rand_fiber_public_key};
     use ckb_types::packed::Script;
+    use ckb_types::prelude::{Builder, Entity, Pack};
     use fiber_types::{ChannelFlags, Hash256, Pubkey};
     use musig2::SecNonce;
 
@@ -590,6 +614,20 @@ mod tests {
         let inbound = total - reserved;
         assert!(inbound <= 100);
         assert_eq!(inbound, 100);
+
+        let udt_peer = gen_rand_fiber_public_key();
+        session.insert_registration(
+            udt_peer,
+            JitChannelRegister {
+                funding_udt_type_script: Some(Script::default()),
+                max_amount: 100,
+                open_fee: 0,
+            },
+        );
+        assert_eq!(
+            session.inbound_cushion_within_registration(&udt_peer, 40),
+            0
+        );
     }
 
     #[test]
@@ -680,6 +718,11 @@ mod tests {
             session.classify_open(peer, &external, false),
             JitInboundOpen::Abort(_)
         ));
+        let zero = inbound_open(0, ChannelFlags::empty(), false);
+        assert!(matches!(
+            session.classify_open(peer, &zero, false),
+            JitInboundOpen::Abort(_)
+        ));
 
         let mut uncapped = JitSession::new(JitChannelConfig {
             lsp_pubkey: Some(peer),
@@ -696,6 +739,101 @@ mod tests {
         ));
         assert!(matches!(
             uncapped.classify_open(peer, &private, false),
+            JitInboundOpen::Abort(_)
+        ));
+    }
+
+    #[test]
+    fn udt_ack_requires_the_registered_script_and_zero_fee() {
+        let peer = gen_rand_fiber_public_key();
+        let script = Script::default();
+        let config = JitChannelConfig {
+            lsp_pubkey: Some(peer),
+            max_amount: Some(1_000),
+            max_open_fee: Some(u128::MAX),
+            udt_type_script: Some(script.clone()),
+            ..JitChannelConfig::default()
+        };
+        let ack = JitChannelRegister {
+            funding_udt_type_script: Some(script),
+            max_amount: 1_000,
+            open_fee: 0,
+        };
+        let mut session = JitSession::new(config.clone());
+        assert!(session.accept_lsp(peer, &ack));
+        assert_eq!(session.lsp_open_fee(), Some(0));
+
+        let mut priced = ack.clone();
+        priced.open_fee = 1;
+        let mut session = JitSession::new(config.clone());
+        assert!(!session.accept_lsp(peer, &priced));
+        assert!(session.lsp_open_fee().is_none());
+
+        let mut ckb = ack.clone();
+        ckb.funding_udt_type_script = None;
+        let mut session = JitSession::new(config);
+        assert!(!session.accept_lsp(peer, &ckb));
+        assert!(session.lsp_open_fee().is_none());
+    }
+
+    #[test]
+    fn classify_open_accepts_only_the_registered_udt() {
+        let peer = gen_rand_fiber_public_key();
+        let script = Script::default();
+        let mut session = JitSession::new(JitChannelConfig {
+            lsp_pubkey: Some(peer),
+            max_amount: Some(100),
+            max_open_fee: Some(0),
+            udt_type_script: Some(script.clone()),
+            ..JitChannelConfig::default()
+        });
+        assert!(session.accept_lsp(
+            peer,
+            &JitChannelRegister {
+                funding_udt_type_script: Some(script),
+                max_amount: 100,
+                open_fee: 0,
+            }
+        ));
+
+        let matching = inbound_open(50, ChannelFlags::empty(), true);
+        assert!(matches!(
+            session.classify_open(peer, &matching, false),
+            JitInboundOpen::Accept
+        ));
+        assert!(matches!(
+            session.classify_open(peer, &inbound_open(50, ChannelFlags::empty(), false), false),
+            JitInboundOpen::Abort(_)
+        ));
+        let mut other_script = inbound_open(50, ChannelFlags::empty(), true);
+        other_script.funding_udt_type_script =
+            Some(Script::new_builder().args([1u8].pack()).build());
+        assert!(matches!(
+            session.classify_open(peer, &other_script, false),
+            JitInboundOpen::Abort(_)
+        ));
+        assert!(matches!(
+            session.classify_open(peer, &inbound_open(50, ChannelFlags::PUBLIC, true), false),
+            JitInboundOpen::Abort(_)
+        ));
+        assert!(matches!(
+            session.classify_open(peer, &inbound_open(50, ChannelFlags::ONE_WAY, true), false),
+            JitInboundOpen::Abort(_)
+        ));
+        assert!(matches!(
+            session.classify_open(
+                peer,
+                &inbound_open(50, ChannelFlags::EXTERNAL_FUNDING, true),
+                false
+            ),
+            JitInboundOpen::Abort(_)
+        ));
+        assert!(matches!(
+            session.classify_open(peer, &inbound_open(101, ChannelFlags::empty(), true), false),
+            JitInboundOpen::Abort(_)
+        ));
+        assert!(matches!(
+            session.classify_open(peer, &inbound_open(0, ChannelFlags::empty(), true), false),
             JitInboundOpen::Abort(_)
         ));
     }

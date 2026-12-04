@@ -414,6 +414,12 @@ pub struct SendPaymentState {
     pub channel_stats: GraphChannelStat,
     /// When false, a quoted JIT open fee is omitted from this route.
     pub charge_jit_open_fee: bool,
+    /// When true and the invoice quotes `jit_open_fee == Some(0)`, attach a
+    /// bounded routing fee for the liquidity node after a `FeeInsufficient` refusal.
+    pub probe_jit_routing_fee: bool,
+    /// When true, the bounded probe was refused. Give the liquidity node the
+    /// fee cap that remains after the other trampoline hops.
+    pub probe_jit_routing_fee_at_cap: bool,
 }
 
 impl SendPaymentState {
@@ -423,6 +429,8 @@ impl SendPaymentState {
             request,
             channel_stats: Default::default(),
             charge_jit_open_fee: true,
+            probe_jit_routing_fee: false,
+            probe_jit_routing_fee_at_cap: false,
         }
     }
 
@@ -432,6 +440,8 @@ impl SendPaymentState {
             request,
             channel_stats,
             charge_jit_open_fee: true,
+            probe_jit_routing_fee: false,
+            probe_jit_routing_fee_at_cap: false,
         }
     }
 }
@@ -1591,6 +1601,41 @@ where
             .payment_invoice()
             .and_then(|invoice| invoice.jit_open_fee());
         if let Some(open_fee) = jit_open_fee {
+            if open_fee == 0 && payment_data.probe_jit_routing_fee_at_cap {
+                return self.find_jit_route_spending_fee_cap(
+                    source,
+                    final_amount,
+                    max_fee_amount,
+                    hops,
+                    payment_data,
+                );
+            }
+            if open_fee == 0 && payment_data.probe_jit_routing_fee {
+                let generous = self.jit_probe_hop_fee(final_amount)?;
+                let minimal = calculate_tlc_forward_fee(final_amount, DEFAULT_FEE_RATE as u128)
+                    .map_err(|err| PathFindError::Other(format!("invalid JIT probe fee: {err}")))?
+                    .max(1);
+                if generous <= max_fee_amount {
+                    if let Ok(route) = self.find_jit_trampoline_route(
+                        source,
+                        final_amount,
+                        max_fee_amount,
+                        generous,
+                        hops,
+                        payment_data,
+                    ) {
+                        return Ok(route);
+                    }
+                }
+                return self.find_jit_trampoline_route(
+                    source,
+                    final_amount,
+                    max_fee_amount,
+                    minimal,
+                    hops,
+                    payment_data,
+                );
+            }
             let routed_fee = if payment_data.charge_jit_open_fee || open_fee == 0 {
                 open_fee
             } else {
@@ -1929,6 +1974,51 @@ where
             amount: delivered,
             trampoline_onion: Some(trampoline_packet.into_bytes()),
             final_hop_expiry_delta_override: Some(trampoline_forward_expiry_delta),
+        })
+    }
+
+    /// Largest fee the liquidity node can take while a route to it still fits the cap.
+    ///
+    /// The public hops in front of that node are paid from the same cap, and their
+    /// fee grows with the amount delivered, so the remainder is found by search.
+    fn find_jit_route_spending_fee_cap(
+        &self,
+        source: Pubkey,
+        final_amount: u128,
+        max_fee_amount: u128,
+        hops: &[Pubkey],
+        payment_data: &SendPaymentState,
+    ) -> Result<ResolvedRoute, PathFindError> {
+        let mut low = 1u128;
+        let mut high = max_fee_amount;
+        let mut best = None;
+        while low <= high {
+            let fee = low + (high - low) / 2;
+            match self.find_jit_trampoline_route(
+                source,
+                final_amount,
+                max_fee_amount,
+                fee,
+                hops,
+                payment_data,
+            ) {
+                Ok(route) => {
+                    best = Some(route);
+                    low = fee.saturating_add(1);
+                }
+                Err(_) => {
+                    if fee == 0 {
+                        break;
+                    }
+                    high = fee - 1;
+                }
+            }
+        }
+        best.ok_or_else(|| {
+            PathFindError::Other(
+                "max_fee_amount does not leave a routing fee for the JIT liquidity node"
+                    .to_string(),
+            )
         })
     }
 

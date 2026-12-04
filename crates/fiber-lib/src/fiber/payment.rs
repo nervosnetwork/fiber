@@ -514,7 +514,8 @@ impl SendPaymentDataExt for SendPaymentData {
         )?;
 
         // Resolve the asset before quoting a JIT open fee. The open fee is a CKB
-        // amount, so it must not be added to a UDT payment.
+        // amount, in shannons. A UDT invoice quotes 0, so the fee is not added
+        // to the token amount. A non-zero fee on a UDT payment is rejected.
         let udt_type_script = match validate_field(
             command.udt_type_script.clone(),
             invoice.as_ref().and_then(|i| i.udt_type_script().cloned()),
@@ -650,7 +651,12 @@ impl SendPaymentDataExt for SendPaymentData {
                 } else {
                     invoice
                         .as_ref()
-                        .filter(|inv| inv.udt_type_script().is_none())
+                        .filter(|inv| {
+                            // A UDT invoice uses its liquidity node only when the
+                            // quoted open fee is 0. A CKB fee must not be added
+                            // to the token amount.
+                            udt_type_script.is_none() || inv.jit_open_fee() == Some(0)
+                        })
                         .and_then(|inv| inv.liquidity_provider().copied().map(Pubkey::from))
                         .map(|lsp| vec![lsp])
                         .unwrap_or_default()
@@ -1087,6 +1093,12 @@ pub struct PaymentActorState {
     pending_add_results: HashSet<u64>,
     // Set after the liquidity node rejects a route that omitted the invoice open fee.
     charge_jit_open_fee: bool,
+    // Set after the liquidity node rejects a zero-open-fee route with FeeInsufficient
+    // (e.g. forwarding over an existing channel with a non-zero routing fee rate).
+    probe_jit_routing_fee: bool,
+    // Set when that bounded probe is still short of the channel fee. The next
+    // route gives the liquidity node the rest of the payer's fee cap.
+    probe_jit_routing_fee_at_cap: bool,
 }
 
 impl PaymentActorState {
@@ -1105,6 +1117,8 @@ impl PaymentActorState {
             attempts_with_retry_work: HashSet::new(),
             pending_add_results: HashSet::new(),
             charge_jit_open_fee: false,
+            probe_jit_routing_fee: false,
+            probe_jit_routing_fee_at_cap: false,
         }
     }
 }
@@ -1121,8 +1135,19 @@ fn charge_jit_open_fee_on_route(session: &PaymentSession, state: &PaymentActorSt
     session.is_dry_run() || state.charge_jit_open_fee || invoice_jit_open_fee(session) == 0
 }
 
-fn jit_open_fee_refusal(session: &PaymentSession, error: &TlcErr) -> bool {
-    if error.error_code != TlcErrorCode::FeeInsufficient || invoice_jit_open_fee(session) == 0 {
+fn probe_jit_routing_fee_on_route(session: &PaymentSession, state: &PaymentActorState) -> bool {
+    !session.is_dry_run() && state.probe_jit_routing_fee
+}
+
+fn probe_jit_routing_fee_at_cap_on_route(
+    session: &PaymentSession,
+    state: &PaymentActorState,
+) -> bool {
+    !session.is_dry_run() && state.probe_jit_routing_fee_at_cap
+}
+
+fn jit_provider_fee_refusal(session: &PaymentSession, error: &TlcErr) -> bool {
+    if error.error_code != TlcErrorCode::FeeInsufficient {
         return false;
     }
     let Some(provider) = session
@@ -1709,6 +1734,9 @@ where
             let mut payment_state =
                 SendPaymentState::with_channel_stats(session.request.clone(), channel_stats);
             payment_state.charge_jit_open_fee = charge_jit_open_fee_on_route(session, state);
+            payment_state.probe_jit_routing_fee = probe_jit_routing_fee_on_route(session, state);
+            payment_state.probe_jit_routing_fee_at_cap =
+                probe_jit_routing_fee_at_cap_on_route(session, state);
             #[cfg(not(target_arch = "wasm32"))]
             let hops = self
                 .build_route_in_spawn_task(amount, None, max_fee, payment_state)
@@ -1760,6 +1788,8 @@ where
         &self,
         session: &mut PaymentSession,
         charge_jit_open_fee: bool,
+        probe_jit_routing_fee: bool,
+        probe_jit_routing_fee_at_cap: bool,
     ) -> Result<Vec<Attempt>, Error> {
         let (source, channel_stats) = {
             let graph = self.network_graph.read().await;
@@ -1799,6 +1829,8 @@ where
                     channel_stats.clone(),
                 );
                 payment_state.charge_jit_open_fee = charge_jit_open_fee;
+                payment_state.probe_jit_routing_fee = probe_jit_routing_fee;
+                payment_state.probe_jit_routing_fee_at_cap = probe_jit_routing_fee_at_cap;
                 graph.find_path_max_capacity(&payment_state)?
             };
             if path_max
@@ -1839,6 +1871,8 @@ where
                 channel_stats.clone(),
             );
             payment_state.charge_jit_open_fee = charge_jit_open_fee;
+            payment_state.probe_jit_routing_fee = probe_jit_routing_fee;
+            payment_state.probe_jit_routing_fee_at_cap = probe_jit_routing_fee_at_cap;
             #[cfg(not(target_arch = "wasm32"))]
             let build_route_result = self
                 .build_route_in_spawn_task(
@@ -1857,12 +1891,13 @@ where
                 Err(e) => {
                     error!("build_payment_routes failed to build route: {}", e);
                     // No channel exists yet, so a fundable JIT payment looks like
-                    // insufficient balance until the open.
+                    // insufficient balance until the open. CKB and UDT both use
+                    // this path. The network actor opens only when the receiver
+                    // is registered for this asset.
                     if matches!(
                         e,
                         PathFindError::NoPathFound | PathFindError::InsufficientBalance(_)
                     ) && session.request.trampoline_context.is_some()
-                        && session.request.udt_type_script.is_none()
                     {
                         return Err(Error::NeedJitChannel);
                     }
@@ -2247,8 +2282,15 @@ where
         // if a payment can not be met in the network graph, an build path error will be returned
         // and no attempts be stored in the payment session and db.
         let charge_open_fee = charge_jit_open_fee_on_route(&session, state);
+        let probe_routing_fee = probe_jit_routing_fee_on_route(&session, state);
+        let probe_routing_fee_at_cap = probe_jit_routing_fee_at_cap_on_route(&session, state);
         let mut attempts = match self
-            .build_payment_routes(&mut session, charge_open_fee)
+            .build_payment_routes(
+                &mut session,
+                charge_open_fee,
+                probe_routing_fee,
+                probe_routing_fee_at_cap,
+            )
             .await
         {
             Ok(attempts) => attempts,
@@ -2653,29 +2695,49 @@ where
                             }
                         }
                     };
-                    let attach_open_fee =
-                        jit_open_fee_refusal(&session, &tlc_error) && !state.charge_jit_open_fee;
-                    let need_to_retry = if attach_open_fee {
-                        // Skip record_attempt_fail so this node is not blacklisted.
-                        state.charge_jit_open_fee = true;
-                        self.network_graph
-                            .write()
-                            .await
-                            .untrack_attempt_router(&attempt);
-                        true
-                    } else if let Some(route_index) = route_index {
-                        self.network_graph.write().await.record_attempt_fail_at_hop(
-                            &attempt,
-                            tlc_error.clone(),
-                            route_index,
-                        )
-                    } else {
-                        self.network_graph.write().await.record_attempt_fail(
-                            &attempt,
-                            tlc_error.clone(),
-                            false,
-                        )
-                    };
+                    let provider_fee_refusal = jit_provider_fee_refusal(&session, &tlc_error);
+                    let attach_open_fee = provider_fee_refusal
+                        && invoice_jit_open_fee(&session) > 0
+                        && !state.charge_jit_open_fee;
+                    let zero_open_fee = session
+                        .request
+                        .payment_invoice()
+                        .is_some_and(|inv| inv.jit_open_fee() == Some(0));
+                    let attach_routing_fee =
+                        provider_fee_refusal && zero_open_fee && !state.probe_jit_routing_fee;
+                    // The bounded probe was still short. One more try spends the fee cap.
+                    let raise_routing_fee_to_cap = provider_fee_refusal
+                        && zero_open_fee
+                        && state.probe_jit_routing_fee
+                        && !state.probe_jit_routing_fee_at_cap;
+                    let need_to_retry =
+                        if attach_open_fee || attach_routing_fee || raise_routing_fee_to_cap {
+                            // Skip record_attempt_fail so this node is not blacklisted.
+                            if attach_open_fee {
+                                state.charge_jit_open_fee = true;
+                            } else if attach_routing_fee {
+                                state.probe_jit_routing_fee = true;
+                            } else {
+                                state.probe_jit_routing_fee_at_cap = true;
+                            }
+                            self.network_graph
+                                .write()
+                                .await
+                                .untrack_attempt_router(&attempt);
+                            true
+                        } else if let Some(route_index) = route_index {
+                            self.network_graph.write().await.record_attempt_fail_at_hop(
+                                &attempt,
+                                tlc_error.clone(),
+                                route_index,
+                            )
+                        } else {
+                            self.network_graph.write().await.record_attempt_fail(
+                                &attempt,
+                                tlc_error.clone(),
+                                false,
+                            )
+                        };
                     debug!(
                         "payment_hash: {:?} set attempt failed with: {:?} need_to_retry: {:?}",
                         payment_hash,
@@ -2917,8 +2979,16 @@ where
         if payment_data.dry_run {
             let mut payment_session = PaymentSession::new_session(&self.store, payment_data, 0);
             let charge_open_fee = charge_jit_open_fee_on_route(&payment_session, state);
-            self.build_payment_routes(&mut payment_session, charge_open_fee)
-                .await?;
+            let probe_routing_fee = probe_jit_routing_fee_on_route(&payment_session, state);
+            let probe_routing_fee_at_cap =
+                probe_jit_routing_fee_at_cap_on_route(&payment_session, state);
+            self.build_payment_routes(
+                &mut payment_session,
+                charge_open_fee,
+                probe_routing_fee,
+                probe_routing_fee_at_cap,
+            )
+            .await?;
             return Ok(SendPaymentResponse::from_session(
                 payment_session,
                 &self.store,

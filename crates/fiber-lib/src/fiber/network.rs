@@ -1956,11 +1956,17 @@ where
                                 );
                             }
                             JitInboundOpen::Accept => {
-                                match reserved_capacity(&state.default_shutdown_script, &None) {
+                                let udt = open_channel.funding_udt_type_script.clone();
+                                match reserved_capacity(&state.default_shutdown_script, &udt) {
                                     Ok(reserved) => {
+                                        let funding_amount = if udt.is_some() {
+                                            0
+                                        } else {
+                                            reserved.as_u64() as u128
+                                        };
                                         let accept_channel = AcceptChannelCommand {
                                             temp_channel_id,
-                                            funding_amount: reserved.as_u64() as u128,
+                                            funding_amount,
                                             shutdown_script: None,
                                             max_tlc_number_in_flight: None,
                                             max_tlc_value_in_flight: None,
@@ -3697,9 +3703,12 @@ where
                     .await;
             }
             NetworkActorCommand::GetJitInvoiceTerms(reply) => {
-                let _ = reply.send(state.jit.lsp_open_fee().ok_or_else(|| {
-                    "JIT liquidity node has not confirmed the open fee".to_string()
-                }));
+                let err = if state.jit.config().udt_type_script.is_some() {
+                    "JIT liquidity node has not confirmed UDT registration"
+                } else {
+                    "JIT liquidity node has not confirmed the open fee"
+                };
+                let _ = reply.send(state.jit.lsp_open_fee().ok_or_else(|| err.to_string()));
             }
             NetworkActorCommand::JitUpstreamTlcRemoved(payment_hash) => {
                 if state.jit_payment_depends_on_upstream(payment_hash)
@@ -5529,12 +5538,16 @@ where
                 tlc_expiry_limit,
                 max_parts,
             } => {
-                // JIT opens are CKB channels. A UDT forward is a normal route and
-                // must not be priced with the CKB open fee. Equality is a missing
-                // fee for every asset except a CKB hop whose open fee is explicitly 0.
-                let jit_ckb_forward = udt_type_script.is_none();
-                let allow_equal_fee =
-                    jit_ckb_forward && state.jit.allows_zero_open_fee(&next_node_id);
+                // A UDT JIT open charges 0, so an equal amount is enough when this
+                // peer is registered for that script. A CKB open allows an equal
+                // amount only when its configured fee is 0. The CKB fee is never
+                // required on a UDT forward and is never added to the token amount.
+                let registered_for_asset = state.jit.serves_asset(&next_node_id, &udt_type_script);
+                let allow_equal_fee = if udt_type_script.is_some() {
+                    state.jit.service_enabled() && registered_for_asset
+                } else {
+                    state.jit.allows_zero_open_fee(&next_node_id)
+                };
                 if incoming_amount < amount_to_forward
                     || (incoming_amount == amount_to_forward && !allow_equal_fee)
                 {
@@ -5558,15 +5571,19 @@ where
                         state.get_public_key(),
                     ));
                 }
-                // An existing CKB channel pays a routing fee only, even when that
-                // channel is not reestablished yet. A missing channel must cover
-                // the JIT open fee.
-                let has_ckb_channel = jit_ckb_forward
-                    && state.peer_has_ckb_channel(&next_node_id, amount_to_forward, payment_hash);
-                if jit_ckb_forward
+                // An existing channel of this asset pays a routing fee only, even
+                // when that channel is not reestablished yet. A missing CKB channel
+                // must cover the CKB open fee. A missing UDT channel charges 0.
+                let has_asset_channel = state.peer_has_asset_channel(
+                    &next_node_id,
+                    amount_to_forward,
+                    payment_hash,
+                    &udt_type_script,
+                );
+                if udt_type_script.is_none()
                     && state.jit.service_enabled()
-                    && state.jit.is_registered(&next_node_id)
-                    && !has_ckb_channel
+                    && registered_for_asset
+                    && !has_asset_channel
                     && (state.jit.config().open_fee_required()
                         || available_fee_amount < state.jit.config().open_fee_amount())
                 {
@@ -6749,9 +6766,10 @@ where
         }
     }
 
-    async fn publish_ready_ckb_channels_to_graph(
+    async fn publish_ready_channels_to_graph(
         &self,
         peer: &Pubkey,
+        udt_type_script: &Option<Script>,
         network_graph: &Arc<RwLock<NetworkGraph<S>>>,
     ) {
         let mut graph = network_graph.write().await;
@@ -6764,7 +6782,8 @@ where
             let Some(state) = self.store.get_channel_actor_state(&channel_id) else {
                 continue;
             };
-            if state.state != ChannelState::ChannelReady || state.funding_udt_type_script.is_some()
+            if state.state != ChannelState::ChannelReady
+                || &state.funding_udt_type_script != udt_type_script
             {
                 continue;
             }
@@ -6774,29 +6793,42 @@ where
         }
     }
 
-    fn peer_ckb_channel_can_forward(
+    fn peer_asset_channel_can_forward(
         &self,
         peer: &Pubkey,
         amount: u128,
         payment_hash: Hash256,
+        udt_type_script: &Option<Script>,
     ) -> bool {
-        self.peer_ckb_channels(peer, amount, payment_hash)
+        self.peer_asset_channels(peer, amount, payment_hash, udt_type_script)
             .into_iter()
             .any(|(_, routable)| routable)
     }
 
-    fn peer_has_ckb_channel(&self, peer: &Pubkey, amount: u128, payment_hash: Hash256) -> bool {
-        self.peer_ckb_channels(peer, amount, payment_hash)
-            .into_iter()
-            .any(|(candidate, _)| candidate)
-    }
-
-    /// `(ready or stale with enough balance, routable after reestablishment)`.
-    fn peer_ckb_channels(
+    fn peer_has_asset_channel(
         &self,
         peer: &Pubkey,
         amount: u128,
         payment_hash: Hash256,
+        udt_type_script: &Option<Script>,
+    ) -> bool {
+        self.peer_asset_channels(peer, amount, payment_hash, udt_type_script)
+            .into_iter()
+            .any(|(candidate, _)| candidate)
+    }
+
+    /// `(ready with enough balance, routable after reestablishment)`.
+    ///
+    /// `udt_type_script` empty selects CKB channels. A set script selects that UDT only.
+    /// A quarantined `Stale` channel cannot forward, so it is not an existing
+    /// channel to wait on. Waiting on it holds the payment until the upstream
+    /// TLC expires.
+    fn peer_asset_channels(
+        &self,
+        peer: &Pubkey,
+        amount: u128,
+        payment_hash: Hash256,
+        udt_type_script: &Option<Script>,
     ) -> Vec<(bool, bool)> {
         self.peer_channel_index
             .get_channels(peer)
@@ -6810,7 +6842,7 @@ where
                     return None;
                 }
                 let channel = self.store.get_channel_actor_state(&channel_id)?;
-                if channel.funding_udt_type_script.is_some() {
+                if &channel.funding_udt_type_script != udt_type_script {
                     return None;
                 }
                 let Ok(offered) = channel.get_offered_tlc_balance() else {
@@ -6822,10 +6854,7 @@ where
                 if !Self::channel_can_forward_jit_amount(&channel, amount) {
                     return None;
                 }
-                let candidate = matches!(
-                    channel.state,
-                    ChannelState::ChannelReady | ChannelState::Stale
-                );
+                let candidate = channel.state == ChannelState::ChannelReady;
                 let routable = channel.state == ChannelState::ChannelReady
                     && channel.connectivity_state == ChannelConnectivityState::Online
                     && !channel.reestablishing
@@ -6868,13 +6897,11 @@ where
     }
 
     fn jit_downstream_is_routable(&self, peer: &Pubkey, payment_hash: Hash256) -> bool {
-        let Some(amount) = self
-            .store
-            .get_payment_session(payment_hash)
-            .map(|session| session.request.amount)
-        else {
+        let Some(session) = self.store.get_payment_session(payment_hash) else {
             return false;
         };
+        let amount = session.request.amount;
+        let udt_type_script = session.request.udt_type_script.clone();
         self.peer_channel_index
             .get_channels(peer)
             .into_iter()
@@ -6893,7 +6920,7 @@ where
                     return false;
                 }
                 channel.state == ChannelState::ChannelReady
-                    && channel.funding_udt_type_script.is_none()
+                    && channel.funding_udt_type_script == udt_type_script
                     && channel.connectivity_state == ChannelConnectivityState::Online
                     && !channel.reestablishing
                     && self.is_channel_online(&channel_id)
@@ -6919,7 +6946,12 @@ where
         if !self.jit_downstream_is_routable(&peer, payment_hash) {
             return true;
         }
-        !self.peer_ckb_channel_can_forward(&peer, session.request.amount, payment_hash)
+        !self.peer_asset_channel_can_forward(
+            &peer,
+            session.request.amount,
+            payment_hash,
+            &session.request.udt_type_script,
+        )
     }
 
     fn jit_upstream_still_held(&self, payment_hash: Hash256) -> bool {
@@ -7145,19 +7177,15 @@ where
                 .await;
             return None;
         }
-        if session.request.udt_type_script.is_some() {
-            self.fail_jit_payment(payment_hash, "JIT channels only support CKB")
-                .await;
-            return None;
-        }
-
         let amount = session.request.amount;
-        let has_ckb_channel = self.peer_has_ckb_channel(&target, amount, payment_hash);
-        let channel_can_forward = self.peer_ckb_channel_can_forward(&target, amount, payment_hash);
+        let asset = session.request.udt_type_script.clone();
+        let has_asset_channel = self.peer_has_asset_channel(&target, amount, payment_hash, &asset);
+        let channel_can_forward =
+            self.peer_asset_channel_can_forward(&target, amount, payment_hash, &asset);
         if channel_can_forward && self.jit.begin_direct_retry(payment_hash) {
             self.jit.clear_existing_channel_wait(payment_hash);
             self.jit.release_queued(&target, payment_hash);
-            self.publish_ready_ckb_channels_to_graph(&target, &network_graph)
+            self.publish_ready_channels_to_graph(&target, &asset, &network_graph)
                 .await;
             if let Some(actor) = self.inflight_payments.get(&payment_hash) {
                 let _ = actor.send_message(PaymentActorMessage::RetrySendPayment(None));
@@ -7165,7 +7193,7 @@ where
             self.persist_jit();
             return None;
         }
-        if has_ckb_channel && !channel_can_forward {
+        if has_asset_channel && !channel_can_forward {
             // The channel exists but is not reestablished. Wait for it instead
             // of charging an open fee or starting another channel.
             self.jit.wait_for_existing_channel(payment_hash, target);
@@ -7184,7 +7212,7 @@ where
         }
 
         let peer_ready = self.jit.service_enabled()
-            && self.jit.is_registered(&target)
+            && self.jit.serves_asset(&target, &asset)
             && self.peer_session_map.contains_key(&target)
             && self
                 .peer_session_map
@@ -7221,8 +7249,14 @@ where
             return None;
         }
 
-        if amount < self.jit.config().min_amount {
+        // jit_min_amount is a CKB shannon minimum; jit_udt_min_amount is a token minimum.
+        if asset.is_none() && amount < self.jit.config().min_amount {
             self.fail_jit_payment(payment_hash, "amount is below JIT minimum")
+                .await;
+            return None;
+        }
+        if asset.is_some() && amount < self.jit.config().udt_min_amount {
+            self.fail_jit_payment(payment_hash, "amount is below JIT UDT minimum")
                 .await;
             return None;
         }
@@ -7246,10 +7280,11 @@ where
             return None;
         }
 
-        // The open fee is required only when this node actually opens a channel.
+        // The CKB open fee is required only when this node opens a CKB channel.
+        // A UDT open charges 0. That fee is never added to the token amount.
         // A channel that already exists is paid a normal routing fee, including
         // one that is still reestablishing.
-        if self.jit.service_enabled() && self.jit.is_registered(&target) {
+        if asset.is_none() && self.jit.service_enabled() && self.jit.serves_asset(&target, &asset) {
             if self.jit.config().open_fee_required() {
                 self.fail_jit_payment(payment_hash, "JIT open fee is not configured")
                     .await;
@@ -7263,29 +7298,71 @@ where
             }
         }
 
-        let reserved = match reserved_capacity(&self.default_shutdown_script, &None) {
-            Ok(capacity) => capacity.as_u64() as u128,
-            Err(err) => {
+        let (funding_amount, funding_udt_type_script) = if let Some(script) = asset.clone() {
+            if self.jit.config().udt_type_script.as_ref() != Some(&script) {
+                self.fail_jit_payment(payment_hash, "JIT UDT script is not configured")
+                    .await;
+                return None;
+            }
+            if !check_udt_script(&script) {
+                self.fail_jit_payment(payment_hash, "JIT UDT script is not in udt_whitelist")
+                    .await;
+                return None;
+            }
+            if amount > self.jit.config().udt_max_funding {
+                self.fail_jit_payment(payment_hash, "JIT funding amount exceeds maximum")
+                    .await;
+                return None;
+            }
+            // funding_amount is the token count. The CKB locked for the cell is
+            // the protocol reserved capacity, checked against the configured budget.
+            let reserved =
+                match reserved_capacity(&self.default_shutdown_script, &Some(script.clone())) {
+                    Ok(capacity) => capacity.as_u64(),
+                    Err(err) => {
+                        self.fail_jit_payment(
+                            payment_hash,
+                            &format!("failed to compute JIT reserved capacity: {err}"),
+                        )
+                        .await;
+                        return None;
+                    }
+                };
+            if reserved > self.jit.config().udt_ckb_capacity {
                 self.fail_jit_payment(
                     payment_hash,
-                    &format!("failed to compute JIT reserved capacity: {err}"),
+                    "JIT UDT cell capacity exceeds configured CKB capacity",
                 )
                 .await;
                 return None;
             }
-        };
-        let funding_amount = match jit_channel_funding_amount(
-            amount,
-            reserved,
-            self.jit
-                .inbound_cushion_within_registration(&target, amount),
-            self.jit.config().max_funding,
-        ) {
-            Ok(total) => total,
-            Err(reason) => {
-                self.fail_jit_payment(payment_hash, reason).await;
-                return None;
-            }
+            (amount, Some(script))
+        } else {
+            let reserved = match reserved_capacity(&self.default_shutdown_script, &None) {
+                Ok(capacity) => capacity.as_u64() as u128,
+                Err(err) => {
+                    self.fail_jit_payment(
+                        payment_hash,
+                        &format!("failed to compute JIT reserved capacity: {err}"),
+                    )
+                    .await;
+                    return None;
+                }
+            };
+            let funding_amount = match jit_channel_funding_amount(
+                amount,
+                reserved,
+                self.jit
+                    .inbound_cushion_within_registration(&target, amount),
+                self.jit.config().max_funding,
+            ) {
+                Ok(total) => total,
+                Err(reason) => {
+                    self.fail_jit_payment(payment_hash, reason).await;
+                    return None;
+                }
+            };
+            (funding_amount, None)
         };
         if self.jit.opens_in_flight_count() >= self.jit.config().max_inflight_opens {
             self.fail_jit_payment(payment_hash, "JIT pending channel limit reached")
@@ -7299,12 +7376,15 @@ where
             public: false,
             one_way: false,
             shutdown_script: None,
-            funding_udt_type_script: None,
+            funding_udt_type_script,
             commitment_fee_rate: None,
             commitment_delay_epoch: None,
             funding_fee_rate: None,
             tlc_expiry_delta: None,
-            tlc_min_value: None,
+            // UDT amounts are token units, not shannons, so the node's CKB
+            // minimum must not apply. A CKB open leaves this unset and uses
+            // that configured minimum.
+            tlc_min_value: asset.as_ref().map(|_| 0),
             tlc_fee_proportional_millionths: Some(0),
             max_tlc_value_in_flight: None,
             max_tlc_number_in_flight: None,
@@ -7466,23 +7546,73 @@ where
             debug_event!(self.network, "JitChannelRegisterRejected");
             return false;
         }
-        if register.funding_udt_type_script.is_some() {
-            debug!(
-                peer = format!("{peer_pubkey:?}"),
-                "Rejecting JitChannelRegister: UDT channels are not supported"
-            );
-            debug_event!(self.network, "JitChannelRegisterRejected");
-            return false;
-        }
-        let open_fee = match self.jit.quoted_open_fee() {
-            Ok(open_fee) => open_fee,
-            Err(reason) => {
+        let open_fee = if let Some(script) = register.funding_udt_type_script.as_ref() {
+            // UDT charges 0. The configured CKB fee is not quoted and is not
+            // added to the token amount. A script this node does not fund is silence.
+            if self.jit.config().udt_type_script.as_ref() != Some(script) {
                 debug!(
                     peer = format!("{peer_pubkey:?}"),
-                    "Rejecting JitChannelRegister: {reason}"
+                    "Rejecting JitChannelRegister: UDT script is not configured"
                 );
                 debug_event!(self.network, "JitChannelRegisterRejected");
                 return false;
+            }
+            if !check_udt_script(script) {
+                warn!(
+                    peer = format!("{peer_pubkey:?}"),
+                    "Rejecting JitChannelRegister: jit_udt_type_script is not in ckb.udt_whitelist"
+                );
+                debug_event!(self.network, "JitChannelRegisterRejected");
+                return false;
+            }
+            if self.jit.config().udt_max_funding == 0 {
+                debug!(
+                    peer = format!("{peer_pubkey:?}"),
+                    "Rejecting JitChannelRegister: jit_udt_max_funding is 0"
+                );
+                debug_event!(self.network, "JitChannelRegisterRejected");
+                return false;
+            }
+            match reserved_capacity(&self.default_shutdown_script, &Some(script.clone())) {
+                Ok(cap) if cap.as_u64() <= self.jit.config().udt_ckb_capacity => {}
+                Ok(_) => {
+                    debug!(
+                        peer = format!("{peer_pubkey:?}"),
+                        "Rejecting JitChannelRegister: jit_udt_ckb_capacity is below reserved capacity"
+                    );
+                    debug_event!(self.network, "JitChannelRegisterRejected");
+                    return false;
+                }
+                Err(err) => {
+                    debug!(
+                        peer = format!("{peer_pubkey:?}"),
+                        %err,
+                        "Rejecting JitChannelRegister: failed to compute UDT reserved capacity"
+                    );
+                    debug_event!(self.network, "JitChannelRegisterRejected");
+                    return false;
+                }
+            }
+            0
+        } else {
+            if self.jit.config().udt_type_script.is_some() && self.jit.config().max_funding == 0 {
+                debug!(
+                    peer = format!("{peer_pubkey:?}"),
+                    "Rejecting JitChannelRegister: node is configured for UDT JIT only"
+                );
+                debug_event!(self.network, "JitChannelRegisterRejected");
+                return false;
+            }
+            match self.jit.quoted_open_fee() {
+                Ok(open_fee) => open_fee,
+                Err(reason) => {
+                    debug!(
+                        peer = format!("{peer_pubkey:?}"),
+                        "Rejecting JitChannelRegister: {reason}"
+                    );
+                    debug_event!(self.network, "JitChannelRegisterRejected");
+                    return false;
+                }
             }
         };
         let mut register = register;
@@ -7533,6 +7663,19 @@ where
             debug!(
                 peer = format!("{peer_pubkey:?}"),
                 "Skipping JitChannelRegister: peer or local node does not advertise JIT_CHANNEL"
+            );
+            return;
+        }
+        if self
+            .jit
+            .config()
+            .udt_type_script
+            .as_ref()
+            .is_some_and(|script| !check_udt_script(script))
+        {
+            warn!(
+                peer = format!("{peer_pubkey:?}"),
+                "Skipping JitChannelRegister: jit_udt_type_script is not in ckb.udt_whitelist"
             );
             return;
         }

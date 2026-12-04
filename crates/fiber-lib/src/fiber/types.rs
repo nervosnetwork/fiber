@@ -131,9 +131,12 @@ impl TryFrom<molecule_fiber::Init> for Init {
 
 /// Session-scoped JIT registration sent after `Init`.
 ///
-/// An empty `funding_udt_type_script` requests a CKB channel. `max_amount` is
-/// the largest inbound amount the receiver wants on a just-in-time channel.
-/// The receiver sends `open_fee` as 0. The acknowledgement carries the liquidity node's fee.
+/// An empty `funding_udt_type_script` requests a CKB channel. A set script
+/// requests that UDT. A receiver registers one asset for the session.
+/// `max_amount` is the largest inbound amount the receiver wants, in shannons
+/// for CKB and in the UDT's units for a UDT. The receiver sends `open_fee` as 0.
+/// The acknowledgement echoes the script. Its `open_fee` is the liquidity node's
+/// CKB fee, in shannons, or 0 for a UDT. The CKB fee is not added to a UDT amount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JitChannelRegister {
     pub funding_udt_type_script: Option<Script>,

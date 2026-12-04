@@ -11,7 +11,7 @@ use crate::invoice::{
 };
 use crate::rpc::utils::rpc_error;
 use crate::{gen_rand_sha256_hash, handle_actor_call, log_and_error, FiberConfig};
-use ckb_types::packed::OutPoint;
+use ckb_types::packed::{OutPoint, Script};
 use fiber_types::{FeatureVector, HopHint, Privkey, Pubkey};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -76,6 +76,7 @@ pub struct InvoiceRpcServerImpl<S> {
     currency: Option<Currency>,
     node_features: Option<FeatureVector>,
     jit_lsp_pubkey: Option<PublicKey>,
+    jit_udt_type_script: Option<Script>,
 }
 
 impl<S> InvoiceRpcServerImpl<S> {
@@ -84,31 +85,34 @@ impl<S> InvoiceRpcServerImpl<S> {
         network_actor: Option<ActorRef<NetworkActorMessage>>,
         config: Option<FiberConfig>,
     ) -> Self {
-        let (keypair, currency, node_features, jit_lsp_pubkey) = if let Some(config) = config {
-            let kp = config
-                .read_or_generate_secret_key()
-                .expect("read or generate secret key");
-            let private_key: Privkey = <[u8; 32]>::try_from(kp.as_ref())
-                .expect("valid length for key")
-                .into();
-            let secio_kp = SecioKeyPair::from(kp);
-            let keypair = (
-                PublicKey::from_slice(secio_kp.public_key().inner_ref()).expect("valid public key"),
-                private_key.into(),
-            );
+        let (keypair, currency, node_features, jit_lsp_pubkey, jit_udt_type_script) =
+            if let Some(config) = config {
+                let kp = config
+                    .read_or_generate_secret_key()
+                    .expect("read or generate secret key");
+                let private_key: Privkey = <[u8; 32]>::try_from(kp.as_ref())
+                    .expect("valid length for key")
+                    .into();
+                let secio_kp = SecioKeyPair::from(kp);
+                let keypair = (
+                    PublicKey::from_slice(secio_kp.public_key().inner_ref())
+                        .expect("valid public key"),
+                    private_key.into(),
+                );
 
-            // restrict currency to be the same as network
-            let currency = config.currency();
+                // restrict currency to be the same as network
+                let currency = config.currency();
 
-            (
-                Some(keypair),
-                Some(currency),
-                Some(config.gen_node_features()),
-                config.jit_lsp_pubkey().map(Into::into),
-            )
-        } else {
-            (None, None, None, None)
-        };
+                (
+                    Some(keypair),
+                    Some(currency),
+                    Some(config.gen_node_features()),
+                    config.jit_lsp_pubkey().map(Into::into),
+                    config.jit_udt_type_script(),
+                )
+            } else {
+                (None, None, None, None, None)
+            };
         Self {
             store,
             network_actor,
@@ -116,6 +120,7 @@ impl<S> InvoiceRpcServerImpl<S> {
             currency,
             node_features,
             jit_lsp_pubkey,
+            jit_udt_type_script,
         }
     }
 }
@@ -243,7 +248,14 @@ where
             }
         };
 
-        if params.udt_type_script.is_none() && params.allow_trampoline_routing != Some(false) {
+        let invoice_udt = params
+            .udt_type_script
+            .clone()
+            .map(ckb_types::packed::Script::from);
+        // JIT terms follow the registered asset. A CKB registration does not
+        // mark a UDT invoice, and a UDT registration does not mark a CKB invoice.
+        let jit_asset_matches = self.jit_udt_type_script == invoice_udt;
+        if jit_asset_matches && params.allow_trampoline_routing != Some(false) {
             if let Some(lsp_pubkey) = self.jit_lsp_pubkey {
                 if params.allow_mpp == Some(true) {
                     return error("JIT channel invoices do not support multi-part payments");
@@ -255,7 +267,7 @@ where
                 {
                     return error("Node does not support trampoline routing, please enable trampoline routing feature");
                 }
-                let open_fee = match &self.network_actor {
+                let acked_fee = match &self.network_actor {
                     Some(network_actor) => {
                         let message = |rpc_reply| {
                             NetworkActorMessage::Command(NetworkActorCommand::GetJitInvoiceTerms(
@@ -266,6 +278,8 @@ where
                     }
                     None => return error("network actor not initialized"),
                 };
+                // A UDT invoice quotes 0. The CKB open fee is not added to the token amount.
+                let open_fee = if invoice_udt.is_some() { 0 } else { acked_fee };
                 invoice_builder = invoice_builder
                     .liquidity_provider(lsp_pubkey)
                     .jit_open_fee(open_fee)

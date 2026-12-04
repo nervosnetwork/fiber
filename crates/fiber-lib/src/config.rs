@@ -36,6 +36,29 @@ impl Config {
     }
 }
 
+pub(crate) fn validate_jit_udt_whitelist(
+    fiber: &FiberConfig,
+    ckb: &CkbConfig,
+    services: &[Service],
+) -> std::result::Result<(), String> {
+    if !services.contains(&Service::FIBER) || !services.contains(&Service::CkbChain) {
+        return Ok(());
+    }
+    let Some(script) = fiber.jit_udt_type_script() else {
+        return Ok(());
+    };
+    let whitelisted = ckb.udt_whitelist.as_ref().is_some_and(|wl| {
+        crate::ckb::config::UdtCfgInfosExt::find_matching_udt(wl, &script).is_some()
+    });
+    if !whitelisted {
+        return Err(
+            "invalid fiber-jit-udt-type-script: script must be configured in ckb.udt_whitelist"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize, Parser, Copy, Clone, Debug, PartialEq)]
 pub enum Service {
     #[serde(alias = "fiber", alias = "FIBER")]
@@ -241,7 +264,10 @@ pub mod native {
                 ckb.unwrap_or(CkbConfig::from(&mut args.ckb)),
             );
 
-            if let Err(err) = fiber.validate() {
+            if let Err(err) = fiber
+                .validate()
+                .and_then(|()| super::validate_jit_udt_whitelist(&fiber, &ckb, &services))
+            {
                 error!("invalid fiber config: {err}");
                 exit(1);
             }
@@ -313,8 +339,12 @@ mod wasm {
             };
 
             let fiber_config = FiberConfig::from(fiber);
+            let ckb_config = CkbConfig::from(ckb);
             fiber_config
                 .validate()
+                .and_then(|()| {
+                    super::validate_jit_udt_whitelist(&fiber_config, &ckb_config, &services)
+                })
                 .map_err(|err| format!("invalid fiber config: {err}"))?;
             let fiber_config = Some(fiber_config);
             let (fiber, disabled_fiber) = if services.contains(&Service::FIBER) {
@@ -326,10 +356,7 @@ mod wasm {
                 .contains(&Service::RPC)
                 .then_some(rpc)
                 .map(RpcConfig::from);
-            let ckb = services
-                .contains(&Service::CkbChain)
-                .then_some(ckb)
-                .map(CkbConfig::from);
+            let ckb = services.contains(&Service::CkbChain).then_some(ckb_config);
 
             Ok(Self {
                 fiber,

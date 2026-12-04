@@ -6,6 +6,7 @@ use crate::fiber::KeyPair;
 use crate::fiber::{onion_service::OnionConfig, proxy::ProxyConfig};
 use crate::{ckb::contracts::Contract, invoice::Currency, Error, Result};
 use ckb_jsonrpc_types::{CellDep, Script};
+use ckb_types::packed::Script as PackedScript;
 use clap_serde_derive::{
     clap::{self},
     ClapSerde,
@@ -222,21 +223,26 @@ pub struct FiberConfig {
     )]
     pub jit_service_enabled: Option<bool>,
 
-    /// Fee, in the channel asset, charged for opening a JIT channel.
+    /// CKB fee, in shannons, charged for opening a JIT CKB channel.
+    ///
+    /// UDT JIT channels always charge 0 and do not use this value. The fee is
+    /// never added to a UDT payment amount.
     #[arg(
         name = "FIBER_JIT_OPEN_FEE",
         long = "fiber-jit-open-fee",
         env,
-        help = "Fee charged for opening a JIT channel, in the channel asset. Required when JIT funding is enabled; unset refuses funded opens. Explicit 0 charges nothing"
+        help = "CKB fee, in shannons, charged for opening a JIT CKB channel. Required when jit_max_funding is set; unset refuses funded CKB opens. Explicit 0 charges nothing. UDT JIT channels always charge 0 and do not use this value"
     )]
     pub jit_open_fee: Option<u128>,
 
-    /// Smallest payment this node will open a JIT channel for.
+    /// Smallest CKB payment, in shannons, this node will open a JIT channel for.
+    ///
+    /// Not applied to UDT payments.
     #[arg(
         name = "FIBER_JIT_MIN_AMOUNT",
         long = "fiber-jit-min-amount",
         env,
-        help = "Smallest payment this node will open a JIT channel for [default: 0]"
+        help = "Smallest CKB payment, in shannons, this node will open a JIT channel for. Not applied to UDT payments [default: 0]"
     )]
     pub jit_min_amount: Option<u128>,
 
@@ -249,21 +255,72 @@ pub struct FiberConfig {
     )]
     pub jit_max_funding: Option<u128>,
 
-    /// Extra CKB, in shannons, locked beyond a JIT payment. 0 leaves no spare inbound.
+    /// Extra CKB, in shannons, locked beyond a JIT CKB payment. 0 leaves no spare inbound.
+    ///
+    /// This cushion is not applied to UDT channels and is never treated as a token amount.
     #[arg(
         name = "FIBER_JIT_INBOUND_CUSHION",
         long = "fiber-jit-inbound-cushion",
         env,
-        help = "Extra CKB, in shannons, locked beyond the payment so the receiver can accept another payment on the same channel. 0 leaves no spare inbound. The total is capped by jit_max_funding [default: 0]"
+        help = "Extra CKB, in shannons, locked beyond a JIT CKB payment so the receiver can accept another CKB payment on the same channel. 0 leaves no spare inbound. The total is capped by jit_max_funding. Not applied to UDT channels [default: 0]"
     )]
     pub jit_inbound_cushion: Option<u128>,
 
-    /// Largest payment amount this receiver will request on a JIT channel. Unset refuses JIT opens.
+    /// UDT type script this node registers or funds, as a JSON script.
+    ///
+    /// Unset registers or funds CKB. A receiver registers this one script for the
+    /// session. A liquidity node only funds a UDT whose script matches.
+    #[arg(
+        name = "FIBER_JIT_UDT_TYPE_SCRIPT",
+        long = "fiber-jit-udt-type-script",
+        env,
+        help = "UDT type script for JIT channels, as JSON (code_hash, hash_type, args). Unset means CKB. A receiver registers this script. A liquidity node only funds this script"
+    )]
+    pub jit_udt_type_script: Option<String>,
+
+    /// Smallest UDT payment, in that token's units, this node will open a JIT UDT channel for.
+    ///
+    /// Not applied to CKB payments, and not a shannon amount.
+    #[arg(
+        name = "FIBER_JIT_UDT_MIN_AMOUNT",
+        long = "fiber-jit-udt-min-amount",
+        env,
+        help = "Smallest UDT payment, in that UDT's own units, this node will open a JIT UDT channel for. Not applied to CKB payments [default: 0]"
+    )]
+    pub jit_udt_min_amount: Option<u128>,
+
+    /// Largest UDT amount, in that token's units, this node will put into a JIT UDT channel.
+    ///
+    /// This is not a shannon amount and is not added to the CKB cell capacity.
+    #[arg(
+        name = "FIBER_JIT_UDT_MAX_FUNDING",
+        long = "fiber-jit-udt-max-funding",
+        env,
+        help = "Largest UDT amount this node will put into a JIT UDT channel, in that UDT's own units, not shannons. 0 funds nothing [default: 0]"
+    )]
+    pub jit_udt_max_funding: Option<u128>,
+
+    /// Most CKB, in shannons, this node will lock as its reserved capacity on a JIT UDT cell.
+    ///
+    /// The open uses the same reserved capacity as any UDT channel. The open is
+    /// refused when that reserve is larger than this value.
+    #[arg(
+        name = "FIBER_JIT_UDT_CKB_CAPACITY",
+        long = "fiber-jit-udt-ckb-capacity",
+        env,
+        help = "Maximum CKB, in shannons, this node will lock as its reserved capacity on a JIT UDT funding cell. The open uses the protocol reserved capacity and refuses when that reserve is larger than this value. 0 funds no UDT cell [default: 0]"
+    )]
+    pub jit_udt_ckb_capacity: Option<u64>,
+
+    /// Largest inbound amount this receiver will accept on a JIT channel.
+    ///
+    /// Shannons above the cell reserve for a CKB registration. The UDT's own
+    /// units when [`Self::jit_udt_type_script`] is set. Unset refuses JIT opens.
     #[arg(
         name = "FIBER_JIT_MAX_AMOUNT",
         long = "fiber-jit-max-amount",
         env,
-        help = "Largest funded balance above the cell reserve that this receiver will accept on a JIT channel. Unset refuses JIT opens"
+        help = "Largest inbound amount this receiver will accept on a JIT channel. Shannons above the cell reserve for CKB, or the UDT's own units when fiber-jit-udt-type-script is set. Unset refuses JIT opens"
     )]
     pub jit_max_amount: Option<u128>,
 
@@ -680,10 +737,14 @@ impl FiberConfig {
             .unwrap_or(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT)
     }
 
-    /// Only the JIT liquidity-node pubkey is checked here. Other JIT settings apply at runtime.
+    /// Only the JIT liquidity-node pubkey and UDT script are checked here. Other JIT settings apply at runtime.
     pub fn validate(&self) -> std::result::Result<(), String> {
         if let Some(raw) = &self.jit_lsp_pubkey {
             parse_jit_pubkey(raw).map_err(|err| format!("invalid fiber-jit-lsp-pubkey: {err}"))?;
+        }
+        if let Some(raw) = &self.jit_udt_type_script {
+            parse_jit_udt_script(raw)
+                .map_err(|err| format!("invalid fiber-jit-udt-type-script: {err}"))?;
         }
         Ok(())
     }
@@ -697,22 +758,49 @@ impl FiberConfig {
         self.jit_service_enabled.unwrap_or(false)
     }
 
-    /// Configured JIT open fee. `None` means the operator did not set one.
-    /// Unset refuses a funded open. Explicit 0 charges nothing.
+    /// Configured CKB JIT open fee, in shannons. `None` means the operator did not set one.
+    /// Unset refuses a funded CKB open. Explicit 0 charges nothing.
+    /// UDT JIT channels do not use this fee.
     pub fn jit_open_fee(&self) -> Option<u128> {
         self.jit_open_fee
     }
 
+    /// Smallest CKB payment, in shannons, that opens a JIT channel. Not applied to UDT.
     pub fn jit_min_amount(&self) -> u128 {
         self.jit_min_amount.unwrap_or(0)
     }
 
+    /// Largest CKB funding amount, in shannons, including the cell reserve.
     pub fn jit_max_funding(&self) -> u128 {
         self.jit_max_funding.unwrap_or(0)
     }
 
+    /// Extra CKB, in shannons, locked beyond a JIT CKB payment. Not applied to UDT.
     pub fn jit_inbound_cushion(&self) -> u128 {
         self.jit_inbound_cushion.unwrap_or(0)
+    }
+
+    /// UDT type script this node registers or funds. `None` means CKB.
+    ///
+    /// A script that does not parse returns `None`. [`Self::validate`] reports that as a config error.
+    pub fn jit_udt_type_script(&self) -> Option<PackedScript> {
+        let raw = self.jit_udt_type_script.as_deref()?;
+        parse_jit_udt_script(raw).ok()
+    }
+
+    /// Smallest JIT UDT payment, in that UDT's own units. Not applied to CKB.
+    pub fn jit_udt_min_amount(&self) -> u128 {
+        self.jit_udt_min_amount.unwrap_or(0)
+    }
+
+    /// Largest JIT UDT funding amount, in that UDT's own units. Not shannons.
+    pub fn jit_udt_max_funding(&self) -> u128 {
+        self.jit_udt_max_funding.unwrap_or(0)
+    }
+
+    /// Most CKB, in shannons, this node will lock as reserved capacity on a JIT UDT cell.
+    pub fn jit_udt_ckb_capacity(&self) -> u64 {
+        self.jit_udt_ckb_capacity.unwrap_or(0)
     }
 
     pub fn jit_max_inflight_opens(&self) -> usize {
@@ -721,6 +809,9 @@ impl FiberConfig {
     }
 
     /// Receiver cap advertised in `JitChannelRegister`. `None` refuses JIT opens.
+    ///
+    /// Shannons above the cell reserve for CKB. The UDT's own units when
+    /// [`Self::jit_udt_type_script`] is set.
     pub fn jit_max_amount(&self) -> Option<u128> {
         self.jit_max_amount
     }
@@ -743,6 +834,10 @@ impl FiberConfig {
             min_amount: self.jit_min_amount(),
             max_funding: self.jit_max_funding(),
             inbound_cushion: self.jit_inbound_cushion(),
+            udt_type_script: self.jit_udt_type_script(),
+            udt_min_amount: self.jit_udt_min_amount(),
+            udt_max_funding: self.jit_udt_max_funding(),
+            udt_ckb_capacity: self.jit_udt_ckb_capacity(),
             max_amount: self.jit_max_amount(),
             max_open_fee: self.jit_max_open_fee(),
             max_inflight_opens: self.jit_max_inflight_opens(),
@@ -839,6 +934,14 @@ pub struct JitChannelConfig {
     pub min_amount: u128,
     pub max_funding: u128,
     pub inbound_cushion: u128,
+    /// Empty means this node registers or funds CKB. Set means that one UDT.
+    pub udt_type_script: Option<PackedScript>,
+    /// Smallest JIT UDT payment, in that UDT's own units.
+    pub udt_min_amount: u128,
+    /// Largest JIT UDT funding amount, in that UDT's own units.
+    pub udt_max_funding: u128,
+    /// Most CKB, in shannons, locked as this node's reserved capacity on a JIT UDT cell.
+    pub udt_ckb_capacity: u64,
     pub max_amount: Option<u128>,
     pub max_open_fee: Option<u128>,
     pub max_inflight_opens: usize,
@@ -853,6 +956,12 @@ impl JitChannelConfig {
     pub fn open_fee_required(&self) -> bool {
         self.service_enabled && self.max_funding > 0 && self.open_fee.is_none()
     }
+}
+
+fn parse_jit_udt_script(raw: &str) -> Result<PackedScript> {
+    let script: Script = serde_json::from_str(raw)
+        .map_err(|err| Error::InvalidParameter(format!("script JSON: {err}")))?;
+    Ok(script.into())
 }
 
 fn parse_jit_pubkey(raw: &str) -> Result<Pubkey> {
