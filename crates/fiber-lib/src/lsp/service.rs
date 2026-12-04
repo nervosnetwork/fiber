@@ -257,13 +257,23 @@ impl LspServiceState {
         record: &crate::lsp::HostedTenantRecord,
     ) -> Result<(), String> {
         let delivery_manager = &self.delivery_manager;
+        // Lazily load pending deliveries at most once per eviction pass instead of rescanning
+        // every pending delivery for each candidate tenant.
+        let pending_tenants: std::sync::OnceLock<Result<HashSet<TenantId>, ()>> =
+            std::sync::OnceLock::new();
         let outcome = self
             .supervisor
             .ensure_evicting_idle(record, |tenant_id| {
-                matches!(
-                    delivery_manager.has_pending_for_tenant(tenant_id),
-                    Ok(false)
-                )
+                let pending = pending_tenants.get_or_init(|| {
+                    delivery_manager
+                        .list_pending()
+                        .map(|deliveries| deliveries.into_iter().map(|d| d.tenant_id).collect())
+                        .map_err(|_| ())
+                });
+                match pending {
+                    Ok(tenants) => !tenants.contains(tenant_id),
+                    Err(()) => false,
+                }
             })
             .await;
         for evicted_id in outcome.evicted {

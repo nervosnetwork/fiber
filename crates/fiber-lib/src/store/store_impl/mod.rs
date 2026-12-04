@@ -2214,15 +2214,39 @@ impl InvoiceStore for Store {
     }
 
     fn list_received_invoice_hashes(&self) -> Vec<Hash256> {
-        let mut hashes: Vec<Hash256> = self
-            .collect_by_prefix(&[CKB_INVOICE_STATUS_PREFIX])
-            .into_iter()
-            .filter_map(|kv| {
-                let raw: [u8; 32] = kv.key.get(1..)?.try_into().ok()?;
-                let status: CkbInvoiceStatus = deserialize_from(&kv.value, "CkbInvoiceStatus");
-                (status == CkbInvoiceStatus::Received).then_some(Hash256::from(raw))
-            })
-            .collect();
+        const PAGE_SIZE: usize = 256;
+        let prefix = [CKB_INVOICE_STATUS_PREFIX];
+        let mut hashes = Vec::new();
+        let mut last_key: Option<Vec<u8>> = None;
+        loop {
+            let options = match last_key.as_deref() {
+                Some(key) => PrefixIterOptions::new()
+                    .start_key(key)
+                    .start_key_exclusive()
+                    .limit(PAGE_SIZE),
+                None => PrefixIterOptions::new().limit(PAGE_SIZE),
+            };
+            let page = self.collect_by_prefix_with(&prefix, options);
+            let page_len = page.len();
+            if let Some(last) = page.last() {
+                last_key = Some(last.key.clone());
+            }
+            for kv in page {
+                if let Some(raw) = kv
+                    .key
+                    .get(1..)
+                    .and_then(|slice| <[u8; 32]>::try_from(slice).ok())
+                {
+                    let status: CkbInvoiceStatus = deserialize_from(&kv.value, "CkbInvoiceStatus");
+                    if status == CkbInvoiceStatus::Received {
+                        hashes.push(Hash256::from(raw));
+                    }
+                }
+            }
+            if page_len < PAGE_SIZE {
+                break;
+            }
+        }
         hashes.sort_unstable();
         hashes
     }

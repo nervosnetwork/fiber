@@ -5889,3 +5889,53 @@ fn test_archive_v1_channel_before_open_store() {
         "archived channel must not be loaded after migration"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_list_received_invoice_hashes_paginated() {
+    use crate::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
+    use crate::store::NodeNamespace;
+
+    let (store, _dir) = generate_store();
+    let tenant_store = store.namespaced(NodeNamespace::hosted_tenant("tenant-paginated"));
+    let mut expected_root = Vec::new();
+    let mut expected_tenant = Vec::new();
+
+    // Insert 300 invoices (> 256 PAGE_SIZE) with mixed statuses to exercise multi-page cursor
+    // pagination on both root and namespaced stores.
+    for i in 0..300u16 {
+        let mut raw = [0u8; 32];
+        raw[0] = (i >> 8) as u8;
+        raw[1] = (i & 0xff) as u8;
+        let hash = Hash256::from(raw);
+        let invoice = InvoiceBuilder::new(Currency::Fibb)
+            .amount(Some(1000))
+            .payment_hash(hash)
+            .fallback_address("ckt1qyqrdsefa43s6m882pcj53m4gdnj4k440axqswmu83".to_string())
+            .build()
+            .expect("build test invoice");
+        store.insert_invoice(invoice.clone(), None).unwrap();
+        tenant_store.insert_invoice(invoice, None).unwrap();
+
+        let status = match i % 4 {
+            0 => CkbInvoiceStatus::Received,
+            1 => CkbInvoiceStatus::Paid,
+            2 => CkbInvoiceStatus::Expired,
+            _ => CkbInvoiceStatus::Open,
+        };
+        if status != CkbInvoiceStatus::Open {
+            store.update_invoice_status(&hash, status).unwrap();
+            tenant_store.update_invoice_status(&hash, status).unwrap();
+        }
+        if status == CkbInvoiceStatus::Received {
+            expected_root.push(hash);
+            expected_tenant.push(hash);
+        }
+    }
+    expected_root.sort_unstable();
+    expected_tenant.sort_unstable();
+
+    assert_eq!(store.list_received_invoice_hashes(), expected_root);
+    assert_eq!(tenant_store.list_received_invoice_hashes(), expected_tenant);
+    assert_eq!(expected_root.len(), 75);
+}
