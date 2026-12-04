@@ -870,7 +870,10 @@ async fn test_sync_channel_announcement_on_startup() {
         .output(
             CellOutput::new_builder()
                 .capacity(capacity)
-                .lock(ScriptBuilder::default().args(pubkey_hash.pack()).build())
+                .lock(crate::ckb::contracts::get_script_by_contract(
+                    crate::ckb::contracts::Contract::FundingLock,
+                    pubkey_hash,
+                ))
                 .build(),
         )
         .output_data([0u8; 8].pack())
@@ -924,7 +927,10 @@ async fn test_sync_historical_channel_announcement_on_startup_with_auto_announce
         .output(
             CellOutput::new_builder()
                 .capacity(capacity)
-                .lock(ScriptBuilder::default().args(pubkey_hash.pack()).build())
+                .lock(crate::ckb::contracts::get_script_by_contract(
+                    crate::ckb::contracts::Contract::FundingLock,
+                    pubkey_hash,
+                ))
                 .build(),
         )
         .output_data([0u8; 8].pack())
@@ -1000,7 +1006,10 @@ async fn test_sync_historical_channel_announcement_on_startup_with_auto_announce
         .output(
             CellOutput::new_builder()
                 .capacity(capacity)
-                .lock(ScriptBuilder::default().args(pubkey_hash.pack()).build())
+                .lock(crate::ckb::contracts::get_script_by_contract(
+                    crate::ckb::contracts::Contract::FundingLock,
+                    pubkey_hash,
+                ))
                 .build(),
         )
         .output_data([0u8; 8].pack())
@@ -1078,7 +1087,10 @@ async fn test_sync_historical_channel_announcement_after_restart_with_polluted_l
         .output(
             CellOutput::new_builder()
                 .capacity(capacity)
-                .lock(ScriptBuilder::default().args(pubkey_hash.pack()).build())
+                .lock(crate::ckb::contracts::get_script_by_contract(
+                    crate::ckb::contracts::Contract::FundingLock,
+                    pubkey_hash,
+                ))
                 .build(),
         )
         .output_data([0u8; 8].pack())
@@ -2357,6 +2369,10 @@ async fn test_rate_limited_channel_update_from_no_channel_peer_triggers_disconne
     .await;
     let mut peer = NetworkNode::new().await;
     let channel_context = ChannelTestContext::gen().await;
+    target.store.save_channel_announcement(
+        now_timestamp_as_millis_u64(),
+        channel_context.channel_announcement.clone(),
+    );
     let update1 = channel_context.create_channel_update_of_node1(
         ChannelUpdateChannelFlags::empty(),
         42,
@@ -2562,7 +2578,10 @@ fn test_announcement_message_serialize() {
         .output(
             CellOutput::new_builder()
                 .capacity(capacity)
-                .lock(ScriptBuilder::default().args(pubkey_hash.pack()).build())
+                .lock(crate::ckb::contracts::get_script_by_contract(
+                    crate::ckb::contracts::Contract::FundingLock,
+                    pubkey_hash,
+                ))
                 .build(),
         )
         .output_data([0u8; 8].pack())
