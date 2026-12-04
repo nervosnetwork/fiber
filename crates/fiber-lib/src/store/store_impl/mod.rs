@@ -1619,6 +1619,17 @@ impl NetworkActorStateStore for Store {
 }
 
 impl ChannelActorStateStore for Store {
+    fn persist_channel_open_failure_detail(&self, channel_id: &Hash256, detail: String) {
+        if let Some(mut record) = self.get_channel_open_record(channel_id) {
+            if record.status != fiber_types::ChannelOpeningStatus::ChannelReady
+                && record.failure_detail.is_none()
+            {
+                record.fail(detail);
+                self.insert_channel_open_record(record);
+            }
+        }
+    }
+
     fn get_ordinary_trampoline_context(
         &self,
         payment_hash: Hash256,
@@ -1872,6 +1883,21 @@ impl ChannelActorStateStore for Store {
                     acc
                 },
             )
+    }
+
+    fn has_watch_channel(&self, channel_id: &Hash256) -> bool {
+        #[cfg(feature = "watchtower")]
+        {
+            use crate::watchtower::WatchtowerStore;
+            self.get_watch_channels()
+                .iter()
+                .any(|w| w.channel_id == *channel_id)
+        }
+        #[cfg(not(feature = "watchtower"))]
+        {
+            let _ = channel_id;
+            false
+        }
     }
 
     fn get_onchain_tlc_settlement(
