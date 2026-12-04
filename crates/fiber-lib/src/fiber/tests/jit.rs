@@ -377,19 +377,10 @@ async fn test_jit_new_invoice_embeds_liquidity_provider() {
 
     let invoice: CkbInvoice = result.invoice_address.parse().unwrap();
     assert_eq!(
-        invoice.liquidity_provider().copied().map(Into::into),
+        invoice.trampoline_route_hint().copied().map(Into::into),
         Some(lsp.pubkey)
     );
     assert_eq!(invoice.jit_open_fee(), Some(0));
-    assert_eq!(
-        invoice.hop_hints(),
-        vec![HopHint {
-            pubkey: lsp.pubkey,
-            channel_outpoint: OutPoint::default(),
-            fee_rate: 0,
-            tlc_expiry_delta: 0,
-        }]
-    );
     assert!(invoice.allow_trampoline_routing());
 
     let opted_out = rpc
@@ -410,9 +401,8 @@ async fn test_jit_new_invoice_embeds_liquidity_provider() {
         .await
         .expect("direct invoice");
     let opted_out: CkbInvoice = opted_out.invoice_address.parse().unwrap();
-    assert!(opted_out.liquidity_provider().is_none());
+    assert!(opted_out.trampoline_route_hint().is_none());
     assert!(opted_out.jit_open_fee().is_none());
-    assert!(opted_out.hop_hints().is_empty());
     assert!(!opted_out.allow_trampoline_routing());
 
     let mpp_rejected = rpc
@@ -439,7 +429,7 @@ fn signed_jit_invoice(payee_sk: &SecretKey, payee_pk: PublicKey, lsp_pk: PublicK
         .amount(Some(1000))
         .payment_preimage(gen_rand_sha256_hash())
         .payee_pub_key(payee_pk)
-        .liquidity_provider(lsp_pk)
+        .trampoline_route_hint(lsp_pk)
         .allow_trampoline_routing(true)
         .build_with_sign(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, payee_sk))
         .expect("build jit invoice")
@@ -483,7 +473,7 @@ fn test_send_payment_uses_invoice_liquidity_provider_as_trampoline_hop() {
         .amount(Some(1000))
         .payment_preimage(gen_rand_sha256_hash())
         .payee_pub_key(payee_pk)
-        .liquidity_provider(lsp_pk)
+        .trampoline_route_hint(lsp_pk)
         .allow_trampoline_routing(true)
         .jit_open_fee(50_000)
         .build_with_sign(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &payee_sk))
@@ -499,13 +489,13 @@ fn test_send_payment_uses_invoice_liquidity_provider_as_trampoline_hop() {
     );
     assert!(mismatch
         .expect_err("open fee paid to a different hop")
-        .contains("liquidity provider"));
+        .contains("trampoline route hint"));
 
     let udt_invoice = InvoiceBuilder::new(Currency::Fibd)
         .amount(Some(1000))
         .payment_preimage(gen_rand_sha256_hash())
         .payee_pub_key(payee_pk)
-        .liquidity_provider(lsp_pk)
+        .trampoline_route_hint(lsp_pk)
         .allow_trampoline_routing(true)
         .jit_open_fee(50_000)
         .build_with_sign(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &payee_sk))
@@ -533,7 +523,7 @@ fn test_udt_invoice_with_nonzero_jit_open_fee_is_rejected() {
         .payment_preimage(gen_rand_sha256_hash())
         .payee_pub_key(payee_pk)
         .udt_type_script(jit_udt_script())
-        .liquidity_provider(lsp_pk)
+        .trampoline_route_hint(lsp_pk)
         .allow_trampoline_routing(true)
         .jit_open_fee(50_000)
         .build_with_sign(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &payee_sk))
@@ -558,12 +548,6 @@ fn test_send_payment_uses_jit_hop_hint_without_liquidity_provider() {
         .amount(Some(1000))
         .payment_preimage(gen_rand_sha256_hash())
         .payee_pub_key(payee_pk)
-        .hop_hints(vec![HopHint {
-            pubkey: lsp_pk.into(),
-            channel_outpoint: OutPoint::default(),
-            fee_rate: 0,
-            tlc_expiry_delta: 0,
-        }])
         .allow_trampoline_routing(true)
         .jit_open_fee(50_000)
         .build_with_sign(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &payee_sk))
@@ -578,14 +562,14 @@ fn test_send_payment_uses_jit_hop_hint_without_liquidity_provider() {
         Currency::Fibd,
     );
     assert!(hinted_only
-        .expect_err("open fee without a liquidity provider")
-        .contains("liquidity provider"));
+        .expect_err("open fee without a trampoline route hint")
+        .contains("trampoline route hint"));
 
     let quoted = InvoiceBuilder::new(Currency::Fibd)
         .amount(Some(1000))
         .payment_preimage(gen_rand_sha256_hash())
         .payee_pub_key(payee_pk)
-        .liquidity_provider(lsp_pk)
+        .trampoline_route_hint(lsp_pk)
         .allow_trampoline_routing(true)
         .jit_open_fee(50_000)
         .build_with_sign(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &payee_sk))
@@ -680,7 +664,7 @@ fn test_send_payment_uses_jit_hop_hint_without_liquidity_provider() {
         .amount(Some(1000))
         .payment_preimage(gen_rand_sha256_hash())
         .payee_pub_key(payee_pk)
-        .liquidity_provider(lsp_pk)
+        .trampoline_route_hint(lsp_pk)
         .allow_trampoline_routing(true)
         .jit_open_fee(100_000_000_001)
         .build_with_sign(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &payee_sk))
@@ -748,7 +732,10 @@ async fn test_jit_invoice_quotes_lsp_open_fee() {
         .expect("new invoice");
     let invoice: CkbInvoice = result.invoice_address.parse().unwrap();
     assert_eq!(invoice.jit_open_fee(), Some(2_500));
-    assert_eq!(invoice.hop_hints()[0].pubkey, lsp.pubkey);
+    assert_eq!(
+        invoice.trampoline_route_hint().copied().map(Into::into),
+        Some(lsp.pubkey)
+    );
 }
 
 #[tokio::test]
@@ -1448,7 +1435,7 @@ async fn test_jit_unregistered_peer_does_not_open_channel() {
         .amount(Some(1000))
         .payment_preimage(preimage)
         .payee_pub_key(receiver.pubkey.into())
-        .liquidity_provider(lsp.pubkey.into())
+        .trampoline_route_hint(lsp.pubkey.into())
         .allow_trampoline_routing(true)
         .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &receiver.private_key.0))
         .expect("build invoice");
@@ -1758,27 +1745,18 @@ async fn test_udt_jit_invoice_quotes_liquidity_node_and_zero_fee() {
 
     let invoice = new_receiver_invoice(&receiver, 1000, Some(jit_udt_script())).await;
     assert_eq!(
-        invoice.liquidity_provider().copied().map(Into::into),
+        invoice.trampoline_route_hint().copied().map(Into::into),
         Some(lsp.pubkey)
     );
     assert_eq!(invoice.jit_open_fee(), Some(0));
-    assert_eq!(
-        invoice.hop_hints(),
-        vec![HopHint {
-            pubkey: lsp.pubkey,
-            channel_outpoint: OutPoint::default(),
-            fee_rate: 0,
-            tlc_expiry_delta: 0,
-        }]
-    );
     assert!(invoice.allow_trampoline_routing());
 
     let ckb_invoice = new_receiver_invoice(&receiver, 1000, None).await;
-    assert!(ckb_invoice.liquidity_provider().is_none());
+    assert!(ckb_invoice.trampoline_route_hint().is_none());
     assert!(ckb_invoice.jit_open_fee().is_none());
 
     let other_invoice = new_receiver_invoice(&receiver, 1000, Some(other_udt_script())).await;
-    assert!(other_invoice.liquidity_provider().is_none());
+    assert!(other_invoice.trampoline_route_hint().is_none());
     assert!(other_invoice.jit_open_fee().is_none());
 
     let mut ckb_lsp = start_jit_lsp().await;
@@ -1786,7 +1764,7 @@ async fn test_udt_jit_invoice_quotes_liquidity_node_and_zero_fee() {
     ckb_receiver.connect_to(&mut ckb_lsp).await;
     wait_jit_registration(&mut ckb_receiver, &mut ckb_lsp).await;
     let udt_on_ckb = new_receiver_invoice(&ckb_receiver, 1000, Some(jit_udt_script())).await;
-    assert!(udt_on_ckb.liquidity_provider().is_none());
+    assert!(udt_on_ckb.trampoline_route_hint().is_none());
     assert!(udt_on_ckb.jit_open_fee().is_none());
 }
 

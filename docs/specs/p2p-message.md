@@ -68,7 +68,7 @@ registration sent to a liquidity node configured for UDT only (`jit_udt_type_scr
 set and `jit_max_funding` unset/0). If the
 node can fund a CKB channel and the CKB fee was not configured, it rejects the
 CKB registration. Explicit 0 charges nothing. The payer pays the CKB fee only
-to the invoice's `liquidity_provider`, and only when `max_fee_amount` or
+to the invoice's `trampoline_route_hint`, and only when `max_fee_amount` or
 `max_fee_rate` is set. A payer that sets neither does not pay a non-zero open
 fee. The liquidity node requires the CKB fee only when it has to open a CKB
 channel. A UDT open charges 0. A channel that can already forward the payment

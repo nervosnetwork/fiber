@@ -1453,13 +1453,7 @@ fn test_graph_jit_open_fee_is_reserved_for_the_liquidity_node() {
         .payment_preimage(Hash256::default())
         .payee_pub_key(recipient)
         .final_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
-        .liquidity_provider(lsp)
-        .hop_hints(vec![HopHint {
-            pubkey: lsp.into(),
-            channel_outpoint: OutPoint::default(),
-            fee_rate: 0,
-            tlc_expiry_delta: 0,
-        }])
+        .trampoline_route_hint(lsp)
         .jit_open_fee(open_fee)
         .allow_trampoline_routing(true)
         .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &network.secret_keys[4]))
@@ -1575,13 +1569,7 @@ fn test_graph_jit_open_fee_zero_is_not_replaced_by_the_fee_cap() {
         .payment_preimage(Hash256::default())
         .payee_pub_key(recipient)
         .final_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
-        .liquidity_provider(lsp)
-        .hop_hints(vec![HopHint {
-            pubkey: lsp.into(),
-            channel_outpoint: OutPoint::default(),
-            fee_rate: 0,
-            tlc_expiry_delta: 0,
-        }])
+        .trampoline_route_hint(lsp)
         .jit_open_fee(0)
         .allow_trampoline_routing(true)
         .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &network.secret_keys[4]))
@@ -1670,13 +1658,7 @@ fn test_graph_jit_open_fee_zero_probes_bounded_routing_fee_on_retry() {
         .payment_preimage(Hash256::default())
         .payee_pub_key(recipient)
         .final_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
-        .liquidity_provider(lsp)
-        .hop_hints(vec![HopHint {
-            pubkey: lsp.into(),
-            channel_outpoint: OutPoint::default(),
-            fee_rate: 0,
-            tlc_expiry_delta: 0,
-        }])
+        .trampoline_route_hint(lsp)
         .jit_open_fee(0)
         .allow_trampoline_routing(true)
         .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &network.secret_keys[4]))

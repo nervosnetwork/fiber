@@ -593,17 +593,9 @@ impl SendPaymentDataExt for SendPaymentData {
             (payment_hash, Some(preimage))
         };
 
-        let invoice_hints = invoice
-            .as_ref()
-            .map(|inv| inv.hop_hints())
-            .unwrap_or_default();
-        let (invoice_trampoline, invoice_routes) = split_trampoline_hop_hints(invoice_hints);
         let (command_trampoline, hop_hints) = match command.hop_hints {
-            Some(hints) => {
-                let (trampoline, routes) = split_trampoline_hop_hints(hints);
-                (trampoline, routes)
-            }
-            None => (Vec::new(), invoice_routes),
+            Some(hints) => split_trampoline_hop_hints(hints),
+            None => (Vec::new(), Vec::new()),
         };
         if invoice
             .as_ref()
@@ -646,19 +638,17 @@ impl SendPaymentDataExt for SendPaymentData {
             None => {
                 let hops = if !command_trampoline.is_empty() {
                     command_trampoline
-                } else if !invoice_trampoline.is_empty() {
-                    invoice_trampoline
                 } else {
                     invoice
                         .as_ref()
                         .filter(|inv| {
-                            // A UDT invoice uses its liquidity node only when the
+                            // A UDT invoice uses its trampoline hint only when the
                             // quoted open fee is 0. A CKB fee must not be added
                             // to the token amount.
                             udt_type_script.is_none() || inv.jit_open_fee() == Some(0)
                         })
-                        .and_then(|inv| inv.liquidity_provider().copied().map(Pubkey::from))
-                        .map(|lsp| vec![lsp])
+                        .and_then(|inv| inv.trampoline_route_hint().copied().map(Pubkey::from))
+                        .map(|hint| vec![hint])
                         .unwrap_or_default()
                 };
                 if hops.is_empty() {
@@ -674,9 +664,9 @@ impl SendPaymentDataExt for SendPaymentData {
         {
             let Some(provider) = invoice
                 .as_ref()
-                .and_then(|invoice| invoice.liquidity_provider().copied().map(Pubkey::from))
+                .and_then(|invoice| invoice.trampoline_route_hint().copied().map(Pubkey::from))
             else {
-                return Err("JIT open fee requires the invoice liquidity provider".to_string());
+                return Err("JIT open fee requires the invoice trampoline route hint".to_string());
             };
             let pays_provider = trampoline_hops
                 .as_ref()
@@ -684,7 +674,7 @@ impl SendPaymentDataExt for SendPaymentData {
                 .is_some_and(|hop| *hop == provider);
             if !pays_provider {
                 return Err(
-                    "JIT open fee must be paid to the invoice liquidity provider".to_string(),
+                    "JIT open fee must be paid to the invoice trampoline route hint".to_string(),
                 );
             }
         }
@@ -1153,7 +1143,7 @@ fn jit_provider_fee_refusal(session: &PaymentSession, error: &TlcErr) -> bool {
     let Some(provider) = session
         .request
         .payment_invoice()
-        .and_then(|invoice| invoice.liquidity_provider().copied().map(Pubkey::from))
+        .and_then(|invoice| invoice.trampoline_route_hint().copied().map(Pubkey::from))
     else {
         return false;
     };

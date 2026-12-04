@@ -538,6 +538,17 @@ struct ResolvedRoute {
     final_hop_expiry_delta_override: Option<u64>,
 }
 
+struct TrampolineRouteParts<'a> {
+    hops: &'a [Pubkey],
+    fees: &'a [u128],
+    route_to_trampoline: Vec<RouterHop>,
+    resolved_amount: u128,
+    final_amount: u128,
+    payment_data: &'a SendPaymentState,
+    route_tlc_expiry_limit: u64,
+    final_hop_expiry_delta: u64,
+}
+
 fn choose_jit_trampoline_fees(
     generous: Vec<u128>,
     minimal: Vec<u128>,
@@ -1562,6 +1573,87 @@ where
         Ok(())
     }
 
+    /// Build the trampoline onion and resolved route once hop fees and the outer path are known.
+    ///
+    /// `find_trampoline_route` and the JIT fee split both finish here.
+    fn pack_trampoline_route(
+        &self,
+        parts: TrampolineRouteParts<'_>,
+    ) -> Result<ResolvedRoute, PathFindError> {
+        let TrampolineRouteParts {
+            hops,
+            fees,
+            route_to_trampoline,
+            resolved_amount,
+            final_amount,
+            payment_data,
+            route_tlc_expiry_limit,
+            final_hop_expiry_delta,
+        } = parts;
+        let target = payment_data.target_pubkey;
+        let mut payloads: Vec<TrampolineHopPayload> = Vec::with_capacity(hops.len() + 1);
+        for (idx, _node) in hops.iter().enumerate() {
+            let is_last_trampoline = idx + 1 == hops.len();
+            let next_node_id = if is_last_trampoline {
+                target
+            } else {
+                hops[idx + 1]
+            };
+            let remaining_trampoline_hops = if is_last_trampoline {
+                &[][..]
+            } else {
+                &hops[(idx + 1)..]
+            };
+            payloads.push(TrampolineHopPayload::Forward {
+                next_node_id,
+                amount_to_forward: checked_add_u128(
+                    final_amount,
+                    checked_sum_u128(fees[idx + 1..].iter().copied(), "trampoline fees")?,
+                    "trampoline forward amount",
+                )?,
+                build_max_fee_amount: fees[idx],
+                hash_algorithm: payment_data.hash_algorithm(),
+                tlc_expiry_limit: payment_data.tlc_expiry_limit,
+                tlc_expiry_delta: self.trampoline_forward_expiry_delta(
+                    payment_data.final_tlc_expiry_delta,
+                    remaining_trampoline_hops,
+                    route_tlc_expiry_limit,
+                )?,
+                max_parts: if payment_data.allow_mpp() {
+                    Some(payment_data.max_parts() as u64)
+                } else {
+                    None
+                },
+            });
+        }
+        payloads.push(TrampolineHopPayload::Final {
+            final_amount,
+            final_tlc_expiry_delta: payment_data.final_tlc_expiry_delta,
+            payment_preimage: payment_data.preimage,
+            custom_records: payment_data.custom_records.clone(),
+        });
+
+        let mut trampoline_path: Vec<Pubkey> = hops.to_vec();
+        trampoline_path.push(target);
+        let (trampoline_packet, _session_key) = TrampolineOnionPacket::create_with_session_key_fn(
+            || Privkey::from_slice(KeyPair::generate_random_key().as_ref()),
+            trampoline_path,
+            payloads,
+            Some(payment_data.payment_hash.as_ref().to_vec()),
+            SECP256K1,
+        )
+        .map_err(|err| {
+            PathFindError::Other(format!("failed to build trampoline onion packet: {err}"))
+        })?;
+
+        Ok(ResolvedRoute {
+            hops: route_to_trampoline,
+            amount: resolved_amount,
+            trampoline_onion: Some(trampoline_packet.into_bytes()),
+            final_hop_expiry_delta_override: Some(final_hop_expiry_delta),
+        })
+    }
+
     fn find_trampoline_route(
         &self,
         source: Pubkey,
@@ -1759,71 +1851,17 @@ where
             ));
         }
 
-        let mut payloads: Vec<TrampolineHopPayload> = Vec::with_capacity(hops.len() + 1);
-        for (idx, _node) in hops.iter().enumerate() {
-            let is_last_trampoline = idx + 1 == hops.len();
-            let next_node_id = if is_last_trampoline {
-                target
-            } else {
-                hops[idx + 1]
-            };
-
-            let remaining_trampoline_hops = if is_last_trampoline {
-                &[][..]
-            } else {
-                &hops[(idx + 1)..]
-            };
-
-            payloads.push(TrampolineHopPayload::Forward {
-                next_node_id,
-                amount_to_forward: checked_add_u128(
-                    final_amount,
-                    checked_sum_u128(fees[idx + 1..].iter().copied(), "trampoline fees")?,
-                    "trampoline forward amount",
-                )?,
-                build_max_fee_amount: fees[idx],
-                hash_algorithm: payment_data.hash_algorithm(),
-                tlc_expiry_limit: payment_data.tlc_expiry_limit,
-                tlc_expiry_delta: self.trampoline_forward_expiry_delta(
-                    payment_data.final_tlc_expiry_delta,
-                    remaining_trampoline_hops,
-                    route_tlc_expiry_limit,
-                )?,
-                max_parts: if payment_data.allow_mpp() {
-                    Some(payment_data.max_parts() as u64)
-                } else {
-                    None
-                },
-            });
-        }
-
-        payloads.push(TrampolineHopPayload::Final {
+        let resolved_amount =
+            checked_add_u128(final_amount, remaining_fee, "trampoline resolved amount")?;
+        return self.pack_trampoline_route(TrampolineRouteParts {
+            hops,
+            fees: &fees,
+            route_to_trampoline,
+            resolved_amount,
             final_amount,
-            final_tlc_expiry_delta: payment_data.final_tlc_expiry_delta,
-            payment_preimage: payment_data.preimage,
-            custom_records: payment_data.custom_records.clone(),
-        });
-
-        let mut trampoline_path: Vec<Pubkey> = hops.to_vec();
-
-        trampoline_path.push(target);
-        let (trampoline_packet, _session_key) = TrampolineOnionPacket::create_with_session_key_fn(
-            || Privkey::from_slice(KeyPair::generate_random_key().as_ref()),
-            trampoline_path,
-            payloads,
-            Some(payment_data.payment_hash.as_ref().to_vec()),
-            SECP256K1,
-        )
-        .map_err(|err| {
-            PathFindError::Other(format!("failed to build trampoline onion packet: {err}"))
-        })?;
-        let trampoline_onion = trampoline_packet.into_bytes();
-
-        return Ok(ResolvedRoute {
-            hops: route_to_trampoline,
-            amount: checked_add_u128(final_amount, remaining_fee, "trampoline resolved amount")?,
-            trampoline_onion: Some(trampoline_onion),
-            final_hop_expiry_delta_override: Some(trampoline_forward_expiry_delta),
+            payment_data,
+            route_tlc_expiry_limit,
+            final_hop_expiry_delta: trampoline_forward_expiry_delta,
         });
     }
 
@@ -1840,15 +1878,14 @@ where
         hops: &[Pubkey],
         payment_data: &SendPaymentState,
     ) -> Result<ResolvedRoute, PathFindError> {
-        let target = payment_data.target_pubkey;
         if payment_data.payment_invoice().is_some_and(|invoice| {
             invoice.jit_open_fee().is_some()
                 && invoice
-                    .liquidity_provider()
+                    .trampoline_route_hint()
                     .is_none_or(|provider| hops.last().copied() != Some(Pubkey::from(*provider)))
         }) {
             return Err(PathFindError::Other(
-                "JIT open fee must be paid to the invoice liquidity provider".to_string(),
+                "JIT open fee must be paid to the invoice trampoline route hint".to_string(),
             ));
         }
         let routing_budget = max_fee_amount.checked_sub(open_fee).ok_or_else(|| {
@@ -1914,66 +1951,15 @@ where
             )));
         }
 
-        let mut payloads: Vec<TrampolineHopPayload> = Vec::with_capacity(hops.len() + 1);
-        for (idx, _node) in hops.iter().enumerate() {
-            let is_last_trampoline = idx + 1 == hops.len();
-            let next_node_id = if is_last_trampoline {
-                target
-            } else {
-                hops[idx + 1]
-            };
-            let remaining_trampoline_hops = if is_last_trampoline {
-                &[][..]
-            } else {
-                &hops[(idx + 1)..]
-            };
-            payloads.push(TrampolineHopPayload::Forward {
-                next_node_id,
-                amount_to_forward: checked_add_u128(
-                    final_amount,
-                    checked_sum_u128(fees[idx + 1..].iter().copied(), "JIT trampoline fees")?,
-                    "JIT trampoline forward amount",
-                )?,
-                build_max_fee_amount: fees[idx],
-                hash_algorithm: payment_data.hash_algorithm(),
-                tlc_expiry_limit: payment_data.tlc_expiry_limit,
-                tlc_expiry_delta: self.trampoline_forward_expiry_delta(
-                    payment_data.final_tlc_expiry_delta,
-                    remaining_trampoline_hops,
-                    route_tlc_expiry_limit,
-                )?,
-                max_parts: if payment_data.allow_mpp() {
-                    Some(payment_data.max_parts() as u64)
-                } else {
-                    None
-                },
-            });
-        }
-        payloads.push(TrampolineHopPayload::Final {
+        self.pack_trampoline_route(TrampolineRouteParts {
+            hops,
+            fees: &fees,
+            route_to_trampoline,
+            resolved_amount: delivered,
             final_amount,
-            final_tlc_expiry_delta: payment_data.final_tlc_expiry_delta,
-            payment_preimage: payment_data.preimage,
-            custom_records: payment_data.custom_records.clone(),
-        });
-
-        let mut trampoline_path: Vec<Pubkey> = hops.to_vec();
-        trampoline_path.push(target);
-        let (trampoline_packet, _session_key) = TrampolineOnionPacket::create_with_session_key_fn(
-            || Privkey::from_slice(KeyPair::generate_random_key().as_ref()),
-            trampoline_path,
-            payloads,
-            Some(payment_data.payment_hash.as_ref().to_vec()),
-            SECP256K1,
-        )
-        .map_err(|err| {
-            PathFindError::Other(format!("failed to build trampoline onion packet: {err}"))
-        })?;
-
-        Ok(ResolvedRoute {
-            hops: route_to_trampoline,
-            amount: delivered,
-            trampoline_onion: Some(trampoline_packet.into_bytes()),
-            final_hop_expiry_delta_override: Some(trampoline_forward_expiry_delta),
+            payment_data,
+            route_tlc_expiry_limit,
+            final_hop_expiry_delta: trampoline_forward_expiry_delta,
         })
     }
 
