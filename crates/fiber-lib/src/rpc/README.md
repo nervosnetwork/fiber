@@ -1030,11 +1030,15 @@ Lists all persistently registered hosted tenants.
 Retrieves durable delivery state for a hosted incoming payment.
 
  Returns the active incoming-TLC execution when present, otherwise the
- most recently updated final execution for the payment hash.
+ most recently updated final execution for the payment hash. When multiple
+ tenants share a payment hash, pass `tenant_id` to scope the lookup to a
+ specific hosted tenant.
 
 ##### Params
 
 * `payment_hash` - <em>[Hash256](#type-hash256)</em>, Payment hash of the hosted invoice.
+* `tenant_id` - <em>`Option<String>`</em>, Optional hosted tenant identifier to disambiguate deliveries when multiple
+ tenants share the same payment hash.
 
 ##### Returns
 
