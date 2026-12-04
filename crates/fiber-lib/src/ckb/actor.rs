@@ -494,6 +494,7 @@ impl Actor for CkbChainActor {
                             secp_cell_deps.into_iter().collect(),
                             &state.signer,
                             &mut collector,
+                            &ckb_client,
                         )
                         .await
                         .map_err(|e| e.to_string())?;

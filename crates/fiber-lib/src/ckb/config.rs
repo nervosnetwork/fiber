@@ -26,6 +26,7 @@ use std::path::PathBuf;
 
 pub const DEFAULT_CKB_BASE_DIR_NAME: &str = "ckb";
 pub const DEFAULT_WATCHTOWER_FEE_RATE: u64 = 1000;
+pub const DEFAULT_WATCHTOWER_MAX_FEE_RATE: u64 = 20_000;
 pub const DEFAULT_SWEEPER_ENABLED: bool = true;
 pub const DEFAULT_SWEEPER_FEE_BUMP_PERCENT: u64 = 20;
 pub const DEFAULT_SWEEPER_BUMP_INTERVAL_SECONDS: u64 = 60;
@@ -80,6 +81,16 @@ pub struct CkbConfig {
         help = "fee rate in shannons/KB for watchtower transactions [default: 1000]"
     )]
     pub watchtower_fee_rate: u64,
+
+    /// Maximum fee rate (in shannons/KB) allowed for initial watchtower revocation and settlement transactions.
+    #[default(DEFAULT_WATCHTOWER_MAX_FEE_RATE)]
+    #[arg(
+        name = "CKB_WATCHTOWER_MAX_FEE_RATE",
+        long = "ckb-watchtower-max-fee-rate",
+        env,
+        help = "maximum fee rate in shannons/KB for initial watchtower transactions [default: 20000]"
+    )]
+    pub watchtower_max_fee_rate: u64,
 
     /// Whether to enable automatic CPFP fee bumping (sweeper) for unconfirmed transactions.
     #[default(DEFAULT_SWEEPER_ENABLED)]

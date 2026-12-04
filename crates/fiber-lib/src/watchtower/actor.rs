@@ -275,6 +275,7 @@ where
                 let node_id = self.node_id.clone();
                 let rpc_url = state.config.rpc_url.clone();
                 let configured_fee_rate = state.config.watchtower_fee_rate;
+                let max_fee_rate = state.config.watchtower_max_fee_rate;
                 let sweeper = self.sweeper.clone();
                 let sweeper_store = self.sweeper_store.clone();
                 let periodic_check_running = state.periodic_check_running.clone();
@@ -291,6 +292,7 @@ where
                         signer,
                         rpc_url,
                         configured_fee_rate,
+                        max_fee_rate,
                         sweeper,
                         sweeper_store,
                     );
@@ -312,19 +314,59 @@ impl Drop for PeriodicCheckGuard {
     }
 }
 
-/// Resolve the initial fee rate (shannons/KB) for watchtower transactions by taking
-/// `max(configured_fee_rate, tx_pool_info.min_fee_rate)`.
-fn resolve_watchtower_fee_rate(ckb_client: &CkbRpcClient, configured_fee_rate: u64) -> u64 {
+/// Enforce the operator's local fee-rate budget (shannons/KB) for initial watchtower transactions.
+fn ensure_watchtower_fee_within_budget(
+    fee_rate: u64,
+    max_fee_rate: u64,
+) -> Result<u64, anyhow::Error> {
+    let effective = fee_rate.max(1);
+    if max_fee_rate == 0 || effective > max_fee_rate {
+        return Err(anyhow!(
+            "watchtower fee rate {effective} shannons/KB exceeds configured max budget {max_fee_rate} shannons/KB"
+        ));
+    }
+    Ok(effective)
+}
+
+/// Compute the quoted initial fee rate (shannons/KB) for watchtower transactions by taking
+/// `max(configured_fee_rate, pool_min_fee_rate)`.
+fn quote_watchtower_fee_rate_with_pool_min(
+    configured_fee_rate: u64,
+    pool_min_fee_rate: Option<u64>,
+) -> u64 {
     let base = configured_fee_rate.max(1);
-    match ckb_client.tx_pool_info() {
-        Ok(info) => base.max(info.min_fee_rate.value()),
+    match pool_min_fee_rate {
+        Some(min_rate) => base.max(min_rate),
+        None => base,
+    }
+}
+
+/// Resolve the initial fee rate (shannons/KB) for watchtower transactions by taking
+/// `max(configured_fee_rate, pool_min_fee_rate)` and rejecting quotes above `max_fee_rate`.
+#[cfg(test)]
+fn resolve_watchtower_fee_rate_with_pool_min(
+    configured_fee_rate: u64,
+    max_fee_rate: u64,
+    pool_min_fee_rate: Option<u64>,
+) -> Result<u64, anyhow::Error> {
+    let quoted = quote_watchtower_fee_rate_with_pool_min(configured_fee_rate, pool_min_fee_rate);
+    ensure_watchtower_fee_within_budget(quoted, max_fee_rate)
+}
+
+/// Query the CKB node for the current pool minimum fee rate and return the quoted initial fee rate
+/// (shannons/KB) for watchtower transactions.
+fn quote_watchtower_fee_rate(ckb_client: &CkbRpcClient, configured_fee_rate: u64) -> u64 {
+    let pool_min_fee_rate = match ckb_client.tx_pool_info() {
+        Ok(info) => Some(info.min_fee_rate.value()),
         Err(err) => {
             tracing::debug!(
-                "Failed to query CKB tx_pool_info for watchtower fee rate; using configured {base}: {err:?}"
+                "Failed to query CKB tx_pool_info for watchtower fee rate; using configured {}: {err:?}",
+                configured_fee_rate.max(1)
             );
-            base
+            None
         }
-    }
+    };
+    quote_watchtower_fee_rate_with_pool_min(configured_fee_rate, pool_min_fee_rate)
 }
 
 /// Check whether the sweeper is already tracking an in-flight parent tx for `commitment_outpoint`
@@ -354,6 +396,7 @@ fn run_periodic_check<S>(
     signer: LocalSigner,
     rpc_url: String,
     configured_fee_rate: u64,
+    max_fee_rate: u64,
     sweeper: Option<ActorRef<SweeperMessage>>,
     sweeper_store: Option<Arc<dyn SweeperStore + Send + Sync>>,
 ) where
@@ -379,7 +422,15 @@ fn run_periodic_check<S>(
         builder.timeout(CKB_RPC_TIMEOUT).no_proxy()
     })
     .expect("create ckb rpc client should not fail");
-    let fee_rate = resolve_watchtower_fee_rate(&ckb_client, configured_fee_rate);
+    let fee_rate = quote_watchtower_fee_rate(&ckb_client, configured_fee_rate);
+    if let Err(err) = ensure_watchtower_fee_within_budget(fee_rate, max_fee_rate) {
+        error!(
+            configured_fee_rate,
+            quoted_fee_rate = fee_rate,
+            max_fee_rate,
+            "Watchtower fee rate exceeds local budget: {err}; local signing will be skipped and pending claims retained while external-signer channels and on-chain reconciliation continue"
+        );
+    }
     for (channel_node_id, channel_data) in channels {
         let channel_id = channel_data.channel_id;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -393,6 +444,7 @@ fn run_periodic_check<S>(
                 channel_data,
                 now_ms,
                 fee_rate,
+                max_fee_rate,
                 sweeper.as_ref(),
                 sweeper_store.as_deref(),
             );
@@ -423,6 +475,7 @@ fn check_watch_channel<S: WatchtowerStore>(
     channel_data: ChannelData,
     now_ms: u64,
     fee_rate: u64,
+    max_fee_rate: u64,
     sweeper: Option<&ActorRef<SweeperMessage>>,
     sweeper_store: Option<&(dyn SweeperStore + Send + Sync)>,
 ) {
@@ -573,6 +626,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                         signer,
                                                         cell_collector,
                                                         fee_rate,
+                                                        max_fee_rate,
                                                     ) {
                                                         Ok(tx) => {
                                                             match ckb_client.send_transaction(
@@ -655,6 +709,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                             channel_node_id.clone(),
                                             first_commitment_block_number,
                                             fee_rate,
+                                            max_fee_rate,
                                             sweeper,
                                             sweeper_store,
                                         );
@@ -674,6 +729,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                     channel_node_id.clone(),
                                     first_commitment_block_number,
                                     fee_rate,
+                                    max_fee_rate,
                                     sweeper,
                                     sweeper_store,
                                 );
@@ -1137,6 +1193,7 @@ fn hold_sent(tx: &TransactionView, cell_collector: &mut dyn CellCollector) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_revocation_tx(
     commitment_tx_out_point: OutPoint,
     revocation_data: RevocationData,
@@ -1144,7 +1201,9 @@ fn build_revocation_tx(
     signer: &LocalSigner,
     cell_collector: &mut impl CellCollector,
     fee_rate: u64,
+    max_fee_rate: u64,
 ) -> Result<TransactionView, Box<dyn std::error::Error>> {
+    let fee_rate = ensure_watchtower_fee_within_budget(fee_rate, max_fee_rate)?;
     let witness = [
         XUDT_COMPATIBLE_WITNESS.to_vec(),
         vec![0x00], // unlock_count = 0x00 for revocation
@@ -1258,6 +1317,7 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
     self_node_id: NodeId,
     first_commitment_block_number: u64,
     fee_rate: u64,
+    max_fee_rate: u64,
     sweeper: Option<&ActorRef<SweeperMessage>>,
     sweeper_store: Option<&(dyn SweeperStore + Send + Sync)>,
 ) {
@@ -1517,6 +1577,7 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                         cell_collector,
                         store,
                         fee_rate,
+                        max_fee_rate,
                     ) {
                         Ok(Some(tx)) => {
                             match ckb_client.send_transaction(tx.data().into(), None) {
@@ -2705,6 +2766,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
         cell_collector,
         store,
         crate::ckb::config::DEFAULT_WATCHTOWER_FEE_RATE,
+        crate::ckb::config::DEFAULT_WATCHTOWER_MAX_FEE_RATE,
     )
 }
 
@@ -2725,6 +2787,7 @@ fn build_settlement_tx_with_fee_rate<S: WatchtowerStore>(
     cell_collector: &mut dyn CellCollector,
     store: &S,
     fee_rate: u64,
+    max_fee_rate: u64,
 ) -> Result<Option<TransactionView>, Box<dyn std::error::Error>> {
     let cell_output: CellOutput = commitment_cell.output.clone().into();
     let lock_script_args = cell_output.lock().args().raw_data();
@@ -3472,6 +3535,7 @@ fn build_settlement_tx_with_fee_rate<S: WatchtowerStore>(
             placeholder_witness_for_change,
         );
 
+        let fee_rate = ensure_watchtower_fee_within_budget(fee_rate, max_fee_rate)?;
         let fee_calculator = FeeCalculator::new(fee_rate);
         // use two inputs as the maximum fee provider cell inputs
         let fee = fee_calculator.fee(tx_size_with_extra_inputs(&tx_builder, 2)?);
@@ -3751,6 +3815,7 @@ fn build_settlement_tx_with_fee_rate<S: WatchtowerStore>(
             placeholder_witness_for_change,
         );
 
+        let fee_rate = ensure_watchtower_fee_within_budget(fee_rate, max_fee_rate)?;
         let fee_calculator = FeeCalculator::new(fee_rate);
         // use two inputs as the maximum fee provider cell inputs
         let fee = fee_calculator.fee(tx_size_with_extra_inputs(&tx_builder, 2)?);
