@@ -2077,9 +2077,15 @@ where
             // to the channel id in the message yet.
             FiberMessage::ChannelInitializationV2(open_channel) => {
                 state.check_feature_compatibility(&peer_pubkey)?;
-                if open_channel.channel_features != 1 {
+                let negotiated_features =
+                    fiber_types::ChannelFeatures::from_bits(open_channel.channel_features)
+                        .map_err(ProcessingChannelError::InvalidParameter)?;
+                if negotiated_features.supports_flexible_commitment_fee()
+                    && !state.features.supports_funding_sighash_v1()
+                {
                     return Err(ProcessingChannelError::InvalidParameter(
-                        "OpenChannelV2 requires features=1".to_owned(),
+                        "OpenChannelV2 requested flexible commitment fee which is not enabled locally"
+                            .to_owned(),
                     )
                     .into());
                 }
@@ -5527,12 +5533,19 @@ where
         } = response
         {
             // we only check remote sent force close transaction here
-            if tx.outputs().len() == 1 {
-                if let Some(output) = tx.outputs().get(0) {
+            if let Some(output) = tx.outputs().get(0) {
+                let lock_args = output.lock().args().raw_data();
+                if fiber_types::ChannelFeatures::from_lock_args(&lock_args).is_ok()
+                    && output.lock()
+                        == crate::ckb::contracts::get_script_by_contract(
+                            crate::ckb::contracts::Contract::CommitmentLock,
+                            &lock_args,
+                        )
+                {
                     // Check if channel is force closed by counter party
-                    let lock_args =
+                    let expected_pubkey_hash =
                         &blake2b_256(state.get_commitment_lock_script_xonly(true))[0..20];
-                    if &output.lock().args().raw_data()[0..20] == lock_args {
+                    if &lock_args[0..20] == expected_pubkey_hash {
                         let channel_id = state.get_id();
                         let pubkey = state.get_remote_pubkey();
                         let tx_hash = tx.hash();
@@ -8447,6 +8460,16 @@ where
                         .unwrap_or(DEFAULT_MAX_TLC_VALUE_IN_FLIGHT),
                     max_tlc_number_in_flight: max_tlc_number_in_flight
                         .unwrap_or(MAX_TLC_NUMBER_IN_FLIGHT),
+                    channel_features: if self.features.supports_funding_sighash_v1()
+                        && self
+                            .p2p_peer_features
+                            .get(&pubkey)
+                            .is_some_and(|f| f.supports_funding_sighash_v1())
+                    {
+                        fiber_types::ChannelFeatures::V2_FLEXIBLE_COMMITMENT_FEE
+                    } else {
+                        fiber_types::ChannelFeatures::V2
+                    },
                 }),
                 ephemeral_config: self.channel_ephemeral_config.clone(),
                 private_key: self.private_key.clone(),
@@ -8863,7 +8886,9 @@ where
             InFlightCkbTxKind::Funding(channel_id) => {
                 self.only_abort_funding_on_input_spent(channel_id)
             }
-            InFlightCkbTxKind::Closing(..) => false,
+            InFlightCkbTxKind::Closing(_, _, _, funding_lock_script) => {
+                funding_lock_script.is_some()
+            }
         };
         if let Some(existing) = self.inflight_tracers.get(&tx_hash) {
             // A trace-only actor already exists for this tx_hash.
@@ -9598,9 +9623,44 @@ where
         &mut self,
         channel_id: Hash256,
         pubkey: Pubkey,
-        transaction: TransactionView,
+        mut transaction: TransactionView,
         force: bool,
     ) {
+        let channel_state = self.store.get_channel_actor_state(&channel_id);
+        let funding_lock_script = channel_state
+            .as_ref()
+            .map(|state| state.get_funding_lock_script());
+        if force {
+            if let Some(state) = channel_state.as_ref() {
+                if state.channel_features.supports_flexible_commitment_fee() {
+                    match ractor::call_t!(
+                        self.chain_actor,
+                        |reply| CkbChainMessage::FundCommitmentTx {
+                            tx: transaction.clone(),
+                            fee_rate: state.commitment_fee_rate,
+                            reply,
+                        },
+                        DEFAULT_CHAIN_ACTOR_TIMEOUT
+                    ) {
+                        Ok(Ok(funded_tx)) => {
+                            transaction = funded_tx;
+                        }
+                        Ok(Err(err)) => {
+                            error!(
+                                "failed to attach fee inputs to flexible-fee commitment tx for channel {:?}: {}",
+                                &channel_id, err
+                            );
+                        }
+                        Err(err) => {
+                            error!(
+                                "chain actor call failed while funding flexible-fee commitment tx for channel {:?}: {}",
+                                &channel_id, err
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let tx_hash: Byte32 = transaction.hash();
         let force_flag = if force { "forcefully" } else { "cooperatively" };
         info!(
@@ -9610,7 +9670,7 @@ where
         if let Err(err) = self
             .send_tx(
                 transaction,
-                InFlightCkbTxKind::Closing(pubkey, channel_id, force),
+                InFlightCkbTxKind::Closing(pubkey, channel_id, force, funding_lock_script),
             )
             .await
         {

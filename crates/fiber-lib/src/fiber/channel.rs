@@ -402,6 +402,7 @@ pub struct OpenChannelParameter {
     pub funding_fee_rate: Option<u64>,
     pub max_tlc_value_in_flight: u128,
     pub max_tlc_number_in_flight: u64,
+    pub channel_features: ChannelFeatures,
 }
 
 pub struct AcceptChannelParameter {
@@ -683,10 +684,12 @@ where
                 Ok(())
             }
             FiberChannelMessage::AcceptChannelV2(accept_channel) => {
-                if accept_channel.channel_features != 1 {
-                    return Err(ProcessingChannelError::InvalidParameter(
-                        "V2 Accept requires features=1".to_owned(),
-                    ));
+                if accept_channel.channel_features != state.channel_features.bits() {
+                    return Err(ProcessingChannelError::InvalidParameter(format!(
+                        "AcceptChannelV2 feature mismatch: expected 0x{:x}, got 0x{:x}",
+                        state.channel_features.bits(),
+                        accept_channel.channel_features
+                    )));
                 }
                 state.handle_accept_channel_message(accept_channel)?;
                 let old_id = state.get_id();
@@ -4947,6 +4950,8 @@ where
             self.network.clone(),
             private_key,
         ));
+        state.channel_features = ChannelFeatures::from_bits(open_channel.channel_features)
+            .map_err(ProcessingChannelError::InvalidParameter)?;
         state.check_accept_channel_parameters()?;
 
         if open_channel.is_external_funding() {
@@ -4979,7 +4984,7 @@ where
             second_per_commitment_point: state.get_local_commitment_point(commitment_number + 1),
             channel_announcement_nonce,
             initial_commitment_nonce: state.session.own.public_nonce.clone(),
-            channel_features: 1,
+            channel_features: state.channel_features.bits(),
         };
 
         let accept_message = FiberMessage::accept_channel_v2(accept_channel);
@@ -5021,6 +5026,7 @@ where
             funding_fee_rate,
             max_tlc_number_in_flight,
             max_tlc_value_in_flight,
+            channel_features,
         } = param;
         let public = public_channel_info.is_some();
         let pubkey = self.get_remote_pubkey();
@@ -5061,6 +5067,7 @@ where
             self.network.clone(),
             private_key,
         )?;
+        channel.channel_features = channel_features;
 
         check_open_channel_parameters(
             &channel.funding_udt_type_script,
@@ -5104,7 +5111,7 @@ where
             funding_pubkey: channel.get_local_channel_public_keys().funding_pubkey,
             tlc_basepoint: channel.get_local_channel_public_keys().tlc_base_key,
             initial_commitment_nonce: channel.session.own.public_nonce.clone(),
-            channel_features: 1,
+            channel_features: channel.channel_features.bits(),
             channel_announcement_nonce,
         });
 
@@ -5297,7 +5304,7 @@ where
             funding_pubkey: channel.get_local_channel_public_keys().funding_pubkey,
             tlc_basepoint: channel.get_local_channel_public_keys().tlc_base_key,
             initial_commitment_nonce: channel.session.own.public_nonce.clone(),
-            channel_features: 1,
+            channel_features: channel.channel_features.bits(),
             channel_announcement_nonce,
         });
 
@@ -10197,15 +10204,20 @@ impl ChannelActorState {
         );
         commitment_lock_script_args.push(0x00);
 
-        commitment_lock_script_args.push(self.channel_features.bits());
+        commitment_lock_script_args.push(self.channel_features.onchain_commitment_lock_args_byte());
 
         let commitment_lock_script =
             get_script_by_contract(Contract::CommitmentLock, &commitment_lock_script_args);
 
-        let commitment_tx_fee = checked_calculate_commitment_tx_fee(
-            self.commitment_fee_rate,
-            &self.funding_udt_type_script,
-        )?;
+        let commitment_tx_fee = if self.channel_features.supports_flexible_commitment_fee() {
+            // Broadcaster attaches live wallet fee inputs at force-close time under funding-lock sighash v1.
+            0
+        } else {
+            checked_calculate_commitment_tx_fee(
+                self.commitment_fee_rate,
+                &self.funding_udt_type_script,
+            )?
+        };
 
         if let Some(udt_type_script) = &self.funding_udt_type_script {
             let capacity = checked_sub_u64(
@@ -11285,7 +11297,7 @@ impl ChannelActorState {
             return Err(invalid("Unexpected V2 incoming CS session/phase"));
         }
         let (transaction, settlement) = self.build_commitment_tx_and_settlement_data(false)?;
-        let message = compute_tx_message(&transaction);
+        let message = self.compute_commitment_tx_signing_message(&transaction)?;
         let keys = self.order_things_for_musig2(
             *self.get_local_funding_pubkey(),
             *self.get_remote_funding_pubkey(),
@@ -11382,7 +11394,7 @@ impl ChannelActorState {
         let settlement = pending.settlement.clone();
         let revocation_context = pending.revocation_context.clone();
         session.own = pending.funding.clone();
-        let message = compute_tx_message(&tx);
+        let message = self.compute_commitment_tx_signing_message(&tx)?;
         let agg = self.get_deterministic_musig2_agg_context();
         let nonce = AggNonce::sum([
             session.own.public_nonce.clone(),
@@ -11414,8 +11426,12 @@ impl ChannelActorState {
             message,
         )
         .map_err(|e| invalid(e.to_string()))?;
-        let witness =
-            create_witness_for_funding_cell(self.get_funding_lock_script_xonly(), signature);
+        let witness = fiber_types::channel_signer::build_funding_lock_witness(
+            self.get_funding_lock_script_xonly(),
+            signature.serialize(),
+            self.channel_features.supports_flexible_commitment_fee(),
+            1,
+        );
         let tx = tx
             .as_advanced_builder()
             .set_witnesses(vec![witness.pack()])
@@ -13237,6 +13253,22 @@ impl ChannelActorState {
         Ok(())
     }
 
+    fn compute_commitment_tx_signing_message(
+        &self,
+        tx: &TransactionView,
+    ) -> ProcessingChannelResult<[u8; 32]> {
+        if self.channel_features.supports_flexible_commitment_fee() {
+            fiber_types::channel_signer::compute_funding_sighash_v1_message(
+                &tx.data(),
+                fiber_types::channel_signer::FUNDING_SIGHASH_MODE_PREFIX,
+                1,
+            )
+            .map_err(invalid)
+        } else {
+            Ok(compute_tx_message(tx))
+        }
+    }
+
     fn sign_v2(
         &mut self,
         record: &mut SigningNonceV2,
@@ -13254,7 +13286,19 @@ impl ChannelActorState {
             .collect::<Vec<_>>()
             .try_into()
             .map_err(|_| invalid("V2 signing requires exactly two keys"))?;
-        let message = content.signing_message();
+        let message = match &content {
+            Musig2SignableContent::CommitmentTransaction(tx)
+                if self.channel_features.supports_flexible_commitment_fee() =>
+            {
+                fiber_types::channel_signer::compute_funding_sighash_v1_message(
+                    tx,
+                    fiber_types::channel_signer::FUNDING_SIGHASH_MODE_PREFIX,
+                    1,
+                )
+                .map_err(invalid)?
+            }
+            _ => content.signing_message(),
+        };
         if let Some(signer) = self.channel_signer.local_material() {
             return guarded_sign(
                 record,

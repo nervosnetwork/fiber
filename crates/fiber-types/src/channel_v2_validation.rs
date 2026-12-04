@@ -124,6 +124,21 @@ fn tx_message(tx: &packed::Transaction) -> [u8; 32] {
     )
 }
 
+fn commitment_tx_message(
+    channel: &ChannelActorData,
+    tx: &packed::Transaction,
+) -> Result<[u8; 32], String> {
+    if channel.channel_features.supports_flexible_commitment_fee() {
+        crate::channel_signer::compute_funding_sighash_v1_message(
+            tx,
+            crate::channel_signer::FUNDING_SIGHASH_MODE_PREFIX,
+            1,
+        )
+    } else {
+        Ok(tx_message(tx))
+    }
+}
+
 fn check(ok: bool, message: &str) -> Result<(), String> {
     if ok {
         Ok(())
@@ -378,7 +393,10 @@ fn commitment_snapshot(
         &(channel.commitment_delay_epoch | 0xa000000000000000).to_le_bytes(),
         &number.to_be_bytes(),
         &ckb_hash::blake2b_256(witness)[..20],
-        &[0, channel.channel_features.bits()],
+        &[
+            0,
+            channel.channel_features.onchain_commitment_lock_args_byte(),
+        ],
     ]
     .concat();
     check(
@@ -565,7 +583,7 @@ pub fn validate_channel_v2(channel: &ChannelActorData) -> Result<(), String> {
             &out.funding,
             key,
             keys,
-            tx_message(&out.transaction),
+            commitment_tx_message(channel, &out.transaction)?,
             None,
             true,
         )?;
@@ -685,11 +703,12 @@ pub fn validate_channel_v2(channel: &ChannelActorData) -> Result<(), String> {
         )?;
         let peer =
             PubNonce::from_bytes(req.funding_nonce().as_slice()).map_err(|e| e.to_string())?;
+        let commit_msg = commitment_tx_message(channel, &incoming.transaction)?;
         context(
             &incoming.funding,
             key,
             keys,
-            tx_message(&incoming.transaction),
+            commit_msg,
             Some(peer.clone()),
             true,
         )?;
@@ -704,15 +723,8 @@ pub fn validate_channel_v2(channel: &ChannelActorData) -> Result<(), String> {
         let agg_nonce = AggNonce::sum([incoming.funding.public_nonce.clone(), peer.clone()]);
         let signature = PartialSignature::from_slice(req.funding_tx_partial_signature().as_slice())
             .map_err(|e| e.to_string())?;
-        musig2::verify_partial(
-            &aggregate,
-            signature,
-            &agg_nonce,
-            remote,
-            &peer,
-            tx_message(&incoming.transaction),
-        )
-        .map_err(|e| e.to_string())?;
+        musig2::verify_partial(&aggregate, signature, &agg_nonce, remote, &peer, commit_msg)
+            .map_err(|e| e.to_string())?;
         if !pending || incoming.funding.signature.is_some() {
             let own = incoming
                 .funding
@@ -722,7 +734,7 @@ pub fn validate_channel_v2(channel: &ChannelActorData) -> Result<(), String> {
                 &aggregate,
                 &agg_nonce,
                 [own, signature],
-                tx_message(&incoming.transaction),
+                commit_msg,
             )
             .map_err(|e| e.to_string())?;
             let witness = incoming
@@ -731,15 +743,17 @@ pub fn validate_channel_v2(channel: &ChannelActorData) -> Result<(), String> {
                 .get(0)
                 .ok_or("Missing V2 usable commitment witness")?
                 .raw_data();
+            let expected_witness = crate::channel_signer::build_funding_lock_witness(
+                aggregate
+                    .aggregated_pubkey::<musig2::secp::Point>()
+                    .serialize_xonly(),
+                signature.serialize(),
+                channel.channel_features.supports_flexible_commitment_fee(),
+                1,
+            );
             check(
                 incoming.transaction.witnesses().len() == 1
-                    && witness.as_ref()
-                        == canonical_funding_witness(
-                            aggregate
-                                .aggregated_pubkey::<musig2::secp::Point>()
-                                .serialize_xonly(),
-                            signature,
-                        ),
+                    && witness.as_ref() == expected_witness.as_slice(),
                 "V2 usable commitment witness mismatch",
             )?;
         }

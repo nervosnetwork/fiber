@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cch::{CchOrderStore, CchStoreError};
-use crate::ckb::sweeper::{BumpTarget, SweeperStore};
+use crate::ckb::sweeper::{BumpTarget, BumpTargetDecodeError, SweeperStore};
 use crate::fiber::gossip::GossipMessageStore;
 use crate::fiber::onchain_tlc_reconcile::OnChainTlcSettlement;
 use crate::fiber::types::HoldTlc;
@@ -3757,8 +3757,23 @@ impl CchOrderStore for Store {
 impl SweeperStore for Store {
     fn get_bump_target(&self, parent_tx_hash: &Hash256) -> Option<BumpTarget> {
         let key = [&[SWEEPER_BUMP_TARGET_PREFIX], parent_tx_hash.as_ref()].concat();
-        self.get(&key)
-            .map(|v| bincode::deserialize(&v).expect("deserialize BumpTarget should be ok"))
+        let val = self.get(&key)?;
+        match bincode::deserialize(&val) {
+            Ok(target) => Some(target),
+            Err(err) => {
+                tracing::error!(
+                    %parent_tx_hash,
+                    error = %err,
+                    "Failed to decode persisted BumpTarget; retaining raw record for repair"
+                );
+                None
+            }
+        }
+    }
+
+    fn has_bump_target_key(&self, parent_tx_hash: &Hash256) -> bool {
+        let key = [&[SWEEPER_BUMP_TARGET_PREFIX], parent_tx_hash.as_ref()].concat();
+        self.get(&key).is_some()
     }
 
     fn insert_bump_target(&self, target: BumpTarget) {
@@ -3780,11 +3795,22 @@ impl SweeperStore for Store {
         batch.commit();
     }
 
-    fn get_all_bump_targets(&self) -> Vec<BumpTarget> {
+    fn try_get_all_bump_targets(&self) -> Vec<Result<BumpTarget, BumpTargetDecodeError>> {
         const PREFIX: [u8; 1] = [SWEEPER_BUMP_TARGET_PREFIX];
         self.collect_by_prefix(&PREFIX)
             .into_iter()
-            .map(|kv| bincode::deserialize(&kv.value).expect("deserialize BumpTarget should be ok"))
+            .map(|kv| {
+                let parent_tx_hash = kv
+                    .key
+                    .get(1..)
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    .map(Hash256::from);
+                bincode::deserialize(&kv.value).map_err(|err| BumpTargetDecodeError {
+                    key: kv.key.to_vec(),
+                    parent_tx_hash,
+                    error: err.to_string(),
+                })
+            })
             .collect()
     }
 }

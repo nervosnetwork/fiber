@@ -691,9 +691,78 @@ impl ChannelSigningContext {
     }
 }
 
-/// Compute Fiber's canonical CKB transaction signing message.
+/// Domain separator for `funding-lock` partial sighash v1.
+pub const FUNDING_SIGHASH_V1_DOMAIN: &[u8] = b"fiber-funding-sighash-v1";
+
+/// Partial sighash mode locking `input[0]` and `output[0..output_count]` + `outputs_data[0..output_count]`.
+pub const FUNDING_SIGHASH_MODE_PREFIX: u8 = 0x01;
+
+/// Compute Fiber's canonical CKB transaction signing message (legacy `funding-lock` 112B witness).
 pub fn compute_tx_message(transaction: &Transaction) -> [u8; 32] {
     ckb_blake2b_256(&canonical_tx_bytes(transaction))
+}
+
+/// Compute the `funding-lock` partial sighash v1 signing message locking `input[0]` and
+/// `outputs[0..output_count]` together with their `outputs_data` (length-prefixed).
+///
+/// This allows the force-close broadcaster to append local wallet fee inputs (`input[1..]`)
+/// and a change output (`output[output_count..]`) at broadcast or RBF time without
+/// invalidating the 2-of-2 Schnorr signature.
+pub fn compute_funding_sighash_v1_message(
+    transaction: &Transaction,
+    sighash_mode: u8,
+    output_count: u8,
+) -> Result<[u8; 32], String> {
+    let raw = transaction.raw();
+    let input0 = raw
+        .inputs()
+        .get(0)
+        .ok_or_else(|| "funding sighash v1 requires input[0]".to_string())?;
+    let count = usize::from(output_count);
+    if count == 0 || raw.outputs().len() < count || raw.outputs_data().len() < count {
+        return Err(format!(
+            "funding sighash v1 requires at least {count} output(s) and output_data entries"
+        ));
+    }
+
+    let mut preimage = Vec::new();
+    preimage.extend_from_slice(FUNDING_SIGHASH_V1_DOMAIN);
+    preimage.push(sighash_mode);
+    preimage.push(output_count);
+    preimage.extend_from_slice(input0.as_slice());
+    for i in 0..count {
+        let output = raw.outputs().get(i).expect("checked output bounds");
+        let output_data = raw
+            .outputs_data()
+            .get(i)
+            .expect("checked output_data bounds");
+        let data_bytes = output_data.raw_data();
+        preimage.extend_from_slice(output.as_slice());
+        preimage.extend_from_slice(&(data_bytes.len() as u32).to_le_bytes());
+        preimage.extend_from_slice(&data_bytes);
+    }
+    Ok(ckb_blake2b_256(&preimage))
+}
+
+/// Build the `funding-lock` witness bytes for `witness[0]`.
+///
+/// - Legacy (`flexible_fee == false`): 112 bytes (`EMPTY_WITNESS_ARGS(16) || pubkey(32) || sig(64)`).
+/// - Flexible fee (`flexible_fee == true`): 114 bytes (`... || sighash_mode(1) || output_count(1)`).
+pub fn build_funding_lock_witness(
+    aggregated_pubkey: [u8; 32],
+    signature: [u8; 64],
+    flexible_fee: bool,
+    output_count: u8,
+) -> Vec<u8> {
+    let mut witness = Vec::with_capacity(if flexible_fee { 114 } else { 112 });
+    witness.extend_from_slice(&crate::channel_v2_validation::XUDT_COMPATIBLE_WITNESS);
+    witness.extend_from_slice(&aggregated_pubkey);
+    witness.extend_from_slice(&signature);
+    if flexible_fee {
+        witness.push(FUNDING_SIGHASH_MODE_PREFIX);
+        witness.push(output_count);
+    }
+    witness
 }
 
 fn canonical_tx_bytes(transaction: &Transaction) -> Vec<u8> {

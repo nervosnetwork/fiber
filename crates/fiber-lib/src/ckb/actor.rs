@@ -98,6 +98,13 @@ pub enum CkbChainMessage {
     ReportSendTxError(Hash256, RpcError),
     /// Attach the CPFP sweeper actor so broadcast funding/shutdown transactions are tracked.
     SetSweeper(ActorRef<SweeperMessage>),
+    /// Attach local wallet fee inputs and a change output to a partial-sighash (`funding-lock`
+    /// sighash v1) commitment transaction before broadcasting.
+    FundCommitmentTx {
+        tx: TransactionView,
+        fee_rate: u64,
+        reply: RpcReplyPort<Result<TransactionView, String>>,
+    },
 
     Stop,
 }
@@ -458,6 +465,49 @@ impl Actor for CkbChainActor {
 
             CkbChainMessage::SetSweeper(sweeper) => {
                 state.sweeper = Some(sweeper);
+            }
+            CkbChainMessage::FundCommitmentTx {
+                tx,
+                fee_rate,
+                reply,
+            } => {
+                let ckb_client = state.config.ckb_rpc_client();
+                let effective_fee_rate = match ckb_client.tx_pool_info().await {
+                    Ok(info) => fee_rate.max(info.min_fee_rate.value()),
+                    Err(_) => fee_rate.max(1000),
+                };
+                let result = async {
+                    let secp_cell_deps =
+                        crate::ckb::contracts::get_cell_deps(vec![Contract::Secp256k1Lock], &None)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    let mut collector = super::held_cells::TakingCollector::new(
+                        super::config::new_default_cell_collector(&state.config.rpc_url),
+                        super::held_cells::Taker::Sweeper,
+                        state.config.rpc_url.clone(),
+                    );
+                    let (funded_tx, fee_inputs) =
+                        super::sweeper::fund_commitment_tx_with_fee_inputs(
+                            tx,
+                            effective_fee_rate,
+                            &state.funding_source_lock_script,
+                            secp_cell_deps.into_iter().collect(),
+                            &state.signer,
+                            &mut collector,
+                            &ckb_client,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    super::held_cells::hold_for_sweeper(
+                        fee_inputs,
+                        crate::now_timestamp_as_millis_u64(),
+                    );
+                    Ok(funded_tx)
+                }
+                .await;
+                if !reply.is_closed() {
+                    let _ = reply.send(result);
+                }
             }
 
             CkbChainMessage::CreateTxTracer(tracer) => {

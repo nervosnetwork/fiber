@@ -1289,3 +1289,231 @@ pub(crate) fn expire_external_signing_requests<S: WatchtowerStore>(
         );
     }
 }
+
+#[test]
+fn test_resolve_watchtower_fee_rate_enforces_budget() {
+    // Below budget: pool min raises rate from configured floor, still under max budget.
+    assert_eq!(
+        resolve_watchtower_fee_rate_with_pool_min(1_000, 5_000, Some(3_000)).unwrap(),
+        3_000
+    );
+    // At budget: exact match with max budget is allowed.
+    assert_eq!(
+        resolve_watchtower_fee_rate_with_pool_min(1_000, 5_000, Some(5_000)).unwrap(),
+        5_000
+    );
+    // Above budget: pool min exceeds max budget -> rejected with diagnostic.
+    let err = resolve_watchtower_fee_rate_with_pool_min(1_000, 5_000, Some(5_001))
+        .expect_err("over-budget pool min fee rate must be rejected");
+    assert!(
+        err.to_string().contains("exceeds configured max budget"),
+        "unexpected error diagnostic: {err}"
+    );
+    // Zero budget rejects even default rate.
+    assert!(resolve_watchtower_fee_rate_with_pool_min(1_000, 0, None).is_err());
+}
+
+#[test]
+fn test_watchtower_local_builders_enforce_fee_budget() {
+    let max_budget = 5_000u64;
+    let below_budget = 2_000u64;
+    let at_budget = 5_000u64;
+    let above_budget = 5_001u64;
+
+    let signer = LocalSigner::new(SecretKey::from_slice(&[7u8; 32]).unwrap());
+    let fee_cell = ckb_sdk::traits::LiveCell {
+        output: CellOutput::new_builder()
+            .capacity(200_000_000_000u64)
+            .lock(get_script_by_contract(
+                Contract::Secp256k1Lock,
+                signer.pubkey_hash(),
+            ))
+            .build(),
+        output_data: Default::default(),
+        out_point: OutPoint::new(Byte32::from([7u8; 32]), 0),
+        block_number: 1,
+        tx_index: 1,
+    };
+
+    // 1. Revocation local builder: below, at, and above budget.
+    let revocation_data = fiber_types::RevocationData {
+        commitment_number: 1,
+        aggregated_signature: musig2::CompactSignature::from_bytes(&[1u8; 64]).unwrap(),
+        output: CellOutput::new_builder()
+            .capacity(100_000_000_000u64)
+            .lock(get_script_by_contract(
+                Contract::Secp256k1Lock,
+                signer.pubkey_hash(),
+            ))
+            .build(),
+        output_data: Default::default(),
+    };
+    let rev_out_point = OutPoint::new(Byte32::from([9u8; 32]), 0);
+    for rate in [below_budget, at_budget] {
+        let mut collector = SettlementFeeCollector(fee_cell.clone());
+        let tx = build_revocation_tx(
+            rev_out_point.clone(),
+            revocation_data.clone(),
+            [0x22; 32],
+            &signer,
+            &mut collector,
+            rate,
+            max_budget,
+        )
+        .expect("revocation within budget must succeed");
+        assert_eq!(tx.outputs().len(), 2);
+    }
+    {
+        let mut collector = SettlementFeeCollector(fee_cell.clone());
+        let err = build_revocation_tx(
+            rev_out_point,
+            revocation_data,
+            [0x22; 32],
+            &signer,
+            &mut collector,
+            above_budget,
+            max_budget,
+        )
+        .expect_err("revocation above budget must be rejected before signing");
+        assert!(
+            err.to_string().contains("exceeds configured max budget"),
+            "unexpected revocation error: {err}"
+        );
+    }
+
+    // Helper to construct a mature CKB or UDT commitment cell + ChannelData.
+    let build_settlement_fixture = |udt_type_script: Option<Script>| {
+        let settlement = SettlementData {
+            local_amount: 100_000_000_000,
+            remote_amount: 100_000_000_000,
+            tlcs: vec![],
+        };
+        let channel_data = ChannelData {
+            channel_id: [12u8; 32].into(),
+            funding_udt_type_script: udt_type_script.clone(),
+            local_settlement_key: Some(Privkey::from(&[1; 32])),
+            local_settlement_key_pubkey: None,
+            remote_settlement_key: Privkey::from(&[2; 32]).pubkey(),
+            local_funding_pubkey: Privkey::from(&[5; 32]).pubkey(),
+            remote_funding_pubkey: Privkey::from(&[6; 32]).pubkey(),
+            remote_settlement_data: settlement.clone(),
+            pending_remote_settlement_data: settlement.clone(),
+            local_settlement_data: settlement.clone(),
+            revocation_data: None,
+            channel_features: ChannelFeatures::V2,
+        };
+        let witness = settlement_data_to_witness(
+            &settlement,
+            true,
+            channel_data.local_settlement_pubkey(),
+            channel_data.remote_settlement_key,
+        );
+        let since = Since::new(
+            SinceType::EpochNumberWithFraction,
+            EpochNumberWithFraction::new(3, 0, 1).full_value(),
+            true,
+        )
+        .value();
+        let mut args =
+            ckb_hash::blake2b_256(channel_data_x_only_aggregated_pubkey(&channel_data, false))
+                [..20]
+                .to_vec();
+        args.extend_from_slice(&since.to_le_bytes());
+        args.extend_from_slice(&1u64.to_be_bytes());
+        args.extend_from_slice(&blake160(&witness).0);
+        args.push(0);
+        args.push(ChannelFeatures::V2.bits());
+        let commitment_lock = get_script_by_contract(Contract::CommitmentLock, &args);
+        let (cell_output, output_data) = match udt_type_script {
+            Some(type_script) => (
+                CellOutput::new_builder()
+                    .capacity(200_000_000_000u64)
+                    .lock(commitment_lock)
+                    .type_(Some(type_script).pack())
+                    .build(),
+                (200_000_000_000u128).to_le_bytes().to_vec(),
+            ),
+            None => (
+                CellOutput::new_builder()
+                    .capacity(200_000_000_000u64)
+                    .lock(commitment_lock)
+                    .build(),
+                vec![],
+            ),
+        };
+        let commitment_cell = Cell {
+            output: cell_output.into(),
+            output_data: Some(ckb_jsonrpc_types::JsonBytes::from_vec(output_data)),
+            out_point: OutPoint::new(Byte32::from([8u8; 32]), 0).into(),
+            block_number: 1u64.into(),
+            tx_index: 1u32.into(),
+        };
+        (channel_data, settlement, commitment_cell)
+    };
+
+    // 2. CKB settlement local builder + 3. UDT settlement local builder.
+    for udt_type in [
+        None,
+        Some(get_script_by_contract(Contract::SimpleUDT, &[31; 32])),
+    ] {
+        let (channel_data, settlement, commitment_cell) = build_settlement_fixture(udt_type);
+        let store = TestWatchtowerStore::default();
+        store
+            .channels
+            .lock()
+            .unwrap()
+            .push((NodeId::local(), channel_data.clone()));
+
+        for rate in [below_budget, at_budget] {
+            let mut collector = SettlementFeeCollector(fee_cell.clone());
+            let tx = build_settlement_tx_with_fee_rate(
+                &Default::default(),
+                commitment_cell.clone(),
+                EpochNumberWithFraction::new(10, 0, 1),
+                EpochNumberWithFraction::new(13, 0, 1),
+                0,
+                &NodeId::local(),
+                true,
+                channel_data.clone(),
+                &settlement,
+                None,
+                &[],
+                &signer,
+                &mut collector,
+                &store,
+                rate,
+                max_budget,
+            )
+            .expect("settlement within budget must succeed")
+            .expect("mature commitment must produce tx");
+            assert!(!tx.outputs().is_empty());
+        }
+
+        let mut collector = SettlementFeeCollector(fee_cell.clone());
+        let err = build_settlement_tx_with_fee_rate(
+            &Default::default(),
+            commitment_cell,
+            EpochNumberWithFraction::new(10, 0, 1),
+            EpochNumberWithFraction::new(13, 0, 1),
+            0,
+            &NodeId::local(),
+            true,
+            channel_data.clone(),
+            &settlement,
+            None,
+            &[],
+            &signer,
+            &mut collector,
+            &store,
+            above_budget,
+            max_budget,
+        )
+        .expect_err("settlement above budget must be rejected before signing");
+        assert!(
+            err.to_string().contains("exceeds configured max budget"),
+            "unexpected settlement error: {err}"
+        );
+        // Pending claim in store must remain intact.
+        assert_eq!(store.channels.lock().unwrap().len(), 1);
+    }
+}

@@ -890,6 +890,49 @@ impl Actor for MockChainActor {
             ReportSendTxError(_, _) | SetSweeper(_) => {
                 // ignore
             }
+            FundCommitmentTx {
+                tx,
+                fee_rate,
+                reply,
+            } => {
+                // Attach a live mock wallet fee input + change output so CKB-VM verifies
+                // funding-lock partial sighash v1 with modified inputs/outputs and tx hash.
+                let fee_lock =
+                    crate::ckb::contracts::get_script_by_contract(Contract::Secp256k1Lock, &[]);
+                let fee_cell_deps = get_cell_deps(vec![Contract::Secp256k1Lock], &None)
+                    .await
+                    .unwrap_or_default();
+                let fee_cell_capacity: u64 = 100_000_000_000;
+                let fee_shannons = std::cmp::max(fee_rate, 1_000).min(10_000_000_000);
+                let fee_cell = CellOutput::new_builder()
+                    .capacity(Capacity::shannons(fee_cell_capacity).pack())
+                    .lock(fee_lock.clone())
+                    .build();
+                let fee_outpoint = MOCK_CONTEXT
+                    .write()
+                    .unwrap()
+                    .context
+                    .create_cell(fee_cell, Bytes::new());
+                let change_cell = CellOutput::new_builder()
+                    .capacity(Capacity::shannons(fee_cell_capacity - fee_shannons).pack())
+                    .lock(fee_lock)
+                    .build();
+
+                let existing_deps: Vec<CellDep> = tx.cell_deps().into_iter().collect();
+                let mut builder = tx
+                    .as_advanced_builder()
+                    .input(packed::CellInput::new(fee_outpoint, 0))
+                    .output(change_cell)
+                    .output_data(packed::Bytes::default())
+                    .witness(packed::Bytes::default());
+                for dep in fee_cell_deps {
+                    if !existing_deps.contains(&dep) {
+                        builder = builder.cell_dep(dep);
+                    }
+                }
+                let funded_tx = builder.build();
+                let _ = reply.send(Ok(funded_tx));
+            }
 
             Stop => {
                 myself.stop(Some("stop received".to_string()));

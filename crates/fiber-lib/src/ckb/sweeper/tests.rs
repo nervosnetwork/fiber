@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ckb_sdk::traits::{CellCollector, CellCollectorError, CellQueryOptions, LiveCell};
 use ckb_types::{
@@ -11,10 +11,38 @@ use fiber_types::Hash256;
 use secp256k1::SecretKey;
 
 use super::{
-    build_cpfp_child_tx, compute_next_child_fee, find_bumpable_output, BumpTarget, ChildBumpState,
-    ExtraFeeInput, SweeperStore,
+    build_cpfp_child_tx, compute_next_child_fee, find_bumpable_output,
+    restore_persisted_bump_targets, BumpTarget, ChildBumpState, ExtraFeeInput,
+    ExtraInputTxResolver, SweeperStore,
 };
 use crate::ckb::signer::LocalSigner;
+
+#[derive(Clone, Default)]
+struct MockTxResolver {
+    txs: HashMap<Hash256, TransactionView>,
+}
+
+impl MockTxResolver {
+    fn insert(&mut self, tx: TransactionView) -> Hash256 {
+        let hash: Hash256 = tx.hash().into();
+        self.txs.insert(hash, tx);
+        hash
+    }
+
+    fn insert_at_key(&mut self, key: Hash256, tx: TransactionView) {
+        self.txs.insert(key, tx);
+    }
+}
+
+#[async_trait::async_trait]
+impl ExtraInputTxResolver for MockTxResolver {
+    async fn get_transaction(
+        &self,
+        tx_hash: &Hash256,
+    ) -> Result<Option<TransactionView>, anyhow::Error> {
+        Ok(self.txs.get(tx_hash).cloned())
+    }
+}
 
 #[derive(Clone)]
 struct MockCellCollector {
@@ -233,6 +261,7 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
         current_child: None,
     };
     let mut collector = MockCellCollector::new(vec![]);
+    let tx_resolver = MockTxResolver::default();
     let built = build_cpfp_child_tx(
         &target,
         600,
@@ -244,6 +273,7 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
         vec![CellDep::default()],
         &signer,
         &mut collector,
+        &tx_resolver,
         &[],
     )
     .await
@@ -257,12 +287,20 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
     assert_eq!(out_cap, target.bump_output_capacity - built.fee);
 
     // Case 2: tight bump_output_capacity (exact 61 CKB) pulls 1 extra cell, then RBF reuses it!
-    let extra_outpoint = OutPoint::new([0x33; 32].pack(), 0);
+    let extra_output = CellOutput::new_builder()
+        .lock(lock.clone())
+        .capacity(min_change + 50_000)
+        .build();
+    let extra_prev_tx = Transaction::default()
+        .as_advanced_builder()
+        .output(extra_output.clone())
+        .output_data(Bytes::default().pack())
+        .build();
+    let mut tx_resolver2 = MockTxResolver::default();
+    let extra_tx_hash = tx_resolver2.insert(extra_prev_tx);
+    let extra_outpoint = OutPoint::new(extra_tx_hash.into(), 0);
     let extra_cell = LiveCell {
-        output: CellOutput::new_builder()
-            .lock(lock.clone())
-            .capacity(min_change + 50_000)
-            .build(),
+        output: extra_output,
         output_data: Bytes::default(),
         out_point: extra_outpoint.clone(),
         block_number: 1,
@@ -283,6 +321,7 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
         vec![CellDep::default()],
         &signer,
         &mut collector2,
+        &tx_resolver2,
         &[],
     )
     .await
@@ -313,6 +352,7 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
         vec![CellDep::default()],
         &signer,
         &mut collector2,
+        &tx_resolver2,
         &built1.extra_fee_inputs,
     )
     .await
@@ -368,4 +408,350 @@ fn sweeper_store_persists_and_recovers_bump_targets() {
     assert_eq!(store.get_bump_target(&parent_hash), None);
     assert_eq!(store.find_bump_target_by_tracked_input(&tracked_op), None);
     assert!(store.get_all_bump_targets().is_empty());
+}
+
+#[tokio::test]
+async fn fund_commitment_tx_preserves_funding_sighash_v1_message_and_witness0() {
+    use fiber_types::channel_signer::{
+        build_funding_lock_witness, compute_funding_sighash_v1_message, FUNDING_SIGHASH_MODE_PREFIX,
+    };
+    use fiber_types::ChannelFeatures;
+
+    assert!(ChannelFeatures::V2_FLEXIBLE_COMMITMENT_FEE.supports_flexible_commitment_fee());
+    assert!(!ChannelFeatures::V2.supports_flexible_commitment_fee());
+    assert_eq!(
+        ChannelFeatures::V2_FLEXIBLE_COMMITMENT_FEE.onchain_commitment_lock_args_byte(),
+        1
+    );
+
+    let (signer, wallet_lock) = test_signer_and_lock();
+    let commitment_lock = test_lock(0xEE);
+    let witness0 = build_funding_lock_witness([0x11; 32], [0x22; 64], true, 1);
+    assert_eq!(witness0.len(), 114);
+    assert_eq!(
+        build_funding_lock_witness([0x11; 32], [0x22; 64], false, 1).len(),
+        112
+    );
+
+    let base_tx = Transaction::default()
+        .as_advanced_builder()
+        .input(
+            ckb_types::packed::CellInput::new_builder()
+                .previous_output(OutPoint::new([0x99; 32].pack(), 0))
+                .build(),
+        )
+        .output(
+            CellOutput::new_builder()
+                .lock(commitment_lock)
+                .capacity(200_0000_0000u64)
+                .build(),
+        )
+        .output_data(Bytes::from(vec![0x01; 16]).pack())
+        .witness(Bytes::from(witness0.clone()).pack())
+        .build();
+
+    let msg_before =
+        compute_funding_sighash_v1_message(&base_tx.data(), FUNDING_SIGHASH_MODE_PREFIX, 1)
+            .expect("compute sighash v1 before funding");
+
+    let fee_output = CellOutput::new_builder()
+        .lock(wallet_lock.clone())
+        .capacity(100_0000_0000u64)
+        .build();
+    let fee_prev_tx = Transaction::default()
+        .as_advanced_builder()
+        .output(fee_output.clone())
+        .output_data(Bytes::default().pack())
+        .build();
+    let mut tx_resolver = MockTxResolver::default();
+    let fee_tx_hash = tx_resolver.insert(fee_prev_tx);
+    let fee_cell = LiveCell {
+        output: fee_output,
+        output_data: Bytes::default(),
+        out_point: OutPoint::new(fee_tx_hash.into(), 0),
+        block_number: 5,
+        tx_index: 0,
+    };
+    let mut collector = MockCellCollector::new(vec![fee_cell]);
+
+    let (funded_tx, fee_inputs) = super::fund_commitment_tx_with_fee_inputs(
+        base_tx.clone(),
+        2_000,
+        &wallet_lock,
+        vec![CellDep::default()],
+        &signer,
+        &mut collector,
+        &tx_resolver,
+    )
+    .await
+    .expect("fund commitment tx");
+
+    assert_eq!(fee_inputs.len(), 1);
+    assert_eq!(funded_tx.inputs().len(), 2);
+    assert_eq!(funded_tx.outputs().len(), 2);
+    assert_eq!(funded_tx.witnesses().len(), 2);
+    assert_eq!(
+        funded_tx.witnesses().get(0).unwrap().raw_data().as_ref(),
+        witness0.as_slice()
+    );
+    assert_ne!(funded_tx.hash(), base_tx.hash());
+
+    // Appending fee input + change output MUST keep funding-lock sighash v1 message identical!
+    let msg_after =
+        compute_funding_sighash_v1_message(&funded_tx.data(), FUNDING_SIGHASH_MODE_PREFIX, 1)
+            .expect("compute sighash v1 after funding");
+    assert_eq!(msg_before, msg_after);
+
+    // Output[1] is a local pure-CKB change cell, so Sweeper's find_bumpable_output picks it up!
+    let bumpable = find_bumpable_output(&funded_tx, &wallet_lock);
+    assert!(matches!(bumpable, Some((1, cap)) if cap < 100_0000_0000));
+}
+
+#[tokio::test]
+async fn build_cpfp_child_tx_rejects_mismatched_extra_input_on_first_child_and_replacement() {
+    let (signer, lock) = test_signer_and_lock();
+    let min_change = CellOutput::new_builder()
+        .lock(lock.clone())
+        .build()
+        .occupied_capacity(Capacity::shannons(0))
+        .unwrap()
+        .as_u64();
+
+    let target = BumpTarget {
+        parent_tx_hash: Hash256::from([0x22; 32]),
+        parent_size: 600,
+        parent_fee: Some(600),
+        bump_output_index: 1,
+        bump_output_capacity: min_change,
+        tracked_input: None,
+        registered_at_ms: 1_000,
+        bump_count: 0,
+        current_child: None,
+    };
+
+    // Actual previous transaction has 1000 CKB output, but indexer claims 100 CKB.
+    let actual_output = CellOutput::new_builder()
+        .lock(lock.clone())
+        .capacity(1000_0000_0000u64)
+        .build();
+    let prev_tx = Transaction::default()
+        .as_advanced_builder()
+        .output(actual_output)
+        .output_data(Bytes::default().pack())
+        .build();
+    let mut resolver = MockTxResolver::default();
+    let prev_tx_hash = resolver.insert(prev_tx.clone());
+
+    // 1. First child: capacity mismatch between collector and actual tx output -> rejected!
+    let spoofed_cell = LiveCell {
+        output: CellOutput::new_builder()
+            .lock(lock.clone())
+            .capacity(100_0000_0000u64)
+            .build(),
+        output_data: Bytes::default(),
+        out_point: OutPoint::new(prev_tx_hash.into(), 0),
+        block_number: 1,
+        tx_index: 0,
+    };
+    let mut collector = MockCellCollector::new(vec![spoofed_cell]);
+    let err = build_cpfp_child_tx(
+        &target,
+        600,
+        None,
+        1000,
+        20,
+        100_000,
+        &lock,
+        vec![CellDep::default()],
+        &signer,
+        &mut collector,
+        &resolver,
+        &[],
+    )
+    .await
+    .err()
+    .expect("mismatched extra-input capacity must be rejected before signing");
+    assert!(
+        err.to_string().contains("capacity mismatch"),
+        "unexpected error: {err}"
+    );
+
+    // 2. First child: resolver returns a tx whose computed hash does not match outpoint tx_hash.
+    let wrong_hash = Hash256::from([0xAA; 32]);
+    let mut bad_hash_resolver = MockTxResolver::default();
+    bad_hash_resolver.insert_at_key(wrong_hash, prev_tx);
+    let bad_hash_cell = LiveCell {
+        output: CellOutput::new_builder()
+            .lock(lock.clone())
+            .capacity(1000_0000_0000u64)
+            .build(),
+        output_data: Bytes::default(),
+        out_point: OutPoint::new(wrong_hash.into(), 0),
+        block_number: 1,
+        tx_index: 0,
+    };
+    let mut collector_bad_hash = MockCellCollector::new(vec![bad_hash_cell]);
+    let err = build_cpfp_child_tx(
+        &target,
+        600,
+        None,
+        1000,
+        20,
+        100_000,
+        &lock,
+        vec![CellDep::default()],
+        &signer,
+        &mut collector_bad_hash,
+        &bad_hash_resolver,
+        &[],
+    )
+    .await
+    .err()
+    .expect("tx hash mismatch must be rejected");
+    assert!(
+        err.to_string().contains("hash mismatch"),
+        "unexpected error: {err}"
+    );
+
+    // 3. First child: actual tx output has a type script or non-empty data -> rejected!
+    let udt_prev_tx = Transaction::default()
+        .as_advanced_builder()
+        .output(
+            CellOutput::new_builder()
+                .lock(lock.clone())
+                .type_(Some(test_lock(0xCC)).pack())
+                .capacity(200_0000_0000u64)
+                .build(),
+        )
+        .output_data(Bytes::default().pack())
+        .build();
+    let udt_tx_hash = resolver.insert(udt_prev_tx);
+    let udt_spoofed_cell = LiveCell {
+        output: CellOutput::new_builder()
+            .lock(lock.clone())
+            .capacity(200_0000_0000u64)
+            .build(),
+        output_data: Bytes::default(),
+        out_point: OutPoint::new(udt_tx_hash.into(), 0),
+        block_number: 1,
+        tx_index: 0,
+    };
+    let mut collector_udt = MockCellCollector::new(vec![udt_spoofed_cell]);
+    let err = build_cpfp_child_tx(
+        &target,
+        600,
+        None,
+        1000,
+        20,
+        100_000,
+        &lock,
+        vec![CellDep::default()],
+        &signer,
+        &mut collector_udt,
+        &resolver,
+        &[],
+    )
+    .await
+    .err()
+    .expect("extra input with type script in actual tx must be rejected");
+    assert!(
+        err.to_string().contains("type script"),
+        "unexpected error: {err}"
+    );
+
+    // 4. Replacement: persisted reusable extra input has tampered capacity -> rejected!
+    let mut empty_collector = MockCellCollector::new(vec![]);
+    let tampered_reusable = vec![ExtraFeeInput {
+        tx_hash: prev_tx_hash,
+        index: 0,
+        capacity: 100_0000_0000u64, // actual is 1000 CKB
+    }];
+    let err = build_cpfp_child_tx(
+        &target,
+        600,
+        Some(1_500),
+        1000,
+        20,
+        100_000,
+        &lock,
+        vec![CellDep::default()],
+        &signer,
+        &mut empty_collector,
+        &resolver,
+        &tampered_reusable,
+    )
+    .await
+    .err()
+    .expect("replacement with mismatched persisted extra-input capacity must be rejected");
+    assert!(
+        err.to_string().contains("capacity mismatch"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn sweeper_startup_restores_valid_targets_and_preserves_corrupted_record() {
+    use fiber_store::{BatchWriter, StorageBackend};
+    use fiber_types::schema::SWEEPER_BUMP_TARGET_PREFIX;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = crate::store::open_store(dir.path()).expect("open store");
+
+    let target1 = BumpTarget {
+        parent_tx_hash: Hash256::from([0x11; 32]),
+        parent_size: 600,
+        parent_fee: Some(1_000),
+        bump_output_index: 0,
+        bump_output_capacity: 100_0000_0000,
+        tracked_input: None,
+        registered_at_ms: 10_000,
+        bump_count: 0,
+        current_child: None,
+    };
+    let target2 = BumpTarget {
+        parent_tx_hash: Hash256::from([0x33; 32]),
+        parent_size: 700,
+        parent_fee: Some(1_200),
+        bump_output_index: 1,
+        bump_output_capacity: 200_0000_0000,
+        tracked_input: None,
+        registered_at_ms: 20_000,
+        bump_count: 1,
+        current_child: Some(ChildBumpState {
+            tx_hash: Hash256::from([0x44; 32]),
+            fee: 2_000,
+            size: 320,
+            extra_fee_inputs: vec![ExtraFeeInput {
+                tx_hash: Hash256::from([0x55; 32]),
+                index: 0,
+                capacity: 61_0000_0000,
+            }],
+            sent_at_ms: 21_000,
+        }),
+    };
+    store.insert_bump_target(target1.clone());
+    store.insert_bump_target(target2.clone());
+
+    // Inject an unreadable record between the two valid keys.
+    let corrupted_hash = Hash256::from([0x22; 32]);
+    let corrupted_key = [&[SWEEPER_BUMP_TARGET_PREFIX], corrupted_hash.as_ref()].concat();
+    let corrupted_bytes = vec![0xDE, 0xAD, 0xBE, 0xEF];
+    let mut batch = store.batch();
+    batch.put(corrupted_key.clone(), corrupted_bytes.clone());
+    batch.commit();
+
+    // Restoration must NOT panic: both valid records are restored, corrupted record is diagnosed.
+    let restored = restore_persisted_bump_targets(&store, 30_000);
+    assert_eq!(restored.valid.len(), 2);
+    assert!(restored.valid.contains(&target1));
+    assert!(restored.valid.contains(&target2));
+    assert_eq!(restored.corrupted.len(), 1);
+    assert_eq!(restored.corrupted[0].parent_tx_hash, Some(corrupted_hash));
+    assert_eq!(restored.corrupted[0].key, corrupted_key);
+    assert!(!restored.corrupted[0].error.is_empty());
+
+    // Original raw bytes for the corrupted record must be preserved intact for repair.
+    assert_eq!(store.get(&corrupted_key), Some(corrupted_bytes));
+    assert!(store.has_bump_target_key(&corrupted_hash));
+    assert_eq!(store.get_bump_target(&corrupted_hash), None);
 }

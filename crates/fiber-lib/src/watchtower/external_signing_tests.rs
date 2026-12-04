@@ -5995,6 +5995,7 @@ fn external_unsigned_requests_expire_on_chain_lookup_errors_without_backoff() {
             fixture.channel.clone(),
             after_ttl_ms,
             1000,
+            crate::ckb::config::DEFAULT_WATCHTOWER_MAX_FEE_RATE,
             None,
             None,
         );
