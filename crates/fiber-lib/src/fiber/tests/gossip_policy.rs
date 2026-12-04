@@ -1,6 +1,7 @@
 use crate::fiber::gossip_policy::{
-    ByteRateLimitConfig, ByteTokenBucket, ChannelUpdateLimiterKey, ChannelUpdateRateLimitConfig,
-    GossipBanConfig, GossipPolicyConfig, GossipPolicyState, GossipViolation,
+    ByteRateLimitConfig, ByteTokenBucket, ChannelUpdateLimitDecision, ChannelUpdateLimiter,
+    ChannelUpdateLimiterKey, ChannelUpdateRateLimitConfig, GossipBanConfig, GossipPolicyConfig,
+    GossipPolicyState, GossipViolation,
 };
 use crate::fiber::{config::FiberConfig, gossip::GossipConfig};
 use crate::tests::gen_utils::{gen_rand_channel_outpoint, gen_rand_fiber_public_key};
@@ -384,4 +385,53 @@ fn test_outbound_single_message_capacity_detection() {
 
     assert!(state.outbound_message_exceeds_single_message_capacity(101));
     assert!(!state.outbound_message_exceeds_single_message_capacity(100));
+}
+
+#[test]
+fn test_channel_update_limiter_distinguishes_peer_and_global_capacity_limits() {
+    let peer1 = gen_rand_fiber_public_key();
+    let peer2 = gen_rand_fiber_public_key();
+    let mut limiter = ChannelUpdateLimiter::with_limits(
+        ChannelUpdateRateLimitConfig {
+            interval_ms: 60_000,
+            burst: 1,
+        },
+        3,
+        2,
+    );
+
+    let peer1_key1 = ChannelUpdateLimiterKey::new(peer1, gen_rand_channel_outpoint(), true);
+    let peer1_key2 = ChannelUpdateLimiterKey::new(peer1, gen_rand_channel_outpoint(), true);
+    let peer1_key3 = ChannelUpdateLimiterKey::new(peer1, gen_rand_channel_outpoint(), true);
+    let peer2_key1 = ChannelUpdateLimiterKey::new(peer2, gen_rand_channel_outpoint(), true);
+    let peer2_key2 = ChannelUpdateLimiterKey::new(peer2, gen_rand_channel_outpoint(), true);
+
+    assert_eq!(
+        limiter.try_acquire_decision(&peer1_key1, 1),
+        ChannelUpdateLimitDecision::Allowed
+    );
+    assert_eq!(
+        limiter.try_acquire_decision(&peer1_key2, 2),
+        ChannelUpdateLimitDecision::Allowed
+    );
+    // Peer 1 reached its per-peer limit (2) while global capacity (3) still has room.
+    assert_eq!(
+        limiter.try_acquire_decision(&peer1_key3, 3),
+        ChannelUpdateLimitDecision::PeerRateLimited
+    );
+    assert_eq!(limiter.tracked_keys(), 2);
+
+    // Peer 2 fills the remaining global slot (3/3).
+    assert_eq!(
+        limiter.try_acquire_decision(&peer2_key1, 4),
+        ChannelUpdateLimitDecision::Allowed
+    );
+    assert_eq!(limiter.tracked_keys(), 3);
+
+    // Peer 2 is still below its per-peer limit (1 < 2), so the rejection must be global capacity.
+    assert_eq!(
+        limiter.try_acquire_decision(&peer2_key2, 5),
+        ChannelUpdateLimitDecision::GlobalCapacityExceeded
+    );
+    assert_eq!(limiter.tracked_keys(), 3);
 }
