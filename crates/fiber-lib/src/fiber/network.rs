@@ -13197,7 +13197,7 @@ where
         if self.jit.lsp_pubkey() == Some(peer_pubkey) {
             // Init carries the peer's features. An acknowledgement that arrives
             // before that is held and applied after this node sends its own register.
-            if self.p2p_peer_features.get(&peer_pubkey).is_none() {
+            if !self.p2p_peer_features.contains_key(&peer_pubkey) {
                 self.jit.queue_register(peer_pubkey, register);
                 return false;
             }
@@ -13212,7 +13212,7 @@ where
             self.note_jit_lsp_ack(peer_pubkey, &register);
             return false;
         }
-        if self.p2p_peer_features.get(&peer_pubkey).is_none() {
+        if !self.p2p_peer_features.contains_key(&peer_pubkey) {
             self.jit.queue_register(peer_pubkey, register);
             return false;
         }
