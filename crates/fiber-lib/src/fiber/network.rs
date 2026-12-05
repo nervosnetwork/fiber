@@ -2339,7 +2339,7 @@ where
             | FiberActorEvent::ClosingTransactionPending(..)
             | FiberActorEvent::ClosingTransactionConfirmed(..)
             | FiberActorEvent::ClosingTransactionPersisted(..)) => {
-                Box::pin(Self::handle_funding_and_closing_event(state, event))
+                Box::pin(self.handle_funding_and_closing_event(state, event))
             }
             event @ FiberActorEvent::TlcRemoveReceived(..) => {
                 Box::pin(self.handle_tlc_remove_received_event(myself, state, event))
@@ -2724,6 +2724,7 @@ where
     }
 
     async fn handle_funding_and_closing_event(
+        &self,
         state: &mut FiberActorState<S, C>,
         event: FiberActorEvent,
     ) -> crate::Result<()> {
@@ -2802,14 +2803,20 @@ where
                 close_by_us,
             ) => {
                 state.inflight_tracers.remove(&tx_hash.clone().into());
-                Box::pin(state.on_closing_transaction_confirmed(
+                if let Some(outpoint) = Box::pin(state.on_closing_transaction_confirmed(
                     &pubkey,
                     &channel_id,
                     tx_hash,
                     force,
                     close_by_us,
                 ))
-                .await;
+                .await
+                {
+                    let mut graph = self.network_graph.write().await;
+                    graph.process_owned_channel_update_event(OwnedChannelUpdateEvent::Down(
+                        outpoint,
+                    ));
+                }
             }
             FiberActorEvent::ClosingTransactionPersisted(pubkey, channel_id, tx_hash) => {
                 state.publish_channel_closed_once(&pubkey, &channel_id, tx_hash);
@@ -10605,7 +10612,7 @@ where
         tx_hash: Byte32,
         force: bool,
         close_by_us: bool,
-    ) {
+    ) -> Option<OutPoint> {
         let delegated_to_live_actor = self.channels.get(channel_id).is_some_and(|channel_actor| {
             channel_actor
                 .send_message(ChannelActorMessage::Event(
@@ -10660,6 +10667,14 @@ where
         }
 
         self.peer_channel_index.remove_channel(pubkey, channel_id);
+        self.outpoint_channel_map
+            .iter()
+            .find_map(|(outpoint, id)| (id == channel_id).then(|| outpoint.clone()))
+            .or_else(|| {
+                self.store
+                    .get_channel_actor_state(channel_id)
+                    .and_then(|st| st.get_funding_transaction_outpoint())
+            })
     }
 
     fn reply_tenant_opening(

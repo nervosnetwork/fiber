@@ -10960,6 +10960,18 @@ impl ChannelActorState {
         self.clear_reestablish_and_wait_state();
         self.update_state(closed_state);
         self.shutdown_transaction_hash.replace(tx_hash);
+        // Mark the closed channel down in the local routing graph immediately rather than waiting
+        // for ChannelActor::post_stop (which is deferred until on-chain settlement completes).
+        if let (Some(network), Some(outpoint)) = (
+            self.network.as_ref(),
+            self.get_funding_transaction_outpoint(),
+        ) {
+            let _ = network.send_message(FiberActorMessage::new_event(
+                FiberActorEvent::OwnedChannelUpdateEvent(
+                    super::graph::OwnedChannelUpdateEvent::Down(outpoint),
+                ),
+            ));
+        }
         // Recover the immutable snapshot from the confirmed transaction. Current TLC
         // state may have advanced since the local commitment was signed.
         // Broadcast the channel update message which disables the channel.
