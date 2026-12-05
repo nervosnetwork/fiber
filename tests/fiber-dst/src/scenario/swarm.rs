@@ -155,6 +155,7 @@ enum InWaveOfferState {
     AwaitInvalidInject {
         from: usize,
         to: usize,
+        to_generation: u64,
         valid_offer_id: Hash256,
         invalid_offer_id: Hash256,
         sent_before: u64,
@@ -162,7 +163,9 @@ enum InWaveOfferState {
         deadline_tick: usize,
     },
     AwaitInvalidChecked {
+        from: usize,
         to: usize,
+        to_generation: u64,
         valid_offer_id: Hash256,
         invalid_offer_id: Hash256,
         check_tick: usize,
@@ -663,6 +666,7 @@ impl InWaveChaosScheduler {
                         max_tlc_value_in_flight: 7_000_000_000_000,
                         ..(*base_open).clone()
                     };
+                    let to_generation = driver.runtime.nodes.borrow()[to].generation;
                     let sent_before = driver.runtime.links[&(from, to)].injected_sent();
                     let guard = Fault::FloodWire {
                         from,
@@ -676,6 +680,7 @@ impl InWaveChaosScheduler {
                     InWaveOfferState::AwaitInvalidInject {
                         from,
                         to,
+                        to_generation,
                         valid_offer_id,
                         invalid_offer_id,
                         sent_before,
@@ -696,33 +701,40 @@ impl InWaveChaosScheduler {
             InWaveOfferState::AwaitInvalidInject {
                 from,
                 to,
+                to_generation,
                 valid_offer_id,
                 invalid_offer_id,
                 sent_before,
                 mut guard,
                 deadline_tick,
             } => {
-                if driver.runtime.links[&(from, to)].injected_sent() > sent_before {
-                    if let Some(g) = guard.take() {
-                        g.heal(&mut driver.runtime);
-                    }
-                    InWaveOfferState::AwaitInvalidChecked {
-                        to,
-                        valid_offer_id,
-                        invalid_offer_id,
-                        check_tick: tick + 6,
-                    }
-                } else if tick > deadline_tick || !driver.runtime.node_available(to) {
+                let to_still_same_session = driver.runtime.node_available(to)
+                    && driver.runtime.nodes.borrow()[to].generation == to_generation
+                    && driver.runtime.link(from, to);
+                if !to_still_same_session || tick > deadline_tick {
                     if let Some(g) = guard.take() {
                         g.heal(&mut driver.runtime);
                     }
                     InWaveOfferState::Idle {
                         next_tick: tick + 5,
                     }
+                } else if driver.runtime.links[&(from, to)].injected_sent() > sent_before {
+                    if let Some(g) = guard.take() {
+                        g.heal(&mut driver.runtime);
+                    }
+                    InWaveOfferState::AwaitInvalidChecked {
+                        from,
+                        to,
+                        to_generation,
+                        valid_offer_id,
+                        invalid_offer_id,
+                        check_tick: tick + 6,
+                    }
                 } else {
                     InWaveOfferState::AwaitInvalidInject {
                         from,
                         to,
+                        to_generation,
                         valid_offer_id,
                         invalid_offer_id,
                         sent_before,
@@ -732,18 +744,25 @@ impl InWaveChaosScheduler {
                 }
             }
             InWaveOfferState::AwaitInvalidChecked {
+                from,
                 to,
+                to_generation,
                 valid_offer_id,
                 invalid_offer_id,
                 check_tick,
             } => {
-                if !driver.runtime.node_available(to) {
+                let to_still_same_session = driver.runtime.node_available(to)
+                    && driver.runtime.nodes.borrow()[to].generation == to_generation
+                    && driver.runtime.link(from, to);
+                if !to_still_same_session {
                     InWaveOfferState::Idle {
                         next_tick: tick + 5,
                     }
                 } else if tick < check_tick {
                     InWaveOfferState::AwaitInvalidChecked {
+                        from,
                         to,
+                        to_generation,
                         valid_offer_id,
                         invalid_offer_id,
                         check_tick,

@@ -3283,10 +3283,9 @@ impl Driver {
             .into_iter()
             .filter(|&p| p != payer_first)
             .collect();
-        let Some(payer_second) = self.pick_public_payer(&remaining, &inv_second.invoice_address)?
-        else {
+        if remaining.is_empty() {
             return Ok((0, 0));
-        };
+        }
 
         let concurrent_collision = shared_rng.random_bool(0.5);
         let cancel_first = concurrent_collision && shared_rng.random_bool(0.5);
@@ -3349,32 +3348,90 @@ impl Driver {
             succeeded += 1;
         }
 
-        // Now pay the second tenant for the SAME payment_hash (either while first is actively
-        // holding Received, or after first already settled).
-        let _ = self.pay(
-            payer_second,
-            SendPaymentCommand {
-                invoice: Some(inv_second.invoice_address),
-                ..Default::default()
-            },
-        )?;
-        self.until(
-            "shared-hash second tenant receives hold invoice without cross-tenant interference",
-            |s| {
-                if s.runtime.payment_status(payer_second, payment_hash)
-                    == Some(PaymentStatus::Failed)
-                {
-                    anyhow::bail!(
-                        "cross-tenant shared-hash violation: second tenant {} payment {payment_hash} failed (concurrent={concurrent_collision})",
-                        WALLET_HOSTS[second_wallet]
-                    );
-                }
-                let status = s
-                    .wallet_invoice_status_from_store(second_tenant, payment_hash)
-                    .unwrap_or(None);
-                Ok((status == Some(CkbInvoiceStatus::Received)).then_some(()))
-            },
-        )?;
+        // Now select payer_second against post-payer_first balances and pay the second tenant for
+        // the SAME payment_hash. If a candidate fails before reaching the LSP due to depleted
+        // public-mesh liquidity, try the next candidate; fail loudly if the LSP delivery path
+        // itself rejected the second tenant.
+        let mut payer_second_delivered = None;
+        let mut untried = remaining;
+        while let Some(candidate) = self.pick_public_payer(&untried, &inv_second.invoice_address)? {
+            untried.retain(|&p| p != candidate);
+            let trace_len_before = self.runtime.trace.borrow().len();
+            let _ = self.pay(
+                candidate,
+                SendPaymentCommand {
+                    invoice: Some(inv_second.invoice_address.clone()),
+                    ..Default::default()
+                },
+            )?;
+            let delivered = self.until(
+                "shared-hash second tenant receives hold invoice without cross-tenant interference",
+                |s| {
+                    if s.runtime.payment_status(candidate, payment_hash)
+                        == Some(PaymentStatus::Failed)
+                    {
+                        let store = s.runtime.store(lsp_node)?;
+                        let lsp_store = store.namespaced(NodeNamespace::lsp_metadata());
+                        let delivery_recorded = fnn::lsp::LspPaymentDeliveryStore::list_lsp_payment_deliveries_by_payment_hash(
+                            &lsp_store,
+                            &payment_hash,
+                        )
+                        .unwrap_or_default()
+                        .into_iter()
+                        .any(|d| d.tenant_id == *second_tenant);
+                        let lsp_recv_prefix = format!("{} receive from ", NAMES[lsp_node]);
+                        let hash_tag = format!("payment={payment_hash}");
+                        let lsp_received_add_tlc = s.runtime.trace.borrow()[trace_len_before..]
+                            .iter()
+                            .any(|line| {
+                                line.contains(&lsp_recv_prefix)
+                                    && line.contains("AddTlc")
+                                    && line.contains(&hash_tag)
+                            });
+                        if delivery_recorded || lsp_received_add_tlc {
+                            anyhow::bail!(
+                                "cross-tenant shared-hash violation: second tenant {} payment {payment_hash} failed after reaching LSP (concurrent={concurrent_collision}, delivery_recorded={delivery_recorded}, lsp_received_add_tlc={lsp_received_add_tlc})",
+                                WALLET_HOSTS[second_wallet]
+                            );
+                        }
+                        return Ok(Some(false));
+                    }
+                    let status = s
+                        .wallet_invoice_status_from_store(second_tenant, payment_hash)
+                        .unwrap_or(None);
+                    Ok((status == Some(CkbInvoiceStatus::Received)).then_some(true))
+                },
+            )?;
+            if delivered {
+                payer_second_delivered = Some(candidate);
+                break;
+            }
+        }
+        let Some(payer_second) = payer_second_delivered else {
+            if concurrent_collision {
+                self.wallet_call(first_wallet, |reply| WalletCommand::SettleInvoice {
+                    payment_hash,
+                    preimage,
+                    reply,
+                })?;
+                self.until(
+                    "shared-hash first tenant settles on public-route skip",
+                    |s| {
+                        Ok((s.runtime.payment_status(payer_first, payment_hash)
+                            == Some(PaymentStatus::Success)
+                            && s.wallet_invoice_status_from_store(first_tenant, payment_hash)
+                                .unwrap_or(None)
+                                == Some(CkbInvoiceStatus::Paid))
+                        .then_some(()))
+                    },
+                )?;
+                succeeded += 1;
+            }
+            self.wait_tenant_idle(first_tenant)?;
+            self.wait_tenant_idle(second_tenant)?;
+            self.assert_all_cold_tenants_channels_offline()?;
+            return Ok((succeeded, cancelled));
+        };
         self.wallet_call(second_wallet, |reply| WalletCommand::SettleInvoice {
             payment_hash,
             preimage,
@@ -3992,54 +4049,82 @@ impl Driver {
         let mut candidates: Vec<usize> = (0..public_nodes).filter(|&n| n != lsp_node).collect();
         candidates.shuffle(&mut rng);
 
-        // Commit 2 simultaneous hold TLCs (>= 61 CKB each) on SDK-0's hosted channel before
+        // Commit up to 2 simultaneous hold TLCs (>= 61 CKB each) on SDK-0's hosted channel before
         // force-closing offline so watchtower settlement executes multi-round ExternalFundingRequired!
+        // Commit sequentially while rotating candidates and watching for PaymentStatus::Failed so
+        // an intermediate-hop liquidity exhaustion tries another payer instead of timing out.
         let mut held_tlcs: Vec<(usize, u128, Hash256, Hash256)> = Vec::new();
+        let mut next_candidate_offset = 0usize;
         for _ in 0..2 {
-            let mut chosen = None;
-            for amount in [500 * 100_000_000u128, 200 * 100_000_000u128] {
-                let mut pre_bytes = [0u8; 32];
-                rng.fill(&mut pre_bytes);
-                let preimage = Hash256::from(pre_bytes);
-                let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
-                let inv: InvoiceResult =
-                    self.wallet_call(0, |reply| WalletCommand::CreateHoldInvoice {
-                        amount,
-                        payment_hash,
-                        preimage,
-                        reply,
-                    })?;
-                if let Some(payer) = self.pick_public_payer(&candidates, &inv.invoice_address)? {
-                    chosen = Some((payer, amount, preimage, payment_hash, inv.invoice_address));
-                    break;
+            if candidates.is_empty() {
+                break;
+            }
+            let mut rotated = Vec::with_capacity(candidates.len());
+            for i in 0..candidates.len() {
+                rotated.push(candidates[(next_candidate_offset + i) % candidates.len()]);
+            }
+            let mut committed = false;
+            'amount_loop: for amount in [500 * 100_000_000u128, 200 * 100_000_000u128] {
+                let mut untried = rotated.clone();
+                while !untried.is_empty() {
+                    let mut pre_bytes = [0u8; 32];
+                    rng.fill(&mut pre_bytes);
+                    let preimage = Hash256::from(pre_bytes);
+                    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+                    let inv: InvoiceResult =
+                        self.wallet_call(0, |reply| WalletCommand::CreateHoldInvoice {
+                            amount,
+                            payment_hash,
+                            preimage,
+                            reply,
+                        })?;
+                    let Some(payer) = self.pick_public_payer(&untried, &inv.invoice_address)?
+                    else {
+                        break;
+                    };
+                    untried.retain(|&p| p != payer);
+                    let sent = self.pay(
+                        payer,
+                        SendPaymentCommand {
+                            invoice: Some(inv.invoice_address),
+                            ..Default::default()
+                        },
+                    )?;
+                    ensure!(sent == payment_hash);
+                    let received = self.until(
+                        "random LSP force-close hold TLC committed on hosted channel",
+                        |s| {
+                            if s.wallet_invoice_status_from_store(tenant_id, payment_hash)
+                                .unwrap_or(None)
+                                == Some(CkbInvoiceStatus::Received)
+                            {
+                                return Ok(Some(true));
+                            }
+                            if s.runtime.payment_status(payer, payment_hash)
+                                == Some(PaymentStatus::Failed)
+                            {
+                                return Ok(Some(false));
+                            }
+                            Ok(None)
+                        },
+                    )?;
+                    if received {
+                        held_tlcs.push((payer, amount, preimage, payment_hash));
+                        if let Some(pos) = candidates.iter().position(|&p| p == payer) {
+                            next_candidate_offset = (pos + 1) % candidates.len();
+                        }
+                        committed = true;
+                        break 'amount_loop;
+                    }
                 }
             }
-            if let Some((payer, amount, preimage, payment_hash, invoice_address)) = chosen {
-                let sent = self.pay(
-                    payer,
-                    SendPaymentCommand {
-                        invoice: Some(invoice_address),
-                        ..Default::default()
-                    },
-                )?;
-                ensure!(sent == payment_hash);
-                held_tlcs.push((payer, amount, preimage, payment_hash));
+            if !committed {
+                break;
             }
         }
         if held_tlcs.is_empty() {
             return Ok(false);
         }
-        self.until(
-            "random LSP force-close multi-TLCs committed on hosted channel",
-            |s| {
-                let all_received = held_tlcs.iter().all(|&(_, _, _, hash)| {
-                    s.wallet_invoice_status_from_store(tenant_id, hash)
-                        .unwrap_or(None)
-                        == Some(CkbInvoiceStatus::Received)
-                });
-                Ok(all_received.then_some(()))
-            },
-        )?;
 
         // Crash SDK-0 so it is offline while LSP force-closes the hosted private channel.
         self.runtime.crash_wallet(0);
