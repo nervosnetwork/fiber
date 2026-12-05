@@ -203,13 +203,14 @@ impl InternalResult {
         }
 
         if let Some(TlcErrData::TrampolineFailed { node_id, .. }) = &tlc_err.extra_data {
-            if *node_id == nodes[route_index].pubkey {
-                error!(
-                    "Payment failed beyond trampoline node: error_code={:?} trampoline_node={:?} route={:?}",
-                    tlc_err.error_code, node_id, nodes
-                );
-                return false;
-            }
+            // The wrapper node may be the hop that built this error, or the node
+            // that originally refused the fee. Either way the inner route is not
+            // part of this payment route, so do not penalize the visible hops.
+            error!(
+                "Payment failed beyond trampoline node: error_code={:?} trampoline_node={:?} route={:?}",
+                tlc_err.error_code, node_id, nodes
+            );
+            return false;
         }
 
         let tlc_err = if Self::error_attribution_matches_hop(nodes, route_index, &tlc_err) {

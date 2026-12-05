@@ -1816,6 +1816,7 @@ The attributes of the invoice.
 * `feature` - <em>`Vec<String>`</em>, The feature flags of the invoice
 * `payment_secret` - <em>`String`</em>, The payment secret of the invoice
 * `trampoline_route_hint` - <em>[Pubkey](#type-pubkey)</em>, A public trampoline node suggested by the payee
+* `jit_open_fee` - <em>`u128`</em>, Fee the liquidity node charges to open a JIT channel. The payer also pays the route to that node.
 ---
 
 <a id="#type-cchinvoice"></a>

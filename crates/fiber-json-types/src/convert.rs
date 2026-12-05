@@ -549,6 +549,7 @@ impl From<fiber_types::Attribute> for crate::invoice::Attribute {
             InternalAttr::TrampolineRouteHint(node_id) => {
                 JsonAttr::TrampolineRouteHint(JsonPubkey(node_id.serialize()))
             }
+            InternalAttr::JitOpenFee(fee) => JsonAttr::JitOpenFee(fee),
         }
     }
 }

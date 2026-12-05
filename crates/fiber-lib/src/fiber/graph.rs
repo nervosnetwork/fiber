@@ -26,8 +26,8 @@ use fiber_types::protocol::AnnouncedNodeName;
 pub use fiber_types::ChannelUpdateInfo;
 use fiber_types::{
     Attempt, BroadcastMessageID, ChannelAnnouncement, ChannelUpdate, Cursor, FeatureVector,
-    Hash256, HopHint, NodeAnnouncement, PaymentHopData, PaymentSession, PaymentStatus, Privkey,
-    Pubkey, RouterHop, SendPaymentData, TlcErr, UdtCfgInfos,
+    Hash256, HopHint, NodeAnnouncement, PaymentHopData, PaymentSession, PaymentStatus,
+    PersistedJit, Privkey, Pubkey, RouterHop, SendPaymentData, TlcErr, UdtCfgInfos,
 };
 use parking_lot::Mutex;
 use rand::{rng, Rng};
@@ -326,6 +326,7 @@ impl ChannelStatElem {
 pub struct GraphChannelStat {
     base: Option<Arc<Mutex<GraphChannelStat>>>,
     inner: HashMap<OutPoint, ChannelStatElem>,
+    blocked: HashSet<OutPoint>,
 }
 
 impl GraphChannelStat {
@@ -333,7 +334,16 @@ impl GraphChannelStat {
         Self {
             inner: HashMap::new(),
             base,
+            blocked: HashSet::new(),
         }
+    }
+
+    pub fn block_channel(&mut self, outpoint: OutPoint) {
+        self.blocked.insert(outpoint);
+    }
+
+    pub fn blocks_channel(&self, outpoint: &OutPoint) -> bool {
+        self.blocked.contains(outpoint)
     }
 
     pub fn get_channel_count(&self, channel_outpoint: &OutPoint) -> usize {
@@ -406,6 +416,14 @@ pub struct SendPaymentState {
     pub request: SendPaymentData,
     /// Runtime channel usage statistics for path-finding (overlay on global stats).
     pub channel_stats: GraphChannelStat,
+    /// When false, a quoted JIT open fee is omitted from this route.
+    pub charge_jit_open_fee: bool,
+    /// When true and the invoice quotes `jit_open_fee == Some(0)`, attach a
+    /// bounded routing fee for the liquidity node after a `FeeInsufficient` refusal.
+    pub probe_jit_routing_fee: bool,
+    /// When true, the bounded probe was refused. Give the liquidity node the
+    /// fee cap that remains after the other trampoline hops.
+    pub probe_jit_routing_fee_at_cap: bool,
 }
 
 impl SendPaymentState {
@@ -414,6 +432,9 @@ impl SendPaymentState {
         Self {
             request,
             channel_stats: Default::default(),
+            charge_jit_open_fee: true,
+            probe_jit_routing_fee: false,
+            probe_jit_routing_fee_at_cap: false,
         }
     }
 
@@ -422,6 +443,9 @@ impl SendPaymentState {
         Self {
             request,
             channel_stats,
+            charge_jit_open_fee: true,
+            probe_jit_routing_fee: false,
+            probe_jit_routing_fee_at_cap: false,
         }
     }
 }
@@ -528,6 +552,44 @@ struct ResolvedRoute {
     amount: u128,
     trampoline_onion: Option<Vec<u8>>,
     final_hop_expiry_delta_override: Option<u64>,
+}
+
+struct TrampolineRouteParts<'a> {
+    hops: &'a [Pubkey],
+    fees: &'a [u128],
+    route_to_trampoline: Vec<RouterHop>,
+    resolved_amount: u128,
+    final_amount: u128,
+    payment_data: &'a SendPaymentState,
+    route_tlc_expiry_limit: u64,
+    final_hop_expiry_delta: u64,
+}
+
+fn choose_jit_trampoline_fees(
+    generous: Vec<u128>,
+    minimal: Vec<u128>,
+    routing_budget: u128,
+    open_fee: u128,
+    max_fee_amount: u128,
+) -> Result<(Vec<u128>, u128), PathFindError> {
+    let last = generous.len() - 1;
+    let generous_routing = checked_sum_u128(
+        generous[..last].iter().copied(),
+        "JIT trampoline routing fees",
+    )?;
+    if generous_routing <= routing_budget {
+        return Ok((generous, generous_routing));
+    }
+    let minimal_routing = checked_sum_u128(
+        minimal[..last].iter().copied(),
+        "JIT trampoline routing fees",
+    )?;
+    if minimal_routing <= routing_budget {
+        return Ok((minimal, minimal_routing));
+    }
+    Err(PathFindError::Other(format!(
+        "max_fee_amount is too low for the route to the JIT liquidity node: open fee {open_fee}, trampoline routing {minimal_routing}, fee cap {max_fee_amount}"
+    )))
 }
 
 impl<S> NetworkGraph<S>
@@ -1512,6 +1574,87 @@ where
         Ok(())
     }
 
+    /// Build the trampoline onion and resolved route once hop fees and the outer path are known.
+    ///
+    /// `find_trampoline_route` and the JIT fee split both finish here.
+    fn pack_trampoline_route(
+        &self,
+        parts: TrampolineRouteParts<'_>,
+    ) -> Result<ResolvedRoute, PathFindError> {
+        let TrampolineRouteParts {
+            hops,
+            fees,
+            route_to_trampoline,
+            resolved_amount,
+            final_amount,
+            payment_data,
+            route_tlc_expiry_limit,
+            final_hop_expiry_delta,
+        } = parts;
+        let target = payment_data.target_pubkey;
+        let mut payloads: Vec<TrampolineHopPayload> = Vec::with_capacity(hops.len() + 1);
+        for (idx, _node) in hops.iter().enumerate() {
+            let is_last_trampoline = idx + 1 == hops.len();
+            let next_node_id = if is_last_trampoline {
+                target
+            } else {
+                hops[idx + 1]
+            };
+            let remaining_trampoline_hops = if is_last_trampoline {
+                &[][..]
+            } else {
+                &hops[(idx + 1)..]
+            };
+            payloads.push(TrampolineHopPayload::Forward {
+                next_node_id,
+                amount_to_forward: checked_add_u128(
+                    final_amount,
+                    checked_sum_u128(fees[idx + 1..].iter().copied(), "trampoline fees")?,
+                    "trampoline forward amount",
+                )?,
+                build_max_fee_amount: fees[idx],
+                hash_algorithm: payment_data.hash_algorithm(),
+                tlc_expiry_limit: payment_data.tlc_expiry_limit,
+                tlc_expiry_delta: self.trampoline_forward_expiry_delta(
+                    payment_data.final_tlc_expiry_delta,
+                    remaining_trampoline_hops,
+                    route_tlc_expiry_limit,
+                )?,
+                max_parts: if payment_data.allow_mpp() {
+                    Some(payment_data.max_parts() as u64)
+                } else {
+                    None
+                },
+            });
+        }
+        payloads.push(TrampolineHopPayload::Final {
+            final_amount,
+            final_tlc_expiry_delta: payment_data.final_tlc_expiry_delta,
+            payment_preimage: payment_data.preimage,
+            custom_records: payment_data.custom_records.clone(),
+        });
+
+        let mut trampoline_path: Vec<Pubkey> = hops.to_vec();
+        trampoline_path.push(target);
+        let (trampoline_packet, _session_key) = TrampolineOnionPacket::create_with_session_key_fn(
+            || Privkey::from_slice(KeyPair::generate_random_key().as_ref()),
+            trampoline_path,
+            payloads,
+            Some(payment_data.payment_hash.as_ref().to_vec()),
+            SECP256K1,
+        )
+        .map_err(|err| {
+            PathFindError::Other(format!("failed to build trampoline onion packet: {err}"))
+        })?;
+
+        Ok(ResolvedRoute {
+            hops: route_to_trampoline,
+            amount: resolved_amount,
+            trampoline_onion: Some(trampoline_packet.into_bytes()),
+            final_hop_expiry_delta_override: Some(final_hop_expiry_delta),
+        })
+    }
+
     fn find_trampoline_route(
         &self,
         source: Pubkey,
@@ -1541,13 +1684,73 @@ where
             ));
         }
 
-        let low_total_trampoline_fee = self.estimate_trampoline_fee(final_amount, 1, hops)?;
-        let mut fees = vec![0u128; hops.len()];
         let Some(max_fee_amount) = max_fee_amount else {
             return Err(PathFindError::Other(
                 "max_fee_amount is required for trampoline routing".to_string(),
             ));
         };
+        // `Some(0)` is a quote of zero. A missing attribute uses ordinary fee splitting.
+        let jit_open_fee = payment_data
+            .payment_invoice()
+            .and_then(|invoice| invoice.jit_open_fee());
+        if let Some(open_fee) = jit_open_fee {
+            if open_fee == 0 && payment_data.probe_jit_routing_fee_at_cap {
+                return self.find_jit_route_spending_fee_cap(
+                    source,
+                    final_amount,
+                    max_fee_amount,
+                    hops,
+                    payment_data,
+                );
+            }
+            if open_fee == 0 && payment_data.probe_jit_routing_fee {
+                let generous = self.jit_probe_hop_fee(final_amount)?;
+                let minimal = calculate_tlc_forward_fee(final_amount, DEFAULT_FEE_RATE as u128)
+                    .map_err(|err| PathFindError::Other(format!("invalid JIT probe fee: {err}")))?
+                    .max(1);
+                if generous <= max_fee_amount {
+                    if let Ok(route) = self.find_jit_trampoline_route(
+                        source,
+                        final_amount,
+                        max_fee_amount,
+                        generous,
+                        hops,
+                        payment_data,
+                    ) {
+                        return Ok(route);
+                    }
+                }
+                return self.find_jit_trampoline_route(
+                    source,
+                    final_amount,
+                    max_fee_amount,
+                    minimal,
+                    hops,
+                    payment_data,
+                );
+            }
+            let routed_fee = if payment_data.charge_jit_open_fee || open_fee == 0 {
+                open_fee
+            } else {
+                let probe = self.jit_probe_hop_fee(final_amount)?;
+                if probe >= open_fee {
+                    open_fee
+                } else {
+                    probe
+                }
+            };
+            return self.find_jit_trampoline_route(
+                source,
+                final_amount,
+                max_fee_amount,
+                routed_fee,
+                hops,
+                payment_data,
+            );
+        }
+
+        let low_total_trampoline_fee = self.estimate_trampoline_fee(final_amount, 1, hops)?;
+        let mut fees = vec![0u128; hops.len()];
 
         if max_fee_amount < low_total_trampoline_fee {
             let high_total_trampoline_fee = self.estimate_trampoline_fee(final_amount, 10, hops)?;
@@ -1649,72 +1852,198 @@ where
             ));
         }
 
-        let mut payloads: Vec<TrampolineHopPayload> = Vec::with_capacity(hops.len() + 1);
-        for (idx, _node) in hops.iter().enumerate() {
-            let is_last_trampoline = idx + 1 == hops.len();
-            let next_node_id = if is_last_trampoline {
-                target
-            } else {
-                hops[idx + 1]
-            };
+        let resolved_amount =
+            checked_add_u128(final_amount, remaining_fee, "trampoline resolved amount")?;
+        return self.pack_trampoline_route(TrampolineRouteParts {
+            hops,
+            fees: &fees,
+            route_to_trampoline,
+            resolved_amount,
+            final_amount,
+            payment_data,
+            route_tlc_expiry_limit,
+            final_hop_expiry_delta: trampoline_forward_expiry_delta,
+        });
+    }
 
-            let remaining_trampoline_hops = if is_last_trampoline {
-                &[][..]
-            } else {
-                &hops[(idx + 1)..]
-            };
+    /// Route a JIT payment so the liquidity node is paid exactly `open_fee`.
+    ///
+    /// Hops before that node are paid from the rest of the fee cap. The unused
+    /// part of the cap is not added to the liquidity node's trampoline fee.
+    fn find_jit_trampoline_route(
+        &self,
+        source: Pubkey,
+        final_amount: u128,
+        max_fee_amount: u128,
+        open_fee: u128,
+        hops: &[Pubkey],
+        payment_data: &SendPaymentState,
+    ) -> Result<ResolvedRoute, PathFindError> {
+        if payment_data.payment_invoice().is_some_and(|invoice| {
+            invoice.jit_open_fee().is_some()
+                && invoice
+                    .trampoline_route_hint()
+                    .is_none_or(|provider| hops.last().copied() != Some(Pubkey::from(*provider)))
+        }) {
+            return Err(PathFindError::Other(
+                "JIT open fee must be paid to the invoice trampoline route hint".to_string(),
+            ));
+        }
+        let routing_budget = max_fee_amount.checked_sub(open_fee).ok_or_else(|| {
+            PathFindError::Other(format!(
+                "max_fee_amount {max_fee_amount} does not cover the invoice JIT open fee {open_fee}"
+            ))
+        })?;
+        // Ten times the default rate is headroom for hops that charge more than
+        // the default. A cap that covers the default rate but not that headroom
+        // still pays the default rate. It does not reject the route.
+        let generous = self.jit_trampoline_hop_fees(final_amount, open_fee, hops, 10)?;
+        let minimal = self.jit_trampoline_hop_fees(final_amount, open_fee, hops, 1)?;
+        let (fees, intermediate_fees) = choose_jit_trampoline_fees(
+            generous,
+            minimal,
+            routing_budget,
+            open_fee,
+            max_fee_amount,
+        )?;
+        let path_max_fee = routing_budget - intermediate_fees;
+        let delivered = checked_add_u128(
+            final_amount,
+            checked_sum_u128(fees.iter().copied(), "JIT trampoline fees")?,
+            "JIT amount delivered to liquidity node",
+        )?;
 
-            payloads.push(TrampolineHopPayload::Forward {
-                next_node_id,
-                amount_to_forward: checked_add_u128(
-                    final_amount,
-                    checked_sum_u128(fees[idx + 1..].iter().copied(), "trampoline fees")?,
-                    "trampoline forward amount",
-                )?,
-                build_max_fee_amount: fees[idx],
-                hash_algorithm: payment_data.hash_algorithm(),
-                tlc_expiry_limit: payment_data.tlc_expiry_limit,
-                tlc_expiry_delta: self.trampoline_forward_expiry_delta(
-                    payment_data.final_tlc_expiry_delta,
-                    remaining_trampoline_hops,
-                    route_tlc_expiry_limit,
-                )?,
-                max_parts: if payment_data.allow_mpp() {
-                    Some(payment_data.max_parts() as u64)
-                } else {
-                    None
-                },
-            });
+        let route_tlc_expiry_limit = self.route_tlc_expiry_limit(payment_data.tlc_expiry_limit)?;
+        let trampoline_forward_expiry_delta = self.trampoline_forward_expiry_delta(
+            payment_data.final_tlc_expiry_delta,
+            hops,
+            route_tlc_expiry_limit,
+        )?;
+        let route_to_trampoline = self
+            .find_path(
+                source,
+                hops[0],
+                Some(delivered),
+                Some(path_max_fee),
+                payment_data.udt_type_script.clone(),
+                trampoline_forward_expiry_delta,
+                route_tlc_expiry_limit,
+                payment_data.allow_self_payment,
+                &payment_data.hop_hints,
+                &payment_data.channel_stats,
+                false,
+            )
+            .map_err(|err| match err {
+                PathFindError::NoPathFound => PathFindError::Other(format!(
+                    "no route to the JIT liquidity node that leaves the open fee {open_fee} intact"
+                )),
+                other => other,
+            })?;
+        if route_to_trampoline.is_empty() {
+            return Err(PathFindError::NoPathFound);
+        }
+        let received = route_to_trampoline
+            .last()
+            .expect("route has a hop")
+            .amount_received;
+        if received != delivered {
+            return Err(PathFindError::Other(format!(
+                "JIT route delivered {received}, expected {delivered}"
+            )));
         }
 
-        payloads.push(TrampolineHopPayload::Final {
+        self.pack_trampoline_route(TrampolineRouteParts {
+            hops,
+            fees: &fees,
+            route_to_trampoline,
+            resolved_amount: delivered,
             final_amount,
-            final_tlc_expiry_delta: payment_data.final_tlc_expiry_delta,
-            payment_preimage: payment_data.preimage,
-            custom_records: payment_data.custom_records.clone(),
-        });
+            payment_data,
+            route_tlc_expiry_limit,
+            final_hop_expiry_delta: trampoline_forward_expiry_delta,
+        })
+    }
 
-        let mut trampoline_path: Vec<Pubkey> = hops.to_vec();
+    /// Largest fee the liquidity node can take while a route to it still fits the cap.
+    ///
+    /// The public hops in front of that node are paid from the same cap, and their
+    /// fee grows with the amount delivered, so the remainder is found by search.
+    fn find_jit_route_spending_fee_cap(
+        &self,
+        source: Pubkey,
+        final_amount: u128,
+        max_fee_amount: u128,
+        hops: &[Pubkey],
+        payment_data: &SendPaymentState,
+    ) -> Result<ResolvedRoute, PathFindError> {
+        let mut low = 1u128;
+        let mut high = max_fee_amount;
+        let mut best = None;
+        while low <= high {
+            let fee = low + (high - low) / 2;
+            match self.find_jit_trampoline_route(
+                source,
+                final_amount,
+                max_fee_amount,
+                fee,
+                hops,
+                payment_data,
+            ) {
+                Ok(route) => {
+                    best = Some(route);
+                    low = fee.saturating_add(1);
+                }
+                Err(_) => {
+                    if fee == 0 {
+                        break;
+                    }
+                    high = fee - 1;
+                }
+            }
+        }
+        best.ok_or_else(|| {
+            PathFindError::Other(
+                "max_fee_amount does not leave a routing fee for the JIT liquidity node"
+                    .to_string(),
+            )
+        })
+    }
 
-        trampoline_path.push(target);
-        let (trampoline_packet, _session_key) = TrampolineOnionPacket::create_with_session_key_fn(
-            || Privkey::from_slice(KeyPair::generate_random_key().as_ref()),
-            trampoline_path,
-            payloads,
-            Some(payment_data.payment_hash.as_ref().to_vec()),
-            SECP256K1,
-        )
-        .map_err(|err| {
-            PathFindError::Other(format!("failed to build trampoline onion packet: {err}"))
-        })?;
-        let trampoline_onion = trampoline_packet.into_bytes();
+    /// Routing fee for one trampoline hop when the open fee is not being charged.
+    fn jit_probe_hop_fee(&self, final_amount: u128) -> Result<u128, PathFindError> {
+        let one_hop_fee = calculate_tlc_forward_fee(final_amount, DEFAULT_FEE_RATE as u128)
+            .map_err(|err| PathFindError::Other(format!("invalid JIT probe fee: {err}")))?;
+        Ok(checked_mul_u128(
+            one_hop_fee.max(1),
+            10,
+            "JIT probe hop fee",
+        )?)
+    }
 
-        return Ok(ResolvedRoute {
-            hops: route_to_trampoline,
-            amount: checked_add_u128(final_amount, remaining_fee, "trampoline resolved amount")?,
-            trampoline_onion: Some(trampoline_onion),
-            final_hop_expiry_delta_override: Some(trampoline_forward_expiry_delta),
-        });
+    /// Last hop fee is the quoted JIT open fee. Earlier trampoline hops get a
+    /// routing budget based on the default fee rate, paid from the fee cap above that quote.
+    fn jit_trampoline_hop_fees(
+        &self,
+        final_amount: u128,
+        open_fee: u128,
+        hops: &[Pubkey],
+        hop_multiple: u128,
+    ) -> Result<Vec<u128>, PathFindError> {
+        let mut fees = vec![0u128; hops.len()];
+        let last = hops.len() - 1;
+        fees[last] = open_fee;
+        let mut amount_to_deliver = checked_add_u128(final_amount, open_fee, "JIT open fee")?;
+        for idx in (0..last).rev() {
+            let one_hop_fee =
+                calculate_tlc_forward_fee(amount_to_deliver, DEFAULT_FEE_RATE as u128).map_err(
+                    |err| PathFindError::Other(format!("invalid JIT trampoline fee: {err}")),
+                )?;
+            let fee = checked_mul_u128(one_hop_fee.max(1), hop_multiple, "JIT trampoline hop fee")?;
+            fees[idx] = fee;
+            amount_to_deliver =
+                checked_add_u128(amount_to_deliver, fee, "JIT trampoline forward amount")?;
+        }
+        Ok(fees)
     }
 
     #[allow(unused)]
@@ -2491,19 +2820,24 @@ where
             // of these channels is sufficiently large.
             let sufficiently_large_capacity = u128::MAX;
 
-            // hop hint only referring to private channels for sender node,
-            // if we get public channel information for this hophint, we just ignore this hophint
+            // Unknown hints may be private hops. A known channel is used only when
+            // the hinted peer is on it, the asset matches, and it is not already a
+            // public edge.
             let filtered_hints = hop_hints.iter().filter(|hint| {
-                match self.get_outbound_channel_info_and_update(&hint.channel_outpoint, hint.pubkey)
-                {
-                    (Some(channel_info), Some(channel_update)) => {
-                        channel_info.udt_type_script == udt_type_script && !channel_update.enabled
-                    }
-                    _ => true,
-                }
+                let Some(channel_info) = self.get_channel(&hint.channel_outpoint) else {
+                    return true;
+                };
+                let (outbound, update) =
+                    self.get_outbound_channel_info_and_update(&hint.channel_outpoint, hint.pubkey);
+                outbound.is_some()
+                    && channel_info.udt_type_script == udt_type_script
+                    && !update.is_some_and(|update| update.enabled)
             });
 
             for hint in filtered_hints {
+                if channel_stats.blocks_channel(&hint.channel_outpoint) {
+                    continue;
+                }
                 // Say we have a payment path A -- channel 1 --> B -- channel 2 --> C.
                 // For now, all the fees that B will receive are calculated based on the fee rate B sets in channel 1.
                 // We didn't use the outbound fees for B in channel 2 at all. This is different from lnd,
@@ -2609,6 +2943,9 @@ where
                 None => self.get_node_inbounds(cur_hop.node_id).collect(),
             };
             for (from, to, channel_info, channel_update) in edges {
+                if channel_stats.blocks_channel(channel_info.out_point()) {
+                    continue;
+                }
                 let is_source = from == source;
                 if allow_mpp && !self.is_node_support_mpp(&from) {
                     continue;
@@ -2809,7 +3146,8 @@ where
     ) -> Vec<(RouterHop, Pubkey, u64, u128)> {
         self.get_node_inbounds(source)
             .filter(|(from, _, channel_info, channel_update)| {
-                udt_type_script == channel_info.udt_type_script()
+                !channel_stats.blocks_channel(channel_info.out_point())
+                    && udt_type_script == channel_info.udt_type_script()
                     && self.check_channel_amount_and_expiry(
                         amount,
                         channel_info,
@@ -3146,6 +3484,34 @@ pub trait NetworkGraphStateStore {
     /// when the channel state does not already own a matching TLC or queued AddTlc.
     fn get_pending_attempts_by_channel_outpoint(&self, channel_outpoint: &OutPoint)
         -> Vec<Attempt>;
+    /// Saved JIT opens, queue, and channel reservations. `None` means nothing has been stored.
+    fn get_jit_tracking(&self) -> Option<PersistedJit>;
+    /// Replaces the saved JIT tracking snapshot.
+    fn insert_jit_tracking(&self, tracking: PersistedJit);
+}
+
+#[cfg(test)]
+mod jit_fee_tests {
+    use super::choose_jit_trampoline_fees;
+
+    #[test]
+    fn default_rate_fits_when_the_tenfold_estimate_does_not() {
+        let generous = vec![1_010, 1_000];
+        let minimal = vec![101, 1_000];
+        let (chosen, routing) =
+            choose_jit_trampoline_fees(generous.clone(), minimal.clone(), 1_010, 1_000, 2_010)
+                .unwrap();
+        assert_eq!(chosen, generous);
+        assert_eq!(routing, 1_010);
+
+        let (chosen, routing) =
+            choose_jit_trampoline_fees(generous.clone(), minimal.clone(), 101, 1_000, 1_101)
+                .unwrap();
+        assert_eq!(chosen, minimal);
+        assert_eq!(routing, 101);
+
+        assert!(choose_jit_trampoline_fees(generous, minimal, 100, 1_000, 1_100).is_err());
+    }
 }
 
 #[cfg(test)]

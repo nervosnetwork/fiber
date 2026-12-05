@@ -11,8 +11,8 @@ fiber:
   # Disable automatic peer reconnect backoff after disconnects.
   # enable_peer_reconnect_backoff: true
   # Every store write waits for the disk. Slower, but a power loss cannot lose the last writes.
-  # A node that holds others' funds should turn it on.
-  # store_sync_writes: false
+  # Default is off. Uncomment on a node that holds others' funds, including a JIT liquidity node.
+  # store_sync_writes: true
   # How many channel states to keep in the in-memory read cache. 0 disables the cache.
   # store_channel_cache_capacity: 4096
   bootnode_addrs:
@@ -23,6 +23,55 @@ fiber:
     # If you want to announce your fiber node public address to the network, you need to add the address here, please change the ip to your public ip accordingly.
     # - "/ip4/YOUR-FIBER-NODE-PUBLIC-IP/tcp/8228"
   chain: testnet
+
+  ## Just-in-time channels.
+  ## CKB amounts below are shannons (1 CKB = 100000000).
+  ## UDT amounts are that token's own units and are never added to shannons.
+  ## Uncomment one role and leave the other commented.
+  ##
+  ## Liquidity node, the node that funds channels.
+  ## Also uncomment store_sync_writes above and add this node's public address to announced_addrs.
+  ## jit_open_fee is the CKB open fee. It is required once jit_max_funding is set.
+  ## Explicit 0 charges nothing. UDT channels always charge 0 and do not use this fee.
+  ## jit_max_funding is the CKB payment plus the channel's reserved cell capacity, so a payment
+  ## equal to this number will not open.
+  # jit_service_enabled: true
+  # jit_open_fee: 1000
+  # jit_min_amount: 100000000
+  # jit_max_funding: 100000000000
+  ## Extra CKB locked beyond a CKB payment. 0 leaves no spare inbound. Capped by jit_max_funding.
+  ## Not applied to UDT, and not a token amount.
+  # jit_inbound_cushion: 0
+  ## How many JIT channels may be unconfirmed at once. 0 opens none. [default: 8]
+  # jit_max_inflight_opens: 8
+  ## UDT the liquidity node will fund. JSON script. Leave unset to fund CKB only.
+  ## Must match an entry in ckb.udt_whitelist below.
+  ## jit_udt_min_amount is the smallest UDT payment, in token units, that opens a UDT channel.
+  ## jit_udt_max_funding is the token amount, not shannons.
+  ## jit_udt_ckb_capacity is the most CKB, in shannons, locked as this node's reserved
+  ## capacity on the UDT funding cell. The open uses the protocol reserve and refuses
+  ## when that reserve is larger. There is no token cushion.
+  # jit_udt_type_script: '{"code_hash":"0x1142755a044bf2ee358cba9f2da187ce928c91cd4dc8692ded0337efa677d21a","hash_type":"type","args":"0x878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b"}'
+  # jit_udt_min_amount: 1000000
+  # jit_udt_max_funding: 1000000000
+  # jit_udt_ckb_capacity: 20000000000
+  ##
+  ## Receiver, the node that gets a channel from that liquidity node.
+  ## Do not set jit_open_fee here. The CKB fee comes from the liquidity node.
+  ## A UDT registration quotes open fee 0.
+  ## Replace PASTE_LIQUIDITY_NODE_PUBKEY with that node's hex public key before uncommenting.
+  ## The node will not start if that value is left as written.
+  ## jit_max_open_fee is the largest CKB open fee this node will quote. Match the liquidity
+  ## node's jit_open_fee. Unset accepts only 0.
+  ## jit_max_amount is the funded balance: shannons above the cell reserve for CKB,
+  ## or the UDT's own units when jit_udt_type_script is set.
+  ## Set jit_udt_type_script to register that UDT. Leave it unset to register CKB.
+  ## The JSON must match the liquidity node's script and an entry in ckb.udt_whitelist below.
+  ## A CKB registration does not add JIT terms to a UDT invoice, and a UDT registration does not add them to a CKB invoice.
+  # jit_lsp_pubkey: "PASTE_LIQUIDITY_NODE_PUBKEY"
+  # jit_max_open_fee: 1000
+  # jit_max_amount: 100000000000
+  # jit_udt_type_script: '{"code_hash":"0x1142755a044bf2ee358cba9f2da187ce928c91cd4dc8692ded0337efa677d21a","hash_type":"type","args":"0x878fcc6f1f08d48e87bb1c3b3d5083f23f8a39c5d5c764f253b55b998526439b"}'
 
   ## SOCKS5 proxy settings
   ## Uncomment to route all outbound P2P connections through a SOCKS5 proxy (e.g. Tor).

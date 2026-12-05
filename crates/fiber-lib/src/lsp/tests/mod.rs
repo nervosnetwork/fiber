@@ -24,12 +24,12 @@ use crate::fiber_types::{
 use crate::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
 
 use crate::fiber::delivery::{
-    DeliveryDecision, DeliveryDispatchError, PaymentOutcomeDecision, PaymentOutcomeRequest,
-    SettledPaymentOutcome, TrampolineForwardingRequest,
+    DeliveryDecision, DeliveryDispatchError, HostedDeliveryPort, PaymentOutcomeDecision,
+    PaymentOutcomeRequest, SettledPaymentOutcome, TrampolineForwardingRequest,
 };
 use crate::lsp::{
     is_permanent_hosted_payment_failure, select_tenant_channel, BiscuitTokenIssuer,
-    HostedTenantRecord, HostedTenantRuntime, LspConfig, LspInvoiceRegistry,
+    HostedTenantRecord, HostedTenantRuntime, LspConfig, LspDeliveryPort, LspInvoiceRegistry,
     LspPaymentDeliveryLimits, LspPaymentDeliveryManager, LspPaymentDeliveryStatus, LspService,
     LspServiceArgs, LspServiceMessage, TenantChannelRecord, TenantId, TenantRegistry,
     TenantRuntimeFactory, TenantSupervisor, DEFAULT_LSP_BUFFER_DURATION_MS,
@@ -832,6 +832,113 @@ fn hosted_invoice_registration_is_signed_and_persistent() {
         reopened.get(&tenant.tenant_pubkey, &payment_hash).unwrap(),
         Some(registration)
     );
+}
+
+struct HostedGateActor;
+
+struct HostedGateState {
+    hosted_hash: Hash256,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Actor for HostedGateActor {
+    type Msg = LspServiceMessage;
+    type State = HostedGateState;
+    type Arguments = HostedGateState;
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<Self::Msg>,
+        args: Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(args)
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        if let LspServiceMessage::AcceptTrampolineDelivery(request, reply) = message {
+            assert_eq!(request.payment_hash, state.hosted_hash);
+            state.calls.fetch_add(1, Ordering::SeqCst);
+            let _ = reply.send(Ok(DeliveryDecision::Buffered));
+        }
+        Ok(())
+    }
+}
+
+/// One public node admits a hosted invoice before any JIT open. A payment hash
+/// that is not in the hosted registry is left for ordinary routing, which is
+/// where a JIT channel can be opened.
+#[tokio::test]
+async fn hosted_invoice_is_admitted_before_jit_routing() {
+    let root = tempdir().expect("temporary directory");
+    let config = lsp_config(root.path().join("lsp"));
+    std::fs::create_dir_all(config.base_dir()).expect("create test LSP base directory");
+    let store = open_store(config.base_dir().join("fiber-store")).expect("open shared Fiber store");
+    let invoices = LspInvoiceRegistry::new(store.clone().namespaced(NodeNamespace::lsp_metadata()));
+    let tenant_key = Privkey::from(&[3; 32]);
+    let lsp_key = Privkey::from(&[9; 32]);
+    let tenant = HostedTenantRecord {
+        tenant_id: TenantId::new("u1").unwrap(),
+        root_signer_pubkey: None,
+        tenant_pubkey: tenant_key.pubkey(),
+        created_at: 42,
+        token_epoch: 0,
+    };
+    let hosted_hash = Hash256::from([7; 32]);
+    invoices
+        .register(
+            &tenant,
+            signed_invoice(&tenant_key, hosted_hash),
+            None,
+            lsp_key.pubkey(),
+            &lsp_key,
+        )
+        .expect("register hosted invoice");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let actor = Actor::spawn(
+        None,
+        HostedGateActor,
+        HostedGateState {
+            hosted_hash,
+            calls: calls.clone(),
+        },
+    )
+    .await
+    .expect("start hosted admission gate")
+    .0;
+    let port = LspDeliveryPort::new(actor.clone(), store);
+
+    let hosted = port
+        .accept_trampoline_delivery(hosted_forwarding_request(
+            &tenant,
+            hosted_hash,
+            crate::now_timestamp_as_millis_u64(),
+        ))
+        .await
+        .expect("hosted admission");
+    assert_eq!(hosted, DeliveryDecision::Buffered);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let jit_peer = Privkey::from(&[4; 32]).pubkey();
+    let mut jit_request = hosted_forwarding_request(
+        &tenant,
+        Hash256::from([8; 32]),
+        crate::now_timestamp_as_millis_u64(),
+    );
+    jit_request.next_node_id = jit_peer;
+    let jit = port
+        .accept_trampoline_delivery(jit_request)
+        .await
+        .expect("unregistered payment");
+    assert_eq!(jit, DeliveryDecision::NotHosted);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    actor.stop(None);
 }
 
 #[test]

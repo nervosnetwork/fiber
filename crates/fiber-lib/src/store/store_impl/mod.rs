@@ -40,8 +40,9 @@ use fiber_types::ChannelFeatures;
 use fiber_types::{
     Attempt, AttemptStatus, BroadcastMessage, BroadcastMessageID, ChannelData,
     ChannelImmutableData, ChannelMutableData, ChannelOpenRecord, ChannelState, Cursor, Direction,
-    Hash256, PaymentCustomRecords, PaymentSession, PaymentStatus, PersistentNetworkActorState,
-    Pubkey, SettlementData, ShutdownSettlementRecord, TLCId, TimedResult, CURSOR_SIZE,
+    Hash256, PaymentCustomRecords, PaymentSession, PaymentStatus, PersistedJit,
+    PersistentNetworkActorState, Pubkey, SettlementData, ShutdownSettlementRecord, TLCId,
+    TimedResult, CURSOR_SIZE,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use fiber_types::{CchOrder, CchReceiveBtcOrderCreation, CchSendBtcOrderCreation};
@@ -834,6 +835,9 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
             continue;
         }
         match key[0] {
+            JIT_TRACKING_PREFIX => {
+                check_deserialization::<PersistedJit>(&value, "JIT_TRACKING_PREFIX", &mut errors);
+            }
             PUBLIC_KEY_NETWORK_ACTOR_STATE_PREFIX => {
                 check_deserialization::<PersistentNetworkActorState>(
                     &value,
@@ -1016,6 +1020,7 @@ pub enum KeyValue {
     #[cfg(not(target_arch = "wasm32"))]
     CchSendBtcOrderCreation(Hash256, CchSendBtcOrderCreation),
     ChannelOpenRecord(Hash256, ChannelOpenRecord),
+    JitTracking(PersistedJit),
 }
 
 /// Recorded store changes.
@@ -1188,6 +1193,7 @@ impl StoreKeyValue for KeyValue {
             KeyValue::ChannelOpenRecord(channel_id, _) => {
                 [&[CHANNEL_OPEN_RECORD_PREFIX], channel_id.as_ref()].concat()
             }
+            KeyValue::JitTracking(_) => vec![JIT_TRACKING_PREFIX],
         }
     }
 
@@ -1243,6 +1249,7 @@ impl StoreKeyValue for KeyValue {
                 serialize_to_vec(creation, "CchSendBtcOrderCreation")
             }
             KeyValue::ChannelOpenRecord(_, record) => serialize_to_vec(record, "ChannelOpenRecord"),
+            KeyValue::JitTracking(tracking) => serialize_to_vec(tracking, "JitTracking"),
         }
     }
 }
@@ -2190,6 +2197,18 @@ impl PreimageStore for Store {
 }
 
 impl NetworkGraphStateStore for Store {
+    fn get_jit_tracking(&self) -> Option<PersistedJit> {
+        self.get(vec![JIT_TRACKING_PREFIX])
+            .map(|value| deserialize_from(value.as_ref(), "JitTracking"))
+    }
+
+    fn insert_jit_tracking(&self, tracking: PersistedJit) {
+        let mut batch = self.batch();
+        let kv = KeyValue::JitTracking(tracking);
+        batch.put(kv.key(), kv.value());
+        batch.commit();
+    }
+
     fn get_payment_session(
         &self,
         session_key: impl Into<PaymentSessionKey>,

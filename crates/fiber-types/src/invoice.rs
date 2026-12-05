@@ -11,8 +11,8 @@ use ckb_types::packed::Script as PackedScript;
 use ckb_types::prelude::{Pack, Unpack};
 use gen_invoice::{
     Description, ExpiryTime, FallbackAddr, Feature, FinalHtlcMinimumExpiryDelta, FinalHtlcTimeout,
-    InvoiceAttr, InvoiceAttrUnion, InvoiceAttrsVec, PayeePublicKey, PaymentHash, PaymentSecret,
-    RawInvoiceDataBuilder, TrampolineRouteHint, UdtScript,
+    InvoiceAttr, InvoiceAttrUnion, InvoiceAttrsVec, JitOpenFee, PayeePublicKey, PaymentHash,
+    PaymentSecret, RawInvoiceDataBuilder, TrampolineRouteHint, UdtScript,
 };
 use molecule::prelude::Byte;
 use molecule::prelude::{Builder, Entity};
@@ -594,6 +594,9 @@ pub enum Attribute {
     PaymentSecret(Hash256),
     /// A public trampoline node that the payer should use to reach the payee.
     TrampolineRouteHint(PublicKey),
+    /// Fee the liquidity node charges to open a JIT channel. The payer also pays the route to that node.
+    #[serde(with = "U128Hex")]
+    JitOpenFee(u128),
 }
 
 /// The metadata of the invoice.
@@ -853,6 +856,22 @@ impl CkbInvoice {
             .next()
     }
 
+    /// Returns the JIT open fee if the invoice quotes one.
+    pub fn jit_open_fee(&self) -> Option<u128> {
+        self.data.attrs.iter().find_map(|attr| match attr {
+            Attribute::JitOpenFee(fee) => Some(*fee),
+            _ => None,
+        })
+    }
+
+    /// Returns the public trampoline node suggested by the payee.
+    pub fn trampoline_route_hint(&self) -> Option<&PublicKey> {
+        self.data.attrs.iter().find_map(|attr| match attr {
+            Attribute::TrampolineRouteHint(node_id) => Some(node_id),
+            _ => None,
+        })
+    }
+
     /// Returns whether the invoice allows MPP (multi-part payments).
     pub fn allow_mpp(&self) -> bool {
         self.data
@@ -867,14 +886,6 @@ impl CkbInvoice {
             .attrs
             .iter()
             .any(|attr| matches!(attr, Attribute::Feature(feature) if feature.supports_trampoline_routing()))
-    }
-
-    /// Returns the public trampoline node suggested by the payee.
-    pub fn trampoline_route_hint(&self) -> Option<&PublicKey> {
-        self.data.attrs.iter().find_map(|attr| match attr {
-            Attribute::TrampolineRouteHint(node_id) => Some(node_id),
-            _ => None,
-        })
     }
 
     /// Returns whether the invoice has expired based on the current time.
@@ -1110,6 +1121,9 @@ impl From<Attribute> for InvoiceAttr {
                     .node_id(node_id.serialize().pack())
                     .build(),
             ),
+            Attribute::JitOpenFee(fee) => {
+                InvoiceAttrUnion::JitOpenFee(JitOpenFee::new_builder().value(fee.pack()).build())
+            }
         };
         InvoiceAttr::new_builder().set(a).build()
     }
@@ -1171,6 +1185,7 @@ impl TryFrom<InvoiceAttr> for Attribute {
                         .map_err(|_| InvoiceError::InvalidTrampolineRouteHint)?,
                 )
             }
+            InvoiceAttrUnion::JitOpenFee(x) => Attribute::JitOpenFee(x.value().unpack()),
         };
         Ok(attr)
     }
