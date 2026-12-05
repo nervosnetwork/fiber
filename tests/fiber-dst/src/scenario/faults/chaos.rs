@@ -9,13 +9,13 @@ use fnn::fiber::types::{
     AddTlc, ChannelReadyV2, ClosingSignedV2, CommitmentSignedV2, FiberMessage,
     ReestablishChannelV2, RemoveTlc,
 };
-use fnn::fiber::Hash256;
+use fnn::fiber::{ChannelConnectivityState, ChannelState, Hash256};
 use fnn::fiber_types::schema::{
     CKB_INVOICE_STATUS_PREFIX, HOLD_TLC_PREFIX, PAYMENT_SESSION_PREFIX, PREIMAGE_PREFIX,
 };
 use fnn::fiber_types::{HashAlgorithm, RemoveTlcFulfill, RemoveTlcReason};
 use rand::rngs::StdRng;
-use rand::seq::IteratorRandom;
+use rand::seq::{IteratorRandom, SliceRandom};
 use rand::{Rng, SeedableRng};
 use serde_json::{json, Value};
 
@@ -24,7 +24,11 @@ use crate::host::{
     AdversarialDelayRule, FrameKindFilter, FrameLoss, FrameMatcher, InjectedWireAction, TcpFault,
     NAMES,
 };
+use crate::scenario::domain_rng;
+use crate::scenario::funding::mutable_key;
 use crate::tower::{TowerMode, TowerRpcFault};
+use fnn::invoice::{CkbInvoiceStatus, InvoiceStore, PreimageStore};
+use fnn::store::Store;
 
 use super::{Fault, Injection, MailboxTarget, ProtocolPoint};
 
@@ -50,6 +54,44 @@ struct Cut {
     fault: Injection,
 }
 
+const PAYMENT_CUT_LIMIT: usize = 4;
+const PAYMENT_POINTS: [ProtocolPoint; 8] = [
+    ProtocolPoint::ForwardFulfill,
+    ProtocolPoint::CommitmentAck,
+    ProtocolPoint::CommitmentSignedPersisted,
+    ProtocolPoint::RemoveConfirmedBeforeRelay,
+    ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify,
+    ProtocolPoint::AttemptPreimagePersistedBeforeSession,
+    ProtocolPoint::InboundCommittedBeforeApplyAdd,
+    ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck,
+];
+
+#[derive(Clone, Copy)]
+pub(in crate::scenario) enum BatchWrite {
+    Channel,
+    InvoiceStatus,
+    HoldTlc,
+    Preimage,
+    PaymentSession,
+}
+
+pub(in crate::scenario) fn metadata_batch_write(seed: u64) -> BatchWrite {
+    const METADATA: [BatchWrite; 4] = [
+        BatchWrite::InvoiceStatus,
+        BatchWrite::HoldTlc,
+        BatchWrite::Preimage,
+        BatchWrite::PaymentSession,
+    ];
+    METADATA[domain_rng(seed, b"metawave").random_range(0..METADATA.len())]
+}
+
+struct PaymentWave {
+    points: Vec<ProtocolPoint>,
+    cut_hits: usize,
+    channel_batch: Option<DiskFault>,
+    metadata_batch: Option<(BatchWrite, DiskFault)>,
+}
+
 pub(in crate::scenario) struct Chaos {
     rng: StdRng,
     next: Duration,
@@ -62,11 +104,11 @@ pub(in crate::scenario) struct Chaos {
     relays: BTreeSet<usize>,
     launched: usize,
     funding_cuts: usize,
-    want_payment_cut: Option<(ProtocolPoint, Duration)>,
+    gentle_funding: bool,
+    payment_wave: Option<PaymentWave>,
     long_delay_rng: Option<StdRng>,
     adversarial_rng: Option<StdRng>,
     storage_chaos_rng: Option<StdRng>,
-    batch_meta_rng: Option<StdRng>,
 }
 
 impl Chaos {
@@ -84,11 +126,11 @@ impl Chaos {
             relays: BTreeSet::new(),
             launched: 0,
             funding_cuts: 0,
-            want_payment_cut: None,
+            gentle_funding: false,
+            payment_wave: None,
             long_delay_rng: super::long_delay_rng(seed),
             adversarial_rng: None,
             storage_chaos_rng: None,
-            batch_meta_rng: None,
         }
     }
 
@@ -99,8 +141,46 @@ impl Chaos {
 
     pub(in crate::scenario) fn with_storage_chaos(mut self, seed: u64) -> Self {
         self.storage_chaos_rng = Some(StdRng::seed_from_u64(seed ^ 0x7374_6f72_6167_6563));
-        self.batch_meta_rng = Some(StdRng::seed_from_u64(seed ^ 0x6d65_7461_6261_7463));
         self
+    }
+
+    pub(in crate::scenario) fn with_swarm_funding(mut self, seed: u64) -> Self {
+        self.gentle_funding = !domain_rng(seed, b"fundprof").random_ratio(1, 4);
+        if self.gentle_funding {
+            self.next = Duration::from_millis(self.rng.random_range(140..=280));
+        }
+        self
+    }
+
+    pub(in crate::scenario) fn begin_payment_wave(
+        &mut self,
+        seed: u64,
+        now: Duration,
+        stop: Duration,
+    ) {
+        const BATCH_FAULTS: [DiskFault; 4] = [
+            DiskFault::WriteIo,
+            DiskFault::TornWrite,
+            DiskFault::DiskFull,
+            DiskFault::SyncIo,
+        ];
+        let mut points = PAYMENT_POINTS.to_vec();
+        points.shuffle(&mut domain_rng(seed, b"paym-cut"));
+        let mut channel_rng = domain_rng(seed, b"chnbatch");
+        let mut metadata_rng = domain_rng(seed, b"metafalt");
+        self.payment_wave = Some(PaymentWave {
+            points,
+            cut_hits: 0,
+            channel_batch: channel_rng
+                .random_ratio(1, 8)
+                .then(|| BATCH_FAULTS[channel_rng.random_range(0..BATCH_FAULTS.len())]),
+            metadata_batch: Some((
+                metadata_batch_write(seed),
+                BATCH_FAULTS[metadata_rng.random_range(0..BATCH_FAULTS.len())],
+            )),
+        });
+        self.next = now + Duration::from_millis(self.rng.random_range(55..=115));
+        self.stop_at(stop);
     }
 
     pub(in crate::scenario) fn protect_open(&mut self, a: usize, b: usize) {
@@ -129,7 +209,10 @@ impl Chaos {
     ) -> Result<()> {
         self.protected_open = None;
         self.opening_deadline = Some(harness.elapsed() + Duration::from_millis(250));
-        if self.cuts.is_empty() && (self.funding_cuts == 0 || self.rng.random_ratio(1, 4)) {
+        if !self.gentle_funding
+            && self.cuts.is_empty()
+            && (self.funding_cuts == 0 || self.rng.random_ratio(1, 4))
+        {
             let node = if self.rng.random() { a } else { b };
             let preceding_hits = if self.funding_cuts == 0 {
                 0
@@ -177,41 +260,36 @@ impl Chaos {
         }
     }
 
-    pub(in crate::scenario) fn arm_payment_cut(
+    fn arm_payment_cut(
         &mut self,
-        _harness: &mut Harness,
-        _coverage: &crate::oracle::CoverageTracker,
-        _channel: Hash256,
-        _node: usize,
-        relay: bool,
-        expires: Duration,
+        harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
+        now: Duration,
     ) -> Result<()> {
-        if self.cuts.is_empty() {
-            let point = if relay {
-                match self.rng.random_range(0..8) {
-                    0 => ProtocolPoint::ForwardFulfill,
-                    1 => ProtocolPoint::CommitmentAck,
-                    2 => ProtocolPoint::CommitmentSignedPersisted,
-                    3 => ProtocolPoint::RemoveConfirmedBeforeRelay,
-                    4 => ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify,
-                    5 => ProtocolPoint::AttemptPreimagePersistedBeforeSession,
-                    6 => ProtocolPoint::InboundCommittedBeforeApplyAdd,
-                    _ => ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck,
-                }
-            } else {
-                match self.rng.random_range(0..7) {
-                    0 => ProtocolPoint::CommitmentAck,
-                    1 => ProtocolPoint::CommitmentSignedPersisted,
-                    2 => ProtocolPoint::RemoveConfirmedBeforeRelay,
-                    3 => ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify,
-                    4 => ProtocolPoint::AttemptPreimagePersistedBeforeSession,
-                    5 => ProtocolPoint::InboundCommittedBeforeApplyAdd,
-                    _ => ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck,
-                }
-            };
-            // Defer binding `(node, channel)` until a real in-flight TLC is observed on an
-            // active channel, so payment cuts target real live traffic instead of idle branches.
-            self.want_payment_cut = Some((point, expires));
+        let Some(wave) = &self.payment_wave else {
+            return Ok(());
+        };
+        if !self.cuts.is_empty() || wave.cut_hits >= PAYMENT_CUT_LIMIT {
+            return Ok(());
+        }
+        let eligible = (0..harness.peers.len()).filter(|&node| self.node_can_fault(harness, node));
+        // Bind each point to a channel whose persisted TLCs can reach that boundary.
+        if let Some((node, (channel, point))) = find_live_channel(harness, eligible, |_, state| {
+            wave.points
+                .iter()
+                .copied()
+                .find(|&point| payment_cut_pending(state, point))
+                .map(|point| (state.id, point))
+        }) {
+            self.arm_cut(
+                harness,
+                coverage,
+                node,
+                channel,
+                point,
+                0,
+                now + Duration::from_secs(2),
+            )?;
         }
         Ok(())
     }
@@ -301,29 +379,47 @@ impl Chaos {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::scenario) fn arm_sqlite_batch(
+    fn arm_payment_batches(
         &mut self,
         harness: &mut Harness,
         coverage: &crate::oracle::CoverageTracker,
-        node: usize,
-        fault: DiskFault,
-        batch: BatchTarget,
-        label: &'static str,
-        expires: Duration,
+        now: Duration,
     ) -> Result<()> {
-        coverage.arm(format!("chaos:{label}"));
-        self.active.push(Active {
-            target: Target::Node(node),
-            ends: expires,
-            fault: Fault::Sqlite {
+        let Some(wave) = &self.payment_wave else {
+            return Ok(());
+        };
+        let channel = wave.channel_batch.map(|fault| (BatchWrite::Channel, fault));
+        for (kind, fault) in [wave.metadata_batch, channel].into_iter().flatten() {
+            let eligible =
+                (0..harness.peers.len()).filter(|&node| self.node_can_fault(harness, node));
+            let Some((node, (label, batch))) =
+                find_live_channel(harness, eligible, |store, state| {
+                    batch_target(kind, store, state)
+                })
+            else {
+                continue;
+            };
+            harness.note(format_args!("chaos arm {label} {} {fault:?}", NAMES[node]));
+            let injection = Fault::Sqlite {
                 node,
                 fault,
                 batch: Some(batch),
             }
-            .inject(harness)?,
-            label,
-        });
+            .inject(harness)?;
+            coverage.arm(format!("chaos:{label}"));
+            self.active.push(Active {
+                target: Target::Node(node),
+                ends: now + Duration::from_millis(260),
+                fault: injection,
+                label,
+            });
+            let wave = self.payment_wave.as_mut().expect("active payment wave");
+            if matches!(kind, BatchWrite::Channel) {
+                wave.channel_batch = None;
+            } else {
+                wave.metadata_batch = None;
+            }
+        }
         Ok(())
     }
 
@@ -390,35 +486,6 @@ impl Chaos {
         }
 
         let healing = self.stop.is_some_and(|stop| now >= stop);
-        if !healing && self.cuts.is_empty() {
-            if let Some((point, expires)) = self.want_payment_cut {
-                if expires <= now {
-                    self.want_payment_cut = None;
-                } else {
-                    let target = match point {
-                        ProtocolPoint::ForwardFulfill => find_inflight_relay_hop(harness),
-                        ProtocolPoint::CommitmentAck
-                        | ProtocolPoint::CommitmentSignedPersisted
-                        | ProtocolPoint::RemoveConfirmedBeforeRelay => {
-                            find_inflight_tlc_channel(harness)
-                        }
-                        ProtocolPoint::InboundCommittedBeforeApplyAdd => {
-                            find_inflight_unapplied_inbound_add_channel(harness)
-                        }
-                        ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify
-                        | ProtocolPoint::AttemptPreimagePersistedBeforeSession
-                        | ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck => {
-                            find_inflight_payer_hop(harness)
-                        }
-                        _ => None,
-                    };
-                    if let Some((node, channel)) = target {
-                        self.want_payment_cut = None;
-                        self.arm_cut(harness, coverage, node, channel, point, 0, expires)?;
-                    }
-                }
-            }
-        }
         let mut cut_idx = 0;
         while cut_idx < self.cuts.len() {
             let hit = self.cuts[cut_idx].fault.hit(harness);
@@ -450,27 +517,19 @@ impl Chaos {
                     .is_none_or(|state| state.reestablishing),
                 _ => false,
             };
-            let abandoned_relay_hop = !hit
-                && !healing
-                && matches!(self.cuts[cut_idx].point, ProtocolPoint::ForwardFulfill)
-                && !pending_on_cut;
-            let abandoned_payer_hop = !hit
-                && !healing
-                && matches!(
-                    self.cuts[cut_idx].point,
-                    ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify
-                        | ProtocolPoint::AttemptPreimagePersistedBeforeSession
-                        | ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck
-                )
-                && !pending_on_cut;
+            let is_payment_cut = PAYMENT_POINTS
+                .iter()
+                .any(|&point| point as u8 == self.cuts[cut_idx].point as u8);
             if hit
-                || abandoned_relay_hop
-                || abandoned_payer_hop
-                || (healing && !pending_on_cut)
+                || ((healing || is_payment_cut) && !pending_on_cut)
                 || self.cuts[cut_idx].expires <= now
             {
                 let cut = self.cuts.remove(cut_idx);
                 if hit && harness.node_available(cut.node) {
+                    if let Some(wave) = self.payment_wave.as_mut().filter(|_| is_payment_cut) {
+                        wave.cut_hits += 1;
+                        wave.points.retain(|point| *point as u8 != cut.point as u8);
+                    }
                     coverage.record_fired(format!("pause:{:?}", cut.point), 1);
                     harness.note(format_args!(
                         "chaos hit {:?} node={} channel={}",
@@ -488,16 +547,15 @@ impl Chaos {
                             coverage.disarm(format!("pause:{:?}", cut.point));
                         }
                     }
-                    if (abandoned_relay_hop || abandoned_payer_hop) && cut.expires > now {
-                        // The watched forwarded TLC failed/cancelled instead of fulfilling; watch the
-                        // next active relay hop in the wave rather than sitting idle on a finished hop.
-                        self.want_payment_cut = Some((cut.point, cut.expires));
-                    }
                 }
                 cut.fault.heal(harness);
             } else {
                 cut_idx += 1;
             }
+        }
+        if !healing && self.payment_wave.is_some() {
+            self.arm_payment_cut(harness, coverage, now)?;
+            self.arm_payment_batches(harness, coverage, now)?;
         }
         if healing
             || now < self.next
@@ -507,7 +565,25 @@ impl Chaos {
         {
             return Ok(());
         }
-        self.next = now + Duration::from_millis(self.rng.random_range(35..=85));
+        let interval = if self.payment_wave.is_some() {
+            55..=115
+        } else if self.gentle_funding {
+            140..=280
+        } else {
+            35..=85
+        };
+        self.next = now + Duration::from_millis(self.rng.random_range(interval));
+
+        if self.payment_wave.is_some()
+            && self
+                .storage_chaos_rng
+                .as_mut()
+                .is_some_and(|rng| rng.random_ratio(1, 2))
+            && self.launch_tower_fault(harness, coverage, now)?
+        {
+            self.launched += 1;
+            return Ok(());
+        }
 
         if self.launched > 1
             && self
@@ -531,9 +607,16 @@ impl Chaos {
             return Ok(());
         }
 
-        // Start with a crash so even a short startup exercises recovery. Later
-        // choices use the same seeded stream through funding and payment waves.
-        let action = if self.launched == 0 {
+        let action = if self.payment_wave.is_some() {
+            match self.rng.random_range(0..10) {
+                0 => 0,
+                1 => 1,
+                2..=3 => 2,
+                4..=6 => 3,
+                _ => 4,
+            }
+        } else if self.launched == 0 {
+            // Even a short startup exercises recovery.
             0
         } else {
             self.rng.random_range(0..=4)
@@ -542,17 +625,7 @@ impl Chaos {
             let relay = action == 1 && !self.relays.is_empty();
             let candidates = (0..harness.peers.len())
                 .filter(|&node| {
-                    harness.node_available(node)
-                        && self.protected_node != Some(node)
-                        && !self.cuts.iter().any(|cut| cut.node == node)
-                        && !self
-                            .active
-                            .iter()
-                            .any(|active| active.target == Target::Node(node))
-                        && !self
-                            .protected_open
-                            .is_some_and(|(a, b)| node == a || node == b)
-                        && (!relay || self.relays.contains(&node))
+                    self.node_can_fault(harness, node) && (!relay || self.relays.contains(&node))
                 })
                 .collect::<Vec<_>>();
             if let Some(node) = candidates.into_iter().choose(&mut self.rng) {
@@ -565,16 +638,7 @@ impl Chaos {
         if action == 4 {
             let busy_nodes: Vec<usize> = (0..harness.peers.len())
                 .filter(|&node| {
-                    harness.node_available(node)
-                        && self.protected_node != Some(node)
-                        && !self
-                            .active
-                            .iter()
-                            .any(|active| active.target == Target::Node(node))
-                        && !self
-                            .protected_open
-                            .is_some_and(|(a, b)| node == a || node == b)
-                        && node_has_active_traffic(harness, node)
+                    self.node_can_fault(harness, node) && node_has_active_traffic(harness, node)
                 })
                 .collect();
             if let Some(node) = busy_nodes.into_iter().choose(&mut self.rng) {
@@ -719,103 +783,136 @@ impl Chaos {
         Ok(())
     }
 
-    fn launch_storage_fault(
+    fn node_can_fault(&self, harness: &Harness, node: usize) -> bool {
+        harness.node_available(node)
+            && self.protected_node != Some(node)
+            && !self.cuts.iter().any(|cut| cut.node == node)
+            && !self
+                .active
+                .iter()
+                .any(|active| active.target == Target::Node(node))
+            && !self
+                .protected_open
+                .is_some_and(|(a, b)| node == a || node == b)
+    }
+
+    fn launch_tower_fault(
         &mut self,
         harness: &mut Harness,
         coverage: &crate::oracle::CoverageTracker,
         now: Duration,
     ) -> Result<bool> {
-        let candidates: Vec<usize> = (0..harness.peers.len())
-            .filter(|&node| {
-                harness.node_available(node)
-                    && self.protected_node != Some(node)
-                    && !self.cuts.iter().any(|cut| cut.node == node)
-                    && !self
-                        .active
-                        .iter()
-                        .any(|active| active.target == Target::Node(node))
-                    && !self
-                        .protected_open
-                        .is_some_and(|(a, b)| node == a || node == b)
-                    && node_has_active_traffic(harness, node)
+        if harness.watchtower_disks.is_empty()
+            || self
+                .active
+                .iter()
+                .any(|active| matches!(active.label, "tower-rpc" | "watchtower-sqlite"))
+        {
+            return Ok(false);
+        }
+        let Some(towers) = &harness.watchtowers else {
+            return Ok(false);
+        };
+        let candidates: Vec<_> = towers
+            .iter()
+            .enumerate()
+            .filter_map(|(node, tower)| {
+                (tower.mode == TowerMode::External
+                    && self.node_can_fault(harness, node)
+                    && *tower.enabled.borrow()
+                    && tower.actor.borrow().is_some()
+                    && node_has_inflight_tlc(harness, node))
+                .then_some(node)
             })
             .collect();
-        let Some(rng) = self.storage_chaos_rng.as_mut() else {
+        let Some(rng) = &mut self.storage_chaos_rng else {
             return Ok(false);
         };
         let Some(node) = candidates.into_iter().choose(rng) else {
             return Ok(false);
         };
-        let has_ext_tower = harness
-            .watchtowers
-            .as_ref()
-            .and_then(|towers| towers.get(node))
-            .is_some_and(|tower| tower.mode == TowerMode::External && *tower.enabled.borrow());
-        if has_ext_tower && node_has_inflight_tlc(harness, node) && rng.random_ratio(1, 3) {
-            if rng.random_bool(0.5) && node < harness.watchtower_disks.len() {
-                let length = rng.random_range(120..=260);
-                harness.note(format_args!(
-                    "chaos watchtower-sqlite {} Busy duration={length}ms",
-                    NAMES[node]
-                ));
-                coverage.arm("chaos:watchtower-sqlite");
-                let injection = Fault::WatchtowerSqlite {
-                    node,
-                    fault: DiskFault::Busy,
-                }
-                .inject(harness)?;
-                self.active.push(Active {
-                    target: Target::Node(node),
-                    ends: now + Duration::from_millis(length),
-                    fault: injection,
-                    label: "watchtower-sqlite",
-                });
-                return Ok(true);
-            }
-            let tower_fault = match rng.random_range(0..5) {
-                0 => TowerRpcFault::DelayRequest {
-                    method: None,
-                    duration: Duration::from_millis(rng.random_range(15..=45)),
-                    once: true,
-                },
-                1 => TowerRpcFault::DuplicateRequest {
-                    method: None,
-                    copies: 2,
-                    once: true,
-                },
-                2 => TowerRpcFault::ConcurrentDuplicateRequest {
-                    method: None,
-                    copies: 2,
-                    once: true,
-                },
-                3 => TowerRpcFault::DropResponseAfterCommit {
-                    method: None,
-                    once: true,
-                },
-                _ => TowerRpcFault::PartialFrameEof {
-                    method: None,
-                    once: true,
-                },
-            };
-            let length = rng.random_range(140..=280);
+        if rng.random_bool(0.5) && node < harness.watchtower_disks.len() {
+            let length = rng.random_range(120..=260);
             harness.note(format_args!(
-                "chaos tower-rpc {} {tower_fault:?} duration={length}ms",
+                "chaos watchtower-sqlite {} Busy duration={length}ms",
                 NAMES[node]
             ));
-            coverage.arm("chaos:tower-rpc");
-            let injection = Fault::TowerRpc {
+            coverage.arm("chaos:watchtower-sqlite");
+            let injection = Fault::WatchtowerSqlite {
                 node,
-                fault: tower_fault,
+                fault: DiskFault::Busy,
             }
             .inject(harness)?;
             self.active.push(Active {
                 target: Target::Node(node),
                 ends: now + Duration::from_millis(length),
                 fault: injection,
-                label: "tower-rpc",
+                label: "watchtower-sqlite",
             });
             return Ok(true);
         }
+        let tower_fault = match rng.random_range(0..5) {
+            0 => TowerRpcFault::DelayRequest {
+                method: None,
+                duration: Duration::from_millis(rng.random_range(15..=45)),
+                once: true,
+            },
+            1 => TowerRpcFault::DuplicateRequest {
+                method: None,
+                copies: 2,
+                once: true,
+            },
+            2 => TowerRpcFault::ConcurrentDuplicateRequest {
+                method: None,
+                copies: 2,
+                once: true,
+            },
+            3 => TowerRpcFault::DropResponseAfterCommit {
+                method: None,
+                once: true,
+            },
+            _ => TowerRpcFault::PartialFrameEof {
+                method: None,
+                once: true,
+            },
+        };
+        let length = rng.random_range(140..=280);
+        harness.note(format_args!(
+            "chaos tower-rpc {} {tower_fault:?} duration={length}ms",
+            NAMES[node]
+        ));
+        coverage.arm("chaos:tower-rpc");
+        let injection = Fault::TowerRpc {
+            node,
+            fault: tower_fault,
+        }
+        .inject(harness)?;
+        self.active.push(Active {
+            target: Target::Node(node),
+            ends: now + Duration::from_millis(length),
+            fault: injection,
+            label: "tower-rpc",
+        });
+        Ok(true)
+    }
+
+    fn launch_storage_fault(
+        &mut self,
+        harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
+        now: Duration,
+    ) -> Result<bool> {
+        let candidates: Vec<_> = (0..harness.peers.len())
+            .filter(|&node| {
+                self.node_can_fault(harness, node) && node_has_active_traffic(harness, node)
+            })
+            .collect();
+        let Some(rng) = &mut self.storage_chaos_rng else {
+            return Ok(false);
+        };
+        let Some(node) = candidates.into_iter().choose(rng) else {
+            return Ok(false);
+        };
         const FAULTS: [DiskFault; 6] = [
             DiskFault::WriteIo,
             DiskFault::TornWrite,
@@ -826,68 +923,6 @@ impl Chaos {
         ];
         let disk_fault = FAULTS[rng.random_range(0..FAULTS.len())];
         let length = rng.random_range(120..=260);
-        if let Some(meta_rng) = self.batch_meta_rng.as_mut() {
-            if meta_rng.random_ratio(1, 2) {
-                const TORN_FAULTS: [DiskFault; 4] = [
-                    DiskFault::WriteIo,
-                    DiskFault::TornWrite,
-                    DiskFault::DiskFull,
-                    DiskFault::SyncIo,
-                ];
-                let batch_fault = TORN_FAULTS[meta_rng.random_range(0..TORN_FAULTS.len())];
-                let (label, target) = match meta_rng.random_range(0..4) {
-                    0 => (
-                        "sqlite-batch-invoice-status",
-                        BatchTarget {
-                            put_prefix: Some(vec![CKB_INVOICE_STATUS_PREFIX]),
-                            delete_prefix: None,
-                        },
-                    ),
-                    1 => {
-                        let target = if meta_rng.random_bool(0.5) {
-                            BatchTarget {
-                                put_prefix: Some(vec![HOLD_TLC_PREFIX]),
-                                delete_prefix: None,
-                            }
-                        } else {
-                            BatchTarget {
-                                put_prefix: None,
-                                delete_prefix: Some(vec![HOLD_TLC_PREFIX]),
-                            }
-                        };
-                        ("sqlite-batch-hold-tlc", target)
-                    }
-                    2 => (
-                        "sqlite-batch-preimage",
-                        BatchTarget {
-                            put_prefix: Some(vec![PREIMAGE_PREFIX]),
-                            delete_prefix: None,
-                        },
-                    ),
-                    _ => (
-                        "sqlite-batch-payment-session",
-                        BatchTarget {
-                            put_prefix: Some(vec![PAYMENT_SESSION_PREFIX]),
-                            delete_prefix: None,
-                        },
-                    ),
-                };
-                harness.note(format_args!(
-                    "chaos {label} {} {batch_fault:?} duration={length}ms",
-                    NAMES[node]
-                ));
-                self.arm_sqlite_batch(
-                    harness,
-                    coverage,
-                    node,
-                    batch_fault,
-                    target,
-                    label,
-                    now + Duration::from_millis(length),
-                )?;
-                return Ok(true);
-            }
-        }
         harness.note(format_args!(
             "chaos sqlite {} {disk_fault:?} duration={length}ms",
             NAMES[node]
@@ -1081,98 +1116,114 @@ impl Chaos {
     }
 }
 
-fn find_inflight_relay_hop(harness: &Harness) -> Option<(usize, Hash256)> {
-    for node in 0..harness.peers.len() {
-        if !harness.node_available(node) {
-            continue;
-        }
+fn find_live_channel<T>(
+    harness: &Harness,
+    nodes: impl Iterator<Item = usize>,
+    mut find: impl FnMut(&Store, &ChannelActorState) -> Option<T>,
+) -> Option<(usize, T)> {
+    for node in nodes {
         let Ok(store) = harness.store(node) else {
             continue;
         };
-        let mut states = store.get_all_channel_states();
-        states.sort_by_key(|state| state.id);
-        for state in states {
-            let has_active_forwarded = state
-                .tlc_state
-                .offered_tlcs
-                .tlcs
-                .iter()
-                .any(|tlc| tlc.forwarding_tlc.is_some() && tlc.removed_reason.is_none());
-            if has_active_forwarded {
-                return Some((node, state.id));
+        let mut channels = store.get_channel_states(None);
+        channels.sort_unstable_by_key(|(_, channel, _)| *channel);
+        for (_, channel, state) in channels {
+            if state != ChannelState::ChannelReady {
+                continue;
+            }
+            if let Some(state) = harness.channel(node, &channel) {
+                if state.connectivity_state == ChannelConnectivityState::Online {
+                    if let Some(target) = find(&store, &state) {
+                        return Some((node, target));
+                    }
+                }
             }
         }
     }
     None
 }
 
-fn find_inflight_tlc_channel(harness: &Harness) -> Option<(usize, Hash256)> {
-    for node in 0..harness.peers.len() {
-        if !harness.node_available(node) {
-            continue;
+fn payment_cut_pending(state: &ChannelActorState, point: ProtocolPoint) -> bool {
+    match point {
+        ProtocolPoint::ForwardFulfill => state
+            .tlc_state
+            .offered_tlcs
+            .tlcs
+            .iter()
+            .any(|tlc| tlc.forwarding_tlc.is_some() && tlc.removed_reason.is_none()),
+        ProtocolPoint::CommitmentAck
+        | ProtocolPoint::CommitmentSignedPersisted
+        | ProtocolPoint::RemoveConfirmedBeforeRelay => state.any_tlc_pending(),
+        ProtocolPoint::InboundCommittedBeforeApplyAdd => {
+            state.tlc_state.received_tlcs.tlcs.iter().any(|tlc| {
+                tlc.removed_reason.is_none()
+                    && !tlc.applied_flags.contains(fnn::fiber::AppliedFlags::ADD)
+            })
         }
-        let Ok(store) = harness.store(node) else {
-            continue;
-        };
-        let mut states = store.get_all_channel_states();
-        states.sort_by_key(|state| state.id);
-        for state in states {
-            if matches!(state.state, fnn::fiber::ChannelState::ChannelReady)
-                && state.any_tlc_pending()
-            {
-                return Some((node, state.id));
-            }
-        }
-    }
-    None
-}
-
-fn find_inflight_unapplied_inbound_add_channel(harness: &Harness) -> Option<(usize, Hash256)> {
-    for node in 0..harness.peers.len() {
-        if !harness.node_available(node) {
-            continue;
-        }
-        let Ok(store) = harness.store(node) else {
-            continue;
-        };
-        let mut states = store.get_all_channel_states();
-        states.sort_by_key(|state| state.id);
-        for state in states {
-            if matches!(state.state, fnn::fiber::ChannelState::ChannelReady)
-                && state.tlc_state.received_tlcs.tlcs.iter().any(|tlc| {
-                    tlc.removed_reason.is_none()
-                        && !tlc.applied_flags.contains(fnn::fiber::AppliedFlags::ADD)
-                })
-            {
-                return Some((node, state.id));
-            }
-        }
-    }
-    None
-}
-
-fn find_inflight_payer_hop(harness: &Harness) -> Option<(usize, Hash256)> {
-    for node in 0..harness.peers.len() {
-        if !harness.node_available(node) {
-            continue;
-        }
-        let Ok(store) = harness.store(node) else {
-            continue;
-        };
-        let mut states = store.get_all_channel_states();
-        states.sort_by_key(|state| state.id);
-        for state in states {
-            let has_active_payer = state.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
+        ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify
+        | ProtocolPoint::AttemptPreimagePersistedBeforeSession
+        | ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck => {
+            state.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
                 tlc.attempt_id.is_some()
                     && tlc.forwarding_tlc.is_none()
                     && tlc.removed_reason.is_none()
-            });
-            if has_active_payer {
-                return Some((node, state.id));
+            })
+        }
+        _ => false,
+    }
+}
+
+fn batch_target(
+    kind: BatchWrite,
+    store: &Store,
+    state: &ChannelActorState,
+) -> Option<(&'static str, BatchTarget)> {
+    let (label, put_prefix, delete_prefix) = match kind {
+        BatchWrite::Channel if state.any_tlc_pending() || state.tlc_state.waiting_ack => {
+            ("sqlite-batch", Some(mutable_key(state.id)), None)
+        }
+        BatchWrite::InvoiceStatus | BatchWrite::HoldTlc => {
+            let hash = state.tlc_state.received_tlcs.tlcs.iter().find_map(|tlc| {
+                (tlc.removed_reason.is_none()
+                    && matches!(
+                        store.get_invoice_status(&tlc.payment_hash),
+                        Some(CkbInvoiceStatus::Open | CkbInvoiceStatus::Received)
+                    ))
+                .then_some(tlc.payment_hash)
+            })?;
+            match kind {
+                BatchWrite::InvoiceStatus => (
+                    "sqlite-batch-invoice-status",
+                    Some(vec![CKB_INVOICE_STATUS_PREFIX]),
+                    None,
+                ),
+                BatchWrite::HoldTlc if store.get_payment_hold_tlcs(hash).is_empty() => {
+                    ("sqlite-batch-hold-tlc", Some(vec![HOLD_TLC_PREFIX]), None)
+                }
+                _ => ("sqlite-batch-hold-tlc", None, Some(vec![HOLD_TLC_PREFIX])),
             }
         }
-    }
-    None
+        BatchWrite::Preimage
+            if state.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
+                tlc.removed_reason.is_none() && store.get_preimage(&tlc.payment_hash).is_none()
+            }) =>
+        {
+            ("sqlite-batch-preimage", Some(vec![PREIMAGE_PREFIX]), None)
+        }
+        BatchWrite::PaymentSession if has_payer_attempt_work(state) => (
+            "sqlite-batch-payment-session",
+            Some(vec![PAYMENT_SESSION_PREFIX]),
+            None,
+        ),
+        _ => return None,
+    };
+    Some((
+        label,
+        BatchTarget {
+            put_prefix,
+            delete_prefix,
+        },
+    ))
 }
 
 fn has_payer_attempt_work(state: &ChannelActorState) -> bool {

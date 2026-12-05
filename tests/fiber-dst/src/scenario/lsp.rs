@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{anyhow, ensure, Context, Result};
 use fiber_json_types::{
     ChannelSigningTransition, CkbInvoiceStatus as JsonInvoiceStatus, GetInvoiceResult,
     GetPaymentCommandResult, InvoiceResult, PaymentStatus as JsonPaymentStatus,
@@ -21,19 +21,19 @@ use fnn::lsp::{
 use fnn::simulation;
 use fnn::store::NodeNamespace;
 use rand::seq::SliceRandom;
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{rngs::StdRng, Rng, SeedableRng};
 use tokio::sync::oneshot;
 
 use crate::chain_fault::{ChainEndpoint, ChainFault};
-use crate::host::{NAMES, send};
+use crate::host::{send, NAMES};
 use crate::lsp::{
     ClientSignerAttack, LspRpcFault, LspTamperKind, RefusalTarget, RpcFloodKind, RpcFloodSpec,
-    SdkSignerFault, WALLET_HOSTS, WalletCommand,
+    SdkSignerFault, WalletCommand, WALLET_HOSTS,
 };
 use crate::sqlite_vfs::DiskFault;
 
 use super::funding::OpeningFault;
-use super::{Driver, FUNDING_AMOUNT, receive};
+use super::{domain_rng, receive, Driver, FUNDING_AMOUNT};
 
 const FIXTURE_LSP_NODE: usize = 1;
 const PUBLIC_PAYER_A: usize = 0;
@@ -2163,7 +2163,7 @@ impl Driver {
         let mut sdk_faults_injected = 0usize;
         let dups_before: u64 = (0..2).map(|w| self.wallet_rpc(w).duplicates_sent()).sum();
         let drops_before: u64 = (0..2).map(|w| self.wallet_rpc(w).responses_dropped()).sum();
-        let forced_oversized_wallet = (seed as usize) % 2;
+        let forced_oversized_wallet = domain_rng(seed, b"lspovers").random_range(0..2);
         let mut forced_oversized_pending = chaos;
 
         for seq in 0..payments {
@@ -4068,7 +4068,7 @@ impl Driver {
         // On half the seeds, pause signing across WATCHTOWER_HOLD_TTL_MS (30 min) so the tenant
         // watchtower creates an ExternalFundingRequired request, expires it past TTL, and enters
         // WatchtowerSigningStatus::Backoff before SDK-0 observes Backoff and recovers!
-        let exercise_backoff = seed.is_multiple_of(4);
+        let exercise_backoff = domain_rng(seed, b"wtbackof").random_ratio(1, 2);
         let mut wt_adv_rng = StdRng::seed_from_u64(seed ^ 0x7774_6164_7674_616d);
         let wt_tamper = match wt_adv_rng.random_range(0..4) {
             0 => LspTamperKind::WatchtowerFeeDrain {
@@ -4137,31 +4137,46 @@ impl Driver {
                 copies: 2,
                 once: true,
             }));
-        // Inject a transient Watchtower send_transaction Timeout fault so watchtower exercises
-        // handle_external_settlement_send_error_on_chain before succeeding on retry!
-        self.runtime.chain_access[lsp_node].set_for(
-            ChainEndpoint::Watchtower,
-            "send_transaction",
-            ChainFault::Timeout(Duration::from_millis(20)),
-        );
         let tenant_ctx = self
             .lsp_call(|reply| LspServiceMessage::GetTenantRpcContext(tenant_id.clone(), reply))?;
-        let mut cleared_wt_fault = false;
+        let access = self.tower(lsp_node)?.access.clone();
+        let first_hit = self.runtime.tower_hits[lsp_node].len();
+        let timeout = ChainFault::Timeout(Duration::from_millis(20));
+        access.set_for(ChainEndpoint::Watchtower, "send_transaction", timeout);
+        self.coverage.arm("lsp_watchtower_send_timeout");
+        let timeout_result = self.until(
+            "hosted watchtower submission times out without spending",
+            |s| {
+                ensure!(
+                    s.runtime.chain.commitment_spend(commitment).is_none(),
+                    "hosted commitment {commitment} spent before the watchtower timeout"
+                );
+                if s.runtime.tower_hits[lsp_node][first_hit..]
+                    .iter()
+                    .any(|hit| {
+                        hit.endpoint == ChainEndpoint::Watchtower
+                            && hit.request == "send_transaction"
+                            && hit.fault == timeout
+                    })
+                {
+                    return Ok(Some(()));
+                }
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([lsp_node])?;
+                    tenant_ctx.check_channels_shutdown();
+                }
+                Ok(None)
+            },
+        );
+        access.set(ChainFault::Healthy);
+        timeout_result?;
+        self.coverage.record_fired("lsp_watchtower_send_timeout", 1);
+        self.runtime
+            .note("lsp-random cleared Watchtower send_transaction Timeout after hit");
+
         self.until(
             "random SDK-0 self-funds and settles multi-TLC hosted commitment on-chain via watchtower",
             |s| {
-                if !cleared_wt_fault {
-                    let hits = s.runtime.chain_access[lsp_node].take_hits();
-                    if hits.iter().any(|h| {
-                        h.endpoint == ChainEndpoint::Watchtower && h.request == "send_transaction"
-                    }) {
-                        s.runtime.chain_access[lsp_node].set(ChainFault::Healthy);
-                        cleared_wt_fault = true;
-                        s.runtime.note(
-                            "lsp-random cleared Watchtower send_transaction Timeout after hit",
-                        );
-                    }
-                }
                 if s.runtime.elapsed().as_millis().is_multiple_of(50) {
                     s.scan_onchain([lsp_node])?;
                     tenant_ctx.check_channels_shutdown();
@@ -4189,7 +4204,6 @@ impl Driver {
             .saturating_sub(wt_rejections_before);
         self.coverage
             .add("lsp_watchtower_tamper_rejected", wt_rejections_delta);
-        self.runtime.chain_access[lsp_node].set(ChainFault::Healthy);
         ensure!(
             self.wallet_rpc(0).duplicates_sent() > prev_dups,
             "duplicate submit_watchtower_signature did not fire in random LSP probe"

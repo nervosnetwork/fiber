@@ -1,32 +1,28 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use fnn::fiber::channel::ChannelActorStateStore;
 use fnn::fiber::payment::SendPaymentCommand;
 use fnn::fiber::{FiberActorCommand, Hash256, HashAlgorithm, PaymentStatus, Privkey};
-use fnn::fiber_types::schema::{
-    CKB_INVOICE_STATUS_PREFIX, HOLD_TLC_PREFIX, PAYMENT_SESSION_PREFIX, PREIMAGE_PREFIX,
-};
 use fnn::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
 use fnn::simulation;
 
-use crate::sqlite_vfs::{BatchTarget, DiskFault};
 use rand::seq::{IndexedRandom, IteratorRandom, SliceRandom};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{rngs::StdRng, Rng, SeedableRng};
 use secp256k1::SECP256K1;
 
-use crate::host::{NAMES, TcpFault};
+use crate::host::{TcpFault, NAMES};
 
 use crate::scenario::faults::{
-    Chaos, Fault, FaultWindow, long_delay_rng, sample_long_delay, schedule_fault_windows,
+    long_delay_rng, sample_long_delay, schedule_fault_windows, Chaos, Fault, FaultWindow,
 };
-use crate::scenario::funding::{BatchFault, FundingOrder, OpeningFault, mutable_key};
-use crate::scenario::{RandomFaultPolicy, TICK};
+use crate::scenario::funding::{BatchFault, FundingOrder, OpeningFault};
+use crate::scenario::{domain_rng, RandomFaultPolicy, TICK};
 
 use super::{
-    Driver, Edge, FUNDING_AMOUNT, HoldAction, HoldPlan, InWaveChaosScheduler, Kind, Ledger,
-    MPP_AMOUNT, Order, RELAY_FEE_PPM,
+    Driver, Edge, HoldAction, HoldPlan, InWaveChaosScheduler, Kind, Ledger, Order, FUNDING_AMOUNT,
+    MPP_AMOUNT, RELAY_FEE_PPM,
 };
 
 /// The seeded peer graph contains a two-path core and two peers for each added node.
@@ -62,7 +58,7 @@ impl Topology {
     pub(crate) fn lsp_node(&self, seed: u64) -> usize {
         // Pick one of the two diamond-core relay nodes so LSP has both inbound and outbound
         // multi-hop paths across the full 6-8 node mesh.
-        self.core[1 + (seed as usize % 2)]
+        self.core[domain_rng(seed, b"lsprelay").random_range(1..=2)]
     }
 
     fn pairs(&self, adjacent: bool) -> Vec<(usize, usize)> {
@@ -110,6 +106,7 @@ impl Driver {
         let continuous = fault_policy != RandomFaultPolicy::Windows;
         if fault_policy == RandomFaultPolicy::Continuous {
             let chaos = Chaos::new(seed)
+                .with_swarm_funding(seed)
                 .with_adversarial(seed)
                 .with_storage_chaos(seed);
             self.chaos = Some(chaos);
@@ -188,15 +185,15 @@ impl Driver {
             (from, to, amount)
         });
         edges.extend(self.random_fund(expansion, &mut funding_txs, batch)?);
-        if self.chaos.is_some() {
-            self.until(
-                "all nodes are available for recording payment intents",
-                |s| {
-                    Ok((0..s.runtime.peers.len())
-                        .all(|node| s.runtime.node_available(node))
-                        .then_some(()))
-                },
-            )?;
+        if let Some(chaos) = self.chaos.as_mut() {
+            // Let funding faults heal before host-side invoice writes and LSP bootstrap.
+            chaos.stop_at(self.runtime.elapsed());
+            self.until("funding chaos healed and nodes are available", |s| {
+                let now = s.runtime.elapsed();
+                Ok((s.chaos.as_ref().is_some_and(|chaos| chaos.quiescent(now))
+                    && (0..s.runtime.peers.len()).all(|node| s.runtime.node_available(node)))
+                .then_some(()))
+            })?;
             simulation::observe_tlc_settlements();
         }
         // Core channels carry the settled baseline balances into the expanded mesh.
@@ -225,107 +222,102 @@ impl Driver {
                 chaos.release_cuts(&mut self.runtime);
             }
             let saved_chaos = self.chaos.take();
-            if let Some(edge) = edges.first_mut() {
-                if self
-                    .runtime
+            if let Some(edge) = edges.iter_mut().find(|edge| {
+                self.runtime
                     .channel_online(edge.sender, edge.receiver, &edge.channel)
-                {
-                    // #15: Inject `tlc_fee_proportional_millionths > u64::MAX` together with
-                    // `enabled: Some(false)` — must reject WITHOUT mutating policy!
-                    let fee_before = edge.fee;
-                    let mut overflow_reply = self.runtime.request(edge.sender, |reply| {
-                        fnn::fiber::FiberActorCommand::ControlFiberChannel(
-                            fnn::fiber::channel::ChannelCommandWithId {
-                                channel_id: edge.channel,
-                                command: fnn::fiber::channel::ChannelCommand::Update(
-                                    fnn::fiber::channel::UpdateCommand {
-                                        enabled: Some(false),
-                                        tlc_expiry_delta: None,
-                                        tlc_minimum_value: None,
-                                        tlc_fee_proportional_millionths: Some(
-                                            u128::from(u64::MAX) + 1,
-                                        ),
-                                    },
-                                    reply,
-                                ),
-                            },
-                        )
-                    })?;
-                    let overflow_res = self.until("overflow update_channel reply", |_| {
-                        crate::scenario::receive(&mut overflow_reply)
-                    })?;
-                    ensure!(
-                        overflow_res.is_err(),
-                        "PR #1798 #15: UpdateChannel accepted tlc_fee_proportional_millionths > u64::MAX!"
-                    );
-                    let ch_after_overflow = self
-                        .runtime
-                        .channel(edge.sender, &edge.channel)
-                        .context("missing channel after rejected overflow update")?;
-                    ensure!(
-                        ch_after_overflow.local_tlc_info.enabled
-                            && ch_after_overflow
-                                .local_tlc_info
-                                .tlc_fee_proportional_millionths
-                                == fee_before,
-                        "PR #1798 #15: rejected overflow UpdateChannel mutated channel policy (enabled={}, fee={})",
-                        ch_after_overflow.local_tlc_info.enabled,
-                        ch_after_overflow
+            }) {
+                // Reject a fee larger than u64::MAX without applying the accompanying disable.
+                let fee_before = edge.fee;
+                let mut overflow_reply = self.runtime.request(edge.sender, |reply| {
+                    fnn::fiber::FiberActorCommand::ControlFiberChannel(
+                        fnn::fiber::channel::ChannelCommandWithId {
+                            channel_id: edge.channel,
+                            command: fnn::fiber::channel::ChannelCommand::Update(
+                                fnn::fiber::channel::UpdateCommand {
+                                    enabled: Some(false),
+                                    tlc_expiry_delta: None,
+                                    tlc_minimum_value: None,
+                                    tlc_fee_proportional_millionths: Some(u128::from(u64::MAX) + 1),
+                                },
+                                reply,
+                            ),
+                        },
+                    )
+                })?;
+                let overflow_res = self.until("overflow update_channel reply", |_| {
+                    crate::scenario::receive(&mut overflow_reply)
+                })?;
+                ensure!(
+                    overflow_res.is_err(),
+                    "PR #1798 #15: UpdateChannel accepted tlc_fee_proportional_millionths > u64::MAX!"
+                );
+                let ch_after_overflow = self
+                    .runtime
+                    .channel(edge.sender, &edge.channel)
+                    .context("missing channel after rejected overflow update")?;
+                ensure!(
+                    ch_after_overflow.local_tlc_info.enabled
+                        && ch_after_overflow
                             .local_tlc_info
                             .tlc_fee_proportional_millionths
-                    );
+                            == fee_before,
+                    "PR #1798 #15: rejected overflow UpdateChannel mutated channel policy (enabled={}, fee={})",
+                    ch_after_overflow.local_tlc_info.enabled,
+                    ch_after_overflow
+                        .local_tlc_info
+                        .tlc_fee_proportional_millionths
+                );
 
-                    // Verify subsequent valid `disable` propagates cleanly, then re-enable with
-                    // `new_fee` for the Swarm payment workload.
-                    let disable_reply = self.runtime.request(edge.sender, |reply| {
-                        fnn::fiber::FiberActorCommand::ControlFiberChannel(
-                            fnn::fiber::channel::ChannelCommandWithId {
-                                channel_id: edge.channel,
-                                command: fnn::fiber::channel::ChannelCommand::Update(
-                                    fnn::fiber::channel::UpdateCommand {
-                                        enabled: Some(false),
-                                        tlc_expiry_delta: None,
-                                        tlc_minimum_value: None,
-                                        tlc_fee_proportional_millionths: None,
-                                    },
-                                    reply,
-                                ),
-                            },
-                        )
-                    })?;
-                    self.reply("disable channel after rejected fee overflow", disable_reply)?;
-                    let ch_after_disable = self
-                        .runtime
-                        .channel(edge.sender, &edge.channel)
-                        .context("missing channel after disable update")?;
-                    ensure!(
-                        !ch_after_disable.local_tlc_info.enabled,
-                        "PR #1798 #15: subsequent disable UpdateChannel did not propagate!"
-                    );
-                    self.coverage
-                        .hit("chaos_update_channel_fee_overflow_rejected");
+                // Verify subsequent valid `disable` propagates cleanly, then re-enable with
+                // `new_fee` for the Swarm payment workload.
+                let disable_reply = self.runtime.request(edge.sender, |reply| {
+                    fnn::fiber::FiberActorCommand::ControlFiberChannel(
+                        fnn::fiber::channel::ChannelCommandWithId {
+                            channel_id: edge.channel,
+                            command: fnn::fiber::channel::ChannelCommand::Update(
+                                fnn::fiber::channel::UpdateCommand {
+                                    enabled: Some(false),
+                                    tlc_expiry_delta: None,
+                                    tlc_minimum_value: None,
+                                    tlc_fee_proportional_millionths: None,
+                                },
+                                reply,
+                            ),
+                        },
+                    )
+                })?;
+                self.reply("disable channel after rejected fee overflow", disable_reply)?;
+                let ch_after_disable = self
+                    .runtime
+                    .channel(edge.sender, &edge.channel)
+                    .context("missing channel after disable update")?;
+                ensure!(
+                    !ch_after_disable.local_tlc_info.enabled,
+                    "PR #1798 #15: subsequent disable UpdateChannel did not propagate!"
+                );
+                self.coverage
+                    .hit("chaos_update_channel_fee_overflow_rejected");
 
-                    let new_fee = edge.fee + 50;
-                    let reply = self.runtime.request(edge.sender, |reply| {
-                        fnn::fiber::FiberActorCommand::ControlFiberChannel(
-                            fnn::fiber::channel::ChannelCommandWithId {
-                                channel_id: edge.channel,
-                                command: fnn::fiber::channel::ChannelCommand::Update(
-                                    fnn::fiber::channel::UpdateCommand {
-                                        enabled: Some(true),
-                                        tlc_expiry_delta: None,
-                                        tlc_minimum_value: None,
-                                        tlc_fee_proportional_millionths: Some(new_fee),
-                                    },
-                                    reply,
-                                ),
-                            },
-                        )
-                    })?;
-                    self.reply("update channel fee", reply)?;
-                    edge.fee = new_fee;
-                    self.coverage.hit("chaos_dynamic_update_channel");
-                }
+                let new_fee = edge.fee + 50;
+                let reply = self.runtime.request(edge.sender, |reply| {
+                    fnn::fiber::FiberActorCommand::ControlFiberChannel(
+                        fnn::fiber::channel::ChannelCommandWithId {
+                            channel_id: edge.channel,
+                            command: fnn::fiber::channel::ChannelCommand::Update(
+                                fnn::fiber::channel::UpdateCommand {
+                                    enabled: Some(true),
+                                    tlc_expiry_delta: None,
+                                    tlc_minimum_value: None,
+                                    tlc_fee_proportional_millionths: Some(new_fee),
+                                },
+                                reply,
+                            ),
+                        },
+                    )
+                })?;
+                self.reply("update channel fee", reply)?;
+                edge.fee = new_fee;
+                self.coverage.hit("chaos_dynamic_update_channel");
             }
             self.chaos = saved_chaos;
         }
@@ -333,6 +325,14 @@ impl Driver {
 
         let direct = topology.pairs(true);
         let multihop = topology.pairs(false);
+        let direct_graph = direct.iter().copied().collect();
+        let deep_multihop: Vec<_> = multihop
+            .iter()
+            .copied()
+            .filter(|&(from, to)| {
+                bfs_distance(topology.nodes, &direct_graph, from, to).is_some_and(|hops| hops >= 3)
+            })
+            .collect();
         let fault_probability = [25, 50, 75][faults.random_range(0..3)];
         if continuous {
             self.runtime.note(format_args!(
@@ -353,7 +353,7 @@ impl Driver {
             let skew_node = (0..topology.nodes)
                 .find(|&n| Some(n) != self.runtime.lsp_node)
                 .unwrap_or(0);
-            let skew_ms = if seed & 1 == 0 { 25_000 } else { -25_000 };
+            let skew_ms = swarm_clock_skew(seed);
             self.set_node_clock_skew(skew_node, skew_ms);
             self.step_clock_backward_by(2_000);
             self.coverage.hit("chaos_per_node_clock_skew_and_ntp_step");
@@ -368,7 +368,8 @@ impl Driver {
                     phases
                 ));
                 for index in 0..count {
-                    let mut payment = sample_order(index, &mut workload, &direct, &multihop);
+                    let mut payment =
+                        sample_order(index, &mut workload, &direct, &multihop, &deep_multihop);
                     payment.tick += start;
                     orders.push(payment);
                 }
@@ -402,195 +403,15 @@ impl Driver {
                     }
                 }
             }
-            let mut storage_rng = StdRng::seed_from_u64(seed ^ 0x0073_746f_7261_6765);
-            let storage_order = if storage_rng.random_ratio(1, 8) {
-                orders
-                    .iter()
-                    .filter(|order| {
-                        order.tick <= 10
-                            && matches!(order.kind, Kind::Direct)
-                            && edge_can_send(&edges, order.from, order.to, order.amount)
-                    })
-                    .choose(&mut storage_rng)
-                    .map(|order| (order.from, order.to))
-            } else {
-                None
-            };
-            // Disarm any leftover startup-chaos SQLite faults before the driver inserts
-            // wave invoices directly into node stores on the host thread.
-            for disk in &self.runtime.disks {
-                disk.clear();
-            }
             let mut batch = self.prepare_payments(orders, &mut invoices, &mut ledger)?;
             let mut chaos = self.chaos.take().unwrap_or_else(|| {
                 Chaos::new(seed)
                     .with_adversarial(seed)
                     .with_storage_chaos(seed)
             });
-            let stop = self.runtime.elapsed() + TICK * u32::try_from(start + 20)?;
-            // Pick a node+edge actually traversed along routable liquidity paths of scheduled
-            // orders so the payment cut fires honestly instead of expiring on an idle/unroutable hop.
-            let (cut_channel, node, is_relay) =
-                select_payment_cut_target(topology.nodes, &edges, &batch, &mut faults);
-            chaos.arm_payment_cut(
-                &mut self.runtime,
-                &self.coverage,
-                cut_channel,
-                node,
-                is_relay,
-                stop + Duration::from_secs(5),
-            )?;
-            let mut batch_armed_node = None;
-            if let Some((from, target)) = storage_order.filter(|(_, target)| *target != node) {
-                let channel = edges
-                    .iter()
-                    .find(|edge| link(edge.sender, edge.receiver) == link(from, target))
-                    .context("direct payment has no funded edge")?
-                    .channel;
-                let fault = [DiskFault::WriteIo, DiskFault::DiskFull, DiskFault::SyncIo]
-                    [storage_rng.random_range(0..3)];
-                let expires = stop + Duration::from_secs(2);
-                self.runtime.note(format_args!(
-                    "chaos arm sqlite-batch {} {fault:?} channel={channel}",
-                    NAMES[target]
-                ));
-                chaos.arm_sqlite_batch(
-                    &mut self.runtime,
-                    &self.coverage,
-                    target,
-                    fault,
-                    BatchTarget {
-                        put_prefix: Some(mutable_key(channel)),
-                        delete_prefix: None,
-                    },
-                    "sqlite-batch",
-                    expires,
-                )?;
-                batch_armed_node = Some(target);
-            }
-            // Also arm a targeted SQLite metadata BatchTarget fault using a derived RNG so
-            // random seeds exercise split-write crash recovery across CKB_INVOICE_STATUS_PREFIX,
-            // HOLD_TLC_PREFIX, PREIMAGE_PREFIX, and PAYMENT_SESSION_PREFIX without disturbing
-            // existing seed streams.
-            let mut meta_batch_rng = StdRng::seed_from_u64(seed ^ 0x6d65_7461_7761_7665);
-            let meta_prefix_choice = (seed as usize) % 4;
-            let meta_excluded =
-                |candidate: usize| candidate == node || batch_armed_node == Some(candidate);
-            let meta_arm = match meta_prefix_choice {
-                0 => {
-                    let target = batch
-                        .iter()
-                        .filter(|p| p.order.hold.is_some() && !meta_excluded(p.order.to))
-                        .choose(&mut meta_batch_rng)
-                        .or_else(|| {
-                            batch
-                                .iter()
-                                .filter(|p| !meta_excluded(p.order.to))
-                                .choose(&mut meta_batch_rng)
-                        })
-                        .map(|p| p.order.to);
-                    target.map(|t| {
-                        (
-                            t,
-                            "sqlite-batch-invoice-status",
-                            BatchTarget {
-                                put_prefix: Some(vec![CKB_INVOICE_STATUS_PREFIX]),
-                                delete_prefix: None,
-                            },
-                        )
-                    })
-                }
-                1 => {
-                    let target = batch
-                        .iter()
-                        .filter(|p| {
-                            (p.order.hold.is_some() || p.order.kind == Kind::Mpp)
-                                && !meta_excluded(p.order.to)
-                        })
-                        .choose(&mut meta_batch_rng)
-                        .map(|p| p.order.to);
-                    target.map(|t| {
-                        let batch_target = if meta_batch_rng.random_bool(0.5) {
-                            BatchTarget {
-                                put_prefix: Some(vec![HOLD_TLC_PREFIX]),
-                                delete_prefix: None,
-                            }
-                        } else {
-                            BatchTarget {
-                                put_prefix: None,
-                                delete_prefix: Some(vec![HOLD_TLC_PREFIX]),
-                            }
-                        };
-                        (t, "sqlite-batch-hold-tlc", batch_target)
-                    })
-                }
-                2 => {
-                    let target = batch
-                        .iter()
-                        .filter(|p| {
-                            !matches!(
-                                p.order.hold,
-                                Some(HoldPlan {
-                                    action: HoldAction::Cancel | HoldAction::Expire,
-                                    ..
-                                })
-                            ) && !meta_excluded(p.order.from)
-                        })
-                        .choose(&mut meta_batch_rng)
-                        .map(|p| p.order.from);
-                    target.map(|t| {
-                        (
-                            t,
-                            "sqlite-batch-preimage",
-                            BatchTarget {
-                                put_prefix: Some(vec![PREIMAGE_PREFIX]),
-                                delete_prefix: None,
-                            },
-                        )
-                    })
-                }
-                _ => {
-                    let target = batch
-                        .iter()
-                        .filter(|p| !meta_excluded(p.order.from))
-                        .choose(&mut meta_batch_rng)
-                        .map(|p| p.order.from);
-                    target.map(|t| {
-                        (
-                            t,
-                            "sqlite-batch-payment-session",
-                            BatchTarget {
-                                put_prefix: Some(vec![PAYMENT_SESSION_PREFIX]),
-                                delete_prefix: None,
-                            },
-                        )
-                    })
-                }
-            };
-            if let Some((target, label, batch_target)) = meta_arm {
-                const TORN_FAULTS: [DiskFault; 4] = [
-                    DiskFault::WriteIo,
-                    DiskFault::TornWrite,
-                    DiskFault::DiskFull,
-                    DiskFault::SyncIo,
-                ];
-                let fault = TORN_FAULTS[meta_batch_rng.random_range(0..TORN_FAULTS.len())];
-                let expires = stop + Duration::from_secs(2);
-                self.runtime.note(format_args!(
-                    "chaos arm {label} {} {fault:?}",
-                    NAMES[target]
-                ));
-                chaos.arm_sqlite_batch(
-                    &mut self.runtime,
-                    &self.coverage,
-                    target,
-                    fault,
-                    batch_target,
-                    label,
-                    expires,
-                )?;
-            }
-            chaos.stop_at(stop);
+            let now = self.runtime.elapsed();
+            let stop = now + TICK * u32::try_from(start + 20)?;
+            chaos.begin_payment_wave(seed, now, stop);
             self.chaos = Some(chaos);
             let mut in_wave_chaos = InWaveChaosScheduler::new(seed, &edges);
             let outcome = self.drive_payment_wave_with_chaos(
@@ -614,7 +435,8 @@ impl Driver {
             for phase in 0..phases {
                 let count = payments / phases + usize::from(phase < payments % phases);
                 let orders = (0..count).map(|index| {
-                    let mut payment = sample_order(index, &mut workload, &direct, &multihop);
+                    let mut payment =
+                        sample_order(index, &mut workload, &direct, &multihop, &deep_multihop);
                     if amountless_rng.random_ratio(1, 4) {
                         payment.amountless = true;
                     }
@@ -638,7 +460,11 @@ impl Driver {
                         .map_or_else(
                             || {
                                 let &(a, b) = links.choose(rng).expect("funded topology");
-                                if rng.random() { (a, b, 0) } else { (b, a, 0) }
+                                if rng.random() {
+                                    (a, b, 0)
+                                } else {
+                                    (b, a, 0)
+                                }
                             },
                             |order| (order.from, order.to, order.tick),
                         );
@@ -805,7 +631,38 @@ impl Driver {
             self.run_seeded_cch_chaos_probe(seed)?;
             self.run_seeded_gossip_stale_spent_chaos_probe(seed)?;
             self.run_random_stale_channel_hold_recovery_probe(&edges, seed)?;
-            self.run_seeded_revoked_commitment_breach_probe(seed, &edges, &excluded)?;
+            let breach_edge;
+            let breach_edges = if edges.iter().any(|edge| {
+                !excluded.contains(&edge.channel)
+                    && self
+                        .runtime
+                        .channel_online(edge.sender, edge.receiver, &edge.channel)
+                    && [edge.sender, edge.receiver].into_iter().all(|node| {
+                        self.runtime
+                            .channel(node, &edge.channel)
+                            .is_some_and(|state| {
+                                !state.tlc_state.waiting_ack && !state.any_tlc_pending()
+                            })
+                    })
+                    && [edge.sender, edge.receiver].into_iter().any(|node| {
+                        self.runtime
+                            .channel(node, &edge.channel)
+                            .is_some_and(|state| state.get_local_balance() >= 100 * 100_000_000)
+                    })
+            }) {
+                edges.as_slice()
+            } else {
+                // Probes earlier in the run can use up the idle CKB channels. The fixed
+                // fixture's A-B fallback is unavailable on some random topologies.
+                let &(from, to) = links
+                    .iter()
+                    .find(|&&(from, to)| self.runtime.link(from, to))
+                    .context("no connected mesh link for the watchtower breach probe")?;
+                breach_edge = self.public_edge(from, to, FUNDING_AMOUNT, 0)?;
+                std::slice::from_ref(&breach_edge)
+            };
+            self.run_seeded_revoked_commitment_breach_probe(seed, breach_edges, &excluded)
+                .context("random watchtower breach probe")?;
             self.run_random_pending_offer_eviction_probe(&edges, seed)?;
         }
         // Pillar 4 Global Oracles: Failed-Op Atomicity + Resource & Lifecycle invariants.
@@ -1161,20 +1018,29 @@ pub(super) fn bfs_distance(
     None
 }
 
+pub(super) fn swarm_clock_skew(seed: u64) -> i64 {
+    if domain_rng(seed, b"clokskew").random() {
+        25_000
+    } else {
+        -25_000
+    }
+}
+
 fn sample_order(
     index: usize,
     rng: &mut StdRng,
     direct: &[(usize, usize)],
     multihop: &[(usize, usize)],
+    deep_multihop: &[(usize, usize)],
 ) -> Order {
     let kind = [Kind::Direct, Kind::Multihop, Kind::Mpp][rng.random_range(0..3)];
-    let pairs = if kind == Kind::Direct {
-        direct
-    } else {
-        multihop
+    let pairs = match kind {
+        Kind::Direct => direct,
+        Kind::Multihop if !deep_multihop.is_empty() && rng.random_ratio(1, 4) => deep_multihop,
+        Kind::Multihop | Kind::Mpp => multihop,
     };
     let &(from, to) = pairs.choose(rng).expect("both pair classes exist");
-    let amount = if kind == Kind::Mpp && rng.random_range(0..8) == 0 {
+    let amount = if kind == Kind::Mpp && rng.random_ratio(1, 2) {
         MPP_AMOUNT
     } else {
         rng.random_range(100_000..1_000_000)
@@ -1192,107 +1058,6 @@ fn order(tick: usize, from: usize, to: usize, kind: Kind, amount: u128) -> Order
         amountless: false,
         hold: None,
     }
-}
-
-fn edge_can_send(edges: &[Edge], from: usize, to: usize, amount: u128) -> bool {
-    edges.iter().any(|edge| {
-        (edge.sender == from && edge.receiver == to && edge.before[0] >= amount)
-            || (edge.receiver == from && edge.sender == to && edge.before[1] >= amount)
-    })
-}
-
-fn select_payment_cut_target(
-    nodes: usize,
-    edges: &[Edge],
-    batch: &[super::Payment],
-    rng: &mut StdRng,
-) -> (Hash256, usize, bool) {
-    let mut relay_counts: std::collections::BTreeMap<(usize, usize), usize> =
-        std::collections::BTreeMap::new();
-    let mut direct_counts: std::collections::BTreeMap<(usize, usize), usize> =
-        std::collections::BTreeMap::new();
-
-    for payment in batch {
-        let from = payment.order.from;
-        let to = payment.order.to;
-        let min_amt = payment.order.amount.max(1);
-        if matches!(payment.order.kind, Kind::Direct) {
-            if let Some((idx, _)) = edges.iter().enumerate().find(|(_, edge)| {
-                (edge.sender == from && edge.receiver == to && edge.before[0] >= min_amt)
-                    || (edge.receiver == from && edge.sender == to && edge.before[1] >= min_amt)
-            }) {
-                *direct_counts.entry((from, idx)).or_default() += 1;
-                *direct_counts.entry((to, idx)).or_default() += 1;
-            }
-            continue;
-        }
-        // Shortest directed path over edges with sufficient initial outbound liquidity.
-        let mut parent: Vec<Option<(usize, usize)>> = vec![None; nodes];
-        let mut visited = vec![false; nodes];
-        let mut queue = VecDeque::new();
-        visited[from] = true;
-        queue.push_back(from);
-        let mut found = false;
-        while let Some(u) = queue.pop_front() {
-            if u == to {
-                found = true;
-                break;
-            }
-            for (idx, edge) in edges.iter().enumerate() {
-                let next = if edge.sender == u && edge.before[0] >= min_amt {
-                    Some(edge.receiver)
-                } else if edge.receiver == u && edge.before[1] >= min_amt {
-                    Some(edge.sender)
-                } else {
-                    None
-                };
-                if let Some(v) = next {
-                    if !visited[v] {
-                        visited[v] = true;
-                        parent[v] = Some((u, idx));
-                        queue.push_back(v);
-                    }
-                }
-            }
-        }
-        if found {
-            let mut cur = to;
-            while let Some((prev, idx)) = parent[cur] {
-                if prev != from {
-                    *relay_counts.entry((prev, idx)).or_default() += 1;
-                }
-                *direct_counts.entry((prev, idx)).or_default() += 1;
-                *direct_counts.entry((cur, idx)).or_default() += 1;
-                cur = prev;
-            }
-        }
-    }
-
-    if let Some(&max_hits) = relay_counts.values().max() {
-        let best: Vec<_> = relay_counts
-            .into_iter()
-            .filter(|&(_, count)| count == max_hits)
-            .map(|(key, _)| key)
-            .collect();
-        let &(node, edge_idx) = best.choose(rng).expect("nonempty relay candidates");
-        return (edges[edge_idx].channel, node, true);
-    }
-    if let Some(&max_hits) = direct_counts.values().max() {
-        let best: Vec<_> = direct_counts
-            .into_iter()
-            .filter(|&(_, count)| count == max_hits)
-            .map(|(key, _)| key)
-            .collect();
-        let &(node, edge_idx) = best.choose(rng).expect("nonempty direct candidates");
-        return (edges[edge_idx].channel, node, false);
-    }
-    let edge = edges.choose(rng).expect("funded topology");
-    let node = if rng.random() {
-        edge.sender
-    } else {
-        edge.receiver
-    };
-    (edge.channel, node, false)
 }
 
 impl Driver {
@@ -2168,6 +1933,7 @@ impl Driver {
                         .channel_online(edge.sender, edge.receiver, &edge.channel)
             })
             .collect();
+        let direct: BTreeSet<_> = live.iter().map(|e| link(e.sender, e.receiver)).collect();
         let mut pairs: Vec<(usize, usize, usize, Hash256, Hash256)> = Vec::new();
         for (i, e1) in live.iter().enumerate() {
             for (j, e2) in live.iter().enumerate() {
@@ -2176,7 +1942,7 @@ impl Driver {
                 }
                 for (u1, v1) in [(e1.sender, e1.receiver), (e1.receiver, e1.sender)] {
                     for (u2, v2) in [(e2.sender, e2.receiver), (e2.receiver, e2.sender)] {
-                        if v1 == u2 && u1 != v2 {
+                        if v1 == u2 && u1 != v2 && !direct.contains(&link(u1, v2)) {
                             let ok1 = self
                                 .runtime
                                 .channel(u1, &e1.channel)
@@ -2196,14 +1962,6 @@ impl Driver {
         let Some(&(payer, relay, payee, ch_up, ch_down)) = pairs.choose(rng) else {
             return Ok(());
         };
-        // Avoid direct edge payer<->payee stealing the 2-hop route.
-        let direct_exists = live.iter().any(|e| {
-            (e.sender == payer && e.receiver == payee) || (e.sender == payee && e.receiver == payer)
-        });
-        if direct_exists {
-            return Ok(());
-        }
-
         self.start_watchtowers([payer, relay])?;
         self.start_watchtowers([relay, payee])?;
         self.drain_external_watchtowers()?;
@@ -2434,8 +2192,8 @@ impl Driver {
         lsp_state: &crate::scenario::lsp::RandomLspState,
         node_count: usize,
     ) -> Result<()> {
-        use fnn::fiber::ChannelState;
         use fnn::fiber::channel::ChannelActorStateStore;
+        use fnn::fiber::ChannelState;
         use fnn::fiber_types::{HashAlgorithm, NodeId};
         use fnn::invoice::CkbInvoiceStatus;
         use fnn::lsp::LspServiceMessage;
@@ -2721,10 +2479,10 @@ impl Driver {
         core: [usize; 4],
         rng: &mut StdRng,
     ) -> Result<()> {
-        use fnn::fiber::ChannelState;
         use fnn::fiber::channel::{
-            ChannelCommand, ChannelCommandWithId, DEFAULT_COMMITMENT_FEE_RATE, ShutdownCommand,
+            ChannelCommand, ChannelCommandWithId, ShutdownCommand, DEFAULT_COMMITMENT_FEE_RATE,
         };
+        use fnn::fiber::ChannelState;
         use fnn::fiber_types::{InboundTlcStatus, ShuttingDownFlags, TlcStatus};
         use fnn::invoice::PreimageStore;
 
@@ -2962,11 +2720,11 @@ impl Driver {
         use ckb_types::core::{ScriptHashType, TransactionBuilder};
         use ckb_types::packed::{Bytes, CellInput, CellOutput, OutPoint, Script};
         use ckb_types::prelude::*;
-        use fnn::ckb::contracts::{Contract, get_script_by_contract};
+        use fnn::ckb::contracts::{get_script_by_contract, Contract};
         use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
         use fnn::fiber::gossip::GossipMessageStore;
         use fnn::fiber::network::{
-            NetworkActorMessage, PeerDisconnectReason, PublicNetworkCommand, get_chain_hash,
+            get_chain_hash, NetworkActorMessage, PeerDisconnectReason, PublicNetworkCommand,
         };
         use fnn::fiber::types::{
             BroadcastMessage, BroadcastMessagesFilter, BroadcastMessagesFilterResult,
@@ -3485,7 +3243,7 @@ impl Driver {
         use ckb_types::core::{EpochNumberWithFraction, TransactionBuilder};
         use ckb_types::packed::{Bytes, CellOutput, OutPoint, Script};
         use ckb_types::prelude::*;
-        use fnn::ckb::contracts::{Contract, get_script_by_contract};
+        use fnn::ckb::contracts::{get_script_by_contract, Contract};
         use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
         use fnn::fiber::channel::{
             DEFAULT_COMMITMENT_FEE_RATE, DEFAULT_FEE_RATE, MAX_TLC_NUMBER_IN_FLIGHT,
@@ -3495,8 +3253,8 @@ impl Driver {
         use fnn::fiber::gossip::GossipMessageStore;
         use fnn::fiber::graph::NetworkGraph;
         use fnn::fiber::network::{
-            NetworkActor, NetworkActorMessage, NetworkActorStartArguments, NetworkServiceEvent,
-            OpenChannelCommand, PeerConnectSource, PublicNetworkCommand, get_chain_hash,
+            get_chain_hash, NetworkActor, NetworkActorMessage, NetworkActorStartArguments,
+            NetworkServiceEvent, OpenChannelCommand, PeerConnectSource, PublicNetworkCommand,
         };
         use fnn::fiber::types::{
             BroadcastMessage, BroadcastMessagesFilterResult, ChannelAnnouncement, ChannelUpdate,
@@ -3562,15 +3320,16 @@ impl Driver {
                         .context("swarm NET-06 runtime")?;
                     let tmp = tempfile::tempdir().context("swarm NET-06 tempdir")?;
 
-                    let spawn_node = |rt: &tokio::runtime::Runtime,
-                                      dir: &std::path::Path,
-                                      budget: Option<usize>|
-                     -> Result<(
-                        Pubkey,
-                        fnn::fiber::Multiaddr,
-                        ActorRef<NetworkActorMessage>,
-                        TaskTracker,
-                    )> {
+                    struct LoopbackNode {
+                        pubkey: Pubkey,
+                        address: fnn::fiber::Multiaddr,
+                        actor: ActorRef<NetworkActorMessage>,
+                        task: tokio::task::JoinHandle<()>,
+                        events: tokio::sync::mpsc::Receiver<NetworkServiceEvent>,
+                        tracker: TaskTracker,
+                    }
+
+                    let spawn_node = |dir: &std::path::Path, budget| -> Result<LoopbackNode> {
                         rt.block_on(async {
                             std::fs::create_dir_all(dir)?;
                             let store = open_store_with_migration(
@@ -3599,7 +3358,7 @@ impl Driver {
                             ));
                             let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(256);
                             let tracker = TaskTracker::new();
-                            let (actor, _h) = Actor::spawn(
+                            let (actor, task) = Actor::spawn(
                                 None,
                                 NetworkActor::new(
                                     event_tx,
@@ -3634,37 +3393,67 @@ impl Driver {
                             })
                             .await
                             .context("wait NetworkStarted")??;
-                            Ok((pk, addr, actor, tracker))
+                            Ok(LoopbackNode {
+                                pubkey: pk,
+                                address: addr,
+                                actor,
+                                task,
+                                events: event_rx,
+                                tracker,
+                            })
                         })
                     };
 
-                    let (_target_pk, target_addr, target_actor, target_tracker) =
-                        spawn_node(&rt, &tmp.path().join("target"), Some(max_inbound))?;
-                    let mut peer_pks = Vec::with_capacity(total_peers);
-                    let mut peer_actors = Vec::with_capacity(total_peers);
-                    let mut peer_trackers = Vec::with_capacity(total_peers);
-                    for i in 0..total_peers {
-                        let (pk, _addr, actor, tracker) =
-                            spawn_node(&rt, &tmp.path().join(format!("p-{i}")), Some(8))?;
-                        peer_pks.push(pk);
-                        peer_actors.push(actor);
-                        peer_trackers.push(tracker);
-                    }
-
-                    for peer_actor in &peer_actors {
-                        peer_actor
-                            .send_message(NetworkActorMessage::new_command(
-                                PublicNetworkCommand::ConnectPeer(
-                                    target_addr.clone(),
-                                    false,
-                                    PeerConnectSource::Manual,
-                                    None,
-                                ),
-                            ))
-                            .map_err(|e| anyhow::anyhow!("connect failed: {e}"))?;
-                        tick_rt(&rt, Duration::from_millis(200));
-                    }
-                    tick_rt(&rt, Duration::from_millis(300));
+                    let mut target = spawn_node(&tmp.path().join("target"), Some(max_inbound))?;
+                    let peers = (0..total_peers)
+                        .map(|i| spawn_node(&tmp.path().join(format!("p-{i}")), Some(8)))
+                        .collect::<Result<Vec<_>>>()?;
+                    let peer_pks: Vec<_> = peers.iter().map(|peer| peer.pubkey).collect();
+                    let target_actor = &target.actor;
+                    rt.block_on(async {
+                        for (i, peer) in peers.iter().enumerate() {
+                            peer.actor
+                                .send_message(NetworkActorMessage::new_command(
+                                    PublicNetworkCommand::ConnectPeer(
+                                        target.address.clone(),
+                                        false,
+                                        PeerConnectSource::Manual,
+                                        None,
+                                    ),
+                                ))
+                                .map_err(|e| anyhow::anyhow!("connect failed: {e}"))?;
+                            // Observe each inbound connection before dialing the next, preserving
+                            // the arrival order that the inbound budget is expected to retain.
+                            tokio::time::timeout(Duration::from_secs(5), async {
+                                let mut connected = false;
+                                let mut evicted = i < max_inbound;
+                                while !connected || !evicted {
+                                    match target
+                                        .events
+                                        .recv()
+                                        .await
+                                        .context("target event channel closed")?
+                                    {
+                                        NetworkServiceEvent::PeerConnected(key, _)
+                                            if key == peer.pubkey =>
+                                        {
+                                            connected = true;
+                                        }
+                                        NetworkServiceEvent::PeerDisConnected(key, _)
+                                            if key == peer.pubkey =>
+                                        {
+                                            evicted = true;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Ok::<_, anyhow::Error>(())
+                            })
+                            .await
+                            .with_context(|| format!("swarm NET-06 peer {i} connect/eviction"))??;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })?;
 
                     let listed = rt.block_on(async {
                         ractor::call!(target_actor, |reply| {
@@ -3720,13 +3509,23 @@ impl Driver {
                         );
                     }
 
-                    target_actor.stop(None);
-                    target_tracker.close();
-                    for (actor, tracker) in peer_actors.into_iter().zip(peer_trackers) {
-                        actor.stop(None);
-                        tracker.close();
-                    }
-                    tick_rt(&rt, Duration::from_millis(50));
+                    let nodes = std::iter::once(target).chain(peers);
+                    rt.block_on(async {
+                        tokio::time::timeout(Duration::from_secs(5), async {
+                            let nodes: Vec<_> = nodes.collect();
+                            for node in &nodes {
+                                node.actor.stop(None);
+                                node.tracker.close();
+                            }
+                            for node in nodes {
+                                node.task.await?;
+                                node.tracker.wait().await;
+                            }
+                            Ok::<_, anyhow::Error>(())
+                        })
+                        .await
+                    })
+                    .context("swarm NET-06 node shutdown")??;
                     self.coverage.hit("swarm_net06_inbound_eviction_chaos");
                 }
                 1 => {
@@ -3883,6 +3682,7 @@ impl Driver {
 
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
+                        .start_paused(true)
                         .build()
                         .context("swarm TM-03 runtime")?;
                     let tmp = tempfile::tempdir().context("swarm TM-03 tempdir")?;
@@ -4269,8 +4069,8 @@ impl Driver {
         use ckb_types::packed::{CellOutput, Script};
         use ckb_types::prelude::{Builder, Entity, Pack};
         use fnn::fiber::channel::{
-            ChannelActorStateStore, ChannelCommand, ChannelCommandWithId, DEFAULT_FEE_RATE,
-            MAX_TLC_NUMBER_IN_FLIGHT, MIN_COMMITMENT_DELAY_EPOCHS, ShutdownCommand,
+            ChannelActorStateStore, ChannelCommand, ChannelCommandWithId, ShutdownCommand,
+            DEFAULT_FEE_RATE, MAX_TLC_NUMBER_IN_FLIGHT, MIN_COMMITMENT_DELAY_EPOCHS,
         };
         use fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
         use fnn::fiber::network::get_chain_hash;

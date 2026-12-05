@@ -143,11 +143,12 @@ fn run_random(seed: &str, extra: &[&str]) -> String {
 
 #[test]
 fn continuous_chaos_replays_funding_and_relay_crashes_peer_faults_and_force_close() {
-    let trace = run_legacy_random("6", 32, 5, "continuous");
+    let trace = run_legacy_random("4", 32, 5, "continuous");
     for marker in [
         "chaos startup starts",
         "chaos hit FundingPersisted",
         "relay=true",
+        "chaos end drop-frame hit=true",
         "set node A clock skew=",
         "step virtual Unix clock backward by 2000ms",
         "continuous workload drained",
@@ -163,7 +164,7 @@ fn continuous_chaos_replays_funding_and_relay_crashes_peer_faults_and_force_clos
     ] {
         assert!(trace.contains(marker), "missing chaos milestone {marker}");
     }
-    assert_eq!(trace, run_legacy_random("6", 32, 5, "continuous"));
+    assert_eq!(trace, run_legacy_random("4", 32, 5, "continuous"));
 }
 
 #[test]
@@ -347,9 +348,10 @@ fn fully_aborted_funding_is_verified_and_retried() {
 fn tx_abort_while_syncing_cleans_up_funding_and_allows_retry() {
     let trace = run_legacy_random("9", 12, 3, "continuous");
     let local_channel =
-        "Hash256(0x7a2274df2f60544778d1d97df63883505f82a554d9720c712d81fd0422d1999e)";
+        "Hash256(0xc458b15c4f3600c12622eb792668323094f149f8cd82c7b856e3c4bd0281e97c)";
     let remote_channel =
-        "Hash256(0xd8ec4629748feaaf3db9a6bafba1169210be15cf318aa6bae1c847811eba5656)";
+        "Hash256(0x05bffc551d6e6bd4350aabe1a16b3d2f2076a97278fe231cc2b336733ec06f5f)";
+    assert!(trace.contains("chaos hit FundingPersisted"));
     let mut remaining = trace.as_str();
     for marker in [
         format!("C funding aborted {local_channel}"),
@@ -364,9 +366,11 @@ fn tx_abort_while_syncing_cleans_up_funding_and_allows_retry() {
             .unwrap_or_else(|| panic!("missing or out-of-order funding abort marker {marker}"));
     }
     let retry = remaining;
-    assert!(retry
-        .lines()
-        .any(|line| line.contains("opened V2 channel C-D ") && !line.contains(remote_channel)));
+    assert!(retry.lines().any(|line| {
+        line.contains("opened V2 channel C-D ")
+            && !line.contains(local_channel)
+            && !line.contains(remote_channel)
+    }));
     assert!(retry.contains("random reconciled workload=12"));
     assert_eq!(trace, run_legacy_random("9", 12, 3, "continuous"));
 }
@@ -392,21 +396,22 @@ fn random_workload_reconciles_a_force_close_then_retries_the_onchain_tlc() {
 
 #[test]
 fn random_workload_reconciles_excluded_unapplied_tlc_removal_on_force_close() {
-    let trace = run_legacy_random("601219", 16, 3, "continuous");
+    let trace = run_legacy_random("9", 12, 3, "continuous");
     for marker in [
         "set node A clock skew=-25000ms",
         "step virtual Unix clock backward by 2000ms",
+        "swarm audited excluded TLC fulfill",
         "watchtower mode External",
         "chaos force close confirmed both sides",
         "external watchtower RPC create_preimage failed during partition",
         "external watchtower RPC & SQLite recovery verified with preimage",
         "watchtower settled in-flight TLC",
-        "random reconciled workload=16",
+        "random reconciled workload=12",
         "recovery_probes=4",
     ] {
         assert!(trace.contains(marker), "missing milestone {marker}");
     }
-    assert_eq!(trace, run_legacy_random("601219", 16, 3, "continuous"));
+    assert_eq!(trace, run_legacy_random("9", 12, 3, "continuous"));
 }
 
 #[test]
@@ -448,68 +453,65 @@ fn interrupted_abort_cleanup_preserves_online_siblings() {
 
 #[test]
 fn mpp_first_hop_rejection_leaves_no_undispatched_attempt() {
-    let trace = run_legacy_random("3", 12, 3, "payments");
-    let payment = "0x2ff7b23acb22470a20fba6888cfc3e8c605030a7d2857d1c9ab410e32d854fbe";
+    let trace = run_legacy_random("11", 12, 3, "payments");
+    let payment = "0xe064db40b32868a8cf068356ab4f308d53b5bcf7f3940fc8aedba33f73280a9a";
     let audit = trace
         .lines()
-        .find(|line| line.contains("swarm audit Mpp C->E") && line.contains(payment))
+        .find(|line| line.contains("swarm audit Mpp E->C") && line.contains(payment))
         .expect("audit the MPP whose first hop rejected its first shard");
     assert!(
         audit.contains("status=Some(Failed) shards=0 delivered=0 fee=0 attempts=2"),
         "{audit}"
     );
     assert!(trace.contains("random reconciled workload=12"));
-    assert_eq!(trace, run_legacy_random("3", 12, 3, "payments"));
+    assert_eq!(trace, run_legacy_random("11", 12, 3, "payments"));
 }
 
 #[test]
 fn receiver_restart_expires_an_incomplete_mpp_hold() {
-    let trace = run_legacy_random("13661109889927125842", 128, 8, "windows");
-    let payment = "0x47a8fc7c101e867aed09efdddce18fd880d492e1291a260fbae8d5765632c002";
+    let trace = run_legacy_random("5", 128, 8, "windows");
+    let payment = "0x7aaaf4e8911dedc814472d2140c3c9fbb93cba957c24542a460565e44b8aa934";
     let shard_received = trace
         .lines()
-        .find(|line| line.contains("D receive from F AddTlc") && line.contains(payment))
+        .find(|line| line.contains("A receive from E AddTlc") && line.contains(payment))
         .expect("receiver gets the MPP shard before crashing");
     let (_, after_receive) = trace
         .split_once(shard_received)
         .expect("trace after receipt");
     let (_, after_crash) = after_receive
-        .split_once(" crash D\n")
+        .split_once(" crash A\n")
         .expect("receiver crashes");
     let (_, after_restart) = after_crash
-        .split_once(" restart D\n")
+        .split_once(" restart A\n")
         .expect("receiver restarts");
     let audit = after_restart
         .lines()
-        .find(|line| line.contains("swarm audit Mpp G->D") && line.contains(payment))
+        .find(|line| line.contains("swarm audit Mpp C->A") && line.contains(payment))
         .expect("audit the interrupted MPP after both hops drain");
     assert!(
         audit.contains("status=Some(Failed) shards=0 delivered=0"),
         "{audit}"
     );
     assert!(trace.contains("random reconciled workload=128"));
-    assert_eq!(
-        trace,
-        run_legacy_random("13661109889927125842", 128, 8, "windows")
-    );
+    assert_eq!(trace, run_legacy_random("5", 128, 8, "windows"));
 }
 
 #[test]
 fn random_payment_chaos_replays_a_targeted_sqlite_write_error() {
-    let trace = run_legacy_random("9", 12, 3, "payments");
+    let trace = run_legacy_random("1", 12, 3, "payments");
     let mut remaining = trace.as_str();
     for marker in [
-        "chaos arm sqlite-batch F WriteIo",
-        "F SQLite fault WriteIo stopped Fiber",
-        "chaos end sqlite-batch hit=true",
-        "F start 2",
+        "chaos arm sqlite-batch-invoice-status E WriteIo",
+        "E SQLite fault WriteIo stopped Fiber",
+        "chaos end sqlite-batch-invoice-status hit=true",
+        "E start 2",
         "random reconciled workload=12",
     ] {
         (_, remaining) = remaining
             .split_once(marker)
             .unwrap_or_else(|| panic!("missing or out-of-order SQLite milestone {marker}"));
     }
-    assert_eq!(trace, run_legacy_random("9", 12, 3, "payments"));
+    assert_eq!(trace, run_legacy_random("1", 12, 3, "payments"));
 }
 
 #[test]
@@ -689,16 +691,16 @@ fn random_chaos_recovers_immediate_received_invoice_and_sdk_removal_retry() {
     // Seed 3027: a hosted SDK removal is initially rejected without local authorization, then
     // the next persisted signer state applies it instead of deadlocking the hosted channel.
     let trace_refund = run_random("3027", &options);
-    let channel = "Hash256(0x12c8fa9ad8f35932f938925686013f539d33543494ab50a62f8cf435818d32ef)";
+    let channel = "Hash256(0x4f970777837d2b13aca4aced26b83e546c9866104fc4789d254f8857c350edfd)";
     let rejection = format!(
-        "SDK-0 poll_channel error: SDK handle_channel_status({channel}): invalid signing content: commitment validation: TLC removed without a locally authorized resolution"
+        "SDK-1 poll_channel error: SDK handle_channel_status({channel}): invalid signing content: commitment validation: TLC removed without a locally authorized resolution"
     );
     let (_, recovered) = trace_refund
         .split_once(&rejection)
         .expect("hosted signer rejects the unassociated TLC removal");
     assert!(
         recovered.contains(&format!(
-            "SDK-0 submit_channel_signature channel={channel} -> Applied"
+            "SDK-1 submit_channel_signature channel={channel} -> Applied"
         )),
         "hosted signer did not recover after the removal rejection"
     );

@@ -2,13 +2,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use fnn::fiber::payment::SendPaymentCommand;
 use fnn::fiber::{FiberActorCommand, Hash256};
 use fnn::simulation;
+use rand::{rngs::StdRng, Rng, SeedableRng};
 use tokio::sync::oneshot;
 
-use crate::harness::{EPOCH, Harness, HarnessOptions, LspSetup, TICK};
+use crate::harness::{Harness, HarnessOptions, LspSetup, EPOCH, TICK};
 use crate::host::Trace;
 use crate::tower::TowerMode;
 
@@ -34,6 +35,18 @@ mod udt;
 mod write_boundary;
 
 const PHASE_TICKS: usize = 6_000;
+
+fn domain_rng(seed: u64, domain: &[u8; 8]) -> StdRng {
+    StdRng::seed_from_u64(seed ^ u64::from_le_bytes(*domain))
+}
+
+fn swarm_tower_mode(seed: u64) -> TowerMode {
+    if domain_rng(seed, b"towermod").random() {
+        TowerMode::BuiltIn
+    } else {
+        TowerMode::External
+    }
+}
 
 thread_local! {
     static CLOCK_OFFSET_MS: Cell<i64> = const { Cell::new(0) };
@@ -422,12 +435,13 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     )
                 ) {
                     Some(TowerMode::External)
+                } else if topology.is_some() {
+                    Some(swarm_tower_mode(seed))
                 } else {
-                    (topology.is_some()
-                        || matches!(
-                            scenario,
-                            Scenario::WatchtowerSettlement | Scenario::WatchtowerSuperseded
-                        ))
+                    matches!(
+                        scenario,
+                        Scenario::WatchtowerSettlement | Scenario::WatchtowerSuperseded
+                    )
                     .then_some(if seed.is_multiple_of(2) {
                         TowerMode::BuiltIn
                     } else {
@@ -514,6 +528,8 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                                 fault_policy: RandomFaultPolicy::Continuous,
                                 ..
                             } => Some(10),
+                            // Match the pending-offer deadline checked by the Swarm lifecycle oracle.
+                            Scenario::Random { .. } => Some(300),
                             _ => None,
                         },
                         store_channel_cache_capacity: matches!(scenario, Scenario::SubsystemSuite)
