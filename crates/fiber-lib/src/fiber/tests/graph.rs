@@ -54,6 +54,50 @@ fn generate_key_pairs(num: usize) -> Vec<(SecretKey, PublicKey)> {
     keys
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "lsp")]
+#[test]
+fn test_owned_channel_graph_does_not_load_or_accept_public_gossip() {
+    let (store, _dir) = generate_store();
+    let (public_secret_key, public_key) = gen_rand_secp256k1_keypair_tuple();
+    store.save_node_announcement(NodeAnnouncement::new_signed(
+        "public-node".into(),
+        FeatureVector::default(),
+        vec![],
+        &public_secret_key.into(),
+        get_chain_hash(),
+        now_timestamp_as_millis_u64(),
+        0,
+        Default::default(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    ));
+
+    let public_graph = NetworkGraph::new(store.clone(), public_key.into(), true);
+    assert_eq!(public_graph.num_of_nodes(), 1);
+
+    let (_, tenant_key) = gen_rand_secp256k1_keypair_tuple();
+    let mut tenant_graph =
+        NetworkGraph::new_owned_channels(store, tenant_key.into(), public_key.into());
+    assert_eq!(tenant_graph.hosted_lsp(), Some(public_key.into()));
+    assert_eq!(tenant_graph.num_of_nodes(), 0);
+    assert!(!tenant_graph.update_for_messages(vec![
+        crate::fiber::types::BroadcastMessageWithTimestamp::NodeAnnouncement(
+            NodeAnnouncement::new_signed(
+                "another-public-node".into(),
+                FeatureVector::default(),
+                vec![],
+                &public_secret_key.into(),
+                get_chain_hash(),
+                now_timestamp_as_millis_u64() + 1,
+                0,
+                Default::default(),
+                env!("CARGO_PKG_VERSION").to_string(),
+            ),
+        ),
+    ]));
+    assert_eq!(tenant_graph.num_of_nodes(), 0);
+}
+
 struct MockNetworkGraph {
     pub keys: Vec<PublicKey>,
     pub secret_keys: Vec<SecretKey>,
@@ -361,6 +405,48 @@ fn test_graph_graph_apis() {
 
     let node1_channels = mock_network.graph.get_channels_by_peer(node3.into());
     assert_eq!(node1_channels.count(), 1);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_uses_senders_policy_in_both_directions() {
+    let mut network = MockNetworkGraph::new(2);
+    network.add_edge_with_config(1, 2, None, Some(11), None, None, Some(29), None);
+    let a = network.keys[1].into();
+    let b = network.keys[2].into();
+    let graph = &mut network.graph;
+    for (from, to, fee) in [(a, b, 11), (b, a, 29)] {
+        assert!(graph
+            .get_node_outbounds(from)
+            .map(|(peer, _, u)| (peer, u.fee_rate))
+            .eq([(to, fee)]));
+        assert!(graph
+            .get_node_inbounds(to)
+            .map(|(src, dst, _, u)| (src, dst, u.fee_rate))
+            .eq([(from, to, fee)]));
+        let (_, update) = graph.get_outbound_channel_info_and_update(&network.edges[0].2, from);
+        assert_eq!(update.unwrap().fee_rate, fee);
+    }
+
+    graph.mark_node_failed(b); // Disable only a -> b.
+    assert_eq!(graph.get_node_outbounds(a).count(), 0);
+    assert_eq!(graph.get_node_inbounds(b).count(), 0);
+    assert_eq!(graph.get_node_outbounds(b).count(), 1);
+    assert_eq!(graph.get_node_inbounds(a).count(), 1);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_outbound_lookup_distinguishes_missing_update_from_nonmember() {
+    let mut network = MockNetworkGraph::new(2);
+    network.add_edge(1, 2, None, Some(11));
+    let lookup = |index: usize| {
+        network
+            .graph
+            .get_outbound_channel_info_and_update(&network.edges[0].2, network.keys[index].into())
+    };
+    assert!(matches!(lookup(2), (Some(_), None)));
+    assert!(matches!(lookup(0), (None, None)));
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), test)]

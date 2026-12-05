@@ -15,6 +15,7 @@ use crate::fiber::history::SentNode;
 use crate::fiber::key::KeyPair;
 use crate::fiber::path::NodeHeapElement;
 use crate::fiber::types::{TrampolineHopPayload, TrampolineOnionPacket};
+use crate::fiber_types::PaymentSessionKey;
 use crate::now_timestamp_as_millis_u64;
 use crate::utils::arithmetic::{
     checked_add_u128, checked_add_u64, checked_f64_to_u128, checked_mul_u128, checked_sum_u128,
@@ -170,15 +171,18 @@ impl ChannelInfo {
         }
     }
 
+    /// Sender, receiver and the forwarding policy advertised by the sender.
+    fn direction(&self, sender: SentNode) -> (Pubkey, Pubkey, Option<&ChannelUpdateInfo>) {
+        match sender {
+            SentNode::Node1 => (self.node1, self.node2, self.update_of_node1.as_ref()),
+            SentNode::Node2 => (self.node2, self.node1, self.update_of_node2.as_ref()),
+        }
+    }
+
     #[cfg(any(test, feature = "bench"))]
     pub fn get_channel_update_of(&self, node: Pubkey) -> Option<&ChannelUpdateInfo> {
-        if self.node1() == node {
-            self.update_of_node1.as_ref()
-        } else if self.node2() == node {
-            self.update_of_node2.as_ref()
-        } else {
-            None
-        }
+        let (_, _, update) = self.direction(self.get_send_node(node)?);
+        update
     }
 }
 
@@ -470,6 +474,9 @@ pub struct NetworkGraph<S> {
     pub always_process_gossip_message: bool,
     // The pubkey of the node that is running this instance of the network graph.
     source: Pubkey,
+    scope: NetworkGraphScope,
+    // The public LSP that owns this hosted tenant runtime, independent of channel liveness.
+    hosted_lsp: Option<Pubkey>,
     // All the channels in the network.
     pub(crate) channels: HashMap<OutPoint, ChannelInfo>,
     // Index: node_id -> set of channel outpoints involving this node
@@ -502,6 +509,15 @@ pub struct NetworkGraph<S> {
 
     #[cfg(any(feature = "metrics", test, feature = "bench"))]
     pub(crate) payment_find_path_stats: Arc<Mutex<HashMap<Hash256, u128>>>,
+}
+
+/// Selects which routing information a Fiber actor may retain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NetworkGraphScope {
+    /// Public nodes load and process the shared gossip graph.
+    Public,
+    /// Hosted tenants retain only channel events owned by their Fiber actor.
+    OwnedChannelsOnly,
 }
 
 #[derive(Error, Debug)]
@@ -587,10 +603,41 @@ where
         + 'static,
 {
     pub fn new(store: S, source: Pubkey, announce_private_addr: bool) -> Self {
-        let mut network_graph = Self {
+        let mut network_graph = Self::empty(
+            store,
+            source,
+            announce_private_addr,
+            NetworkGraphScope::Public,
+        );
+        network_graph.load_from_store();
+        network_graph
+    }
+
+    /// Build a graph view for a local-only hosted tenant.
+    ///
+    /// The view starts empty and is populated only by owned-channel events. It
+    /// deliberately does not load public gossip from the shared physical store;
+    /// the tenant only needs its private first-hop channel to the public LSP
+    /// node when constructing a trampoline payment.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
+    pub(crate) fn new_owned_channels(store: S, source: Pubkey, hosted_lsp: Pubkey) -> Self {
+        let mut graph = Self::empty(store, source, false, NetworkGraphScope::OwnedChannelsOnly);
+        graph.hosted_lsp = Some(hosted_lsp);
+        graph
+    }
+
+    fn empty(
+        store: S,
+        source: Pubkey,
+        announce_private_addr: bool,
+        scope: NetworkGraphScope,
+    ) -> Self {
+        Self {
             #[cfg(any(test, feature = "bench"))]
             always_process_gossip_message: false,
             source,
+            scope,
+            hosted_lsp: None,
             channels: HashMap::new(),
             node_channels: HashMap::new(),
             channel_stats: Default::default(),
@@ -603,9 +650,7 @@ where
             fixed_rand_expiry_delta: None,
             #[cfg(any(feature = "metrics", test, feature = "bench"))]
             payment_find_path_stats: Default::default(),
-        };
-        network_graph.load_from_store();
-        network_graph
+        }
     }
 
     pub fn get_latest_cursor(&self) -> &Cursor {
@@ -620,11 +665,6 @@ where
 
     pub(crate) fn channel_stats(&self) -> Arc<Mutex<GraphChannelStat>> {
         self.channel_stats.clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_fixed_rand_expiry_delta(&mut self, expiry_delta: u64) {
-        self.fixed_rand_expiry_delta = Some(expiry_delta);
     }
 
     pub(crate) fn reset_channel_stats_for_direct_channel(
@@ -645,6 +685,9 @@ where
         &mut self,
         messages: Vec<BroadcastMessageWithTimestamp>,
     ) -> bool {
+        if self.scope == NetworkGraphScope::OwnedChannelsOnly {
+            return false;
+        }
         if messages.is_empty() {
             return false;
         }
@@ -1012,15 +1055,7 @@ where
     }
 
     pub fn get_channel_sent_node(&self, outpoint: &OutPoint, from: Pubkey) -> Option<SentNode> {
-        self.get_channel(outpoint).and_then(|channel_info| {
-            if channel_info.node1() == from {
-                Some(SentNode::Node1)
-            } else if channel_info.node2() == from {
-                Some(SentNode::Node2)
-            } else {
-                None
-            }
-        })
+        self.get_channel(outpoint)?.get_send_node(from)
     }
 
     pub(crate) fn get_outbound_channel_info_and_update(
@@ -1028,18 +1063,13 @@ where
         outpoint: &OutPoint,
         from: Pubkey,
     ) -> (Option<&ChannelInfo>, Option<&ChannelUpdateInfo>) {
-        let channel_info = self.get_channel(outpoint);
-        if let Some(channel_info) = channel_info {
-            if channel_info.node1() == from {
-                (Some(channel_info), channel_info.update_of_node1.as_ref())
-            } else if channel_info.node2() == from {
-                (Some(channel_info), channel_info.update_of_node2.as_ref())
-            } else {
-                (None, None)
+        if let Some(channel) = self.get_channel(outpoint) {
+            if let Some(sender) = channel.get_send_node(from) {
+                let (_, _, update) = channel.direction(sender);
+                return (Some(channel), update);
             }
-        } else {
-            (None, None)
         }
+        (None, None)
     }
 
     pub fn get_channels_with_params(
@@ -1092,61 +1122,27 @@ where
         &self,
         node_id: Pubkey,
     ) -> impl Iterator<Item = (Pubkey, &ChannelInfo, &ChannelUpdateInfo)> {
-        // Use index to avoid iterating all channels
-        self.node_channels
-            .get(&node_id)
-            .map(|outpoints| {
-                outpoints.iter().filter_map(move |outpoint| {
-                    self.channels.get(outpoint).and_then(|channel| {
-                        match channel.update_of_node1.as_ref() {
-                            Some(info) if node_id == channel.node1() && info.enabled => {
-                                return Some((channel.node2(), channel, info));
-                            }
-                            _ => {}
-                        }
-                        match channel.update_of_node2.as_ref() {
-                            Some(info) if node_id == channel.node2() && info.enabled => {
-                                return Some((channel.node1(), channel, info));
-                            }
-                            _ => {}
-                        }
-                        None
-                    })
-                })
+        self.get_channels_by_peer(node_id)
+            .filter_map(move |channel| {
+                let (_, to, update) = channel.direction(channel.get_send_node(node_id)?);
+                Some((to, channel, update.filter(|u| u.enabled)?))
             })
-            .into_iter()
-            .flatten()
     }
 
     pub fn get_node_inbounds(
         &self,
         node_id: Pubkey,
     ) -> impl Iterator<Item = (Pubkey, Pubkey, &ChannelInfo, &ChannelUpdateInfo)> {
-        // Use index to avoid iterating all channels
         let mut channels: Vec<_> = self
-            .node_channels
-            .get(&node_id)
-            .map(|outpoints| {
-                outpoints.iter().filter_map(move |outpoint| {
-                    self.channels.get(outpoint).and_then(|channel| {
-                        match channel.update_of_node1.as_ref() {
-                            Some(info) if node_id == channel.node2() && info.enabled => {
-                                return Some((channel.node1(), channel.node2(), channel, info));
-                            }
-                            _ => {}
-                        }
-                        match channel.update_of_node2.as_ref() {
-                            Some(info) if node_id == channel.node1() && info.enabled => {
-                                return Some((channel.node2(), channel.node1(), channel, info));
-                            }
-                            _ => {}
-                        }
-                        None
-                    })
-                })
+            .get_channels_by_peer(node_id)
+            .filter_map(|channel| {
+                let sender = match channel.get_send_node(node_id)? {
+                    SentNode::Node1 => SentNode::Node2,
+                    SentNode::Node2 => SentNode::Node1,
+                };
+                let (from, to, update) = channel.direction(sender);
+                Some((from, to, channel, update.filter(|u| u.enabled)?))
             })
-            .into_iter()
-            .flatten()
             .collect();
 
         // Iterating over HashMap's values is not guaranteed to be in order,
@@ -1178,6 +1174,11 @@ where
 
     pub fn get_source_pubkey(&self) -> Pubkey {
         self.source
+    }
+
+    /// The hosted tenant's configured LSP, not inferred from currently active channels.
+    pub(crate) fn hosted_lsp(&self) -> Option<Pubkey> {
+        self.hosted_lsp
     }
 
     pub(crate) fn mark_channel_failed(&mut self, channel_outpoint: &OutPoint) {
@@ -1261,7 +1262,7 @@ where
         self.history.apply_internal_result(internal_result);
         let is_send_payment_with_router = self
             .store
-            .get_payment_session(attempt.payment_hash)
+            .get_payment_session(attempt.session_key())
             .is_some_and(|p| p.is_payment_with_router());
         return need_to_retry && !is_send_payment_with_router;
     }
@@ -1282,7 +1283,7 @@ where
         self.history.apply_internal_result(internal_result);
         let is_send_payment_with_router = self
             .store
-            .get_payment_session(attempt.payment_hash)
+            .get_payment_session(attempt.session_key())
             .is_some_and(|p| p.is_payment_with_router());
         return need_to_retry && !is_send_payment_with_router;
     }
@@ -3423,17 +3424,23 @@ where
 }
 
 pub trait NetworkGraphStateStore {
-    fn get_payment_session(&self, payment_hash: Hash256) -> Option<PaymentSession>;
+    fn get_payment_session(
+        &self,
+        payment_hash: impl Into<PaymentSessionKey>,
+    ) -> Option<PaymentSession>;
     /// Returns the payment status stored in the session record without recomputing it from
     /// separately persisted attempts.
-    fn get_persisted_payment_status(&self, payment_hash: Hash256) -> Option<PaymentStatus>;
+    fn get_persisted_payment_status(
+        &self,
+        payment_hash: impl Into<PaymentSessionKey>,
+    ) -> Option<PaymentStatus>;
     fn get_all_payment_sessions(&self) -> Vec<PaymentSession>;
     /// Payment hashes with attempt-channel wake-up entries, including final
     /// attempts whose channel work may not have completed. Reads only index keys.
     fn get_payment_hashes_with_channel_index(&self) -> HashSet<Hash256>;
     /// Repair legacy route-index aliases and retire completed recovery keys at startup.
     /// Reads only indexed payments; returns their hashes for result/upstream recovery.
-    fn reconcile_attempts_channel_index(&self) -> HashSet<Hash256>;
+    fn reconcile_attempts_channel_index(&self) -> HashSet<PaymentSessionKey>;
     /// Returns list views with their resolved status; unindexed legacy failures do not probe channels.
     fn get_payment_sessions_with_status(&self, status: PaymentStatus) -> Vec<PaymentSession>;
     /// Get payment list views with resolved status and pagination support.
@@ -3449,7 +3456,7 @@ pub trait NetworkGraphStateStore {
     ) -> Vec<PaymentSession>;
     fn insert_payment_session(&self, session: PaymentSession);
     /// Publish the current effective result without rewriting the session record.
-    fn publish_payment_result(&self, payment_hash: Hash256);
+    fn publish_payment_result(&self, payment_hash: impl Into<PaymentSessionKey>);
     fn insert_payment_history_result(
         &mut self,
         channel_outpoint: OutPoint,
@@ -3458,20 +3465,19 @@ pub trait NetworkGraphStateStore {
     );
     fn remove_channel_history(&mut self, channel_outpoint: &OutPoint);
     fn get_payment_history_results(&self) -> Vec<(OutPoint, Direction, TimedResult)>;
-    fn get_attempt(&self, payment_hash: Hash256, attempt_id: u64) -> Option<Attempt>;
+    fn get_attempt(
+        &self,
+        payment_hash: impl Into<PaymentSessionKey>,
+        attempt_id: u64,
+    ) -> Option<Attempt>;
     fn insert_attempt(&self, attempt: Attempt);
-    fn get_attempts(&self, payment_hash: Hash256) -> Vec<Attempt>;
+    fn get_attempts(&self, payment_hash: impl Into<PaymentSessionKey>) -> Vec<Attempt>;
     /// Deletes all attempts and their channel index entries for the given payment hash.
-    fn delete_attempts(&self, payment_hash: Hash256);
-    /// Deletes attempts that have not settled yet, keeping `Success` attempts and
-    /// their channel index entries.
-    ///
-    /// Retrying a failed payment must not forget value that was already delivered.
-    /// Keeping settled attempts lets the rebuilt session derive the unpaid remainder
-    /// instead of re-dispatching the full payment amount.
-    fn delete_unsettled_attempts(&self, payment_hash: Hash256);
+    fn delete_attempts(&self, payment_hash: impl Into<PaymentSessionKey>);
+    /// Deletes unsettled attempts, retaining delivered value and its channel index.
+    fn delete_unsettled_attempts(&self, payment_hash: impl Into<PaymentSessionKey>);
     /// Clears only the channel index entries for attempts, keeping the attempt records.
-    fn clear_attempts_channel_index(&self, payment_hash: Hash256);
+    fn clear_attempts_channel_index(&self, payment_hash: impl Into<PaymentSessionKey>);
     /// Returns attempts that should be woken by a ChannelReady scan.
     ///
     /// Retrying attempts are always returned. Created attempts are returned only
@@ -3507,3 +3513,6 @@ mod jit_fee_tests {
         assert!(choose_jit_trampoline_fees(generous, minimal, 100, 1_000, 1_100).is_err());
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

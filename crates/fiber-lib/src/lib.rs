@@ -1,6 +1,16 @@
 mod config;
 #[cfg(all(not(debug_assertions), feature = "debug-add-tlc"))]
 compile_error!("debug-add-tlc must not be enabled in release builds");
+// A native build needs a concrete store backend. Without one every `fiber_store::Store` import
+// fails, and none of those errors names the missing feature.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(feature = "rocksdb"),
+    not(feature = "sqlite")
+))]
+compile_error!(
+    "a native build needs a store backend: enable the `rocksdb` feature (the default in fiber-bin) or the `sqlite` feature"
+);
 
 #[cfg(feature = "metrics")]
 pub mod metrics;
@@ -22,8 +32,19 @@ pub mod cch;
 #[cfg(not(target_arch = "wasm32"))]
 pub use cch::{CchActor, CchConfig};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lsp_config;
+pub(crate) mod rpc_scope;
+#[cfg(not(target_arch = "wasm32"))]
+pub use lsp_config::LspConfig;
+#[cfg(all(not(target_arch = "wasm32"), feature = "lsp"))]
+pub mod lsp;
+#[cfg(all(target_arch = "wasm32", feature = "lsp"))]
+pub(crate) mod lsp;
+
 pub mod invoice;
 pub mod rpc;
+pub mod signing;
 pub mod store;
 #[cfg(feature = "watchtower")]
 pub mod watchtower;

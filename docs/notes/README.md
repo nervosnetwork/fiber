@@ -8,3 +8,6 @@ more readable and more maintainable way. Below is a few use cases for these note
 
 
 This is inspired by the notes in GHC source code. See [The Notes of GHC](https://www.stackbuilders.com/blog/the-notes-of-ghc/).
+
+The hosted LSP architecture, payment delivery, and remote signer integration
+are documented in the [Hosted LSP guide](../lsp.md).

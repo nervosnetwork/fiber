@@ -17,7 +17,7 @@ use crate::cch::actor::CchMessage;
 use crate::cch::trackers::CchTrackingEvent;
 use crate::cch::CchError;
 use crate::fiber::{
-    network::SendPaymentResponse, payment::SendPaymentCommand, NetworkActorCommand,
+    network::SendPaymentResponse, payment::SendPaymentCommand, FiberActorCommand,
     NetworkActorMessage, ASSUME_NETWORK_ACTOR_ALIVE,
 };
 use crate::invoice::{CancelInvoiceError, CkbInvoice, CkbInvoiceStatus, SettleInvoiceError};
@@ -476,6 +476,7 @@ impl CchFiberAgentHttpBackend {
     pub async fn get_payment(&self, payment_hash: Hash256) -> Result<GetPaymentCommandResult> {
         let params = GetPaymentCommandParams {
             payment_hash: payment_hash.into(),
+            tenant_id: None,
         };
         Ok(self
             .client
@@ -509,7 +510,7 @@ impl CchFiberAgent {
         let Self::InProcess { network_actor } = self;
         let invoice_cloned = invoice.clone();
         let message = move |rpc_reply| -> NetworkActorMessage {
-            NetworkActorMessage::Command(NetworkActorCommand::AddInvoice(
+            NetworkActorMessage::new_command(FiberActorCommand::AddInvoice(
                 invoice.clone(),
                 None,
                 rpc_reply,
@@ -528,7 +529,7 @@ impl CchFiberAgent {
     ) -> Result<PaymentStatus> {
         let Self::InProcess { network_actor } = self;
         let message = |rpc_reply| -> NetworkActorMessage {
-            NetworkActorMessage::Command(NetworkActorCommand::SendPayment(
+            NetworkActorMessage::new_command(FiberActorCommand::SendPayment(
                 SendPaymentCommand {
                     invoice: Some(pay_req),
                     tlc_expiry_limit,
@@ -552,7 +553,7 @@ impl CchFiberAgent {
     ) -> Result<(), CchFiberSettleInvoiceError> {
         let Self::InProcess { network_actor } = self;
         let command = move |rpc_reply| -> NetworkActorMessage {
-            NetworkActorMessage::Command(NetworkActorCommand::SettleInvoice(
+            NetworkActorMessage::new_command(FiberActorCommand::SettleInvoice(
                 payment_hash,
                 payment_preimage,
                 rpc_reply,
@@ -570,7 +571,7 @@ impl CchFiberAgent {
     ) -> Result<(), CchFiberCancelInvoiceError> {
         let Self::InProcess { network_actor } = self;
         let command = move |rpc_reply| -> NetworkActorMessage {
-            NetworkActorMessage::Command(NetworkActorCommand::CancelInvoice(
+            NetworkActorMessage::new_command(FiberActorCommand::CancelInvoice(
                 payment_hash,
                 rpc_reply,
             ))
@@ -618,7 +619,7 @@ impl CchFiberAgentRef {
                 let invoice_cloned = invoice.clone();
                 let payment_hash = *invoice.payment_hash();
                 let msg = move |tx: RpcReplyPort<Result<(), crate::invoice::InvoiceError>>| {
-                    NetworkActorMessage::Command(NetworkActorCommand::AddInvoice(
+                    NetworkActorMessage::new_command(FiberActorCommand::AddInvoice(
                         invoice.clone(),
                         None,
                         tx,
@@ -671,7 +672,7 @@ impl CchFiberAgentRef {
                 let result = ractor::call_t!(
                     network_actor,
                     |port| {
-                        NetworkActorMessage::Command(NetworkActorCommand::GetInvoice(
+                        NetworkActorMessage::new_command(FiberActorCommand::GetInvoice(
                             payment_hash,
                             port,
                         ))
@@ -720,7 +721,7 @@ impl CchFiberAgentRef {
         match self {
             Self::InProcess(network_actor) => {
                 let msg = move |tx| {
-                    NetworkActorMessage::Command(NetworkActorCommand::SendPayment(
+                    NetworkActorMessage::new_command(FiberActorCommand::SendPayment(
                         SendPaymentCommand {
                             invoice: Some(outgoing_pay_req.clone()),
                             tlc_expiry_limit: tlc_limit,
@@ -777,7 +778,7 @@ impl CchFiberAgentRef {
                 let pay_req = outgoing_pay_req.clone();
                 forward!(
                     network_actor,
-                    |tx| NetworkActorMessage::Command(NetworkActorCommand::SendPayment(
+                    |tx| NetworkActorMessage::new_command(FiberActorCommand::SendPayment(
                         SendPaymentCommand {
                             invoice: Some(pay_req),
                             tlc_expiry_limit: tlc_limit,
@@ -828,8 +829,8 @@ impl CchFiberAgentRef {
         match self {
             Self::InProcess(network_actor) => forward!(
                 network_actor,
-                |port| NetworkActorMessage::Command(NetworkActorCommand::GetPayment(
-                    payment_hash,
+                |port| NetworkActorMessage::new_command(FiberActorCommand::GetPayment(
+                    payment_hash.into(),
                     port,
                 )),
                 target_ref,
@@ -877,7 +878,7 @@ impl CchFiberAgentRef {
         match self {
             Self::InProcess(network_actor) => {
                 let cmd = move |tx: RpcReplyPort<Result<(), SettleInvoiceError>>| {
-                    NetworkActorMessage::Command(NetworkActorCommand::SettleInvoice(
+                    NetworkActorMessage::new_command(FiberActorCommand::SettleInvoice(
                         payment_hash,
                         payment_preimage,
                         tx,
@@ -907,7 +908,7 @@ impl CchFiberAgentRef {
         match self {
             Self::InProcess(network_actor) => {
                 let cmd = move |tx: RpcReplyPort<Result<(), CancelInvoiceError>>| {
-                    NetworkActorMessage::Command(NetworkActorCommand::CancelInvoice(
+                    NetworkActorMessage::new_command(FiberActorCommand::CancelInvoice(
                         payment_hash,
                         tx,
                     ))
@@ -1010,60 +1011,4 @@ fn map_get_payment_result(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn http_invoice_expiry_reserves_the_request_timeout_before_deadline() {
-        let request_started_millis = 10_250;
-        let deadline_seconds = 100;
-        let expiry_seconds =
-            bounded_http_invoice_expiry_seconds(deadline_seconds, 10, request_started_millis)
-                .expect("enough time remains");
-        let latest_remote_timestamp_millis =
-            u128::from(request_started_millis) + FIBER_HTTP_REQUEST_TIMEOUT.as_millis() - 1;
-
-        assert!(
-            latest_remote_timestamp_millis + u128::from(expiry_seconds) * 1_000
-                <= u128::from(deadline_seconds) * 1_000
-        );
-    }
-
-    #[test]
-    fn http_invoice_expiry_rejects_an_insufficient_request_window() {
-        let now_millis = 10_250;
-        let now_seconds_ceiling = 11;
-        let min_expiry_seconds = 10;
-        let deadline_seconds =
-            now_seconds_ceiling + FIBER_HTTP_REQUEST_TIMEOUT.as_secs() + min_expiry_seconds - 1;
-
-        assert!(bounded_http_invoice_expiry_seconds(
-            deadline_seconds,
-            min_expiry_seconds,
-            now_millis,
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn cancel_invoice_error_classification_uses_error_type() {
-        assert!(matches!(
-            CchFiberCancelInvoiceError::from(CancelInvoiceError::InvoiceNotFound),
-            CchFiberCancelInvoiceError::Permanent(_)
-        ));
-        assert!(matches!(
-            CchFiberCancelInvoiceError::from(CancelInvoiceError::InvoiceAlreadyPaid),
-            CchFiberCancelInvoiceError::Permanent(_)
-        ));
-        assert!(matches!(
-            CchFiberCancelInvoiceError::from(CancelInvoiceError::PaymentPreimageAlreadyExists),
-            CchFiberCancelInvoiceError::Permanent(_)
-        ));
-        assert!(matches!(
-            CchFiberCancelInvoiceError::from(CancelInvoiceError::InternalError(
-                "store failure".to_string()
-            )),
-            CchFiberCancelInvoiceError::Transient(_)
-        ));
-    }
-}
+mod tests;

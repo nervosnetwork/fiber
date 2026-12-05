@@ -8,6 +8,8 @@ use crate::fiber::gossip::get_gossip_actor_name;
 use crate::fiber::gossip::GossipActorMessage;
 use crate::fiber::graph::NetworkGraphStateStore;
 use crate::fiber::network::*;
+#[cfg(test)]
+use crate::fiber::onchain_tlc_reconcile::TrackedSettlementTlc;
 use crate::fiber::payment::PaymentSessionExt;
 use crate::fiber::payment::SendPaymentCommand;
 use crate::fiber::payment::SendPaymentWithRouterCommand;
@@ -27,12 +29,16 @@ use crate::rpc::config::RpcConfig;
 use crate::rpc::invoice::{InvoiceResult, NewInvoiceParams};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::rpc::server::start_rpc;
+#[cfg(test)]
+use crate::tests::hooks::TestCommand;
 use ckb_sdk::core::TransactionBuilder;
 use ckb_types::core::FeeRate;
 use ckb_types::{
     core::{tx_pool::TxStatus, TransactionView},
     packed::{OutPoint, Script},
 };
+#[cfg(test)]
+use fiber_types::ChannelData;
 use fiber_types::TLCId;
 use fiber_types::TlcInfo;
 #[cfg(not(target_arch = "wasm32"))]
@@ -91,7 +97,7 @@ use crate::{
     ckb::CkbChainMessage,
     fiber::graph::NetworkGraph,
     fiber::network::{
-        NetworkActor, NetworkActorCommand, NetworkActorMessage, NetworkActorStartArguments,
+        FiberActorCommand, NetworkActor, NetworkActorMessage, NetworkActorStartArguments,
     },
     fiber::Hash256,
     tasks::{new_tokio_cancellation_token, new_tokio_task_tracker},
@@ -189,8 +195,10 @@ pub fn init_tracing() {
 
 pub fn gen_rpc_config() -> RpcConfig {
     RpcConfig {
-        listening_addr: None,
+        listening_addr: Some("127.0.0.1:0".to_string()),
+        ws_listening_addr: None,
         biscuit_public_key: None,
+        biscuit_private_key_path: None,
         enabled_modules: vec![
             "info".to_string(),
             "channel".to_string(),
@@ -248,8 +256,7 @@ pub fn mock_ecdsa_signature() -> EcdsaSignature {
 /// commitment-owner nonce the protocol signs with.
 pub fn assert_v2_session_durable(state: &crate::fiber::channel::ChannelActorState) {
     assert_eq!(
-        state.session.own.owner,
-        state.signer.funding_key.pubkey(),
+        state.session.own.owner, state.local_channel_public_keys.funding_pubkey,
         "V2 session must be persisted and bound to the funding key"
     );
     assert!(
@@ -276,6 +283,7 @@ pub fn generate_store() -> (Store, ()) {
 
 #[derive(Debug)]
 pub struct NetworkNode {
+    pub signing_events: crate::signing::SigningEvents,
     /// The base directory of the node, will be deleted after this struct dropped.
     pub base_dir: Arc<TempDir>,
     pub node_name: Option<String>,
@@ -313,14 +321,14 @@ pub struct NetworkNodeConfig {
 }
 
 impl NetworkNodeConfig {
-    /// Use an existing database, including one reopened by a persistence test.
+    pub fn builder() -> NetworkNodeConfigBuilder {
+        NetworkNodeConfigBuilder::new()
+    }
+
+    /// Use a supplied store, including a reopened database or a hosted tenant namespace.
     pub fn with_store(mut self, store: Store) -> Self {
         self.store = store;
         self
-    }
-
-    pub fn builder() -> NetworkNodeConfigBuilder {
-        NetworkNodeConfigBuilder::new()
     }
 }
 
@@ -470,7 +478,7 @@ pub(crate) async fn create_channel_with_nodes(
     params: ChannelParameters,
 ) -> Result<(Hash256, Hash256), String> {
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: node_b.pubkey,
                 public: params.public,
@@ -506,7 +514,7 @@ pub(crate) async fn create_channel_with_nodes(
         .await;
 
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::AcceptChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::AcceptChannel(
             AcceptChannelCommand {
                 temp_channel_id: open_channel_result.channel_id,
                 funding_amount: params.node_b_funding_amount,
@@ -780,14 +788,16 @@ impl NetworkNode {
         let remaining = NonZeroUsize::new(count).expect("positive hold count");
         tokio::time::timeout(event_wait_timeout(), async {
             call!(self.network_actor, |reply| {
-                NetworkActorMessage::new_command(NetworkActorCommand::SetTestFiberMessageHold(
-                    TestFiberMessageHold {
-                        target,
-                        channel_id,
-                        kind,
-                        remaining,
-                    },
-                    reply,
+                NetworkActorMessage::new_command(FiberActorCommand::Test(
+                    TestCommand::SetMessageHold(
+                        TestFiberMessageHold {
+                            target,
+                            channel_id,
+                            kind,
+                            remaining,
+                        },
+                        reply,
+                    ),
                 ))
             })
         })
@@ -814,8 +824,8 @@ impl NetworkNode {
     pub async fn release_held_fiber_messages(&self) {
         tokio::time::timeout(event_wait_timeout(), async {
             call!(self.network_actor, |reply| {
-                NetworkActorMessage::new_command(NetworkActorCommand::ReleaseTestHeldFiberMessages(
-                    reply,
+                NetworkActorMessage::new_command(FiberActorCommand::Test(
+                    TestCommand::ReleaseHeldMessages(reply),
                 ))
             })
         })
@@ -829,8 +839,8 @@ impl NetworkNode {
     pub async fn discard_held_fiber_messages(&self) {
         let _ = tokio::time::timeout(event_wait_timeout(), async {
             call!(self.network_actor, |reply| {
-                NetworkActorMessage::new_command(NetworkActorCommand::TakeTestHeldFiberMessages(
-                    reply,
+                NetworkActorMessage::new_command(FiberActorCommand::Test(
+                    TestCommand::TakeHeldMessages(reply),
                 ))
             })
         })
@@ -843,8 +853,8 @@ impl NetworkNode {
     pub async fn get_held_fiber_message_count(&self) -> usize {
         tokio::time::timeout(event_wait_timeout(), async {
             call!(self.network_actor, |reply| {
-                NetworkActorMessage::new_command(NetworkActorCommand::GetTestHeldFiberMessageCount(
-                    reply,
+                NetworkActorMessage::new_command(FiberActorCommand::Test(
+                    TestCommand::HeldMessageCount(reply),
                 ))
             })
         })
@@ -897,7 +907,7 @@ impl NetworkNode {
         channel_id: Hash256,
     ) -> Option<ActorRef<ChannelActorMessage>> {
         let message = |reply| {
-            NetworkActorMessage::Command(NetworkActorCommand::GetChannelActor(channel_id, reply))
+            NetworkActorMessage::new_command(FiberActorCommand::GetChannelActor(channel_id, reply))
         };
         tokio::time::timeout(event_wait_timeout(), async {
             call!(self.network_actor, message)
@@ -946,7 +956,7 @@ impl NetworkNode {
             .expect("cancel success");
         self.network_actor
             .send_message(NetworkActorMessage::new_command(
-                NetworkActorCommand::SettleHoldTlcSet(*payment_hash),
+                FiberActorCommand::SettleHoldTlcSet(*payment_hash),
             ))
             .expect("network actor alive");
     }
@@ -961,7 +971,7 @@ impl NetworkNode {
         preimage: Hash256,
     ) -> Result<(), String> {
         let message = |rpc_reply| -> NetworkActorMessage {
-            NetworkActorMessage::Command(NetworkActorCommand::SettleInvoice(
+            NetworkActorMessage::new_command(FiberActorCommand::SettleInvoice(
                 *payment_hash,
                 preimage,
                 rpc_reply,
@@ -978,7 +988,7 @@ impl NetworkNode {
         command: SendPaymentCommand,
     ) -> Result<SendPaymentResponse, String> {
         let message = |rpc_reply| -> NetworkActorMessage {
-            NetworkActorMessage::Command(NetworkActorCommand::SendPayment(command, rpc_reply))
+            NetworkActorMessage::new_command(FiberActorCommand::SendPayment(command, rpc_reply))
         };
 
         call!(self.network_actor, message).expect("source_node alive")
@@ -1069,7 +1079,7 @@ impl NetworkNode {
         command: SendPaymentWithRouterCommand,
     ) -> Result<SendPaymentResponse, String> {
         let message = |rpc_reply| -> NetworkActorMessage {
-            NetworkActorMessage::Command(NetworkActorCommand::SendPaymentWithRouter(
+            NetworkActorMessage::new_command(FiberActorCommand::SendPaymentWithRouter(
                 command, rpc_reply,
             ))
         };
@@ -1079,7 +1089,7 @@ impl NetworkNode {
 
     pub async fn build_router(&self, command: BuildRouterCommand) -> Result<PaymentRouter, String> {
         let message = |rpc_reply| -> NetworkActorMessage {
-            NetworkActorMessage::Command(NetworkActorCommand::BuildPaymentRouter(
+            NetworkActorMessage::new_command(FiberActorCommand::BuildPaymentRouter(
                 command, rpc_reply,
             ))
         };
@@ -1089,7 +1099,9 @@ impl NetworkNode {
 
     pub async fn send_abandon_channel(&self, channel_id: Hash256) -> Result<(), String> {
         let message = |rpc_reply| -> NetworkActorMessage {
-            NetworkActorMessage::Command(NetworkActorCommand::AbandonChannel(channel_id, rpc_reply))
+            NetworkActorMessage::new_command(FiberActorCommand::AbandonChannel(
+                channel_id, rpc_reply,
+            ))
         };
         call!(self.network_actor, message).expect("node_a alive")
     }
@@ -1100,7 +1112,7 @@ impl NetworkNode {
         force: bool,
     ) -> std::result::Result<(), String> {
         let message = |rpc_reply| -> NetworkActorMessage {
-            NetworkActorMessage::Command(NetworkActorCommand::ControlFiberChannel(
+            NetworkActorMessage::new_command(FiberActorCommand::ControlFiberChannel(
                 ChannelCommandWithId {
                     channel_id,
                     command: ChannelCommand::Shutdown(
@@ -1124,12 +1136,12 @@ impl NetworkNode {
         channel_id: Hash256,
         force: bool,
     ) {
-        use crate::fiber::NetworkActorEvent::ClosingTransactionConfirmed;
+        use crate::fiber::FiberActorEvent::ClosingTransactionConfirmed;
 
         let tx_hash = TransactionBuilder::default().build().hash();
         let event = ClosingTransactionConfirmed(pubkey, channel_id, tx_hash, force, true);
         self.network_actor
-            .send_message(NetworkActorMessage::Event(event))
+            .send_message(NetworkActorMessage::new_event(event))
             .expect("network actor alive");
     }
 
@@ -1187,7 +1199,7 @@ impl NetworkNode {
 
     pub async fn get_inflight_payment_count(&self) -> u32 {
         let message = |rpc_reply| {
-            NetworkActorMessage::Command(NetworkActorCommand::GetInflightPaymentCount(rpc_reply))
+            NetworkActorMessage::new_command(FiberActorCommand::GetInflightPaymentCount(rpc_reply))
         };
         call!(self.network_actor, message)
             .expect("source_node alive")
@@ -1310,7 +1322,10 @@ impl NetworkNode {
 
     pub async fn get_payment_result(&self, payment_hash: Hash256) -> SendPaymentResponse {
         let message = |rpc_reply| -> NetworkActorMessage {
-            NetworkActorMessage::Command(NetworkActorCommand::GetPayment(payment_hash, rpc_reply))
+            NetworkActorMessage::new_command(FiberActorCommand::GetPayment(
+                payment_hash.into(),
+                rpc_reply,
+            ))
         };
         call!(self.network_actor, message)
             .expect("node_a alive")
@@ -1480,8 +1495,9 @@ impl NetworkNode {
     }
 
     pub async fn node_info(&self) -> NodeInfoResponse {
-        let message =
-            |rpc_reply| NetworkActorMessage::Command(NetworkActorCommand::NodeInfo((), rpc_reply));
+        let message = |rpc_reply| {
+            NetworkActorMessage::new_command(PublicNetworkCommand::NodeInfo((), rpc_reply))
+        };
 
         call!(self.network_actor, message)
             .expect("node_a alive")
@@ -1494,10 +1510,10 @@ impl NetworkNode {
         reload_params: Option<ReloadParams>,
     ) {
         let channel_id = state.id;
-        self.store.insert_channel_actor_state(state);
+        self.store.insert_channel_actor_state_for_test(state);
         self.network_actor
-            .send_message(NetworkActorMessage::Command(
-                NetworkActorCommand::ControlFiberChannel(ChannelCommandWithId {
+            .send_message(NetworkActorMessage::new_command(
+                FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
                     channel_id,
                     command: ChannelCommand::ReloadState(reload_params.unwrap_or_default()),
                 }),
@@ -1539,7 +1555,7 @@ impl NetworkNode {
         // Mutate the live actor: an external snapshot write can be overwritten before ReloadState.
         ractor::call_t!(
             self.network_actor,
-            |reply| NetworkActorMessage::new_command(NetworkActorCommand::ControlFiberChannel(
+            |reply| NetworkActorMessage::new_command(FiberActorCommand::ControlFiberChannel(
                 ChannelCommandWithId {
                     channel_id,
                     command: ChannelCommand::TestDisableTlc(reply),
@@ -1548,6 +1564,34 @@ impl NetworkNode {
             5000
         )
         .expect("channel actor durably disables outbound TLCs");
+    }
+
+    pub async fn handle_shutdown_command_without_check(
+        &self,
+        channel_id: Hash256,
+        command: ShutdownCommand,
+    ) {
+        let state = self.get_channel_actor_state(channel_id);
+        let nonce_seed: [u8; 32] = gen_rand_sha256_hash().into();
+        self.network_actor
+            .send_message(NetworkActorMessage::new_command(
+                FiberActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
+                    state.get_remote_pubkey(),
+                    FiberMessage::shutdown_v2(crate::fiber::types::ShutdownV2 {
+                        channel_id: state.get_id(),
+                        close_script: command
+                            .close_script
+                            .clone()
+                            .unwrap_or_else(|| state.local_shutdown_script.clone()),
+                        fee_rate: command
+                            .fee_rate
+                            .unwrap_or(FeeRate::from_u64(state.commitment_fee_rate))
+                            .as_u64(),
+                        closing_nonce: musig2::SecNonce::build(nonce_seed).build().public_nonce(),
+                    }),
+                )),
+            ))
+            .expect(ASSUME_NETWORK_ACTOR_ALIVE);
     }
 
     pub async fn send_shutdown_command_to_channel(
@@ -1559,7 +1603,7 @@ impl NetworkNode {
         let rpc_reply = RpcReplyPort::from(send);
         self.network_actor
             .send_message(NetworkActorMessage::new_command(
-                NetworkActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
                     channel_id,
                     command: ChannelCommand::Shutdown(command, rpc_reply),
                 }),
@@ -1569,7 +1613,7 @@ impl NetworkNode {
 
     pub async fn update_channel_with_command(&self, channel_id: Hash256, command: UpdateCommand) {
         let message = |rpc_reply| -> NetworkActorMessage {
-            NetworkActorMessage::Command(NetworkActorCommand::ControlFiberChannel(
+            NetworkActorMessage::new_command(FiberActorCommand::ControlFiberChannel(
                 ChannelCommandWithId {
                     channel_id,
                     command: ChannelCommand::Update(command, rpc_reply),
@@ -1582,7 +1626,8 @@ impl NetworkNode {
     }
 
     pub async fn update_node_features(&self, features: FeatureVector) {
-        let message = NetworkActorMessage::Command(NetworkActorCommand::UpdateFeatures(features));
+        let message =
+            NetworkActorMessage::new_command(PublicNetworkCommand::UpdateFeatures(features));
 
         self.network_actor
             .send_message(message)
@@ -1602,8 +1647,8 @@ impl NetworkNode {
     }
 
     pub async fn retry_send_payment(&self, payment_hash: Hash256, attempt_id: Option<u64>) {
-        let message = NetworkActorMessage::Event(NetworkActorEvent::RetrySendPayment(
-            payment_hash,
+        let message = NetworkActorMessage::new_event(FiberActorEvent::RetrySendPayment(
+            payment_hash.into(),
             attempt_id,
         ));
 
@@ -1698,6 +1743,7 @@ impl NetworkNode {
             true,
         )));
 
+        let signing_events = crate::signing::SigningEvents::default();
         let network_actor = Actor::spawn_linked(
             Some(format!("network actor at {}", base_dir.to_str())),
             NetworkActor::new(
@@ -1707,7 +1753,8 @@ impl NetworkNode {
                 None,
                 network_graph.clone(),
                 chain_client.clone(),
-            ),
+            )
+            .with_signing_events(signing_events.channels(None)),
             NetworkActorStartArguments {
                 config: fiber_config.clone(),
                 tracker: new_tokio_task_tracker(),
@@ -1786,17 +1833,20 @@ impl NetworkNode {
                     Some(fiber_config.clone()),
                     Some(network_actor.clone()),
                     None,
+                    None,
                     store.clone(),
                     None,
                     Some(network_graph.clone()),
                     root.get_cell(),
                     None,
+                    signing_events.clone(),
                     #[cfg(debug_assertions)]
                     None,
                     #[cfg(debug_assertions)]
                     None,
                 )
                 .await
+                .map(|server| (server.handle, server.http_address))
                 .unwrap(),
             )
         } else {
@@ -1804,6 +1854,7 @@ impl NetworkNode {
         };
 
         Self {
+            signing_events,
             base_dir,
             node_name,
             store,
@@ -1850,7 +1901,7 @@ impl NetworkNode {
     pub fn send_init_peer_message(&self, remote_pubkey: Pubkey, message: Init) {
         self.network_actor
             .send_message(NetworkActorMessage::new_command(
-                crate::fiber::NetworkActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
+                crate::fiber::FiberActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
                     remote_pubkey,
                     FiberMessage::Init(message),
                 )),
@@ -1997,7 +2048,7 @@ impl NetworkNode {
         );
 
         let result = call!(self.network_actor, |rpc_reply| {
-            NetworkActorMessage::Command(NetworkActorCommand::ConnectPeer(
+            NetworkActorMessage::new_command(PublicNetworkCommand::ConnectPeer(
                 peer_addr.clone(),
                 false,
                 crate::fiber::network::PeerConnectSource::Manual,
@@ -2454,7 +2505,7 @@ async fn test_connect_to_other_node_on_additional_listening_address() {
     let peer_addr = node_b.listening_addrs[1].clone();
 
     call!(node_a.network_actor, |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::ConnectPeer(
+        NetworkActorMessage::new_command(PublicNetworkCommand::ConnectPeer(
             peer_addr,
             false,
             crate::fiber::network::PeerConnectSource::Manual,
@@ -2476,4 +2527,26 @@ async fn test_connect_to_other_node_on_additional_listening_address() {
 async fn test_restart_network_node() {
     let mut node = NetworkNode::new().await;
     node.restart().await;
+}
+
+/// Re-verify a settlement witness against the channel commitment lock, as the
+/// watchtower does, and return the TLCs it settles.
+#[cfg(test)]
+pub(crate) fn verified_tracked_settlement_tlcs(
+    lock: &Script,
+    channel: &ChannelData,
+    expected_remote: bool,
+) -> Option<Vec<TrackedSettlementTlc>> {
+    let (for_remote, _, snapshot) =
+        crate::fiber::onchain_tlc_reconcile::verify_and_select_settlement_data(channel, lock)?;
+    if for_remote != expected_remote {
+        return None;
+    }
+    Some(
+        crate::fiber::onchain_tlc_reconcile::tracked_settlement_tlcs(
+            snapshot,
+            for_remote,
+            channel.channel_features,
+        ),
+    )
 }

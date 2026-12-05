@@ -5,10 +5,10 @@ GRCOV_EXCL_START = ^\s*((log::|tracing::)?(trace|debug|info|warn|error)|(debug_)
 GRCOV_EXCL_STOP  = ^\s*\)(;)?$$
 GRCOV_EXCL_LINE = ^\s*(\})*(\))*(;)*$$|\s*((log::|tracing::)?(trace|debug|info|warn|error)|(debug_)?assert(_eq|_ne|_error_eq))!\(.*\)(;)?$$
 
-NATIVE_PACKAGES = -p fnn -p fiber-bin -p fnn-cli -p fiber-store -p fiber-types -p fiber-json-types
+NATIVE_PACKAGES = -p fnn -p fiber-bin -p fnn-cli -p fiber-store -p fiber-types -p fiber-json-types -p fiber-lsp-sdk -p fiber-lsp-sdk-agent
 # fiber-types is checked separately with its own feature set.
-NATIVE_NO_FIBER_TYPES = -p fnn -p fiber-bin -p fnn-cli -p fiber-store -p fiber-json-types
-WASM_PACKAGES = -p fiber-wasm -p fiber-wasm-db-worker -p fiber-wasm-db-common
+NATIVE_NO_FIBER_TYPES = -p fnn -p fiber-bin -p fnn-cli -p fiber-store -p fiber-json-types -p fiber-lsp-sdk -p fiber-lsp-sdk-agent
+WASM_PACKAGES = -p fiber-wasm -p fiber-wasm-db-worker -p fiber-wasm-db-common -p fiber-lsp-sdk
 
 .PHONY: build-metrics-prof
 build-metrics-prof:
@@ -17,15 +17,18 @@ build-metrics-prof:
 .PHONY: test
 test:
 	RUST_LOG=off cargo nextest run --no-fail-fast $(NATIVE_NO_FIBER_TYPES)
-	RUST_LOG=off cargo nextest run --no-fail-fast --no-default-features --features sqlite $(NATIVE_NO_FIBER_TYPES)
+	RUST_LOG=off cargo nextest run --no-fail-fast --no-default-features --features "sqlite watchtower" $(NATIVE_NO_FIBER_TYPES)
 	RUST_LOG=off cargo nextest run --no-fail-fast -p fiber-types
 
 .PHONY: check
 check:
+	# Default build enables `watchtower` and `lsp`; the explicit no-default-features
+	# lines below also compile the hosted LSP feature out.
 	cargo check --locked
 	cargo check --release --locked
 	cargo check --package fnn --no-default-features --features rocksdb
-	cargo check --no-default-features --features sqlite $(NATIVE_NO_FIBER_TYPES)
+	cargo check --package fnn --no-default-features --features "rocksdb watchtower lsp"
+	cargo check --no-default-features --features "sqlite watchtower" $(NATIVE_NO_FIBER_TYPES)
 	rustup target add wasm32-unknown-unknown
 	cargo check --target wasm32-unknown-unknown -p fiber-types --all-features
 
@@ -48,7 +51,7 @@ fmt:
 	cargo fmt --all -- --check
 
 coverage-clean:
-	rm -rf "${CARGO_TARGET_DIR}/*.profraw" "${GRCOV_OUTPUT}" "${GRCOV_OUTPUT:.info=}"
+	rm -rf ${CARGO_TARGET_DIR}/*.profraw "${GRCOV_OUTPUT}" "${GRCOV_OUTPUT:.info=}"
 
 coverage-install-tools:
 	rustup component add llvm-tools-preview
@@ -56,9 +59,12 @@ coverage-install-tools:
 
 coverage-run-unittests:
 	mkdir -p "${COVERAGE_PROFRAW_DIR}"
-	rm -f "${COVERAGE_PROFRAW_DIR}/*.profraw"
+	rm -f ${COVERAGE_PROFRAW_DIR}/*.profraw
+	# Instrumented builds are ~2x slower, so keep the same thread budget the CI test job uses,
+	# otherwise the timing-sensitive payment/channel tests flake (force close instead of cooperative).
 	RUSTFLAGS="${RUSTFLAGS} -Cinstrument-coverage" \
 		RUST_LOG=off \
+		RUST_TEST_THREADS=2 \
 		LLVM_PROFILE_FILE="${COVERAGE_PROFRAW_DIR}/unittests-%p-%m.profraw" \
 			cargo test -p fnn -p fiber-bin
 
@@ -96,7 +102,7 @@ gen-rpc-doc:
 check-dirty-rpc-doc: gen-rpc-doc
 	git diff --exit-code ./crates/fiber-lib/src/rpc/README.md
 
-MIGRATION_CHECK_VERSION := 0.5.3
+MIGRATION_CHECK_VERSION := 0.5.5
 install-migration-check:
 	@if ! command -v migration-check >/dev/null 2>&1 || [ "$$(migration-check --version | awk '{print $$2}')" != "$(MIGRATION_CHECK_VERSION)" ]; then \
 		echo "Installing migration-check $(MIGRATION_CHECK_VERSION)..."; \

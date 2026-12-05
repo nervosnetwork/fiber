@@ -6,6 +6,7 @@ use crate::fiber::fee::MAX_FUNDING_FEE_RATE;
 use crate::fiber::network::get_chain_hash;
 use crate::fiber::network::onchain_upstream_removed_reason_matches;
 use crate::fiber::tests::settle_tlc_set_command_tests::create_test_channel_state_with_tlc;
+use crate::tests::TestCommand;
 use crate::{
     ckb::{
         tests::test_utils::{
@@ -28,8 +29,8 @@ use crate::{
             Init, OpenChannelV2, ReestablishChannelV2,
         },
         BroadcastMessage, ChannelAnnouncement, ChannelUpdateChannelFlags, Cursor, FeatureVector,
-        NetworkActorCommand, NetworkActorEvent, NetworkActorMessage, NodeAnnouncement, Privkey,
-        Pubkey, SendPaymentData,
+        FiberActorCommand, NetworkActorMessage, NodeAnnouncement, Privkey, Pubkey,
+        PublicNetworkCommand, PublicNetworkEvent, SendPaymentData,
     },
     gen_rand_fiber_public_key, gen_rand_secp256k1_keypair_tuple, gen_rand_sha256_hash,
     invoice::{Currency, InvoiceBuilder},
@@ -132,7 +133,7 @@ async fn test_fiber_message_hold_isolates_and_releases_messages_in_fifo_order() 
     node_a
         .network_actor
         .send_message(NetworkActorMessage::new_command(
-            NetworkActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
+            FiberActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
                 node_b.pubkey,
                 FiberMessage::add_tlc(AddTlc {
                     channel_id: gen_rand_sha256_hash(),
@@ -152,7 +153,7 @@ async fn test_fiber_message_hold_isolates_and_releases_messages_in_fifo_order() 
         node_a
             .network_actor
             .send_message(NetworkActorMessage::new_command(
-                NetworkActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
+                FiberActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
                     node_b.pubkey,
                     FiberMessage::add_tlc(AddTlc {
                         channel_id,
@@ -182,7 +183,7 @@ async fn test_fiber_message_hold_isolates_and_releases_messages_in_fifo_order() 
         node_a
             .network_actor
             .send_message(NetworkActorMessage::new_command(
-                NetworkActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
+                FiberActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
                     node_b.pubkey,
                     FiberMessage::add_tlc(AddTlc {
                         channel_id,
@@ -242,7 +243,7 @@ async fn test_fiber_message_hold_release_cancels_active_hold() {
     node_a
         .network_actor
         .send_message(NetworkActorMessage::new_command(
-            NetworkActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
+            FiberActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
                 node_b.pubkey,
                 FiberMessage::add_tlc(AddTlc {
                     channel_id,
@@ -290,7 +291,7 @@ async fn test_fiber_message_hold_release_retains_unattempted_messages_after_send
     for tlc_id in 0..2 {
         node.network_actor
             .send_message(NetworkActorMessage::new_command(
-                NetworkActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
+                FiberActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
                     target,
                     FiberMessage::add_tlc(AddTlc {
                         channel_id,
@@ -309,8 +310,8 @@ async fn test_fiber_message_hold_release_retains_unattempted_messages_after_send
 
     let result = tokio::time::timeout(event_wait_timeout(), async {
         call!(node.network_actor, |reply| {
-            NetworkActorMessage::new_command(NetworkActorCommand::ReleaseTestHeldFiberMessages(
-                reply,
+            NetworkActorMessage::new_command(FiberActorCommand::Test(
+                TestCommand::ReleaseHeldMessages(reply),
             ))
         })
     })
@@ -323,7 +324,9 @@ async fn test_fiber_message_hold_release_retains_unattempted_messages_after_send
 
     let remaining = tokio::time::timeout(event_wait_timeout(), async {
         call!(node.network_actor, |reply| {
-            NetworkActorMessage::new_command(NetworkActorCommand::TakeTestHeldFiberMessages(reply))
+            NetworkActorMessage::new_command(FiberActorCommand::Test(
+                TestCommand::TakeHeldMessages(reply),
+            ))
         })
     })
     .await
@@ -435,17 +438,17 @@ async fn relay_onchain_tlc_remove_does_not_block_network_actor() {
     .expect("spawn delayed channel actor");
 
     call!(node.network_actor, |reply| {
-        NetworkActorMessage::new_command(NetworkActorCommand::InstallTestChannelActor(
+        NetworkActorMessage::new_command(FiberActorCommand::Test(TestCommand::InstallChannelActor(
             forwarding_channel_id,
             channel_actor,
             reply,
-        ))
+        )))
     })
     .expect("network actor alive");
 
     node.network_actor
         .send_message(NetworkActorMessage::new_command(
-            NetworkActorCommand::RelayOnChainTlcRemove {
+            FiberActorCommand::RelayOnChainTlcRemove {
                 downstream_channel_id: gen_rand_sha256_hash(),
                 downstream_tlc_id: TLCId::Offered(1),
                 forwarding_channel_id,
@@ -475,7 +478,7 @@ fn create_invalid_node_announcement_message() -> BroadcastMessage {
 
 async fn list_connected_peers(node: &NetworkNode) -> Vec<crate::fiber::network::PeerInfo> {
     call!(node.network_actor, |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::ListPeers((), rpc_reply))
+        NetworkActorMessage::new_command(PublicNetworkCommand::ListPeers((), rpc_reply))
     })
     .expect("node alive")
     .expect("list peers")
@@ -1290,8 +1293,8 @@ async fn test_query_missing_broadcast_message() {
 
     node1
         .network_actor
-        .send_message(NetworkActorMessage::Command(
-            NetworkActorCommand::BroadcastMessages(vec![
+        .send_message(NetworkActorMessage::new_command(
+            PublicNetworkCommand::BroadcastMessages(vec![
                 BroadcastMessageWithTimestamp::ChannelUpdate(channel_update.clone()),
             ]),
         ))
@@ -1494,6 +1497,52 @@ async fn test_sync_node_announcement_on_startup() {
 }
 
 #[tokio::test]
+async fn test_node_info_graph_sync_status() {
+    init_tracing();
+
+    let mut node = NetworkNode::new_with_node_name("graph-sync-status").await;
+    assert_eq!(node.node_info().await.synced_to_graph, Some(false));
+
+    let mut peer = NetworkNode::new_with_node_name("graph-sync-peer").await;
+    node.connect_to(&mut peer).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if node.node_info().await.synced_to_graph == Some(true) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("active graph sync completes");
+
+    node.network_actor
+        .send_message(NetworkActorMessage::new_command(
+            PublicNetworkCommand::DisconnectPeer(
+                peer.pubkey,
+                PeerDisconnectReason::Requested,
+                None,
+            ),
+        ))
+        .expect("node alive");
+    peer.expect_event(|event| match event {
+        NetworkServiceEvent::PeerDisConnected(pubkey, _) => pubkey == &node.pubkey,
+        _ => false,
+    })
+    .await;
+    assert_eq!(node.node_info().await.synced_to_graph, Some(true));
+}
+
+#[tokio::test]
+async fn test_node_info_graph_sync_disabled() {
+    let config = NetworkNodeConfigBuilder::new()
+        .fiber_config_updater(|config| config.sync_network_graph = Some(false))
+        .build();
+    let node = NetworkNode::new_with_config(config).await;
+    assert_eq!(node.node_info().await.synced_to_graph, None);
+}
+
+#[tokio::test]
 async fn test_disconnected_finished_active_sync_peer_releases_budget() {
     init_tracing();
 
@@ -1516,7 +1565,7 @@ async fn test_disconnected_finished_active_sync_peer_releases_budget() {
     victim
         .network_actor
         .send_message(NetworkActorMessage::new_command(
-            NetworkActorCommand::DisconnectPeer(
+            PublicNetworkCommand::DisconnectPeer(
                 empty_peer.pubkey,
                 PeerDisconnectReason::Requested,
                 None,
@@ -2002,7 +2051,7 @@ async fn test_exceeding_inbound_peer_budget_evicts_oldest_no_channel_peer_immedi
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
     let peers = call!(target.network_actor, |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::ListPeers((), rpc_reply))
+        NetworkActorMessage::new_command(PublicNetworkCommand::ListPeers((), rpc_reply))
     })
     .expect("target alive")
     .expect("list peers");
@@ -2047,7 +2096,7 @@ async fn test_inbound_peer_with_channel_does_not_consume_no_channel_peer_budget(
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
     let peers = call!(target.network_actor, |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::ListPeers((), rpc_reply))
+        NetworkActorMessage::new_command(PublicNetworkCommand::ListPeers((), rpc_reply))
     })
     .expect("target alive")
     .expect("list peers");
@@ -2103,7 +2152,7 @@ async fn test_inbound_peer_with_only_closed_channels_consumes_no_channel_peer_bu
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
     let peers = call!(target.network_actor, |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::ListPeers((), rpc_reply))
+        NetworkActorMessage::new_command(PublicNetworkCommand::ListPeers((), rpc_reply))
     })
     .expect("target alive")
     .expect("list peers");
@@ -2150,7 +2199,7 @@ async fn test_new_inbound_peer_can_open_channel_after_replacing_oldest_no_channe
         .await;
 
     let peers = call!(target.network_actor, |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::ListPeers((), rpc_reply))
+        NetworkActorMessage::new_command(PublicNetworkCommand::ListPeers((), rpc_reply))
     })
     .expect("target alive")
     .expect("list peers");
@@ -2166,7 +2215,7 @@ async fn test_new_inbound_peer_can_open_channel_after_replacing_oldest_no_channe
 
     let target_pubkey = target.pubkey;
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: target_pubkey,
                 public: true,
@@ -2260,7 +2309,7 @@ async fn test_repeated_nonexistent_channel_messages_trigger_disconnect_and_temp_
     for _ in 0..20 {
         peer.network_actor
             .send_message(NetworkActorMessage::new_command(
-                NetworkActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
+                FiberActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
                     target.pubkey,
                     FiberMessage::reestablish_channel_v2(ReestablishChannelV2 {
                         channel_id: gen_rand_sha256_hash(),
@@ -2487,7 +2536,7 @@ async fn test_saving_and_connecting_to_node() {
     node2
         .network_actor
         .send_message(NetworkActorMessage::new_command(
-            NetworkActorCommand::SavePeerAddress(node1_address),
+            PublicNetworkCommand::SavePeerAddress(node1_address),
         ))
         .expect("send message to network actor");
 
@@ -2716,7 +2765,7 @@ async fn test_abort_funding_on_building_funding_tx() {
 
     // Use a huge amount to fail the funding
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: node_b.pubkey,
                 public: true,
@@ -2750,7 +2799,7 @@ async fn test_abort_funding_on_building_funding_tx() {
         })
         .await;
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::AcceptChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::AcceptChannel(
             AcceptChannelCommand {
                 temp_channel_id: open_channel_result.channel_id,
                 funding_amount: funding_amount_b,
@@ -2796,8 +2845,80 @@ impl MockChainActorMiddleware for CkbTxFailureMockMiddleware {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
-struct SignFundingTxFailureMockMiddleware;
+struct HoldFirstSign(Option<tokio::sync::mpsc::Sender<CkbChainMessage>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[async_trait::async_trait]
+impl MockChainActorMiddleware for HoldFirstSign {
+    async fn handle(
+        &mut self,
+        _: ActorRef<CkbChainMessage>,
+        message: CkbChainMessage,
+        _: &mut MockChainActorState,
+    ) -> Result<Option<CkbChainMessage>, ActorProcessingErr> {
+        if matches!(message, CkbChainMessage::Sign(..)) {
+            if let Some(first) = self.0.take() {
+                first.send(message).await.unwrap();
+                return Ok(None);
+            }
+        }
+        Ok(Some(message))
+    }
+
+    fn clone_box(&self) -> Box<dyn MockChainActorMiddleware> {
+        Box::new(self.clone())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn test_open_channel_retries_timed_out_sign_funding_tx() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut opener = NetworkNode::new_with_config(
+        NetworkNodeConfig::builder()
+            .mock_chain_actor_middleware(Box::new(HoldFirstSign(Some(tx))))
+            .build(),
+    )
+    .await;
+    let mut peer = NetworkNode::new_with_config(
+        NetworkNodeConfig::builder()
+            .fiber_config_updater(|config| {
+                config.auto_accept_channel_ckb_funding_amount =
+                    Some(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT);
+            })
+            .build(),
+    )
+    .await;
+    opener.connect_to(&mut peer).await;
+    open_channel_from_peer(&opener, peer.pubkey, 100_000_000_000).await;
+
+    let CkbChainMessage::Sign(_, first_reply) =
+        tokio::time::timeout(event_wait_timeout(), rx.recv())
+            .await
+            .expect("signing request did not arrive")
+            .expect("chain actor dropped")
+    else {
+        panic!("expected signing request");
+    };
+    // Keep the reply port alive: the call must time out, not fail with SenderError.
+    tokio::time::pause();
+    tokio::time::advance(
+        first_reply.get_timeout().expect("signing deadline") + Duration::from_millis(1),
+    )
+    .await;
+    tokio::time::resume();
+    opener
+        .expect_event(|e| matches!(e, NetworkServiceEvent::ChannelReady(..)))
+        .await;
+    assert!(first_reply.is_closed());
+}
+
+#[derive(Clone, Debug, Default)]
+struct SignFundingTxFailureMockMiddleware {
+    attempted: bool,
+}
 #[async_trait::async_trait]
 impl MockChainActorMiddleware for SignFundingTxFailureMockMiddleware {
     async fn handle(
@@ -2808,9 +2929,10 @@ impl MockChainActorMiddleware for SignFundingTxFailureMockMiddleware {
     ) -> Result<Option<CkbChainMessage>, ActorProcessingErr> {
         match message {
             CkbChainMessage::Sign(_tx, reply_port) => {
-                // Return an error to simulate signing failure
                 use crate::ckb::FundingError;
                 use ckb_sdk::unlock::UnlockError;
+                assert!(!self.attempted, "permanent signing errors must not retry");
+                self.attempted = true;
                 let error = FundingError::CkbTxUnlockError(UnlockError::Other(anyhow!(
                     "Mock signing failure for testing"
                 )));
@@ -2846,7 +2968,7 @@ async fn test_abort_funding_on_committing_funding_tx_on_chain() {
     node_a.connect_to(&mut node_b).await;
 
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: node_b.pubkey,
                 public: true,
@@ -2880,7 +3002,7 @@ async fn test_abort_funding_on_committing_funding_tx_on_chain() {
         })
         .await;
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::AcceptChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::AcceptChannel(
             AcceptChannelCommand {
                 temp_channel_id: open_channel_result.channel_id,
                 funding_amount: funding_amount_b,
@@ -2921,7 +3043,7 @@ async fn test_abort_funding_on_sign_funding_tx_failure() {
     let funding_amount_a = 10_000_000_000u128;
     let funding_amount_b: u128 = funding_amount_a;
     // Put middleware on both nodes since either one might trigger signing
-    let middleware = Box::new(SignFundingTxFailureMockMiddleware);
+    let middleware = Box::new(SignFundingTxFailureMockMiddleware::default());
     let mut node_a = NetworkNode::new_with_config(
         NetworkNodeConfig::builder()
             .mock_chain_actor_middleware(middleware.clone())
@@ -2937,7 +3059,7 @@ async fn test_abort_funding_on_sign_funding_tx_failure() {
     node_a.connect_to(&mut node_b).await;
 
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: node_b.pubkey,
                 public: true,
@@ -2972,7 +3094,7 @@ async fn test_abort_funding_on_sign_funding_tx_failure() {
         .await;
 
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::AcceptChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::AcceptChannel(
             AcceptChannelCommand {
                 temp_channel_id: open_channel_result.channel_id,
                 funding_amount: funding_amount_b,
@@ -3088,7 +3210,7 @@ async fn test_to_be_accepted_channels_number_limit() {
     let node_pubkey = node.pubkey;
 
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: node_pubkey,
                 public: true,
@@ -3153,7 +3275,7 @@ async fn test_to_be_accepted_channels_number_limit() {
 
 async fn open_channel_from_peer(peer: &NetworkNode, target_pubkey: Pubkey, funding_amount: u128) {
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: target_pubkey,
                 public: true,
@@ -3285,17 +3407,19 @@ async fn test_malicious_open_channel_reserved_overflow_rejected_before_pending_a
     };
 
     node.network_actor
-        .send_message(NetworkActorMessage::Event(NetworkActorEvent::FiberMessage(
-            peer.pubkey,
-            FiberMessage::open_channel_v2(open_channel),
-            None,
-        )))
+        .send_message(NetworkActorMessage::new_event(
+            PublicNetworkEvent::FiberMessage(
+                peer.pubkey,
+                FiberMessage::open_channel_v2(open_channel),
+                None,
+            ),
+        ))
         .expect("network actor alive");
 
     node.expect_debug_event("ChannelPendingToBeRejected").await;
 
     let pending = call!(node.network_actor, |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::GetPendingAcceptChannels(rpc_reply))
+        NetworkActorMessage::new_command(FiberActorCommand::GetPendingAcceptChannels(rpc_reply))
     })
     .expect("network actor alive")
     .expect("pending channels");
@@ -3339,17 +3463,19 @@ async fn test_malicious_open_channel_excessive_funding_fee_rate_rejected_before_
     };
 
     node.network_actor
-        .send_message(NetworkActorMessage::Event(NetworkActorEvent::FiberMessage(
-            peer.pubkey,
-            FiberMessage::open_channel_v2(open_channel),
-            None,
-        )))
+        .send_message(NetworkActorMessage::new_event(
+            PublicNetworkEvent::FiberMessage(
+                peer.pubkey,
+                FiberMessage::open_channel_v2(open_channel),
+                None,
+            ),
+        ))
         .expect("network actor alive");
 
     node.expect_debug_event("ChannelPendingToBeRejected").await;
 
     let pending = call!(node.network_actor, |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::GetPendingAcceptChannels(rpc_reply))
+        NetworkActorMessage::new_command(FiberActorCommand::GetPendingAcceptChannels(rpc_reply))
     })
     .expect("network actor alive")
     .expect("pending channels");
@@ -3415,7 +3541,7 @@ async fn test_to_be_accepted_channels_bytes_limit() {
     let node_pubkey = node.pubkey;
 
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: node_pubkey,
                 public: true,

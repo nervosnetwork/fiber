@@ -42,21 +42,22 @@ pub async fn forward_event_to_client<T: WatchtowerRpcClient + Sync>(
             _peer_id,
             channel_id,
             funding_udt_type_script,
-            local_settlement_key,
-            remote_settlement_key,
-            local_funding_pubkey,
-            remote_funding_pubkey,
+            keys,
             settlement_data,
             channel_features,
         ) => {
+            let (local_settlement_key, local_settlement_key_pubkey) =
+                keys.local_settlement.to_parts();
             watchtower_client
                 .create_watch_channel(CreateWatchChannelParams {
                     channel_id: channel_id.into(),
                     funding_udt_type_script: funding_udt_type_script.map(Into::into),
-                    local_settlement_key: local_settlement_key.0.secret_bytes().into(),
-                    remote_settlement_key: remote_settlement_key.into(),
-                    local_funding_pubkey: local_funding_pubkey.into(),
-                    remote_funding_pubkey: remote_funding_pubkey.into(),
+                    local_settlement_key: local_settlement_key
+                        .map(|key| key.0.secret_bytes().into()),
+                    local_settlement_key_pubkey: local_settlement_key_pubkey.map(Into::into),
+                    remote_settlement_key: keys.remote_settlement.into(),
+                    local_funding_pubkey: keys.local_funding.into(),
+                    remote_funding_pubkey: keys.remote_funding.into(),
                     settlement_data: settlement_data.into(),
                     channel_features: channel_features.into(),
                 })
@@ -102,9 +103,10 @@ pub async fn forward_event_to_client<T: WatchtowerRpcClient + Sync>(
                 .await
                 .map_err(|e| format!("Failed to update local settlement: {e}"))?;
         }
-        NetworkServiceEvent::LocalCommitmentSigned(channel_id, settlement_data) => {
+        NetworkServiceEvent::LocalCommitmentSigned(channel_id, number, settlement_data) => {
             watchtower_client
                 .update_pending_remote_settlement(UpdatePendingRemoteSettlementParams {
+                    commitment_number: number,
                     channel_id: channel_id.into(),
                     settlement_data: settlement_data.into(),
                 })
@@ -134,3 +136,137 @@ pub async fn forward_event_to_client<T: WatchtowerRpcClient + Sync>(
     }
     Ok(())
 }
+
+/// Apply one Fiber event to the host watchtower store as if this node had
+/// called the watchtower RPC methods (`create_watch_channel`,
+/// `update_revocation`, …).
+///
+/// PeriodicCheck settles from this `(node_id, channel_id)` row only. It does
+/// not rebuild balances from the chain, and Public T's updates go to
+/// [`fiber_types::NodeId::local`] — a different row, opposite local/remote
+/// orientation. Hosted tenants must therefore keep their own row current.
+///
+/// `node_id` is the watched node's identifier, the same value RPC injects
+/// from a biscuit `node(...)` fact.
+#[cfg(feature = "watchtower")]
+pub fn forward_event_to_watchtower_store<S: crate::watchtower::WatchtowerStore>(
+    events: &crate::signing::SigningEvents,
+    event: NetworkServiceEvent,
+    store: &S,
+    node_id: fiber_types::NodeId,
+    quotas: &crate::lsp_config::WatchtowerQuotas,
+) {
+    use fiber_types::HashAlgorithm;
+
+    match event {
+        // create_watch_channel: register funding identity and the initial
+        // settlement snapshot. External signers omit the settlement secret.
+        NetworkServiceEvent::RemoteTxComplete(
+            _peer_id,
+            channel_id,
+            funding_udt_type_script,
+            keys,
+            settlement_data,
+            commitment_contract_features,
+        ) => {
+            let signing_scope = events.watchtower(&node_id);
+            let signing_update = signing_scope.prepare_created(channel_id);
+            let created = if node_id == fiber_types::NodeId::local() {
+                store.insert_watch_channel(
+                    node_id,
+                    channel_id,
+                    funding_udt_type_script,
+                    keys,
+                    settlement_data,
+                    commitment_contract_features,
+                )
+            } else {
+                match store.insert_watch_channel_checked(
+                    node_id.clone(),
+                    channel_id,
+                    funding_udt_type_script,
+                    keys,
+                    settlement_data,
+                    commitment_contract_features,
+                    quotas,
+                ) {
+                    Ok(created) => created,
+                    Err(error) => {
+                        tracing::warn!(
+                            node_id = %node_id,
+                            %channel_id,
+                            %error,
+                            "skipping hosted watchtower channel registration: quota exceeded"
+                        );
+                        false
+                    }
+                }
+            };
+            if created {
+                signing_update.publish();
+            }
+        }
+        // remove_watch_channel: stop scanning a closed or aborted channel.
+        NetworkServiceEvent::ChannelClosed(_, channel_id, _)
+        | NetworkServiceEvent::ChannelAbandon(channel_id)
+        | NetworkServiceEvent::ChannelFundingAborted(channel_id) => {
+            let signing_scope = events.watchtower(&node_id);
+            let signing_update = signing_scope.prepare_removed(channel_id);
+            if store.remove_watch_channel(node_id, channel_id) {
+                signing_update.publish();
+            }
+        }
+        // update_revocation: justice path for an outdated remote commitment.
+        NetworkServiceEvent::RevokeAndAckReceived(
+            _peer_id,
+            channel_id,
+            revocation_data,
+            settlement_data,
+        ) => store.update_revocation(node_id, channel_id, revocation_data, settlement_data),
+        // update_local_settlement: snapshot that must hash into our
+        // commitment lock args when we settle after a force-close.
+        NetworkServiceEvent::RemoteCommitmentSigned(
+            _peer_id,
+            channel_id,
+            _commitment_tx,
+            settlement_data,
+        ) => store.update_local_settlement(node_id, channel_id, settlement_data),
+        // update_pending_remote_settlement: used until the matching
+        // revocation arrives for a remote-initiated close.
+        NetworkServiceEvent::LocalCommitmentSigned(channel_id, number, settlement_data) => {
+            if let Err(error) =
+                store.update_pending_remote_settlement(node_id, channel_id, number, settlement_data)
+            {
+                tracing::error!(%channel_id, %error, "Failed to retain remote settlement");
+            }
+        }
+        // create_preimage: unlock inbound TLCs observed on-chain.
+        NetworkServiceEvent::PreimageCreated(payment_hash, preimage)
+            if HashAlgorithm::supported_algorithms()
+                .iter()
+                .any(|algorithm| payment_hash == algorithm.hash(preimage).into()) =>
+        {
+            if node_id == fiber_types::NodeId::local() {
+                store.insert_watch_preimage(node_id, payment_hash, preimage);
+            } else if let Err(error) =
+                store.insert_watch_preimage_checked(node_id.clone(), payment_hash, preimage, quotas)
+            {
+                tracing::warn!(
+                    node_id = %node_id,
+                    %payment_hash,
+                    %error,
+                    "skipping hosted watchtower preimage registration: quota exceeded"
+                );
+            }
+        }
+        // remove_preimage: drop a preimage that is no longer live.
+        NetworkServiceEvent::PreimageRemoved(payment_hash) => {
+            store.remove_watch_preimage(node_id, payment_hash);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(all(test, feature = "watchtower", not(target_arch = "wasm32")))]
+#[cfg(test)]
+mod tests;

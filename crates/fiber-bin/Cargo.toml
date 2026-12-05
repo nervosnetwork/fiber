@@ -1,6 +1,6 @@
 [package]
 name = "fiber-bin"
-version = "0.10.1"
+version = "0.11.0-rc2"
 edition = "2021"
 license.workspace = true
 
@@ -9,13 +9,21 @@ name = "fnn"
 path = "src/main.rs"
 
 [features]
-default = ["fnn/rocksdb"]
+default = ["rocksdb", "watchtower", "lsp"]
 debug-add-tlc = ["fnn/debug-add-tlc"]
 metrics = ["fnn/metrics"]
-sqlite = ["fnn/sqlite"]
+rocksdb = ["fnn/rocksdb"]
+sqlite = ["fnn/sqlite", "watchtower"]
+lsp = ["fnn/lsp"]
+watchtower = ["fnn/watchtower"]
 
 [dependencies]
-fnn = { path = "../fiber-lib" }
+# Default features are switched off on purpose: a dependency's default features are
+# enabled by Cargo regardless of this crate's `--no-default-features`, so leaving
+# them on would make the `lsp` and `watchtower` features below one-way switches and
+# no one could build a node without the hosted LSP. Every default of `fnn` must be
+# mirrored as a feature here.
+fnn = { path = "../fiber-lib", default-features = false }
 ckb-chain-spec = "1"
 ckb-resource = "1"
 ractor = { version = "0.15", features = [
@@ -39,5 +47,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 nix = { version = "0.29", features = ["fs"] }
 
 [dev-dependencies]
-fiber-store = { path = "../fiber-store", features = ["rocksdb"] }
+bincode = "1.3.3"
+fiber-store = { path = "../fiber-store" }
+fiber-types-0100 = { package = "fiber-types", version = "=0.10.0-rc1", features = ["sample"] }
 tempfile = "3.10.1"

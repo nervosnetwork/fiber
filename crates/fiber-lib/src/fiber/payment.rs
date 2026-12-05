@@ -17,9 +17,10 @@ use crate::fiber::network::{
     NetworkActorStateStore, OnChainTlcRemoveCompletion, DEFAULT_PAYMENT_TRY_LIMIT,
 };
 use crate::fiber::{
-    KeyPair, NetworkActorCommand, NetworkActorEvent, NetworkActorMessage,
-    ASSUME_NETWORK_ACTOR_ALIVE,
+    FiberActorCommand, FiberActorEvent, FiberActorMessage, FiberActorRef, KeyPair,
+    PublicNetworkCommand, ASSUME_NETWORK_ACTOR_ALIVE,
 };
+use crate::fiber_types::PaymentSessionKey;
 use crate::invoice::{CkbInvoice, Currency, InvoiceError, InvoiceStore, PreimageStore};
 use crate::Error;
 use crate::{debug_event, now_timestamp_as_millis_u64};
@@ -29,9 +30,10 @@ pub use fiber_types::PaymentSession;
 pub use fiber_types::SendPaymentData;
 use fiber_types::{
     Attempt, AttemptStatus, BasicMppPaymentData, EntityHex, Hash256, HashAlgorithm, HopHint,
-    PaymentCustomRecords, PaymentHopData, PaymentStatus, PeeledPaymentOnionPacket, Privkey, Pubkey,
-    RemoveTlcReason, RouterHop, TlcErr, TlcErrData, TlcErrPacket, TlcErrorCode, TrampolineContext,
-    DEFAULT_MAX_PARTS, DEFAULT_PAYMENT_MPP_ATTEMPT_TRY_LIMIT, USER_CUSTOM_RECORDS_MAX_INDEX,
+    PaymentCustomRecords, PaymentHopData, PaymentStatus, PeeledPaymentOnionPacket, PrevTlcInfo,
+    Privkey, Pubkey, RemoveTlcReason, RouterHop, TlcErr, TlcErrData, TlcErrPacket, TlcErrorCode,
+    TrampolineContext, DEFAULT_MAX_PARTS, DEFAULT_PAYMENT_MPP_ATTEMPT_TRY_LIMIT,
+    USER_CUSTOM_RECORDS_MAX_INDEX,
 };
 use ractor::{concurrency::Duration, ActorRef, RpcReplyPort};
 use ractor::{Actor, ActorProcessingErr};
@@ -443,6 +445,7 @@ impl SendPaymentDataBuilder {
             dry_run: self.dry_run,
             trampoline_hops: self.trampoline_hops,
             trampoline_context: self.trampoline_context,
+            upstream_tlc_key: None,
         })
     }
 }
@@ -455,8 +458,13 @@ pub trait SendPaymentDataExt {
     fn hash_algorithm(&self) -> HashAlgorithm;
 }
 
-impl SendPaymentDataExt for SendPaymentData {
-    fn new(command: SendPaymentCommand, currency: Currency) -> Result<SendPaymentData, String> {
+impl SendPaymentCommand {
+    fn build_data_impl(
+        command: SendPaymentCommand,
+        currency: Currency,
+        source: Option<Pubkey>,
+        hosted_lsp: Option<Pubkey>,
+    ) -> Result<SendPaymentData, String> {
         // `from_str` requires the invoice to carry a valid signature, so parsing
         // here also guarantees the invoice is signed.
         let invoice = command
@@ -633,30 +641,33 @@ impl SendPaymentDataExt for SendPaymentData {
             BasicMppPaymentData::new(payment_secret, amount).write(records);
         }
 
-        let trampoline_hops = match command.trampoline_hops {
-            Some(hops) => Some(hops),
-            None => {
-                let hops = if !command_trampoline.is_empty() {
-                    command_trampoline
-                } else {
-                    invoice
-                        .as_ref()
-                        .filter(|inv| {
-                            // A UDT invoice uses its trampoline hint only when the
-                            // quoted open fee is 0. A CKB fee must not be added
-                            // to the token amount.
-                            udt_type_script.is_none() || inv.jit_open_fee() == Some(0)
-                        })
-                        .and_then(|inv| inv.trampoline_route_hint().copied().map(Pubkey::from))
-                        .map(|hint| vec![hint])
-                        .unwrap_or_default()
-                };
-                if hops.is_empty() {
-                    None
-                } else {
-                    Some(hops)
+        // Explicit hops win. A zero-outpoint hop hint is the next source.
+        // Otherwise the invoice trampoline hint is used: a hosted payer inserts
+        // its own LSP in front of a foreign hint, and the hinted LSP itself
+        // does not trampoline back to itself. A UDT invoice keeps that hint
+        // only when it does not quote a CKB open fee.
+        let trampoline_hops = if let Some(hops) = command.trampoline_hops {
+            Some(hops)
+        } else if !command_trampoline.is_empty() {
+            Some(command_trampoline)
+        } else {
+            invoice.as_ref().and_then(|inv| {
+                if udt_type_script.is_some() && inv.jit_open_fee().is_some_and(|fee| fee != 0) {
+                    return None;
                 }
-            }
+                let hinted_lsp = Pubkey::from(inv.trampoline_route_hint().copied()?);
+                if source == Some(hinted_lsp) {
+                    None
+                } else if let Some(local_lsp) = hosted_lsp {
+                    if local_lsp == hinted_lsp {
+                        Some(vec![local_lsp])
+                    } else {
+                        Some(vec![local_lsp, hinted_lsp])
+                    }
+                } else {
+                    Some(vec![hinted_lsp])
+                }
+            })
         };
         if invoice
             .as_ref()
@@ -696,6 +707,12 @@ impl SendPaymentDataExt for SendPaymentData {
             .dry_run(command.dry_run)
             .trampoline_hops(trampoline_hops)
             .build()
+    }
+}
+
+impl SendPaymentDataExt for SendPaymentData {
+    fn new(command: SendPaymentCommand, currency: Currency) -> Result<SendPaymentData, String> {
+        SendPaymentCommand::build_data_impl(command, currency, None, None)
     }
 
     fn trampoline_hops(&self) -> Option<&[Pubkey]> {
@@ -751,7 +768,7 @@ pub(crate) fn attempt_has_channel_work(
             channel.owns_payment_attempt(attempt) || {
                 let session = &channel.session;
                 session.remove_effects.iter().any(|(tlc, execution)| {
-                    tlc.payment_hash == attempt.payment_hash
+                    tlc.session_key() == attempt.session_key()
                         && tlc.attempt_id == Some(attempt.id)
                         && (attempt.status == AttemptStatus::Created
                             || execution.is_none_or(|number| {
@@ -815,7 +832,7 @@ impl PaymentSessionExt for PaymentSession {
     }
 
     fn flush_attempts(&mut self, store: &impl NetworkGraphStateStore) {
-        self.cached_attempts = store.get_attempts(self.request.payment_hash);
+        self.cached_attempts = store.get_attempts(self.session_key());
         self.status = self.calc_payment_status();
         if self.status == PaymentStatus::Success {
             self.last_error = None;
@@ -862,6 +879,8 @@ impl SendPaymentResponse {
             payment_preimage,
             status,
             failed_error: session.last_error.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            failed_error_code: session.last_error_code,
             created_at: session.created_at,
             last_updated_at: session.last_updated_at,
             custom_records: session.request.custom_records.clone(),
@@ -919,6 +938,19 @@ impl SendPaymentCommand {
     /// Builds payment data after validating it against the payer node's currency.
     pub fn build_send_payment_data(self, currency: Currency) -> Result<SendPaymentData, Error> {
         SendPaymentData::new(self, currency).map_err(|e| {
+            error!("Failed to validate payment request: {:?}", e);
+            Error::InvalidParameter(format!("Failed to validate payment request: {:?}", e))
+        })
+    }
+
+    /// Build and validate a payment using the payer's actual first-hop context.
+    pub(crate) fn build_send_payment_data_for_payer(
+        self,
+        currency: Currency,
+        source: Pubkey,
+        hosted_lsp: Option<Pubkey>,
+    ) -> Result<SendPaymentData, Error> {
+        Self::build_data_impl(self, currency, Some(source), hosted_lsp).map_err(|e| {
             error!("Failed to validate payment request: {:?}", e);
             Error::InvalidParameter(format!("Failed to validate payment request: {:?}", e))
         })
@@ -999,7 +1031,8 @@ impl SendPaymentWithRouterCommand {
             Error::InvalidParameter(format!("Failed to validate payment request: {:?}", e))
         })?;
 
-        // specify the router to be used
+        // An explicit router takes precedence over an invoice route hint.
+        payment_data.trampoline_hops = None;
         payment_data.router = self.router.clone();
         Ok(payment_data)
     }
@@ -1017,15 +1050,64 @@ pub struct PaymentTlcRemoveContext {
     pub tried_times: u32,
 }
 
+/// Result of initializing a payment and beginning its first send attempt.
+pub type PaymentStartResult = Result<SendPaymentResponse, PaymentStartError>;
+
+/// Startup failure with the upstream TLCs rejected before creating this session.
+#[derive(Debug)]
+pub struct PaymentStartError {
+    /// Error returned to the caller.
+    pub message: String,
+    /// Unowned upstream TLCs and their rejection codes, captured at validation time.
+    pub rejected_tlcs: Vec<(PrevTlcInfo, TlcErrorCode)>,
+}
+
+impl From<Error> for PaymentStartError {
+    fn from(error: Error) -> Self {
+        Self {
+            message: error.to_string(),
+            rejected_tlcs: Vec::new(),
+        }
+    }
+}
+
+impl PaymentStartError {
+    fn rejected(
+        request: &SendPaymentData,
+        existing: Option<&PaymentSession>,
+        error_code: TlcErrorCode,
+        error: Error,
+    ) -> Self {
+        let owned = existing
+            .and_then(|session| session.request.trampoline_context.as_ref())
+            .map(|context| context.previous_tlcs.as_slice())
+            .unwrap_or_default();
+        let rejected_tlcs = request
+            .trampoline_context
+            .as_ref()
+            .into_iter()
+            .flat_map(|context| &context.previous_tlcs)
+            .filter(|previous| {
+                !owned.iter().any(|tlc| {
+                    tlc.prev_channel_id == previous.prev_channel_id
+                        && tlc.prev_tlc_id == previous.prev_tlc_id
+                })
+            })
+            .map(|previous| (*previous, error_code))
+            .collect();
+        Self {
+            message: error.to_string(),
+            rejected_tlcs,
+        }
+    }
+}
+
 #[derive(Debug, AsRefStr)]
 pub enum PaymentActorMessage {
     /// Observe a channel outcome and keep existing payment work available.
     TlcUpdated,
     // SendPayment
-    SendPayment(
-        SendPaymentData,
-        RpcReplyPort<Result<SendPaymentResponse, String>>,
-    ),
+    SendPayment(SendPaymentData, RpcReplyPort<PaymentStartResult>),
     RetrySendPayment(Option<u64>),
     /// Resume startup work unless this actor already scheduled or handled this attempt.
     ResumeAfterClosedChannel(u64),
@@ -1061,7 +1143,7 @@ pub enum PaymentActorMessage {
 }
 
 pub struct PaymentActorState {
-    payment_hash: Hash256,
+    session_key: PaymentSessionKey,
     init_command: Option<PaymentActorMessage>,
     last_error_packet: Option<TlcErrPacket>,
 
@@ -1094,11 +1176,11 @@ pub struct PaymentActorState {
 impl PaymentActorState {
     pub fn new(args: PaymentActorArguments) -> Self {
         let PaymentActorArguments {
-            payment_hash,
+            session_key,
             init_command,
         } = args;
         Self {
-            payment_hash,
+            session_key,
             init_command: Some(init_command),
             last_error_packet: None,
             retry_send_payment_count: 0,
@@ -1151,7 +1233,7 @@ fn jit_provider_fee_refusal(session: &PaymentSession, error: &TlcErr) -> bool {
 }
 
 pub struct PaymentActorArguments {
-    pub payment_hash: Hash256,
+    pub session_key: PaymentSessionKey,
     pub init_command: PaymentActorMessage,
 }
 
@@ -1159,7 +1241,7 @@ pub struct PaymentActor<S> {
     // An event emitter to notify outside observers.
     store: S,
     network_graph: Arc<RwLock<NetworkGraph<S>>>,
-    network: ActorRef<NetworkActorMessage>,
+    network: FiberActorRef,
 }
 
 #[async_trait::async_trait]
@@ -1200,7 +1282,7 @@ where
         });
 
         // Recover fulfillment proof before an old failure or retry is consumed.
-        self.observe_tlc_preimages(state.payment_hash);
+        self.observe_tlc_preimages(state.session_key);
         let init_msg = state
             .init_command
             .take()
@@ -1215,9 +1297,9 @@ where
     ) -> Result<(), ActorProcessingErr> {
         debug!("Payment actor is stopped {:?}", myself.get_name());
         self.network
-            .send_message(NetworkActorMessage::Event(
-                NetworkActorEvent::PaymentActorStopped(
-                    state.payment_hash,
+            .send_message(FiberActorMessage::Event(
+                FiberActorEvent::PaymentActorStopped(
+                    state.session_key,
                     myself.get_id(),
                     state.last_error_packet.clone(),
                 ),
@@ -1267,7 +1349,7 @@ where
     pub fn new(
         store: S,
         network_graph: Arc<RwLock<NetworkGraph<S>>>,
-        network: ActorRef<NetworkActorMessage>,
+        network: FiberActorRef,
     ) -> Self {
         Self {
             store: store.clone(),
@@ -1319,7 +1401,7 @@ where
 
     #[instrument(
         skip(self, myself, state, command),
-        fields(payment_hash = ?state.payment_hash)
+        fields(payment_hash = ?state.session_key.payment_hash, upstream_tlc_key = ?state.session_key.upstream_tlc_key)
     )]
     pub async fn handle_command(
         &self,
@@ -1330,9 +1412,9 @@ where
         let completion_actor = myself.clone();
         let previous_result = self
             .store
-            .get_payment_session(state.payment_hash)
+            .get_payment_session(state.session_key)
             .map(|session| session.effective_status(&self.store));
-        self.observe_tlc_preimages(state.payment_hash);
+        self.observe_tlc_preimages(state.session_key);
         self.advance_payment_result(state);
         match command {
             PaymentActorMessage::TlcUpdated => {
@@ -1354,13 +1436,13 @@ where
                         }
                     }
                     Err(e) => {
-                        error!("Failed to send payment: {:?}", e);
-                        let _ = reply.send(Err(e.to_string()));
+                        error!("Failed to send payment: {}", e.message);
+                        let _ = reply.send(Err(e));
 
                         // An admission error can occur after another MPP shard was issued.
                         // Keep that work alive until its result is known.
                         self.advance_payment_result(state);
-                        if self.store.get_payment_session(state.payment_hash).is_none() {
+                        if self.store.get_payment_session(state.session_key).is_none() {
                             myself.stop(Some("Failed to send payment".to_string()));
                         }
                     }
@@ -1413,7 +1495,7 @@ where
                 local_error,
                 completion,
             } => {
-                let was_success = self.store.get_persisted_payment_status(state.payment_hash)
+                let was_success = self.store.get_persisted_payment_status(state.session_key)
                     == Some(PaymentStatus::Success);
                 let result = self
                     .handle_remove_tlc_event(
@@ -1428,12 +1510,12 @@ where
                     Ok(retry) => {
                         if let Some(completion) = completion {
                             self.network
-                                .send_message(NetworkActorMessage::new_command(
-                                    NetworkActorCommand::OnChainTlcRemoveCompleted {
+                                .send_message(FiberActorMessage::new_command(
+                                    FiberActorCommand::OnChainTlcRemoveCompleted {
                                         downstream_channel_id: completion.channel_id,
                                         downstream_tlc_id: completion.tlc_id,
                                         completion: OnChainTlcRemoveCompletion::Payer,
-                                        payment_hash: state.payment_hash,
+                                        payment_hash: state.session_key.payment_hash,
                                         reason,
                                     },
                                 ))
@@ -1447,12 +1529,12 @@ where
                     Err(err) => warn!("Failed to process TLC removal: {}", err),
                 }
                 if !was_success
-                    && self.store.get_persisted_payment_status(state.payment_hash)
+                    && self.store.get_persisted_payment_status(state.session_key)
                         == Some(PaymentStatus::Success)
                 {
                     self.network
-                        .send_message(NetworkActorMessage::new_event(
-                            NetworkActorEvent::PaymentSucceeded(state.payment_hash),
+                        .send_message(FiberActorMessage::new_event(
+                            FiberActorEvent::PaymentSucceeded(state.session_key),
                         ))
                         .expect(ASSUME_NETWORK_ACTOR_ALIVE);
                 }
@@ -1474,12 +1556,12 @@ where
             #[cfg(test)]
             PaymentActorMessage::TestPanic => panic!("test payment actor failure"),
         };
-        self.observe_tlc_preimages(state.payment_hash);
+        self.observe_tlc_preimages(state.session_key);
         self.advance_payment_result(state);
         if previous_result == Some(PaymentStatus::Inflight) {
-            if let Some(session) = self.store.get_payment_session(state.payment_hash) {
+            if let Some(session) = self.store.get_payment_session(state.session_key) {
                 if session.effective_status(&self.store) == PaymentStatus::Failed {
-                    self.store.publish_payment_result(state.payment_hash);
+                    self.store.publish_payment_result(state.session_key);
                 }
             }
         }
@@ -1494,8 +1576,8 @@ where
         state: &mut PaymentActorState,
     ) {
         self.check_payment_final(myself.clone(), state);
-        let payment_hash = state.payment_hash;
-        if let Some(session) = self.store.get_payment_session(payment_hash) {
+        let session_key = state.session_key;
+        if let Some(session) = self.store.get_payment_session(session_key) {
             if session.effective_status(&self.store).is_final() {
                 return;
             } else {
@@ -1509,7 +1591,7 @@ where
                     "Payment {:?} is still not final after periodic check, maybe the channel is down. \
                     Status: {:?}, Active attempts: {}, Inflight: {}, Failed: {}, Total: {}, \
                     Retry count: {}, Last error: {:?}",
-                    payment_hash,
+                    session_key,
                     session.status,
                     active_attempts,
                     inflight_attempts,
@@ -1533,19 +1615,20 @@ where
         } else {
             error!(
                 "Payment session not found during periodic check: {:?}",
-                payment_hash
+                session_key
             );
             myself.stop(Some("Payment session not found".to_string()));
         }
     }
 
     /// Learn early fulfillment without completing the attempt's TLC lifecycle.
-    fn observe_tlc_preimages(&self, payment_hash: Hash256) {
-        let Some(mut session) = self.store.get_payment_session(payment_hash) else {
+    fn observe_tlc_preimages(&self, session_key: PaymentSessionKey) {
+        let payment_hash = session_key.payment_hash;
+        let Some(mut session) = self.store.get_payment_session(session_key) else {
             return;
         };
         let was_success =
-            self.store.get_persisted_payment_status(payment_hash) == Some(PaymentStatus::Success);
+            self.store.get_persisted_payment_status(session_key) == Some(PaymentStatus::Success);
         let had_preimage = session.payment_preimage().is_some();
         if was_success && had_preimage {
             return;
@@ -1569,7 +1652,7 @@ where
                 .iter()
                 .chain(channel.session.remove_effects.iter().map(|(tlc, _)| tlc))
                 .find_map(|tlc| {
-                    if tlc.payment_hash != payment_hash
+                    if tlc.session_key() != session_key
                         || tlc.attempt_id != Some(attempt.id)
                         || tlc.forwarding_tlc.is_some()
                     {
@@ -1598,8 +1681,8 @@ where
         session.set_success_status();
         self.store.insert_payment_session(session);
         self.network
-            .send_message(NetworkActorMessage::new_event(
-                NetworkActorEvent::PaymentSucceeded(payment_hash),
+            .send_message(FiberActorMessage::new_event(
+                FiberActorEvent::PaymentSucceeded(session_key),
             ))
             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
     }
@@ -1607,7 +1690,7 @@ where
     /// Persist a give-up decision without changing its meaning for retry admission.
     /// Effective public failure is derived separately from outstanding channel work.
     fn advance_payment_result(&self, state: &PaymentActorState) {
-        let hash = state.payment_hash;
+        let hash = state.session_key;
         let Some(mut session) = self.store.get_payment_session(hash) else {
             return;
         };
@@ -1632,7 +1715,7 @@ where
         myself: ActorRef<PaymentActorMessage>,
         state: &PaymentActorState,
     ) {
-        let Some(session) = self.store.get_payment_session(state.payment_hash) else {
+        let Some(session) = self.store.get_payment_session(state.session_key) else {
             error!("Can't find payment session");
             myself.stop(Some("Can't find payment session".to_string()));
             return;
@@ -1641,7 +1724,7 @@ where
             && state.pending_add_results.is_empty()
             && !session.has_pending_payment_work(&self.store)
         {
-            self.store.clear_attempts_channel_index(state.payment_hash);
+            self.store.clear_attempts_channel_index(state.session_key);
             myself.stop(Some(format!(
                 "Payment complete with status {:?}",
                 session.status
@@ -1649,11 +1732,7 @@ where
         }
     }
 
-    async fn update_graph_with_tlc_fail(
-        &self,
-        network: &ActorRef<NetworkActorMessage>,
-        tlc_error_detail: &TlcErr,
-    ) {
+    async fn update_graph_with_tlc_fail(&self, network: &FiberActorRef, tlc_error_detail: &TlcErr) {
         let error_code = tlc_error_detail.error_code();
         // https://github.com/lightning/bolts/blob/master/04-onion-routing.md#rationale-6
         // we now still update the graph, maybe we need to remove it later?
@@ -1664,11 +1743,9 @@ where
             }) = &tlc_error_detail.extra_data
             {
                 network
-                    .send_message(NetworkActorMessage::new_command(
-                        NetworkActorCommand::BroadcastMessages(vec![
-                            BroadcastMessageWithTimestamp::ChannelUpdate(channel_update.clone()),
-                        ]),
-                    ))
+                    .send_public_command(PublicNetworkCommand::BroadcastMessages(vec![
+                        BroadcastMessageWithTimestamp::ChannelUpdate(channel_update.clone()),
+                    ]))
                     .expect(ASSUME_NETWORK_MYSELF_ALIVE);
             }
         }
@@ -1707,16 +1784,16 @@ where
                     "Retry payment amount overflows remaining amount".to_string(),
                 )
             })?;
-            // The refused probe is rebuilt in place, so a trampoline retry keeps the
-            // original fee budget that pays the open fee.
+            // A trampoline retry keeps the original fee budget that pays the open fee.
+            // Other retries use the fee still available to this attempt.
             let max_fee = if session.request.use_trampoline_routing() {
                 session.request.max_fee_amount
             } else {
-                session.remain_fee_amount()
+                session.retry_fee_amount(attempt)
             };
-            let channel_stats = {
+            let (source, channel_stats) = {
                 let graph = self.network_graph.read().await;
-                graph.channel_stats()
+                (graph.get_source_pubkey(), graph.channel_stats())
             };
 
             let mut channel_stats = GraphChannelStat::new(Some(channel_stats));
@@ -1728,20 +1805,32 @@ where
             payment_state.probe_jit_routing_fee_at_cap =
                 probe_jit_routing_fee_at_cap_on_route(session, state);
             #[cfg(not(target_arch = "wasm32"))]
-            let hops = self
+            let route = self
                 .build_route_in_spawn_task(amount, None, max_fee, payment_state)
-                .await
-                .map_err(|e| {
-                    Error::BuildPaymentRouteError(format!("Failed to build route, {}", e))
-                })?;
+                .await;
 
             #[cfg(target_arch = "wasm32")]
-            let hops = self
-                .build_route(amount, None, max_fee, payment_state)
-                .await
-                .map_err(|e| {
-                    Error::BuildPaymentRouteError(format!("Failed to build route, {}", e))
-                })?;
+            let route = self.build_route(amount, None, max_fee, payment_state).await;
+            let mut hops = route.map_err(Error::BuildPaymentRouteError)?;
+
+            if let Some(trampoline) = &session.request.trampoline_context {
+                if let Some(last_hop) = hops.last_mut() {
+                    last_hop.set_trampoline_onion(trampoline.remaining_trampoline_onion.clone());
+                }
+                let mut retry_max_fee = max_fee;
+                self.apply_trampoline_forwarding_fee(session, source, &hops, &mut retry_max_fee)
+                    .await?;
+                let route_fee = hops
+                    .first()
+                    .map(|hop| hop.amount.saturating_sub(amount))
+                    .unwrap_or(0);
+                if retry_max_fee.is_some_and(|rem| route_fee > rem) {
+                    session.last_error_code = Some(TlcErrorCode::FeeInsufficient);
+                    return Err(Error::SendPaymentError(
+                        TlcErrorCode::FeeInsufficient.as_ref().to_string(),
+                    ));
+                }
+            }
 
             check_trampoline_outgoing_tlc_expiry(session, &hops)?;
             attempt.update_route(hops);
@@ -1881,9 +1970,9 @@ where
                 Err(e) => {
                     error!("build_payment_routes failed to build route: {}", e);
                     // No channel exists yet, so a fundable JIT payment looks like
-                    // insufficient balance until the open. CKB and UDT both use
-                    // this path. The network actor opens only when the receiver
-                    // is registered for this asset.
+                    // insufficient balance until the open. The network actor opens
+                    // only when the receiver is registered for this asset. A hosted
+                    // invoice is delivered before this route build.
                     if matches!(
                         e,
                         PathFindError::NoPathFound | PathFindError::InsufficientBalance(_)
@@ -1891,15 +1980,7 @@ where
                     {
                         return Err(Error::NeedJitChannel);
                     }
-                    let error = if session.request.trampoline_context.is_some() {
-                        session
-                            .last_error_code
-                            .get_or_insert(TlcErrorCode::TemporaryNodeFailure);
-                        TlcErrorCode::TemporaryNodeFailure.as_ref().to_string()
-                    } else {
-                        format!("Failed to build route, {}", e)
-                    };
-                    return Err(Error::SendPaymentError(error));
+                    return Err(Error::BuildPaymentRouteError(e));
                 }
                 Ok(mut hops) => {
                     assert_ne!(hops[0].funding_tx_hash, Hash256::default());
@@ -2102,13 +2183,13 @@ where
             self.store.insert_attempt(attempt.clone());
         }
 
-        // A timeout would not cancel an Add already queued at the channel. Wait
-        // for durable local admission, not peer acknowledgement or settlement.
+        // A timeout cannot cancel a channel Add already queued for admission.
         match ractor::call!(self.network, |tx| {
-            NetworkActorMessage::new_command(NetworkActorCommand::SendPaymentOnionPacket(
+            FiberActorMessage::new_command(FiberActorCommand::SendPaymentOnionPacket(
                 SendOnionPacketCommand {
                     peeled_onion_packet,
                     previous_tlc: None,
+                    upstream_tlc_key: attempt.upstream_tlc_key,
                     payment_hash: attempt.payment_hash,
                     attempt_id: Some(attempt.id),
                 },
@@ -2164,6 +2245,24 @@ where
         }
     }
 
+    /// Route errors are classified only when the session actually gives up.
+    /// Replace any code from an earlier attempt, so a stale temporary failure
+    /// cannot make an invalid route look retryable to a hosted LSP delivery.
+    fn update_route_failure_code(
+        session: &mut PaymentSession,
+        error: &Error,
+    ) -> Option<TlcErrorCode> {
+        let path_error = match error {
+            Error::BuildPaymentRouteError(error) | Error::NetworkGraphError(error) => error,
+            _ => return None,
+        };
+        let code = (session.request.trampoline_context.is_some()
+            && matches!(path_error, PathFindError::NoPathFound))
+        .then_some(TlcErrorCode::TemporaryNodeFailure);
+        session.last_error_code = code;
+        code
+    }
+
     fn set_attempt_fail_with_error(
         &self,
         session: &mut PaymentSession,
@@ -2192,25 +2291,26 @@ where
                 let owns_update = if attempt.is_retrying()
                     && matches!(channel_state.state, fiber_types::ChannelState::Closed(_))
                 {
-                    // Closed queued Adds only deliver failure; they can no longer execute this retry.
                     channel_state.tlc_state.all_tlcs().any(|tlc| {
                         !tlc.applied_flags
                             .contains(fiber_types::AppliedFlags::REMOVE)
-                            && tlc.payment_hash == attempt.payment_hash
+                            && tlc.session_key() == attempt.session_key()
                             && tlc.attempt_id == Some(attempt.id)
                     })
                 } else {
                     channel_state.owns_payment_attempt(attempt)
                 };
-                owns_update || {
-                    let session = &channel_state.session;
-                    session.remove_effects.iter().any(|(tlc, execution)| {
-                        tlc.payment_hash == attempt.payment_hash
-                            && tlc.attempt_id == Some(attempt.id)
-                            && (attempt.status == AttemptStatus::Created
-                                || execution.is_none_or(|number| number == attempt.tried_times))
-                    })
-                }
+                owns_update
+                    || channel_state
+                        .session
+                        .remove_effects
+                        .iter()
+                        .any(|(tlc, execution)| {
+                            tlc.session_key() == attempt.session_key()
+                                && tlc.attempt_id == Some(attempt.id)
+                                && (attempt.status == AttemptStatus::Created
+                                    || execution.is_none_or(|number| number == attempt.tried_times))
+                        })
             })
     }
 
@@ -2249,11 +2349,11 @@ where
         state: &mut PaymentActorState,
         attempt_id: Option<u64>,
     ) -> Result<(), Error> {
-        let payment_hash = state.payment_hash;
+        let session_key = state.session_key;
 
         self.update_graph().await;
-        let Some(mut session) = self.store.get_payment_session(payment_hash) else {
-            return Err(Error::InvalidParameter(payment_hash.to_string()));
+        let Some(mut session) = self.store.get_payment_session(session_key) else {
+            return Err(Error::InvalidParameter(session_key.to_string()));
         };
 
         if !session.can_retry() {
@@ -2286,9 +2386,9 @@ where
             Ok(attempts) => attempts,
             Err(Error::NeedJitChannel) => {
                 self.network
-                    .send_message(NetworkActorMessage::new_command(
-                        NetworkActorCommand::MaybeOpenJitChannel(
-                            payment_hash,
+                    .send_message(FiberActorMessage::new_command(
+                        FiberActorCommand::MaybeOpenJitChannel(
+                            session.payment_hash(),
                             session.request.target_pubkey,
                         ),
                     ))
@@ -2296,7 +2396,8 @@ where
                 return Ok(());
             }
             Err(e) => {
-                self.set_payment_fail_with_error(&mut session, &e.to_string(), None);
+                let code = Self::update_route_failure_code(&mut session, &e);
+                self.set_payment_fail_with_error(&mut session, &e.to_string(), code);
                 return Err(e);
             }
         };
@@ -2351,7 +2452,7 @@ where
         }
         state.attempts_with_retry_work.insert(attempt_id);
 
-        match self.store.get_attempt(session.payment_hash(), attempt_id) {
+        match self.store.get_attempt(session.session_key(), attempt_id) {
             Some(mut attempt) if attempt.is_retrying() => {
                 if self.channel_owns_attempt(&attempt) {
                     return Ok(());
@@ -2372,10 +2473,11 @@ where
                         self.store.insert_attempt(attempt);
                     }
                     Err(err) => {
+                        let code = Self::update_route_failure_code(session, &err);
                         self.set_attempt_fail_with_error(
                             session,
                             &mut attempt,
-                            None,
+                            code,
                             &err.to_string(),
                             false,
                         );
@@ -2418,12 +2520,12 @@ where
 
     fn get_payment_session_with_attempt(
         &self,
-        payment_hash: Hash256,
+        session_key: PaymentSessionKey,
         attempt_id: Option<u64>,
     ) -> (Option<PaymentSession>, Option<Attempt>) {
-        let payment_session = self.store.get_payment_session(payment_hash);
+        let payment_session = self.store.get_payment_session(session_key);
         let attempt =
-            attempt_id.and_then(|attempt_id| self.store.get_attempt(payment_hash, attempt_id));
+            attempt_id.and_then(|attempt_id| self.store.get_attempt(session_key, attempt_id));
 
         (payment_session, attempt)
     }
@@ -2437,11 +2539,11 @@ where
         command: &fiber_types::AddTlcCommand,
     ) -> Result<(), String> {
         let attempt_id = command.attempt_id.ok_or("Closed Add has no attempt ID")?;
-        if command.payment_hash != state.payment_hash {
+        if command.session_key() != state.session_key {
             return Err("Closed Add payment identity mismatch".to_owned());
         }
         let (Some(session), Some(attempt)) =
-            self.get_payment_session_with_attempt(state.payment_hash, Some(attempt_id))
+            self.get_payment_session_with_attempt(state.session_key, Some(attempt_id))
         else {
             return Err("Closed Add payment or attempt not found".to_owned());
         };
@@ -2499,11 +2601,11 @@ where
         }
         let session = self
             .store
-            .get_payment_session(state.payment_hash)
+            .get_payment_session(state.session_key)
             .ok_or("Closed Add payment disappeared")?;
         let current = self
             .store
-            .get_attempt(state.payment_hash, attempt_id)
+            .get_attempt(state.session_key, attempt_id)
             .ok_or("Closed Add attempt disappeared")?;
         if matches!(
             current.status,
@@ -2514,7 +2616,7 @@ where
         if !session.is_dry_run() {
             self.store.insert_payment_session(session.clone());
             if session.status.is_final() {
-                self.store.clear_attempts_channel_index(state.payment_hash);
+                self.store.clear_attempts_channel_index(state.session_key);
             }
         }
         Ok(())
@@ -2535,13 +2637,13 @@ where
                 state.pending_add_results.remove(&id);
             }
         }
-        let payment_hash = state.payment_hash;
+        let session_key = state.session_key;
         let (Some(mut session), Some(mut attempt)) =
-            self.get_payment_session_with_attempt(payment_hash, attempt_id)
+            self.get_payment_session_with_attempt(session_key, attempt_id)
         else {
             warn!(
                 "Payment session not found: {:?} attempt_id: {:?}",
-                payment_hash, attempt_id
+                session_key, attempt_id
             );
             return;
         };
@@ -2592,13 +2694,13 @@ where
         local_error: Option<&TlcErr>,
         completion: Option<&PaymentTlcRemoveContext>,
     ) -> Result<bool, String> {
-        let payment_hash = state.payment_hash;
+        let session_key = state.session_key;
         let (Some(mut session), Some(mut attempt)) =
-            self.get_payment_session_with_attempt(payment_hash, attempt_id)
+            self.get_payment_session_with_attempt(session_key, attempt_id)
         else {
             error!(
                 "Payment session or attempt not found for payment hash: {:?}, attempt id: {:?}",
-                payment_hash, attempt_id
+                session_key, attempt_id
             );
             return Err("Payment session or attempt missing for TLC removal".to_string());
         };
@@ -2616,7 +2718,7 @@ where
                 if !session.is_dry_run() {
                     self.store.insert_payment_session(session.clone());
                     if session.status.is_final() {
-                        self.store.clear_attempts_channel_index(payment_hash);
+                        self.store.clear_attempts_channel_index(session_key);
                     }
                 }
                 return Ok(false);
@@ -2640,7 +2742,7 @@ where
                     .request
                     .hash_algorithm()
                     .hash(fulfill.payment_preimage),
-            ) != payment_hash
+            ) != session_key.payment_hash
             {
                 return Err("Invalid payment fulfillment preimage".to_owned());
             }
@@ -2664,7 +2766,7 @@ where
                         // Clean up channel index to prevent retries on channel ready
                         if session.status.is_final() {
                             self.store
-                                .clear_attempts_channel_index(session.payment_hash());
+                                .clear_attempts_channel_index(session.session_key());
                         }
                     }
                 }
@@ -2730,7 +2832,7 @@ where
                         };
                     debug!(
                         "payment_hash: {:?} set attempt failed with: {:?} need_to_retry: {:?}",
-                        payment_hash,
+                        session_key,
                         tlc_error.error_code.as_ref(),
                         need_to_retry
                     );
@@ -2751,7 +2853,7 @@ where
 
         #[cfg(debug_assertions)]
         {
-            if let Some(payment_session) = self.store.get_payment_session(payment_hash) {
+            if let Some(payment_session) = self.store.get_payment_session(session_key) {
                 debug_event!(
                     self.network,
                     format!(
@@ -2764,8 +2866,7 @@ where
         if let Some(completion) = completion {
             // Persist stop intent before acknowledging an exhausted or replayed failure.
             // Reuse the existing session API without applying another attempt failure.
-            if let Some(attempt) =
-                attempt_id.and_then(|id| self.store.get_attempt(payment_hash, id))
+            if let Some(attempt) = attempt_id.and_then(|id| self.store.get_attempt(session_key, id))
             {
                 if attempt.is_failed()
                     && !session.status.is_final()
@@ -2797,25 +2898,27 @@ where
         attempt_id: u64,
         payment_preimage: Hash256,
     ) -> Result<(), Error> {
-        let payment_hash = state.payment_hash;
-        let persisted_session_status = self.store.get_persisted_payment_status(payment_hash);
+        let session_key = state.session_key;
+        let persisted_session_status = self.store.get_persisted_payment_status(session_key);
         let (Some(mut session), Some(mut attempt)) =
-            self.get_payment_session_with_attempt(payment_hash, Some(attempt_id))
+            self.get_payment_session_with_attempt(session_key, Some(attempt_id))
         else {
             return Err(Error::InvalidParameter(format!(
-                "Payment session or attempt not found for on-chain fulfill: payment_hash={payment_hash:?}, attempt_id={attempt_id}"
+                "Payment session or attempt not found for on-chain fulfill: session_key={session_key:?}, attempt_id={attempt_id}"
             )));
         };
 
         if let Some(existing_preimage) = attempt.preimage {
             if existing_preimage != payment_preimage {
                 return Err(Error::InvalidParameter(format!(
-                    "On-chain fulfill preimage conflicts with attempt: payment_hash={payment_hash:?}, attempt_id={attempt_id}"
+                    "On-chain fulfill preimage conflicts with attempt: session_key={session_key:?}, attempt_id={attempt_id}"
                 )));
             }
         }
 
-        if Hash256::from(session.request.hash_algorithm().hash(payment_preimage)) != payment_hash {
+        if Hash256::from(session.request.hash_algorithm().hash(payment_preimage))
+            != session_key.payment_hash
+        {
             return Err(Error::InvalidParameter(
                 "Invalid on-chain payment preimage".to_owned(),
             ));
@@ -2845,7 +2948,7 @@ where
             self.store.insert_payment_session(session.clone());
             if session.status.is_final() {
                 self.store
-                    .clear_attempts_channel_index(session.payment_hash());
+                    .clear_attempts_channel_index(session.session_key());
             }
         }
 
@@ -2901,7 +3004,7 @@ where
         myself: ActorRef<PaymentActorMessage>,
         state: &mut PaymentActorState,
         payment_data: SendPaymentData,
-    ) -> Result<SendPaymentResponse, Error> {
+    ) -> PaymentStartResult {
         #[cfg(all(feature = "metrics", not(target_arch = "wasm32")))]
         let payment_hash = payment_data.payment_hash;
         #[cfg(all(feature = "metrics", not(target_arch = "wasm32")))]
@@ -2933,33 +3036,45 @@ where
         myself: ActorRef<PaymentActorMessage>,
         state: &mut PaymentActorState,
         payment_data: SendPaymentData,
-    ) -> Result<SendPaymentResponse, Error> {
+    ) -> PaymentStartResult {
         // initialize the payment session in db and begin the payment process lifecycle
-        if let Some(payment_session) = self.store.get_payment_session(payment_data.payment_hash) {
+        if let Some(payment_session) = self.store.get_payment_session(payment_data.session_key()) {
             // we only allow retrying payment session with status failed
             if payment_session.status != PaymentStatus::Failed {
-                return Err(Error::InvalidParameter(format!(
-                    "Payment session already exists: {} with payment session status: {:?}",
-                    payment_data.payment_hash, payment_session.status
-                )));
+                let error_code = if payment_session.status == PaymentStatus::Success {
+                    TlcErrorCode::IncorrectOrUnknownPaymentDetails
+                } else {
+                    TlcErrorCode::TemporaryNodeFailure
+                };
+                return Err(PaymentStartError::rejected(
+                    &payment_data,
+                    Some(&payment_session),
+                    error_code,
+                    Error::InvalidParameter(format!(
+                        "Payment session already exists: {} with payment session status: {:?}",
+                        payment_data.payment_hash, payment_session.status
+                    )),
+                ));
             } else {
                 // even if the payment session is failed, we still need to check whether
                 // some attempts are still flight state, this means some middle hops
                 // haven't send back the result of the onion packet, so we can not retry the payment session
                 // otherwise, we are sure it's safe to cleanup all the previous attempts
                 if payment_session.has_outstanding_channel_work(&self.store) {
-                    return Err(Error::InvalidParameter(format!(
-                        "Payment session {} has attempts that are in flight state, can not retry",
-                        payment_data.payment_hash
-                    )));
+                    return Err(PaymentStartError::rejected(
+                        &payment_data,
+                        Some(&payment_session),
+                        TlcErrorCode::TemporaryNodeFailure,
+                        Error::InvalidParameter(format!(
+                            "Payment session {} has outstanding channel work, can not retry",
+                            payment_data.payment_hash
+                        )),
+                    ));
                 }
                 if !payment_data.dry_run {
-                    // Keep successfully settled attempts: MPP payments can settle some
-                    // parts and fail others. Deleting all attempts would make the
-                    // rebuilt session forget the delivered amount and re-dispatch the
-                    // full payment amount on retry, allowing overpayment.
+                    // Preserve delivered shards so a retry cannot overpay.
                     self.store
-                        .delete_unsettled_attempts(payment_data.payment_hash);
+                        .delete_unsettled_attempts(payment_data.session_key());
                 }
             }
         }
@@ -2989,7 +3104,12 @@ where
             (payment_data.max_parts() as u32)
                 .checked_mul(DEFAULT_PAYMENT_MPP_ATTEMPT_TRY_LIMIT)
                 .ok_or_else(|| {
-                    Error::InvalidParameter("MPP payment try limit overflows".to_string())
+                    PaymentStartError::rejected(
+                        &payment_data,
+                        None,
+                        TlcErrorCode::TemporaryNodeFailure,
+                        Error::InvalidParameter("MPP payment try limit overflows".to_string()),
+                    )
                 })?
         } else {
             DEFAULT_PAYMENT_TRY_LIMIT
@@ -3013,10 +3133,10 @@ where
                 && state.pending_add_results.is_empty()
                 && !payment_session.has_outstanding_channel_work(&self.store)
             {
-                return Err(error);
+                return Err(error.into());
             }
         }
-        let giving_up = self.store.get_persisted_payment_status(state.payment_hash)
+        let giving_up = self.store.get_persisted_payment_status(state.session_key)
             == Some(PaymentStatus::Failed);
         let mut response = SendPaymentResponse::from_session(payment_session, &self.store);
         if response.status == PaymentStatus::Inflight && !giving_up {
@@ -3029,564 +3149,8 @@ where
 }
 
 #[cfg(test)]
-mod closed_add_tests {
-    use fiber_types::AttemptStatus;
-    use ractor::{Actor, ActorProcessingErr, ActorRef};
+#[path = "tests/payment_route_errors.rs"]
+mod route_error_tests;
 
-    use crate::fiber::{
-        channel::ChannelActorStateStore, graph::NetworkGraphStateStore,
-        network::TestFiberMessageKind,
-    };
-    use crate::tests::test_utils::create_nodes_with_established_channel;
-
-    use super::{
-        PaymentActor, PaymentActorArguments, PaymentActorMessage, PaymentActorState,
-        PaymentSessionExt,
-    };
-
-    struct RetryMailbox;
-
-    #[async_trait::async_trait]
-    impl Actor for RetryMailbox {
-        type Msg = PaymentActorMessage;
-        type State = ();
-        type Arguments = ();
-        async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
-            Ok(())
-        }
-        async fn handle(
-            &self,
-            _: ActorRef<Self::Msg>,
-            _: Self::Msg,
-            _: &mut (),
-        ) -> Result<(), ActorProcessingErr> {
-            Ok(())
-        }
-    }
-
-    struct DropAdmissionReply;
-
-    #[async_trait::async_trait]
-    impl Actor for DropAdmissionReply {
-        type Msg = crate::fiber::NetworkActorMessage;
-        type State = ();
-        type Arguments = ();
-
-        async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
-            Ok(())
-        }
-
-        async fn handle(
-            &self,
-            _: ActorRef<Self::Msg>,
-            _: Self::Msg,
-            _: &mut (),
-        ) -> Result<(), ActorProcessingErr> {
-            // Drop the reply without reporting acceptance or rejection.
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn test_review_lost_admission_returns_trackable_payment() {
-        use crate::fiber::{NetworkActorEvent, NetworkActorMessage, PaymentStatus};
-
-        let (a, b, _) =
-            create_nodes_with_established_channel(100000000000, 11800000000, false).await;
-        let request = super::SendPaymentCommand {
-            target_pubkey: Some(b.pubkey),
-            amount: Some(1000),
-            keysend: Some(true),
-            ..Default::default()
-        }
-        .build_send_payment_data(crate::invoice::Currency::Fibd)
-        .unwrap();
-        let hash = request.payment_hash;
-        let (network, network_task) = Actor::spawn(None, DropAdmissionReply, ()).await.unwrap();
-        let actor = PaymentActor::new(a.store.clone(), a.network_graph.clone(), network.clone());
-        let mut state = PaymentActorState::new(PaymentActorArguments {
-            payment_hash: hash,
-            init_command: PaymentActorMessage::TlcUpdated,
-        });
-        let (myself, task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
-        let response = actor
-            .send_payment_with_payment_data(myself, &mut state, request)
-            .await;
-        task.await.unwrap();
-        network.stop(None);
-        network_task.await.unwrap();
-        let response = response
-            .expect("a retained payment must return a trackable response, not an RPC failure");
-        assert_eq!(response.payment_hash, hash);
-        assert_eq!(response.status, PaymentStatus::Created);
-        let attempts = a.store.get_attempts(hash);
-        assert_eq!(attempts.len(), 1);
-        let id = attempts[0].id;
-        a.network_actor
-            .send_message(NetworkActorMessage::new_event(
-                NetworkActorEvent::RetrySendPayment(hash, Some(id)),
-            ))
-            .unwrap();
-        a.wait_until_success(hash).await;
-        a.wait_until_payment_finished(hash).await;
-        a.wait_until_no_inflight_payments().await;
-        assert_eq!(a.store.get_attempts(hash).len(), 1);
-        assert_eq!(a.store.get_attempt(hash, id).unwrap().tried_times, 1);
-    }
-
-    #[tokio::test]
-    async fn test_review_rerouted_lost_admission_recovers_on_current_channel() {
-        use crate::fiber::{NetworkActorEvent, NetworkActorMessage, PaymentStatus};
-
-        let (a, b, channel_id) =
-            create_nodes_with_established_channel(100000000000, 11800000000, false).await;
-        let request = super::SendPaymentCommand {
-            target_pubkey: Some(b.pubkey),
-            amount: Some(1000),
-            keysend: Some(true),
-            ..Default::default()
-        }
-        .build_send_payment_data(crate::invoice::Currency::Fibd)
-        .unwrap();
-        let hash = request.payment_hash;
-        let (network, network_task) = Actor::spawn(None, DropAdmissionReply, ()).await.unwrap();
-        let actor = PaymentActor::new(a.store.clone(), a.network_graph.clone(), network.clone());
-        let mut state = PaymentActorState::new(PaymentActorArguments {
-            payment_hash: hash,
-            init_command: PaymentActorMessage::TlcUpdated,
-        });
-        let (myself, task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
-        let response = actor
-            .send_payment_with_payment_data(myself, &mut state, request)
-            .await;
-        task.await.unwrap();
-        network.stop(None);
-        network_task.await.unwrap();
-        let response = response
-            .expect("a retained payment must return a trackable response, not an RPC failure");
-        assert_eq!(response.payment_hash, hash);
-        assert_eq!(response.status, PaymentStatus::Created);
-        let attempts = a.store.get_attempts(hash);
-        assert_eq!(attempts.len(), 1);
-        let id = attempts[0].id;
-        let current_outpoint = attempts[0].first_hop_channel_outpoint().unwrap().clone();
-        let mut attempt = attempts[0].clone();
-        let mut hops = attempt.route_hops.clone();
-        hops[0].funding_tx_hash = fiber_types::Hash256::from([77; 32]);
-        attempt.update_route(hops);
-        let old_outpoint = attempt.first_hop_channel_outpoint().unwrap().clone();
-        attempt.status = AttemptStatus::Retrying;
-        attempt.last_error = Some("rebuild route after failure".to_owned());
-        a.store.insert_attempt(attempt);
-        let mut session = a.store.get_payment_session(hash).unwrap();
-        let (network, network_task) = Actor::spawn(None, DropAdmissionReply, ()).await.unwrap();
-        let actor = PaymentActor::new(a.store.clone(), a.network_graph.clone(), network.clone());
-        let mut state = PaymentActorState::new(PaymentActorArguments {
-            payment_hash: hash,
-            init_command: PaymentActorMessage::TlcUpdated,
-        });
-        let (myself, task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
-        let result = actor
-            .retry_payment_attempt(myself, &mut state, &mut session, Some(id))
-            .await;
-        task.await.unwrap();
-        network.stop(None);
-        network_task.await.unwrap();
-        assert!(matches!(
-            result,
-            Err(crate::Error::PaymentAdmissionInterrupted(_))
-        ));
-        let retained = a.store.get_attempt(hash, id).unwrap();
-        assert!(retained.is_retrying());
-        assert_eq!(
-            retained.first_hop_channel_outpoint(),
-            Some(&current_outpoint)
-        );
-        assert!(a
-            .store
-            .get_pending_attempts_by_channel_outpoint(&old_outpoint)
-            .is_empty());
-        assert_eq!(
-            a.store
-                .get_pending_attempts_by_channel_outpoint(&current_outpoint)
-                .len(),
-            1
-        );
-        // Only B becomes ready. No old-channel event or direct retry rescues the payment.
-        a.network_actor
-            .send_message(NetworkActorMessage::new_event(
-                NetworkActorEvent::ChannelReady(channel_id, b.pubkey, current_outpoint),
-            ))
-            .unwrap();
-        a.wait_until_success(hash).await;
-        a.wait_until_payment_finished(hash).await;
-        a.wait_until_no_inflight_payments().await;
-        assert_eq!(a.store.get_attempts(hash).len(), 1);
-        assert_eq!(a.store.get_attempt(hash, id).unwrap().tried_times, 1);
-    }
-
-    #[tokio::test]
-    async fn test_lost_admission_reply_does_not_fail_or_retry_attempt() {
-        use crate::fiber::PaymentStatus;
-
-        let (a, b, _) =
-            create_nodes_with_established_channel(100000000000, 11800000000, false).await;
-        let hash = a
-            .send_payment_keysend(&b, 1000, false)
-            .await
-            .unwrap()
-            .payment_hash;
-        a.wait_until_payment_finished(hash).await;
-        a.wait_until_no_inflight_payments().await;
-        let mut attempt = a.store.get_attempts(hash).pop().unwrap();
-        attempt.status = AttemptStatus::Created;
-        attempt.preimage = None;
-        let tried_times = attempt.tried_times;
-        a.store.insert_attempt(attempt.clone());
-        let mut session = a.store.get_payment_session(hash).unwrap();
-        session.status = PaymentStatus::Created;
-        a.store.insert_payment_session(session.clone());
-        let (network, network_task) = Actor::spawn(None, DropAdmissionReply, ()).await.unwrap();
-        let actor = PaymentActor::new(a.store.clone(), a.network_graph.clone(), network.clone());
-        let mut state = PaymentActorState::new(PaymentActorArguments {
-            payment_hash: hash,
-            init_command: PaymentActorMessage::TlcUpdated,
-        });
-        let (myself, task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
-        let result = actor
-            .send_attempt(myself, &mut state, &mut session, &mut attempt)
-            .await;
-        assert!(matches!(
-            result,
-            Err(crate::Error::PaymentAdmissionInterrupted(_))
-        ));
-        let preserved = a.store.get_attempt(hash, attempt.id).unwrap();
-        assert_eq!(preserved.status, AttemptStatus::Created);
-        assert_eq!(preserved.tried_times, tried_times);
-        assert_eq!(state.retry_send_payment_count, 0);
-        assert_eq!(
-            a.store.get_persisted_payment_status(hash),
-            Some(PaymentStatus::Created)
-        );
-        task.await.unwrap();
-        network.stop(None);
-        network_task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_review_retry_lost_admission_preserves_attempt() {
-        use crate::fiber::PaymentStatus;
-        let (a, b, _) =
-            create_nodes_with_established_channel(100000000000, 11800000000, false).await;
-        let hash = a
-            .send_payment_keysend(&b, 1000, false)
-            .await
-            .unwrap()
-            .payment_hash;
-        a.wait_until_payment_finished(hash).await;
-        a.wait_until_no_inflight_payments().await;
-        for mpp in [false, true] {
-            let mut attempt = a.store.get_attempts(hash).pop().unwrap();
-            attempt.status = AttemptStatus::Retrying;
-            attempt.preimage = None;
-            attempt.last_error = None;
-            a.store.insert_attempt(attempt.clone());
-            let mut session = a.store.get_payment_session(hash).unwrap();
-            session.status = PaymentStatus::Created;
-            session.request.keysend = !mpp;
-            session.request.allow_mpp = mpp;
-            session.request.max_parts = Some(3);
-            a.store.insert_payment_session(session.clone());
-            let (network, network_task) = Actor::spawn(None, DropAdmissionReply, ()).await.unwrap();
-            let actor =
-                PaymentActor::new(a.store.clone(), a.network_graph.clone(), network.clone());
-            let mut state = PaymentActorState::new(PaymentActorArguments {
-                payment_hash: hash,
-                init_command: PaymentActorMessage::TlcUpdated,
-            });
-            let (myself, task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
-            let result = actor
-                .retry_payment_attempt(myself, &mut state, &mut session, Some(attempt.id))
-                .await;
-            task.await.unwrap();
-            network.stop(None);
-            network_task.await.unwrap();
-            let preserved = a.store.get_attempt(hash, attempt.id).unwrap();
-            assert_eq!(
-                preserved.status,
-                AttemptStatus::Retrying,
-                "lost retry admission must not fail the attempt (mpp={mpp})"
-            );
-            assert!(matches!(
-                result,
-                Err(crate::Error::PaymentAdmissionInterrupted(_))
-            ));
-            assert_eq!(preserved.tried_times, attempt.tried_times);
-            assert_eq!(state.retry_send_payment_count, 0);
-            assert_eq!(a.store.get_attempts(hash).len(), 1);
-            assert_eq!(
-                a.store.get_persisted_payment_status(hash),
-                Some(PaymentStatus::Created)
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_retry_exhaustion_does_not_publish_failed_while_tlc_is_inflight() {
-        assert_retry_decision_with_inflight_tlc(true, false).await;
-    }
-
-    #[tokio::test]
-    async fn test_full_part_capacity_waits_without_stopping_payment() {
-        assert_retry_decision_with_inflight_tlc(false, false).await;
-    }
-
-    #[tokio::test]
-    async fn test_reserved_retry_at_budget_limit_is_not_stopped_before_dispatch() {
-        assert_retry_decision_with_inflight_tlc(false, true).await;
-    }
-
-    async fn assert_retry_decision_with_inflight_tlc(exhausted: bool, reserved_retry: bool) {
-        use super::SendPaymentCommand;
-        use crate::{fiber::PaymentStatus, gen_rand_sha256_hash};
-        let (a, b, _) =
-            create_nodes_with_established_channel(100000000000, 11800000000, false).await;
-        let invoice = b.build_basic_invoice(1000, gen_rand_sha256_hash());
-        let hash = *invoice.payment_hash();
-        b.insert_invoice(invoice.clone(), None);
-        a.send_payment(SendPaymentCommand {
-            invoice: Some(invoice.to_string()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        a.wait_until_inflight(hash).await;
-        let mut session = a.store.get_payment_session(hash).unwrap();
-        session.request.amount = if reserved_retry { 1000 } else { 2000 };
-        session.request.max_parts = Some(1);
-        session.try_limit = if exhausted { 0 } else { 100 };
-        if reserved_retry {
-            let mut attempt = a.store.get_attempts(hash).pop().unwrap();
-            attempt.status = AttemptStatus::Retrying;
-            attempt.tried_times = 2;
-            session.try_limit = 2;
-            a.store.insert_attempt(attempt);
-        }
-        a.store.insert_payment_session(session.clone());
-        let actor = PaymentActor::new(
-            a.store.clone(),
-            a.network_graph.clone(),
-            a.network_actor.clone(),
-        );
-        if reserved_retry {
-            actor.advance_payment_result(&PaymentActorState::new(PaymentActorArguments {
-                payment_hash: hash,
-                init_command: PaymentActorMessage::TlcUpdated,
-            }));
-        }
-        let decision = actor.payment_need_more_retry(&mut session);
-        if reserved_retry {
-            let recovered = a.store.get_payment_session(hash).unwrap();
-            assert!(
-                recovered.can_retry(),
-                "tried_times includes the reserved next send, not just sends already executed"
-            );
-            assert!(!recovered.status.is_final());
-            assert!(matches!(decision, Ok(false)));
-            return;
-        }
-        assert_eq!(
-            a.store
-                .get_payment_session(hash)
-                .unwrap()
-                .effective_status(&a.store),
-            PaymentStatus::Inflight,
-            "a retry decision must not publish final failure while an issued TLC can still fulfill"
-        );
-        if !exhausted {
-            assert!(
-                matches!(decision, Ok(false)),
-                "full part capacity is a wait, not a terminal error"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_success_exits_without_failing_unissued_attempts_or_rewriting_session() {
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
-
-        let (a, b, _) =
-            create_nodes_with_established_channel(100000000000, 11800000000, false).await;
-        let hash = a
-            .send_payment_keysend(&b, 1000, false)
-            .await
-            .unwrap()
-            .payment_hash;
-        a.wait_until_payment_finished(hash).await;
-        a.wait_until_no_inflight_payments().await;
-        let settled = a.store.get_attempts(hash).pop().unwrap();
-        let outpoint = settled.first_hop_channel_outpoint().unwrap().clone();
-        // Recovery can leave planned or retryable attempts that never reached a channel.
-        for (id, status) in [(2, AttemptStatus::Created), (3, AttemptStatus::Retrying)] {
-            let mut unissued = settled.clone();
-            unissued.id = id;
-            unissued.status = status;
-            unissued.preimage = None;
-            a.store.insert_attempt(unissued);
-        }
-        let session = a.store.get_payment_session(hash).unwrap();
-        assert!(!session.has_pending_payment_work(&a.store));
-        assert_eq!(
-            a.store
-                .get_pending_attempts_by_channel_outpoint(&outpoint)
-                .len(),
-            2
-        );
-
-        let writes = Arc::new(AtomicUsize::new(0));
-        let mut store = a.store.clone();
-        let observed = writes.clone();
-        store.set_watcher(Arc::new(move |_| {
-            observed.fetch_add(1, Ordering::SeqCst);
-        }));
-        let actor = PaymentActor::new(store, a.network_graph.clone(), a.network_actor.clone());
-        let (mailbox, task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
-        let mut state = PaymentActorState::new(PaymentActorArguments {
-            payment_hash: hash,
-            init_command: PaymentActorMessage::TlcUpdated,
-        });
-        actor
-            .handle_command(mailbox, &mut state, PaymentActorMessage::TlcUpdated)
-            .await
-            .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            a.store.get_attempt(hash, 2).unwrap().status,
-            AttemptStatus::Created
-        );
-        assert_eq!(
-            a.store.get_attempt(hash, 3).unwrap().status,
-            AttemptStatus::Retrying
-        );
-        assert!(a
-            .store
-            .get_pending_attempts_by_channel_outpoint(&outpoint)
-            .is_empty());
-        assert_eq!(
-            writes.load(Ordering::SeqCst),
-            0,
-            "an unchanged success must not publish duplicate store updates"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_retrying_add_respects_live_owner_but_not_closed_failure_queue() {
-        let (mut a, mut b, id) =
-            create_nodes_with_established_channel(100000000000, 11800000000, false).await;
-        a.hold_next_fiber_messages(b.pubkey, id, TestFiberMessageKind::CommitmentSigned, 1)
-            .await;
-        let hash = a
-            .send_payment_keysend(&b, 1000, false)
-            .await
-            .unwrap()
-            .payment_hash;
-        a.wait_for_held_fiber_messages(1).await;
-        let mut attempt = a.store.get_attempts(hash).pop().unwrap();
-        b.stop().await;
-        a.stop().await;
-        let actor = PaymentActor::new(
-            a.store.clone(),
-            a.network_graph.clone(),
-            a.network_actor.clone(),
-        );
-        let mut source = a.get_channel_actor_state(id);
-        let mut tlc = source.tlc_state.offered_tlcs.tlcs[0].clone();
-        source.tlc_state.offered_tlcs.tlcs.clear();
-        source
-            .retryable_tlc_operations
-            .push_back(fiber_types::RetryableTlcOperation::AddTlc(
-                fiber_types::AddTlcCommand {
-                    amount: tlc.amount,
-                    payment_hash: tlc.payment_hash,
-                    attempt_id: tlc.attempt_id,
-                    expiry: tlc.expiry,
-                    hash_algorithm: tlc.hash_algorithm,
-                    onion_packet: tlc.onion_packet.clone(),
-                    shared_secret: tlc.shared_secret,
-                    previous_tlc: None,
-                    is_trampoline_hop: tlc.is_trampoline_hop,
-                },
-            ));
-        a.store.insert_channel_actor_state(source.clone());
-        attempt.status = AttemptStatus::Retrying;
-        attempt.tried_times = 1;
-        assert!(actor.channel_owns_attempt(&attempt));
-        source.state = fiber_types::ChannelState::Closed(fiber_types::CloseFlags::COOPERATIVE);
-        a.store.insert_channel_actor_state(source.clone());
-        assert!(
-            !actor.channel_owns_attempt(&attempt),
-            "a closed failure notification cannot execute the retry"
-        );
-        attempt.status = AttemptStatus::Created;
-        assert!(
-            actor.channel_owns_attempt(&attempt),
-            "Created must still wait for the durable failure handoff"
-        );
-        attempt.status = AttemptStatus::Retrying;
-        tlc.applied_flags.insert(fiber_types::AppliedFlags::REMOVE);
-        source
-            .session
-            .remove_effects
-            .push((tlc, Some(attempt.tried_times)));
-        a.store.insert_channel_actor_state(source.clone());
-        assert!(
-            actor.channel_owns_attempt(&attempt),
-            "the current execution's outbox must prevent a duplicate retry"
-        );
-        source.session.remove_effects[0].1 = Some(attempt.tried_times - 1);
-        a.store.insert_channel_actor_state(source.clone());
-        assert!(
-            !actor.channel_owns_attempt(&attempt),
-            "an older failed execution must not prevent retrying"
-        );
-        source.session.remove_effects[0].1 = None;
-        a.store.insert_channel_actor_state(source.clone());
-        assert!(
-            actor.channel_owns_attempt(&attempt),
-            "an unbound result must be resolved before retrying"
-        );
-        source.retryable_tlc_operations.clear();
-        source.session.remove_effects.clear();
-        a.store.insert_channel_actor_state(source);
-        attempt.last_error = Some("persisted failure awaiting retry".to_owned());
-        a.store.insert_attempt(attempt.clone());
-        let (mailbox, task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
-        let mut state = PaymentActorState::new(PaymentActorArguments {
-            payment_hash: hash,
-            init_command: PaymentActorMessage::RetrySendPayment(None),
-        });
-        actor.register_payment_retry(mailbox.clone(), &mut state, Some(attempt.id));
-        // The stopped transport is intentional: a duplicate startup claim must do no network work.
-        actor
-            .handle_command(
-                mailbox.clone(),
-                &mut state,
-                PaymentActorMessage::ResumeAfterClosedChannel(attempt.id),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            a.store.get_attempt(hash, attempt.id).unwrap().status,
-            AttemptStatus::Retrying,
-            "startup must not dispatch again while a live callback's retry is scheduled"
-        );
-        mailbox.stop(None);
-        task.await.unwrap();
-    }
-}
+#[cfg(test)]
+mod tests;

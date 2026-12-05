@@ -69,6 +69,17 @@ impl StorageBackend for Store {
             .expect("get should be OK")
     }
 
+    fn multi_get<K: AsRef<[u8]>>(&self, keys: &[K]) -> Vec<Option<Vec<u8>>> {
+        // One snapshot: a batch that writes or deletes several of these keys is never seen
+        // half applied.
+        let snapshot = self.db.snapshot();
+        snapshot
+            .multi_get(keys)
+            .into_iter()
+            .map(|value| value.expect("get should be OK").map(|value| value.to_vec()))
+            .collect()
+    }
+
     fn put<K: AsRef<[u8]>, V: AsRef<[u8]>>(&self, key: K, value: V) {
         self.db
             .put_opt(key, value, &write_options(self.sync_writes))
@@ -162,6 +173,15 @@ impl StorageBackend for Store {
 
     /// Restore the RocksDB database from a checkpoint.
     fn restore(&self, restore_path: &Path, db_path: &Path) -> Result<(), StoreError> {
+        Self::restore_db(restore_path, db_path)
+    }
+}
+
+impl Store {
+    /// Restore the RocksDB database from a checkpoint without opening a live handle
+    /// on `db_path` first (dropping a live RocksDB handle opened on the swapped
+    /// directory can purge restored SST files as obsolete).
+    pub fn restore_db(restore_path: &Path, db_path: &Path) -> Result<(), StoreError> {
         // Usually, the actual RocksDB data is stored in a 'db' subdirectory of the backup
         let source_dir = restore_path.join("db");
 

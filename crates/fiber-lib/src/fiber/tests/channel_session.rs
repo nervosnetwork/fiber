@@ -1,7 +1,10 @@
 use super::ReestablishTimer;
 use super::*;
+use crate::fiber::delivery::TrampolineForwardingRequest;
 use crate::fiber::graph::NetworkGraphStateStore;
-use crate::fiber::network::NetworkActorEvent;
+use crate::fiber::network::FiberActorEvent;
+use crate::fiber::network::{NetworkActorMessage, PublicNetworkEvent};
+use crate::fiber::payment::PaymentSessionExt;
 use crate::fiber::tests::MockStore;
 use crate::tests::test_utils::create_nodes_with_established_channel;
 use fiber_store::StorageBackend;
@@ -12,8 +15,8 @@ struct CaptureNetwork;
 
 #[async_trait::async_trait]
 impl Actor for CaptureNetwork {
-    type Msg = NetworkActorMessage;
-    type State = Arc<Mutex<Vec<NetworkActorMessage>>>;
+    type Msg = FiberActorMessage;
+    type State = Arc<Mutex<Vec<FiberActorMessage>>>;
     type Arguments = Self::State;
 
     async fn pre_start(
@@ -29,7 +32,7 @@ impl Actor for CaptureNetwork {
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        if let NetworkActorMessage::Command(NetworkActorCommand::ControlFiberChannel(
+        if let FiberActorMessage::Command(FiberActorCommand::ControlFiberChannel(
             super::ChannelCommandWithId {
                 command: super::ChannelCommand::TestBarrier(reply),
                 ..
@@ -44,10 +47,10 @@ impl Actor for CaptureNetwork {
     }
 }
 
-async fn capture_barrier(network: &ActorRef<NetworkActorMessage>, id: fiber_types::Hash256) {
+async fn capture_barrier(network: &ActorRef<FiberActorMessage>, id: fiber_types::Hash256) {
     ractor::call_t!(
         network,
-        |reply| NetworkActorMessage::new_command(NetworkActorCommand::ControlFiberChannel(
+        |reply| FiberActorMessage::new_command(FiberActorCommand::ControlFiberChannel(
             super::ChannelCommandWithId {
                 channel_id: id,
                 command: super::ChannelCommand::TestBarrier(reply),
@@ -76,7 +79,7 @@ async fn assert_reconnects_share_reestablish_timeout(maintenance: bool) {
         .unwrap();
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
     let mut state = a.get_channel_actor_state(id);
-    state.network = Some(network.clone());
+    state.network = Some(network.clone().into());
     assert!(!state.tlc_state.waiting_ack);
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     state.mark_reestablishing_offline();
@@ -108,7 +111,7 @@ async fn assert_reconnects_share_reestablish_timeout(maintenance: bool) {
             .iter()
             .filter(|message| {
                 matches!(message,
-                NetworkActorMessage::Command(NetworkActorCommand::ControlFiberChannel(
+                FiberActorMessage::Command(FiberActorCommand::ControlFiberChannel(
                     super::ChannelCommandWithId {
                         command: super::ChannelCommand::Shutdown(command, _), ..
                     }
@@ -130,7 +133,7 @@ async fn assert_reconnects_share_reestablish_timeout(maintenance: bool) {
             capture_barrier(&network, id).await;
             assert!(!captured.lock().unwrap().iter().any(|message| matches!(
                 message,
-                NetworkActorMessage::Command(NetworkActorCommand::ControlFiberChannel(
+                FiberActorMessage::Command(FiberActorCommand::ControlFiberChannel(
                     super::ChannelCommandWithId {
                         command: super::ChannelCommand::Shutdown(_, _),
                         ..
@@ -159,9 +162,9 @@ async fn test_v2_early_shutdown_replays_ready_before_shutdown() {
         .await
         .unwrap();
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
-    sender.network = Some(network.clone());
+    sender.network = Some(network.clone().into());
     sender.private_key = Some(a.private_key.clone());
-    receiver.network = Some(network.clone());
+    receiver.network = Some(network.clone().into());
     receiver.private_key = Some(b.private_key.clone());
     receiver.state = ChannelState::AwaitingChannelReady(
         fiber_types::AwaitingChannelReadyFlags::OUR_CHANNEL_READY,
@@ -203,7 +206,7 @@ async fn test_v2_early_shutdown_replays_ready_before_shutdown() {
         )
         .unwrap();
         *state = ChannelActorState::from(core);
-        state.network = Some(network.clone());
+        state.network = Some(network.clone().into());
         state.private_key = Some(key);
     }
     capture_barrier(&network, id).await;
@@ -330,7 +333,13 @@ fn unaccepted_initial_cs_fixture(state: &mut ChannelActorState) -> CommitmentSig
 async fn test_v2_initial_cs_survives_repeated_reconnects() {
     let (mut a, mut b, id) =
         create_nodes_with_established_channel(100000000000, 11800000000, false).await;
-    let peer_key = a.get_channel_actor_state(id).signer.funding_key.clone();
+    let peer_key = a
+        .get_channel_actor_state(id)
+        .signer
+        .as_ref()
+        .unwrap()
+        .funding_key
+        .clone();
     let mut owner = b.get_channel_actor_state(id);
     let request = unaccepted_initial_cs_fixture(&mut owner);
     b.stop().await;
@@ -339,7 +348,7 @@ async fn test_v2_initial_cs_survives_repeated_reconnects() {
         .await
         .unwrap();
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
-    owner.network = Some(network.clone());
+    owner.network = Some(network.clone().into());
     owner.private_key = Some(b.private_key.clone());
     owner.validate_session().unwrap();
     assert!(
@@ -386,7 +395,7 @@ async fn test_v2_initial_cs_survives_repeated_reconnects() {
         )
         .unwrap();
         owner = ChannelActorState::from(data);
-        owner.network = Some(network.clone());
+        owner.network = Some(network.clone().into());
         owner.private_key = Some(b.private_key.clone());
     }
     assert!(
@@ -440,7 +449,13 @@ async fn test_v2_initial_cs_survives_repeated_reconnects() {
 async fn test_v2_staged_initial_cs_keeps_context_across_reconnect() {
     let (mut a, mut b, id) =
         create_nodes_with_established_channel(100000000000, 11800000000, false).await;
-    let peer_key = a.get_channel_actor_state(id).signer.funding_key.clone();
+    let peer_key = a
+        .get_channel_actor_state(id)
+        .signer
+        .as_ref()
+        .unwrap()
+        .funding_key
+        .clone();
     let mut owner = b.get_channel_actor_state(id);
     let request = unaccepted_initial_cs_fixture(&mut owner);
     b.stop().await;
@@ -449,7 +464,7 @@ async fn test_v2_staged_initial_cs_keeps_context_across_reconnect() {
         .await
         .unwrap();
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
-    owner.network = Some(network.clone());
+    owner.network = Some(network.clone().into());
     owner.private_key = Some(b.private_key.clone());
     owner.stage_incoming_v2(&request, true).unwrap();
     let pending = owner.session.pending_incoming.clone().unwrap();
@@ -467,7 +482,7 @@ async fn test_v2_staged_initial_cs_keeps_context_across_reconnect() {
     )
     .unwrap();
     owner = ChannelActorState::from(core);
-    owner.network = Some(network.clone());
+    owner.network = Some(network.clone().into());
     owner.private_key = Some(b.private_key.clone());
     owner.mark_reestablishing_offline();
     let peer_nonce = allocate_nonce(
@@ -521,8 +536,8 @@ async fn test_v2_commitment_acceptance_commits_once_before_publication() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, Default::default())
         .await
         .unwrap();
-    sender.network = Some(network.clone());
-    owner.network = Some(network.clone());
+    sender.network = Some(network.clone().into());
+    owner.network = Some(network.clone().into());
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
     let (request, _) = sender.prepare_outgoing_v2(false).unwrap();
     sender.tlc_state.waiting_ack = true;
@@ -576,8 +591,8 @@ async fn test_v2_closing_commits_only_at_publication_boundaries() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    sa.network = Some(network.clone());
-    sb.network = Some(network.clone());
+    sa.network = Some(network.clone().into());
+    sb.network = Some(network.clone().into());
     let actor_a = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), MockStore::new(), None);
     let actor_b = ChannelActor::new(b.pubkey, a.pubkey, network.clone(), MockStore::new(), None);
     actor_a
@@ -640,8 +655,8 @@ async fn test_v2_closing_commits_only_at_publication_boundaries() {
     capture_barrier(&network, id).await;
     assert!(matches!(
         captured.lock().unwrap().as_slice(),
-        [NetworkActorMessage::Event(
-            NetworkActorEvent::ClosingTransactionPending(..)
+        [FiberActorMessage::Event(
+            FiberActorEvent::ClosingTransactionPending(..)
         )]
     ));
     let stored = actor_a.store.get_channel_actor_state(&id).unwrap();
@@ -670,7 +685,7 @@ async fn test_v2_remove_effects_wait_for_message_tail_even_after_partial_lookup_
         let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
             .await
             .unwrap();
-        state.network = Some(network.clone());
+        state.network = Some(network.clone().into());
         let balances = (state.to_local_amount, state.to_remote_amount);
         for tag in 0..3 {
             let preimage = fiber_types::Hash256::from([tag; 32]);
@@ -693,7 +708,9 @@ async fn test_v2_remove_effects_wait_for_message_tail_even_after_partial_lookup_
             state.increment_next_offered_tlc_id();
         }
         let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), MockStore::new(), None);
-        actor.store.insert_channel_actor_state(state.clone());
+        actor
+            .store
+            .insert_channel_actor_state_for_test(state.clone());
         actor.store.channel_state_writes.set(0);
         for tlc in state.tlc_state.offered_tlcs.tlcs.iter() {
             if let Some(fiber_types::RemoveTlcReason::RemoveTlcFulfill(fulfill)) =
@@ -741,7 +758,7 @@ async fn test_v2_remove_effects_wait_for_message_tail_even_after_partial_lookup_
                 .iter()
                 .filter(|message| matches!(
                     message,
-                    NetworkActorMessage::Command(NetworkActorCommand::RelayV2RemoveEffect { .. })
+                    FiberActorMessage::Command(FiberActorCommand::RelayV2RemoveEffect { .. })
                 ))
                 .count(),
             0,
@@ -749,7 +766,7 @@ async fn test_v2_remove_effects_wait_for_message_tail_even_after_partial_lookup_
         );
         // Before commit, recovery reapplies removals from the original durable TLCs.
         let mut restored = ChannelActorState::from(stored.core);
-        restored.network = Some(network.clone());
+        restored.network = Some(network.clone().into());
         assert_eq!(restored.pending_remove_effects_v2, 0);
         actor.replay_remove_effects_v2(&restored);
         capture_barrier(&network, id).await;
@@ -760,7 +777,7 @@ async fn test_v2_remove_effects_wait_for_message_tail_even_after_partial_lookup_
                 .iter()
                 .filter(|message| matches!(
                     message,
-                    NetworkActorMessage::Command(NetworkActorCommand::RelayV2RemoveEffect { .. })
+                    FiberActorMessage::Command(FiberActorCommand::RelayV2RemoveEffect { .. })
                 ))
                 .count(),
             0
@@ -790,9 +807,8 @@ async fn test_v2_remove_effects_wait_for_message_tail_even_after_partial_lookup_
             .unwrap()
             .iter()
             .filter_map(|message| match message {
-                NetworkActorMessage::Command(NetworkActorCommand::RelayV2RemoveEffect {
-                    tlc,
-                    ..
+                FiberActorMessage::Command(FiberActorCommand::RelayV2RemoveEffect {
+                    tlc, ..
                 }) => Some(tlc.tlc_id),
                 _ => None,
             })
@@ -821,7 +837,7 @@ async fn test_v2_remove_effects_wait_for_message_tail_even_after_partial_lookup_
                 .iter()
                 .filter(|message| matches!(
                     message,
-                    NetworkActorMessage::Command(NetworkActorCommand::RelayV2RemoveEffect { .. })
+                    FiberActorMessage::Command(FiberActorCommand::RelayV2RemoveEffect { .. })
                 ))
                 .count(),
             applied,
@@ -844,9 +860,7 @@ async fn test_v2_remove_effects_wait_for_message_tail_even_after_partial_lookup_
                     .iter()
                     .filter(|message| matches!(
                         message,
-                        NetworkActorMessage::Command(
-                            NetworkActorCommand::RelayV2RemoveEffect { .. }
-                        )
+                        FiberActorMessage::Command(FiberActorCommand::RelayV2RemoveEffect { .. })
                     ))
                     .count(),
                 applied
@@ -860,9 +874,7 @@ async fn test_v2_remove_effects_wait_for_message_tail_even_after_partial_lookup_
                     .iter()
                     .filter(|message| matches!(
                         message,
-                        NetworkActorMessage::Command(
-                            NetworkActorCommand::RelayV2RemoveEffect { .. }
-                        )
+                        FiberActorMessage::Command(FiberActorCommand::RelayV2RemoveEffect { .. })
                     ))
                     .count(),
                 applied * 2,
@@ -883,7 +895,7 @@ async fn test_v2_remove_effects_precede_force_close_without_publishing_failed_re
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    state.network = Some(network.clone());
+    state.network = Some(network.clone().into());
     let balances = (state.to_local_amount, state.to_remote_amount);
     for tag in 0..3 {
         let preimage = fiber_types::Hash256::from([tag; 32]);
@@ -922,10 +934,10 @@ async fn test_v2_remove_effects_precede_force_close_without_publishing_failed_re
         .unwrap()
         .iter()
         .filter_map(|message| match message {
-            NetworkActorMessage::Command(NetworkActorCommand::RelayV2RemoveEffect {
-                tlc, ..
-            }) => Some(Some(tlc.tlc_id)),
-            NetworkActorMessage::Command(NetworkActorCommand::ControlFiberChannel(
+            FiberActorMessage::Command(FiberActorCommand::RelayV2RemoveEffect { tlc, .. }) => {
+                Some(Some(tlc.tlc_id))
+            }
+            FiberActorMessage::Command(FiberActorCommand::ControlFiberChannel(
                 super::ChannelCommandWithId {
                     command: super::ChannelCommand::Shutdown(command, _),
                     ..
@@ -963,7 +975,7 @@ async fn test_v2_retired_nonce_cannot_sign_a_later_round() {
     for use_retired in [false, true] {
         let mut sender = sender.clone();
         let mut owner = owner.clone();
-        owner.network = Some(network.clone());
+        owner.network = Some(network.clone().into());
         let retired = owner.session.own.clone();
         owner.mark_reestablishing_offline();
         owner.on_peer_reconnected();
@@ -1012,7 +1024,7 @@ async fn test_v2_round_advance_discards_retired_allocations() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, Default::default())
         .await
         .unwrap();
-    owner.network = Some(network.clone());
+    owner.network = Some(network.clone().into());
     let before = owner.session.own.public_nonce.clone();
     owner.mark_reestablishing_offline();
     owner.on_peer_reconnected();
@@ -1050,8 +1062,8 @@ async fn test_v2_lost_ack_handshakes_keep_restorable_sessions_and_fresh_nonce() 
         .await
         .unwrap();
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
-    sender.network = Some(network.clone());
-    owner.network = Some(network.clone());
+    sender.network = Some(network.clone().into());
+    owner.network = Some(network.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), MockStore::new(), None);
     let (request, _) = sender.prepare_outgoing_v2(false).unwrap();
     sender.tlc_state.waiting_ack = true;
@@ -1080,7 +1092,7 @@ async fn test_v2_lost_ack_handshakes_keep_restorable_sessions_and_fresh_nonce() 
         )
         .unwrap();
         sender = ChannelActorState::from(core);
-        sender.network = Some(network.clone());
+        sender.network = Some(network.clone().into());
     }
     // Reconnect once more after restoring: RAA must be gated by a fresh valid handshake.
     sender.mark_reestablishing_offline();
@@ -1130,7 +1142,7 @@ async fn test_v2_external_funding_response_replay_is_phase_and_witness_bound() {
         "ready",
     ] {
         let mut state = a.get_channel_actor_state(id);
-        state.network = Some(network.clone());
+        state.network = Some(network.clone().into());
         state.ephemeral_config.external_funding.enabled = true;
         state.ephemeral_config.external_funding.signed_submitted = true;
         state.ephemeral_config.external_funding.funding_lock_script =
@@ -1246,7 +1258,7 @@ async fn test_closed_local_add_waits_for_durable_payment_receipt() {
         .await
         .unwrap();
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
-    source.network = Some(network.clone());
+    source.network = Some(network.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     actor
         .apply_retryable_tlc_operations(&myself, &mut source, true)
@@ -1285,7 +1297,7 @@ async fn test_closed_local_add_waits_for_durable_payment_receipt() {
     // Crash after the payment commit/receipt but before source retirement.
     let mut restored = a.get_channel_actor_state(id);
     restored.retryable_tlc_operations = pending;
-    a.store.insert_channel_actor_state(restored);
+    a.store.insert_channel_actor_state_for_test(restored);
     a.start().await;
     crate::tests::test_utils::wait_until_timeout(5000, || {
         a.get_channel_actor_state(id)
@@ -1394,7 +1406,7 @@ async fn test_closed_local_add_receipt_checks_identity_and_deduplicates_retry() 
     .await
     .unwrap();
     source.state = ChannelState::Closed(fiber_types::CloseFlags::COOPERATIVE);
-    a.store.insert_channel_actor_state(source);
+    a.store.insert_channel_actor_state_for_test(source);
     for wrong_field in 0..3 {
         let mut invalid = command.clone();
         match wrong_field {
@@ -1404,7 +1416,7 @@ async fn test_closed_local_add_receipt_checks_identity_and_deduplicates_retry() 
         }
         let result = ractor::call_t!(
             a.network_actor,
-            |reply| NetworkActorMessage::new_command(NetworkActorCommand::CompleteClosedLocalAdd {
+            |reply| NetworkActorMessage::new_command(FiberActorCommand::CompleteClosedLocalAdd {
                 channel_id: id,
                 command: Box::new(invalid),
                 reply,
@@ -1426,7 +1438,7 @@ async fn test_closed_local_add_receipt_checks_identity_and_deduplicates_retry() 
         a.store.insert_attempt(newer.clone());
         ractor::call_t!(
             a.network_actor,
-            |reply| NetworkActorMessage::new_command(NetworkActorCommand::CompleteClosedLocalAdd {
+            |reply| NetworkActorMessage::new_command(FiberActorCommand::CompleteClosedLocalAdd {
                 channel_id: id,
                 command: Box::new(command.clone()),
                 reply,
@@ -1468,7 +1480,7 @@ async fn test_closed_local_add_receipt_checks_identity_and_deduplicates_retry() 
     for _ in 0..2 {
         ractor::call_t!(
             a.network_actor,
-            |reply| NetworkActorMessage::new_command(NetworkActorCommand::CompleteClosedLocalAdd {
+            |reply| NetworkActorMessage::new_command(FiberActorCommand::CompleteClosedLocalAdd {
                 channel_id: id,
                 command: Box::new(command.clone()),
                 reply,
@@ -1500,9 +1512,9 @@ async fn test_v2_missing_ready_precedes_pending_first_commitment() {
         .await
         .unwrap();
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
-    sender.network = Some(network.clone());
+    sender.network = Some(network.clone().into());
     sender.private_key = Some(a.private_key.clone());
-    receiver.network = Some(network.clone());
+    receiver.network = Some(network.clone().into());
     receiver.private_key = Some(b.private_key.clone());
     receiver.state = ChannelState::AwaitingChannelReady(
         fiber_types::AwaitingChannelReadyFlags::OUR_CHANNEL_READY,
@@ -1609,7 +1621,7 @@ async fn test_v2_first_payment_recovers_when_peer_missed_opening_ready() {
     session.remote_number = 1;
     session.remote_nonce = session.bootstrap_remote_nonce.clone();
     opening.validate_session().unwrap();
-    b.store.insert_channel_actor_state(opening);
+    b.store.insert_channel_actor_state_for_test(opening);
     a.start().await;
     b.start().await;
     a.connect_to(&mut b).await;
@@ -1649,8 +1661,9 @@ async fn test_forward_recovery_recognizes_fulfilled_outbox_owner() {
     upstream
         .waiting_forward_tlc_tasks
         .insert(source_id, [7; 32]);
-    upstream.network = Some(network.clone());
-    a.store.insert_channel_actor_state(upstream.clone());
+    upstream.network = Some(network.clone().into());
+    a.store
+        .insert_channel_actor_state_for_test(upstream.clone());
     let mut command = retry_batch_add(92, 1000);
     command.payment_hash = hash;
     let mut tlc = downstream.create_outbounding_tlc(&command);
@@ -1671,7 +1684,8 @@ async fn test_forward_recovery_recognizes_fulfilled_outbox_owner() {
             downstream.state = ChannelState::Closed(fiber_types::CloseFlags::COOPERATIVE);
         }
         downstream.validate_session().unwrap();
-        a.store.insert_channel_actor_state(downstream.clone());
+        a.store
+            .insert_channel_actor_state_for_test(downstream.clone());
         let mut upstream = pending.clone();
         actor.recover_pending_forward_tlcs(&myself, &mut upstream);
         assert_eq!(
@@ -1700,7 +1714,7 @@ async fn test_closed_channel_keeps_undelivered_outbox_recoverable() {
         .await
         .unwrap();
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
-    state.network = Some(network.clone());
+    state.network = Some(network.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     let preimage = fiber_types::Hash256::from([91; 32]);
     let mut command = retry_batch_add(91, 1000);
@@ -1764,12 +1778,12 @@ async fn test_closed_channel_keeps_undelivered_outbox_recoverable() {
         let messages = captured.lock().unwrap();
         assert!(messages.iter().any(|message| matches!(
             message,
-            NetworkActorMessage::Command(NetworkActorCommand::RelayV2RemoveEffect { .. })
+            FiberActorMessage::Command(FiberActorCommand::RelayV2RemoveEffect { .. })
         )));
         assert!(
             !messages.iter().any(|message| matches!(
                 message,
-                NetworkActorMessage::Notification(NetworkServiceEvent::RemoteTxComplete(..))
+                FiberActorMessage::Notification(NetworkServiceEvent::RemoteTxComplete(..))
             )),
             "an outbox-only worker must not re-register a fully closed channel with the watchtower"
         );
@@ -1827,7 +1841,7 @@ async fn test_v2_waiting_close_confirmation_keeps_chain_watch_actor() {
                 .push_back(RetryableTlcOperation::AddTlc(retry_batch_add(94, 1000)));
         }
         pending.validate_session().unwrap();
-        a.store.insert_channel_actor_state(pending);
+        a.store.insert_channel_actor_state_for_test(pending);
         captured.lock().unwrap().clear();
         let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
         let (myself, handle) = Actor::spawn(
@@ -1853,7 +1867,7 @@ async fn test_v2_waiting_close_confirmation_keeps_chain_watch_actor() {
         assert!(
             captured.lock().unwrap().iter().any(|message| matches!(
                 message,
-                NetworkActorMessage::Notification(NetworkServiceEvent::RemoteTxComplete(..))
+                FiberActorMessage::Notification(NetworkServiceEvent::RemoteTxComplete(..))
             )),
             "waiting for close confirmation must retain watchtower protection"
         );
@@ -1912,7 +1926,7 @@ async fn test_v2_outbox_receipt_finishes_deferred_chain_settlement() {
     );
     a.store.insert_preimage(hash, preimage);
     state.validate_session().unwrap();
-    a.store.insert_channel_actor_state(state);
+    a.store.insert_channel_actor_state_for_test(state);
     let captured = Arc::new(Mutex::new(Vec::new()));
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured).await.unwrap();
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
@@ -2015,7 +2029,7 @@ async fn test_v2_closed_outbox_replays_on_restart_and_stops_after_receipt() {
             .push((tlc.clone(), Some(attempt.tried_times)));
         let balances = (source.to_local_amount, source.to_remote_amount);
         source.validate_session().unwrap();
-        a.store.insert_channel_actor_state(source);
+        a.store.insert_channel_actor_state_for_test(source);
         let mut session = a.store.get_payment_session(hash).unwrap();
         session.status = fiber_types::PaymentStatus::Inflight;
         a.store.insert_payment_session(session);
@@ -2054,6 +2068,12 @@ async fn test_v2_closed_outbox_replays_on_restart_and_stops_after_receipt() {
 
 #[tokio::test]
 async fn test_v2_ready_publication_crash_replays_saved_nonce() {
+    // Keep the paired actor handlers off the test thread's stack: each future
+    // carries a full channel state, including the external signing context.
+    Box::pin(assert_ready_publication_crash_replays_saved_nonce()).await;
+}
+
+async fn assert_ready_publication_crash_replays_saved_nonce() {
     let (mut a, mut b, id) =
         create_nodes_with_established_channel(100000000000, 11800000000, false).await;
     let initial_peer = a.get_channel_actor_state(id);
@@ -2072,7 +2092,7 @@ async fn test_v2_ready_publication_crash_replays_saved_nonce() {
         let mut peer = initial_peer.clone();
         let mut opening = initial_opening.clone();
         for state in [&mut opening, &mut peer] {
-            state.network = Some(network.clone());
+            state.network = Some(network.clone().into());
             state.commitment_numbers = fiber_types::CommitmentNumbers {
                 local: 1,
                 remote: 1,
@@ -2109,18 +2129,17 @@ async fn test_v2_ready_publication_crash_replays_saved_nonce() {
                 .unwrap();
         }
         opening.validate_session().unwrap();
-        actor
-            .handle_event(
-                &myself,
-                &mut opening,
-                super::ChannelEvent::FundingTransactionConfirmed(
-                    confirmed.0.clone(),
-                    confirmed.1,
-                    confirmed.2,
-                ),
-            )
-            .await
-            .unwrap();
+        Box::pin(actor.handle_event(
+            &myself,
+            &mut opening,
+            super::ChannelEvent::FundingTransactionConfirmed(
+                confirmed.0.clone(),
+                confirmed.1,
+                confirmed.2,
+            ),
+        ))
+        .await
+        .unwrap();
         capture_barrier(&network, id).await;
         let first = take_wire_messages(&captured)
             .into_iter()
@@ -2144,7 +2163,7 @@ async fn test_v2_ready_publication_crash_replays_saved_nonce() {
         let durable = actor.store.get_channel_actor_state(&id).unwrap();
         let mut restarted = ChannelActorState::from(durable.core);
         restarted.validate_session().unwrap();
-        restarted.network = Some(network.clone());
+        restarted.network = Some(network.clone().into());
         restarted.private_key = Some(b.private_key.clone());
         restarted.mark_reestablishing_offline();
         actor
@@ -2204,7 +2223,7 @@ async fn test_v2_opening_reconnect_replays_identical_ready() {
         .await
         .unwrap();
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
-    opening.network = Some(network.clone());
+    opening.network = Some(network.clone().into());
     opening.private_key = Some(b.private_key.clone());
     let original = opening.ready_wire_message().unwrap().to_molecule_bytes();
     opening.state = ChannelState::AwaitingChannelReady(
@@ -2240,7 +2259,7 @@ async fn test_v2_opening_reconnect_replays_identical_ready() {
     );
     for missed in [false, true] {
         let mut peer = peer.clone();
-        peer.network = Some(network.clone());
+        peer.network = Some(network.clone().into());
         peer.private_key = Some(a.private_key.clone());
         if missed {
             peer.state = ChannelState::AwaitingChannelReady(
@@ -2306,13 +2325,15 @@ async fn test_v2_ready_replay_uses_committed_bootstrap_nonce() {
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
     for prior_reconnect_event in [false, true] {
         let mut state = a.get_channel_actor_state(id);
-        state.network = Some(network.clone());
+        state.network = Some(network.clone().into());
         state.mark_reestablishing_offline();
         let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), MockStore::new(), None);
         if prior_reconnect_event {
             state.on_peer_reconnected();
         }
-        actor.store.insert_channel_actor_state(state.clone());
+        actor
+            .store
+            .insert_channel_actor_state_for_test(state.clone());
         actor.store.channel_state_writes.set(0);
         let before = bincode::serialize(&state.core).unwrap();
         let old_nonce = state.session.own.public_nonce.clone();
@@ -2344,7 +2365,7 @@ async fn test_v2_ready_replay_uses_committed_bootstrap_nonce() {
         capture_barrier(&network, id).await;
         let messages = captured.lock().unwrap();
         assert!(messages.iter().any(|message| matches!(message,
-            NetworkActorMessage::Command(NetworkActorCommand::SendFiberMessage(FiberMessageWithTarget {
+            FiberActorMessage::Command(FiberActorCommand::SendFiberMessage(FiberMessageWithTarget {
                 message: FiberMessage::ChannelNormalOperation(FiberChannelMessage::ChannelReadyV2(ready)), ..
             })) if &ready.next_commitment_nonce == nonce)));
         drop(messages);
@@ -2378,7 +2399,7 @@ async fn test_pending_forward_recovery_only_saves_changed_ownership() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, Default::default())
         .await
         .unwrap();
-    incoming.network = Some(network.clone());
+    incoming.network = Some(network.clone().into());
     let actor = ChannelActor::new(
         incoming.get_local_pubkey(),
         incoming.get_remote_pubkey(),
@@ -2386,8 +2407,12 @@ async fn test_pending_forward_recovery_only_saves_changed_ownership() {
         MockStore::new(),
         None,
     );
-    actor.store.insert_channel_actor_state(incoming.clone());
-    actor.store.insert_channel_actor_state(outgoing.clone());
+    actor
+        .store
+        .insert_channel_actor_state_for_test(incoming.clone());
+    actor
+        .store
+        .insert_channel_actor_state_for_test(outgoing.clone());
     actor.store.channel_state_writes.set(0);
     let before = bincode::serialize(&incoming.core).unwrap();
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
@@ -2427,7 +2452,7 @@ async fn test_v2_receipt_only_saves_early_before_preimage_cleanup() {
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
     for (fulfill, retain, early_writes) in [(false, false, 0), (true, true, 0), (true, false, 1)] {
         let mut state = a.get_channel_actor_state(id);
-        state.network = Some(network.clone());
+        state.network = Some(network.clone().into());
         let preimage = fiber_types::Hash256::from([74; 32]);
         let mut add = retry_batch_add(74, 1000);
         add.payment_hash = add.hash_algorithm.hash(preimage).into();
@@ -2453,7 +2478,9 @@ async fn test_v2_receipt_only_saves_early_before_preimage_cleanup() {
         }
         let store = MockStore::new().with_preimage(add.payment_hash, preimage);
         let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), store, None);
-        actor.store.insert_channel_actor_state(state.clone());
+        actor
+            .store
+            .insert_channel_actor_state_for_test(state.clone());
         actor.store.channel_state_writes.set(0);
         actor
             .handle_event(
@@ -2474,7 +2501,7 @@ async fn test_v2_receipt_only_saves_early_before_preimage_cleanup() {
         );
         capture_barrier(&network, id).await;
         assert_eq!(captured.lock().unwrap().iter().filter(|message| matches!(message,
-            NetworkActorMessage::Notification(NetworkServiceEvent::PreimageRemoved(hash)) if *hash == add.payment_hash)).count(), if fulfill && !retain { 1 } else { 0 });
+            FiberActorMessage::Notification(NetworkServiceEvent::PreimageRemoved(hash)) if *hash == add.payment_hash)).count(), if fulfill && !retain { 1 } else { 0 });
         captured.lock().unwrap().clear();
         actor.persist_state_and_publish_pending_effects(&mut state);
         assert_eq!(actor.store.channel_state_writes.get(), early_writes + 1);
@@ -2505,7 +2532,7 @@ struct TerminalRetryNetworkState {
 
 #[async_trait::async_trait]
 impl Actor for TerminalRetryNetwork {
-    type Msg = NetworkActorMessage;
+    type Msg = FiberActorMessage;
     type State = TerminalRetryNetworkState;
     type Arguments = Self::State;
 
@@ -2523,11 +2550,10 @@ impl Actor for TerminalRetryNetwork {
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        if let NetworkActorMessage::Command(NetworkActorCommand::ControlFiberChannel(command)) =
-            message
+        if let FiberActorMessage::Command(FiberActorCommand::ControlFiberChannel(command)) = message
         {
             if command.channel_id == state.upstream.id {
-                state.upstream.network = Some(myself.clone());
+                state.upstream.network = Some(myself.clone().into());
                 let actor = ChannelActor::new(
                     state.upstream.local_pubkey,
                     state.upstream.remote_pubkey,
@@ -2579,6 +2605,10 @@ impl Actor for RetryTaskCounter {
 
 #[tokio::test]
 async fn test_closed_v2_retry_queue_hands_off_adds_and_keeps_chain_obligations() {
+    Box::pin(assert_closed_v2_retry_queue_hands_off_adds_and_keeps_chain_obligations()).await;
+}
+
+async fn assert_closed_v2_retry_queue_hands_off_adds_and_keeps_chain_obligations() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let (mut a, mut b, id) =
         create_nodes_with_established_channel(100000000000, 11800000000, false).await;
@@ -2615,7 +2645,8 @@ async fn test_closed_v2_retry_queue_hands_off_adds_and_keeps_chain_obligations()
             .push_back(RetryableTlcOperation::AddTlc(command));
     }
     upstream.tlc_state.received_tlcs.next_tlc_id = 3;
-    a.store.insert_channel_actor_state(upstream.clone());
+    a.store
+        .insert_channel_actor_state_for_test(upstream.clone());
     let accepted = Arc::new(AtomicUsize::new(0));
     let retried = Arc::new(AtomicUsize::new(0));
     let (sink, sink_task) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
@@ -2634,7 +2665,7 @@ async fn test_closed_v2_retry_queue_hands_off_adds_and_keeps_chain_obligations()
     )
     .await
     .unwrap();
-    state.network = Some(network.clone());
+    state.network = Some(network.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     let mut preimages = Vec::new();
     for index in 0..2 {
@@ -2712,14 +2743,14 @@ async fn test_closed_v2_retry_queue_hands_off_adds_and_keeps_chain_obligations()
     state.validate_session().unwrap();
     actor.persist_state_and_publish_pending_effects(&mut state);
     let mut restored = ChannelActorState::from(a.store.get_channel_actor_state(&id).unwrap().core);
-    restored.network = Some(network.clone());
+    restored.network = Some(network.clone().into());
     restored.validate_session().unwrap();
     actor
         .apply_retryable_tlc_operations(&myself, &mut restored, true)
         .await;
     // Crash after upstream's durable receipt but before retiring the downstream queue.
     let mut cut = ChannelActorState::from(before_receipts);
-    cut.network = Some(network.clone());
+    cut.network = Some(network.clone().into());
     actor
         .apply_retryable_tlc_operations(&myself, &mut cut, true)
         .await;
@@ -2756,7 +2787,7 @@ async fn test_terminal_forward_receipt_is_identity_checked_and_idempotent() {
         let hash = fiber_types::Hash256::from([41; 32]);
         let mut state =
             crate::fiber::tests::create_test_channel_state_with_tlc(id, 0, 1000, hash, None);
-        state.network = Some(network.clone());
+        state.network = Some(network.clone().into());
         state
             .waiting_forward_tlc_tasks
             .insert(fiber_types::TLCId::Received(0), [7; 32]);
@@ -2859,7 +2890,8 @@ async fn test_closed_forward_handoff_survives_timeout_and_watch_chain_restart() 
     upstream
         .waiting_forward_tlc_tasks
         .insert(fiber_types::TLCId::Received(0), [7; 32]);
-    a.store.insert_channel_actor_state(upstream.clone());
+    a.store
+        .insert_channel_actor_state_for_test(upstream.clone());
     state
         .retryable_tlc_operations
         .push_back(RetryableTlcOperation::AddTlc(command));
@@ -2869,7 +2901,7 @@ async fn test_closed_forward_handoff_survives_timeout_and_watch_chain_restart() 
     let (myself, handle) = Actor::spawn(None, RetryTaskCounter, retried.clone())
         .await
         .unwrap();
-    state.network = Some(silent.clone());
+    state.network = Some(silent.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, silent.clone(), a.store.clone(), None);
     actor
         .apply_retryable_tlc_operations(&myself, &mut state, true)
@@ -2899,7 +2931,7 @@ async fn test_closed_forward_handoff_survives_timeout_and_watch_chain_restart() 
     )
     .await
     .unwrap();
-    restored.network = Some(network.clone());
+    restored.network = Some(network.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     let (restarted, restarted_task) = Actor::spawn(
         None,
@@ -3011,8 +3043,9 @@ async fn test_closed_forward_queue_preserves_another_durable_owner() {
                 .retryable_tlc_operations
                 .push_back(RetryableTlcOperation::AddTlc(command.clone()));
         }
-        a.store.insert_channel_actor_state(upstream.clone());
-        a.store.insert_channel_actor_state(owner);
+        a.store
+            .insert_channel_actor_state_for_test(upstream.clone());
+        a.store.insert_channel_actor_state_for_test(owner);
         state
             .retryable_tlc_operations
             .push_back(RetryableTlcOperation::AddTlc(command));
@@ -3030,7 +3063,7 @@ async fn test_closed_forward_queue_preserves_another_durable_owner() {
         )
         .await
         .unwrap();
-        state.network = Some(network.clone());
+        state.network = Some(network.clone().into());
         let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
         actor
             .apply_retryable_tlc_operations(&sink, &mut state, true)
@@ -3085,7 +3118,7 @@ async fn test_closed_retry_scheduler_does_not_rearm_nonempty_queue() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    state.network = Some(network.clone());
+    state.network = Some(network.clone().into());
     let actor = ChannelActor::new(
         state.local_pubkey,
         state.remote_pubkey,
@@ -3108,10 +3141,10 @@ async fn test_closed_retry_scheduler_does_not_rearm_nonempty_queue() {
     );
     capture_barrier(&network, id).await;
     assert!(captured.lock().unwrap().iter().any(|message| matches!(message,
-        NetworkActorMessage::Command(NetworkActorCommand::CompleteClosedLocalAdd { command, .. }) if command.attempt_id == Some(123))));
+        FiberActorMessage::Command(FiberActorCommand::CompleteClosedLocalAdd { command, .. }) if command.attempt_id == Some(123))));
     assert!(!captured.lock().unwrap().iter().any(|message| matches!(
         message,
-        NetworkActorMessage::Event(NetworkActorEvent::AddTlcResult(..))
+        FiberActorMessage::Event(FiberActorEvent::AddTlcResult(..))
     )));
     network.stop(None);
     task.await.unwrap();
@@ -3132,11 +3165,14 @@ async fn test_v2_remote_commitment_points_survive_asymmetric_rounds_and_restore(
         state.local_constraints.max_tlc_number_in_flight = 1;
         state.remote_constraints.max_tlc_number_in_flight = 1;
     }
+    // Constraints are fixed after opening: store the injected values explicitly.
+    a.store.insert_channel_actor_state_for_test(local.clone());
+    b.store.insert_channel_actor_state_for_test(remote.clone());
     let (network, task) = Actor::spawn(None, CaptureNetwork, Arc::new(Mutex::new(Vec::new())))
         .await
         .unwrap();
-    local.network = Some(network.clone());
-    remote.network = Some(network.clone());
+    local.network = Some(network.clone().into());
+    remote.network = Some(network.clone().into());
     let local_actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     let remote_actor =
         ChannelActor::new(b.pubkey, a.pubkey, network.clone(), b.store.clone(), None);
@@ -3226,8 +3262,8 @@ async fn test_v2_remote_commitment_points_survive_asymmetric_rounds_and_restore(
                 received.status,
                 fiber_types::TlcStatus::Inbound(fiber_types::InboundTlcStatus::Committed)
             );
-            let signed = local.latest_commitment_transaction().clone().unwrap();
-            a.store.insert_channel_actor_state(local.clone());
+            let signed = local.latest_commitment_transaction().unwrap();
+            a.store.insert_channel_actor_state_for_test(local.clone());
             local = a.store.get_channel_actor_state(&id).unwrap();
             local.validate_session().unwrap();
             assert_eq!(
@@ -3249,7 +3285,7 @@ async fn test_v2_remote_commitment_points_survive_asymmetric_rounds_and_restore(
                     .collect::<Vec<_>>(),
                 vec![2, 3, 4, 5, 6]
             );
-            local.network = Some(network.clone());
+            local.network = Some(network.clone().into());
         }
     }
     for state in [&local, &remote] {
@@ -3272,6 +3308,7 @@ async fn test_v2_remote_commitment_points_survive_asymmetric_rounds_and_restore(
 
 fn retry_batch_add(tag: u8, amount: u128) -> fiber_types::AddTlcCommand {
     fiber_types::AddTlcCommand {
+        upstream_tlc_key: None,
         amount,
         payment_hash: [tag; 32].into(),
         attempt_id: None,
@@ -3308,7 +3345,7 @@ async fn test_forward_add_rejects_unbacked_or_already_forwarded_upstream() {
         "valid",
     ] {
         let mut state = initial.clone();
-        state.network = Some(network.clone());
+        state.network = Some(network.clone().into());
         let mut command = retry_batch_add(42, 1000);
         let upstream_id = if case == "same_channel_queued_remove" {
             id
@@ -3386,7 +3423,7 @@ async fn test_forward_add_rejects_unbacked_or_already_forwarded_upstream() {
             _ => {}
         }
         if case != "missing_channel" && case != "same_channel_queued_remove" {
-            a.store.insert_channel_actor_state(upstream);
+            a.store.insert_channel_actor_state_for_test(upstream);
         }
         captured.lock().unwrap().clear();
         let offered_before = state.tlc_state.offered_tlcs.tlcs.len();
@@ -3412,7 +3449,7 @@ async fn test_forward_add_rejects_unbacked_or_already_forwarded_upstream() {
         let sent = captured.lock().unwrap().iter().any(|message| {
             matches!(
                 message,
-                NetworkActorMessage::Command(NetworkActorCommand::SendFiberMessage(
+                FiberActorMessage::Command(FiberActorCommand::SendFiberMessage(
                     FiberMessageWithTarget {
                         message: FiberMessage::ChannelNormalOperation(FiberChannelMessage::AddTlc(
                             _
@@ -3434,13 +3471,185 @@ async fn test_forward_add_rejects_unbacked_or_already_forwarded_upstream() {
     task.await.unwrap();
 }
 
+#[tokio::test]
+async fn test_hosted_payment_add_requires_live_upstream_tlc() {
+    let (a, b, id) = create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    let initial = a.get_channel_actor_state(id);
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (network, task) = Actor::spawn(None, CaptureNetwork, captured).await.unwrap();
+    let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
+
+    for case in ["pending", "removed", "closed"] {
+        let mut state = initial.clone();
+        state.network = Some(network.clone().into());
+        let mut command = retry_batch_add(42, 1_000);
+        let upstream_id = crate::gen_rand_sha256_hash();
+        command.upstream_tlc_key = Some(fiber_types::UpstreamTlcKey {
+            incoming_channel_id: upstream_id,
+            incoming_tlc_id: 7,
+        });
+        let mut upstream = crate::fiber::tests::create_test_channel_state_with_tlc(
+            upstream_id,
+            7,
+            1_100,
+            command.payment_hash,
+            None,
+        );
+        match case {
+            "removed" => {
+                upstream
+                    .tlc_state
+                    .get_mut(&fiber_types::TLCId::Received(7))
+                    .unwrap()
+                    .removed_reason = Some(fiber_types::RemoveTlcReason::RemoveTlcFail(
+                    fiber_types::TlcErrPacket::new(
+                        fiber_types::TlcErr::new(fiber_types::TlcErrorCode::TemporaryNodeFailure),
+                        &[7; 32],
+                    ),
+                ));
+            }
+            "closed" => {
+                upstream.state = ChannelState::Closed(fiber_types::CloseFlags::empty());
+            }
+            _ => {}
+        }
+        a.store.insert_channel_actor_state_for_test(upstream);
+
+        let result = actor.add_tlc_update(&mut state, &command);
+        assert_eq!(result.is_ok(), case == "pending", "{case}: {result:?}");
+        assert_eq!(
+            state.tlc_state.offered_tlcs.tlcs.len(),
+            usize::from(case == "pending"),
+            "reject before allocating an outgoing TLC: {case}"
+        );
+    }
+    network.stop(None);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_ordinary_trampoline_add_requires_live_upstream_tlc() {
+    let (a, b, id) = create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    let initial = a.get_channel_actor_state(id);
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (network, task) = Actor::spawn(None, CaptureNetwork, captured).await.unwrap();
+    let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
+
+    for case in [
+        "pending",
+        "removed",
+        "closed",
+        "wrong_algorithm",
+        "same_channel_removed",
+    ] {
+        let mut state = initial.clone();
+        state.network = Some(network.clone().into());
+        let mut command = retry_batch_add(43, 1_000);
+        command.attempt_id = Some(1);
+        let upstream_id = if case == "same_channel_removed" {
+            id
+        } else {
+            crate::gen_rand_sha256_hash()
+        };
+        let upstream_tlc_id = 7;
+        let mut upstream = crate::fiber::tests::create_test_channel_state_with_tlc(
+            upstream_id,
+            upstream_tlc_id,
+            1_100,
+            command.payment_hash,
+            None,
+        );
+        match case {
+            "removed" => {
+                upstream
+                    .tlc_state
+                    .get_mut(&fiber_types::TLCId::Received(upstream_tlc_id))
+                    .unwrap()
+                    .removed_reason = Some(fiber_types::RemoveTlcReason::RemoveTlcFail(
+                    fiber_types::TlcErrPacket::new(
+                        fiber_types::TlcErr::new(fiber_types::TlcErrorCode::TemporaryNodeFailure),
+                        &[7; 32],
+                    ),
+                ));
+            }
+            "closed" => {
+                upstream.state = ChannelState::Closed(fiber_types::CloseFlags::empty());
+            }
+            "wrong_algorithm" => {
+                upstream
+                    .tlc_state
+                    .get_mut(&fiber_types::TLCId::Received(upstream_tlc_id))
+                    .unwrap()
+                    .hash_algorithm = fiber_types::HashAlgorithm::Sha256;
+            }
+            _ => {}
+        }
+        if case == "same_channel_removed" {
+            let inbound = upstream
+                .tlc_state
+                .get(&fiber_types::TLCId::Received(upstream_tlc_id))
+                .unwrap()
+                .clone();
+            state.tlc_state.add_received_tlc(inbound);
+            state
+                .tlc_state
+                .get_mut(&fiber_types::TLCId::Received(upstream_tlc_id))
+                .unwrap()
+                .removed_reason = Some(fiber_types::RemoveTlcReason::RemoveTlcFail(
+                fiber_types::TlcErrPacket::new(
+                    fiber_types::TlcErr::new(fiber_types::TlcErrorCode::TemporaryNodeFailure),
+                    &[7; 32],
+                ),
+            ));
+        }
+        a.store.insert_channel_actor_state_for_test(upstream);
+
+        let request = TrampolineForwardingRequest {
+            payment_hash: command.payment_hash,
+            next_node_id: b.pubkey,
+            amount_to_forward: command.amount,
+            hash_algorithm: command.hash_algorithm,
+            build_max_fee_amount: 100,
+            tlc_expiry_delta: crate::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA,
+            tlc_expiry_limit: crate::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA * 2,
+            max_parts: None,
+            udt_type_script: None,
+            remaining_trampoline_onion: Vec::new(),
+            previous_tlc: fiber_types::PrevTlcInfo::new_with_shared_secret(
+                upstream_id,
+                upstream_tlc_id,
+                100,
+                [7; 32],
+            ),
+            max_outgoing_tlc_expiry: command.expiry,
+        };
+        let payment_data = request.into_send_payment_data().unwrap();
+        a.store
+            .insert_payment_session(fiber_types::PaymentSession::new_session(
+                &a.store,
+                payment_data,
+                1,
+            ));
+
+        let result = actor.add_tlc_update(&mut state, &command);
+        assert_eq!(result.is_ok(), case == "pending", "{case}: {result:?}");
+        assert_eq!(
+            state.tlc_state.offered_tlcs.tlcs.len(),
+            usize::from(case == "pending"),
+            "reject before allocating an outgoing TLC: {case}"
+        );
+    }
+    network.stop(None);
+    task.await.unwrap();
+}
+
 fn take_wire_messages(
-    captured: &Arc<Mutex<Vec<NetworkActorMessage>>>,
+    captured: &Arc<Mutex<Vec<FiberActorMessage>>>,
 ) -> Vec<FiberMessageWithTarget> {
     std::mem::take(&mut *captured.lock().unwrap())
         .into_iter()
         .filter_map(|message| match message {
-            NetworkActorMessage::Command(NetworkActorCommand::SendFiberMessage(message)) => {
+            FiberActorMessage::Command(FiberActorCommand::SendFiberMessage(message)) => {
                 Some(message)
             }
             _ => None,
@@ -3462,14 +3671,14 @@ async fn test_v2_stale_snapshot_reproduces_tlc_conflict_invalid_cs_and_ack_timeo
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    sender.network = Some(network.clone());
-    receiver.network = Some(network.clone());
+    sender.network = Some(network.clone().into());
+    receiver.network = Some(network.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     let peer = ChannelActor::new(b.pubkey, a.pubkey, network.clone(), b.store.clone(), None);
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
     actor.register_retryable_tlc_add(&myself, &mut sender, retry_batch_add(11, 1));
     actor.register_retryable_tlc_add(&myself, &mut sender, retry_batch_add(12, 1));
-    a.store.insert_channel_actor_state(sender.clone());
+    a.store.insert_channel_actor_state_for_test(sender.clone());
     let mut stale = a.store.get_channel_actor_state(&id).unwrap();
     actor
         .apply_retryable_tlc_operations(&myself, &mut sender, false)
@@ -3494,14 +3703,14 @@ async fn test_v2_stale_snapshot_reproduces_tlc_conflict_invalid_cs_and_ack_timeo
         1765
     );
     assert_eq!(receiver.tlc_state.received_tlcs.next_tlc_id, 1765);
-    b.store.insert_channel_actor_state(receiver);
+    b.store.insert_channel_actor_state_for_test(receiver);
     // Inject the old shutdown helper's read/write interleaving after a newer batch commit.
     stale.mark_reestablishing_offline();
-    a.store.insert_channel_actor_state(stale);
+    a.store.insert_channel_actor_state_for_test(stale);
     let mut restored = a.store.get_channel_actor_state(&id).unwrap();
     let mut receiver = b.store.get_channel_actor_state(&id).unwrap();
-    restored.network = Some(network.clone());
-    receiver.network = Some(network.clone());
+    restored.network = Some(network.clone().into());
+    receiver.network = Some(network.clone().into());
     actor
         .reestablish_v2(&myself, &mut restored, receiver.reestablish_message_v2())
         .await
@@ -3573,7 +3782,7 @@ async fn test_v2_stale_snapshot_reproduces_tlc_conflict_invalid_cs_and_ack_timeo
         .unwrap()
         .iter()
         .any(|message| matches!(message,
-        NetworkActorMessage::Command(NetworkActorCommand::ControlFiberChannel(
+        FiberActorMessage::Command(FiberActorCommand::ControlFiberChannel(
             super::ChannelCommandWithId { command: super::ChannelCommand::Shutdown(command, _), .. }
         )) if command.force)));
     myself.stop(None);
@@ -3596,9 +3805,9 @@ async fn test_v2_updates_wait_for_commit_before_becoming_peer_visible() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    sender.network = Some(network.clone());
-    receiver.network = Some(network.clone());
-    a.store.insert_channel_actor_state(sender.clone());
+    sender.network = Some(network.clone().into());
+    receiver.network = Some(network.clone().into());
+    a.store.insert_channel_actor_state_for_test(sender.clone());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     let peer = ChannelActor::new(b.pubkey, a.pubkey, network.clone(), b.store.clone(), None);
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
@@ -3617,7 +3826,7 @@ async fn test_v2_updates_wait_for_commit_before_becoming_peer_visible() {
     let mut restored = a.store.get_channel_actor_state(&id).unwrap();
     assert_eq!(restored.tlc_state.offered_tlcs.next_tlc_id, 1763);
     assert!(restored.tlc_state.offered_tlcs.tlcs.is_empty());
-    restored.network = Some(network.clone());
+    restored.network = Some(network.clone().into());
     // A different payment may reuse an uncommitted ID only if the old Add was never published.
     actor
         .handle_add_tlc_command(&myself, &mut restored, &retry_batch_add(13, 1))
@@ -3678,6 +3887,10 @@ async fn test_v2_updates_wait_for_commit_before_becoming_peer_visible() {
 
 #[tokio::test]
 async fn test_v2_force_closing_removal_is_committed_and_published_without_cs() {
+    Box::pin(assert_v2_force_closing_removal_is_committed_and_published_without_cs()).await;
+}
+
+async fn assert_v2_force_closing_removal_is_committed_and_published_without_cs() {
     let (mut a, mut b, id) =
         create_nodes_with_established_channel(100000000000, 11800000000, false).await;
     let preimage = crate::gen_rand_sha256_hash();
@@ -3726,7 +3939,7 @@ async fn test_v2_force_closing_removal_is_committed_and_published_without_cs() {
         let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
         let actor = ChannelActor::new(b.pubkey, a.pubkey, network.clone(), MockStore::new(), None);
         let mut state = forwarder.clone();
-        state.network = Some(network.clone());
+        state.network = Some(network.clone().into());
         // Force close must not publish an Add left over from an unsigned batch.
         actor
             .add_tlc_update(&mut state, &retry_batch_add(200, 1))
@@ -3734,7 +3947,9 @@ async fn test_v2_force_closing_removal_is_committed_and_published_without_cs() {
         state.state = ChannelState::ShuttingDown(
             fiber_types::ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION,
         );
-        actor.store.insert_channel_actor_state(state.clone());
+        actor
+            .store
+            .insert_channel_actor_state_for_test(state.clone());
         actor.store.channel_state_writes.set(0);
         let old_outgoing = state.session.outgoing.as_ref().unwrap().request.clone();
         let balances = (state.to_local_amount, state.to_remote_amount);
@@ -3806,7 +4021,7 @@ async fn test_v2_force_closing_removal_is_committed_and_published_without_cs() {
             panic!("expected only a removal notification")
         };
         let mut payer = payer.clone();
-        payer.network = Some(network.clone());
+        payer.network = Some(network.clone().into());
         let peer = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
         peer.handle_remove_tlc_peer_message(&mut payer, remove.clone())
             .unwrap();
@@ -3825,7 +4040,7 @@ async fn test_v2_force_closing_removal_is_committed_and_published_without_cs() {
             "do not republish on every message tail"
         );
         let mut restored = ChannelActorState::from(durable.core);
-        restored.network = Some(network.clone());
+        restored.network = Some(network.clone().into());
         actor.persist_state_and_publish_pending_effects(&mut restored);
         capture_barrier(&network, id).await;
         let replayed = take_wire_messages(&captured);
@@ -3854,7 +4069,7 @@ async fn test_v2_preparation_failure_keeps_pending_updates_unpublished() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    state.network = Some(network.clone());
+    state.network = Some(network.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), MockStore::new(), None);
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
     actor
@@ -3890,7 +4105,7 @@ async fn test_v2_retry_queue_batches_after_ack() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    state.network = Some(network.clone());
+    state.network = Some(network.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
 
@@ -3969,7 +4184,7 @@ async fn test_v2_retry_queue_batches_after_ack() {
         .unwrap()
         .iter()
         .filter_map(|message| match message {
-            NetworkActorMessage::Command(NetworkActorCommand::SendFiberMessage(message)) => {
+            FiberActorMessage::Command(FiberActorCommand::SendFiberMessage(message)) => {
                 Some(message.message.clone())
             }
             _ => None,
@@ -4032,13 +4247,15 @@ async fn test_v2_retry_queue_checks_limits_and_reports_results() {
         (10000, 0, false, vec![]),
     ] {
         let mut state = initial.clone();
-        state.network = Some(network.clone());
+        state.network = Some(network.clone().into());
         state.remote_constraints.max_tlc_value_in_flight = value_limit;
         state.remote_constraints.max_tlc_number_in_flight = count_limit;
         if balance_limit {
             state.to_remote_amount += state.to_local_amount - 5000;
             state.to_local_amount = 5000;
         }
+        // Constraints are fixed after opening: store the injected values explicitly.
+        a.store.insert_channel_actor_state_for_test(state.clone());
         let mut expired = retry_batch_add(0, 1000);
         expired.expiry = 0;
         for command in [
@@ -4070,7 +4287,7 @@ async fn test_v2_retry_queue_checks_limits_and_reports_results() {
         let results = messages
             .iter()
             .filter_map(|message| match message {
-                NetworkActorMessage::Event(NetworkActorEvent::AddTlcResult(hash, _, result, _)) => {
+                FiberActorMessage::Event(FiberActorEvent::AddTlcResult(hash, _, result, _)) => {
                     Some((*hash, result.is_ok()))
                 }
                 _ => None,
@@ -4080,7 +4297,7 @@ async fn test_v2_retry_queue_checks_limits_and_reports_results() {
             results,
             (0..4)
                 .map(|tag| (
-                    fiber_types::Hash256::from([tag; 32]),
+                    fiber_types::Hash256::from([tag; 32]).into(),
                     accepted.contains(&tag)
                 ))
                 .collect::<Vec<_>>()
@@ -4090,7 +4307,7 @@ async fn test_v2_retry_queue_checks_limits_and_reports_results() {
             .filter(|message| {
                 matches!(
                     message,
-                    NetworkActorMessage::Command(NetworkActorCommand::SendFiberMessage(
+                    FiberActorMessage::Command(FiberActorCommand::SendFiberMessage(
                         FiberMessageWithTarget {
                             message: FiberMessage::ChannelNormalOperation(
                                 FiberChannelMessage::CommitmentSignedV2(_)
@@ -4133,7 +4350,7 @@ async fn test_v2_retry_queue_preserves_mixed_update_replay() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    state.network = Some(network.clone());
+    state.network = Some(network.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
     actor.register_retryable_tlc_add(&myself, &mut state, retry_batch_add(1, 2000));
@@ -4219,10 +4436,15 @@ async fn test_v2_storage_codec_defers_corrupt_intent_to_preflight_and_restore() 
     // intent. Reading them must not panic before the owning boundary checks it.
     channel.session.own.seed[0] ^= 1;
     let encoded = bincode::serialize(&channel.core).unwrap();
+    let stored_mutable = {
+        let (_, mutable) = channel.core.clone().into_parts();
+        bincode::serialize(&mutable).unwrap()
+    };
     let path = tempfile::tempdir().unwrap();
     let store = crate::store::open_store(path.path()).unwrap();
-    store.insert_channel_actor_state(channel);
+    store.insert_channel_actor_state_for_test(channel);
     let key = [&[0], id.as_ref()].concat();
+    let immutable_key = [&[1], id.as_ref()].concat();
     let restored = store.get_channel_actor_state(&id).unwrap();
     assert_eq!(bincode::serialize(&restored.core).unwrap(), encoded);
     assert_eq!(store.get_all_channel_states().len(), 1);
@@ -4262,7 +4484,8 @@ async fn test_v2_storage_codec_defers_corrupt_intent_to_preflight_and_restore() 
         captured.lock().unwrap().is_empty(),
         "restore must not send or sign"
     );
-    assert_eq!(store.get(&key).unwrap(), encoded);
+    assert_eq!(store.get(&key).unwrap(), stored_mutable);
+    assert!(store.get(&immutable_key).is_some());
     assert_eq!(
         store
             .get(fiber_store::migration::MIGRATION_VERSION_KEY)
@@ -4275,6 +4498,10 @@ async fn test_v2_storage_codec_defers_corrupt_intent_to_preflight_and_restore() 
 
 #[tokio::test]
 async fn test_v2_actual_backup_rollback_quarantines_matching_malicious_peer() {
+    Box::pin(assert_v2_actual_backup_rollback_quarantines_matching_malicious_peer()).await;
+}
+
+async fn assert_v2_actual_backup_rollback_quarantines_matching_malicious_peer() {
     let (a, b, id) = create_nodes_with_established_channel(100000000000, 11800000000, false).await;
     let mut local = a.get_channel_actor_state(id);
     let mut peer = b.get_channel_actor_state(id);
@@ -4288,7 +4515,7 @@ async fn test_v2_actual_backup_rollback_quarantines_matching_malicious_peer() {
     let backup = root.path().join("backup");
     {
         let store = crate::store::open_store(&db).unwrap();
-        store.insert_channel_actor_state(local.clone());
+        store.insert_channel_actor_state_for_test(local.clone());
         store.backup(&backup).unwrap();
         let (request, _) = peer.prepare_outgoing_v2(false).unwrap();
         consumed_funding_nonce = request.funding_nonce.clone();
@@ -4317,13 +4544,14 @@ async fn test_v2_actual_backup_rollback_quarantines_matching_malicious_peer() {
         peer.stage_ack_v2(&ack.clone().unwrap()).unwrap();
         peer.accept_ack_v2(&myself, &ack.unwrap(), false).unwrap();
         assert!(peer.session.revocation_effect.is_some());
-        store.insert_channel_actor_state(local);
+        store.insert_channel_actor_state_for_test(local);
     }
     crate::store::restore::restore(
         &backup,
         &db,
         &root.path().join("sk"),
         &root.path().join("key"),
+        None,
     )
     .unwrap();
     let store = crate::store::open_store(&db).unwrap();
@@ -4344,7 +4572,7 @@ async fn test_v2_actual_backup_rollback_quarantines_matching_malicious_peer() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    stale.network = Some(network.clone());
+    stale.network = Some(network.clone().into());
     stale.mark_reestablishing_offline();
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), store, None);
     let _ = actor
@@ -4394,16 +4622,125 @@ async fn test_v2_actual_backup_rollback_quarantines_matching_malicious_peer() {
     task.await.unwrap();
     assert!(!captured.lock().unwrap().iter().any(|m| matches!(
         m,
-        NetworkActorMessage::Event(
-            crate::fiber::network::NetworkActorEvent::ClosingTransactionPending(..)
-        ) | NetworkActorMessage::Command(NetworkActorCommand::ControlFiberChannel(_))
-            | NetworkActorMessage::Event(crate::fiber::network::NetworkActorEvent::ChannelReady(
-                ..
-            ))
-            | NetworkActorMessage::Notification(
+        FiberActorMessage::Event(
+            crate::fiber::network::FiberActorEvent::ClosingTransactionPending(..)
+        ) | FiberActorMessage::Command(FiberActorCommand::ControlFiberChannel(_))
+            | FiberActorMessage::Event(crate::fiber::network::FiberActorEvent::ChannelReady(..))
+            | FiberActorMessage::Notification(
                 NetworkServiceEvent::ChannelOnline(..) | NetworkServiceEvent::ChannelReady(..)
             )
     )));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn test_restore_marks_hosted_tenant_channels_stale_and_restores_tenant_keys() {
+    use crate::store::NodeNamespace;
+
+    let (a, b, id) = create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    let public_channel = a.get_channel_actor_state(id);
+    let tenant_channel = b.get_channel_actor_state(id);
+    assert_eq!(public_channel.state, ChannelState::ChannelReady);
+    assert_eq!(tenant_channel.state, ChannelState::ChannelReady);
+
+    let root = tempfile::tempdir().unwrap();
+    let live_db = root.path().join("live");
+    let backup = root.path().join("backup");
+    let src_fiber_key = root.path().join("src_sk");
+    let src_ckb_key = root.path().join("src_key");
+    let src_tenants = root.path().join("src_tenants");
+    std::fs::write(&src_fiber_key, b"public-fiber-sk").unwrap();
+    std::fs::write(&src_ckb_key, b"public-ckb-key").unwrap();
+    std::fs::create_dir_all(src_tenants.join("u1")).unwrap();
+    std::fs::create_dir_all(src_tenants.join("u2")).unwrap();
+    std::fs::write(src_tenants.join("u1").join("sk"), b"tenant-u1-sk").unwrap();
+    std::fs::write(src_tenants.join("u2").join("sk"), b"tenant-u2-sk").unwrap();
+
+    {
+        let store = crate::store::open_store(&live_db).unwrap();
+        store.insert_channel_actor_state_for_test(public_channel.clone());
+        let tenant_u1_store = store.namespaced(NodeNamespace::hosted_tenant("u1"));
+        tenant_u1_store.insert_channel_actor_state_for_test(tenant_channel.clone());
+        let tenant_u2_store = store.namespaced(NodeNamespace::hosted_tenant("u2"));
+        tenant_u2_store.insert_channel_actor_state_for_test(tenant_channel.clone());
+
+        store.backup(&backup).unwrap();
+        crate::store::actor::perform_key_backup(
+            &backup,
+            &src_ckb_key,
+            &src_fiber_key,
+            Some(&src_tenants),
+        )
+        .expect("backup node and tenant keys");
+    }
+
+    assert_eq!(
+        std::fs::read(backup.join("tenants").join("u1").join("sk")).unwrap(),
+        b"tenant-u1-sk"
+    );
+    assert_eq!(
+        std::fs::read(backup.join("tenants").join("u2").join("sk")).unwrap(),
+        b"tenant-u2-sk"
+    );
+
+    // Restoring a backup containing tenant keys without tenant_store_root must fail rather than
+    // silently dropping tenant identity keys.
+    let fresh_host = tempfile::tempdir().unwrap();
+    let restored_db = fresh_host.path().join("store");
+    let restored_fiber_key = fresh_host.path().join("sk");
+    let restored_ckb_key = fresh_host.path().join("key");
+    let restored_tenants = fresh_host.path().join("lsp").join("tenants");
+    assert!(crate::store::restore::restore(
+        &backup,
+        &restored_db,
+        &restored_fiber_key,
+        &restored_ckb_key,
+        None,
+    )
+    .is_err());
+
+    crate::store::restore::restore(
+        &backup,
+        &restored_db,
+        &restored_fiber_key,
+        &restored_ckb_key,
+        Some(&restored_tenants),
+    )
+    .expect("restore DB, public keys, and tenant keys");
+
+    assert_eq!(
+        std::fs::read(&restored_fiber_key).unwrap(),
+        b"public-fiber-sk"
+    );
+    assert_eq!(std::fs::read(&restored_ckb_key).unwrap(), b"public-ckb-key");
+    assert_eq!(
+        std::fs::read(restored_tenants.join("u1").join("sk")).unwrap(),
+        b"tenant-u1-sk"
+    );
+    assert_eq!(
+        std::fs::read(restored_tenants.join("u2").join("sk")).unwrap(),
+        b"tenant-u2-sk"
+    );
+
+    let restored_store = crate::store::open_store(&restored_db).unwrap();
+    assert_eq!(
+        restored_store
+            .get_channel_actor_state(&id)
+            .expect("restored public channel")
+            .state,
+        ChannelState::Stale
+    );
+    for tenant_id in ["u1", "u2"] {
+        let tenant_store = restored_store.namespaced(NodeNamespace::hosted_tenant(tenant_id));
+        assert_eq!(
+            tenant_store
+                .get_channel_actor_state(&id)
+                .expect("restored hosted tenant channel")
+                .state,
+            ChannelState::Stale,
+            "restore must quarantine hosted tenant {tenant_id}'s half of funded channels"
+        );
+    }
 }
 
 #[tokio::test]
@@ -4419,7 +4756,7 @@ async fn test_v2_restart_resets_ack_and_close_peer_waits() {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let (network, task) = Actor::spawn(None, CaptureNetwork, captured).await.unwrap();
         let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
-        state.network = Some(network.clone());
+        state.network = Some(network.clone().into());
         if waiting_ack {
             state.prepare_outgoing_v2(false).unwrap();
             state.tlc_state.waiting_ack = true;
@@ -4445,7 +4782,7 @@ async fn test_v2_restart_resets_ack_and_close_peer_waits() {
             state.session.closing.as_mut().unwrap().peer_wait_started_at = 0;
         }
         assert!(state.peer_does_not_reply_ack_in_time());
-        a.store.insert_channel_actor_state(state);
+        a.store.insert_channel_actor_state_for_test(state);
 
         let started = crate::now_timestamp_as_millis_u64();
         let mut restored = actor
@@ -4531,8 +4868,8 @@ async fn test_v2_close_peer_obligations_timeout_normal_and_reconnect() {
             let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
                 .await
                 .unwrap();
-            state.network = Some(network.clone());
-            peer.network = Some(network.clone());
+            state.network = Some(network.clone().into());
+            peer.network = Some(network.clone().into());
             let actor =
                 ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
             let remote =
@@ -4613,11 +4950,11 @@ async fn test_v2_close_peer_obligations_timeout_normal_and_reconnect() {
             let shutdown = {
                 let mut messages = captured.lock().unwrap();
                 let index = messages.iter().position(|m| matches!(m,
-                    NetworkActorMessage::Command(NetworkActorCommand::ControlFiberChannel(
+                    FiberActorMessage::Command(FiberActorCommand::ControlFiberChannel(
                         super::ChannelCommandWithId { channel_id, command: super::ChannelCommand::Shutdown(command, _) }
                     )) if *channel_id == id && command.force
                 )).expect("CheckActiveChannel must request force close, not merely schedule another check");
-                let NetworkActorMessage::Command(NetworkActorCommand::ControlFiberChannel(
+                let FiberActorMessage::Command(FiberActorCommand::ControlFiberChannel(
                     super::ChannelCommandWithId {
                         command: super::ChannelCommand::Shutdown(command, _),
                         ..
@@ -4636,7 +4973,7 @@ async fn test_v2_close_peer_obligations_timeout_normal_and_reconnect() {
             network.stop(None);
             task.await.unwrap();
             let messages = captured.lock().unwrap();
-            assert!(messages.iter().any(|m| matches!(m, NetworkActorMessage::Event(crate::fiber::network::NetworkActorEvent::ClosingTransactionPending(_, _, tx, true)) if tx.data().as_slice() == usable.as_slice())));
+            assert!(messages.iter().any(|m| matches!(m, FiberActorMessage::Event(crate::fiber::network::FiberActorEvent::ClosingTransactionPending(_, _, tx, true)) if tx.data().as_slice() == usable.as_slice())));
             assert!(!state.peer_does_not_reply_ack_in_time());
         }
     }
@@ -4686,8 +5023,8 @@ async fn test_v2_replayed_accepted_cs_is_answered_from_durable_record() {
     let (network, network_task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    state_a.network = Some(network.clone());
-    state_b.network = Some(network.clone());
+    state_a.network = Some(network.clone().into());
+    state_b.network = Some(network.clone().into());
     let actor_b = ChannelActor::new(b.pubkey, a.pubkey, network.clone(), b.store.clone(), None);
     let (b_ref, b_handle) = Actor::spawn(None, NoopChannelActor, ())
         .await
@@ -4737,7 +5074,7 @@ async fn test_v2_replayed_accepted_cs_is_answered_from_durable_record() {
         .filter(|message| {
             matches!(
                 message,
-                NetworkActorMessage::Command(NetworkActorCommand::SendFiberMessage(
+                FiberActorMessage::Command(FiberActorCommand::SendFiberMessage(
                     FiberMessageWithTarget {
                         message: FiberMessage::ChannelNormalOperation(
                             FiberChannelMessage::RevokeAndAckV2(_)
@@ -4766,7 +5103,7 @@ async fn test_v2_partition_suspends_and_then_restarts_peer_response_window() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    state.network = Some(network.clone());
+    state.network = Some(network.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
 
     // A cooperative close is in flight, so our own peer-response obligation exists.
@@ -4917,7 +5254,7 @@ async fn assert_offline_close_restart_rearms(closing: bool, expectation: Restart
         RestartCloseExpectation::AwaitChain => {
             let captured = Arc::new(Mutex::new(Vec::new()));
             let (network, task) = Actor::spawn(None, CaptureNetwork, captured).await.unwrap();
-            retained.network = Some(network.clone());
+            retained.network = Some(network.clone().into());
             let actor =
                 ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
             actor
@@ -4946,7 +5283,7 @@ async fn assert_offline_close_restart_rearms(closing: bool, expectation: Restart
     let intent = bincode::serialize(&retained.session.closing).unwrap();
     // Store the original intent after stopping so handler-end persistence
     // cannot overwrite the expired durable deadline. No old actor/timer survives.
-    a.store.insert_channel_actor_state(retained);
+    a.store.insert_channel_actor_state_for_test(retained);
     let restarted_at = crate::now_timestamp_as_millis_u64();
     a.start().await;
     if matches!(expectation, RestartCloseExpectation::Publish) {
@@ -5036,7 +5373,7 @@ async fn assert_shutdown_draining_ack_watchdog(restart: bool) {
         .await;
     a.network_actor
         .send_message(NetworkActorMessage::new_command(
-            NetworkActorCommand::ControlFiberChannel(super::ChannelCommandWithId {
+            FiberActorCommand::ControlFiberChannel(super::ChannelCommandWithId {
                 channel_id: id,
                 command: super::ChannelCommand::CommitmentSigned(None),
             }),
@@ -5079,8 +5416,8 @@ async fn assert_shutdown_draining_ack_watchdog(restart: bool) {
     let peer_shutdown = ShutdownV2::try_from(close.remote_shutdown.clone().unwrap()).unwrap();
     // Duplicate shutdowns must neither unblock signing nor replace the ACK intent.
     a.network_actor
-        .send_message(NetworkActorMessage::Event(
-            crate::fiber::network::NetworkActorEvent::FiberMessage(
+        .send_message(NetworkActorMessage::PublicEvent(
+            PublicNetworkEvent::FiberMessage(
                 b.pubkey,
                 FiberMessage::shutdown_v2(peer_shutdown),
                 None,
@@ -5103,7 +5440,7 @@ async fn assert_shutdown_draining_ack_watchdog(restart: bool) {
         b.stop().await;
         a.stop().await;
         retained.reestablishing = true;
-        a.store.insert_channel_actor_state(retained);
+        a.store.insert_channel_actor_state_for_test(retained);
         let restarted_at = crate::now_timestamp_as_millis_u64();
         a.start().await;
         let restored = a.get_channel_actor_state(id);
@@ -5230,8 +5567,8 @@ async fn test_v2_close_after_update_crash_replay_conflicts_and_db_validation() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    sa.network = Some(network.clone());
-    sb.network = Some(network.clone());
+    sa.network = Some(network.clone().into());
+    sb.network = Some(network.clone().into());
     let actor_a = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     let actor_b = ChannelActor::new(b.pubkey, a.pubkey, network.clone(), b.store.clone(), None);
     actor_a
@@ -5344,16 +5681,21 @@ async fn test_v2_close_after_update_crash_replay_conflicts_and_db_validation() {
     // Actual complete current codec is reopened through migration preflight,
     // including closed records; epoch alone is never evidence.
     let path = tempfile::tempdir().unwrap();
-    let key = [&[0], id.as_ref()].concat();
+    let mutable_key = [&[0], id.as_ref()].concat();
+    let immutable_key = [&[1], id.as_ref()].concat();
     sa.core.state = ChannelState::Closed(fiber_types::CloseFlags::COOPERATIVE);
     let good = bincode::serialize(&sa.core).unwrap();
+    let (immutable, mutable) = sa.core.clone().into_parts();
+    let immutable = bincode::serialize(&immutable).unwrap();
+    let mutable = bincode::serialize(&mutable).unwrap();
     {
         let store = fiber_store::Store::open_db(path.path()).unwrap();
         store.put(
             fiber_store::migration::MIGRATION_VERSION_KEY,
             fiber_store::migration::LATEST_DB_VERSION,
         );
-        store.put(&key, &good);
+        store.put(&immutable_key, &immutable);
+        store.put(&mutable_key, &mutable);
     }
     {
         let store = crate::store::open_store(path.path()).expect("genuine V2 database reopens");
@@ -5363,17 +5705,20 @@ async fn test_v2_close_after_update_crash_replay_conflicts_and_db_validation() {
         assert_eq!(bincode::serialize(&restored.core).unwrap(), good);
         assert_eq!(store.get_all_channel_states().len(), 1);
     }
-    for bytes in [good[..good.len() - 1].to_vec(), [&good[..], &[0]].concat()] {
+    for bytes in [
+        mutable[..mutable.len() - 1].to_vec(),
+        [&mutable[..], &[0]].concat(),
+    ] {
         {
             let store = fiber_store::Store::open_db(path.path()).unwrap();
-            store.put(&key, &bytes);
+            store.put(&mutable_key, &bytes);
         }
         assert!(
             crate::store::open_store(path.path()).is_err(),
             "exact current schema required"
         );
         let store = fiber_store::Store::open_db(path.path()).unwrap();
-        assert_eq!(store.get(&key).unwrap(), bytes);
+        assert_eq!(store.get(&mutable_key).unwrap(), bytes);
     }
     for mutation in 1..9 {
         let mut bad = sa.core.clone();
@@ -5416,14 +5761,15 @@ async fn test_v2_close_after_update_crash_replay_conflicts_and_db_validation() {
                 incoming.transaction = tx.clone();
             }
         }
-        let encoded = bincode::serialize(&bad).unwrap();
+        let (_, mutable) = bad.clone().into_parts();
+        let encoded = bincode::serialize(&mutable).unwrap();
         {
             let store = fiber_store::Store::open_db(path.path()).unwrap();
-            store.put(&key, &encoded);
+            store.put(&mutable_key, &encoded);
         }
         assert!(crate::store::open_store(path.path()).is_err());
         let store = fiber_store::Store::open_db(path.path()).unwrap();
-        assert_eq!(store.get(&key).unwrap(), encoded);
+        assert_eq!(store.get(&mutable_key).unwrap(), encoded);
         assert_eq!(
             store
                 .get(fiber_store::migration::MIGRATION_VERSION_KEY)
@@ -5444,8 +5790,8 @@ async fn test_v2_rejected_shutdown_leaves_no_stale_remote_info_across_restore() 
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    sa.network = Some(network.clone());
-    sb.network = Some(network.clone());
+    sa.network = Some(network.clone().into());
+    sb.network = Some(network.clone().into());
     let actor_a = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     let actor_b = ChannelActor::new(b.pubkey, a.pubkey, network.clone(), b.store.clone(), None);
 
@@ -5532,7 +5878,7 @@ async fn test_v2_recovery_handshake_precedes_replay_and_watchdog_bounds_wait() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    state.network = Some(network.clone());
+    state.network = Some(network.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     // Traffic before the peer handshake cannot consume our verification nonce.
     let mut incoming = b.get_channel_actor_state(id);
@@ -5615,7 +5961,7 @@ async fn test_v2_recovery_handshake_precedes_replay_and_watchdog_bounds_wait() {
         let wire = messages
             .iter()
             .filter_map(|m| match m {
-                NetworkActorMessage::Command(NetworkActorCommand::SendFiberMessage(m)) => {
+                FiberActorMessage::Command(FiberActorCommand::SendFiberMessage(m)) => {
                     Some(&m.message)
                 }
                 _ => None,
@@ -5678,7 +6024,7 @@ async fn test_v2_recovery_dual_owed_preserves_both_original_orders() {
         let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
             .await
             .unwrap();
-        state.network = Some(network.clone());
+        state.network = Some(network.clone().into());
         let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
         actor
             .reestablish_v2(&myself, &mut state, peer_state.reestablish_message_v2())
@@ -5693,7 +6039,7 @@ async fn test_v2_recovery_dual_owed_preserves_both_original_orders() {
                     .filter(|m| {
                         matches!(
                             m,
-                            NetworkActorMessage::Command(NetworkActorCommand::SendFiberMessage(_))
+                            FiberActorMessage::Command(FiberActorCommand::SendFiberMessage(_))
                         )
                     })
                     .count()
@@ -5711,7 +6057,7 @@ async fn test_v2_recovery_dual_owed_preserves_both_original_orders() {
             let wire = messages
                 .iter()
                 .filter_map(|m| match m {
-                    NetworkActorMessage::Command(NetworkActorCommand::SendFiberMessage(m)) => {
+                    FiberActorMessage::Command(FiberActorCommand::SendFiberMessage(m)) => {
                         Some(&m.message)
                     }
                     _ => None,
@@ -5821,7 +6167,7 @@ async fn test_v2_recovery_payer_receipt_repairs_partial_store_and_drains_outbox(
         .session
         .remove_effects
         .push((tlc, Some(attempt.tried_times)));
-    a.store.insert_channel_actor_state(source);
+    a.store.insert_channel_actor_state_for_test(source);
     a.start().await;
     b.start().await;
     a.connect_to(&mut b).await;
@@ -5858,7 +6204,7 @@ async fn test_v2_onchain_relay_confirmation_drops_matching_remove_effect() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    state.network = Some(network.clone());
+    state.network = Some(network.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
 
     let reason = fiber_types::RemoveTlcReason::RemoveTlcFail(fiber_types::TlcErrPacket::new(
@@ -5866,6 +6212,7 @@ async fn test_v2_onchain_relay_confirmation_drops_matching_remove_effect() {
         &[0u8; 32],
     ));
     let tlc = fiber_types::TlcInfo {
+        upstream_tlc_key: None,
         status: fiber_types::TlcStatus::Outbound(
             fiber_types::OutboundTlcStatus::RemoveAckConfirmed,
         ),
@@ -5887,7 +6234,7 @@ async fn test_v2_onchain_relay_confirmation_drops_matching_remove_effect() {
         forwarding_tlc: None,
     };
     state.session.remove_effects.push((tlc, None));
-    a.store.insert_channel_actor_state(state.clone());
+    a.store.insert_channel_actor_state_for_test(state.clone());
 
     actor
         .handle_event(
@@ -5934,8 +6281,8 @@ async fn test_v2_recovery_persist_before_send_and_accept_before_notify() {
     sender.stage_ack_v2(&ack).unwrap();
     let (revocation, _) = sender.accept_ack_v2(&myself, &ack, false).unwrap().unwrap();
     // Simulate loss of all notifications after the durable acceptance boundary.
-    a.store.insert_channel_actor_state(sender);
-    b.store.insert_channel_actor_state(owner);
+    a.store.insert_channel_actor_state_for_test(sender);
+    b.store.insert_channel_actor_state_for_test(owner);
     a.start().await;
     b.start().await;
     a.connect_to(&mut b).await;
@@ -5967,8 +6314,8 @@ async fn test_v2_recovery_crash_after_accept_before_raa_send() {
     let original_ack: fiber_types::PackedRevokeAndAckV2 = ack.unwrap().into();
     let own = owner.session.own.public_nonce.clone();
     // Only the RAA is missing. Neither peer has a reverse CS obligation.
-    a.store.insert_channel_actor_state(sender);
-    b.store.insert_channel_actor_state(owner);
+    a.store.insert_channel_actor_state_for_test(sender);
+    b.store.insert_channel_actor_state_for_test(owner);
     a.start().await;
     b.start().await;
     a.connect_to(&mut b).await;
@@ -6106,8 +6453,8 @@ async fn test_v2_committed_batch_recovers_every_publication_cut_without_id_reuse
         let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
             .await
             .unwrap();
-        sender.network = Some(network.clone());
-        receiver.network = Some(network.clone());
+        sender.network = Some(network.clone().into());
+        receiver.network = Some(network.clone().into());
         let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
         let peer = ChannelActor::new(b.pubkey, a.pubkey, network.clone(), b.store.clone(), None);
         let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
@@ -6136,18 +6483,19 @@ async fn test_v2_committed_batch_recovers_every_publication_cut_without_id_reuse
                 _ => panic!("unexpected original batch message"),
             }
         }
-        b.store.insert_channel_actor_state(receiver);
+        b.store.insert_channel_actor_state_for_test(receiver);
         let mut sender = a.store.get_channel_actor_state(&id).unwrap();
         let mut receiver = b.store.get_channel_actor_state(&id).unwrap();
         assert_eq!(sender.tlc_state.offered_tlcs.next_tlc_id, 1765);
         assert_eq!(sender.session.outgoing.as_ref().unwrap().updates.len(), 2);
         for state in [&mut sender, &mut receiver] {
-            state.network = Some(network.clone());
+            state.network = Some(network.clone().into());
             state.mark_reestablishing_offline();
             state.on_peer_reconnected();
         }
-        a.store.insert_channel_actor_state(sender.clone());
-        b.store.insert_channel_actor_state(receiver.clone());
+        a.store.insert_channel_actor_state_for_test(sender.clone());
+        b.store
+            .insert_channel_actor_state_for_test(receiver.clone());
         capture_barrier(&network, id).await;
         let handshakes = take_wire_messages(&captured);
         assert_eq!(handshakes.len(), 2);
@@ -6293,6 +6641,7 @@ async fn test_v2_recovery_replays_updates_before_regenerated_cs() {
     let mut receiver = b.get_channel_actor_state(id);
     let myself = a.get_channel_actor(id).await.unwrap();
     let command = fiber_types::AddTlcCommand {
+        upstream_tlc_key: None,
         amount: 2000,
         payment_hash: [42; 32].into(),
         attempt_id: None,
@@ -6323,7 +6672,7 @@ async fn test_v2_recovery_replays_updates_before_regenerated_cs() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    sender.network = Some(network.clone());
+    sender.network = Some(network.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     actor
         .reestablish_v2(&myself, &mut sender, receiver.reestablish_message_v2())
@@ -6335,7 +6684,7 @@ async fn test_v2_recovery_replays_updates_before_regenerated_cs() {
         .unwrap()
         .iter()
         .filter_map(|message| match message {
-            NetworkActorMessage::Command(NetworkActorCommand::SendFiberMessage(message)) => {
+            FiberActorMessage::Command(FiberActorCommand::SendFiberMessage(message)) => {
                 Some(message.message.clone())
             }
             _ => None,
@@ -6375,6 +6724,149 @@ async fn test_v2_recovery_replays_updates_before_regenerated_cs() {
 }
 
 #[tokio::test]
+async fn test_v2_resign_budget_requests_force_close_and_preserves_outgoing() {
+    let (a, b, id) = create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    let mut state = a.get_channel_actor_state(id);
+    let (cs, original) = state.prepare_outgoing_v2(false).unwrap();
+    for i in 1..fiber_types::MAX_SETTLEMENT_VARIANTS {
+        let mut snapshot = original.clone();
+        snapshot.local_amount -= i as u128;
+        snapshot.remote_amount += i as u128;
+        state
+            .session
+            .superseded_settlements
+            .push((cs.commitment_number, snapshot));
+    }
+    // A fresh signature for unchanged content still fits a full round.
+    let (same, _) = state.prepare_outgoing_v2_with_replace(false, true).unwrap();
+    let mut tlc = state
+        .create_inbounding_tlc(fiber_types::AddTlc {
+            channel_id: id,
+            tlc_id: 0,
+            amount: 2000,
+            payment_hash: [7; 32].into(),
+            expiry: crate::now_timestamp_as_millis_u64() + 86_400_000,
+            hash_algorithm: fiber_types::HashAlgorithm::CkbHash,
+            onion_packet: None,
+        })
+        .unwrap();
+    tlc.status = TlcStatus::Inbound(InboundTlcStatus::AnnounceWaitPrevAck);
+    state.tlc_state.add_received_tlc(tlc);
+    state.tlc_state.waiting_ack = true;
+    state.resigning_outgoing_v2 = true;
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
+        .await
+        .unwrap();
+    state.network = Some(network.clone().into());
+    let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
+    let myself = a.get_channel_actor(id).await.unwrap();
+    assert!(matches!(
+        actor
+            .handle_commitment_signed_command(&myself, &mut state)
+            .await,
+        Err(ProcessingChannelError::SettlementVariantsExhausted)
+    ));
+    capture_barrier(&network, id).await;
+    assert!(captured.lock().unwrap().iter().any(|m| matches!(m,
+        FiberActorMessage::Command(FiberActorCommand::ControlFiberChannel(
+            ChannelCommandWithId { channel_id, command: ChannelCommand::Shutdown(command, _) }
+        )) if *channel_id == id && command.force
+    )));
+    network.stop(None);
+    task.await.unwrap();
+    let outgoing = state.session.outgoing.as_ref().unwrap();
+    assert_eq!(outgoing.funding.public_nonce, same.funding_nonce);
+    assert_eq!(outgoing.settlement, original);
+    state.session.superseded_settlements.pop();
+    state.prepare_outgoing_v2_with_replace(false, true).unwrap();
+    assert_eq!(
+        state.session.superseded_settlements.last(),
+        Some(&(cs.commitment_number, original))
+    );
+}
+
+#[tokio::test]
+async fn test_v2_recovery_replays_superseded_settlement_until_its_round_is_revoked() {
+    let (a, b, id) = create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    let mut sender = a.get_channel_actor_state(id);
+    let mut owner = b.get_channel_actor_state(id);
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
+        .await
+        .unwrap();
+    sender.network = Some(network.clone().into());
+    owner.network = Some(network.clone().into());
+    let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
+    let peer = ChannelActor::new(b.pubkey, a.pubkey, network.clone(), b.store.clone(), None);
+    let (myself, handle) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
+    let acknowledge =
+        |from: &mut ChannelActorState, to: &mut ChannelActorState, cs: &CommitmentSignedV2| {
+            from.tlc_state.waiting_ack = true;
+            let verified = to.stage_incoming_v2(cs, false).unwrap();
+            let (_, _, ack) = to.accept_commitment_v2(cs, false, verified).unwrap();
+            to.tlc_state.update_for_commitment_signed();
+            let ack = ack.unwrap();
+            let verified = from.stage_ack_v2(&ack).unwrap();
+            from.accept_ack_v2(&myself, &ack, verified)
+                .unwrap()
+                .unwrap();
+        };
+
+    // The opposite direction commits a TLC before our first CS is acknowledged.
+    let (first, old) = sender.prepare_outgoing_v2(false).unwrap();
+    let n = first.commitment_number;
+    sender.tlc_state.waiting_ack = true;
+    peer.add_tlc_update(&mut owner, &retry_batch_add(42, 2000))
+        .unwrap();
+    let TlcReplayUpdate::Add(add) = &owner.pending_replay_updates[0] else {
+        panic!("expected add")
+    };
+    actor
+        .handle_add_tlc_peer_message(&mut sender, add.clone())
+        .unwrap();
+    let (crossed, _) = owner.prepare_outgoing_v2(false).unwrap();
+    acknowledge(&mut owner, &mut sender, &crossed);
+
+    let (replacement, current) = sender
+        .prepare_outgoing_v2_with_replace(false, true)
+        .unwrap();
+    assert_eq!(replacement.commitment_number, n);
+    assert_ne!(old, current);
+    acknowledge(&mut sender, &mut owner, &replacement);
+    assert_eq!(
+        sender.session.superseded_settlements,
+        vec![(n, old.clone())]
+    );
+
+    a.store.insert_channel_actor_state_for_test(sender);
+    let mut sender = a.store.get_channel_actor_state(&id).unwrap();
+    sender.network = Some(network.clone().into());
+    sender.mark_reestablishing_offline();
+    capture_barrier(&network, id).await;
+    captured.lock().unwrap().clear();
+    actor
+        .reestablish_v2(&myself, &mut sender, owner.reestablish_message_v2())
+        .await
+        .unwrap();
+    capture_barrier(&network, id).await;
+    assert!(captured.lock().unwrap().iter().any(|m| matches!(m,
+        FiberActorMessage::Notification(NetworkServiceEvent::LocalCommitmentSigned(channel_id, number, snapshot))
+        if *channel_id == id && *number == n && snapshot == &old
+    )));
+
+    let (next, _) = sender.prepare_outgoing_v2(false).unwrap();
+    assert_eq!(next.commitment_number, n + 1);
+    acknowledge(&mut sender, &mut owner, &next);
+    assert!(sender.session.superseded_settlements.is_empty());
+
+    myself.stop(None);
+    handle.await.unwrap();
+    network.stop(None);
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn test_v2_recovery_crash_with_unsent_cs() {
     let (mut a, mut b, id) =
         create_nodes_with_established_channel(100000000000, 11800000000, false).await;
@@ -6384,7 +6876,7 @@ async fn test_v2_recovery_crash_with_unsent_cs() {
     let (request, _) = sender.prepare_outgoing_v2(false).unwrap();
     sender.tlc_state.waiting_ack = true;
     let original = sender.session.outgoing.clone().unwrap();
-    a.store.insert_channel_actor_state(sender);
+    a.store.insert_channel_actor_state_for_test(sender);
     a.start().await;
     b.start().await;
     a.connect_to(&mut b).await;
@@ -6445,8 +6937,8 @@ async fn test_v2_recovery_resumes_staged_incoming_and_ack() {
             owner.tlc_state.update_for_commitment_signed();
             sender.stage_ack_v2(&ack.unwrap()).unwrap();
         }
-        a.store.insert_channel_actor_state(sender);
-        b.store.insert_channel_actor_state(owner);
+        a.store.insert_channel_actor_state_for_test(sender);
+        b.store.insert_channel_actor_state_for_test(owner);
         a.start().await;
         b.start().await;
         a.connect_to(&mut b).await;
@@ -6596,8 +7088,8 @@ async fn test_v2_shutdown_after_force_close_preserves_confirmation_flag() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    sa.network = Some(network.clone());
-    sb.network = Some(network.clone());
+    sa.network = Some(network.clone().into());
+    sb.network = Some(network.clone().into());
     let actor_a = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     let actor_b = ChannelActor::new(b.pubkey, a.pubkey, network.clone(), b.store.clone(), None);
 
@@ -6634,7 +7126,7 @@ async fn test_v2_shutdown_after_force_close_preserves_confirmation_flag() {
     assert!(
         !captured.lock().unwrap().iter().any(|message| matches!(
             message,
-            NetworkActorMessage::Command(NetworkActorCommand::SendFiberMessage(
+            FiberActorMessage::Command(FiberActorCommand::SendFiberMessage(
                 crate::fiber::network::FiberMessageWithTarget {
                     message: FiberMessage::ChannelNormalOperation(
                         FiberChannelMessage::CommitmentSignedV2(_)
@@ -6677,7 +7169,7 @@ async fn test_v2_force_close_reconnect_keeps_outgoing_session_and_restart_state(
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    state.network = Some(network.clone());
+    state.network = Some(network.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     actor
         .reestablish_v2(&myself, &mut state, receiver.reestablish_message_v2())
@@ -6698,7 +7190,7 @@ async fn test_v2_force_close_reconnect_keeps_outgoing_session_and_restart_state(
     // No signature is attempted in a phase that already published a close.
     assert!(!captured.lock().unwrap().iter().any(|message| matches!(
         message,
-        NetworkActorMessage::Command(NetworkActorCommand::SendFiberMessage(
+        FiberActorMessage::Command(FiberActorCommand::SendFiberMessage(
             crate::fiber::network::FiberMessageWithTarget {
                 message: FiberMessage::ChannelNormalOperation(
                     FiberChannelMessage::CommitmentSignedV2(_)
@@ -6741,7 +7233,7 @@ async fn test_v2_force_close_during_ready_keeps_restart_state_valid() {
     let (network, task) = Actor::spawn(None, CaptureNetwork, captured.clone())
         .await
         .unwrap();
-    state.network = Some(network.clone());
+    state.network = Some(network.clone().into());
     let actor = ChannelActor::new(a.pubkey, b.pubkey, network.clone(), a.store.clone(), None);
     actor
         .handle_shutdown_command(

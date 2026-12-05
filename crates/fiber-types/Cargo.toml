@@ -1,6 +1,6 @@
 [package]
 name = "fiber-types"
-version = "0.10.1"
+version = "0.11.0-rc2"
 edition = "2021"
 description = "Core domain types for the Fiber Network"
 license.workspace = true
@@ -77,5 +77,6 @@ ignored = ["getrandom"]
 
 [lints.clippy]
 expect-fun-call = "allow"
+large-enum-variant = "allow"
 needless-return = "allow"
 upper-case-acronyms = "allow"

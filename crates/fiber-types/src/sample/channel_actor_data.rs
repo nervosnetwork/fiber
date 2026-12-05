@@ -6,7 +6,7 @@ use crate::channel::{
     ChannelState, ChannelTlcInfo, CommitmentNumbers, InMemorySigner, PendingTlcs, TlcState,
 };
 use crate::crate_time::SystemTime;
-use crate::schema::CHANNEL_ACTOR_STATE_PREFIX;
+use crate::schema::{CHANNEL_ACTOR_STATE_PREFIX, CHANNEL_IMMUTABLE_STATE_PREFIX};
 
 use super::{
     deterministic_hash, deterministic_hash256, deterministic_privkey, deterministic_pubkey,
@@ -19,6 +19,26 @@ impl StoreSample for ChannelActorData {
 
     fn samples(seed: u64) -> Vec<Self> {
         vec![sample_v2(seed)]
+    }
+}
+
+/// Mutable half of the split channel record (prefix 0).
+impl StoreSample for crate::ChannelMutableData {
+    const STORE_PREFIX: u8 = CHANNEL_ACTOR_STATE_PREFIX;
+    const TYPE_NAME: &'static str = "ChannelMutableData";
+
+    fn samples(seed: u64) -> Vec<Self> {
+        vec![sample_v2(seed).into_parts().1]
+    }
+}
+
+/// Immutable half of the split channel record (prefix 1).
+impl StoreSample for crate::ChannelImmutableData {
+    const STORE_PREFIX: u8 = CHANNEL_IMMUTABLE_STATE_PREFIX;
+    const TYPE_NAME: &'static str = "ChannelImmutableData";
+
+    fn samples(seed: u64) -> Vec<Self> {
+        vec![sample_v2(seed).into_parts().0]
     }
 }
 
@@ -55,6 +75,7 @@ fn sample_v2(seed: u64) -> ChannelActorData {
         bootstrap_settlement: None,
         remove_effects: vec![],
         closing: None,
+        superseded_settlements: vec![],
     };
 
     ChannelActorData {
@@ -77,7 +98,7 @@ fn sample_v2(seed: u64) -> ChannelActorData {
         commitment_fee_rate: 0,
         commitment_delay_epoch: 0,
         funding_fee_rate: 0,
-        signer,
+        signer: Some(signer),
         local_channel_public_keys,
         commitment_numbers: CommitmentNumbers::default(),
         local_constraints: ChannelConstraints::default(),
@@ -108,6 +129,7 @@ fn sample_v2(seed: u64) -> ChannelActorData {
         last_was_revoke: false,
         external_funding: None,
         channel_features: Default::default(),
+        signing_context: Default::default(),
         session,
         created_at: SystemTime::UNIX_EPOCH,
     }
@@ -145,11 +167,4 @@ fn deterministic_pub_nonce(seed: u64, index: u32) -> musig2::PubNonce {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_channel_actor_data_samples_roundtrip() {
-        ChannelActorData::verify_samples_roundtrip(42);
-    }
-}
+mod tests;

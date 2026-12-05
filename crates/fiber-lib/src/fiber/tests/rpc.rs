@@ -126,7 +126,8 @@ async fn test_list_payments_filters_effective_status_with_cursor() {
         assert!(end.last_cursor.is_none());
     }
     assert_eq!(
-        node.store.get_persisted_payment_status([1; 32].into()),
+        node.store
+            .get_persisted_payment_status(Hash256::from([1; 32])),
         Some(fiber_types::PaymentStatus::Created)
     );
 }
@@ -172,6 +173,22 @@ async fn test_rpc_basic() {
         .await
         .unwrap();
     assert_eq!(res.channels.len(), 2);
+    // Both channels are established, so a pending listing must not report them.
+    let pending: ListChannelsResult = node_0
+        .send_rpc_request(
+            "list_channels",
+            ListChannelsParams {
+                pubkey: None,
+                include_closed: None,
+                only_pending: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        pending.channels.is_empty(),
+        "established channels must not be listed as pending: {pending:?}"
+    );
     tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
 
     let payment = node_0
@@ -187,6 +204,7 @@ async fn test_rpc_basic() {
             "get_payment",
             GetPaymentCommandParams {
                 payment_hash: payment_hash.into(),
+                tenant_id: None,
             },
         )
         .await
@@ -478,6 +496,13 @@ async fn test_rpc_shutdown_channels() {
         .unwrap();
     eprintln!("List channels: {:#?}", list_channels);
     assert_eq!(list_channels.channels.len(), 2);
+    assert!(
+        list_channels
+            .channels
+            .iter()
+            .all(|channel| channel.channel_features.0 == 1),
+        "list_channels must report the V2 channel features"
+    );
     let channel_id = list_channels.channels[0].channel_id;
 
     let _res: () = node_0
@@ -596,6 +621,7 @@ async fn test_rpc_node_info() {
     let version = env!("CARGO_PKG_VERSION").to_string();
     assert_eq!(node_info.version, version);
     assert_eq!(node_info.default_funding_lock_script, Default::default());
+    assert!(node_info.synced_to_graph.is_some());
 }
 
 /// Test that pubkey in node_info RPC and payee_public_key in invoice RPC
@@ -754,6 +780,7 @@ async fn test_rpc_basic_with_auth() {
             "get_payment",
             GetPaymentCommandParams {
                 payment_hash: payment_hash.into(),
+                tenant_id: None,
             },
         )
         .await

@@ -10,7 +10,7 @@ use crate::{
     fiber::{
         channel::{ChannelActorMessage, ProcessingChannelError},
         graph::PathFindError,
-        InFlightCkbTxActorMessage, NetworkActorMessage,
+        InFlightCkbTxActorMessage,
     },
 };
 use fiber_types::{Hash256, Pubkey};
@@ -43,8 +43,6 @@ pub enum Error {
     SpawnErr(#[from] SpawnErr),
     #[error("Failed to send channel actor message: {0}")]
     ChannelMessagingErr(#[from] MessagingErr<ChannelActorMessage>),
-    #[error("Failed to send network actor message: {0}")]
-    NetworkMessagingErr(#[from] MessagingErr<NetworkActorMessage>),
     #[error("Failed to in-flight tx actor message: {0}")]
     InFlightCkbTxActorMessagingErr(#[from] MessagingErr<InFlightCkbTxActorMessage>),
     #[error("Failed to processing channel: {0}")]
@@ -53,8 +51,8 @@ pub enum Error {
     CkbInvoiceError(#[from] InvoiceError),
     #[error("Funding error: {0}")]
     FundingError(#[from] FundingError),
-    #[error("Build payment route error: {0}")]
-    BuildPaymentRouteError(String),
+    #[error("Build payment route error: Failed to build route, {0}")]
+    BuildPaymentRouteError(PathFindError),
     #[error("Send payment error: {0}")]
     SendPaymentError(String),
     #[error("Need a JIT channel for this trampoline payment")]

@@ -301,6 +301,17 @@ impl ChannelState {
         )
     }
 
+    /// Whether the channel moved past opening, so [`ChannelImmutableData`] is final.
+    pub fn is_established(&self) -> bool {
+        matches!(
+            self,
+            ChannelState::ChannelReady
+                | ChannelState::ShuttingDown(_)
+                | ChannelState::Closed(_)
+                | ChannelState::Stale
+        )
+    }
+
     pub fn can_abort_funding(&self) -> bool {
         match self {
             ChannelState::NegotiatingFunding(_)
@@ -521,6 +532,8 @@ pub struct TlcInfo {
     pub forwarding_tlc: Option<(Hash256, u64)>,
     pub removed_confirmed_at: Option<u64>,
     pub applied_flags: AppliedFlags,
+    /// Local payment execution ownership, never sent over the wire.
+    pub upstream_tlc_key: Option<crate::payment::UpstreamTlcKey>,
 }
 
 use std::fmt;
@@ -542,6 +555,13 @@ impl fmt::Debug for TlcInfo {
 }
 
 impl TlcInfo {
+    /// Hosted payment execution owning this TLC.
+    pub fn session_key(&self) -> crate::payment::PaymentSessionKey {
+        crate::payment::PaymentSessionKey {
+            payment_hash: self.payment_hash,
+            upstream_tlc_key: self.upstream_tlc_key,
+        }
+    }
     pub fn log(&self) -> String {
         format!(
             "id: {:?} status: {:?} amount: {:?} removed: {:?} hash: {:?} ",
@@ -950,6 +970,18 @@ pub struct AddTlcCommand {
     /// not be used for new error attribution logic. Removing it requires a storage migration.
     pub is_trampoline_hop: bool,
     pub previous_tlc: Option<PrevTlcInfo>,
+    /// Local payment execution ownership, never sent over the wire.
+    pub upstream_tlc_key: Option<crate::payment::UpstreamTlcKey>,
+}
+
+impl AddTlcCommand {
+    /// Hosted payment execution owning this command.
+    pub fn session_key(&self) -> crate::payment::PaymentSessionKey {
+        crate::payment::PaymentSessionKey {
+            payment_hash: self.payment_hash,
+            upstream_tlc_key: self.upstream_tlc_key,
+        }
+    }
 }
 
 impl fmt::Debug for AddTlcCommand {
@@ -1345,7 +1377,7 @@ pub struct ChannelOpenRecord {
 }
 
 /// Domain separation for a V2 nonce allocation.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoncePurposeV2 {
     /// Funding-cell signature for an owner's commitment.
     Commitment,
@@ -1353,6 +1385,8 @@ pub enum NoncePurposeV2 {
     Revocation,
     /// Dedicated cooperative funding-cell close signature.
     Closing,
+    /// One-off public channel announcement.
+    ChannelAnnouncement,
 }
 
 /// One fresh nonce and its immutable, exact signing context.
@@ -1377,6 +1411,19 @@ pub struct SigningNonceV2 {
     /// Cached local partial signature, including local aggregation signatures.
     #[serde_as(as = "Option<PartialSignatureAsBytes>")]
     pub signature: Option<PartialSignature>,
+}
+
+impl fmt::Debug for SigningNonceV2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigningNonceV2")
+            .field("seed", &"[REDACTED]")
+            .field("channel_id", &self.channel_id)
+            .field("owner", &self.owner)
+            .field("number", &self.number)
+            .field("purpose", &self.purpose)
+            .field("public_nonce", &self.public_nonce)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Packed cached V2 CS, distinct from the public wire domain type.
@@ -1455,6 +1502,9 @@ pub struct IncomingCommitmentV2 {
     pub response: Option<PackedRevokeAndAckV2>,
 }
 
+/// Maximum distinct settlements retained for one commitment number, including the current one.
+pub const MAX_SETTLEMENT_VARIANTS: usize = 33;
+
 /// Persisted V2 sessions with completely independent commitment-owner directions.
 #[serde_as]
 #[derive(Clone, Serialize, Deserialize)]
@@ -1499,6 +1549,8 @@ pub struct ChannelSessionV2 {
     pub remove_effects: Vec<(TlcInfo, Option<u32>)>,
     /// Dedicated cooperative closing session, retained for exact replay.
     pub closing: Option<ClosingSessionV2>,
+    /// Replaced settlements still needed to replay watchtower updates after recovery.
+    pub superseded_settlements: Vec<(u64, SettlementData)>,
 }
 
 /// Immutable cooperative closing intent and exact cached wire responses.
@@ -1626,6 +1678,14 @@ impl ChannelFeatures {
         }
     }
 
+    /// Decode only the V2 commitment-lock argument layout; V1 is unsupported.
+    pub fn from_lock_args(args: &[u8]) -> Result<Self, String> {
+        if args.len() != Self::LOCK_ARGS_LEN {
+            return Err("invalid V2 commitment lock argument length".into());
+        }
+        Self::from_bits(args[57])
+    }
+
     /// Return the byte stored with the channel and appended to upgraded args.
     pub fn bits(self) -> u8 {
         self.0
@@ -1712,7 +1772,10 @@ pub struct ChannelActorData {
     pub funding_fee_rate: u64,
 
     /// Signer is used to sign the commitment transactions.
-    pub signer: InMemorySigner,
+    pub signer: Option<InMemorySigner>,
+
+    /// Durable external signing requests and public-only V2 nonce allocations.
+    pub signing_context: crate::ChannelSigningContext,
 
     /// Cached channel public keys for easier of access.
     pub local_channel_public_keys: ChannelBasePublicKeys,
@@ -1780,15 +1843,481 @@ pub struct ChannelActorData {
     pub session: ChannelSessionV2,
 }
 
-impl ChannelActorData {
-    /// Latest commitment transaction, derived from the accepted incoming commitment.
+/// Channel fields that no message can change after the channel is established.
+///
+/// Stored under its own key so that message-time persistence only serializes
+/// [`ChannelMutableData`]. The store only rewrites this block while the channel
+/// is still opening (`!ChannelState::is_established`), so every field here must
+/// be final by `ChannelReady`. `remote_tlc_info` is excluded for that reason:
+/// `UpdateTlcInfo` can arrive on a live channel.
+#[serde_as]
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChannelImmutableData {
+    pub id: Hash256,
+
+    /// The local public key used to establish p2p network connection.
+    pub local_pubkey: Pubkey,
+    /// The remote public key used to establish p2p network connection.
+    pub remote_pubkey: Pubkey,
+
+    #[serde_as(as = "Option<EntityHex>")]
+    pub funding_tx: Option<Transaction>,
+
+    #[serde_as(as = "Option<EntityHex>")]
+    pub funding_udt_type_script: Option<Script>,
+
+    /// Is this channel initially inbound?
+    /// An inbound channel is one where the counterparty is the funder of the channel.
+    pub is_acceptor: bool,
+
+    /// Is this channel one-way?
+    /// Combines with is_acceptor to determine if the channel able to send payment to the counterparty or not.
+    pub is_one_way: bool,
+
+    /// These two amounts used to keep the minimal ckb amount for the two parties.
+    /// TLC operations will not affect these two amounts, only used to keep the commitment transactions
+    /// to be valid, so that any party can close the channel at any time.
+    pub local_reserved_ckb_amount: u64,
+    pub remote_reserved_ckb_amount: u64,
+
+    /// The commitment fee rate is used to calculate the fee for the commitment transactions.
+    /// The side who want to submit the commitment transaction will pay fee.
+    pub commitment_fee_rate: u64,
+
+    /// The delay time for the commitment transaction, this value is set by the initiator of the channel.
+    /// It must be a relative EpochNumberWithFraction in u64 format.
+    pub commitment_delay_epoch: u64,
+
+    /// The fee rate used for funding transaction, the initiator may set it as `funding_fee_rate` option,
+    /// if it's not set, DEFAULT_FEE_RATE will be used as default value, two sides will use the same fee rate.
+    pub funding_fee_rate: u64,
+
+    /// Signer is used to sign the commitment transactions.
+    pub signer: Option<InMemorySigner>,
+
+    /// Cached channel public keys for easier of access.
+    pub local_channel_public_keys: ChannelBasePublicKeys,
+    pub remote_channel_public_keys: Option<ChannelBasePublicKeys>,
+
+    pub local_constraints: ChannelConstraints,
+    pub remote_constraints: ChannelConstraints,
+
+    /// The remote lock script for close channel, setup during the channel establishment.
+    #[serde_as(as = "Option<EntityHex>")]
+    pub remote_shutdown_script: Option<Script>,
+    /// The local lock script for close channel.
+    #[serde_as(as = "EntityHex")]
+    pub local_shutdown_script: Script,
+
+    pub created_at: SystemTime,
+
+    /// Channel features decided once at channel-open and never changed.
+    #[serde(default)]
+    pub channel_features: ChannelFeatures,
+}
+
+#[cfg(debug_assertions)]
+impl ChannelImmutableData {
+    /// Names of the fields that differ, to catch a late write to an immutable field.
+    pub fn differing_fields(&self, other: &Self) -> Vec<&'static str> {
+        use ckb_types::prelude::Entity;
+
+        let mut names = Vec::new();
+        macro_rules! changed {
+            ($name:literal, $left:expr, $right:expr) => {
+                if $left != $right {
+                    names.push($name);
+                }
+            };
+        }
+        changed!("id", self.id, other.id);
+        changed!("local_pubkey", self.local_pubkey, other.local_pubkey);
+        changed!("remote_pubkey", self.remote_pubkey, other.remote_pubkey);
+        changed!(
+            "funding_tx",
+            self.funding_tx.as_ref().map(|tx| tx.as_slice()),
+            other.funding_tx.as_ref().map(|tx| tx.as_slice())
+        );
+        changed!(
+            "funding_udt_type_script",
+            self.funding_udt_type_script.as_ref().map(|s| s.as_slice()),
+            other.funding_udt_type_script.as_ref().map(|s| s.as_slice())
+        );
+        changed!("is_acceptor", self.is_acceptor, other.is_acceptor);
+        changed!("is_one_way", self.is_one_way, other.is_one_way);
+        changed!(
+            "local_reserved_ckb_amount",
+            self.local_reserved_ckb_amount,
+            other.local_reserved_ckb_amount
+        );
+        changed!(
+            "remote_reserved_ckb_amount",
+            self.remote_reserved_ckb_amount,
+            other.remote_reserved_ckb_amount
+        );
+        changed!(
+            "commitment_fee_rate",
+            self.commitment_fee_rate,
+            other.commitment_fee_rate
+        );
+        changed!(
+            "commitment_delay_epoch",
+            self.commitment_delay_epoch,
+            other.commitment_delay_epoch
+        );
+        changed!(
+            "funding_fee_rate",
+            self.funding_fee_rate,
+            other.funding_fee_rate
+        );
+        changed!("signer", self.signer, other.signer);
+        changed!(
+            "local_channel_public_keys",
+            self.local_channel_public_keys,
+            other.local_channel_public_keys
+        );
+        changed!(
+            "remote_channel_public_keys",
+            self.remote_channel_public_keys,
+            other.remote_channel_public_keys
+        );
+        changed!(
+            "local_constraints",
+            self.local_constraints,
+            other.local_constraints
+        );
+        changed!(
+            "remote_constraints",
+            self.remote_constraints,
+            other.remote_constraints
+        );
+        changed!(
+            "remote_shutdown_script",
+            self.remote_shutdown_script.as_ref().map(|s| s.as_slice()),
+            other.remote_shutdown_script.as_ref().map(|s| s.as_slice())
+        );
+        changed!(
+            "local_shutdown_script",
+            self.local_shutdown_script.as_slice(),
+            other.local_shutdown_script.as_slice()
+        );
+        changed!("created_at", self.created_at, other.created_at);
+        changed!(
+            "channel_features",
+            self.channel_features,
+            other.channel_features
+        );
+        names
+    }
+}
+
+/// Channel fields that any message may change; rewritten on every persist.
+#[serde_as]
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChannelMutableData {
+    pub state: ChannelState,
+    /// The data below are only relevant if the channel is public.
+    pub public_channel_info: Option<PublicChannelInfo>,
+
+    pub remote_tlc_info: Option<ChannelTlcInfo>,
+
+    pub funding_tx_confirmed_at: Option<(H256, u32, u64)>,
+
+    /// Updated whenever we broadcast a channel update or change our TLC limits.
+    pub local_tlc_info: ChannelTlcInfo,
+
+    /// The amount of CKB/UDT that we own in the channel.
+    /// This value will only change after we have resolved a tlc.
+    pub to_local_amount: u128,
+    /// The amount of CKB/UDT that the remote owns in the channel.
+    /// This value will only change after we have resolved a tlc.
+    pub to_remote_amount: u128,
+
+    /// Commitment numbers that are used to derive keys.
+    /// This value is guaranteed to be 0 when channel is just created.
+    pub commitment_numbers: CommitmentNumbers,
+
+    /// All the TLC related information.
+    pub tlc_state: TlcState,
+
+    /// The retryable tlc operations that are waiting to be processed.
+    pub retryable_tlc_operations: VecDeque<RetryableTlcOperation>,
+    pub waiting_forward_tlc_tasks: HashMap<TLCId, [u8; 32]>,
+
+    /// All the commitment point that are sent from the counterparty.
+    /// We need to save all these points to derive the keys for the commitment transactions.
+    pub remote_commitment_points: Vec<(u64, Pubkey)>,
+
+    /// The shutdown info for both local and remote, setup by the shutdown command or message.
+    pub local_shutdown_info: Option<ShutdownInfo>,
+    pub remote_shutdown_info: Option<ShutdownInfo>,
+
+    /// Transaction hash of the shutdown transaction.
+    /// The shutdown transaction can be COOPERATIVE or UNCOOPERATIVE.
+    pub shutdown_transaction_hash: Option<H256>,
+
+    /// A flag to indicate whether the channel is reestablishing,
+    /// we won't process any messages until the channel is reestablished.
+    pub reestablishing: bool,
+
+    /// TLC updates awaiting the next local CommitmentSigned, in wire order.
+    /// V2 publishes them only after the outgoing commitment is stored.
+    #[serde(default)]
+    pub pending_replay_updates: Vec<TlcReplayUpdate>,
+
+    /// Tracks whether the last outbound sync message was RevokeAndAck.
+    #[serde(default)]
+    pub last_was_revoke: bool,
+
+    /// Runtime connectivity state persisted for restart recovery.
+    pub connectivity_state: ChannelConnectivityState,
+
+    /// Persisted state for an in-progress external funding flow.
+    #[serde(default)]
+    pub external_funding: Option<ExternalFundingPersistState>,
+
+    /// Durable external signing requests and public-only V2 nonce allocations.
+    pub signing_context: crate::ChannelSigningContext,
+
+    /// Independent owner signing sessions.
+    pub session: ChannelSessionV2,
+}
+
+/// Payment hashes of the TLCs and V2 remove effects a channel still records.
+fn pending_payment_hashes(
+    tlc_state: &TlcState,
+    session: &ChannelSessionV2,
+) -> std::collections::BTreeSet<Hash256> {
+    tlc_state
+        .all_tlcs()
+        .chain(session.remove_effects.iter().map(|(tlc, _)| tlc))
+        .map(|tlc| tlc.payment_hash)
+        .collect()
+}
+
+impl ChannelMutableData {
+    /// Payment hashes of the TLCs and V2 remove effects this channel still records.
     ///
-    /// `accept_commitment_v2` installs the usable transaction in `session.incoming` in the same
-    /// step, so the record never needs to store it separately.
+    /// A preimage is kept while any channel lists its hash here.
+    pub fn pending_payment_hashes(&self) -> std::collections::BTreeSet<Hash256> {
+        pending_payment_hashes(&self.tlc_state, &self.session)
+    }
+}
+
+impl ChannelActorData {
+    /// Payment hashes of the TLCs and V2 remove effects this channel still records.
+    ///
+    /// A preimage is kept while any channel lists its hash here.
+    pub fn pending_payment_hashes(&self) -> std::collections::BTreeSet<Hash256> {
+        pending_payment_hashes(&self.tlc_state, &self.session)
+    }
+}
+
+impl ChannelActorData {
+    /// Split the persisted view without cloning, for the two-record store layout.
+    pub fn into_parts(self) -> (ChannelImmutableData, ChannelMutableData) {
+        let Self {
+            state,
+            public_channel_info,
+            local_tlc_info,
+            remote_tlc_info,
+            local_pubkey,
+            remote_pubkey,
+            id,
+            funding_tx,
+            funding_tx_confirmed_at,
+            funding_udt_type_script,
+            is_acceptor,
+            is_one_way,
+            to_local_amount,
+            to_remote_amount,
+            local_reserved_ckb_amount,
+            remote_reserved_ckb_amount,
+            commitment_fee_rate,
+            commitment_delay_epoch,
+            funding_fee_rate,
+            signer,
+            local_channel_public_keys,
+            commitment_numbers,
+            local_constraints,
+            remote_constraints,
+            tlc_state,
+            retryable_tlc_operations,
+            waiting_forward_tlc_tasks,
+            remote_shutdown_script,
+            local_shutdown_script,
+            remote_commitment_points,
+            remote_channel_public_keys,
+            local_shutdown_info,
+            remote_shutdown_info,
+            shutdown_transaction_hash,
+            reestablishing,
+            created_at,
+            pending_replay_updates,
+            last_was_revoke,
+            connectivity_state,
+            external_funding,
+            channel_features,
+            signing_context,
+            session,
+        } = self;
+        (
+            ChannelImmutableData {
+                id,
+                local_pubkey,
+                remote_pubkey,
+                funding_tx,
+                funding_udt_type_script,
+                is_acceptor,
+                is_one_way,
+                local_reserved_ckb_amount,
+                remote_reserved_ckb_amount,
+                commitment_fee_rate,
+                commitment_delay_epoch,
+                funding_fee_rate,
+                signer,
+                local_channel_public_keys,
+                remote_channel_public_keys,
+                local_constraints,
+                remote_constraints,
+                local_shutdown_script,
+                remote_shutdown_script,
+                created_at,
+                channel_features,
+            },
+            ChannelMutableData {
+                state,
+                public_channel_info,
+                remote_tlc_info,
+                funding_tx_confirmed_at,
+                local_tlc_info,
+                to_local_amount,
+                to_remote_amount,
+                commitment_numbers,
+                tlc_state,
+                retryable_tlc_operations,
+                waiting_forward_tlc_tasks,
+                remote_commitment_points,
+                local_shutdown_info,
+                remote_shutdown_info,
+                shutdown_transaction_hash,
+                reestablishing,
+                pending_replay_updates,
+                last_was_revoke,
+                connectivity_state,
+                external_funding,
+                signing_context,
+                session,
+            },
+        )
+    }
+
+    /// Merge the two stored records back into the single in-memory view.
+    pub fn from_parts(immutable: ChannelImmutableData, mutable: ChannelMutableData) -> Self {
+        let ChannelImmutableData {
+            id,
+            local_pubkey,
+            remote_pubkey,
+            funding_tx,
+            funding_udt_type_script,
+            is_acceptor,
+            is_one_way,
+            local_reserved_ckb_amount,
+            remote_reserved_ckb_amount,
+            commitment_fee_rate,
+            commitment_delay_epoch,
+            funding_fee_rate,
+            signer,
+            local_channel_public_keys,
+            remote_channel_public_keys,
+            local_constraints,
+            remote_constraints,
+            local_shutdown_script,
+            remote_shutdown_script,
+            created_at,
+            channel_features,
+        } = immutable;
+        let ChannelMutableData {
+            state,
+            public_channel_info,
+            remote_tlc_info,
+            funding_tx_confirmed_at,
+            local_tlc_info,
+            to_local_amount,
+            to_remote_amount,
+            commitment_numbers,
+            tlc_state,
+            retryable_tlc_operations,
+            waiting_forward_tlc_tasks,
+            remote_commitment_points,
+            local_shutdown_info,
+            remote_shutdown_info,
+            shutdown_transaction_hash,
+            reestablishing,
+            pending_replay_updates,
+            last_was_revoke,
+            connectivity_state,
+            external_funding,
+            signing_context,
+            session,
+        } = mutable;
+        Self {
+            state,
+            public_channel_info,
+            local_tlc_info,
+            remote_tlc_info,
+            local_pubkey,
+            remote_pubkey,
+            id,
+            funding_tx,
+            funding_tx_confirmed_at,
+            funding_udt_type_script,
+            is_acceptor,
+            is_one_way,
+            to_local_amount,
+            to_remote_amount,
+            local_reserved_ckb_amount,
+            remote_reserved_ckb_amount,
+            commitment_fee_rate,
+            commitment_delay_epoch,
+            funding_fee_rate,
+            signer,
+            local_channel_public_keys,
+            commitment_numbers,
+            local_constraints,
+            remote_constraints,
+            tlc_state,
+            retryable_tlc_operations,
+            waiting_forward_tlc_tasks,
+            remote_shutdown_script,
+            local_shutdown_script,
+            remote_commitment_points,
+            remote_channel_public_keys,
+            local_shutdown_info,
+            remote_shutdown_info,
+            shutdown_transaction_hash,
+            reestablishing,
+            created_at,
+            pending_replay_updates,
+            last_was_revoke,
+            connectivity_state,
+            external_funding,
+            channel_features,
+            signing_context,
+            session,
+        }
+    }
+}
+
+impl ChannelActorData {
+    /// Latest commitment transaction, derived from the accepted incoming commitment
+    /// (or a signed `pending_incoming` commitment awaiting external revocation approval).
     pub fn latest_commitment_transaction(&self) -> Option<Transaction> {
         self.session
-            .incoming
+            .pending_incoming
             .as_ref()
+            .filter(|incoming| incoming.funding.signature.is_some())
+            .or(self.session.incoming.as_ref())
             .map(|incoming| incoming.transaction.clone())
     }
 }

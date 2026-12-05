@@ -6,13 +6,16 @@ use secp256k1::{PublicKey, Secp256k1, SecretKey, SECP256K1};
 
 use crate::fiber::channel::ChannelActorStateStore;
 use crate::fiber::graph::NetworkGraphStateStore;
-use crate::fiber::network::{DebugEvent, OpenChannelCommand, PeerDisconnectReason};
+use crate::fiber::network::{
+    DebugEvent, FiberActorCommand, FiberActorRef, OpenChannelCommand, PeerDisconnectReason,
+    PublicNetworkCommand,
+};
 use crate::fiber::payment::{SendPaymentCommand, SendPaymentDataExt};
 use crate::fiber::types::Privkey;
-use crate::fiber::{NetworkActorCommand, NetworkActorMessage};
+use crate::fiber::NetworkActorMessage;
 use crate::gen_rand_sha256_hash;
 use crate::invoice::{CkbInvoice, Currency, InvoiceBuilder};
-use crate::rpc::invoice::{InvoiceRpcServerImpl, NewInvoiceParams};
+use crate::rpc::invoice::{InvoiceBackend, InvoiceRpcServerImpl, NewInvoiceParams};
 use crate::test_utils::{
     establish_channel_between_nodes, init_tracing, wait_for_network_graph_update,
     wait_until_node_supports_trampoline_routing, ChannelParameters, NetworkNode,
@@ -293,7 +296,7 @@ async fn test_jit_register_rejected_when_service_disabled() {
     lsp.expect_debug_event("JitChannelRegisterRejected").await;
 
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: receiver.pubkey,
                 public: false,
@@ -336,7 +339,7 @@ async fn test_jit_unregister_on_disconnect() {
 
     lsp.network_actor
         .send_message(NetworkActorMessage::new_command(
-            NetworkActorCommand::DisconnectPeer(
+            PublicNetworkCommand::DisconnectPeer(
                 receiver.pubkey,
                 PeerDisconnectReason::Requested,
                 None,
@@ -358,6 +361,7 @@ async fn test_jit_new_invoice_embeds_liquidity_provider() {
         Some(receiver.fiber_config.clone()),
     );
     let result = rpc
+        .public_handler()
         .new_invoice(NewInvoiceParams {
             amount: 1000,
             description: Some("jit".to_string()),
@@ -384,6 +388,7 @@ async fn test_jit_new_invoice_embeds_liquidity_provider() {
     assert!(invoice.allow_trampoline_routing());
 
     let opted_out = rpc
+        .public_handler()
         .new_invoice(NewInvoiceParams {
             amount: 1000,
             description: Some("direct".to_string()),
@@ -406,6 +411,7 @@ async fn test_jit_new_invoice_embeds_liquidity_provider() {
     assert!(!opted_out.allow_trampoline_routing());
 
     let mpp_rejected = rpc
+        .public_handler()
         .new_invoice(NewInvoiceParams {
             amount: 1000,
             description: Some("mpp".to_string()),
@@ -714,6 +720,7 @@ async fn test_jit_invoice_quotes_lsp_open_fee() {
         Some(receiver.fiber_config.clone()),
     );
     let result = rpc
+        .public_handler()
         .new_invoice(NewInvoiceParams {
             amount: 1000,
             description: Some("jit fee".to_string()),
@@ -736,6 +743,42 @@ async fn test_jit_invoice_quotes_lsp_open_fee() {
         invoice.trampoline_route_hint().copied().map(Into::into),
         Some(lsp.pubkey)
     );
+
+    // The same node also creates hosted invoices. Those name Public T and do
+    // not quote a JIT open fee, even though JIT terms are available.
+    let hosted = InvoiceBackend::new_fiber(
+        receiver.store.clone(),
+        Some(FiberActorRef::from_network(&receiver.network_actor)),
+        Some(receiver.fiber_config.clone()),
+    )
+    .with_trampoline_route_hint(lsp.pubkey.into());
+    let hosted_invoice = hosted
+        .new_invoice(NewInvoiceParams {
+            amount: 1000,
+            description: Some("hosted".to_string()),
+            currency: fiber_json_types::Currency::Fibd,
+            payment_preimage: Some(gen_rand_sha256_hash().into()),
+            payment_hash: None,
+            expiry: None,
+            fallback_address: None,
+            final_expiry_delta: None,
+            udt_type_script: None,
+            hash_algorithm: None,
+            allow_mpp: None,
+            allow_trampoline_routing: None,
+        })
+        .await
+        .expect("hosted invoice");
+    let hosted_invoice: CkbInvoice = hosted_invoice.invoice_address.parse().unwrap();
+    assert!(hosted_invoice.jit_open_fee().is_none());
+    assert_eq!(
+        hosted_invoice
+            .trampoline_route_hint()
+            .copied()
+            .map(Into::into),
+        Some(lsp.pubkey)
+    );
+    assert!(hosted_invoice.allow_trampoline_routing());
 }
 
 #[tokio::test]
@@ -764,7 +807,7 @@ async fn test_jit_receiver_auto_accepts_reserve_only_channel_from_lsp() {
     wait_jit_registration(&mut receiver, &mut lsp).await;
 
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: receiver.pubkey,
                 public: false,
@@ -834,7 +877,7 @@ async fn test_jit_receiver_rejects_one_way_open_from_lsp() {
     wait_jit_registration(&mut receiver, &mut lsp).await;
 
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: receiver.pubkey,
                 public: false,
@@ -871,7 +914,7 @@ async fn test_jit_receiver_does_not_auto_accept_open_from_other_peer() {
     other.connect_to(&mut receiver).await;
 
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: receiver.pubkey,
                 public: false,
@@ -915,7 +958,7 @@ async fn test_jit_receiver_does_not_auto_accept_public_open_from_lsp() {
     wait_jit_registration(&mut receiver, &mut lsp).await;
 
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: receiver.pubkey,
                 public: true,
@@ -960,7 +1003,7 @@ async fn test_jit_receiver_rejects_open_above_max_amount() {
     wait_jit_registration(&mut receiver, &mut lsp).await;
 
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: receiver.pubkey,
                 public: false,
@@ -1004,6 +1047,7 @@ async fn new_receiver_jit_invoice(receiver: &NetworkNode, amount: u128) -> CkbIn
         Some(receiver.fiber_config.clone()),
     );
     let result = rpc
+        .public_handler()
         .new_invoice(NewInvoiceParams {
             amount,
             description: Some("jit".to_string()),
@@ -1682,6 +1726,7 @@ async fn new_receiver_invoice(
         Some(receiver.fiber_config.clone()),
     );
     let result = rpc
+        .public_handler()
         .new_invoice(NewInvoiceParams {
             amount,
             description: Some("jit".to_string()),
@@ -1884,7 +1929,7 @@ async fn test_ckb_jit_registration_does_not_accept_udt_open() {
     wait_jit_registration(&mut receiver, &mut lsp).await;
 
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: receiver.pubkey,
                 public: false,
@@ -1936,7 +1981,7 @@ async fn test_udt_jit_existing_channel_forwards_with_routing_fee_without_opening
     // Open an existing private UDT channel between LSP and receiver with default fee rate (1000 ppm).
     // Receiver is already JIT-registered and auto-accepts this private UDT open.
     let message = |rpc_reply| {
-        NetworkActorMessage::Command(NetworkActorCommand::OpenChannel(
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
                 pubkey: receiver.pubkey,
                 public: false,

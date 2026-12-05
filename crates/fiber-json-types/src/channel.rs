@@ -2,8 +2,9 @@
 
 use crate::define_rpc_flags;
 use crate::schema_helpers::*;
-use crate::serde_utils::{EntityHex, Hash256, Pubkey, U128Hex, U64Hex};
+use crate::serde_utils::{EntityHex, Hash256, Pubkey, SliceHex, U128Hex, U32Hex, U64Hex, U8Hex};
 use ckb_jsonrpc_types::{CellDep, EpochNumberWithFraction, Script, Transaction};
+use ckb_types::packed::CellOutput;
 use ckb_types::packed::OutPoint;
 use ckb_types::H256;
 use schemars::JsonSchema;
@@ -114,6 +115,14 @@ pub struct OpenChannelParams {
 
     /// The script used to receive the channel balance, an optional parameter,
     /// default value is the secp256k1_blake160_sighash_all script corresponding to the configured private key.
+    ///
+    /// For UDT channels, a shutdown script with more than 58 bytes of args also
+    /// increases the channel reserve by 1 CKB per extra byte. If the counterparty
+    /// force-closes and settles its side first, it can take the reserve above the
+    /// commitment cell's minimum capacity: about `args_len - 57` CKB (60 bytes of
+    /// args is about 3 CKB, roughly 2 CKB more than the default script). The UDT
+    /// balance itself is not affected. Keep args within 58 bytes, or use a
+    /// small-args proxy lock, if this matters.
     pub shutdown_script: Option<Script>,
 
     /// The delay time for the commitment transaction, must be an
@@ -252,6 +261,44 @@ pub struct OpenChannelWithExternalFundingParams {
     #[serde_as(as = "Option<U64Hex>")]
     #[schemars(schema_with = "schema_as_uint_hex_optional")]
     pub max_tlc_number_in_flight: Option<u64>,
+
+    /// Optional public channel-signer material. When present, the node treats the
+    /// channel as externally signed and never holds or falls back to local channel keys.
+    pub external_channel_signer: Option<ChannelOpenSignerMaterial>,
+}
+
+/// Frozen opening terms, expressed relative to the tenant signer.
+#[serde_as]
+#[derive(Clone, Serialize, Deserialize, Debug, JsonSchema)]
+pub struct TenantChannelOpeningContext {
+    /// Peer funding public key.
+    pub remote_funding_key: Pubkey,
+    /// Peer settlement base public key.
+    pub remote_settlement_key: Pubkey,
+    /// Peer close and revocation destination.
+    pub remote_shutdown_script: Script,
+    /// Negotiated relative delay, encoded as an epoch fraction (without since flags).
+    pub commitment_delay_epoch: EpochNumberWithFraction,
+    /// Negotiated commitment fee rate in shannons per 1000 bytes.
+    #[serde_as(as = "U64Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub commitment_fee_rate: u64,
+    /// Initial tenant balance: includes reserve for CKB; token units for UDT.
+    #[serde_as(as = "U128Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub local_amount: u128,
+    /// Initial peer balance, using the same units as local_amount.
+    #[serde_as(as = "U128Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub remote_amount: u128,
+    /// Tenant CKB reserve, unavailable to off-chain payments.
+    #[serde_as(as = "U64Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub local_reserved_ckb_amount: u64,
+    /// Peer CKB reserve.
+    #[serde_as(as = "U64Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub remote_reserved_ckb_amount: u64,
 }
 
 /// Result of opening a channel with external funding.
@@ -262,6 +309,11 @@ pub struct OpenChannelWithExternalFundingResult {
 
     /// The final unsigned funding transaction that needs to be signed.
     pub unsigned_funding_tx: Transaction,
+
+    /// Frozen opening terms, returned only for hosted tenant openings. Ordinary
+    /// operator openings omit this field from JSON responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_context: Option<TenantChannelOpeningContext>,
 }
 
 /// Parameters for submitting a signed funding transaction.
@@ -304,7 +356,15 @@ pub struct AcceptChannelParams {
     pub funding_amount: u128,
 
     /// The script used to receive the channel balance, an optional parameter,
-    /// default value is the secp256k1_blake160_sighash_all script corresponding to the configured private key
+    /// default value is the secp256k1_blake160_sighash_all script corresponding to the configured private key.
+    ///
+    /// For UDT channels, a shutdown script with more than 58 bytes of args also
+    /// increases the channel reserve by 1 CKB per extra byte. If the counterparty
+    /// force-closes and settles its side first, it can take the reserve above the
+    /// commitment cell's minimum capacity: about `args_len - 57` CKB (60 bytes of
+    /// args is about 3 CKB, roughly 2 CKB more than the default script). The UDT
+    /// balance itself is not affected. Keep args within 58 bytes, or use a
+    /// small-args proxy lock, if this matters.
     pub shutdown_script: Option<Script>,
 
     /// The maximum total value of in-flight TLCs our side will accept from the peer, default is u128::MAX
@@ -410,6 +470,21 @@ pub enum ChannelState {
     Stale,
 }
 
+/// Channel features. Only "0x1" (V2 with full payment hashes) is supported.
+#[serde_as]
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ChannelFeatures(
+    #[serde_as(as = "U8Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub u8,
+);
+
+impl Default for ChannelFeatures {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
 /// The channel data structure.
 #[serde_as]
 #[derive(Clone, Serialize, Deserialize, Debug, JsonSchema)]
@@ -432,6 +507,8 @@ pub struct Channel {
     pub pubkey: Pubkey,
     /// The UDT type script of the channel
     pub funding_udt_type_script: Option<Script>,
+    /// Channel feature bitmap selected when the channel was opened.
+    pub channel_features: ChannelFeatures,
     /// The state of the channel
     pub state: ChannelState,
     /// The local balance of the channel
@@ -594,3 +671,456 @@ pub struct UpdateChannelParams {
     #[schemars(schema_with = "schema_as_uint_hex_optional")]
     pub tlc_fee_proportional_millionths: Option<u128>,
 }
+
+/// Parameters for querying a channel's external signing status.
+#[derive(Clone, Serialize, Deserialize, Debug, JsonSchema)]
+pub struct GetChannelSigningStatusParams {
+    /// The channel whose signer state should be read.
+    pub channel_id: Hash256,
+}
+
+/// Result of querying a channel's external signing status.
+#[derive(Clone, Serialize, Deserialize, Debug, JsonSchema, PartialEq, Eq)]
+pub struct GetChannelSigningStatusResult {
+    /// The channel whose signer state was read.
+    pub channel_id: Hash256,
+    /// Current signer status for this channel.
+    pub status: ChannelSigningStatus,
+}
+
+/// Read-only projection of a channel's external signing requests.
+#[serde_as]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "type")]
+#[allow(clippy::large_enum_variant)]
+pub enum ChannelSigningStatus {
+    /// No external signature is currently required for this channel.
+    NoSignatureRequired,
+    /// Channel processing is paused until this exact signature is submitted.
+    SignatureRequired {
+        /// Identifier of the outstanding signature request.
+        request_id: Hash256,
+        /// Semantic channel transition that produced this request.
+        transition: ChannelSigningTransition,
+        /// Structured MuSig2 plaintext independently hashed by the external signer.
+        content: Musig2SigningContent,
+        /// Participant nonce and peer partial signature for independent session verification.
+        session_evidence: SigningSessionEvidence,
+        /// Balance and TLC snapshot captured with this commitment, when present.
+        #[serde(default)]
+        settlement: Option<SigningSettlement>,
+    },
+}
+
+/// Participant evidence bound to the enclosing signing request.
+#[serde_as]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct SigningSessionEvidence {
+    /// Counterparty public nonce (66 bytes), never an aggregate nonce.
+    #[serde_as(as = "SliceHex")]
+    #[schemars(schema_with = "schema_as_hex_bytes")]
+    pub peer_public_nonce: Vec<u8>,
+    /// Counterparty partial signature (32 bytes), required on received-message phases.
+    #[serde_as(as = "Option<SliceHex>")]
+    #[schemars(schema_with = "schema_as_hex_bytes_optional")]
+    pub peer_partial_signature: Option<Vec<u8>>,
+}
+
+/// Public settlement snapshot attached to a commitment signing request.
+///
+/// Clients must hash this snapshot the same way Fiber builds CommitmentLock
+/// args and compare that hash to the unsigned commitment transaction. The
+/// amounts and TLC set are not trustworthy until that check succeeds.
+#[serde_as]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct SigningSettlement {
+    /// Local channel balance assigned by this commitment.
+    #[serde_as(as = "U128Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub local_amount: u128,
+    /// Remote channel balance assigned by this commitment.
+    #[serde_as(as = "U128Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub remote_amount: u128,
+    /// Local TLC base key hashed into the settlement witness.
+    pub local_settlement_pubkey: Pubkey,
+    /// Remote TLC base key hashed into the settlement witness.
+    pub remote_settlement_pubkey: Pubkey,
+    /// `true` for `SendCommitmentSigned`, `false` for `CompleteReceivedCommitment`.
+    pub for_remote: bool,
+    /// Live TLCs committed by this snapshot.
+    pub tlcs: Vec<SigningSettlementTlc>,
+}
+
+/// One TLC in a [`SigningSettlement`].
+#[serde_as]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct SigningSettlementTlc {
+    /// Stable TLC id within its wallet-relative direction. Required for safe state tracking.
+    #[serde_as(as = "U64Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub tlc_id: u64,
+    /// Signer-owned key derivation index. External-signing clients reject missing indices.
+    #[serde_as(as = "U64Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub local_key_commitment_number: u64,
+    /// Whether this TLC is inbound to the local party.
+    pub inbound: bool,
+    /// Payment hash locked by this TLC.
+    pub payment_hash: Hash256,
+    /// Amount locked by this TLC.
+    #[serde_as(as = "U128Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub payment_amount: u128,
+    /// Hash algorithm locked by this TLC.
+    pub hash_algorithm: crate::invoice::HashAlgorithm,
+    /// Expiry time for the TLC in milliseconds.
+    #[serde_as(as = "U64Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub expiry: u64,
+    /// Local TLC public key hashed into the settlement witness.
+    pub local_key_pubkey: Pubkey,
+    /// Remote TLC public key hashed into the settlement witness.
+    pub remote_key: Pubkey,
+}
+
+/// Public semantic label for a channel signing transition.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, Eq, PartialEq)]
+pub enum ChannelSigningTransition {
+    /// Sign and then send our `CommitmentSigned` message.
+    SendCommitmentSigned,
+    /// Complete processing a peer `CommitmentSigned` after our signature is supplied.
+    CompleteReceivedCommitment,
+    /// Sign and then send our `RevokeAndAck` message.
+    SendRevokeAndAck,
+    /// Complete processing a peer `RevokeAndAck` after our signature is supplied.
+    CompleteReceivedRevokeAndAck,
+    /// Sign and then send our `ClosingSigned` message.
+    SendClosingSigned,
+    /// Sign the public channel announcement.
+    SignChannelAnnouncement,
+}
+
+/// Matches Fiber's native MuSig2 nonce contexts.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, Eq, PartialEq)]
+pub enum NoncePurpose {
+    /// Commitment transaction signing.
+    Commitment,
+    /// Revocation signing.
+    Revocation,
+    /// The one-off public-channel announcement signature.
+    ChannelAnnouncement,
+    /// Cooperative close signing, distinct from commitment signing.
+    Closing,
+}
+
+/// Semantic MuSig2 nonce slot; the fresh allocation is identified by `V2NonceBinding`.
+#[serde_as]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, Eq, PartialEq)]
+pub struct NonceSlot {
+    /// Signing domain for the nonce.
+    pub purpose: NoncePurpose,
+    /// Owner's commitment number for commitment/revocation; zero for closing/announcement.
+    #[serde_as(as = "U64Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    pub commitment_number: u64,
+}
+
+/// Selects which Fiber commitment counter supplies a signing request's number.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, Eq, PartialEq)]
+pub enum CommitmentCounter {
+    /// The local commitment counter.
+    Local,
+    /// The remote commitment counter.
+    Remote,
+}
+
+/// Plaintext MuSig2 payload from which the signer computes the signing digest.
+#[serde_as]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "type")]
+pub enum Musig2SignableContent {
+    /// An unsigned commitment transaction.
+    CommitmentTransaction {
+        /// Unsigned commitment transaction.
+        transaction: Transaction,
+    },
+    /// An unsigned cooperative close transaction.
+    CooperativeCloseTransaction {
+        /// Unsigned cooperative close transaction.
+        transaction: Transaction,
+    },
+    /// The exact byte preimage used by Fiber's revocation signature.
+    Revocation {
+        /// Settlement output committed by the revocation signature.
+        #[serde_as(as = "EntityHex")]
+        #[schemars(schema_with = "schema_as_hex_bytes")]
+        output: CellOutput,
+        /// Settlement output data committed by the revocation signature.
+        #[serde_as(as = "SliceHex")]
+        #[schemars(schema_with = "schema_as_hex_bytes")]
+        output_data: Vec<u8>,
+        /// Commitment-lock arguments committed by the revocation signature.
+        #[serde_as(as = "SliceHex")]
+        #[schemars(schema_with = "schema_as_hex_bytes")]
+        commitment_lock_script_args: Vec<u8>,
+    },
+    /// Unsigned fields of a public channel announcement, encoded as molecule bytes.
+    ChannelAnnouncement {
+        /// Canonical unsigned announcement bytes independently hashed by the signer.
+        #[serde_as(as = "SliceHex")]
+        #[schemars(schema_with = "schema_as_hex_bytes")]
+        unsigned_announcement: Vec<u8>,
+    },
+}
+
+/// MuSig2 plaintext and session context signed by a channel signer.
+#[serde_as]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct Musig2SigningContent {
+    /// Fresh V2 allocation identity. Required for external channel signing.
+    pub v2: Option<V2NonceBinding>,
+    /// Domain-separated nonce slot.
+    pub slot: NonceSlot,
+    /// Legacy counter selector; absent for owner-bound V2 signing.
+    pub commitment_counter: Option<CommitmentCounter>,
+    /// Ordered MuSig2 key aggregation context, encoded as `0x`-prefixed hex.
+    #[serde_as(as = "SliceHex")]
+    #[schemars(schema_with = "schema_as_hex_bytes")]
+    pub key_agg_ctx: Vec<u8>,
+    /// Aggregate of both participants' public nonces, encoded as `0x`-prefixed hex.
+    #[serde_as(as = "SliceHex")]
+    #[schemars(schema_with = "schema_as_hex_bytes")]
+    pub agg_nonce: Vec<u8>,
+    /// Plaintext object from which the signer computes the digest.
+    pub content: Musig2SignableContent,
+}
+
+/// Public identity of a fresh V2 nonce whose secret remains in the signer.
+#[serde_as]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct V2NonceBinding {
+    /// Channel this allocation signs for.
+    pub channel_id: Hash256,
+    /// Commitment owner, not necessarily the signing participant.
+    pub owner: Pubkey,
+    /// Fresh signer-owned public nonce (66 bytes).
+    #[serde_as(as = "SliceHex")]
+    #[schemars(schema_with = "schema_as_hex_bytes")]
+    pub public_nonce: Vec<u8>,
+}
+
+/// One counterparty's public keys which do not change over the life of a channel.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, Eq, PartialEq)]
+pub struct ChannelBasePublicKeys {
+    /// The public key used to sign commitment transactions, as it appears in the
+    /// on-chain 2-of-2 MuSig2 funding output.
+    pub funding_pubkey: Pubkey,
+    /// The base point used to derive per-commitment TLC public keys.
+    pub tlc_base_key: Pubkey,
+}
+
+/// Public channel-signer material required to send Fiber's `OpenChannel` message.
+#[serde_as]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ChannelOpenSignerMaterial {
+    /// Fresh SDK-owned public nonce pool; secret nonce seeds never leave the signer.
+    #[serde_as(as = "Vec<SliceHex>")]
+    #[schemars(with = "Vec<String>")]
+    pub v2_nonces: Vec<Vec<u8>>,
+    /// Static funding and TLC public keys for this channel.
+    pub base_public_keys: ChannelBasePublicKeys,
+    /// Per-commitment point for commitment number 1.
+    pub first_commitment_point: Pubkey,
+    /// Per-commitment point for commitment number 2.
+    pub second_commitment_point: Pubkey,
+    /// Commitment public nonce at the initial local commitment number, encoded as `0x`-prefixed hex.
+    #[serde_as(as = "SliceHex")]
+    #[schemars(schema_with = "schema_as_hex_bytes")]
+    pub commitment_nonce: Vec<u8>,
+    /// Additional fresh public nonce for the V2 pool, encoded as `0x`-prefixed hex.
+    #[serde_as(as = "SliceHex")]
+    #[schemars(schema_with = "schema_as_hex_bytes")]
+    pub next_commitment_nonce: Vec<u8>,
+    /// Additional fresh public nonce for the V2 pool, encoded as `0x`-prefixed hex.
+    #[serde_as(as = "SliceHex")]
+    #[schemars(schema_with = "schema_as_hex_bytes")]
+    pub revocation_nonce: Vec<u8>,
+    /// Channel-announcement public nonce; required for public channels and forbidden for private ones.
+    #[serde_as(as = "Option<SliceHex>")]
+    #[schemars(schema_with = "schema_as_hex_bytes_optional")]
+    pub channel_announcement_nonce: Option<Vec<u8>>,
+}
+
+/// Follow-up public signer material submitted together with a channel signature.
+#[serde_as]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct NextChannelSignerMaterial {
+    /// Fresh SDK-owned public nonces replenishing the V2 pool.
+    #[serde(default)]
+    #[serde_as(as = "Vec<SliceHex>")]
+    #[schemars(with = "Vec<String>")]
+    pub v2_nonces: Vec<Vec<u8>>,
+    /// Explicit per-commitment point indices and public keys.
+    #[serde(default)]
+    #[serde_as(as = "Vec<(U64Hex, _)>")]
+    #[schemars(with = "Vec<(String, Pubkey)>")]
+    pub commitment_points: Vec<(u64, Pubkey)>,
+    /// Next local per-commitment point the node will need.
+    pub next_commitment_point: Option<Pubkey>,
+    /// Next commitment public nonce, encoded as `0x`-prefixed hex.
+    #[serde_as(as = "Option<SliceHex>")]
+    #[schemars(schema_with = "schema_as_hex_bytes_optional")]
+    pub next_commitment_nonce: Option<Vec<u8>>,
+    /// Next revocation public nonce, encoded as `0x`-prefixed hex.
+    #[serde_as(as = "Option<SliceHex>")]
+    #[schemars(schema_with = "schema_as_hex_bytes_optional")]
+    pub next_revocation_nonce: Option<Vec<u8>>,
+}
+
+/// Parameters for submitting an external channel signature.
+#[serde_as]
+#[derive(Clone, Serialize, Deserialize, Debug, JsonSchema)]
+pub struct SubmitChannelSignatureParams {
+    /// The channel that produced the outstanding signature request.
+    pub channel_id: Hash256,
+    /// Identifier of the outstanding signature request.
+    pub request_id: Hash256,
+    /// MuSig2 partial signature over the persisted plaintext (32 bytes, `0x`-prefixed hex).
+    #[serde_as(as = "SliceHex")]
+    #[schemars(schema_with = "schema_as_hex_bytes")]
+    pub partial_signature: [u8; 32],
+    /// Optional next-round public commitment point and nonces.
+    pub next_material: Option<NextChannelSignerMaterial>,
+}
+
+/// Result of submitting an external channel signature.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, Eq, PartialEq)]
+#[serde(tag = "type")]
+pub enum SubmitChannelSignatureResult {
+    /// The signature was verified and the channel state machine resumed.
+    Applied,
+    /// The same signature was already applied for this request.
+    AlreadyApplied,
+}
+
+/// Signer-owned key used to authorize a commitment-output spend.
+#[serde_as]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, Eq, PartialEq)]
+#[serde(tag = "type")]
+pub enum OnchainKeyPurpose {
+    /// The channel TLC base key used for the final balance settlement path.
+    Settlement,
+    /// A TLC key derived from the channel TLC base key and commitment point.
+    Tlc {
+        /// Commitment point index used by Fiber's native TLC key derivation.
+        #[serde_as(as = "U64Hex")]
+        #[schemars(schema_with = "schema_as_uint_hex")]
+        commitment_number: u64,
+    },
+}
+
+/// Plaintext on-chain transaction signed by a channel signer.
+#[serde_as]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct OnchainSigningContent {
+    /// Selects either the TLC base key or one derived TLC key.
+    pub key_purpose: OnchainKeyPurpose,
+    /// Unsigned transaction from which the signer computes the CKB digest.
+    pub transaction: Transaction,
+}
+
+/// Parameters for querying a watched channel's external signing status.
+#[derive(Clone, Serialize, Deserialize, Debug, JsonSchema, PartialEq, Eq)]
+pub struct GetWatchtowerSigningStatusParams {
+    /// The watched channel whose signer state should be read.
+    pub channel_id: Hash256,
+}
+
+/// Result of querying a watched channel's external signing status.
+#[derive(Clone, Serialize, Deserialize, Debug, JsonSchema, PartialEq, Eq)]
+pub struct GetWatchtowerSigningStatusResult {
+    /// The watched channel whose signer state was read.
+    pub channel_id: Hash256,
+    /// Current signer status for this watched channel.
+    pub status: WatchtowerSigningStatus,
+}
+
+/// Read-only projection of a watchtower's external signing requests.
+#[serde_as]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "type")]
+#[allow(clippy::large_enum_variant)]
+pub enum WatchtowerSigningStatus {
+    /// No external signature is currently required and no retry backoff is active.
+    NoSignatureRequired,
+    /// Watchtower issued an unfunded template transaction; the client's external wallet must fund
+    /// transaction fees (and any CKB capacity shortfall), sign `inputs[0]`, and submit both
+    /// `signature` and `signed_transaction`.
+    ExternalFundingRequired {
+        /// Identifier of the outstanding signature request.
+        request_id: Hash256,
+        /// Unfunded template on-chain plaintext (`inputs[0]`, settlement outputs, `witness[0]`).
+        content: OnchainSigningContent,
+        /// Unix millisecond timestamp when this request's TTL expires.
+        #[serde_as(as = "U64Hex")]
+        #[schemars(schema_with = "schema_as_uint_hex")]
+        expires_at_ms: u64,
+        /// Optional absolute timestamp `since` required on the first absolute-timestamp input (`since >> 56 == 0x40`) for a timeout TLC unlock.
+        #[serde_as(as = "Option<U64Hex>")]
+        #[schemars(schema_with = "schema_as_uint_hex_optional")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_expiry_since: Option<u64>,
+    },
+    /// New signing requests are paused due to channel or tenant retry backoff.
+    Backoff {
+        /// Effective Unix millisecond timestamp when retry backoff ends.
+        #[serde_as(as = "U64Hex")]
+        #[schemars(schema_with = "schema_as_uint_hex")]
+        retry_after_ms: u64,
+        /// Number of consecutive expired or failed-broadcast requests on this channel.
+        #[serde_as(as = "U32Hex")]
+        #[schemars(schema_with = "schema_as_uint_hex")]
+        consecutive_expired_requests: u32,
+    },
+}
+
+/// Parameters for submitting an external watchtower signature.
+#[serde_as]
+#[derive(Clone, Serialize, Deserialize, Debug, JsonSchema)]
+pub struct SubmitWatchtowerSignatureParams {
+    /// The watched channel that produced the outstanding signature request.
+    pub channel_id: Hash256,
+    /// Identifier of the outstanding signature request.
+    pub request_id: Hash256,
+    /// Recoverable ECDSA signature (64 bytes + recovery id), `0x`-prefixed hex.
+    #[serde_as(as = "SliceHex")]
+    #[schemars(schema_with = "schema_as_hex_bytes")]
+    pub signature: Vec<u8>,
+    /// Client-funded transaction carrying client `cell_deps`, optional `inputs[1..]`,
+    /// payout/change outputs, and `witness[1..]`.
+    ///
+    /// Callers performing idempotent retries after a lost response must persist and replay the
+    /// exact `signed_transaction` (including client funding `witness[1..]`) together with the
+    /// same `signature`; re-signing funding inputs with fresh nonces changes
+    /// `signed_transaction_hash` and is rejected as a mismatch.
+    pub signed_transaction: Transaction,
+}
+
+/// Result of submitting an external watchtower signature.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, Eq, PartialEq)]
+#[serde(tag = "type")]
+pub enum SubmitWatchtowerSignatureResult {
+    /// The signature was verified and the watchtower resumed.
+    Applied,
+    /// The same `signature` and `signed_transaction` were already applied for this request.
+    ///
+    /// To receive `AlreadyApplied` on an idempotent retry after a lost response, callers must
+    /// persist and replay the exact previously submitted `signed_transaction` (including client
+    /// funding `witness[1..]`) along with the same `signature`; re-signing funding inputs with
+    /// fresh nonces changes `signed_transaction_hash` and is rejected as a mismatch.
+    AlreadyApplied,
+}
+
+#[cfg(test)]
+mod tests;

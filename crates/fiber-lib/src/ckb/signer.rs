@@ -6,14 +6,15 @@
 
 use ckb_sdk::{
     constants::SIGHASH_TYPE_HASH,
-    traits::SecpCkbRawKeySigner,
+    traits::{SecpCkbRawKeySigner, TransactionDependencyProvider},
     tx_builder::unlock_tx_async,
-    unlock::{ScriptUnlocker, SecpSighashUnlocker},
+    unlock::{ScriptUnlocker, SecpSighashUnlocker, UnlockError},
     util::blake160,
     ScriptId,
 };
+use ckb_types::packed;
 use secp256k1::{Message, PublicKey, SecretKey, SECP256K1};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{config::new_default_transaction_dependency_provider, FundingError, FundingTx};
 
@@ -78,11 +79,47 @@ impl LocalSigner {
     ///
     /// This method encapsulates the signing logic to avoid exposing the secret key
     /// directly to callers. It uses CKB SDK's `unlock_tx_async` internally.
+    /// When `allowed_local_inputs` is provided, every input unlocked by
+    /// `local_lock_script` must belong to that locally-funded set so that peer
+    /// inputs sharing our lock script cannot be unlocked via the same script group.
     pub async fn sign_funding_tx(
         &self,
-        mut tx: FundingTx,
+        tx: FundingTx,
         rpc_url: String,
+        local_lock_script: &packed::Script,
+        allowed_local_inputs: Option<&HashSet<packed::OutPoint>>,
     ) -> Result<FundingTx, FundingError> {
+        let tx_dep_provider = new_default_transaction_dependency_provider(&rpc_url, 10).await;
+        self.sign_funding_tx_with_provider(
+            tx,
+            &tx_dep_provider,
+            local_lock_script,
+            allowed_local_inputs,
+        )
+        .await
+    }
+
+    /// Sign a funding transaction against an explicit dependency provider.
+    pub async fn sign_funding_tx_with_provider<P: TransactionDependencyProvider>(
+        &self,
+        mut tx: FundingTx,
+        tx_dep_provider: &P,
+        local_lock_script: &packed::Script,
+        allowed_local_inputs: Option<&HashSet<packed::OutPoint>>,
+    ) -> Result<FundingTx, FundingError> {
+        let inner_tx = tx.take().ok_or(FundingError::AbsentTx)?;
+        if let Some(allowed) = allowed_local_inputs {
+            for (input_index, input) in inner_tx.inputs().into_iter().enumerate() {
+                let out_point = input.previous_output();
+                let cell_output = tx_dep_provider
+                    .get_cell_async(&out_point)
+                    .await
+                    .map_err(UnlockError::TxDep)?;
+                if &cell_output.lock() == local_lock_script && !allowed.contains(&out_point) {
+                    return Err(FundingError::PeerInputUsesOurFundingLock { input_index });
+                }
+            }
+        }
         let signer = SecpCkbRawKeySigner::new_with_secret_keys(vec![self.secret_key]);
         let sighash_unlocker = SecpSighashUnlocker::from(Box::new(signer) as Box<_>);
         let sighash_script_id = ScriptId::new_type(SIGHASH_TYPE_HASH.clone());
@@ -91,10 +128,8 @@ impl LocalSigner {
             sighash_script_id,
             Box::new(sighash_unlocker) as Box<dyn ScriptUnlocker>,
         );
-        let inner_tx = tx.take().ok_or(FundingError::AbsentTx)?;
-        let tx_dep_provider = new_default_transaction_dependency_provider(&rpc_url, 10).await;
 
-        let (signed_tx, _) = unlock_tx_async(inner_tx, &tx_dep_provider, &unlockers).await?;
+        let (signed_tx, _) = unlock_tx_async(inner_tx, tx_dep_provider, &unlockers).await?;
         tx.update_for_self(signed_tx);
         Ok(tx)
     }
@@ -127,63 +162,4 @@ impl std::fmt::Debug for LocalSigner {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_local_signer_creation() {
-        // Use a fixed test secret key
-        let secret_key_bytes = [1u8; 32];
-        let secret_key = SecretKey::from_slice(&secret_key_bytes).unwrap();
-
-        let signer = LocalSigner::new(secret_key);
-
-        // Verify pubkey is derived correctly
-        let expected_pubkey = secret_key.public_key(SECP256K1);
-        assert_eq!(signer.pubkey(), &expected_pubkey);
-
-        // Verify pubkey_hash is 20 bytes
-        assert_eq!(signer.pubkey_hash().len(), 20);
-    }
-
-    #[test]
-    fn test_sign_recoverable() {
-        let secret_key_bytes = [42u8; 32];
-        let secret_key = SecretKey::from_slice(&secret_key_bytes).unwrap();
-        let signer = LocalSigner::new(secret_key);
-
-        let message = [0xab; 32];
-        let signature = signer.sign_recoverable(&message);
-
-        // Signature should be 65 bytes
-        assert_eq!(signature.len(), 65);
-
-        // Verify the signature is deterministic
-        let signature2 = signer.sign_recoverable(&message);
-        assert_eq!(signature, signature2);
-    }
-
-    #[test]
-    fn test_signature_matches_direct_signing() {
-        // Verify that LocalSigner produces the same signature as direct secp256k1 signing
-        let secret_key_bytes = [99u8; 32];
-        let secret_key = SecretKey::from_slice(&secret_key_bytes).unwrap();
-        let signer = LocalSigner::new(secret_key);
-
-        let message = [0x12; 32];
-
-        // Sign using LocalSigner
-        let signer_sig = signer.sign_recoverable(&message);
-
-        // Sign directly using secp256k1
-        let msg = Message::from_digest(message);
-        let direct_sig = SECP256K1.sign_ecdsa_recoverable(&msg, &secret_key);
-        let (recov_id, data) = direct_sig.serialize_compact();
-        let mut direct_sig_bytes = [0u8; 65];
-        direct_sig_bytes[0..64].copy_from_slice(&data[0..64]);
-        direct_sig_bytes[64] = i32::from(recov_id) as u8;
-
-        // They should be identical
-        assert_eq!(signer_sig, direct_sig_bytes);
-    }
-}
+mod tests;
