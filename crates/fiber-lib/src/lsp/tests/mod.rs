@@ -861,13 +861,10 @@ impl Actor for HostedGateActor {
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        match message {
-            LspServiceMessage::AcceptTrampolineDelivery(request, reply) => {
-                assert_eq!(request.payment_hash, state.hosted_hash);
-                state.calls.fetch_add(1, Ordering::SeqCst);
-                let _ = reply.send(Ok(DeliveryDecision::Buffered));
-            }
-            _ => {}
+        if let LspServiceMessage::AcceptTrampolineDelivery(request, reply) = message {
+            assert_eq!(request.payment_hash, state.hosted_hash);
+            state.calls.fetch_add(1, Ordering::SeqCst);
+            let _ = reply.send(Ok(DeliveryDecision::Buffered));
         }
         Ok(())
     }
