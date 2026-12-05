@@ -25,13 +25,13 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll, RawWaker, RawWakerVTable, Waker};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use ckb_types::core::tx_pool::TxStatus;
 use ckb_types::packed::{Script, Transaction};
 use ckb_types::prelude::AsTransactionBuilder;
 use fnn::fiber::channel::{
     ChannelActorState, ChannelActorStateStore, ChannelCommand, ChannelCommandWithId,
-    DEFAULT_COMMITMENT_FEE_RATE, PEER_CHANNEL_RESPONSE_TIMEOUT, ShutdownCommand,
+    ShutdownCommand, DEFAULT_COMMITMENT_FEE_RATE, PEER_CHANNEL_RESPONSE_TIMEOUT,
 };
 use fnn::fiber::channel_signer::SubmitChannelSignatureCommand;
 use fnn::fiber::config::{DEFAULT_FUNDING_TIMEOUT_SECONDS, MILLI_SECONDS_PER_EPOCH};
@@ -59,7 +59,7 @@ use crate::sqlite_vfs::{BatchTarget, DiskFault};
 
 use super::faults::{Fault, ProtocolPoint};
 use super::funding::OpeningFault;
-use super::{Driver, FUNDING_AMOUNT, receive};
+use super::{receive, Driver, FUNDING_AMOUNT};
 
 const TENANT_FUNDING_AMOUNT: u128 = 50_000 * 100_000_000;
 
@@ -2463,7 +2463,7 @@ impl Driver {
     ) -> Result<()> {
         use fnn::fiber::types::HoldTlc;
         use fnn::fiber_types::{InboundTlcStatus, TLCId, TlcInfo, TlcStatus};
-        use rand::{Rng, SeedableRng, rngs::StdRng};
+        use rand::{rngs::StdRng, Rng, SeedableRng};
         use std::time::Duration;
 
         let mut rng = StdRng::seed_from_u64(seed ^ 0x5354_414c_4548_4f4c);
@@ -2571,9 +2571,8 @@ impl Driver {
             "PR #1798 #7: quarantined ChannelState::Stale channel erroneously published CkbInvoiceStatus::Received on startup recovery (status={inv_status:?})"
         );
 
-        // Restore the original channel state, heal the partition, and wait for ALL live channels
-        // on `node` (and their peer counterparts) to finish reestablishing so LivenessOracle sees
-        // a clean post-probe mesh.
+        // Restore the original channel state and wait for the public mesh to reestablish.
+        // Cold hosted tenant channels can remain offline until tenant activation.
         reopened_store.insert_channel_actor_state(orig_ch);
         reopened_store.remove_payment_hold_tlc(&payment_hash, &stale_ch_id, synth_tlc_id);
         drop(reopened_store);
@@ -2581,7 +2580,6 @@ impl Driver {
         self.step()?;
         peer_partition.heal(&mut self.runtime);
         self.runtime.restart(node);
-        let node_count = self.runtime.nodes.borrow().len();
         self.until(
             "node recovers and reestablishes all channels after restoring original channel state",
             |s| {
@@ -2589,29 +2587,28 @@ impl Driver {
                     return Ok(None);
                 }
                 let node_store = s.runtime.store(node)?;
-                let all_reestablished =
-                    node_store
-                        .get_channel_states(None)
-                        .into_iter()
-                        .all(|(_, ch_id, _)| {
-                            let Some(st) = s.runtime.channel(node, &ch_id) else {
-                                return true;
-                            };
-                            if st.is_closed() {
-                                return true;
-                            }
-                            if st.reestablishing {
-                                return false;
-                            }
-                            // Also ensure the remote peer side (if open) finished reestablishing.
-                            (0..node_count).all(|peer| {
-                                peer == node
-                                    || s.runtime
-                                        .channel(peer, &ch_id)
-                                        .is_none_or(|pst| pst.is_closed() || !pst.reestablishing)
-                            })
-                        });
-                Ok(all_reestablished.then_some(()))
+                let mut restored_reestablished = false;
+                for (remote, ch_id, _) in node_store.get_channel_states(None) {
+                    let Some(peer) = s.runtime.peers.iter().position(|key| *key == remote) else {
+                        continue;
+                    };
+                    if ch_id == stale_ch_id {
+                        restored_reestablished = s.runtime.channel_online(node, peer, &ch_id)
+                            && [node, peer].into_iter().all(|endpoint| {
+                                s.runtime
+                                    .channel(endpoint, &ch_id)
+                                    .is_some_and(|state| !state.reestablishing)
+                            });
+                    }
+                    if [node, peer].into_iter().any(|endpoint| {
+                        s.runtime
+                            .channel(endpoint, &ch_id)
+                            .is_some_and(|state| !state.is_closed() && state.reestablishing)
+                    }) {
+                        return Ok(None);
+                    }
+                }
+                Ok(restored_reestablished.then_some(()))
             },
         )?;
         self.coverage.hit("stale_channel_hold_recovery_no_received");

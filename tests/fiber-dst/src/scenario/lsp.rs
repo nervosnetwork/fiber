@@ -5,6 +5,7 @@ use fiber_json_types::{
     ChannelSigningTransition, CkbInvoiceStatus as JsonInvoiceStatus, GetInvoiceResult,
     GetPaymentCommandResult, InvoiceResult, PaymentStatus as JsonPaymentStatus,
 };
+use fnn::fiber::channel::ChannelActorStateStore;
 use fnn::fiber::gossip::{GossipMessageStore, GossipMessageUpdates};
 use fnn::fiber::graph::NetworkGraphStateStore;
 use fnn::fiber::payment::{PaymentSessionExt, SendPaymentCommand};
@@ -32,7 +33,7 @@ use crate::lsp::{
 };
 use crate::sqlite_vfs::DiskFault;
 
-use super::funding::OpeningFault;
+use super::funding::{Edge, OpeningFault};
 use super::{domain_rng, receive, Driver, FUNDING_AMOUNT};
 
 const FIXTURE_LSP_NODE: usize = 1;
@@ -62,6 +63,7 @@ pub(super) struct RandomLspSummary {
     pub(super) responses_dropped: usize,
     pub(super) concurrent_payments: usize,
     pub(super) self_funded_watchtower: bool,
+    pub(super) replacement_public_edge: Option<Edge>,
 }
 
 /// Universal LSP invariant: whenever a hosted tenant's runtime is `Cold`, none of its channels
@@ -2165,6 +2167,7 @@ impl Driver {
         let drops_before: u64 = (0..2).map(|w| self.wallet_rpc(w).responses_dropped()).sum();
         let forced_oversized_wallet = domain_rng(seed, b"lspovers").random_range(0..2);
         let mut forced_oversized_pending = chaos;
+        let mut replacement_public_edge = None;
 
         for seq in 0..payments {
             if let Some((start, end, slow_wallet)) = slow_window {
@@ -2213,21 +2216,6 @@ impl Driver {
                     };
                     let tenant_id = &tenant_ids[wallet];
                     self.ensure_wallet_online(wallet)?;
-                    let oversized_rejections_before = if force_oversized {
-                        forced_oversized_pending = false;
-                        self.runtime.wallets.borrow()[wallet]
-                            .sdk_policy
-                            .borrow_mut()
-                            .lsp_tamper = Some(LspTamperKind::ExcessWitnessTlcCount);
-                        self.coverage.arm("lsp_oversized_snapshot_rejected");
-                        self.runtime.note(format_args!(
-                            "lsp-random #{seq} armed ExcessWitnessTlcCount for {}",
-                            WALLET_HOSTS[wallet]
-                        ));
-                        Some(self.runtime.wallets.borrow()[wallet].sdk_rejections_verified)
-                    } else {
-                        None
-                    };
                     let inv: InvoiceResult =
                         self.wallet_call(wallet, |reply| WalletCommand::CreateHoldInvoice {
                             amount,
@@ -2237,13 +2225,17 @@ impl Driver {
                         })?;
                     let mut candidates = public_peers.clone();
                     candidates.shuffle(&mut rng);
-                    let payer = self.pick_public_payer(&candidates, &inv.invoice_address)?;
-                    if force_oversized {
-                        ensure!(
-                            payer.is_some(),
-                            "forced oversized SDK snapshot probe has no reachable public payer"
-                        );
-                    }
+                    let payer = if force_oversized {
+                        let (payer, edge) = self.pick_oversized_probe_payer(
+                            lsp_node,
+                            &candidates,
+                            &inv.invoice_address,
+                        )?;
+                        replacement_public_edge = edge;
+                        Some(payer)
+                    } else {
+                        self.pick_public_payer(&candidates, &inv.invoice_address)?
+                    };
                     let Some(payer) = payer else {
                         self.run_tenant_to_tenant_payment(
                             seq,
@@ -2262,6 +2254,21 @@ impl Driver {
                         continue;
                     };
 
+                    let oversized_rejections_before = if force_oversized {
+                        forced_oversized_pending = false;
+                        self.runtime.wallets.borrow()[wallet]
+                            .sdk_policy
+                            .borrow_mut()
+                            .lsp_tamper = Some(LspTamperKind::ExcessWitnessTlcCount);
+                        self.coverage.arm("lsp_oversized_snapshot_rejected");
+                        self.runtime.note(format_args!(
+                            "lsp-random #{seq} armed ExcessWitnessTlcCount for {}",
+                            WALLET_HOSTS[wallet]
+                        ));
+                        Some(self.runtime.wallets.borrow()[wallet].sdk_rejections_verified)
+                    } else {
+                        None
+                    };
                     let fault_roll = if force_oversized {
                         // Compose ExcessWitnessTlcCount with signing-compatible RPC chaos
                         // (duplicate / drop-response / delay / clean) rather than disabling chaos.
@@ -3198,6 +3205,7 @@ impl Driver {
             "lsp-random reconciled payments={payments} succeeded={succeeded} concurrent={concurrent_payments} cancelled={cancelled_invoices} expired_long_offline={expired_long_offline} crashes={crashes_injected} lsp_crashes={lsp_crashes_injected} sdk_faults={sdk_faults_injected} token_refreshes={token_refreshes} closing_sigs={closing_sigs_applied} duplicates={duplicates_injected} responses_dropped={responses_dropped} bad_sig_rejected={bad_sig_delta} replay_rejected={replay_delta} withhold_handled={withhold_delta} musig2_nonce_audits={nonce_audits_delta}"
         ));
         Ok(RandomLspSummary {
+            replacement_public_edge,
             payments,
             succeeded,
             cancelled_invoices,
@@ -4295,8 +4303,65 @@ impl Driver {
     }
 
     fn pick_public_payer(&mut self, candidates: &[usize], invoice: &str) -> Result<Option<usize>> {
+        Ok(self
+            .pick_public_payer_with_diagnostics(candidates, invoice)?
+            .0)
+    }
+
+    fn pick_oversized_probe_payer(
+        &mut self,
+        lsp_node: usize,
+        candidates: &[usize],
+        invoice: &str,
+    ) -> Result<(usize, Option<Edge>)> {
+        let (payer, errors) = self.pick_public_payer_with_diagnostics(candidates, invoice)?;
+        if let Some(payer) = payer {
+            return Ok((payer, None));
+        }
+
+        // Only replenish the topology if the public wave closed every LSP public channel.
+        let has_open_public_channel = self
+            .runtime
+            .store(lsp_node)?
+            .get_all_channel_states()
+            .iter()
+            .any(|state| state.is_public() && !state.is_closed());
+        ensure!(
+            !has_open_public_channel,
+            "forced oversized SDK snapshot probe has no reachable public payer with open LSP public channels: {}",
+            errors.join("; ")
+        );
+        let peer = candidates.iter().copied().find(|&peer| {
+            self.runtime.node_available(peer) && self.runtime.link(peer, lsp_node)
+        }).with_context(|| format!(
+            "forced oversized SDK snapshot probe has no connected public peer to open a replacement channel: {}",
+            errors.join("; ")
+        ))?;
+        self.runtime.note(format_args!(
+            "opening replacement LSP public channel {}->{} for forced oversized SDK snapshot probe",
+            NAMES[peer], NAMES[lsp_node]
+        ));
+        let edge =
+            self.open_between(peer, lsp_node, FUNDING_AMOUNT, 0, true, OpeningFault::None)?;
+        self.runtime.sync_gossip()?;
+
+        let (payer, errors) = self.pick_public_payer_with_diagnostics(candidates, invoice)?;
+        let payer = payer.with_context(|| format!(
+            "forced oversized SDK snapshot probe has no reachable public payer after opening replacement LSP public channel: {}",
+            errors.join("; ")
+        ))?;
+        Ok((payer, Some(edge)))
+    }
+
+    fn pick_public_payer_with_diagnostics(
+        &mut self,
+        candidates: &[usize],
+        invoice: &str,
+    ) -> Result<(Option<usize>, Vec<String>)> {
+        let mut errors = Vec::new();
         for &payer in candidates {
             if !self.runtime.node_available(payer) {
+                errors.push(format!("{} unavailable", NAMES[payer]));
                 continue;
             }
             let mut reply = self.runtime.request(payer, |reply| {
@@ -4310,11 +4375,12 @@ impl Driver {
                 )
             })?;
             let result = self.until("dry-run public route to LSP", |_| receive(&mut reply))?;
-            if result.is_ok() {
-                return Ok(Some(payer));
+            match result {
+                Ok(_) => return Ok((Some(payer), errors)),
+                Err(error) => errors.push(format!("{}: {error}", NAMES[payer])),
             }
         }
-        Ok(None)
+        Ok((None, errors))
     }
 
     fn sync_lsp_trampoline_gossip(&mut self, public_nodes: usize) -> Result<()> {

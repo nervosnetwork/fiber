@@ -520,7 +520,8 @@ impl Driver {
                 &self.coverage,
             )?;
             let mut live_edges = Vec::new();
-            for edge in &edges {
+            // Public recovery routes can use the LSP replacement channel too.
+            for edge in edges.iter().chain(&summary.replacement_public_edge) {
                 if self
                     .runtime
                     .channel_online(edge.sender, edge.receiver, &edge.channel)
