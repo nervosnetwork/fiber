@@ -4599,12 +4599,38 @@ where
                 myself.stop(Some(format!("ChannelStopped: {:?}", reason)));
             }
             ChannelEvent::ClosingTransactionConfirmed(tx_hash, force, close_by_us) => {
+                if !force
+                    && matches!(state.state, ChannelState::Closed(_))
+                    && self.store.has_watch_channel(&state.get_id())
+                {
+                    self.network
+                        .send_message(FiberActorMessage::new_event(
+                            FiberActorEvent::ClosingTransactionPersisted(
+                                state.get_remote_pubkey(),
+                                state.get_id(),
+                                tx_hash.into(),
+                            ),
+                        ))
+                        .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                    return Ok(());
+                }
                 state
-                    .update_close_transaction_confirmed(tx_hash, force, close_by_us)
+                    .update_close_transaction_confirmed(tx_hash.clone(), force, close_by_us)
                     .await?;
                 let signing_update = self.signing_events.prepare(state);
                 self.store.insert_channel_actor_state(state.clone());
                 signing_update.publish();
+                if !force {
+                    self.network
+                        .send_message(FiberActorMessage::new_event(
+                            FiberActorEvent::ClosingTransactionPersisted(
+                                state.get_remote_pubkey(),
+                                state.get_id(),
+                                tx_hash.into(),
+                            ),
+                        ))
+                        .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                }
                 self.finalize_closed_retryable_tlc_operations(myself, state)
                     .await;
                 debug_event!(self.network, "ChannelClosed");
@@ -10904,7 +10930,7 @@ impl ChannelActorState {
             ChannelState::ChannelReady
             | ChannelState::ShuttingDown(..)
             | ChannelState::AwaitingChannelReady(_)
-                if force && !close_by_us => {}
+                if force => {}
             _ => {
                 return Err(ProcessingChannelError::InvalidState(format!(
                     "Expecting commitment transaction confirmed event in unexpected state {:?} force {force} close_by_us {close_by_us}",

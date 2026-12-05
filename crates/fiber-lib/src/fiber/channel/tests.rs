@@ -1914,3 +1914,137 @@ fn test_persisted_core_eq_ignores_waiting_forward_tlc_tasks_map_order() {
         "persisted_core_eq must detect actual map value changes"
     );
 }
+
+#[tokio::test]
+async fn test_local_force_close_confirmed_from_pre_force_close_states() {
+    let (network, net_task) = Actor::spawn(None, NoopFiberActor, ()).await.unwrap();
+    for initial_state in [
+        ChannelState::ChannelReady,
+        ChannelState::AwaitingChannelReady(AwaitingChannelReadyFlags::OUR_CHANNEL_READY),
+        ChannelState::ShuttingDown(ShuttingDownFlags::OUR_SHUTDOWN_SENT),
+    ] {
+        let mut state =
+            channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+        state.state = initial_state;
+        state.network = Some(network.clone().into());
+        let tx_hash = H256::from([0x7b; 32]);
+        state
+            .update_close_transaction_confirmed(tx_hash.clone(), true, true)
+            .await
+            .expect("confirmed local force close must be accepted after crash before persist");
+        assert_eq!(
+            state.state,
+            ChannelState::Closed(
+                CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT
+            )
+        );
+        assert_eq!(state.shutdown_transaction_hash, Some(tx_hash));
+    }
+    network.stop(None);
+    net_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_closing_transaction_persisted_emitted_only_after_store_persist() {
+    use std::sync::{Arc, Mutex};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let observed_persisted_state: Arc<Mutex<Vec<(Hash256, Option<ChannelState>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+
+    struct PersistedObserver {
+        store: crate::store::Store,
+        observed: Arc<Mutex<Vec<(Hash256, Option<ChannelState>)>>>,
+    }
+    #[async_trait::async_trait]
+    impl Actor for PersistedObserver {
+        type Msg = FiberActorMessage;
+        type State = ();
+        type Arguments = ();
+        async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
+            Ok(())
+        }
+        async fn handle(
+            &self,
+            _: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut (),
+        ) -> Result<(), ActorProcessingErr> {
+            match message {
+                FiberActorMessage::Event(FiberActorEvent::ClosingTransactionPersisted(
+                    _,
+                    channel_id,
+                    _,
+                )) => {
+                    let persisted = self
+                        .store
+                        .get_channel_actor_state(&channel_id)
+                        .map(|st| st.state);
+                    self.observed.lock().unwrap().push((channel_id, persisted));
+                }
+                FiberActorMessage::Command(FiberActorCommand::GetInflightPaymentCount(reply)) => {
+                    let _ = reply.send(Ok(0));
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    let (network, net_task) = Actor::spawn(
+        None,
+        PersistedObserver {
+            store: store.clone(),
+            observed: observed_persisted_state.clone(),
+        },
+        (),
+    )
+    .await
+    .unwrap();
+    let (myself, channel_task) = Actor::spawn(None, NoticeChannelMailbox, ()).await.unwrap();
+
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state.state = ChannelState::ShuttingDown(ShuttingDownFlags::OUR_SHUTDOWN_SENT);
+    state.network = Some(network.clone().into());
+    let channel_id = state.id;
+    store.insert_channel_actor_state_for_test(state.clone());
+
+    let actor = ChannelActor::new(
+        state.local_pubkey,
+        state.remote_pubkey,
+        network.clone(),
+        store.clone(),
+        None,
+    );
+    let tx_hash = H256::from([0x9c; 32]);
+    actor
+        .handle_event(
+            &myself,
+            &mut state,
+            ChannelEvent::ClosingTransactionConfirmed(tx_hash, false, true),
+        )
+        .await
+        .expect("ClosingTransactionConfirmed should succeed");
+    let _ = ractor::call_t!(
+        network,
+        |reply| FiberActorMessage::new_command(FiberActorCommand::GetInflightPaymentCount(reply)),
+        5000
+    )
+    .unwrap()
+    .unwrap();
+    myself.stop(None);
+    channel_task.await.unwrap();
+    network.stop(None);
+    net_task.await.unwrap();
+
+    let events = observed_persisted_state.lock().unwrap();
+    assert_eq!(
+        events.as_slice(),
+        &[(
+            channel_id,
+            Some(ChannelState::Closed(CloseFlags::COOPERATIVE))
+        )],
+        "ClosingTransactionPersisted must fire only after Closed(COOPERATIVE) is durably persisted"
+    );
+}

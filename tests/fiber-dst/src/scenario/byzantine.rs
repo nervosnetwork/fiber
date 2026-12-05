@@ -885,9 +885,24 @@ impl Driver {
             "cheating node watchtower unexpectedly spent or received funds: before={cheater_wt_before} after={cheater_wt_after}"
         );
 
-        // Run a final on-chain scan on both nodes and verify no surviving online channel on
-        // victim or cheater is left reestablishing.
+        // Run on-chain scans on both nodes so both victim and cheater observe both the
+        // commitment confirmation and its penalty-sweep settlement, and verify no surviving
+        // online channel on victim or cheater is left reestablishing.
         self.scan_onchain([cheater, victim])?;
+        self.until(
+            "victim and cheater observe revoked-commitment settlement",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([cheater, victim])?;
+                }
+                let settled = [cheater, victim].into_iter().all(|node| {
+                    s.runtime
+                        .channel(node, &ch)
+                        .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement())
+                });
+                Ok(settled.then_some(()))
+            },
+        )?;
         if bounced {
             self.until(
                 "surviving channels on victim and cheater finish reestablishing",

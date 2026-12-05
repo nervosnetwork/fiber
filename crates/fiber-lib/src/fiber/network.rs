@@ -110,8 +110,9 @@ use crate::fiber::onchain_tlc_reconcile::{
     collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
     confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs,
-    onchain_confirmed_received_fulfill_preimage, recover_shutdown_settlement_data_with_superseded,
-    verify_and_select_settlement_data, OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
+    onchain_confirmed_received_fulfill_preimage, parse_commitment_lock,
+    recover_shutdown_settlement_data_with_superseded, verify_and_select_settlement_data,
+    OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
 };
 use crate::fiber::payment::{
     PaymentActor, PaymentActorArguments, PaymentActorMessage, PaymentSessionExt, PaymentStartError,
@@ -1576,6 +1577,10 @@ pub enum FiberActorEvent {
     /// A closing transaction has been confirmed (pubkey, channel_id, tx_hash, force, close_by_us).
     ClosingTransactionConfirmed(Pubkey, Hash256, Byte32, bool, bool),
 
+    /// A non-force closing transaction's `ChannelState::Closed` has been durably persisted by
+    /// `ChannelActor` and is ready to publish `NetworkServiceEvent::ChannelClosed`.
+    ClosingTransactionPersisted(Pubkey, Hash256, Byte32),
+
     /// A closing transaction has failed (either because of invalid transaction or timeout)
     ClosingTransactionFailed(Pubkey, Hash256, Byte32),
 
@@ -2332,7 +2337,8 @@ where
             | FiberActorEvent::FundingTransactionConfirmed(..)
             | FiberActorEvent::FundingTransactionFailed { .. }
             | FiberActorEvent::ClosingTransactionPending(..)
-            | FiberActorEvent::ClosingTransactionConfirmed(..)) => {
+            | FiberActorEvent::ClosingTransactionConfirmed(..)
+            | FiberActorEvent::ClosingTransactionPersisted(..)) => {
                 Box::pin(Self::handle_funding_and_closing_event(state, event))
             }
             event @ FiberActorEvent::TlcRemoveReceived(..) => {
@@ -2804,6 +2810,9 @@ where
                     close_by_us,
                 ))
                 .await;
+            }
+            FiberActorEvent::ClosingTransactionPersisted(pubkey, channel_id, tx_hash) => {
+                state.publish_channel_closed_once(&pubkey, &channel_id, tx_hash);
             }
             _ => unreachable!("unexpected funding or closing event"),
         }
@@ -5841,13 +5850,40 @@ where
         if !has_valid_snapshot {
             if let Some(channel_data) = store.get_local_watch_channel(&channel_id) {
                 let superseded = store.get_local_superseded_remote_settlements(&channel_id);
-                if let Some((for_remote, commitment_number, settlement_data)) =
-                    recover_shutdown_settlement_data_with_superseded(
-                        &channel_data,
-                        &superseded,
+                let recovered = recover_shutdown_settlement_data_with_superseded(
+                    &channel_data,
+                    &superseded,
+                    &lock,
+                )
+                .or_else(|| {
+                    // A revoked local commitment has no retained historical snapshot and can only
+                    // be penalty-swept by the remote peer; mirror the revoked-remote fallback so
+                    // settlement completion can clear `WAITING_ONCHAIN_SETTLEMENT`.
+                    let parsed = parse_commitment_lock(
                         &lock,
-                    )
-                {
+                        &channel_data.local_funding_pubkey,
+                        &channel_data.remote_funding_pubkey,
+                    )?;
+                    let latest_accepted_revoked_predecessor = state
+                        .session
+                        .incoming
+                        .as_ref()
+                        .filter(|incoming| incoming.response.is_some())
+                        .map(|incoming| incoming.funding.number);
+                    (!parsed.for_remote
+                        && latest_accepted_revoked_predecessor
+                            .is_some_and(|latest| parsed.commitment_number < latest))
+                    .then_some((
+                        false,
+                        parsed.commitment_number,
+                        SettlementData {
+                            local_amount: 0,
+                            remote_amount: 0,
+                            tlcs: vec![],
+                        },
+                    ))
+                });
+                if let Some((for_remote, commitment_number, settlement_data)) = recovered {
                     let record = ShutdownSettlementRecord {
                         shutdown_tx_hash: tx_hash.clone(),
                         for_remote,
@@ -5991,21 +6027,33 @@ where
                     .expect(ASSUME_NETWORK_ACTOR_ALIVE);
                 return;
             }
-            // we only check remote sent force close transaction here
+            // Check whether the funding cell was spent by either the remote or local commitment tx
+            // (e.g. a local force-close broadcast right before crashing prior to persisting
+            // `ShuttingDown`).
             if tx.outputs().len() == 1 {
                 if let Some(output) = tx.outputs().get(0) {
-                    // Check if channel is force closed by counter party
                     let expected_commitment_lock = crate::ckb::contracts::get_script_by_contract(
                         crate::ckb::contracts::Contract::CommitmentLock,
                         &[],
                     );
                     let output_lock = output.lock();
-                    let lock_args =
+                    let remote_lock_args =
                         &blake2b_256(state.get_commitment_lock_script_xonly(true))[0..20];
-                    if output_lock.code_hash() == expected_commitment_lock.code_hash()
+                    let local_lock_args =
+                        &blake2b_256(state.get_commitment_lock_script_xonly(false))[0..20];
+                    let close_by_us = if output_lock.code_hash()
+                        == expected_commitment_lock.code_hash()
                         && output_lock.hash_type() == expected_commitment_lock.hash_type()
-                        && output_lock.args().raw_data().get(0..20) == Some(lock_args)
                     {
+                        match output_lock.args().raw_data().get(0..20) {
+                            Some(args) if args == remote_lock_args => Some(false),
+                            Some(args) if args == local_lock_args => Some(true),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(close_by_us) = close_by_us {
                         let channel_id = state.get_id();
                         let pubkey = state.get_remote_pubkey();
                         let tx_hash = tx.hash();
@@ -6024,11 +6072,17 @@ where
                                     .store_shutdown_settlement_record(&channel_id, &record);
                             }
                         }
-                        tracing::debug!("channel {channel_id:?} is shutdown by remote");
+                        tracing::debug!(
+                            "channel {channel_id:?} is force-shutdown on chain (close_by_us={close_by_us})"
+                        );
                         myself
                             .send_message(FiberActorMessage::Event(
                                 FiberActorEvent::ClosingTransactionConfirmed(
-                                    pubkey, channel_id, tx_hash, true, false,
+                                    pubkey,
+                                    channel_id,
+                                    tx_hash,
+                                    true,
+                                    close_by_us,
                                 ),
                             ))
                             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
@@ -10513,6 +10567,37 @@ where
         }
     }
 
+    fn publish_channel_closed_once(
+        &mut self,
+        pubkey: &Pubkey,
+        channel_id: &Hash256,
+        tx_hash: Byte32,
+    ) {
+        // Bound deduplication set by retiring entries whose channels are durably closed
+        // and no longer have an active actor (#15).
+        if self.published_channel_closed.len() >= 256 {
+            let store = &self.store;
+            let channels = &self.channels;
+            self.published_channel_closed.retain(|(cid, _)| {
+                channels.contains_key(cid)
+                    || store
+                        .get_channel_actor_state(cid)
+                        .is_some_and(|st| !matches!(st.state, ChannelState::Closed(_)))
+            });
+        }
+        if self
+            .published_channel_closed
+            .insert((*channel_id, tx_hash.clone()))
+        {
+            // Notify outside observers at most once per (channel_id, tx_hash).
+            self.network
+                .send_message(FiberActorMessage::new_notification(
+                    NetworkServiceEvent::ChannelClosed(*pubkey, *channel_id, tx_hash),
+                ))
+                .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+        }
+    }
+
     async fn on_closing_transaction_confirmed(
         &mut self,
         pubkey: &Pubkey,
@@ -10521,23 +10606,23 @@ where
         force: bool,
         close_by_us: bool,
     ) {
-        let already_durably_closed = !force
-            && !self.store.has_watch_channel(channel_id)
-            && self
-                .store
-                .get_channel_actor_state(channel_id)
-                .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)));
-        match self.channels.get(channel_id) {
-            Some(channel_actor) => {
-                let _ = channel_actor.send_message(ChannelActorMessage::Event(
+        let delegated_to_live_actor = self.channels.get(channel_id).is_some_and(|channel_actor| {
+            channel_actor
+                .send_message(ChannelActorMessage::Event(
                     ChannelEvent::ClosingTransactionConfirmed(tx_hash.unpack(), force, close_by_us),
-                ));
-            }
-            None => {
-                debug!("Channel {channel_id} actor is exit, try to update channel state");
-                // channel is already exit, we should not try to reestablish channel since we
-                // received a close transaction, so we just update channel actor state
-                if let Some(mut state) = self.store.get_channel_actor_state(channel_id) {
+                ))
+                .is_ok()
+        });
+        if !delegated_to_live_actor {
+            debug!("Channel {channel_id} actor is exit, try to update channel state");
+            // channel is already exit, we should not try to reestablish channel since we
+            // received a close transaction, so we just update channel actor state
+            let mut should_publish_closed = false;
+            if let Some(mut state) = self.store.get_channel_actor_state(channel_id) {
+                let was_closed = matches!(state.state, ChannelState::Closed(_));
+                if !force && was_closed && self.store.has_watch_channel(channel_id) {
+                    should_publish_closed = true;
+                } else {
                     // setup required field:
                     state.network = Some(self.network.clone());
                     state.private_key = Some(self.private_key.clone());
@@ -10551,6 +10636,7 @@ where
                             let signing_update = self.signing_events.prepare(&state);
                             self.store.insert_channel_actor_state(state);
                             signing_update.publish();
+                            should_publish_closed = !force;
                             if should_restore_onchain_settlement_actor {
                                 if let Err(err) =
                                     self.restore_offline_channel(*pubkey, *channel_id).await
@@ -10568,35 +10654,12 @@ where
                     }
                 }
             }
+            if should_publish_closed {
+                self.publish_channel_closed_once(pubkey, channel_id, tx_hash);
+            }
         }
 
         self.peer_channel_index.remove_channel(pubkey, channel_id);
-        if !force {
-            // Bound deduplication set by retiring entries whose channels are durably closed
-            // and no longer have an active actor (#15).
-            if self.published_channel_closed.len() >= 256 {
-                let store = &self.store;
-                let channels = &self.channels;
-                self.published_channel_closed.retain(|(cid, _)| {
-                    channels.contains_key(cid)
-                        || store
-                            .get_channel_actor_state(cid)
-                            .is_some_and(|st| !matches!(st.state, ChannelState::Closed(_)))
-                });
-            }
-            if !already_durably_closed
-                && self
-                    .published_channel_closed
-                    .insert((*channel_id, tx_hash.clone()))
-            {
-                // Notify outside observers at most once per (channel_id, tx_hash).
-                self.network
-                    .send_message(FiberActorMessage::new_notification(
-                        NetworkServiceEvent::ChannelClosed(*pubkey, *channel_id, tx_hash.clone()),
-                    ))
-                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
-            }
-        }
     }
 
     fn reply_tenant_opening(
