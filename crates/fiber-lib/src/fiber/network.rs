@@ -5889,7 +5889,10 @@ where
                 None,
             ));
         }
-        if state.trampoline_forward_needs_upstream(payment_hash)
+        // Only a payment JIT is tracking is tied to its incoming TLC. An ordinary
+        // trampoline forward, including one that already succeeded one MPP part,
+        // must still be able to send.
+        if state.jit_payment_depends_on_upstream(payment_hash)
             && !state.jit_upstream_still_held(payment_hash)
         {
             error!(
@@ -12096,18 +12099,6 @@ where
         self.jit.tracks_payment(payment_hash)
             || self.jit.is_direct_retry(payment_hash)
             || self.jit.is_waiting_for_existing_channel(payment_hash)
-    }
-
-    fn trampoline_forward_needs_upstream(&self, payment_hash: Hash256) -> bool {
-        self.store
-            .get_payment_session(payment_hash)
-            .is_some_and(|session| {
-                session
-                    .request
-                    .trampoline_context
-                    .as_ref()
-                    .is_some_and(|context| !context.previous_tlcs.is_empty())
-            })
     }
 
     fn jit_downstream_is_routable(&self, peer: &Pubkey, payment_hash: Hash256) -> bool {
