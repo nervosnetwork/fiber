@@ -1115,17 +1115,22 @@ impl<'a> Ledger<'a> {
                 "durable payee settlements delivered {delivered_intent}, expected {}",
                 payment.order.amount
             );
+            let max_parts = if payment.order.kind == Kind::Mpp {
+                2 + usize::from(payment.hash.as_ref()[0] % 3)
+            } else {
+                1
+            };
             ensure!(
                 match payment.order.kind {
-                    Kind::Mpp if must_succeed => ids.len() == 2,
-                    Kind::Mpp => (1..=2).contains(&ids.len()),
+                    Kind::Mpp if must_succeed => (2..=max_parts).contains(&ids.len()),
+                    Kind::Mpp => (1..=max_parts).contains(&ids.len()),
                     _ => ids.len() == 1,
                 },
-                "unexpected number of successful shards: {}",
+                "unexpected number of successful shards: {} (max_parts={max_parts})",
                 ids.len()
             );
             if must_succeed && payment.order.kind == Kind::Mpp {
-                ensure!(paths.len() == 2, "healthy MPP did not use both paths");
+                ensure!(paths.len() >= 2, "healthy MPP did not use multiple paths");
             }
         } else {
             ensure!(

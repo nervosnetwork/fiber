@@ -223,6 +223,10 @@ impl Tower {
         self.shared_server = Some(server);
     }
 
+    pub fn server_index(&self) -> usize {
+        self.shared_server.unwrap_or(self.owner)
+    }
+
     pub fn name(&self) -> &'static str {
         match self.mode {
             TowerMode::BuiltIn => NAMES[self.owner],

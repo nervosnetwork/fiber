@@ -17,7 +17,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 
-use fiber_store::simulation::{BatchCommitHook, VfsBinding, register_vfs_resolver};
+use fiber_store::simulation::{register_vfs_resolver, BatchCommitHook, VfsBinding};
 use rusqlite::ffi::{
     self, sqlite3_file, sqlite3_filename, sqlite3_int64, sqlite3_io_methods, sqlite3_vfs,
 };
@@ -922,7 +922,54 @@ unsafe extern "C" fn open(
     }
 }
 
+thread_local! {
+    /// Count of active `Harness` instances on this thread. When non-zero and not inside
+    /// `allow_faults_for_step`, VFS faults are suppressed so driver/oracle store reads never
+    /// trip an armed node fault (e.g. `DiskFault::ReadIo`).
+    static DRIVER_FAULT_SUPPRESS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static IN_SIMULATION_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) struct DriverFaultGuard;
+
+impl DriverFaultGuard {
+    pub(crate) fn new() -> Self {
+        DRIVER_FAULT_SUPPRESS_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+
+impl Drop for DriverFaultGuard {
+    fn drop(&mut self) {
+        DRIVER_FAULT_SUPPRESS_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn allow_faults_for_step<R>(f: impl FnOnce() -> R) -> R {
+    struct StepGuard(bool);
+    impl Drop for StepGuard {
+        fn drop(&mut self) {
+            IN_SIMULATION_STEP.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = IN_SIMULATION_STEP.with(|flag| {
+        let old = flag.get();
+        flag.set(true);
+        old
+    });
+    let _guard = StepGuard(prev);
+    f()
+}
+
+fn faults_suppressed_for_driver() -> bool {
+    DRIVER_FAULT_SUPPRESS_DEPTH.with(|depth| depth.get() > 0)
+        && !IN_SIMULATION_STEP.with(|flag| flag.get())
+}
+
 fn fault(disk: &Mutex<DiskState>, state: &mut DiskState, op: VfsOp) -> Option<(DiskFault, c_int)> {
+    if faults_suppressed_for_driver() {
+        return None;
+    }
     match op {
         VfsOp::Sync => {
             state.sync_ops = state.sync_ops.saturating_add(1);
@@ -1249,7 +1296,7 @@ mod tests {
     use fiber_store::{BatchWriter, StorageBackend, Store};
     use rusqlite::{Connection, OpenFlags};
 
-    use super::{BatchTarget, DiskFault, SimulatedDisk, VFS_NAME, ffi};
+    use super::{ffi, BatchTarget, DiskFault, SimulatedDisk, VFS_NAME};
 
     #[test]
     fn simulated_sqlite_fault_matches_both_operations_in_one_batch() {
@@ -1416,15 +1463,13 @@ mod tests {
         store.set_sync_writes(true);
         store.put(b"k/1", b"v1");
         disk.arm(DiskFault::TornWrite);
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut batch = store.batch();
-                batch.put(b"k/1", b"v2");
-                batch.put(b"k/2", b"v2");
-                batch.commit();
-            }))
-            .is_err()
-        );
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut batch = store.batch();
+            batch.put(b"k/1", b"v2");
+            batch.put(b"k/2", b"v2");
+            batch.commit();
+        }))
+        .is_err());
         assert_eq!(disk.hit(), Some(DiskFault::TornWrite));
         drop(store);
         disk.clear();
@@ -1442,12 +1487,10 @@ mod tests {
         );
         reopened.put(b"other/a", b"ok");
         assert_eq!(disk.hit(), None);
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                reopened.put(b"single/a", b"boom");
-            }))
-            .is_err()
-        );
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reopened.put(b"single/a", b"boom");
+        }))
+        .is_err());
         assert_eq!(disk.hit(), Some(DiskFault::WriteIo));
         drop(reopened);
         disk.clear();
@@ -1568,12 +1611,10 @@ mod tests {
         assert_eq!(disk.sync_count(), syncs_per_put);
         assert_eq!(disk.hit(), None);
 
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                store.put(b"nth_sync/2", b"must-fail");
-            }))
-            .is_err()
-        );
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.put(b"nth_sync/2", b"must-fail");
+        }))
+        .is_err());
         assert_eq!(disk.hit(), Some(DiskFault::SyncIo));
         assert_eq!(disk.fatal_hit(), Some(DiskFault::SyncIo));
 
@@ -1636,12 +1677,10 @@ mod tests {
         assert_eq!(disk.write_count(), writes_per_put);
         assert_eq!(disk.hit(), None);
 
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                store.put(b"nth_write/2", b"must-fail");
-            }))
-            .is_err()
-        );
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.put(b"nth_write/2", b"must-fail");
+        }))
+        .is_err());
         assert_eq!(disk.hit(), Some(DiskFault::WriteIo));
         assert_eq!(disk.write_count(), writes_per_put + 1);
 

@@ -50,6 +50,7 @@ pub(crate) struct Harness {
     pub(crate) chain_access: Vec<SimulatedChainAccess>,
     pub(crate) chain_hits: Vec<Vec<ChainFaultHit>>,
     pub(crate) disks: Vec<SimulatedDisk>,
+    _driver_fault_guard: crate::sqlite_vfs::DriverFaultGuard,
     pub(crate) watchtower_disks: Vec<SimulatedDisk>,
     pub(crate) watchtowers: Option<Vec<Tower>>,
     pub(crate) tower_hits: Vec<Vec<ChainFaultHit>>,
@@ -306,6 +307,7 @@ impl Harness {
             chain_access,
             chain_hits: vec![Vec::new(); count],
             disks,
+            _driver_fault_guard: crate::sqlite_vfs::DriverFaultGuard::new(),
             watchtower_disks,
             watchtowers,
             tower_hits: vec![Vec::new(); count],
@@ -333,8 +335,7 @@ impl Harness {
 
     pub(crate) fn step(&mut self) -> Result<()> {
         self.step_count += 1;
-        self.world
-            .step()
+        crate::sqlite_vfs::allow_faults_for_step(|| self.world.step())
             .map_err(|error| anyhow!(error.to_string()))?;
         for (node, (access, name)) in self.chain_access.iter().zip(NAMES).enumerate() {
             for hit in access.take_hits() {
@@ -666,8 +667,9 @@ impl Harness {
         let Some(name) = self.watchtowers.as_ref().and_then(|towers| {
             let tower = towers.get(node)?;
             if tower.mode == TowerMode::External {
-                tower.actor.take();
-                tower.store.take();
+                let server = towers.get(tower.server_index())?;
+                server.actor.take();
+                server.store.take();
                 Some(tower.name())
             } else {
                 None

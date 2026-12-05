@@ -129,7 +129,7 @@ impl Driver {
         self.until("closing cut node restarts", |s| {
             Ok(s.runtime.node_available(closer).then_some(()))
         })?;
-        self.until("closing cut transaction confirmed on both endpoints", |s| {
+        let tx = self.until("closing cut transaction confirmed on both endpoints", |s| {
             if s.runtime.elapsed().as_millis().is_multiple_of(50) {
                 for node in [closer, peer] {
                     s.runtime.request(node, |reply| {
@@ -148,7 +148,7 @@ impl Driver {
                             && state.shutdown_transaction_hash.clone().map(Hash256::from) == Some(tx)
                     })
                 });
-            Ok(closed.then_some(()))
+            Ok(closed.then_some(tx))
         })
         .with_context(|| {
             let spend = self.runtime.chain.confirmed_spend(&funding);
@@ -157,6 +157,12 @@ impl Driver {
             });
             format!("{point:?} channel={channel} confirmed_spend={spend:?} endpoint_states={states:?}")
         })?;
+        if force {
+            self.start_watchtowers([closer, peer])?;
+            self.drain_external_watchtowers()?;
+            self.advance_clock_past(self.clock_ms());
+            self.finish_onchain_close([closer, peer], channel, tx)?;
+        }
         Ok(())
     }
 
@@ -169,14 +175,12 @@ impl Driver {
     ) -> Result<()> {
         self.start_watchtowers([closer, peer])?;
         self.drain_external_watchtowers()?;
-        let tower = self.tower(closer)?;
+        let tower = self.server_tower(closer)?;
         let store = tower.store.borrow();
         ensure!(
-            store.as_ref().is_some_and(|store| self
-                .runtime
-                .chain
-                .watchtower_matches_commitment(store, &channel, commitment,))
-                && !self.runtime.chain.commitment_settled(commitment),
+            store.as_ref().is_some_and(|store| {
+                self.watchtower_matches_commitment_for_node(store, closer, &channel, commitment)
+            }) && !self.runtime.chain.commitment_settled(commitment),
             "watchtower cut requires a watched, unsettled commitment"
         );
         drop(store);

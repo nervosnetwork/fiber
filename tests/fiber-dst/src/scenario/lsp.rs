@@ -5308,11 +5308,12 @@ impl Driver {
 
     pub(super) fn start_lsp_watchtower(&mut self) -> Result<()> {
         let lsp_node = self.lsp_node()?;
-        if let Some(towers) = &self.runtime.watchtowers {
-            towers[lsp_node].enabled.send_replace(true);
-            let tower = towers[lsp_node].clone();
+        if self.runtime.watchtowers.is_some() {
+            self.tower(lsp_node)?.enabled.send_replace(true);
+            let server = self.server_tower(lsp_node)?.clone();
+            server.enabled.send_replace(true);
             self.until("LSP built-in watchtower started", |_| {
-                Ok(tower.actor.borrow().is_some().then_some(()))
+                Ok(server.actor.borrow().is_some().then_some(()))
             })?;
         }
         Ok(())
