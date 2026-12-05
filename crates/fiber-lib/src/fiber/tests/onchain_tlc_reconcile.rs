@@ -4528,8 +4528,17 @@ fn test_excluded_local_announced_requires_confirmed_close_and_real_snapshot() {
     store.delete_shutdown_settlement_record(&state.get_id());
     assert!(collect_onchain_excluded_tlcs(&state, &store).is_empty());
     store.store_shutdown_settlement_record(&state.get_id(), &record);
+    // Excluded Committed outgoing TLCs (e.g. received peer RevokeAndAckV2 before peer echoed
+    // CommitmentSignedV2 onto the confirmed commitment) are also collected until AppliedFlags::REMOVE.
     state.tlc_state.get_mut(&TLCId::Offered(0)).unwrap().status =
         TlcStatus::Outbound(OutboundTlcStatus::Committed);
+    assert_eq!(collect_onchain_excluded_tlcs(&state, &store).len(), 1);
+    state
+        .tlc_state
+        .get_mut(&TLCId::Offered(0))
+        .unwrap()
+        .applied_flags
+        .insert(AppliedFlags::REMOVE);
     assert!(collect_onchain_excluded_tlcs(&state, &store).is_empty());
 }
 
@@ -5853,4 +5862,86 @@ async fn test_excluded_received_fulfill_credited_in_confirmed_commitment_settles
     );
 
     node.stop().await;
+}
+
+/// Catches regressions where `collect_onchain_excluded_tlcs` only checks
+/// `OutboundTlcStatus::LocalAnnounced` and misses `OutboundTlcStatus::Committed`
+/// TLCs absent from a verified local force-close commitment (e.g. peer sent
+/// `RevokeAndAckV2` while `waiting_ack == true` without yet echoing `CommitmentSignedV2`).
+#[test]
+fn collect_onchain_excluded_tlcs_includes_committed_tlc_missing_from_local_commitment() {
+    let channel_id = gen_rand_sha256_hash();
+    let upstream_channel_id = gen_rand_sha256_hash();
+    let origin_hash = gen_rand_sha256_hash();
+    let forwarded_hash = gen_rand_sha256_hash();
+    let included_hash = gen_rand_sha256_hash();
+
+    let mut origin_tlc = tlc_info(
+        TLCId::Offered(11),
+        TlcStatus::Outbound(OutboundTlcStatus::Committed),
+        origin_hash,
+        HashAlgorithm::CkbHash,
+    );
+    origin_tlc.attempt_id = Some(1);
+
+    let mut forwarded_tlc = tlc_info(
+        TLCId::Offered(12),
+        TlcStatus::Outbound(OutboundTlcStatus::Committed),
+        forwarded_hash,
+        HashAlgorithm::CkbHash,
+    );
+    forwarded_tlc.forwarding_tlc = Some((upstream_channel_id, 9));
+
+    let included_tlc = tlc_info(
+        TLCId::Offered(7),
+        TlcStatus::Outbound(OutboundTlcStatus::Committed),
+        included_hash,
+        HashAlgorithm::CkbHash,
+    );
+
+    let mut included_snapshot = settlement_tlc_for(&included_tlc);
+    // Local commitment settlement data stores TLC IDs from the remote perspective.
+    included_snapshot.tlc_id = included_snapshot.tlc_id.flip();
+    let mut state = empty_channel_state(channel_id);
+    state.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    state.tlc_state.offered_tlcs.tlcs = vec![included_tlc, origin_tlc, forwarded_tlc];
+
+    let store = MockStore::new();
+    // Confirmed local commitment contains only Offered(7); Offered(11) and Offered(12) are absent.
+    let settlement_data = SettlementData {
+        local_amount: 100_000,
+        remote_amount: 100_000,
+        tlcs: vec![included_snapshot],
+    };
+    install_unit_snapshot(&mut state, &store, false, settlement_data);
+
+    let excluded = collect_onchain_excluded_tlcs(&state, &store);
+    assert_eq!(
+        excluded.len(),
+        2,
+        "both excluded Committed TLCs (OriginPayer and Forwarded) must be collected"
+    );
+    assert!(excluded.iter().any(|t| {
+        t.tlc_id == TLCId::Offered(11)
+            && t.payment_hash == origin_hash
+            && matches!(
+                t.role,
+                OnChainTimeoutTlcRole::OriginPayer {
+                    attempt_id: Some(1)
+                }
+            )
+    }));
+    assert!(excluded.iter().any(|t| {
+        t.tlc_id == TLCId::Offered(12)
+            && t.payment_hash == forwarded_hash
+            && matches!(
+                t.role,
+                OnChainTimeoutTlcRole::Forwarded {
+                    forwarding_channel_id,
+                    forwarding_tlc_id: 9,
+                } if forwarding_channel_id == upstream_channel_id
+            )
+    }));
 }
