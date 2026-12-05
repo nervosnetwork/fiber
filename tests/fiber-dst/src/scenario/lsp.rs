@@ -3113,6 +3113,13 @@ impl Driver {
             succeeded += shared_succeeded;
             cancelled_invoices += shared_cancelled;
 
+            let (point_succeeded, point_cancelled, point_lsp_crashes) =
+                self.run_random_lsp_protocol_points_probe(seed, state, &public_peers)?;
+            succeeded += point_succeeded;
+            cancelled_invoices += point_cancelled;
+            lsp_crashes_injected += point_lsp_crashes;
+            crashes_injected += point_lsp_crashes;
+
             self.run_random_lsp_lifecycle_probe(state, &public_peers, &mut rng)?;
             succeeded += 1;
         }
@@ -4055,6 +4062,763 @@ impl Driver {
             "lsp-random cooperative-close SendClosingSigned closed secondary channel {} while primary {} stayed online",
             state.secondary_channel_0, tenant_channels[0]
         ));
+        Ok(())
+    }
+
+    /// Seeded chaos probe exercising the 6 LSP/tenant persistence crash boundaries
+    /// (`LspDispatching`, `LspSettlingUpstream`, `LspInvoiceRegistered`,
+    /// `LspDispatchBeforeInFlight`, `InvoiceCancelledBeforeLspNotify`, and
+    /// `OpenTenantChannelSplitWrite`). Selects 1-2 points per seed from a domain-separated
+    /// RNG stream, crashes & restarts `lsp_node` on hit, re-ensures active tenants, and
+    /// verifies durable recovery with zero duplicate deliveries and exact settlement/cancellation.
+    fn run_random_lsp_protocol_points_probe(
+        &mut self,
+        seed: u64,
+        state: &RandomLspState,
+        public_peers: &[usize],
+    ) -> Result<(usize, usize, usize)> {
+        use super::faults::{Fault, ProtocolPoint};
+        use fnn::fiber::channel::ChannelOpenRecordStore;
+
+        const LSP_POINTS: [ProtocolPoint; 6] = [
+            ProtocolPoint::LspDispatching,
+            ProtocolPoint::LspSettlingUpstream,
+            ProtocolPoint::LspInvoiceRegistered,
+            ProtocolPoint::LspDispatchBeforeInFlight,
+            ProtocolPoint::InvoiceCancelledBeforeLspNotify,
+            ProtocolPoint::OpenTenantChannelSplitWrite,
+        ];
+
+        let lsp_node = state.lsp_node;
+        let tenant_ids = &state.tenant_ids;
+        let tenant_channels = &state.tenant_channels;
+
+        let mut point_rng = StdRng::seed_from_u64(seed ^ 0x6c73_7070_6f69_6e74);
+        let mut order = LSP_POINTS;
+        order.shuffle(&mut point_rng);
+        let pick_count = point_rng.random_range(1..=2);
+
+        let mut succeeded = 0usize;
+        let mut cancelled = 0usize;
+        let mut lsp_crashes = 0usize;
+
+        for &point in &order[..pick_count] {
+            let wallet = point_rng.random_range(0..2);
+            let tenant_id = &tenant_ids[wallet];
+            self.ensure_wallet_online(wallet)?;
+            self.wait_tenant_idle(tenant_id)?;
+            self.wait_tenant_channel_online(tenant_id, tenant_channels[wallet])?;
+
+            let amount = (point_rng.random_range(100..=350) as u128) * 10_000_000;
+            let mut pre_bytes = [0u8; 32];
+            point_rng.fill(&mut pre_bytes);
+            let preimage = Hash256::from(pre_bytes);
+            let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+
+            match point {
+                ProtocolPoint::LspInvoiceRegistered => {
+                    self.coverage.arm("pause:LspInvoiceRegistered");
+                    let inv_pause = Fault::ProtocolPause {
+                        node: lsp_node,
+                        channel: payment_hash,
+                        point: ProtocolPoint::LspInvoiceRegistered,
+                        preceding_hits: 0,
+                    }
+                    .inject(&mut self.runtime)?;
+                    let (inv_tx, mut inv_rx) = oneshot::channel();
+                    self.runtime.wallets.borrow()[wallet]
+                        .commands
+                        .as_ref()
+                        .with_context(|| format!("{} offline", WALLET_HOSTS[wallet]))?
+                        .send(WalletCommand::CreateHoldInvoice {
+                            amount,
+                            payment_hash,
+                            preimage,
+                            reply: inv_tx,
+                        })
+                        .map_err(|_| anyhow!("{} closed", WALLET_HOSTS[wallet]))?;
+                    let hit = self.until(
+                        "random LSP hits LspInvoiceRegistered dual-write boundary",
+                        |s| {
+                            if inv_pause.hit(&s.runtime) {
+                                return Ok(Some(true));
+                            }
+                            match inv_rx.try_recv() {
+                                Ok(_) | Err(oneshot::error::TryRecvError::Closed) => {
+                                    Ok(Some(false))
+                                }
+                                Err(oneshot::error::TryRecvError::Empty) => Ok(None),
+                            }
+                        },
+                    )?;
+                    if !hit {
+                        inv_pause.heal(&mut self.runtime);
+                        continue;
+                    }
+                    self.coverage.record_fired("pause:LspInvoiceRegistered", 1);
+                    self.coverage.hit("lsp_random_protocol_point");
+                    self.runtime.crash(lsp_node);
+                    inv_pause.heal(&mut self.runtime);
+                    lsp_crashes += 1;
+                    self.restart_lsp_after_protocol_point_crash(
+                        lsp_node,
+                        tenant_ids,
+                        tenant_channels,
+                    )?;
+                    self.until(
+                        "interrupted CreateHoldInvoice reports LSP crash failure",
+                        |_| match inv_rx.try_recv() {
+                            Ok(Ok(_)) => anyhow::bail!(
+                                "interrupted CreateHoldInvoice unexpectedly succeeded across LspInvoiceRegistered crash"
+                            ),
+                            Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => Ok(Some(())),
+                            Err(oneshot::error::TryRecvError::Empty) => Ok(None),
+                        },
+                    )?;
+                    ensure!(
+                        self.wallet_invoice_status_from_store(tenant_id, payment_hash)?
+                            .is_none(),
+                        "torn LspInvoiceRegistered crash should leave tenant store without {payment_hash} before retry"
+                    );
+                    let retried: InvoiceResult =
+                        self.wallet_call(wallet, |reply| WalletCommand::CreateHoldInvoice {
+                            amount,
+                            payment_hash,
+                            preimage,
+                            reply,
+                        })?;
+                    ensure!(
+                        self.wallet_invoice_status_from_store(tenant_id, payment_hash)?
+                            == Some(CkbInvoiceStatus::Open),
+                        "retried CreateHoldInvoice did not recover torn LspInvoiceRegistered state for {payment_hash}"
+                    );
+                    let mut candidates = public_peers.to_vec();
+                    candidates.shuffle(&mut point_rng);
+                    if let Some(payer) =
+                        self.pick_public_payer(&candidates, &retried.invoice_address)?
+                    {
+                        let sent = self.pay(
+                            payer,
+                            SendPaymentCommand {
+                                invoice: Some(retried.invoice_address),
+                                ..Default::default()
+                            },
+                        )?;
+                        ensure!(sent == payment_hash);
+                        let received = self.until(
+                            "recovered LspInvoiceRegistered hold invoice received",
+                            |s| {
+                                if s.wallet_invoice_status_from_store(tenant_id, payment_hash)
+                                    .unwrap_or(None)
+                                    == Some(CkbInvoiceStatus::Received)
+                                {
+                                    return Ok(Some(true));
+                                }
+                                if s.runtime.payment_status(payer, payment_hash)
+                                    == Some(PaymentStatus::Failed)
+                                {
+                                    return Ok(Some(false));
+                                }
+                                Ok(None)
+                            },
+                        )?;
+                        if received {
+                            self.wallet_call(wallet, |reply| WalletCommand::SettleInvoice {
+                                payment_hash,
+                                preimage,
+                                reply,
+                            })?;
+                            self.until("recovered LspInvoiceRegistered payment succeeded", |s| {
+                                let payer_ok = s.runtime.payment_status(payer, payment_hash)
+                                    == Some(PaymentStatus::Success);
+                                let delivery_ok =
+                                    s.lsp_delivery_now(payment_hash).is_some_and(|d| {
+                                        matches!(d.status, LspPaymentDeliveryStatus::Succeeded)
+                                    });
+                                let inv_ok = s
+                                    .wallet_invoice_status_from_store(tenant_id, payment_hash)
+                                    .unwrap_or(None)
+                                    == Some(CkbInvoiceStatus::Paid);
+                                Ok((payer_ok && delivery_ok && inv_ok).then_some(()))
+                            })?;
+                            self.verify_single_lsp_delivery(lsp_node, tenant_id, payment_hash)?;
+                            succeeded += 1;
+                        }
+                    }
+                    self.runtime.note(format_args!(
+                        "lsp-random protocol-point LspInvoiceRegistered recovered {payment_hash} on {}",
+                        WALLET_HOSTS[wallet]
+                    ));
+                }
+
+                ProtocolPoint::LspDispatching | ProtocolPoint::LspDispatchBeforeInFlight => {
+                    let point_label = if matches!(point, ProtocolPoint::LspDispatching) {
+                        "pause:LspDispatching"
+                    } else {
+                        "pause:LspDispatchBeforeInFlight"
+                    };
+                    let inv: InvoiceResult =
+                        self.wallet_call(wallet, |reply| WalletCommand::CreateHoldInvoice {
+                            amount,
+                            payment_hash,
+                            preimage,
+                            reply,
+                        })?;
+                    let mut candidates = public_peers.to_vec();
+                    candidates.shuffle(&mut point_rng);
+                    let Some(payer) = self.pick_public_payer(&candidates, &inv.invoice_address)?
+                    else {
+                        continue;
+                    };
+                    self.coverage.arm(point_label);
+                    let pause = Fault::ProtocolPause {
+                        node: lsp_node,
+                        channel: payment_hash,
+                        point,
+                        preceding_hits: 0,
+                    }
+                    .inject(&mut self.runtime)?;
+                    let sent = self.pay(
+                        payer,
+                        SendPaymentCommand {
+                            invoice: Some(inv.invoice_address),
+                            ..Default::default()
+                        },
+                    )?;
+                    ensure!(sent == payment_hash);
+                    let hit = self.until("random LSP hits dispatch dual-write boundary", |s| {
+                        if pause.hit(&s.runtime) {
+                            return Ok(Some(true));
+                        }
+                        if s.runtime.payment_status(payer, payment_hash)
+                            == Some(PaymentStatus::Failed)
+                            || s.wallet_invoice_status_from_store(tenant_id, payment_hash)
+                                .unwrap_or(None)
+                                == Some(CkbInvoiceStatus::Received)
+                        {
+                            return Ok(Some(false));
+                        }
+                        Ok(None)
+                    })?;
+                    if !hit {
+                        pause.heal(&mut self.runtime);
+                        if self
+                            .wallet_invoice_status_from_store(tenant_id, payment_hash)
+                            .unwrap_or(None)
+                            == Some(CkbInvoiceStatus::Received)
+                        {
+                            self.wallet_call(wallet, |reply| WalletCommand::SettleInvoice {
+                                payment_hash,
+                                preimage,
+                                reply,
+                            })?;
+                            self.until("unhit dispatch payment settled cleanly", |s| {
+                                Ok((s.runtime.payment_status(payer, payment_hash)
+                                    == Some(PaymentStatus::Success))
+                                .then_some(()))
+                            })?;
+                            succeeded += 1;
+                        }
+                        continue;
+                    }
+                    self.coverage.record_fired(point_label, 1);
+                    self.coverage.hit("lsp_random_protocol_point");
+                    self.runtime.crash(lsp_node);
+                    pause.heal(&mut self.runtime);
+                    lsp_crashes += 1;
+                    self.restart_lsp_after_protocol_point_crash(
+                        lsp_node,
+                        tenant_ids,
+                        tenant_channels,
+                    )?;
+                    let received = self.until(
+                        "wallet receives hold invoice after LSP dispatch crash recovery",
+                        |s| {
+                            if s.wallet_invoice_status_from_store(tenant_id, payment_hash)
+                                .unwrap_or(None)
+                                == Some(CkbInvoiceStatus::Received)
+                            {
+                                return Ok(Some(true));
+                            }
+                            if s.runtime.payment_status(payer, payment_hash)
+                                == Some(PaymentStatus::Failed)
+                            {
+                                return Ok(Some(false));
+                            }
+                            Ok(None)
+                        },
+                    )?;
+                    if received {
+                        self.wallet_call(wallet, |reply| WalletCommand::SettleInvoice {
+                            payment_hash,
+                            preimage,
+                            reply,
+                        })?;
+                        self.until(
+                            "payment settles cleanly after LSP dispatch crash recovery",
+                            |s| {
+                                let payer_ok = s.runtime.payment_status(payer, payment_hash)
+                                    == Some(PaymentStatus::Success);
+                                let delivery_ok =
+                                    s.lsp_delivery_now(payment_hash).is_some_and(|d| {
+                                        matches!(d.status, LspPaymentDeliveryStatus::Succeeded)
+                                    });
+                                let inv_ok = s
+                                    .wallet_invoice_status_from_store(tenant_id, payment_hash)
+                                    .unwrap_or(None)
+                                    == Some(CkbInvoiceStatus::Paid);
+                                Ok((payer_ok && delivery_ok && inv_ok).then_some(()))
+                            },
+                        )?;
+                        self.verify_single_lsp_delivery(lsp_node, tenant_id, payment_hash)?;
+                        succeeded += 1;
+                    }
+                    self.runtime.note(format_args!(
+                        "lsp-random protocol-point {point:?} recovered {payment_hash} received={received} on {}",
+                        WALLET_HOSTS[wallet]
+                    ));
+                }
+
+                ProtocolPoint::LspSettlingUpstream => {
+                    let inv: InvoiceResult =
+                        self.wallet_call(wallet, |reply| WalletCommand::CreateHoldInvoice {
+                            amount,
+                            payment_hash,
+                            preimage,
+                            reply,
+                        })?;
+                    let mut candidates = public_peers.to_vec();
+                    candidates.shuffle(&mut point_rng);
+                    let Some(payer) = self.pick_public_payer(&candidates, &inv.invoice_address)?
+                    else {
+                        continue;
+                    };
+                    let sent = self.pay(
+                        payer,
+                        SendPaymentCommand {
+                            invoice: Some(inv.invoice_address),
+                            ..Default::default()
+                        },
+                    )?;
+                    ensure!(sent == payment_hash);
+                    let received =
+                        self.until("hold invoice received before LspSettlingUpstream", |s| {
+                            if s.wallet_invoice_status_from_store(tenant_id, payment_hash)
+                                .unwrap_or(None)
+                                == Some(CkbInvoiceStatus::Received)
+                            {
+                                return Ok(Some(true));
+                            }
+                            if s.runtime.payment_status(payer, payment_hash)
+                                == Some(PaymentStatus::Failed)
+                            {
+                                return Ok(Some(false));
+                            }
+                            Ok(None)
+                        })?;
+                    if !received {
+                        continue;
+                    }
+                    self.coverage.arm("pause:LspSettlingUpstream");
+                    let settle_pause = Fault::ProtocolPause {
+                        node: lsp_node,
+                        channel: payment_hash,
+                        point: ProtocolPoint::LspSettlingUpstream,
+                        preceding_hits: 0,
+                    }
+                    .inject(&mut self.runtime)?;
+                    if let Err(err) =
+                        self.wallet_call(wallet, |reply| WalletCommand::SettleInvoice {
+                            payment_hash,
+                            preimage,
+                            reply,
+                        })
+                    {
+                        settle_pause.heal(&mut self.runtime);
+                        return Err(err).context("LspSettlingUpstream SettleInvoice failed");
+                    }
+                    let hit = self.until(
+                        "random LSP hits LspSettlingUpstream dual-write boundary",
+                        |s| {
+                            if settle_pause.hit(&s.runtime) {
+                                return Ok(Some(true));
+                            }
+                            if s.runtime.payment_status(payer, payment_hash)
+                                == Some(PaymentStatus::Success)
+                            {
+                                return Ok(Some(false));
+                            }
+                            Ok(None)
+                        },
+                    )?;
+                    if !hit {
+                        settle_pause.heal(&mut self.runtime);
+                        succeeded += 1;
+                        continue;
+                    }
+                    self.coverage.record_fired("pause:LspSettlingUpstream", 1);
+                    self.coverage.hit("lsp_random_protocol_point");
+                    self.runtime.crash(lsp_node);
+                    settle_pause.heal(&mut self.runtime);
+                    lsp_crashes += 1;
+                    self.restart_lsp_after_protocol_point_crash(
+                        lsp_node,
+                        tenant_ids,
+                        tenant_channels,
+                    )?;
+                    self.until(
+                        "payment settles upstream after LspSettlingUpstream crash recovery",
+                        |s| {
+                            let payer_ok = s.runtime.payment_status(payer, payment_hash)
+                                == Some(PaymentStatus::Success);
+                            let delivery_ok = s.lsp_delivery_now(payment_hash).is_some_and(|d| {
+                                matches!(d.status, LspPaymentDeliveryStatus::Succeeded)
+                            });
+                            let inv_ok = s
+                                .wallet_invoice_status_from_store(tenant_id, payment_hash)
+                                .unwrap_or(None)
+                                == Some(CkbInvoiceStatus::Paid);
+                            Ok((payer_ok && delivery_ok && inv_ok).then_some(()))
+                        },
+                    )?;
+                    self.verify_single_lsp_delivery(lsp_node, tenant_id, payment_hash)?;
+                    succeeded += 1;
+                    self.runtime.note(format_args!(
+                        "lsp-random protocol-point LspSettlingUpstream recovered {payment_hash} on {}",
+                        WALLET_HOSTS[wallet]
+                    ));
+                }
+
+                ProtocolPoint::InvoiceCancelledBeforeLspNotify => {
+                    let inv: InvoiceResult =
+                        self.wallet_call(wallet, |reply| WalletCommand::CreateHoldInvoice {
+                            amount,
+                            payment_hash,
+                            preimage,
+                            reply,
+                        })?;
+                    let mut candidates = public_peers.to_vec();
+                    candidates.shuffle(&mut point_rng);
+                    let Some(payer) = self.pick_public_payer(&candidates, &inv.invoice_address)?
+                    else {
+                        continue;
+                    };
+                    let sent = self.pay(
+                        payer,
+                        SendPaymentCommand {
+                            invoice: Some(inv.invoice_address),
+                            ..Default::default()
+                        },
+                    )?;
+                    ensure!(sent == payment_hash);
+                    let received = self.until(
+                        "hold invoice received before InvoiceCancelledBeforeLspNotify",
+                        |s| {
+                            if s.wallet_invoice_status_from_store(tenant_id, payment_hash)
+                                .unwrap_or(None)
+                                == Some(CkbInvoiceStatus::Received)
+                            {
+                                return Ok(Some(true));
+                            }
+                            if s.runtime.payment_status(payer, payment_hash)
+                                == Some(PaymentStatus::Failed)
+                            {
+                                return Ok(Some(false));
+                            }
+                            Ok(None)
+                        },
+                    )?;
+                    if !received {
+                        continue;
+                    }
+                    self.coverage.arm("pause:InvoiceCancelledBeforeLspNotify");
+                    let cancel_pause = Fault::ProtocolPause {
+                        node: lsp_node,
+                        channel: payment_hash,
+                        point: ProtocolPoint::InvoiceCancelledBeforeLspNotify,
+                        preceding_hits: 0,
+                    }
+                    .inject(&mut self.runtime)?;
+                    let (cancel_tx, mut cancel_rx) = oneshot::channel();
+                    self.runtime.wallets.borrow()[wallet]
+                        .commands
+                        .as_ref()
+                        .with_context(|| format!("{} offline", WALLET_HOSTS[wallet]))?
+                        .send(WalletCommand::CancelInvoice {
+                            payment_hash,
+                            reply: cancel_tx,
+                        })
+                        .map_err(|_| anyhow!("{} closed", WALLET_HOSTS[wallet]))?;
+                    let hit = self.until(
+                        "random LSP hits InvoiceCancelledBeforeLspNotify dual-write boundary",
+                        |s| {
+                            if cancel_pause.hit(&s.runtime) {
+                                return Ok(Some(true));
+                            }
+                            if s.runtime.payment_status(payer, payment_hash)
+                                == Some(PaymentStatus::Failed)
+                            {
+                                return Ok(Some(false));
+                            }
+                            Ok(None)
+                        },
+                    )?;
+                    if !hit {
+                        cancel_pause.heal(&mut self.runtime);
+                        cancelled += 1;
+                        continue;
+                    }
+                    self.coverage
+                        .record_fired("pause:InvoiceCancelledBeforeLspNotify", 1);
+                    self.coverage.hit("lsp_random_protocol_point");
+                    self.runtime.crash(lsp_node);
+                    cancel_pause.heal(&mut self.runtime);
+                    lsp_crashes += 1;
+                    self.restart_lsp_after_protocol_point_crash(
+                        lsp_node,
+                        tenant_ids,
+                        tenant_channels,
+                    )?;
+                    let _ = self.until("interrupted cancel_invoice completes or fails", |_| {
+                        match cancel_rx.try_recv() {
+                            Ok(_) | Err(oneshot::error::TryRecvError::Closed) => Ok(Some(())),
+                            Err(oneshot::error::TryRecvError::Empty) => Ok(None),
+                        }
+                    });
+                    self.until(
+                        "payment fails cleanly upstream after InvoiceCancelledBeforeLspNotify crash recovery",
+                        |s| {
+                            let payer_failed = s.runtime.payment_status(payer, payment_hash)
+                                == Some(PaymentStatus::Failed);
+                            let delivery_failed =
+                                s.lsp_delivery_now(payment_hash).is_some_and(|d| {
+                                    matches!(d.status, LspPaymentDeliveryStatus::Failed { .. })
+                                });
+                            Ok((payer_failed && delivery_failed).then_some(()))
+                        },
+                    )?;
+                    self.verify_single_lsp_delivery(lsp_node, tenant_id, payment_hash)?;
+                    cancelled += 1;
+                    self.runtime.note(format_args!(
+                        "lsp-random protocol-point InvoiceCancelledBeforeLspNotify recovered {payment_hash} on {}",
+                        WALLET_HOSTS[wallet]
+                    ));
+                }
+
+                ProtocolPoint::OpenTenantChannelSplitWrite => {
+                    let statuses = self.lsp_call(LspServiceMessage::ListTenants)?;
+                    let tenant_pubkey = statuses
+                        .iter()
+                        .find(|s| &s.record.tenant_id == tenant_id)
+                        .map(|s| s.record.tenant_pubkey)
+                        .with_context(|| format!("missing HostedTenantStatus for {tenant_id}"))?;
+                    let bearer_token = self
+                        .wallet_call(wallet, |reply| WalletCommand::CurrentToken { reply })?
+                        .with_context(|| {
+                            format!("missing bearer token for {}", WALLET_HOSTS[wallet])
+                        })?;
+                    let mut root_seed = [0u8; 32];
+                    point_rng.fill(&mut root_seed);
+                    let material = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .context("build helper runtime for OpenTenantChannelSplitWrite")?
+                        .block_on(async {
+                            let root_key = fiber_lsp_sdk::RootKey::import(root_seed)
+                                .map_err(|err| anyhow!("import synthetic root key: {err}"))?;
+                            let store = fiber_lsp_sdk::MemoryStore::default();
+                            let root = fiber_lsp_sdk::RootSigner::create(root_key, store)
+                                .await
+                                .map_err(|err| anyhow!("create synthetic RootSigner: {err}"))?;
+                            let ch = root
+                                .create_channel()
+                                .await
+                                .map_err(|err| anyhow!("create synthetic channel signer: {err}"))?;
+                            ch.channel_open_material(false)
+                                .await
+                                .map_err(|err| anyhow!("derive channel_open_material: {err}"))
+                        })?;
+                    let tlc_pub: fnn::fiber::Pubkey = material.base_public_keys.tlc_base_key;
+                    let mut temp_preimage = [0u8; 66];
+                    temp_preimage[..33].copy_from_slice(&tlc_pub.0);
+                    let temp_id: Hash256 = HashAlgorithm::CkbHash.hash(temp_preimage).into();
+                    let wallet_lock = crate::chain::SimulatedChain::wallet_lock_script(
+                        fnn::fiber::Privkey::from([0xA0 + wallet as u8; 32]),
+                    );
+                    let raw_payload = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "open_channel_with_external_funding",
+                        "params": [fiber_json_types::OpenChannelWithExternalFundingParams {
+                            pubkey: self.runtime.peers[lsp_node].into(),
+                            funding_amount: TENANT_FUNDING_AMOUNT,
+                            funding_lock_script: wallet_lock.clone().into(),
+                            funding_lock_script_cell_deps: None,
+                            funding_udt_type_script: None,
+                            shutdown_script: wallet_lock.into(),
+                            public: Some(false),
+                            commitment_delay_epoch: Some(
+                                ckb_types::core::EpochNumberWithFraction::new(1, 0, 1)
+                                    .full_value()
+                                    .into(),
+                            ),
+                            commitment_fee_rate: Some(1_000),
+                            funding_fee_rate: Some(1_000),
+                            tlc_expiry_delta: None,
+                            tlc_min_value: None,
+                            tlc_fee_proportional_millionths: Some(0),
+                            max_tlc_value_in_flight: None,
+                            max_tlc_number_in_flight: None,
+                            external_channel_signer: Some(
+                                fiber_lsp_sdk::json::open_material_to_rpc(&material),
+                            ),
+                        }]
+                    })
+                    .to_string();
+
+                    self.coverage.arm("pause:OpenTenantChannelSplitWrite");
+                    let mut split_pause =
+                        simulation::pause_after_tenant_opening_persisted(tenant_pubkey, temp_id, 0);
+                    let (raw_tx, mut raw_rx) = oneshot::channel();
+                    self.runtime.wallets.borrow()[wallet]
+                        .commands
+                        .as_ref()
+                        .with_context(|| format!("{} offline", WALLET_HOSTS[wallet]))?
+                        .send(WalletCommand::RawRpc {
+                            bearer_token: Some(bearer_token),
+                            raw_payload,
+                            reply: raw_tx,
+                        })
+                        .map_err(|_| anyhow!("{} closed", WALLET_HOSTS[wallet]))?;
+                    let hit = self.until(
+                        "random LSP hits OpenTenantChannelSplitWrite dual-write boundary",
+                        |_| {
+                            if split_pause.reached() {
+                                return Ok(Some(true));
+                            }
+                            match raw_rx.try_recv() {
+                                Ok(_) | Err(oneshot::error::TryRecvError::Closed) => {
+                                    Ok(Some(false))
+                                }
+                                Err(oneshot::error::TryRecvError::Empty) => Ok(None),
+                            }
+                        },
+                    )?;
+                    if !hit {
+                        drop(split_pause);
+                        continue;
+                    }
+                    // Verify torn split-write state before crash: TenantChannelOpening is persisted
+                    // while ChannelActorState has not been created yet.
+                    {
+                        let tenant_store = self
+                            .runtime
+                            .store(lsp_node)?
+                            .namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str()));
+                        ensure!(
+                            tenant_store.get_tenant_channel_opening(&temp_id).is_some()
+                                && tenant_store.get_channel_actor_state(&temp_id).is_none(),
+                            "OpenTenantChannelSplitWrite expected persisted TenantChannelOpening without ChannelActorState for {temp_id}"
+                        );
+                    }
+                    self.coverage
+                        .record_fired("pause:OpenTenantChannelSplitWrite", 1);
+                    self.coverage.hit("lsp_random_protocol_point");
+                    self.runtime.crash(lsp_node);
+                    drop(split_pause);
+                    lsp_crashes += 1;
+                    self.restart_lsp_after_protocol_point_crash(
+                        lsp_node,
+                        tenant_ids,
+                        tenant_channels,
+                    )?;
+                    let _ = self.until(
+                        "interrupted open_channel_with_external_funding completes or fails",
+                        |_| match raw_rx.try_recv() {
+                            Ok(_) | Err(oneshot::error::TryRecvError::Closed) => Ok(Some(())),
+                            Err(oneshot::error::TryRecvError::Empty) => Ok(None),
+                        },
+                    );
+                    self.until(
+                        "tenant startup recovery cleans up orphaned OpenTenantChannelSplitWrite opening",
+                        |s| {
+                            let tenant_store = s
+                                .runtime
+                                .store(lsp_node)?
+                                .namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str()));
+                            let opening_gone =
+                                tenant_store.get_tenant_channel_opening(&temp_id).is_none();
+                            let ch_gone =
+                                tenant_store.get_channel_actor_state(&temp_id).is_none();
+                            Ok((opening_gone && ch_gone).then_some(()))
+                        },
+                    )?;
+                    self.wait_tenant_idle(tenant_id)?;
+                    self.runtime.note(format_args!(
+                        "lsp-random protocol-point OpenTenantChannelSplitWrite recovered {temp_id} on {}",
+                        WALLET_HOSTS[wallet]
+                    ));
+                }
+
+                _ => {}
+            }
+
+            // Ensure both active tenants and their primary channels are healthy before the next point.
+            for w in 0..2 {
+                self.ensure_wallet_online(w)?;
+                let _ = self.lsp_call(|reply| {
+                    LspServiceMessage::EnsureTenant(tenant_ids[w].clone(), reply)
+                })?;
+                self.wait_tenant_channel_online(&tenant_ids[w], tenant_channels[w])?;
+            }
+            self.assert_all_cold_tenants_channels_offline()?;
+        }
+
+        Ok((succeeded, cancelled, lsp_crashes))
+    }
+
+    fn restart_lsp_after_protocol_point_crash(
+        &mut self,
+        lsp_node: usize,
+        tenant_ids: &[TenantId],
+        tenant_channels: &[Hash256],
+    ) -> Result<()> {
+        for _ in 0..4 {
+            self.step()?;
+        }
+        self.runtime.restart(lsp_node);
+        self.wait_lsp_ready()?;
+        self.start_lsp_watchtower()?;
+        for w in 0..2 {
+            self.ensure_wallet_online(w)?;
+            let _ = self
+                .lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[w].clone(), reply))?;
+            self.wait_tenant_channel_online(&tenant_ids[w], tenant_channels[w])?;
+        }
+        Ok(())
+    }
+
+    fn verify_single_lsp_delivery(
+        &self,
+        lsp_node: usize,
+        tenant_id: &TenantId,
+        payment_hash: Hash256,
+    ) -> Result<()> {
+        let store = self.runtime.store(lsp_node)?;
+        let lsp_store = store.namespaced(NodeNamespace::lsp_metadata());
+        let deliveries =
+            fnn::lsp::LspPaymentDeliveryStore::list_lsp_payment_deliveries_by_payment_hash(
+                &lsp_store,
+                &payment_hash,
+            )
+            .unwrap_or_default();
+        let matching = deliveries
+            .iter()
+            .filter(|d| &d.tenant_id == tenant_id)
+            .count();
+        ensure!(
+            matching == 1,
+            "expected exactly 1 LSP delivery for tenant {tenant_id} hash {payment_hash}, found {matching}"
+        );
         Ok(())
     }
 
