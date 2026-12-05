@@ -179,6 +179,7 @@ pub(crate) struct Tower {
     pub access: SimulatedChainAccess,
     pub rpc: TowerRpcControl,
     owner: usize,
+    shared_server: Option<usize>,
     preimage_failures: Arc<AtomicU64>,
     pending_forwards: Rc<RefCell<Arc<AtomicUsize>>>,
     trace: Trace,
@@ -189,6 +190,7 @@ impl Tower {
         Self {
             mode,
             owner,
+            shared_server: None,
             preimage_failures: Default::default(),
             pending_forwards: Rc::new(RefCell::new(Arc::new(AtomicUsize::new(0)))),
             trace,
@@ -217,10 +219,14 @@ impl Tower {
         (sender, receiver, pending)
     }
 
+    pub(crate) fn use_external_server(&mut self, server: usize) {
+        self.shared_server = Some(server);
+    }
+
     pub fn name(&self) -> &'static str {
         match self.mode {
             TowerMode::BuiltIn => NAMES[self.owner],
-            TowerMode::External => EXTERNAL_HOSTS[self.owner],
+            TowerMode::External => EXTERNAL_HOSTS[self.shared_server.unwrap_or(self.owner)],
         }
     }
 
@@ -398,13 +404,25 @@ impl Tower {
         mut events: mpsc::UnboundedReceiver<NetworkServiceEvent>,
         pending: Arc<AtomicUsize>,
     ) -> Result<()> {
-        let root = tower_biscuit_root(self.owner)?;
-        let builder = biscuit!(
-            r#"
-                read("watchtower");
-                write("watchtower");
-            "#
-        );
+        let root = tower_biscuit_root(self.shared_server.unwrap_or(self.owner))?;
+        let builder = if self.shared_server.is_some() {
+            let node = fnn::fiber_types::NodeId::from_bytes(vec![self.owner as u8 + 1]).to_string();
+            biscuit!(
+                r#"
+                    read("watchtower");
+                    write("watchtower");
+                    node({node});
+                "#,
+                node = node,
+            )
+        } else {
+            biscuit!(
+                r#"
+                    read("watchtower");
+                    write("watchtower");
+                "#
+            )
+        };
         let token = fnn::simulation::build_biscuit(builder, &root)
             .map_err(|err| anyhow::anyhow!("build watchtower biscuit: {err}"))?
             .to_base64()

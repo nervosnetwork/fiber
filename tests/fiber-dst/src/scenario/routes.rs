@@ -1,9 +1,17 @@
 use std::collections::BTreeSet;
 
 use anyhow::{ensure, Context, Result};
+use ckb_types::packed::OutPoint;
+use fnn::fiber::channel::{ChannelCommand, ChannelCommandWithId, UpdateCommand};
+use fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA;
+use fnn::fiber::gossip::GossipMessageStore;
 use fnn::fiber::graph::NetworkGraphStateStore;
 use fnn::fiber::payment::SendPaymentCommand;
-use fnn::fiber::{ChannelConnectivityState, ChannelState, Hash256, PaymentSession, PaymentStatus};
+use fnn::fiber::{
+    ChannelConnectivityState, ChannelState, FiberActorCommand, Hash256, PaymentSession,
+    PaymentStatus,
+};
+use fnn::fiber_types::HopHint;
 use fnn::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use secp256k1::SECP256K1;
@@ -17,6 +25,160 @@ use super::{
 };
 
 impl Driver {
+    pub(super) fn circular_rebalance(&mut self) -> Result<()> {
+        const AMOUNT: u128 = 10_000;
+        let edges = [
+            self.public_edge(0, 1, FUNDING_AMOUNT, 0)?,
+            self.public_edge(1, 2, FUNDING_AMOUNT, 0)?,
+            self.public_edge(2, 0, FUNDING_AMOUNT, 0)?,
+        ];
+
+        // Disable B -> A so a route around the ring has a unique direction.
+        let reply = self.runtime.request(1, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: edges[0].channel,
+                command: ChannelCommand::Update(
+                    UpdateCommand {
+                        enabled: Some(false),
+                        tlc_expiry_delta: None,
+                        tlc_minimum_value: None,
+                        tlc_fee_proportional_millionths: None,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        self.reply("disable the reverse direction of A-B", reply)?;
+        self.step()?;
+        let payment = self.pay(
+            0,
+            SendPaymentCommand {
+                target_pubkey: Some(self.runtime.peers[0]),
+                amount: Some(AMOUNT),
+                allow_self_payment: true,
+                keysend: Some(true),
+                max_parts: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let session = self.finish_route(payment, &edges)?;
+        self.check_successful_route(&session, &[0, 1, 2, 0], &edges)?;
+        for edge in &edges {
+            self.check_edge(edge, AMOUNT)?;
+        }
+        self.runtime.note(format_args!(
+            "circular rebalance settled A-B-C-A payment={payment} amount={AMOUNT}"
+        ));
+        Ok(())
+    }
+
+    pub(super) fn private_hinted_route(&mut self) -> Result<()> {
+        const AMOUNT: u128 = 10_000;
+        const FEE_PPM: u64 = 10_000;
+        const FEE: u128 = AMOUNT * FEE_PPM as u128 / 1_000_000;
+        let edges = [
+            self.public_edge(0, 1, FUNDING_AMOUNT, 0)?,
+            self.open_between(
+                1,
+                2,
+                FUNDING_AMOUNT,
+                FEE_PPM.into(),
+                false,
+                OpeningFault::None,
+            )?,
+        ];
+        let private_outpoint = OutPoint::new(edges[1].funding_tx.into(), 0);
+        self.step()?;
+        let command = SendPaymentCommand {
+            target_pubkey: Some(self.runtime.peers[2]),
+            amount: Some(AMOUNT),
+            keysend: Some(true),
+            max_fee_amount: Some(FEE),
+            max_fee_rate: Some(20),
+            max_parts: Some(1),
+            ..Default::default()
+        };
+        ensure!(
+            self.runtime
+                .store(0)?
+                .get_latest_channel_announcement(&private_outpoint)
+                .is_none(),
+            "private channel appeared in the payer's gossip store"
+        );
+        let reply = self.runtime.request(0, |reply| {
+            FiberActorCommand::SendPayment(
+                SendPaymentCommand {
+                    dry_run: true,
+                    ..command.clone()
+                },
+                reply,
+            )
+        })?;
+        let mut reply = reply;
+        let unhinted = self.until("unhinted private path rejected", |_| {
+            super::receive(&mut reply)
+        })?;
+        ensure!(
+            unhinted
+                .as_ref()
+                .is_err_and(|err| err.contains("no path found")),
+            "expected pathfinding to reject the private hop, got {unhinted:?}"
+        );
+
+        let hinted = self.pay(
+            0,
+            SendPaymentCommand {
+                hop_hints: Some(vec![HopHint {
+                    pubkey: self.runtime.peers[1],
+                    channel_outpoint: private_outpoint.clone(),
+                    fee_rate: FEE_PPM,
+                    tlc_expiry_delta: DEFAULT_TLC_EXPIRY_DELTA,
+                }]),
+                ..command
+            },
+        )?;
+        let session = self.finish_route(hinted, &edges)?;
+        self.check_successful_route(&session, &[0, 1, 2], &edges)?;
+        self.check_edge(&edges[0], AMOUNT + FEE)?;
+        self.check_edge(&edges[1], AMOUNT)?;
+
+        ensure!(
+            self.runtime
+                .store(0)?
+                .get_latest_channel_announcement(&private_outpoint)
+                .is_none(),
+            "hinted payment advertised the private channel"
+        );
+        self.runtime.note(format_args!(
+            "private hinted route settled payment={hinted} amount={AMOUNT} fee={FEE}"
+        ));
+        Ok(())
+    }
+
+    pub(super) fn check_successful_route(
+        &self,
+        session: &PaymentSession,
+        nodes: &[usize],
+        edges: &[Edge],
+    ) -> Result<()> {
+        let mut successes = session.attempts().filter(|attempt| attempt.is_success());
+        let attempt = successes.next().context("missing successful attempt")?;
+        ensure!(successes.next().is_none(), "payment settled more than once");
+        let actual_nodes: Vec<_> = attempt.route.nodes.iter().map(|hop| hop.pubkey).collect();
+        let expected_nodes: Vec<_> = nodes.iter().map(|&node| self.runtime.peers[node]).collect();
+        ensure!(
+            actual_nodes == expected_nodes,
+            "unexpected settled route: {actual_nodes:?}"
+        );
+        for (hop, edge) in attempt.route.nodes.iter().zip(edges) {
+            ensure!(
+                hop.channel_outpoint == OutPoint::new(edge.funding_tx.into(), 0),
+                "route used the wrong channel outpoint for {}",
+                edge.channel
+            );
+        }
+        Ok(())
+    }
     pub(super) fn multihop(&mut self) -> Result<()> {
         const FEE_PPM: u128 = 10_000;
         const AMOUNT: u128 = 10_000;
@@ -370,7 +532,7 @@ impl Driver {
         Ok(())
     }
 
-    fn finish_route(&mut self, hash: Hash256, edges: &[Edge]) -> Result<PaymentSession> {
+    pub(super) fn finish_route(&mut self, hash: Hash256, edges: &[Edge]) -> Result<PaymentSession> {
         self.until("route settled and every channel reestablished", |s| {
             s.route_safety(edges)?;
             let settled = edges.iter().all(|edge| {
@@ -400,7 +562,7 @@ impl Driver {
         self.payer_session(hash).context("no settled payer session")
     }
 
-    fn check_edge(&self, edge: &Edge, amount: u128) -> Result<()> {
+    pub(super) fn check_edge(&self, edge: &Edge, amount: u128) -> Result<()> {
         let a = self
             .runtime
             .channel(edge.sender, &edge.channel)

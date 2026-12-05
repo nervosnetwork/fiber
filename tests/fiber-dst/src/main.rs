@@ -2,8 +2,8 @@
 fn main() -> anyhow::Result<()> {
     use anyhow::{bail, Context};
     use fiber_dst::{
-        load_corpus, parse_fixture_scenario, run_with_report, shrink_random_seed,
-        RandomFaultPolicy, Scenario,
+        load_corpus, parse_fixture_scenario, run_coverage_fixture, run_with_report,
+        shrink_random_seed, RandomFaultPolicy, Scenario,
     };
     use std::path::PathBuf;
 
@@ -29,7 +29,6 @@ usage:
 
     if subcommand == "fixture" {
         let name = args.next().context("fixture requires a scenario <name>")?;
-        let scenario = parse_fixture_scenario(&name)?;
         let mut seed: Option<u64> = None;
         let mut report_json: Option<PathBuf> = None;
         let mut assert_coverage = false;
@@ -57,7 +56,10 @@ usage:
             }
         }
         let seed = seed.unwrap_or(42);
-        let output = run_with_report(scenario, seed)?;
+        let output = match run_coverage_fixture(&name, seed)? {
+            Some(output) => output,
+            None => run_with_report(parse_fixture_scenario(&name)?, seed)?,
+        };
         for event in &output.trace {
             println!("{event}");
         }

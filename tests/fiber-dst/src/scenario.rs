@@ -15,6 +15,7 @@ use crate::tower::TowerMode;
 
 mod adversarial;
 mod byzantine;
+pub mod coverage;
 mod dos;
 mod exhaustion;
 mod faults;
@@ -26,6 +27,7 @@ mod historical;
 mod liveness;
 mod lsp;
 mod onchain;
+mod real_funding;
 mod review_repros;
 mod routes;
 mod subsystems;

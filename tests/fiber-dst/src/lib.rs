@@ -16,6 +16,7 @@ mod tower;
 mod watchtower_chain;
 
 pub use oracle::{FaultTelemetry, RunOutput, RunReport};
+pub use scenario::coverage::run_coverage_fixture;
 pub use scenario::{run, run_with_report, HardeningProbe, RandomFaultPolicy, Scenario};
 pub use shrink::{
     load_corpus, parse_corpus, parse_fixture_scenario, shrink_random_seed, shrink_sequence_ddmin,

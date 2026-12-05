@@ -1022,3 +1022,76 @@ fn regression_corpus_cli_runs_fast_fixtures_with_coverage_gate() {
         );
     }
 }
+
+fn assert_coverage_fixture_replays(name: &str, terminal: &str) {
+    let directory = tempfile::tempdir().expect("coverage fixture reports");
+    let run = |iteration| {
+        let path = directory.path().join(format!("{iteration}.json"));
+        let output = Command::new(env!("CARGO_BIN_EXE_fiber-dst"))
+            .args(["fixture", name, "42", "--assert-coverage", "--report-json"])
+            .arg(&path)
+            .env_remove("RUST_LOG")
+            .env("FIBER_SECRET_KEY_PASSWORD", "fiber-dst-fixture")
+            .output()
+            .expect("start coverage fixture");
+        check_output(&output, name, "42");
+        let trace = String::from_utf8(output.stdout).expect("fixture trace");
+        assert!(
+            trace.contains(terminal),
+            "{name} did not reach its final checks"
+        );
+        (
+            trace,
+            std::fs::read(path).expect("read coverage fixture report"),
+        )
+    };
+    let baseline = run(0);
+    for iteration in 1..3 {
+        assert_eq!(baseline, run(iteration), "{name} replay diverged");
+    }
+}
+
+#[test]
+fn circular_rebalance_replays() {
+    // Catches rejecting self-payments or skipping the final TLC back to the sender.
+    assert_coverage_fixture_replays("circular-rebalance", "circular rebalance settled A-B-C-A");
+}
+
+#[test]
+fn private_hinted_payment_replays() {
+    // Catches dropping hop hints in pathfinding or accidentally advertising the private edge.
+    assert_coverage_fixture_replays("private-hinted-route", "private hinted route settled");
+}
+
+#[test]
+fn gossip_partition_convergence_replays() {
+    // Catches ignoring the new signed fee after reconnect or updating the payer during isolation.
+    assert_coverage_fixture_replays(
+        "gossip-partition-reroute",
+        "gossip partition kept the old B-D fee until healing",
+    );
+}
+
+#[test]
+fn shared_watchtower_contention_replays() {
+    // Catches dropping a client's watch data or reusing a fee input across the two sweeps.
+    assert_coverage_fixture_replays(
+        "shared-watchtower-contention",
+        "shared external watchtower settled both",
+    );
+}
+
+#[test]
+fn watchtower_reorg_restart_replays() {
+    // Catches losing the watch snapshot on restart or treating a timed-out submission as a spend.
+    assert_coverage_fixture_replays(
+        "watchtower-reorg-restart",
+        "onchain_watchtower_reorg_resweep passed",
+    );
+}
+
+#[test]
+fn funding_hash_migration_and_abort_replay() {
+    // Catches leaving holds under the old hash, losing them on migration, or ignoring abort.
+    assert_coverage_fixture_replays("real-funding-reservations", "all 4 wallet inputs reusable");
+}

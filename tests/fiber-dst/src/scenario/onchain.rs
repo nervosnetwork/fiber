@@ -18,6 +18,138 @@ use crate::host::{FrameDelay, FrameLoss, NAMES};
 use crate::tower::{Tower, TowerMode, TowerRpcFault};
 
 impl Driver {
+    pub(super) fn shared_watchtower_contention(&mut self) -> Result<()> {
+        use std::collections::BTreeSet;
+
+        use ckb_types::packed::OutPoint;
+        use fnn::ckb::contracts::{get_script_by_contract, Contract};
+        use fnn::ckb::LocalSigner;
+        use fnn::fiber::Privkey;
+
+        let shared_tower = self.tower(0)?.clone();
+        shared_tower.enabled.send_replace(true);
+        self.until("shared external watchtower is ready", |_| {
+            Ok(shared_tower.actor.borrow().is_some().then_some(()))
+        })?;
+        let edges = [
+            self.public_edge(0, 2, super::FUNDING_AMOUNT, 0)?,
+            self.public_edge(1, 3, super::FUNDING_AMOUNT, 0)?,
+        ];
+        let watched_store = shared_tower
+            .store
+            .borrow()
+            .clone()
+            .context("shared tower store")?;
+        self.until(
+            "both clients registered their channels on the same external tower",
+            |_| {
+                let rows = watched_store.get_watch_channels_with_nodes();
+                Ok(edges
+                    .iter()
+                    .all(|edge| {
+                        [edge.sender, edge.receiver].into_iter().all(|node| {
+                            let owner = NodeId::from_bytes(vec![node as u8 + 1]);
+                            rows.iter()
+                                .any(|(id, data)| *id == owner && data.channel_id == edge.channel)
+                        })
+                    })
+                    .then_some(()))
+            },
+        )?;
+
+        // Put both shutdown commands in the actors' mailboxes before driving either reply.
+        let [a, b] = edges.each_ref().map(|edge| {
+            self.runtime.request(edge.sender, |reply| {
+                FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                    channel_id: edge.channel,
+                    command: ChannelCommand::Shutdown(
+                        ShutdownCommand {
+                            close_script: None,
+                            fee_rate: None,
+                            force: true,
+                        },
+                        reply,
+                    ),
+                })
+            })
+        });
+        self.reply("force close the first watched channel", a?)?;
+        self.reply("force close the second watched channel", b?)?;
+        let commitments =
+            self.until("both commitments confirmed before the shared sweep", |s| {
+                let [a, b] = edges
+                    .each_ref()
+                    .map(|edge| s.runtime.chain.funding_spend(edge.funding_tx));
+                Ok(a.zip(b).map(|(a, b)| [a, b]))
+            })?;
+        for commitment in commitments {
+            ensure!(
+                self.runtime.chain.commitment_spend(commitment).is_none(),
+                "commitment {commitment} was swept before both close requests were confirmed"
+            );
+        }
+        ensure!(
+            (1..4).all(|node| self
+                .tower(node)
+                .is_ok_and(|tower| tower.actor.borrow().is_none())),
+            "a second fee-paying watchtower was active"
+        );
+
+        self.advance_clock_by(10_000);
+        self.until("the shared watchtower settles both commitments", |s| {
+            if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                s.scan_onchain(0..4)?;
+            }
+            Ok(commitments
+                .iter()
+                .all(|&commitment| s.runtime.chain.commitment_settled(commitment))
+                .then_some(()))
+        })?;
+        let fee_signer = LocalSigner::new(Privkey::from([0x57; 32]).into());
+        let fee_lock = get_script_by_contract(Contract::Secp256k1Lock, fee_signer.pubkey_hash());
+        let mut inputs = BTreeSet::new();
+        for (edge, commitment) in edges.iter().zip(commitments) {
+            self.finish_onchain_close([edge.sender, edge.receiver], edge.channel, commitment)?;
+            let mut used_shared_fee_cell = false;
+            for hash in self.runtime.chain.commitment_settlements(commitment) {
+                let tx = self
+                    .runtime
+                    .chain
+                    .confirmed_transaction(hash)
+                    .context("missing sweep")?;
+                for input in tx.input_pts_iter() {
+                    ensure!(
+                        inputs.insert(input.clone())
+                            && self.runtime.chain.confirmed_spend(&input) == Some(hash),
+                        "duplicate canonical sweep input {input}"
+                    );
+                    let previous = self
+                        .runtime
+                        .chain
+                        .confirmed_transaction(input.tx_hash().into())
+                        .context("missing sweep input transaction")?;
+                    let index: u32 = input.index().into();
+                    used_shared_fee_cell |= previous
+                        .output(index as usize)
+                        .is_some_and(|output| output.lock() == fee_lock);
+                }
+            }
+            ensure!(
+                used_shared_fee_cell,
+                "commitment {commitment} did not use the shared fee wallet"
+            );
+            ensure!(
+                self.runtime
+                    .chain
+                    .confirmed_spend(&OutPoint::new(edge.funding_tx.into(), 0))
+                    == Some(commitment)
+            );
+        }
+        self.runtime.note(format_args!(
+            "shared external watchtower settled both commitments {commitments:?}"
+        ));
+        Ok(())
+    }
     pub(super) fn confirm_force_close(
         &mut self,
         channel: Hash256,
@@ -1559,6 +1691,14 @@ impl Driver {
     /// commitment tx confirmed. Verify the watchtower re-detects the unspent commitment cell
     /// and re-broadcasts + confirms settlement on the new canonical fork with zero stranded funds.
     pub(super) fn onchain_watchtower_reorg_resweep(&mut self) -> Result<()> {
+        self.watchtower_reorg_resweep(false)
+    }
+
+    pub(super) fn onchain_watchtower_reorg_restart(&mut self) -> Result<()> {
+        self.watchtower_reorg_resweep(true)
+    }
+
+    fn watchtower_reorg_resweep(&mut self, restart_tower: bool) -> Result<()> {
         use ckb_types::core::tx_pool::TxStatus;
 
         self.start_watchtowers([0, 1])?;
@@ -1672,6 +1812,29 @@ impl Driver {
             ),
         };
 
+        let recovery_tower = if restart_tower {
+            let recovery_tower = self.tower(payee)?.clone();
+            let store = recovery_tower
+                .store
+                .borrow()
+                .clone()
+                .context("missing external watchtower store")?;
+            ensure!(
+                self.runtime
+                    .chain
+                    .watchtower_matches_commitment(&store, &channel, commitment),
+                "external watchtower lost the commitment snapshot before restart"
+            );
+            self.tower(payer)?.enabled.send_replace(false);
+            self.runtime.crash_watchtower(payee);
+            self.until("both watchtowers stopped before settlement reorg", |s| {
+                Ok(s.tower(payer)?.actor.borrow().is_none().then_some(()))
+            })?;
+            Some(recovery_tower)
+        } else {
+            None
+        };
+
         // Reorg ALL confirmed settlement transactions descending from `commitment` (in reverse
         // chain order) so the commitment cell becomes unspent again while `commitment` itself
         // remains confirmed on chain.
@@ -1717,6 +1880,49 @@ impl Driver {
         // the new canonical fork is at a strictly higher block number, then let the watchtowers
         // re-detect the unspent commitment cell and re-sweep cleanly.
         self.advance_clock_by(31 * 60 * 1000);
+
+        if let Some(tower) = recovery_tower {
+            let timeout = ChainFault::Timeout(Duration::from_millis(15));
+            self.coverage.arm("watchtower:resweep_rpc_timeout");
+            let first_hit = self.runtime.tower_hits[payee].len();
+            tower
+                .access
+                .set_for(ChainEndpoint::Watchtower, "send_transaction", timeout);
+            self.runtime.restart_watchtower(payee);
+            self.until("external watchtower restarted after the reorg", |_| {
+                Ok(tower.actor.borrow().is_some().then_some(()))
+            })?;
+            let store = tower
+                .store
+                .borrow()
+                .clone()
+                .context("missing restarted watchtower store")?;
+            ensure!(
+                self.runtime
+                    .chain
+                    .watchtower_matches_commitment(&store, &channel, commitment),
+                "restarted watchtower did not load the commitment snapshot"
+            );
+            self.watchtower_check(payee)?;
+            self.until("first post-reorg sweep submission timed out", |s| {
+                ensure!(
+                    s.runtime.chain.commitment_spend(commitment).is_none(),
+                    "sweep committed while the single active watchtower's RPC was timing out"
+                );
+                Ok(s.runtime.tower_hits[payee][first_hit..]
+                    .iter()
+                    .any(|hit| hit.request == "send_transaction" && hit.fault == timeout)
+                    .then_some(()))
+            })?;
+            self.coverage
+                .record_fired("watchtower:resweep_rpc_timeout", 1);
+            tower.access.set(ChainFault::Healthy);
+            self.watchtower_check(payee)?;
+            self.until("restarted watchtower re-sweeps after RPC recovery", |s| {
+                Ok(s.runtime.chain.commitment_spend(commitment))
+            })?;
+            self.tower(payer)?.enabled.send_replace(true);
+        }
         let reswept_spend = self.finish_onchain_close([payer, payee], channel, commitment)?;
         let reswept_block = match self.runtime.chain.tx_status(reswept_spend) {
             Some(TxStatus::Committed(block_num, ..)) => block_num,
@@ -1772,6 +1978,33 @@ impl Driver {
                 actual <= exp && exp - actual < 100_000_000,
                 "unexpected on-chain payout {actual} for expected {exp} after reorg resweep"
             );
+        }
+
+        if restart_tower {
+            let mut spent_inputs = std::collections::BTreeSet::new();
+            let settlements = self.runtime.chain.commitment_settlements(commitment);
+            ensure!(
+                settlements.contains(&reswept_spend),
+                "missing canonical re-sweep"
+            );
+            for tx_hash in settlements {
+                let tx = self
+                    .runtime
+                    .chain
+                    .confirmed_transaction(tx_hash)
+                    .context("missing canonical settlement transaction")?;
+                for input in tx.input_pts_iter() {
+                    ensure!(
+                        spent_inputs.insert(input.clone()),
+                        "canonical settlements reused {input}"
+                    );
+                    ensure!(
+                        self.runtime.chain.confirmed_spend(&input) == Some(tx_hash),
+                        "canonical spend of {input} disagrees with settlement {tx_hash}"
+                    );
+                }
+            }
+            crate::oracle::WatchtowerWatchSetOracle::audit(&self.runtime)?;
         }
 
         self.coverage.hit("onchain_watchtower_reorg_reswept");

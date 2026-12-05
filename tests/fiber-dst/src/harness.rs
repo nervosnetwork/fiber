@@ -60,6 +60,8 @@ pub(crate) struct Harness {
     pub(crate) secrets: Vec<(String, String)>,
     pub(crate) step_count: u64,
     gossip_history: Vec<BroadcastMessageWithTimestamp>,
+    // A fixture can take ownership of peer advertisement delivery.
+    pub(crate) captured_gossip: Option<Vec<(usize, BroadcastMessageWithTimestamp)>>,
 }
 
 struct ChannelSnapshot {
@@ -90,6 +92,17 @@ impl Harness {
         trace: Trace,
         edges: &[(usize, usize)],
         options: HarnessOptions,
+    ) -> Result<Self> {
+        Self::new_with_shared_watchtower(seed, path, trace, edges, options, None)
+    }
+
+    pub(crate) fn new_with_shared_watchtower(
+        seed: u64,
+        path: &std::path::Path,
+        trace: Trace,
+        edges: &[(usize, usize)],
+        options: HarnessOptions,
+        shared_watchtower: Option<usize>,
     ) -> Result<Self> {
         let _ = fnn::ckb::contracts::try_set_contracts_context(
             fnn::ckb::tests::test_utils::MOCK_CONTEXT
@@ -141,7 +154,13 @@ impl Harness {
             .collect();
         let watchtowers = tower_mode.map(|mode| {
             (0..count)
-                .map(|node| Tower::new(node, mode, trace.clone()))
+                .map(|node| {
+                    let mut tower = Tower::new(node, mode, trace.clone());
+                    if let Some(server) = shared_watchtower {
+                        tower.use_external_server(server);
+                    }
+                    tower
+                })
                 .collect::<Vec<_>>()
         });
         let lsp_slot: LspSlot = Default::default();
@@ -251,12 +270,19 @@ impl Harness {
             .filter(|_| tower_mode == Some(TowerMode::External))
         {
             for (node, tower) in towers.iter().enumerate() {
+                if shared_watchtower.is_some_and(|server| server != node) {
+                    continue;
+                }
                 let tower = tower.clone();
                 let store_path = path.join(tower.name());
                 let disk = SimulatedDisk::new(&store_path).map_err(|error| anyhow!(error))?;
                 watchtower_disks.push(disk.clone());
                 let chain = chain.clone();
-                let key = Privkey::from([(node + 1) as u8; 32]);
+                let key = if shared_watchtower == Some(node) {
+                    Privkey::from([0x57; 32])
+                } else {
+                    Privkey::from([(node + 1) as u8; 32])
+                };
                 world.host(tower.name(), move || {
                     let tower = tower.clone();
                     let path = store_path.clone();
@@ -290,6 +316,7 @@ impl Harness {
             secrets,
             step_count: 0,
             gossip_history: Vec::new(),
+            captured_gossip: None,
         })
     }
 
@@ -334,6 +361,14 @@ impl Harness {
         }
         // Deliver real signed advertisements as a stable batch to each graph.
         let mut nodes = self.nodes.borrow_mut();
+        if let Some(captured) = &mut self.captured_gossip {
+            captured.extend(nodes.iter_mut().enumerate().flat_map(|(node, slot)| {
+                std::mem::take(&mut slot.broadcasts)
+                    .into_iter()
+                    .map(move |message| (node, message))
+            }));
+            return Ok(());
+        }
         let broadcasts: Vec<_> = nodes
             .iter_mut()
             .flat_map(|slot| std::mem::take(&mut slot.broadcasts))

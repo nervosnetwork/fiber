@@ -754,6 +754,264 @@ fn signed_node_announcement(key: &Privkey, ts: u64, label: &str) -> NodeAnnounce
 }
 
 impl Driver {
+    pub(super) fn gossip_partition_reroute(&mut self) -> Result<()> {
+        use ckb_types::packed::OutPoint;
+        use fnn::fiber::channel::{ChannelCommand, ChannelCommandWithId, UpdateCommand};
+        use fnn::fiber::network::{BuildRouterCommand, HopRequire};
+        use fnn::fiber::payment::SendPaymentCommand;
+        use fnn::fiber::types::BroadcastMessageWithTimestamp;
+        use fnn::fiber::FiberActorCommand;
+
+        const AMOUNT: u128 = 10_000;
+        const ALTERNATE_FEE_PPM: u128 = 10_000;
+        const RAISED_FEE_PPM: u128 = 1_000_000;
+        let [ab, bd, ac, cd] = [
+            self.public_edge(0, 1, super::FUNDING_AMOUNT, 0)?,
+            self.public_edge(1, 3, super::FUNDING_AMOUNT, 0)?,
+            self.public_edge(0, 2, super::FUNDING_AMOUNT, 0)?,
+            self.public_edge(2, 3, super::FUNDING_AMOUNT, ALTERNATE_FEE_PPM)?,
+        ];
+        let preferred = [ab, bd];
+        let alternate = [ac, cd];
+        let command = SendPaymentCommand {
+            target_pubkey: Some(self.runtime.peers[3]),
+            amount: Some(AMOUNT),
+            keysend: Some(true),
+            max_fee_amount: Some(AMOUNT * ALTERNATE_FEE_PPM / 1_000_000),
+            max_fee_rate: Some(20),
+            max_parts: Some(1),
+            ..Default::default()
+        };
+        self.step()?;
+        let baseline = self.pay(0, command.clone())?;
+        let session = self.finish_route(baseline, &preferred)?;
+        self.check_successful_route(&session, &[0, 1, 3], &preferred)?;
+        for edge in &preferred {
+            self.check_edge(edge, AMOUNT)?;
+        }
+
+        let outpoint = OutPoint::new(preferred[1].funding_tx.into(), 0);
+        let payer_store = self.runtime.store(0)?;
+        let (announcement_timestamp, announcement) = payer_store
+            .get_latest_channel_announcement(&outpoint)
+            .context("missing original B-D announcement")?;
+        let [pk_a, pk_b] = [self.runtime.peers[0], self.runtime.peers[1]];
+        let is_node1 = announcement.node1_id == pk_b;
+        let route_through_b = BuildRouterCommand {
+            amount: Some(AMOUNT),
+            udt_type_script: None,
+            hops_info: vec![
+                HopRequire {
+                    pubkey: pk_b,
+                    channel_outpoint: Some(OutPoint::new(preferred[0].funding_tx.into(), 0)),
+                },
+                HopRequire {
+                    pubkey: self.runtime.peers[3],
+                    channel_outpoint: Some(outpoint.clone()),
+                },
+            ],
+            final_tlc_expiry_delta: None,
+        };
+        let payer_graph_amount = |driver: &mut Self| -> Result<u128> {
+            let reply = driver.runtime.request(0, |reply| {
+                FiberActorCommand::BuildPaymentRouter(route_through_b.clone(), reply)
+            })?;
+            driver
+                .reply("read B-D fee from the payer's live graph", reply)?
+                .router_hops
+                .first()
+                .map(|hop| hop.amount_received)
+                .context("empty route through B")
+        };
+        let original_update = payer_store
+            .get_latest_channel_update(&outpoint, is_node1)
+            .context("missing original B-D policy")?;
+        ensure!(original_update.tlc_fee_proportional_millionths == 0);
+
+        let mut disks = Vec::new();
+        let mut open_gossip_store = |name| -> Result<_> {
+            let path = self.runtime.storage_root.join(name);
+            disks.push(SimulatedDisk::new(&path).map_err(anyhow::Error::msg)?);
+            open_store_with_migration(&path, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(anyhow::Error::msg)
+        };
+        let store_a = open_gossip_store("partition-gossip-a")?;
+        let store_b = open_gossip_store("partition-gossip-b")?;
+        for store in [&store_a, &store_b] {
+            store.save_channel_announcement(announcement_timestamp, announcement.clone());
+            store.save_channel_update(original_update.clone());
+        }
+        let routes_a = Arc::new(Mutex::new(BTreeMap::new()));
+        let routes_b = Arc::new(Mutex::new(BTreeMap::new()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let (_supervisor, _task, _svc_a, handle_a, _svc_b, handle_b) = rt.block_on(async {
+            tokio::time::pause();
+            let (supervisor, task) = Actor::spawn(None, NoopSupervisor, ()).await?;
+            let (svc_a, handle_a) = GossipService::start_simulated(
+                GossipConfig::simulation(
+                    pk_a,
+                    Duration::from_millis(200),
+                    GossipPolicyConfig::default(),
+                ),
+                store_a.clone(),
+                self.runtime.chain_actor(0)?,
+                self.runtime.chain_client(0)?,
+                None,
+                supervisor.get_cell(),
+                Arc::new(SimGossipTransport {
+                    local: pk_a,
+                    routes: routes_a.clone(),
+                }),
+            )
+            .await;
+            let (svc_b, handle_b) = GossipService::start_simulated(
+                GossipConfig::simulation(
+                    pk_b,
+                    Duration::from_millis(200),
+                    GossipPolicyConfig::default(),
+                ),
+                store_b.clone(),
+                self.runtime.chain_actor(1)?,
+                self.runtime.chain_client(1)?,
+                None,
+                supervisor.get_cell(),
+                Arc::new(SimGossipTransport {
+                    local: pk_b,
+                    routes: routes_b.clone(),
+                }),
+            )
+            .await;
+            Ok::<_, anyhow::Error>((supervisor, task, svc_a, handle_a, svc_b, handle_b))
+        })?;
+        let connect = || -> Result<()> {
+            routes_a.lock().unwrap().insert(1, (pk_b, handle_b.clone()));
+            routes_b.lock().unwrap().insert(1, (pk_a, handle_a.clone()));
+            handle_a.peer_connected(pk_b, TentacleSessionId::from(1), true)?;
+            handle_b.peer_connected(pk_a, TentacleSessionId::from(1), false)?;
+            Ok(())
+        };
+        connect()?;
+        tick_rt(&rt, Duration::from_millis(50));
+        routes_a.lock().unwrap().clear();
+        routes_b.lock().unwrap().clear();
+        handle_a.peer_disconnected(pk_b)?;
+        handle_b.peer_disconnected(pk_a)?;
+        for peer in [1, 2] {
+            self.runtime.partition(0, peer, false);
+        }
+        self.runtime.captured_gossip = Some(Vec::new());
+        let reply = self.runtime.request(1, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: preferred[1].channel,
+                command: ChannelCommand::Update(
+                    UpdateCommand {
+                        enabled: None,
+                        tlc_expiry_delta: None,
+                        tlc_minimum_value: None,
+                        tlc_fee_proportional_millionths: Some(RAISED_FEE_PPM),
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        self.reply("B raises the forwarding fee for B-D", reply)?;
+        let new_update =
+            self.until("B emits a signed fee update", |s| {
+                Ok(s.runtime.captured_gossip.as_ref().unwrap().iter().find_map(
+                    |(origin, message)| match message {
+                        BroadcastMessageWithTimestamp::ChannelUpdate(update)
+                            if *origin == 1
+                                && update.channel_outpoint == outpoint
+                                && update.is_update_of_node_1() == is_node1
+                                && update.tlc_fee_proportional_millionths == RAISED_FEE_PPM =>
+                        {
+                            Some(update.clone())
+                        }
+                        _ => None,
+                    },
+                ))
+            })?;
+        handle_b.try_broadcast(vec![BroadcastMessageWithTimestamp::ChannelUpdate(
+            new_update.clone(),
+        )])?;
+        let fee = |store: &fnn::store::Store| {
+            store
+                .get_latest_channel_update(&outpoint, is_node1)
+                .map(|update| update.tlc_fee_proportional_millionths)
+        };
+        for _ in 0..20 {
+            tick_rt(&rt, Duration::from_millis(50));
+        }
+        ensure!(
+            fee(&store_b) == Some(RAISED_FEE_PPM),
+            "source gossip did not accept B's update"
+        );
+        ensure!(
+            fee(&store_a) == Some(0) && fee(&payer_store) == Some(0),
+            "gossip crossed the partition"
+        );
+
+        ensure!(
+            payer_graph_amount(self)? == AMOUNT,
+            "payer graph changed while partitioned"
+        );
+        for peer in [1, 2] {
+            self.runtime.repair(0, peer, false);
+        }
+        connect()?;
+        for _ in 0..80 {
+            handle_a.tick_maintenance()?;
+            handle_b.tick_maintenance()?;
+            tick_rt(&rt, Duration::from_millis(50));
+            if fee(&store_a) == Some(RAISED_FEE_PPM) {
+                break;
+            }
+        }
+        let received = store_a.get_latest_channel_update(&outpoint, is_node1);
+        ensure!(
+            received.as_ref() == Some(&new_update),
+            "real gossip sync did not deliver B's fee update"
+        );
+        // The simulation NetworkActor uses this event where production subscribes to GossipService.
+        self.runtime.inject_gossip(
+            &[0],
+            vec![BroadcastMessageWithTimestamp::ChannelUpdate(
+                received.context("missing synced update")?,
+            )],
+        )?;
+        self.wait_online(0, 2, &alternate[0].channel)?;
+        self.step()?;
+        ensure!(
+            fee(&payer_store) == Some(RAISED_FEE_PPM),
+            "payer did not apply synced policy"
+        );
+        ensure!(
+            payer_graph_amount(self)? == AMOUNT + AMOUNT * RAISED_FEE_PPM / 1_000_000,
+            "live graph did not incorporate the new forwarding fee"
+        );
+        let rerouted = self.pay(0, command)?;
+        let session = self.finish_route(rerouted, &alternate)?;
+        self.check_successful_route(&session, &[0, 2, 3], &alternate)?;
+        ensure!(
+            session.attempts().count() == 1,
+            "payer tried the stale route before rerouting"
+        );
+        for edge in &preferred {
+            self.check_edge(edge, AMOUNT)?;
+        }
+        self.check_edge(
+            &alternate[0],
+            AMOUNT + AMOUNT * ALTERNATE_FEE_PPM / 1_000_000,
+        )?;
+        self.check_edge(&alternate[1], AMOUNT)?;
+        self.runtime.note(format_args!(
+            "gossip partition kept the old B-D fee until healing; payment={rerouted} settled via C"
+        ));
+        Ok(())
+    }
+
     /// Deterministic subsystem suite exercising ALL FIVE live production subsystems:
     /// - A: `StoreActor<Store>` scheduled/forced backup, real `restore::restore` + `mark_stale_channels`,
     ///   non-empty `mig_20261121_payment_hash_index` migration, `PubSubServerActor` burst, and zero-cache mode
