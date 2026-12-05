@@ -1,7 +1,11 @@
 //! Strict simulation oracles and deterministic coverage accounting for `fiber-dst`.
 
+#[cfg(test)]
+mod log_tests;
+
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::{self, Write as _};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -20,8 +24,9 @@ use fnn::store::{NodeNamespace, Store};
 use fnn::watchtower::WatchtowerStore;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
-use tracing_subscriber::Layer;
+use tracing_subscriber::filter::EnvFilter;
 use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::Layer;
 
 use crate::harness::Harness;
 use crate::host::NAMES;
@@ -48,63 +53,148 @@ pub(crate) struct CapturedError {
 
 #[derive(Default)]
 struct MessageVisitor {
-    message: Option<String>,
-    fields: Vec<String>,
+    message: String,
+    fields: String,
+    has_message: bool,
 }
 
 impl MessageVisitor {
-    fn finish(self) -> String {
-        match (self.message, self.fields.is_empty()) {
-            (Some(msg), true) => msg,
-            (Some(msg), false) => format!("{msg} {}", self.fields.join(" ")),
-            (None, _) => self.fields.join(" "),
+    fn render(&mut self, event: &Event<'_>) -> &str {
+        self.message.clear();
+        self.fields.clear();
+        self.has_message = false;
+        event.record(self);
+        if self.has_message {
+            if !self.fields.is_empty() {
+                self.message.push(' ');
+                self.message.push_str(&self.fields);
+            }
+            &self.message
+        } else {
+            &self.fields
+        }
+    }
+
+    fn field_output(&mut self, field: &Field) -> &mut String {
+        if field.name() == "message" {
+            self.has_message = true;
+            self.message.clear();
+            &mut self.message
+        } else {
+            if !self.fields.is_empty() {
+                self.fields.push(' ');
+            }
+            self.fields.push_str(field.name());
+            self.fields.push('=');
+            &mut self.fields
         }
     }
 }
 
 impl Visit for MessageVisitor {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.message = Some(format!("{value:?}"));
-        } else {
-            self.fields.push(format!("{}={value:?}", field.name()));
-        }
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        write!(self.field_output(field), "{value:?}").expect("format tracing field");
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message = Some(value.to_owned());
-        } else {
-            self.fields.push(format!("{}={value}", field.name()));
-        }
+        self.field_output(field).push_str(value);
     }
 }
 
-/// Shared handle collecting all `tracing::Level::ERROR` events and scanning ALL tracing levels
-/// (`ERROR`/`WARN`/`INFO`/`DEBUG`/`TRACE`) in-place for leaked secrets on the simulation thread.
+thread_local! {
+    static LOG_BUFFER: RefCell<MessageVisitor> = RefCell::default();
+}
+
+#[derive(Default)]
+struct LogSecrets {
+    registered: Vec<(String, String)>,
+    registered_hex: HashMap<[u8; 32], Vec<usize>>,
+    other: Vec<usize>,
+    logged_hex: HashSet<[u8; 32]>,
+}
+
+fn decode_64_hex(hex: &[u8]) -> Option<[u8; 32]> {
+    let mut bytes = [0; 32];
+    (hex.len() == 64 && hex::decode_to_slice(hex, &mut bytes).is_ok()).then_some(bytes)
+}
+
+impl LogSecrets {
+    fn register(&mut self, secrets: &[(String, String)]) {
+        for (label, secret) in secrets {
+            if secret.is_empty() {
+                continue;
+            }
+            let index = self.registered.len();
+            if let Some(bytes) = decode_64_hex(secret.as_bytes()) {
+                self.registered_hex.entry(bytes).or_default().push(index);
+            } else {
+                self.other.push(index);
+            }
+            self.registered.push((label.clone(), secret.clone()));
+        }
+    }
+
+    fn scan(&mut self, rendered: &str) -> Option<&str> {
+        let mut first = None;
+        let mut has_long_hex_run = false;
+        if rendered.len() >= 64 {
+            for token in rendered.as_bytes().split(|byte| !byte.is_ascii_hexdigit()) {
+                has_long_hex_run |= token.len() > 64;
+                if let Some(bytes) = decode_64_hex(token) {
+                    self.logged_hex.insert(bytes);
+                    if let Some(indices) = self.registered_hex.get(&bytes) {
+                        let matching = indices
+                            .iter()
+                            .copied()
+                            .find(|&index| self.registered[index].1.as_bytes() == token);
+                        first = first.into_iter().chain(matching).min();
+                    }
+                }
+            }
+        }
+        // A registered secret can appear as a substring of a longer hexadecimal run.
+        if has_long_hex_run {
+            let matching = self
+                .registered
+                .iter()
+                .position(|(_, secret)| rendered.contains(secret));
+            first = first.into_iter().chain(matching).min();
+        } else {
+            let matching = self
+                .other
+                .iter()
+                .copied()
+                .find(|&index| rendered.contains(&self.registered[index].1));
+            first = first.into_iter().chain(matching).min();
+        }
+        first.map(|index| self.registered[index].0.as_str())
+    }
+}
+
+/// Collects all `tracing::Level::ERROR` events and scans retained tracing events for leaked secrets.
 #[derive(Clone, Default)]
 pub(crate) struct ErrorOracle {
     errors: Arc<Mutex<Vec<CapturedError>>>,
-    secrets: Arc<Mutex<Vec<(String, String)>>>,
+    secrets: Arc<Mutex<LogSecrets>>,
     secret_leaks: Arc<Mutex<Vec<String>>>,
-    logged_hex_tokens: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl ErrorOracle {
-    pub(crate) fn layer(&self) -> ErrorOracleLayer {
+    fn layer(&self) -> ErrorOracleLayer {
         ErrorOracleLayer {
             errors: self.errors.clone(),
             secrets: self.secrets.clone(),
             secret_leaks: self.secret_leaks.clone(),
-            logged_hex_tokens: self.logged_hex_tokens.clone(),
         }
     }
 
     /// Register secret hex strings (node private keys, SDK root/funding keys, Biscuit root seed)
-    /// to detect leaks across all tracing levels in-place.
+    /// to detect leaks in retained tracing events.
     pub(crate) fn register_secrets(&self, secrets: &[(String, String)]) {
-        let mut guard = self.secrets.lock().expect("secret list lock");
-        guard.extend(secrets.iter().cloned());
+        self.secrets
+            .lock()
+            .expect("log secrets lock")
+            .register(secrets);
     }
 
     /// Check captured `ERROR` events against forbidden protocol-violation patterns and verify zero
@@ -211,8 +301,7 @@ impl ErrorOracle {
                 }
             }
         }
-        // Scan captured ERROR log entries and all 64-hex tokens observed across every tracing
-        // level (`ERROR`/`WARN`/`INFO`/`DEBUG`/`TRACE`), catching unrevealed hold-invoice preimages.
+        // Scan captured ERROR entries and retained 64-hex tokens for unrevealed preimages.
         {
             let errors = self.errors.lock().expect("error oracle lock");
             for entry in errors.iter() {
@@ -228,9 +317,12 @@ impl ErrorOracle {
             }
         }
         {
-            let logged_hex = self.logged_hex_tokens.lock().expect("logged hex lock");
+            let logged = self.secrets.lock().expect("log secrets lock");
             for (label, secret_hex) in &secrets {
-                if secret_hex.len() == 64 && logged_hex.contains(secret_hex.as_str()) {
+                if secret_hex.bytes().all(|byte| !byte.is_ascii_uppercase())
+                    && decode_64_hex(secret_hex.as_bytes())
+                        .is_some_and(|bytes| logged.logged_hex.contains(&bytes))
+                {
                     coverage.record_never_violation("never:secret_hygiene_violation");
                     bail!(
                         "SecretHygieneOracle: secret {label} leaked into tracing logs across levels"
@@ -309,83 +401,63 @@ impl ErrorOracle {
     }
 }
 
-fn collect_64_hex_tokens(text: &str, out: &mut BTreeSet<String>) {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_hexdigit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-                i += 1;
-            }
-            if i - start == 64 {
-                out.insert(text[start..i].to_ascii_lowercase());
-            }
-        } else {
-            i += 1;
-        }
-    }
-}
-
-pub(crate) struct ErrorOracleLayer {
+struct ErrorOracleLayer {
     errors: Arc<Mutex<Vec<CapturedError>>>,
-    secrets: Arc<Mutex<Vec<(String, String)>>>,
+    secrets: Arc<Mutex<LogSecrets>>,
     secret_leaks: Arc<Mutex<Vec<String>>>,
-    logged_hex_tokens: Arc<Mutex<BTreeSet<String>>>,
 }
 
-impl<S: Subscriber> Layer<S> for ErrorOracleLayer {
-    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+impl ErrorOracleLayer {
+    fn record_event(&self, event: &Event<'_>, visitor: &mut MessageVisitor) {
         let level = *event.metadata().level();
-        let is_error = level == Level::ERROR;
-        let has_secrets = !self.secrets.lock().expect("secret list lock").is_empty();
-        let mut visitor = MessageVisitor::default();
-        event.record(&mut visitor);
-        let rendered = visitor.finish();
-        if rendered.len() >= 64 {
-            let mut logged_hex = self.logged_hex_tokens.lock().expect("logged hex lock");
-            collect_64_hex_tokens(&rendered, &mut logged_hex);
+        let target = event.metadata().target();
+        let rendered = visitor.render(event);
+        let mut secrets = self.secrets.lock().expect("log secrets lock");
+        if let Some(label) = secrets.scan(rendered) {
+            self.secret_leaks
+                .lock()
+                .expect("secret leak lock")
+                .push(format!("secret {label} appeared in [{level}] {target}"));
         }
-        if has_secrets {
-            let secrets = self.secrets.lock().expect("secret list lock");
-            for (label, secret_hex) in secrets.iter() {
-                if !secret_hex.is_empty() && rendered.contains(secret_hex.as_str()) {
-                    self.secret_leaks
-                        .lock()
-                        .expect("secret leak lock")
-                        .push(format!(
-                            "secret {label} appeared in [{level}] {}",
-                            event.metadata().target()
-                        ));
-                }
-            }
-        }
-        if is_error {
+        drop(secrets);
+        if level == Level::ERROR {
             self.errors
                 .lock()
                 .expect("error oracle lock")
                 .push(CapturedError {
-                    target: event.metadata().target().to_owned(),
-                    message: rendered,
+                    target: target.to_owned(),
+                    message: rendered.to_owned(),
                 });
         }
     }
 }
 
+impl<S: Subscriber> Layer<S> for ErrorOracleLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        LOG_BUFFER.with(|buffer| {
+            if let Ok(mut visitor) = buffer.try_borrow_mut() {
+                self.record_event(event, &mut visitor);
+            } else {
+                self.record_event(event, &mut MessageVisitor::default());
+            }
+        });
+    }
+}
+
 /// Install a scoped thread-local subscriber carrying `ErrorOracleLayer` (plus an optional
-/// `RUST_LOG` stderr fmt layer when `RUST_LOG` is set) for the duration of `f`.
+/// `RUST_LOG` stderr fmt layer when `RUST_LOG` is set) for the duration of `f`. The oracle
+/// scans every event regardless of the formatter's filter.
 pub(crate) fn with_error_oracle<T>(f: impl FnOnce(ErrorOracle) -> T) -> T {
     let oracle = ErrorOracle::default();
-    let layer = oracle.layer();
-    if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
-        let subscriber = tracing_subscriber::registry().with(layer).with(
+    let subscriber = tracing_subscriber::registry().with(oracle.layer());
+    if let Ok(filter) = EnvFilter::try_from_default_env() {
+        let subscriber = subscriber.with(
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
                 .with_filter(filter),
         );
         tracing::subscriber::with_default(subscriber, || f(oracle))
     } else {
-        let subscriber = tracing_subscriber::registry().with(layer);
         tracing::subscriber::with_default(subscriber, || f(oracle))
     }
 }

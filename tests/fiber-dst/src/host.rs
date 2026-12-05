@@ -382,6 +382,7 @@ pub(crate) struct LinkControl {
     adv_delayed_frames: Rc<Cell<u64>>,
     allow_malformed_disconnect: Rc<Cell<bool>>,
     malformed_disconnects: Rc<Cell<u64>>,
+    frame_capture: Rc<Cell<bool>>,
     last_captured: Rc<RefCell<Option<FiberMessage>>>,
     injected_queue: Rc<RefCell<VecDeque<InjectedWireAction>>>,
     injected_notify: watch::Sender<u64>,
@@ -460,6 +461,12 @@ impl LinkControl {
         self.malformed_disconnects.get()
     }
 
+    /// Enable or disable capturing future inbound frames on this link.
+    #[allow(dead_code)]
+    pub fn set_frame_capture(&self, enabled: bool) {
+        self.frame_capture.set(enabled);
+    }
+
     #[allow(dead_code)]
     pub fn last_captured(&self) -> Option<FiberMessage> {
         self.last_captured.borrow().clone()
@@ -514,7 +521,9 @@ impl LinkControl {
     }
 
     fn capture_received_frame(&self, message: &FiberMessage) {
-        *self.last_captured.borrow_mut() = Some(message.clone());
+        if self.frame_capture.get() {
+            *self.last_captured.borrow_mut() = Some(message.clone());
+        }
     }
 
     fn blackhole_received_frame(&self, message: &FiberMessage) -> bool {
@@ -1319,14 +1328,23 @@ impl Host {
                         bytes
                     }
                 };
-                let message = FiberMessage::from_molecule_slice(&bytes)
-                    .map_err(|err| anyhow!("decode outbound FiberMessage: {err}"))?;
-                if let Some(delay) = peer
-                    .control
-                    .next_frame_delay()
-                    .or_else(|| peer.control.next_adv_delay(&message, false))
-                {
-                    let kind = frame_kind(&message);
+                let control = &peer.control;
+                let frame_delay = control.next_frame_delay();
+                let message = (frame_delay.is_some()
+                    || control
+                        .adv_delay
+                        .get()
+                        .is_some_and(|rule| !rule.out_of_order)
+                    || control.duplicate.get().is_some())
+                .then(|| FiberMessage::from_molecule_slice(&bytes))
+                .transpose()
+                .map_err(|err| anyhow!("decode outbound FiberMessage: {err}"))?;
+                if let Some((message, delay)) = message.as_ref().and_then(|message| {
+                    frame_delay
+                        .or_else(|| control.next_adv_delay(message, false))
+                        .map(|delay| (message, delay))
+                }) {
+                    let kind = frame_kind(message);
                     record(
                         &self.trace,
                         format_args!(
@@ -1340,10 +1358,12 @@ impl Host {
                     tokio::time::sleep(delay).await;
                 }
                 peer.control.fail(TcpFault::Write)?;
-                let copies = peer.control.duplicate_copies(&message);
-                let duplicate_kind = (copies > 1).then(|| frame_kind(&message));
+                let copies = message
+                    .as_ref()
+                    .map_or(1, |message| control.duplicate_copies(message));
                 anyhow::ensure!(bytes.len() <= MAX_FRAME_SIZE, "oversized Fiber frame");
-                if let Some(kind) = duplicate_kind {
+                if let Some(message) = message.as_ref().filter(|_| copies > 1) {
+                    let kind = frame_kind(message);
                     record(
                         &self.trace,
                         format_args!(
