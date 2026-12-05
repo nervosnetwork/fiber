@@ -413,6 +413,7 @@ impl Driver {
             let stop = now + TICK * u32::try_from(start + 20)?;
             chaos.begin_payment_wave(seed, now, stop);
             self.chaos = Some(chaos);
+            self.arm_in_wave_chain_faults(seed, topology.nodes, stop);
             let mut in_wave_chaos = InWaveChaosScheduler::new(seed, &edges);
             let outcome = self.drive_payment_wave_with_chaos(
                 "continuous workload",
@@ -420,7 +421,9 @@ impl Driver {
                 &mut [],
                 &mut ledger,
                 Some(&mut in_wave_chaos),
-            )?;
+            );
+            self.clear_in_wave_chain_faults();
+            let outcome = outcome?;
             settled = ledger.check_payments(self, &batch, false)?;
             reconciled = batch.len();
             overlaps = usize::from(outcome.fault_overlapped_payment);
@@ -611,6 +614,11 @@ impl Driver {
             {
                 excluded.push(coop_ch);
             }
+            if let Some(reorg_ch) =
+                self.run_random_active_tlc_force_close_reorg(seed, &edges, &excluded)?
+            {
+                excluded.push(reorg_ch);
+            }
             self.run_random_double_adjacent_force_close(&edges, &excluded, &mut post_rng)?;
             self.run_random_watchtower_early_sweep_and_combined_terminal(
                 &edges,
@@ -632,38 +640,40 @@ impl Driver {
             self.run_seeded_cch_chaos_probe(seed)?;
             self.run_seeded_gossip_stale_spent_chaos_probe(seed)?;
             self.run_random_stale_channel_hold_recovery_probe(&edges, seed)?;
-            let breach_edge;
-            let breach_edges = if edges.iter().any(|edge| {
-                !excluded.contains(&edge.channel)
-                    && self
-                        .runtime
-                        .channel_online(edge.sender, edge.receiver, &edge.channel)
-                    && [edge.sender, edge.receiver].into_iter().all(|node| {
-                        self.runtime
-                            .channel(node, &edge.channel)
-                            .is_some_and(|state| {
-                                !state.tlc_state.waiting_ack && !state.any_tlc_pending()
-                            })
-                    })
-                    && [edge.sender, edge.receiver].into_iter().any(|node| {
-                        self.runtime
-                            .channel(node, &edge.channel)
-                            .is_some_and(|state| state.get_local_balance() >= 100 * 100_000_000)
-                    })
-            }) {
-                edges.as_slice()
-            } else {
-                // Probes earlier in the run can use up the idle CKB channels. The fixed
-                // fixture's A-B fallback is unavailable on some random topologies.
-                let &(from, to) = links
-                    .iter()
-                    .find(|&&(from, to)| self.runtime.link(from, to))
-                    .context("no connected mesh link for the watchtower breach probe")?;
-                breach_edge = self.public_edge(from, to, FUNDING_AMOUNT, 0)?;
-                std::slice::from_ref(&breach_edge)
-            };
-            self.run_seeded_revoked_commitment_breach_probe(seed, breach_edges, &excluded)
-                .context("random watchtower breach probe")?;
+            if !self.is_shared_external_watchtower() {
+                let breach_edge;
+                let breach_edges = if edges.iter().any(|edge| {
+                    !excluded.contains(&edge.channel)
+                        && self
+                            .runtime
+                            .channel_online(edge.sender, edge.receiver, &edge.channel)
+                        && [edge.sender, edge.receiver].into_iter().all(|node| {
+                            self.runtime
+                                .channel(node, &edge.channel)
+                                .is_some_and(|state| {
+                                    !state.tlc_state.waiting_ack && !state.any_tlc_pending()
+                                })
+                        })
+                        && [edge.sender, edge.receiver].into_iter().any(|node| {
+                            self.runtime
+                                .channel(node, &edge.channel)
+                                .is_some_and(|state| state.get_local_balance() >= 100 * 100_000_000)
+                        })
+                }) {
+                    edges.as_slice()
+                } else {
+                    // Probes earlier in the run can use up the idle CKB channels. The fixed
+                    // fixture's A-B fallback is unavailable on some random topologies.
+                    let &(from, to) = links
+                        .iter()
+                        .find(|&&(from, to)| self.runtime.link(from, to))
+                        .context("no connected mesh link for the watchtower breach probe")?;
+                    breach_edge = self.public_edge(from, to, FUNDING_AMOUNT, 0)?;
+                    std::slice::from_ref(&breach_edge)
+                };
+                self.run_seeded_revoked_commitment_breach_probe(seed, breach_edges, &excluded)
+                    .context("random watchtower breach probe")?;
+            }
             self.run_random_pending_offer_eviction_probe(&edges, seed)?;
         }
         // Pillar 4 Global Oracles: Failed-Op Atomicity + Resource & Lifecycle invariants.
@@ -1878,13 +1888,14 @@ impl Driver {
             reorged,
             "random coop-close-reorg expected 1-confirmation tx {close_tx_hash} to reorg"
         );
-        if let Ok(tower) = self.tower(closer) {
+        if let Ok(tower) = self.server_tower(closer) {
             if let Some(store) = tower.store.borrow().clone() {
                 use fnn::watchtower::WatchtowerStore;
+                let owner = self.tower_owner_node_id(closer);
                 let still_watched = store
-                    .get_watch_channels()
+                    .get_watch_channels_with_nodes()
                     .into_iter()
-                    .any(|item| item.channel_id == ch);
+                    .any(|(id, item)| id == owner && item.channel_id == ch);
                 ensure!(
                     still_watched,
                     "random coop-close-reorg: node {} retired watchtower for {ch} on 1st Committed observation before confirmation depth",
@@ -1910,6 +1921,71 @@ impl Driver {
         })?;
         self.coverage.hit("chaos_coop_close_reorg");
         Ok(Some(ch))
+    }
+
+    /// Seeded active-TLC force-close + 1-block shallow reorg probe for `random --chaos`:
+    /// on ~50% of `--chaos` seeds (domain-separated RNG), selects a surviving online edge,
+    /// commits a live hold TLC, force-closes + confirms settlement, triggers a 1-block shallow
+    /// reorg evicting the settlement (and optionally restarts the external watchtower), and
+    /// verifies clean re-sweep, canonical spend uniqueness, watch-set, and payout consistency.
+    fn run_random_active_tlc_force_close_reorg(
+        &mut self,
+        seed: u64,
+        edges: &[Edge],
+        excluded: &[Hash256],
+    ) -> Result<Option<Hash256>> {
+        let mut rng = domain_rng(seed, b"actreorg");
+        if !rng.random_bool(0.5) {
+            return Ok(None);
+        }
+        let min_bal: u128 = 100 * 100_000_000;
+        let candidates: Vec<&Edge> = edges
+            .iter()
+            .filter(|edge| {
+                !excluded.contains(&edge.channel)
+                    && self
+                        .runtime
+                        .channel_online(edge.sender, edge.receiver, &edge.channel)
+                    && [edge.sender, edge.receiver].into_iter().all(|node| {
+                        self.runtime.channel(node, &edge.channel).is_some_and(|st| {
+                            !st.any_tlc_pending()
+                                && !st.tlc_state.waiting_ack
+                                && st.funding_udt_type_script.is_none()
+                        })
+                    })
+                    && [edge.sender, edge.receiver].into_iter().any(|node| {
+                        self.runtime
+                            .channel(node, &edge.channel)
+                            .is_some_and(|st| st.get_local_balance() >= min_bal)
+                    })
+            })
+            .collect();
+        let Some(&edge) = candidates.choose(&mut rng) else {
+            return Ok(None);
+        };
+        let (first, second) = if rng.random() {
+            (edge.sender, edge.receiver)
+        } else {
+            (edge.receiver, edge.sender)
+        };
+        let endpoints = if self
+            .runtime
+            .channel(first, &edge.channel)
+            .is_some_and(|st| st.get_local_balance() >= min_bal)
+        {
+            [first, second]
+        } else {
+            [second, first]
+        };
+        let preimage = Hash256::from(rng.random::<[u8; 32]>());
+        let restart_external_tower = rng.random_bool(0.5);
+        self.active_tlc_force_close_reorg_probe(
+            edge.channel,
+            endpoints,
+            preimage,
+            restart_external_tower,
+        )?;
+        Ok(Some(edge.channel))
     }
 
     /// Generalized double-adjacent force-close probe for `random --chaos`:
@@ -2128,14 +2204,18 @@ impl Driver {
 
         // Crash the relay's external watchtower before preimage reveal so the preimage lands
         // while the relay watchtower is offline, then restart it to exercise preimage-relay retry.
+        // In shared external watchtower mode, payee and relay share the same server, so let payee's
+        // preimage land first and then crash/restart the shared server before settlement.
+        let shared_ext = self.is_shared_external_watchtower();
+        let relay_server = self.tower_server_index(actual_relay);
         let relay_has_ext_tower = self
             .runtime
             .watchtowers
             .as_ref()
-            .and_then(|towers| towers.get(actual_relay))
+            .and_then(|towers| towers.get(relay_server))
             .is_some_and(|t| t.mode == crate::tower::TowerMode::External && *t.enabled.borrow());
-        if relay_has_ext_tower {
-            self.runtime.crash_watchtower(actual_relay);
+        if relay_has_ext_tower && !shared_ext {
+            self.runtime.crash_watchtower(relay_server);
             for _ in 0..3 {
                 self.step()?;
             }
@@ -2151,10 +2231,21 @@ impl Driver {
         })?;
 
         if relay_has_ext_tower {
+            if shared_ext {
+                self.drain_external_watchtowers()?;
+                self.runtime.crash_watchtower(relay_server);
+            }
             for _ in 0..5 {
                 self.step()?;
             }
-            self.runtime.restart_watchtower(actual_relay);
+            self.runtime.restart_watchtower(relay_server);
+            self.until("random double-fc external watchtower restarted", |s| {
+                Ok(s.tower(relay_server)?
+                    .actor
+                    .borrow()
+                    .is_some()
+                    .then_some(()))
+            })?;
             self.coverage
                 .hit("chaos_double_adjacent_fc_watchtower_restart");
         }

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::scenario::faults::metadata_batch_write;
-use crate::scenario::swarm_tower_mode;
+use crate::scenario::{swarm_shared_external_watchtower, swarm_tower_mode};
 use crate::tower::TowerMode;
 
 use super::random::{bfs_distance, is_direct_recovery_pair, swarm_clock_skew};
@@ -27,4 +27,19 @@ fn swarm_samples_each_tower_skew_and_metadata_combination() {
         .collect();
 
     assert_eq!(combinations.len(), 2 * 2 * 4, "{combinations:?}");
+}
+
+#[test]
+fn swarm_samples_shared_external_watchtower_independently_of_tower_mode_and_skew() {
+    let combinations: BTreeSet<_> = (0..256)
+        .map(|seed| {
+            (
+                swarm_tower_mode(seed) == TowerMode::External,
+                swarm_clock_skew(seed).is_positive(),
+                swarm_shared_external_watchtower(seed),
+            )
+        })
+        .collect();
+
+    assert_eq!(combinations.len(), 2 * 2 * 2, "{combinations:?}");
 }

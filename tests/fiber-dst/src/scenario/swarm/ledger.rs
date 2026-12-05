@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use fnn::fiber::channel::{ChannelActorState, ChannelActorStateStore};
 use fnn::fiber::{
     AppliedFlags, Attempt, ChannelConnectivityState, ChannelState, Hash256, PaymentStatus, Pubkey,
@@ -573,12 +573,11 @@ impl<'a> Ledger<'a> {
                 );
             }
 
-            // Per-endpoint lock-script payout check for CKB channels.
+            // Per-endpoint (or shared-watchtower combined) lock-script payout check for CKB channels.
             if states[0].funding_udt_type_script.is_none() {
-                for (side, state) in states.into_iter().enumerate() {
-                    let node = endpoints[side];
+                if driver.is_shared_external_watchtower() {
                     let wallet_lock = crate::chain::SimulatedChain::wallet_lock_script(
-                        fnn::fiber::Privkey::from([(node + 1) as u8; 32]),
+                        fnn::fiber::Privkey::from([0x57; 32]),
                     );
                     let lock_hash: [u8; 32] = wallet_lock
                         .calc_script_hash()
@@ -595,23 +594,67 @@ impl<'a> Ledger<'a> {
                             .coverage
                             .record_never_violation("never:balance_conservation_violation");
                         anyhow::bail!(
-                            "Ledger::audit_close: node {} net on-chain payout underflowed (received={received} < contributed={contributed}) on channel {}",
-                            NAMES[node],
+                            "Ledger::audit_close: shared watchtower net on-chain payout underflowed (received={received} < contributed={contributed}) on channel {}",
                             edge.channel
                         );
                     };
-                    let expected = self.balances[edge_index][side]
-                        .saturating_add(u128::from(state.local_reserved_ckb_amount));
-                    // Expected payout includes reserve before commitment + settlement fees (<= 2 CKB).
-                    if net_payout > expected || expected - net_payout >= 200_000_000 {
+                    let expected_total: u128 = states
+                        .iter()
+                        .enumerate()
+                        .map(|(side, state)| {
+                            self.balances[edge_index][side]
+                                .saturating_add(u128::from(state.local_reserved_ckb_amount))
+                        })
+                        .sum();
+                    // Combined payout includes both endpoints' reserves before commitment + settlement fees (<= 4 CKB).
+                    if net_payout > expected_total || expected_total - net_payout >= 400_000_000 {
                         driver
                             .coverage
                             .record_never_violation("never:balance_conservation_violation");
                         anyhow::bail!(
-                            "Ledger::audit_close: per-endpoint payout mismatch for node {} channel {} commitment={commitment}: net_payout={net_payout} expected={expected}",
-                            NAMES[node],
+                            "Ledger::audit_close: shared watchtower payout mismatch on channel {} commitment={commitment}: net_payout={net_payout} expected_total={expected_total}",
                             edge.channel
                         );
+                    }
+                } else {
+                    for (side, state) in states.into_iter().enumerate() {
+                        let node = endpoints[side];
+                        let wallet_lock = crate::chain::SimulatedChain::wallet_lock_script(
+                            fnn::fiber::Privkey::from([(node + 1) as u8; 32]),
+                        );
+                        let lock_hash: [u8; 32] = wallet_lock
+                            .calc_script_hash()
+                            .as_slice()
+                            .try_into()
+                            .expect("32-byte script hash");
+                        let received = terminal_by_lock.get(&lock_hash).copied().unwrap_or(0);
+                        let contributed = external_inputs_by_lock
+                            .get(&lock_hash)
+                            .copied()
+                            .unwrap_or(0);
+                        let Some(net_payout) = received.checked_sub(contributed) else {
+                            driver
+                                .coverage
+                                .record_never_violation("never:balance_conservation_violation");
+                            anyhow::bail!(
+                                "Ledger::audit_close: node {} net on-chain payout underflowed (received={received} < contributed={contributed}) on channel {}",
+                                NAMES[node],
+                                edge.channel
+                            );
+                        };
+                        let expected = self.balances[edge_index][side]
+                            .saturating_add(u128::from(state.local_reserved_ckb_amount));
+                        // Expected payout includes reserve before commitment + settlement fees (<= 2 CKB).
+                        if net_payout > expected || expected - net_payout >= 200_000_000 {
+                            driver
+                                .coverage
+                                .record_never_violation("never:balance_conservation_violation");
+                            anyhow::bail!(
+                                "Ledger::audit_close: per-endpoint payout mismatch for node {} channel {} commitment={commitment}: net_payout={net_payout} expected={expected}",
+                                NAMES[node],
+                                edge.channel
+                            );
+                        }
                     }
                 }
             }
@@ -1257,44 +1300,36 @@ mod tests {
             previous: None,
         };
         ledger.record(&peers, &receipt).unwrap();
-        assert!(
-            ledger
-                .record(&peers, &receipt)
-                .unwrap_err()
-                .to_string()
-                .contains("duplicate durable fulfillment")
-        );
+        assert!(ledger
+            .record(&peers, &receipt)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate durable fulfillment"));
 
         receipt.id = 1;
-        assert!(
-            ledger
-                .record(&peers, &receipt)
-                .unwrap_err()
-                .to_string()
-                .contains("fulfilled attempt 1 more than once")
-        );
+        assert!(ledger
+            .record(&peers, &receipt)
+            .unwrap_err()
+            .to_string()
+            .contains("fulfilled attempt 1 more than once"));
 
         receipt.node = peers[1];
         receipt.offered = false;
         receipt.attempt = None;
         receipt.id = 0;
         receipt.amount = 99;
-        assert!(
-            ledger
-                .record(&peers, &receipt)
-                .unwrap_err()
-                .to_string()
-                .contains("channel endpoints disagree")
-        );
+        assert!(ledger
+            .record(&peers, &receipt)
+            .unwrap_err()
+            .to_string()
+            .contains("channel endpoints disagree"));
         receipt.amount = 100;
         ledger.record(&peers, &receipt).unwrap();
         receipt.id = 1;
-        assert!(
-            ledger
-                .record(&peers, &receipt)
-                .unwrap_err()
-                .to_string()
-                .contains("overpaid invoice")
-        );
+        assert!(ledger
+            .record(&peers, &receipt)
+            .unwrap_err()
+            .to_string()
+            .contains("overpaid invoice"));
     }
 }

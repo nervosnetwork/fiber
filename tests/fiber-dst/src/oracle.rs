@@ -3040,17 +3040,26 @@ impl WatchtowerWatchSetOracle {
         let Some(towers) = &harness.watchtowers else {
             return Ok(());
         };
+        let shared_external = harness.watchtower_disks.len() == 1
+            && towers.len() > 1
+            && towers[0].mode == crate::tower::TowerMode::External;
         for (node, tower) in towers.iter().enumerate().take(harness.peers.len()) {
-            if !harness.node_available(node) || !*tower.enabled.borrow() {
+            let server_tower = if shared_external { &towers[0] } else { tower };
+            if !harness.node_available(node) || !*server_tower.enabled.borrow() {
                 continue;
             }
-            let Some(tower_store) = tower.store.borrow().clone() else {
+            let Some(tower_store) = server_tower.store.borrow().clone() else {
                 continue;
+            };
+            let owner_node_id = if shared_external {
+                NodeId::from_bytes(vec![node as u8 + 1])
+            } else {
+                NodeId::local()
             };
             let all_watched = tower_store.get_watch_channels_with_nodes();
             let watched_map: BTreeMap<Hash256, &fnn::watchtower::ChannelData> = all_watched
                 .iter()
-                .filter(|(owner, _)| *owner == NodeId::local())
+                .filter(|(owner, _)| *owner == owner_node_id)
                 .map(|(_, data)| (data.channel_id, data))
                 .collect();
             let node_store = harness.store(node)?;
@@ -3062,7 +3071,7 @@ impl WatchtowerWatchSetOracle {
                         bail!(
                             "WatchtowerWatchSetOracle: node {} active ChannelReady channel {channel_id} is missing from {} watchtower store",
                             NAMES[node],
-                            tower.name(),
+                            server_tower.name(),
                         );
                     };
                     audit_watchtower_channel_parity(
@@ -3085,14 +3094,14 @@ impl WatchtowerWatchSetOracle {
                         "WatchtowerWatchSetOracle: node {} closing channel {channel_id} ({:?}) was prematurely removed from {} watchtower store before on-chain settlement completed",
                         NAMES[node],
                         state.state,
-                        tower.name(),
+                        server_tower.name(),
                     );
                     audit_closing_channel_watch_preimages(
                         &format!("node {}", NAMES[node]),
                         &state,
                         &node_store,
                         &tower_store,
-                        &NodeId::local(),
+                        &owner_node_id,
                     )?;
                 } else if matches!(
                     state.state,
@@ -3102,7 +3111,7 @@ impl WatchtowerWatchSetOracle {
                         !watched_map.contains_key(&channel_id),
                         "WatchtowerWatchSetOracle: node {} aborted channel {channel_id} left orphan watchtower row in {}",
                         NAMES[node],
-                        tower.name(),
+                        server_tower.name(),
                     );
                 }
             }

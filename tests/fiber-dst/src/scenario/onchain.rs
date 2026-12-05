@@ -487,7 +487,14 @@ impl Driver {
                 .chain
                 .watchtower_wallet_capacity(fnn::fiber::Privkey::from([(node + 1) as u8; 32]))
         };
+        let shared_wallet_capacity = |driver: &Driver| {
+            driver
+                .runtime
+                .chain
+                .watchtower_wallet_capacity(fnn::fiber::Privkey::from([0x57; 32]))
+        };
         let initial = endpoints.map(|node| wallet_capacity(node, self));
+        let initial_shared = shared_wallet_capacity(self);
         let payment = HashAlgorithm::CkbHash.hash(preimage).into();
         let payee_key = fnn::fiber::Privkey::from([(payee + 1) as u8; 32]);
         let invoice = InvoiceBuilder::new(Currency::Fibd)
@@ -553,27 +560,28 @@ impl Driver {
 
         let commitment = self.confirm_force_close(channel, payer, payee)?;
         ensure!(self.runtime.chain.confirmed_spend(&funding) == Some(commitment));
-        let tower = self.tower(payee)?.clone();
-        let tower_store = tower
+        let client_tower = self.tower(payee)?.clone();
+        let server_idx = self.tower_server_index(payee);
+        let server_tower = self.tower(server_idx)?.clone();
+        let owner_node_id = self.tower_owner_node_id(payee);
+        let tower_store = server_tower
             .store
             .borrow()
             .clone()
             .context("watchtower store unavailable")?;
-        let external = tower.mode == TowerMode::External;
-        let failures = tower.preimage_failures();
+        let external = client_tower.mode == TowerMode::External;
+        let failures = client_tower.preimage_failures();
         if external {
             self.until(
                 "external watchtowers persist the confirmed commitment snapshot",
                 |s| {
                     for node in endpoints {
-                        let tower = s.tower(node)?;
+                        let tower = s.server_tower(node)?;
                         let store = tower.store.borrow();
                         let store = store.as_ref().context("watchtower store unavailable")?;
-                        if !s
-                            .runtime
-                            .chain
-                            .watchtower_matches_commitment(store, &channel, commitment)
-                        {
+                        if !s.watchtower_matches_commitment_for_node(
+                            store, node, &channel, commitment,
+                        ) {
                             return Ok(None);
                         }
                     }
@@ -588,11 +596,11 @@ impl Driver {
             self.until("external watchtower RPC fails during the partition", |_| {
                 ensure!(
                     tower_store
-                        .get_watch_preimage(&NodeId::local(), &payment)
+                        .get_watch_preimage(&owner_node_id, &payment)
                         .is_none(),
                     "external watchtower received the preimage through the partition"
                 );
-                Ok((tower.preimage_failures() > failures).then_some(()))
+                Ok((client_tower.preimage_failures() > failures).then_some(()))
             })?;
             self.runtime.note(format_args!(
                 "{} external watchtower RPC create_preimage failed during partition",
@@ -601,40 +609,39 @@ impl Driver {
             self.runtime.set_tower_partition(payee, false)?;
             // Exercise every external watchtower RPC fault & auth rejection probe + SQLite disk fault.
             // 1. DropRequest
-            let hits_before = tower.rpc.hits();
-            tower.rpc.set_fault(Some(TowerRpcFault::DropRequest {
+            let hits_before = client_tower.rpc.hits();
+            client_tower.rpc.set_fault(Some(TowerRpcFault::DropRequest {
                 method: Some("create_preimage"),
                 once: true,
             }));
             self.reveal_preimage(payee, payment, preimage)?;
             self.until("external watchtower DropRequest fault hits", |_| {
-                Ok((tower.rpc.hits() > hits_before).then_some(()))
+                Ok((client_tower.rpc.hits() > hits_before).then_some(()))
             })?;
-            // 2. Fatal watchtower SQLite disk fault (`watchtower_disks[payee]`) BEFORE preimage
+            // 2. Fatal watchtower SQLite disk fault (`watchtower_disks[server_idx]`) BEFORE preimage
             // is persisted so `create_preimage` performs a genuine SQLite write -> crash & restart!
-            if payee < self.runtime.watchtower_disks.len() {
+            if server_idx < self.runtime.watchtower_disks.len() {
                 self.coverage.arm("watchtower_sqlite_write_io");
-                let wt_disk = self.runtime.watchtower_disks[payee].clone();
+                let wt_disk = self.runtime.watchtower_disks[server_idx].clone();
                 wt_disk.arm(crate::sqlite_vfs::DiskFault::WriteIo);
                 self.reveal_preimage(payee, payment, preimage)?;
                 self.until("external watchtower hits WriteIo SQLite fault", |_| {
                     Ok(wt_disk.fatal_hit().is_some().then_some(()))
                 })?;
                 self.coverage.record_fired("watchtower_sqlite_write_io", 1);
-                self.runtime.crash_watchtower(payee);
+                self.runtime.crash_watchtower(server_idx);
                 wt_disk.clear();
-                self.runtime.restart_watchtower(payee);
+                self.runtime.restart_watchtower(server_idx);
                 self.until(
                     "external watchtower restarts cleanly after SQLite fault",
                     |_| {
-                        Ok(
-                            (tower.actor.borrow().is_some() && tower.store.borrow().is_some())
-                                .then_some(()),
-                        )
+                        Ok((server_tower.actor.borrow().is_some()
+                            && server_tower.store.borrow().is_some())
+                        .then_some(()))
                     },
                 )?;
                 // Verify watch channel record persisted cleanly across SQLite crash/restart.
-                let restarted_store = tower
+                let restarted_store = server_tower
                     .store
                     .borrow()
                     .clone()
@@ -648,7 +655,11 @@ impl Driver {
                 );
             }
             // Refresh store handle after potential watchtower restart.
-            let tower_store = tower.store.borrow().clone().context("watchtower store")?;
+            let tower_store = server_tower
+                .store
+                .borrow()
+                .clone()
+                .context("watchtower store")?;
             // 3. AuthRejectionProbe + PartialFrameEof + DelayRequest + DropResponseAfterCommit
             //    + ConcurrentDuplicateRequest + DuplicateRequest.
             for fault in [
@@ -680,32 +691,38 @@ impl Driver {
                     once: true,
                 },
             ] {
-                let before = tower.rpc.hits();
-                tower.rpc.set_fault(Some(fault));
+                let before = client_tower.rpc.hits();
+                client_tower.rpc.set_fault(Some(fault));
                 self.reveal_preimage(payee, payment, preimage)?;
                 self.until("external watchtower RPC fault hits", |_| {
-                    Ok((tower.rpc.hits() > before).then_some(()))
+                    Ok((client_tower.rpc.hits() > before).then_some(()))
                 })?;
             }
             self.until(
                 "external watchtower persists the preimage after network & RPC fault recovery",
                 |_| {
-                    Ok((tower_store.get_watch_preimage(&NodeId::local(), &payment)
-                        == Some(preimage)
-                        && tower.rpc.duplicates_sent() >= 2
-                        && tower.rpc.responses_dropped() >= 1)
-                        .then_some(()))
+                    Ok(
+                        (tower_store.get_watch_preimage(&owner_node_id, &payment)
+                            == Some(preimage)
+                            && client_tower.rpc.duplicates_sent() >= 2
+                            && client_tower.rpc.responses_dropped() >= 1)
+                            .then_some(()),
+                    )
                 },
             )?;
             self.runtime.note(format_args!(
                 "{} external watchtower RPC & SQLite recovery verified with preimage",
-                tower.name()
+                server_tower.name()
             ));
         }
 
         self.exercise_watchtower_faults(endpoints, payee, commitment)?;
         // Refresh tower_store handle in case external watchtower restarted after SQLite fault.
-        let tower_store = tower.store.borrow().clone().context("watchtower store")?;
+        let tower_store = server_tower
+            .store
+            .borrow()
+            .clone()
+            .context("watchtower store")?;
         if external {
             self.runtime.crash(payee);
             let receipt = self.until(
@@ -721,7 +738,7 @@ impl Driver {
                         }
                     }
                     Ok(tower_store
-                        .get_onchain_tlc_settlement(&NodeId::local(), &channel, tlc_id, &payment)
+                        .get_onchain_tlc_settlement(&owner_node_id, &channel, tlc_id, &payment)
                         .filter(|_| s.runtime.chain.commitment_settled(commitment)))
                 },
             )?;
@@ -731,7 +748,7 @@ impl Driver {
             );
             self.runtime.note(format_args!(
                 "{} external watchtower settled while {} offline commitment={commitment} receipt={}",
-                tower.name(), NAMES[payee], receipt.tx_hash,
+                server_tower.name(), NAMES[payee], receipt.tx_hash,
             ));
             self.runtime.restart(payee);
             self.until("protected node and local chain observer restarted", |s| {
@@ -763,18 +780,31 @@ impl Driver {
             receipt.preimage == Some(preimage),
             "watchtower recorded the wrong preimage"
         );
-        let payout =
-            [0, 1].map(|side| wallet_capacity(endpoints[side], self).checked_sub(initial[side]));
-        let [Some(payer_payout), Some(payee_payout)] = payout else {
-            anyhow::bail!("settlement did not credit both wallets: {payout:?}");
-        };
-        // The on-chain payout includes reserves and pays CKB fees; off-chain snapshots stay frozen.
-        for (actual, expected) in [payer_payout, payee_payout].into_iter().zip(expected) {
+        let (payer_payout, payee_payout) = if self.is_shared_external_watchtower() {
+            let shared_payout = shared_wallet_capacity(self)
+                .checked_sub(initial_shared)
+                .context("shared watchtower wallet was not credited by settlement")?;
+            let expected_total = expected[0] + expected[1];
             ensure!(
-                actual <= expected && expected - actual < 100_000_000,
-                "unexpected on-chain payout {actual} for {expected} before chain fees"
+                shared_payout <= expected_total && expected_total - shared_payout < 200_000_000,
+                "unexpected shared watchtower on-chain payout {shared_payout} for {expected_total} before chain fees"
             );
-        }
+            (shared_payout, 0)
+        } else {
+            let payout = [0, 1]
+                .map(|side| wallet_capacity(endpoints[side], self).checked_sub(initial[side]));
+            let [Some(payer_payout), Some(payee_payout)] = payout else {
+                anyhow::bail!("settlement did not credit both wallets: {payout:?}");
+            };
+            // The on-chain payout includes reserves and pays CKB fees; off-chain snapshots stay frozen.
+            for (actual, expected) in [payer_payout, payee_payout].into_iter().zip(expected) {
+                ensure!(
+                    actual <= expected && expected - actual < 100_000_000,
+                    "unexpected on-chain payout {actual} for {expected} before chain fees"
+                );
+            }
+            (payer_payout, payee_payout)
+        };
         self.runtime.note(format_args!("watchtower settled in-flight TLC {payment} commitment={commitment} spend={spend} receipt={} payouts=[{payer_payout}, {payee_payout}]", receipt.tx_hash));
         Ok(())
     }
@@ -795,13 +825,13 @@ impl Driver {
         ));
         for node in endpoints {
             self.tower(node)?.enabled.send_replace(true);
+            self.server_tower(node)?.enabled.send_replace(true);
         }
         self.until("both watchtowers running", |s| {
             let [a, b] = endpoints;
-            Ok(
-                (s.tower(a)?.actor.borrow().is_some() && s.tower(b)?.actor.borrow().is_some())
-                    .then_some(()),
-            )
+            Ok((s.server_tower(a)?.actor.borrow().is_some()
+                && s.server_tower(b)?.actor.borrow().is_some())
+            .then_some(()))
         })
     }
 
@@ -811,17 +841,18 @@ impl Driver {
         node: usize,
         commitment: Hash256,
     ) -> Result<()> {
-        let tower = self.tower(node)?.clone();
+        let server = self.tower_server_index(node);
+        let tower = self.tower(server)?.clone();
         let access = &tower.access;
         let endpoint = ChainEndpoint::Watchtower;
-        let first_hit = self.runtime.tower_hits[node].len();
+        let first_hit = self.runtime.tower_hits[server].len();
         access.set_for(endpoint, "get_transactions", ChainFault::Offline);
         let actor = tower.actor.borrow().clone().context("watchtower offline")?;
         let mailbox = slow_mailbox(&actor.get_cell(), Duration::from_millis(20));
         self.watchtower_check(node)?;
         self.until("watchtower scan waits in the mailbox", |s| {
             ensure!(
-                s.runtime.tower_hits[node].len() == first_hit,
+                s.runtime.tower_hits[server].len() == first_hit,
                 "scan reached the indexer while the mailbox was delayed"
             );
             Ok((mailbox.hits() == 1).then_some(()))
@@ -831,7 +862,7 @@ impl Driver {
         drop(mailbox);
 
         self.until("watchtower blocked on the indexer", |s| {
-            Ok(s.runtime.tower_hits[node][first_hit..]
+            Ok(s.runtime.tower_hits[server][first_hit..]
                 .iter()
                 .any(|hit| hit.endpoint == endpoint && hit.fault == ChainFault::Offline)
                 .then_some(()))
@@ -860,7 +891,7 @@ impl Driver {
                 s.runtime.chain.commitment_spend(commitment).is_none(),
                 "timed out submission spent the commitment"
             );
-            if s.runtime.tower_hits[node][first_hit..]
+            if s.runtime.tower_hits[server][first_hit..]
                 .iter()
                 .any(|hit| hit.endpoint == endpoint && hit.request == "send_transaction")
             {
@@ -902,7 +933,7 @@ impl Driver {
 
     pub(super) fn scan_onchain(&self, nodes: impl IntoIterator<Item = usize>) -> Result<()> {
         for node in nodes {
-            let tower = self.tower(node)?;
+            let tower = self.server_tower(node)?;
             if let Some(actor) = tower.actor.borrow().as_ref() {
                 crate::host::send(actor, WatchtowerMessage::PeriodicCheck)?;
             }
@@ -922,6 +953,73 @@ impl Driver {
         Ok(())
     }
 
+    pub(super) fn is_shared_external_watchtower(&self) -> bool {
+        self.runtime.watchtowers.as_ref().is_some_and(|towers| {
+            towers.len() > 1
+                && towers[0].mode == TowerMode::External
+                && self.runtime.watchtower_disks.len() == 1
+        })
+    }
+
+    pub(super) fn tower_server_index(&self, node: usize) -> usize {
+        if self.is_shared_external_watchtower() {
+            0
+        } else {
+            node
+        }
+    }
+
+    pub(super) fn tower_owner_node_id(&self, node: usize) -> NodeId {
+        if self.is_shared_external_watchtower() {
+            NodeId::from_bytes(vec![node as u8 + 1])
+        } else {
+            NodeId::local()
+        }
+    }
+
+    pub(super) fn server_tower(&self, node: usize) -> Result<&Tower> {
+        self.tower(self.tower_server_index(node))
+    }
+
+    pub(super) fn watchtower_matches_commitment_for_node(
+        &self,
+        store: &fnn::store::Store,
+        node: usize,
+        channel_id: &Hash256,
+        commitment: Hash256,
+    ) -> bool {
+        if !self.is_shared_external_watchtower() {
+            return self
+                .runtime
+                .chain
+                .watchtower_matches_commitment(store, channel_id, commitment);
+        }
+        let Some(lock) = self
+            .runtime
+            .chain
+            .confirmed_transaction(commitment)
+            .and_then(|tx| tx.output(0))
+            .map(|output| output.lock())
+        else {
+            return false;
+        };
+        let owner = self.tower_owner_node_id(node);
+        let Some((_, channel)) = store
+            .get_watch_channels_with_nodes()
+            .into_iter()
+            .find(|(id, ch)| *id == owner && ch.channel_id == *channel_id)
+        else {
+            return false;
+        };
+        let superseded = store.get_superseded_remote_settlements(&owner, channel_id);
+        fnn::fiber::onchain_tlc_reconcile::verify_and_select_settlement_data_with_superseded(
+            &channel,
+            &superseded,
+            &lock,
+        )
+        .is_some()
+    }
+
     pub(super) fn tower(&self, node: usize) -> Result<&Tower> {
         Ok(&self
             .runtime
@@ -931,7 +1029,7 @@ impl Driver {
     }
 
     pub(super) fn watchtower_check(&self, node: usize) -> Result<()> {
-        let tower = self.tower(node)?;
+        let tower = self.server_tower(node)?;
         let actor = tower.actor.borrow();
         crate::host::send(
             actor.as_ref().context("watchtower offline")?,
@@ -2180,6 +2278,352 @@ impl Driver {
         self.coverage.hit("onchain_timeout_preimage_race_won");
         self.runtime.note(format_args!(
             "onchain_timeout_preimage_race passed: commitment={commitment} spend={spend} tlc_expiry={tlc_expiry} payouts=[{payer_payout}, {payee_payout}]"
+        ));
+        Ok(())
+    }
+
+    /// Seeded active-TLC force-close + 1-block shallow reorg probe for `random --chaos`:
+    /// commits a live hold TLC on an existing online channel, force-closes and confirms
+    /// watchtower settlement, triggers a 1-block shallow reorg evicting the settlement tx(s)
+    /// while keeping the commitment confirmed (optionally restarting the external watchtower),
+    /// and verifies autonomous re-sweep, exact canonical spend uniqueness, watch-set integrity,
+    /// and payout consistency.
+    pub(super) fn active_tlc_force_close_reorg_probe(
+        &mut self,
+        channel: Hash256,
+        endpoints: [usize; 2],
+        preimage: Hash256,
+        restart_external_tower: bool,
+    ) -> Result<()> {
+        use ckb_types::core::tx_pool::TxStatus;
+
+        let [payer, payee] = endpoints;
+        self.start_watchtowers(endpoints)?;
+        self.drain_external_watchtowers()?;
+        let wallet_capacity = |node: usize, driver: &Driver| {
+            driver
+                .runtime
+                .chain
+                .watchtower_wallet_capacity(fnn::fiber::Privkey::from([(node + 1) as u8; 32]))
+        };
+        let shared_wallet_capacity = |driver: &Driver| {
+            driver
+                .runtime
+                .chain
+                .watchtower_wallet_capacity(fnn::fiber::Privkey::from([0x57; 32]))
+        };
+        let initial = [payer, payee].map(|node| wallet_capacity(node, self));
+        let initial_shared = shared_wallet_capacity(self);
+
+        let [from, to] = endpoints.map(|node| {
+            self.runtime
+                .channel(node, &channel)
+                .context("active-tlc reorg missing channel state")
+        });
+        let from = from?;
+        let to = to?;
+        let funding = from
+            .get_funding_transaction_outpoint()
+            .context("active-tlc reorg funding output")?;
+        let amount = (1_000 * 100_000_000).min(from.get_local_balance());
+        ensure!(
+            amount > 0,
+            "no available balance for active-tlc reorg probe"
+        );
+        let expected = [
+            from.get_local_balance() + u128::from(from.local_reserved_ckb_amount) - amount,
+            to.get_local_balance() + u128::from(to.local_reserved_ckb_amount) + amount,
+        ];
+
+        let payment: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let payee_key = fnn::fiber::Privkey::from([(payee + 1) as u8; 32]);
+        let invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(amount))
+            .payment_hash(payment)
+            .payee_pub_key(self.runtime.peers[payee].into())
+            .build_with_sign(|message| {
+                secp256k1::SECP256K1.sign_ecdsa_recoverable(message, &payee_key.0)
+            })?;
+        let invoice_string = invoice.to_string();
+        let mut reply = self.runtime.request(payee, |reply| {
+            FiberActorCommand::AddInvoice(invoice, None, reply)
+        })?;
+        self.until("active-tlc reorg hold invoice recorded", |_| {
+            receive(&mut reply)?.transpose().map_err(Into::into)
+        })?;
+        let reply = self.runtime.request(payer, |reply| {
+            FiberActorCommand::SendPaymentWithRouter(
+                SendPaymentWithRouterCommand {
+                    invoice: Some(invoice_string),
+                    router: vec![RouterHop {
+                        target: self.runtime.peers[payee],
+                        channel_outpoint: funding.clone(),
+                        amount_received: amount,
+                        incoming_tlc_expiry: DEFAULT_FINAL_TLC_EXPIRY_DELTA,
+                    }],
+                    ..Default::default()
+                },
+                reply,
+            )
+        })?;
+        ensure!(
+            self.reply("submit active-tlc reorg payment", reply)?
+                .payment_hash
+                == payment
+        );
+
+        let tlc_id = self.until("both nodes committed held TLC for active-tlc reorg", |s| {
+            let received = s.runtime.nodes.borrow()[payee]
+                .node
+                .as_ref()
+                .and_then(|node| node.store.get_invoice_status(&payment))
+                == Some(CkbInvoiceStatus::Received);
+            let [f, t] = [payer, payee].map(|node| s.runtime.channel(node, &channel));
+            let Some((f, t)) = f.zip(t) else {
+                return Ok(None);
+            };
+            if !received || f.tlc_state.waiting_ack || t.tlc_state.waiting_ack {
+                return Ok(None);
+            }
+            let found = t
+                .tlc_state
+                .all_tlcs()
+                .find(|tlc| tlc.payment_hash == payment)
+                .map(|tlc| tlc.tlc_id);
+            Ok(found)
+        })?;
+        self.drain_external_watchtowers()?;
+
+        let commitment = self.confirm_force_close(channel, payer, payee)?;
+        ensure!(self.runtime.chain.confirmed_spend(&funding) == Some(commitment));
+
+        self.reveal_preimage(payee, payment, preimage)?;
+        self.drain_external_watchtowers()?;
+        self.advance_clock_by(10_000);
+
+        let first_spend = self.until(
+            "watchtower confirms initial active-tlc settlement tx before reorg",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(25) {
+                    s.watchtower_check(payee)?;
+                }
+                Ok(s.runtime.chain.commitment_spend(commitment))
+            },
+        )?;
+        let first_block = match self.runtime.chain.tx_status(first_spend) {
+            Some(TxStatus::Committed(block_num, ..)) => block_num,
+            other => anyhow::bail!(
+                "expected initial active-tlc settlement {first_spend} to be Committed, got {other:?}"
+            ),
+        };
+
+        let is_external = self.tower(payee)?.mode == TowerMode::External;
+        let do_restart = restart_external_tower && is_external;
+        let payee_server = self.tower_server_index(payee);
+        let payer_server = self.tower_server_index(payer);
+        if do_restart {
+            let recovery_tower = self.tower(payee_server)?.clone();
+            let store = recovery_tower
+                .store
+                .borrow()
+                .clone()
+                .context("missing external watchtower store before active-tlc reorg restart")?;
+            ensure!(
+                self.watchtower_matches_commitment_for_node(&store, payee, &channel, commitment),
+                "external watchtower lost commitment snapshot before active-tlc reorg restart"
+            );
+            if payer_server != payee_server {
+                self.tower(payer_server)?.enabled.send_replace(false);
+                self.until("payer external watchtower stopped before reorg", |s| {
+                    Ok(s.tower(payer_server)?
+                        .actor
+                        .borrow()
+                        .is_none()
+                        .then_some(()))
+                })?;
+            }
+            self.runtime.crash_watchtower(payee_server);
+            self.until("payee external watchtower stopped before reorg", |s| {
+                Ok(s.tower(payee_server)?
+                    .actor
+                    .borrow()
+                    .is_none()
+                    .then_some(()))
+            })?;
+        }
+
+        // 1-block shallow reorg: evict all confirmed settlement txs descending from `commitment`
+        // in reverse order while keeping `commitment` itself confirmed on chain.
+        let mut settlement_chain = Vec::new();
+        let mut cursor = first_spend;
+        loop {
+            settlement_chain.push(cursor);
+            let next_spend = self
+                .runtime
+                .chain
+                .confirmed_spend(&ckb_types::packed::OutPoint::new(cursor.into(), 0));
+            match next_spend {
+                Some(next) if next != cursor => cursor = next,
+                _ => break,
+            }
+        }
+        for tx_hash in settlement_chain.iter().rev() {
+            let reorged = self.runtime.chain.reorg_committed_tx(*tx_hash);
+            ensure!(
+                reorged,
+                "active-tlc reorg failed to evict settlement tx {tx_hash}"
+            );
+        }
+        ensure!(
+            matches!(
+                self.runtime.chain.tx_status(commitment),
+                Some(TxStatus::Committed(..))
+            ),
+            "commitment tx {commitment} must remain confirmed across active-tlc settlement reorg"
+        );
+        ensure!(
+            self.runtime.chain.commitment_spend(commitment).is_none()
+                && !self.runtime.chain.commitment_settled(commitment),
+            "commitment cell must be live/unspent immediately after active-tlc settlement reorg"
+        );
+        self.runtime.note(format_args!(
+            "random active-tlc-force-close-reorg evicted={settlement_chain:?} first_block={first_block} commitment={commitment} restart_tower={do_restart}"
+        ));
+
+        // Advance past WATCHTOWER_HOLD_MS (30 min, well before 24h HTLC expiry) so fee cells
+        // leave mempool-hold and the new canonical fork is strictly higher.
+        self.advance_clock_by(31 * 60 * 1000);
+
+        if do_restart {
+            self.runtime.restart_watchtower(payee_server);
+            self.until(
+                "external watchtower restarted after active-tlc reorg",
+                |s| {
+                    Ok(s.tower(payee_server)?
+                        .actor
+                        .borrow()
+                        .is_some()
+                        .then_some(()))
+                },
+            )?;
+            if payer_server != payee_server {
+                self.tower(payer_server)?.enabled.send_replace(true);
+                self.until("payer external watchtower re-enabled after reorg", |s| {
+                    Ok(s.tower(payer_server)?
+                        .actor
+                        .borrow()
+                        .is_some()
+                        .then_some(()))
+                })?;
+            }
+            self.coverage
+                .hit("chaos_active_tlc_reorg_watchtower_restart");
+        }
+
+        let reswept_spend = self.finish_onchain_close([payer, payee], channel, commitment)?;
+        let reswept_block = match self.runtime.chain.tx_status(reswept_spend) {
+            Some(TxStatus::Committed(block_num, ..)) => block_num,
+            other => anyhow::bail!(
+                "expected reswept active-tlc settlement {reswept_spend} to be Committed, got {other:?}"
+            ),
+        };
+        ensure!(
+            reswept_spend != first_spend || reswept_block > first_block,
+            "active-tlc settlement was not re-confirmed on a new canonical block: first=({first_spend}@{first_block}) reswept=({reswept_spend}@{reswept_block})"
+        );
+        ensure!(
+            self.runtime.chain.commitment_settled(commitment),
+            "commitment {commitment} is not fully settled after active-tlc reorg resweep"
+        );
+
+        self.until(
+            "Fiber reconciles active-tlc payment after reorg resweep",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([payer, payee])?;
+                }
+                let settled = s.runtime.payment_status(payer, payment)
+                    == Some(PaymentStatus::Success)
+                    && s.runtime.nodes.borrow()[payee]
+                        .node
+                        .as_ref()
+                        .and_then(|node| node.store.get_invoice_status(&payment))
+                        == Some(CkbInvoiceStatus::Paid);
+                Ok(settled.then_some(()))
+            },
+        )?;
+        let receipt = self.runtime.nodes.borrow()[payee]
+            .node
+            .as_ref()
+            .context("payee offline")?
+            .store
+            .get_onchain_tlc_settlement(&NodeId::local(), &channel, tlc_id, &payment)
+            .context("missing on-chain TLC settlement receipt after active-tlc reorg")?;
+        ensure!(
+            receipt.preimage == Some(preimage),
+            "active-tlc reorg recorded wrong preimage: expected {preimage}, got {:?}",
+            receipt.preimage
+        );
+
+        // Verify payout consistency.
+        let (payer_payout, payee_payout) = if self.is_shared_external_watchtower() {
+            let shared_payout = shared_wallet_capacity(self)
+                .checked_sub(initial_shared)
+                .context("active-tlc reorg resweep did not credit shared watchtower wallet")?;
+            let expected_total = expected[0] + expected[1];
+            ensure!(
+                shared_payout <= expected_total && expected_total - shared_payout < 200_000_000,
+                "unexpected shared watchtower active-tlc reorg payout {shared_payout} for expected {expected_total}"
+            );
+            (shared_payout, 0)
+        } else {
+            let payout = [0, 1]
+                .map(|side| wallet_capacity(endpoints[side], self).checked_sub(initial[side]));
+            let [Some(payer_payout), Some(payee_payout)] = payout else {
+                anyhow::bail!("active-tlc reorg resweep did not credit both wallets: {payout:?}");
+            };
+            for (actual, exp) in [payer_payout, payee_payout].into_iter().zip(expected) {
+                ensure!(
+                    actual <= exp && exp - actual < 100_000_000,
+                    "unexpected active-tlc reorg payout {actual} for expected {exp}"
+                );
+            }
+            (payer_payout, payee_payout)
+        };
+
+        // Verify exact canonical spend uniqueness across all canonical settlements.
+        let mut spent_inputs = std::collections::BTreeSet::new();
+        let settlements = self.runtime.chain.commitment_settlements(commitment);
+        ensure!(
+            settlements.contains(&reswept_spend),
+            "missing canonical active-tlc re-sweep"
+        );
+        for tx_hash in settlements {
+            let tx = self
+                .runtime
+                .chain
+                .confirmed_transaction(tx_hash)
+                .context("missing canonical active-tlc settlement transaction")?;
+            for input in tx.input_pts_iter() {
+                ensure!(
+                    spent_inputs.insert(input.clone()),
+                    "canonical active-tlc settlements reused {input}"
+                );
+                ensure!(
+                    self.runtime.chain.confirmed_spend(&input) == Some(tx_hash),
+                    "canonical spend of {input} disagrees with settlement {tx_hash}"
+                );
+            }
+        }
+
+        // Verify watch-set consistency.
+        self.drain_external_watchtowers()?;
+        crate::oracle::WatchtowerWatchSetOracle::audit(&self.runtime)?;
+
+        self.coverage.hit("chaos_active_tlc_force_close_reorg");
+        self.runtime.note(format_args!(
+            "random active-tlc-force-close-reorg passed: {}->{} ch={channel} commitment={commitment} first={first_spend}@{first_block} reswept={reswept_spend}@{reswept_block} payouts=[{payer_payout}, {payee_payout}]",
+            NAMES[payer], NAMES[payee]
         ));
         Ok(())
     }
