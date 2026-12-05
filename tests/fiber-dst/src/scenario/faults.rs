@@ -3,8 +3,11 @@ use std::time::Duration;
 use crate::chain_fault::{ChainEndpoint, ChainFault};
 use crate::sqlite_vfs::DiskFault;
 use anyhow::{anyhow, ensure, Context, Result};
-use fnn::fiber::channel::{ChannelActorMessage, ChannelCommand};
+use fnn::fiber::channel::{
+    ChannelActorMessage, ChannelCommand, ChannelCommandWithId, ShutdownCommand,
+};
 use fnn::fiber::{ChannelState, FiberActorCommand, Hash256, PaymentStatus};
+use fnn::fiber_types::CloseFlags;
 use ractor::ActorRef;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use tokio::sync::oneshot;
@@ -25,7 +28,7 @@ pub(super) use window::{schedule_fault_windows, FaultWindow};
 
 pub(super) fn long_delay_rng(seed: u64) -> Option<StdRng> {
     let mut rng = StdRng::seed_from_u64(seed ^ 0x6465_6c61_792d_6473);
-    rng.random_ratio(1, 8).then_some(rng)
+    rng.random_ratio(1, 3).then_some(rng)
 }
 
 pub(super) fn sample_long_delay(rng: &mut StdRng, after: usize) -> FrameDelay {
@@ -36,6 +39,182 @@ pub(super) fn sample_long_delay(rng: &mut StdRng, after: usize) -> FrameDelay {
 }
 
 impl Driver {
+    /// Exercise the selected closing cut once the payment wave has drained.
+    pub(super) fn run_wave_closing_cut(&mut self) -> Result<()> {
+        let Some(point) = self.chaos.as_ref().and_then(Chaos::closing_cut) else {
+            return Ok(());
+        };
+        self.drain_external_watchtowers()?;
+        if let Some(violation) = self
+            .runtime
+            .trace
+            .borrow()
+            .iter()
+            .find(|line| line.contains("ORACLE VIOLATION: external watchtower accepted"))
+        {
+            return Err(anyhow!("{violation}"));
+        }
+        let Some((closer, peer)) = self.runtime.links.keys().copied().find(|&(a, b)| {
+            a < b
+                && self.runtime.lsp_node != Some(a)
+                && self.runtime.lsp_node != Some(b)
+                && self.runtime.link(a, b)
+                && self.runtime.node_available(a)
+                && self.runtime.node_available(b)
+        }) else {
+            return Ok(());
+        };
+        // Use a private channel so the cut composes with the wave's recovered nodes without
+        // removing a route that later payment probes require.
+        let chaos = self.chaos.take();
+        let edge = self.open_between(closer, peer, FUNDING_AMOUNT, 0, false, OpeningFault::None);
+        self.chaos = chaos;
+        let channel = edge?.channel;
+        if matches!(point, ProtocolPoint::WatchtowerTxSent) {
+            let commitment = self.confirm_force_close(channel, closer, peer)?;
+            return self.run_wave_watchtower_cut(closer, peer, channel, commitment);
+        }
+        let force = matches!(point, ProtocolPoint::ForceCloseBroadcastBeforePersist);
+        let state = self
+            .runtime
+            .channel(closer, &channel)
+            .context("closing cut channel")?;
+        ensure!(
+            self.runtime.channel_online(closer, peer, &channel)
+                && state.is_ready()
+                && !state.any_tlc_pending(),
+            "closing cut requires a ready channel without pending TLCs"
+        );
+        let funding = state
+            .get_funding_transaction_outpoint()
+            .context("closing cut funding")?;
+        let key = format!("pause:{point:?}");
+        let preceding_hits = self.coverage.hit_count(&key);
+        let expires = self.runtime.elapsed() + Duration::from_secs(3);
+        self.chaos
+            .as_mut()
+            .context("closing cut requires chaos")?
+            .arm_extra_cut(
+                &mut self.runtime,
+                &self.coverage,
+                closer,
+                channel,
+                point,
+                0,
+                expires,
+            )?;
+        let mut reply = self.runtime.request(closer, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: channel,
+                command: ChannelCommand::Shutdown(
+                    ShutdownCommand {
+                        close_script: None,
+                        fee_rate: None,
+                        force,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        self.until("closing cut reached", |s| {
+            if let Ok(Err(error)) = reply.try_recv() {
+                return Err(anyhow!(error).context("closing cut shutdown request"));
+            }
+            ensure!(
+                s.runtime.elapsed() <= expires,
+                "closing cut missed {point:?}"
+            );
+            Ok((s.coverage.hit_count(&key) > preceding_hits).then_some(()))
+        })?;
+        self.until("closing cut node restarts", |s| {
+            Ok(s.runtime.node_available(closer).then_some(()))
+        })?;
+        self.until("closing cut transaction confirmed on both endpoints", |s| {
+            if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                for node in [closer, peer] {
+                    s.runtime.request(node, |reply| {
+                        FiberActorCommand::CheckChannelShutdown(channel, reply)
+                    })?;
+                }
+            }
+            let Some(tx) = s.runtime.chain.confirmed_spend(&funding) else {
+                return Ok(None);
+            };
+            let closed = [(closer, CloseFlags::UNCOOPERATIVE_LOCAL), (peer, CloseFlags::UNCOOPERATIVE_REMOTE)]
+                .into_iter().all(|(node, force_flag)| {
+                    s.runtime.channel(node, &channel).is_some_and(|state| {
+                        matches!(state.state, ChannelState::Closed(flags)
+                            if flags.contains(if force { force_flag } else { CloseFlags::COOPERATIVE }))
+                            && state.shutdown_transaction_hash.clone().map(Hash256::from) == Some(tx)
+                    })
+                });
+            Ok(closed.then_some(()))
+        })
+        .with_context(|| {
+            let spend = self.runtime.chain.confirmed_spend(&funding);
+            let states = [closer, peer].map(|node| {
+                self.runtime.channel(node, &channel).map(|state| state.state)
+            });
+            format!("{point:?} channel={channel} confirmed_spend={spend:?} endpoint_states={states:?}")
+        })?;
+        Ok(())
+    }
+
+    fn run_wave_watchtower_cut(
+        &mut self,
+        closer: usize,
+        peer: usize,
+        channel: Hash256,
+        commitment: Hash256,
+    ) -> Result<()> {
+        self.start_watchtowers([closer, peer])?;
+        self.drain_external_watchtowers()?;
+        let tower = self.tower(closer)?;
+        let store = tower.store.borrow();
+        ensure!(
+            store.as_ref().is_some_and(|store| self
+                .runtime
+                .chain
+                .watchtower_matches_commitment(store, &channel, commitment,))
+                && !self.runtime.chain.commitment_settled(commitment),
+            "watchtower cut requires a watched, unsettled commitment"
+        );
+        drop(store);
+        let point = ProtocolPoint::WatchtowerTxSent;
+        let key = format!("pause:{point:?}");
+        let preceding_hits = self.coverage.hit_count(&key);
+        self.advance_clock_past(self.clock_ms());
+        let expires = self.runtime.elapsed() + Duration::from_secs(3);
+        self.chaos
+            .as_mut()
+            .context("watchtower cut requires chaos")?
+            .arm_extra_cut(
+                &mut self.runtime,
+                &self.coverage,
+                closer,
+                channel,
+                point,
+                0,
+                expires,
+            )?;
+        self.until("watchtower cut reached", |s| {
+            if s.coverage.hit_count(&key) > preceding_hits {
+                return Ok(Some(()));
+            }
+            ensure!(
+                s.runtime.elapsed() <= expires,
+                "watchtower cut missed {channel}"
+            );
+            if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                s.watchtower_check(closer)?;
+            }
+            Ok(None)
+        })?;
+        self.finish_onchain_close([closer, peer], channel, commitment)?;
+        self.start_watchtowers([closer, peer])?;
+        Ok(())
+    }
+
     pub(super) fn faults(&mut self) -> Result<()> {
         let channel = self
             .open_between(0, 1, FUNDING_AMOUNT, 0, false, OpeningFault::CkbOutage)?

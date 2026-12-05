@@ -16,7 +16,10 @@ use fnn::fiber::types::{ChannelFlags, FiberMessage, OpenChannelV2};
 use fnn::fiber::{
     FiberActorCommand, Hash256, HashAlgorithm, PaymentSession, PaymentStatus, Privkey,
 };
-use fnn::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
+use fnn::invoice::{
+    CancelInvoiceError, CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore,
+    SettleInvoiceError,
+};
 use fnn::simulation;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use secp256k1::SECP256K1;
@@ -66,6 +69,7 @@ enum HoldState {
     WaitingReceived,
     TriggeredAt(usize),
     Dispatched(usize),
+    Acknowledged,
 }
 
 struct Order {
@@ -85,6 +89,25 @@ struct Payment {
     invoice: String,
     admission: Admission,
     hold_state: HoldState,
+    hold_reply: Option<HoldReply>,
+}
+
+enum HoldReply {
+    Settle(oneshot::Receiver<Result<(), SettleInvoiceError>>),
+    Cancel(oneshot::Receiver<Result<(), CancelInvoiceError>>),
+}
+
+impl HoldReply {
+    fn try_recv(&mut self) -> Result<Result<(), String>, oneshot::error::TryRecvError> {
+        match self {
+            Self::Settle(reply) => reply
+                .try_recv()
+                .map(|result| result.map_err(|e| e.to_string())),
+            Self::Cancel(reply) => reply
+                .try_recv()
+                .map(|result| result.map_err(|e| e.to_string())),
+        }
+    }
 }
 
 enum Admission {
@@ -976,9 +999,74 @@ impl Driver {
                 } else {
                     HoldState::None
                 },
+                hold_reply: None,
             });
         }
         Ok(payments)
+    }
+
+    fn dispatch_hold_action(&mut self, payment: &mut Payment, action: HoldAction) -> Result<()> {
+        let node = payment.order.to;
+        if let Some(chaos) = self.chaos.as_mut() {
+            chaos.before_hold_removal(&mut self.runtime, &self.coverage, node, payment.hash)?;
+        }
+        let reply = match action {
+            HoldAction::Settle => {
+                let preimage = payment.preimage.context("manual hold preimage missing")?;
+                self.runtime
+                    .request(node, |reply| {
+                        FiberActorCommand::SettleInvoice(payment.hash, preimage, reply)
+                    })
+                    .map(HoldReply::Settle)
+            }
+            HoldAction::Cancel => self
+                .runtime
+                .request(node, |reply| {
+                    FiberActorCommand::CancelInvoice(payment.hash, reply)
+                })
+                .map(HoldReply::Cancel),
+            HoldAction::Expire => unreachable!("hold expiry has no RPC"),
+        };
+        match reply {
+            Ok(reply) => payment.hold_reply = Some(reply),
+            Err(error) => {
+                self.coverage.hit("chaos_wave_hold_request_error");
+                self.runtime.note(format_args!(
+                    "swarm hold {action:?} request failed node={} hash={}: {error}",
+                    NAMES[node], payment.hash
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_hold_reply(&self, payment: &mut Payment) {
+        let Some(reply) = payment.hold_reply.as_mut() else {
+            return;
+        };
+        match reply.try_recv() {
+            Ok(Ok(())) => {
+                self.coverage.hit("chaos_wave_hold_reply_ok");
+                payment.hold_state = HoldState::Acknowledged;
+            }
+            Ok(Err(error)) => {
+                self.coverage.hit("chaos_wave_hold_reply_error");
+                let status = self
+                    .runtime
+                    .store(payment.order.to)
+                    .ok()
+                    .and_then(|store| store.get_invoice_status(&payment.hash));
+                self.runtime.note(format_args!(
+                    "swarm hold {:?} reply error node={} hash={} submitted_status=Received current_status={status:?}: {error}",
+                    payment.order.hold.map(|hold| hold.action), NAMES[payment.order.to], payment.hash
+                ));
+            }
+            Err(oneshot::error::TryRecvError::Closed) => {
+                self.coverage.hit("chaos_wave_hold_reply_lost");
+            }
+            Err(oneshot::error::TryRecvError::Empty) => return,
+        }
+        payment.hold_reply = None;
     }
 
     fn drive_payment_wave(
@@ -1041,21 +1129,29 @@ impl Driver {
                     && tick >= order.tick
                     && self.runtime.node_available(order.from)
                 {
+                    let max_parts = if order.kind == Kind::Mpp {
+                        2 + u64::from(payment.hash.as_ref()[0] % 3)
+                    } else {
+                        1
+                    };
                     let reply = self.runtime.request(order.from, |reply| {
                         FiberActorCommand::SendPayment(
                             SendPaymentCommand {
                                 invoice: Some(payment.invoice.clone()),
                                 amount: order.amountless.then_some(order.amount),
-                                max_parts: Some(if order.kind == Kind::Mpp { 2 } else { 1 }),
+                                max_parts: Some(max_parts),
                                 max_fee_rate: Some(5),
                                 ..Default::default()
                             },
                             reply,
                         )
                     })?;
+                    if max_parts > 2 {
+                        self.coverage.hit("chaos_wave_mpp_max_parts_gt_2");
+                    }
                     payment.admission = Admission::Submitted(reply);
                     self.runtime.note(format_args!(
-                        "swarm submit {:?} {}->{} amount={} amountless={} hash={} hold={:?}",
+                        "swarm submit {:?} {}->{} amount={} amountless={} max_parts={max_parts} hash={} hold={:?}",
                         order.kind,
                         NAMES[order.from],
                         NAMES[order.to],
@@ -1080,26 +1176,14 @@ impl Driver {
                                 }
                                 HoldState::TriggeredAt(target) if tick >= target => {
                                     match plan.action {
-                                        HoldAction::Settle => {
-                                            if let Some(preimage) = payment.preimage {
-                                                let _ = self.runtime.request(order.to, |reply| {
-                                                    FiberActorCommand::SettleInvoice(
-                                                        payment.hash,
-                                                        preimage,
-                                                        reply,
-                                                    )
-                                                });
-                                                self.coverage.hit("chaos_wave_manual_hold_settle");
-                                            }
-                                        }
-                                        HoldAction::Cancel => {
-                                            let _ = self.runtime.request(order.to, |reply| {
-                                                FiberActorCommand::CancelInvoice(
-                                                    payment.hash,
-                                                    reply,
-                                                )
+                                        HoldAction::Settle | HoldAction::Cancel => {
+                                            self.dispatch_hold_action(payment, plan.action)?;
+                                            self.coverage.hit(match plan.action {
+                                                HoldAction::Settle => {
+                                                    "chaos_wave_manual_hold_settle"
+                                                }
+                                                _ => "chaos_wave_manual_hold_cancel",
                                             });
-                                            self.coverage.hit("chaos_wave_manual_hold_cancel");
                                         }
                                         HoldAction::Expire => {
                                             self.coverage.hit("chaos_wave_manual_hold_expire");
@@ -1113,31 +1197,11 @@ impl Driver {
                                 }
                                 HoldState::Dispatched(sent_at)
                                     if plan.action != HoldAction::Expire
+                                        && payment.hold_reply.is_none()
                                         && tick >= sent_at + 40 =>
                                 {
-                                    // Retry if the payee crashed while the command was in flight.
-                                    match plan.action {
-                                        HoldAction::Settle => {
-                                            if let Some(preimage) = payment.preimage {
-                                                let _ = self.runtime.request(order.to, |reply| {
-                                                    FiberActorCommand::SettleInvoice(
-                                                        payment.hash,
-                                                        preimage,
-                                                        reply,
-                                                    )
-                                                });
-                                            }
-                                        }
-                                        HoldAction::Cancel => {
-                                            let _ = self.runtime.request(order.to, |reply| {
-                                                FiberActorCommand::CancelInvoice(
-                                                    payment.hash,
-                                                    reply,
-                                                )
-                                            });
-                                        }
-                                        HoldAction::Expire => {}
-                                    }
+                                    // The previous command may have been lost during a restart.
+                                    self.dispatch_hold_action(payment, plan.action)?;
                                     payment.hold_state = HoldState::Dispatched(tick);
                                 }
                                 _ => {}
@@ -1158,6 +1222,7 @@ impl Driver {
             let mut pending = 0;
             let mut relays = BTreeSet::new();
             for (payment, completed) in payments.iter_mut().zip(&mut completed) {
+                self.observe_hold_reply(payment);
                 if *completed {
                     continue;
                 }
@@ -1229,6 +1294,7 @@ impl Driver {
                 && chaos_drained
                 && pending == 0
                 && in_flight == 0
+                && payments.iter().all(|payment| payment.hold_reply.is_none())
                 && ledger.channels_drained(self)
             {
                 if let Some(scheduler) = in_wave_chaos.as_deref_mut() {
@@ -1241,6 +1307,9 @@ impl Driver {
                 self.runtime.note(format_args!(
                     "swarm {phase} drained peak_inflight={peak} faults_during_payment={faults_during_payment}"
                 ));
+                if in_wave_chaos.is_some() {
+                    self.run_wave_closing_cut()?;
+                }
                 return Ok(WaveResult {
                     peak,
                     fault_overlapped_payment: faults_during_payment,

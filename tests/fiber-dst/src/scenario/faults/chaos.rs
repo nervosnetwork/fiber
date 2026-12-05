@@ -50,12 +50,13 @@ struct Cut {
     channel: Hash256,
     point: ProtocolPoint,
     watched_payment: Option<Hash256>,
+    in_payment_wave: bool,
     expires: Duration,
     fault: Injection,
 }
 
-const PAYMENT_CUT_LIMIT: usize = 4;
-const PAYMENT_POINTS: [ProtocolPoint; 8] = [
+const PAYMENT_CUT_LIMIT: usize = 5;
+const PAYMENT_POINTS: [ProtocolPoint; 12] = [
     ProtocolPoint::ForwardFulfill,
     ProtocolPoint::CommitmentAck,
     ProtocolPoint::CommitmentSignedPersisted,
@@ -64,6 +65,17 @@ const PAYMENT_POINTS: [ProtocolPoint; 8] = [
     ProtocolPoint::AttemptPreimagePersistedBeforeSession,
     ProtocolPoint::InboundCommittedBeforeApplyAdd,
     ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck,
+    ProtocolPoint::HoldTlcSettledBeforeRelay,
+    ProtocolPoint::PeerFailRecordedBeforeAck,
+    ProtocolPoint::ForwardRemoveFail,
+    ProtocolPoint::InvoiceMarkedReceived,
+];
+
+const CLOSE_POINTS: [ProtocolPoint; 4] = [
+    ProtocolPoint::ShutdownPersistedBeforeSend,
+    ProtocolPoint::CoopCloseBroadcastBeforePersist,
+    ProtocolPoint::ForceCloseBroadcastBeforePersist,
+    ProtocolPoint::WatchtowerTxSent,
 ];
 
 #[derive(Clone, Copy)]
@@ -90,6 +102,15 @@ struct PaymentWave {
     cut_hits: usize,
     channel_batch: Option<DiskFault>,
     metadata_batch: Option<(BatchWrite, DiskFault)>,
+    close_point: ProtocolPoint,
+}
+
+impl PaymentWave {
+    fn can_arm(&self, cuts: &[Cut], point: ProtocolPoint) -> bool {
+        self.cut_hits + cuts.iter().filter(|cut| cut.in_payment_wave).count() < PAYMENT_CUT_LIMIT
+            && self.points.iter().any(|&p| p as u8 == point as u8)
+            && !cuts.iter().any(|cut| cut.point as u8 == point as u8)
+    }
 }
 
 pub(in crate::scenario) struct Chaos {
@@ -178,6 +199,8 @@ impl Chaos {
                 metadata_batch_write(seed),
                 BATCH_FAULTS[metadata_rng.random_range(0..BATCH_FAULTS.len())],
             )),
+            close_point: CLOSE_POINTS
+                [domain_rng(seed, b"closecut").random_range(0..CLOSE_POINTS.len())],
         });
         self.next = now + Duration::from_millis(self.rng.random_range(55..=115));
         self.stop_at(stop);
@@ -224,9 +247,11 @@ impl Chaos {
                 coverage,
                 node,
                 channel,
+                channel,
                 ProtocolPoint::FundingPersisted,
                 preceding_hits,
                 harness.elapsed() + Duration::from_secs(10),
+                false,
             )?;
             self.funding_cuts += 1;
         }
@@ -269,29 +294,102 @@ impl Chaos {
         let Some(wave) = &self.payment_wave else {
             return Ok(());
         };
-        if !self.cuts.is_empty() || wave.cut_hits >= PAYMENT_CUT_LIMIT {
+        if self.cuts.len() >= 2 || wave.cut_hits >= PAYMENT_CUT_LIMIT {
             return Ok(());
         }
         let eligible = (0..harness.peers.len()).filter(|&node| self.node_can_fault(harness, node));
-        // Bind each point to a channel whose persisted TLCs can reach that boundary.
-        if let Some((node, (channel, point))) = find_live_channel(harness, eligible, |_, state| {
+        // Prefer imminent failures and invoice transitions over general commitment activity.
+        // Keep one general pause outstanding so it cannot crowd out these short windows.
+        let target = find_live_channel(harness, eligible.clone(), |store, state| {
             wave.points
                 .iter()
                 .copied()
-                .find(|&point| payment_cut_pending(state, point))
-                .map(|point| (state.id, point))
+                .filter(|&point| is_targeted_payment_cut(point) && wave.can_arm(&self.cuts, point))
+                .find_map(|point| {
+                    payment_cut_target(store, state, point).map(|key| (state.id, key, point))
+                })
+        })
+        .or_else(|| {
+            if !self.cuts.is_empty() {
+                return None;
+            }
+            find_live_channel(harness, eligible, |store, state| {
+                wave.points
+                    .iter()
+                    .copied()
+                    .filter(|&point| !is_targeted_payment_cut(point))
+                    .find_map(|point| {
+                        payment_cut_target(store, state, point).map(|key| (state.id, key, point))
+                    })
+            })
+        });
+        if let Some((node, (channel, key, point))) = target {
+            self.arm_cut(
+                harness,
+                coverage,
+                node,
+                channel,
+                key,
+                point,
+                0,
+                now + Duration::from_secs(2),
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Arm the invoice-keyed pause just before dispatching a manual hold action.
+    pub(in crate::scenario) fn before_hold_removal(
+        &mut self,
+        harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
+        node: usize,
+        payment_hash: Hash256,
+    ) -> Result<()> {
+        let point = ProtocolPoint::HoldTlcSettledBeforeRelay;
+        let now = harness.elapsed();
+        if self.stop.is_some_and(|stop| now >= stop)
+            || self.cuts.len() >= 2
+            || self
+                .payment_wave
+                .as_ref()
+                .is_none_or(|wave| !wave.can_arm(&self.cuts, point))
+            || !self.node_can_fault(harness, node)
+        {
+            return Ok(());
+        }
+        let Ok(store) = harness.store(node) else {
+            return Ok(());
+        };
+        let mut holds = store.get_payment_hold_tlcs(payment_hash);
+        holds.sort_unstable_by_key(|hold| (hold.channel_id, hold.tlc_id));
+        if let Some(channel) = holds.iter().find_map(|hold| {
+            let state = harness.channel(node, &hold.channel_id)?;
+            (state.connectivity_state == ChannelConnectivityState::Online
+                && state
+                    .get_received_tlc(fnn::fiber_types::TLCId::Received(hold.tlc_id))
+                    .is_some_and(|tlc| tlc.removed_reason.is_none()))
+            .then_some(hold.channel_id)
         }) {
             self.arm_cut(
                 harness,
                 coverage,
                 node,
                 channel,
+                payment_hash,
                 point,
                 0,
-                now + Duration::from_secs(2),
+                now + Duration::from_millis(250),
+                true,
             )?;
         }
         Ok(())
+    }
+
+    /// Return the closing boundary selected for the current payment wave.
+    pub(in crate::scenario) fn closing_cut(&self) -> Option<ProtocolPoint> {
+        self.payment_wave.as_ref().map(|wave| wave.close_point)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -317,9 +415,11 @@ impl Chaos {
             coverage,
             node,
             channel,
+            channel,
             point,
             preceding_hits,
             expires,
+            false,
         )
     }
 
@@ -330,9 +430,11 @@ impl Chaos {
         coverage: &crate::oracle::CoverageTracker,
         node: usize,
         channel: Hash256,
+        key: Hash256,
         point: ProtocolPoint,
         preceding_hits: usize,
         expires: Duration,
+        in_payment_wave: bool,
     ) -> Result<()> {
         harness.note(format_args!(
             "chaos arm {point:?} node={} channel={channel} occurrence={}",
@@ -367,10 +469,11 @@ impl Chaos {
             channel,
             point,
             watched_payment,
+            in_payment_wave,
             expires,
             fault: Fault::ProtocolPause {
                 node,
-                channel,
+                channel: key,
                 point,
                 preceding_hits,
             }
@@ -451,9 +554,25 @@ impl Chaos {
             {
                 let active = self.active.remove(index);
                 let hit = active.fault.hit(harness);
+                if hit
+                    && matches!(
+                        active.fault,
+                        Injection::Sqlite {
+                            fault: DiskFault::ReadIo,
+                            ..
+                        }
+                    )
+                {
+                    coverage.hit("chaos:sqlite:ReadIo");
+                }
                 active.fault.heal(harness);
                 if hit {
-                    coverage.record_fired(format!("chaos:{}", active.label), 1);
+                    if active.label.starts_with("tower-rpc-") {
+                        coverage.record_fired("chaos:tower-rpc", 1);
+                        coverage.hit(format!("chaos:{}", active.label));
+                    } else {
+                        coverage.record_fired(format!("chaos:{}", active.label), 1);
+                    }
                 }
                 if (active.label == "blackhole" || active.label == "adv-delay-ooo") && hit {
                     if let Target::Link(a, b) = active.target {
@@ -488,54 +607,86 @@ impl Chaos {
         let healing = self.stop.is_some_and(|stop| now >= stop);
         let mut cut_idx = 0;
         while cut_idx < self.cuts.len() {
-            let hit = self.cuts[cut_idx].fault.hit(harness);
-            let pending_on_cut = match self.cuts[cut_idx].point {
-                ProtocolPoint::ForwardFulfill => harness
-                    .channel(self.cuts[cut_idx].node, &self.cuts[cut_idx].channel)
-                    .is_some_and(|state| {
-                        state.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
-                            tlc.forwarding_tlc.is_some()
-                                && !matches!(
-                                    tlc.removed_reason,
-                                    Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFail(_))
-                                )
-                        })
-                    }),
-                ProtocolPoint::CommitmentAck
-                | ProtocolPoint::CommitmentSignedPersisted
-                | ProtocolPoint::RemoveConfirmedBeforeRelay
-                | ProtocolPoint::InboundCommittedBeforeApplyAdd => harness
-                    .channel(self.cuts[cut_idx].node, &self.cuts[cut_idx].channel)
-                    .is_some_and(|state| state.any_tlc_pending() || state.tlc_state.waiting_ack),
-                ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify
-                | ProtocolPoint::AttemptPreimagePersistedBeforeSession
-                | ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck => harness
-                    .channel(self.cuts[cut_idx].node, &self.cuts[cut_idx].channel)
-                    .is_some_and(|state| has_payer_attempt_work(&state)),
-                ProtocolPoint::ReestablishBeforePersist => harness
-                    .channel(self.cuts[cut_idx].node, &self.cuts[cut_idx].channel)
-                    .is_none_or(|state| state.reestablishing),
-                _ => false,
-            };
-            let is_payment_cut = PAYMENT_POINTS
-                .iter()
-                .any(|&point| point as u8 == self.cuts[cut_idx].point as u8);
-            if hit
-                || ((healing || is_payment_cut) && !pending_on_cut)
-                || self.cuts[cut_idx].expires <= now
-            {
+            let cut = &self.cuts[cut_idx];
+            let reached = cut.fault.hit(harness);
+            // The close hooks are reached after enqueueing a broadcast. Let CKB accept
+            // the transaction while the channel actor is still paused before crashing it.
+            let hit = reached
+                && (!matches!(
+                    cut.point,
+                    ProtocolPoint::ForceCloseBroadcastBeforePersist
+                        | ProtocolPoint::CoopCloseBroadcastBeforePersist
+                ) || harness
+                    .channel(cut.node, &cut.channel)
+                    .and_then(|state| state.get_funding_transaction_outpoint())
+                    .is_some_and(|outpoint| harness.chain.confirmed_spend(&outpoint).is_some()));
+            let pending_on_cut = reached
+                || match cut.point {
+                    ProtocolPoint::ForwardFulfill => harness
+                        .channel(cut.node, &cut.channel)
+                        .is_some_and(|state| {
+                            state.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
+                                tlc.forwarding_tlc.is_some()
+                                    && !matches!(
+                                        tlc.removed_reason,
+                                        Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFail(_))
+                                    )
+                            })
+                        }),
+                    ProtocolPoint::CommitmentAck
+                    | ProtocolPoint::CommitmentSignedPersisted
+                    | ProtocolPoint::RemoveConfirmedBeforeRelay
+                    | ProtocolPoint::InboundCommittedBeforeApplyAdd => harness
+                        .channel(cut.node, &cut.channel)
+                        .is_some_and(|state| {
+                            state.any_tlc_pending() || state.tlc_state.waiting_ack
+                        }),
+                    ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify
+                    | ProtocolPoint::AttemptPreimagePersistedBeforeSession
+                    | ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck => harness
+                        .channel(cut.node, &cut.channel)
+                        .is_some_and(|state| has_payer_attempt_work(&state)),
+                    ProtocolPoint::ReestablishBeforePersist => harness
+                        .channel(cut.node, &cut.channel)
+                        .is_none_or(|state| state.reestablishing),
+                    ProtocolPoint::HoldTlcSettledBeforeRelay
+                    | ProtocolPoint::InvoiceMarkedReceived
+                    | ProtocolPoint::ShutdownPersistedBeforeSend
+                    | ProtocolPoint::CoopCloseBroadcastBeforePersist
+                    | ProtocolPoint::ForceCloseBroadcastBeforePersist
+                    | ProtocolPoint::WatchtowerTxSent => true,
+                    ProtocolPoint::PeerFailRecordedBeforeAck | ProtocolPoint::ForwardRemoveFail => {
+                        harness
+                            .channel(cut.node, &cut.channel)
+                            .is_some_and(|state| payment_cut_target_for_channel(&state, cut.point))
+                    }
+                    _ => false,
+                };
+            if hit || ((healing || cut.in_payment_wave) && !pending_on_cut) || cut.expires <= now {
                 let cut = self.cuts.remove(cut_idx);
                 if hit && harness.node_available(cut.node) {
-                    if let Some(wave) = self.payment_wave.as_mut().filter(|_| is_payment_cut) {
+                    if let Some(wave) = self.payment_wave.as_mut().filter(|_| cut.in_payment_wave) {
                         wave.cut_hits += 1;
                         wave.points.retain(|point| *point as u8 != cut.point as u8);
                     }
-                    coverage.record_fired(format!("pause:{:?}", cut.point), 1);
+                    let key = format!("pause:{:?}", cut.point);
+                    coverage.hit(key.clone());
+                    coverage.record_fired(key, 1);
                     harness.note(format_args!(
                         "chaos hit {:?} node={} channel={}",
                         cut.point, NAMES[cut.node], cut.channel
                     ));
-                    self.crash(harness, coverage, cut.node, now)?;
+                    if matches!(cut.point, ProtocolPoint::WatchtowerTxSent)
+                        && harness
+                            .watchtowers
+                            .as_ref()
+                            .is_some_and(|towers| towers[cut.node].mode == TowerMode::External)
+                    {
+                        harness.crash_watchtower(cut.node);
+                        harness.restart_watchtower(cut.node);
+                    } else {
+                        self.crash(harness, coverage, cut.node, now)?;
+                    }
                 } else {
                     if let Some(payment_hash) = cut.watched_payment {
                         let payment_succeeded = harness.store(cut.node).is_ok_and(|store| {
@@ -694,7 +845,7 @@ impl Chaos {
         };
         let (from, to) = if self.rng.random() { (a, b) } else { (b, a) };
         let delay = self.long_delay_rng.as_mut().and_then(|rng| {
-            rng.random_ratio(1, 8).then(|| {
+            rng.random_ratio(1, 4).then(|| {
                 let after = rng.random_range(0..3);
                 super::sample_long_delay(rng, after)
             })
@@ -803,10 +954,9 @@ impl Chaos {
         now: Duration,
     ) -> Result<bool> {
         if harness.watchtower_disks.is_empty()
-            || self
-                .active
-                .iter()
-                .any(|active| matches!(active.label, "tower-rpc" | "watchtower-sqlite"))
+            || self.active.iter().any(|active| {
+                active.label.starts_with("tower-rpc") || active.label == "watchtower-sqlite"
+            })
         {
             return Ok(false);
         }
@@ -851,7 +1001,7 @@ impl Chaos {
             });
             return Ok(true);
         }
-        let tower_fault = match rng.random_range(0..5) {
+        let tower_fault = match rng.random_range(0..7) {
             0 => TowerRpcFault::DelayRequest {
                 method: None,
                 duration: Duration::from_millis(rng.random_range(15..=45)),
@@ -871,10 +1021,23 @@ impl Chaos {
                 method: None,
                 once: true,
             },
-            _ => TowerRpcFault::PartialFrameEof {
+            4 => TowerRpcFault::PartialFrameEof {
                 method: None,
                 once: true,
             },
+            5 => TowerRpcFault::DropRequest {
+                method: None,
+                once: true,
+            },
+            _ => TowerRpcFault::AuthRejectionProbe {
+                method: None,
+                once: true,
+            },
+        };
+        let label = match tower_fault {
+            TowerRpcFault::DropRequest { .. } => "tower-rpc-drop-request",
+            TowerRpcFault::AuthRejectionProbe { .. } => "tower-rpc-auth-rejection",
+            _ => "tower-rpc",
         };
         let length = rng.random_range(140..=280);
         harness.note(format_args!(
@@ -891,7 +1054,7 @@ impl Chaos {
             target: Target::Node(node),
             ends: now + Duration::from_millis(length),
             fault: injection,
-            label: "tower-rpc",
+            label,
         });
         Ok(true)
     }
@@ -913,11 +1076,12 @@ impl Chaos {
         let Some(node) = candidates.into_iter().choose(rng) else {
             return Ok(false);
         };
-        const FAULTS: [DiskFault; 6] = [
+        const FAULTS: [DiskFault; 7] = [
             DiskFault::WriteIo,
             DiskFault::TornWrite,
             DiskFault::DiskFull,
             DiskFault::SyncIo,
+            DiskFault::ReadIo,
             DiskFault::Locked,
             DiskFault::Busy,
         ];
@@ -1143,8 +1307,57 @@ fn find_live_channel<T>(
     None
 }
 
-fn payment_cut_pending(state: &ChannelActorState, point: ProtocolPoint) -> bool {
+fn is_targeted_payment_cut(point: ProtocolPoint) -> bool {
+    matches!(
+        point,
+        ProtocolPoint::InvoiceMarkedReceived
+            | ProtocolPoint::PeerFailRecordedBeforeAck
+            | ProtocolPoint::ForwardRemoveFail
+    )
+}
+
+fn payment_cut_target(
+    store: &Store,
+    state: &ChannelActorState,
+    point: ProtocolPoint,
+) -> Option<Hash256> {
+    if matches!(point, ProtocolPoint::InvoiceMarkedReceived) {
+        // SettleTlcSet keys this boundary by invoice, on the final hop with a preimage.
+        return state.tlc_state.received_tlcs.tlcs.iter().find_map(|tlc| {
+            (tlc.removed_reason.is_none()
+                && tlc.forwarding_tlc.is_none()
+                && store.get_invoice_status(&tlc.payment_hash) == Some(CkbInvoiceStatus::Open)
+                && store.get_preimage(&tlc.payment_hash).is_some())
+            .then_some(tlc.payment_hash)
+        });
+    }
+    payment_cut_target_for_channel(state, point).then_some(state.id)
+}
+
+fn payment_cut_target_for_channel(state: &ChannelActorState, point: ProtocolPoint) -> bool {
+    let failed = |tlc: &fnn::fiber_types::TlcInfo| {
+        matches!(tlc.removed_reason, Some(RemoveTlcReason::RemoveTlcFail(_)))
+    };
     match point {
+        ProtocolPoint::PeerFailRecordedBeforeAck => state
+            .tlc_state
+            .offered_tlcs
+            .tlcs
+            .iter()
+            .any(|tlc| failed(tlc) && tlc.removed_confirmed_at.is_none()),
+        ProtocolPoint::ForwardRemoveFail => {
+            state
+                .tlc_state
+                .offered_tlcs
+                .tlcs
+                .iter()
+                .any(|tlc| tlc.forwarding_tlc.is_some() && failed(tlc))
+                || state
+                    .session
+                    .remove_effects
+                    .iter()
+                    .any(|(tlc, _)| tlc.forwarding_tlc.is_some() && failed(tlc))
+        }
         ProtocolPoint::ForwardFulfill => state
             .tlc_state
             .offered_tlcs

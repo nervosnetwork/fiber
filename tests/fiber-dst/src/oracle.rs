@@ -9,7 +9,7 @@ use std::fmt::{self, Write as _};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{bail, ensure, Context as _, Result};
 use ckb_types::packed::{CellOutput, OutPoint, Script};
 use ckb_types::prelude::Unpack;
 use fnn::fiber::channel::{ChannelActorState, ChannelActorStateStore};
@@ -597,8 +597,13 @@ pub(crate) struct CoverageTracker {
 }
 
 impl CoverageTracker {
-    pub(crate) fn hit(&self, key: &'static str) {
-        *self.hits.borrow_mut().entry(key.to_string()).or_insert(0) += 1;
+    pub(crate) fn hit(&self, key: impl Into<String>) {
+        *self.hits.borrow_mut().entry(key.into()).or_insert(0) += 1;
+    }
+
+    /// Read a branch counter without taking a snapshot of the complete report.
+    pub(crate) fn hit_count(&self, key: &str) -> u64 {
+        self.hits.borrow().get(key).copied().unwrap_or_default()
     }
 
     pub(crate) fn add(&self, key: &'static str, delta: u64) {
@@ -2640,13 +2645,14 @@ impl StorageIntegrityOracle {
                         tenant.tenant_id
                     );
                     if let Some(root_pk) = tenant.root_signer_pubkey.as_ref() {
-                        let by_root = lsp_meta.tenant_id_by_root_signer_pubkey(root_pk).map_err(
-                            |err| {
-                                anyhow::anyhow!(
+                        let by_root =
+                            lsp_meta
+                                .tenant_id_by_root_signer_pubkey(root_pk)
+                                .map_err(|err| {
+                                    anyhow::anyhow!(
                                     "StorageIntegrityOracle: tenant_id_by_root_signer_pubkey: {err}"
                                 )
-                            },
-                        )?;
+                                })?;
                         ensure!(
                             by_root.as_ref() == Some(&tenant.tenant_id),
                             "StorageIntegrityOracle: root signer index mismatch for {}: got {by_root:?}",
@@ -3670,8 +3676,8 @@ mod tests {
     use fnn::fiber::Hash256;
 
     use super::{
-        CoverageTracker, Musig2NonceLedger, audit_no_musig2_nonce_reuse,
-        check_musig2_nonce_registry, digest_sqlite_kv_readonly, with_error_oracle,
+        audit_no_musig2_nonce_reuse, check_musig2_nonce_registry, digest_sqlite_kv_readonly,
+        with_error_oracle, CoverageTracker, Musig2NonceLedger,
     };
 
     #[test]
@@ -3759,11 +3765,9 @@ mod tests {
         assert!(!zero_before.contains(&"in_wave_concurrent_chaos_overlapped"));
         assert!(!zero_before.contains(&"global_oracle_failed_op_atomicity_checked"));
         assert!(zero_before.contains(&"cch_lnd_delayed_reordered_stream_events"));
-        assert!(
-            coverage
-                .format_zero_hit_summary()
-                .starts_with("zero_hit_probes=[")
-        );
+        assert!(coverage
+            .format_zero_hit_summary()
+            .starts_with("zero_hit_probes=["));
 
         let report = super::RunReport {
             scenario: "Random".to_owned(),
@@ -3779,15 +3783,11 @@ mod tests {
             .get("zero_hit_probes")
             .and_then(|v| v.as_array())
             .expect("zero_hit_probes array in JSON report");
-        assert!(
-            zero_arr
-                .iter()
-                .any(|v| v.as_str() == Some("cch_lnd_delayed_reordered_stream_events"))
-        );
-        assert!(
-            !zero_arr
-                .iter()
-                .any(|v| v.as_str() == Some("in_wave_concurrent_chaos_overlapped"))
-        );
+        assert!(zero_arr
+            .iter()
+            .any(|v| v.as_str() == Some("cch_lnd_delayed_reordered_stream_events")));
+        assert!(!zero_arr
+            .iter()
+            .any(|v| v.as_str() == Some("in_wave_concurrent_chaos_overlapped")));
     }
 }
