@@ -3725,42 +3725,17 @@ impl Driver {
         // Ensure all adversarial policies are cleared before draining the concurrent wave.
         self.clear_sdk_policies();
 
-        // Wait until concurrent public-mesh chaos drains and every in-flight payment either
-        // reaches Received or failed cleanly under public relay faults.
-        self.until(
-            "concurrent public chaos drains and all LSP/SDK hold invoices reach Received or Failed",
-            |s| {
-                let chaos_drained = s
-                    .chaos
-                    .as_ref()
-                    .is_none_or(|c| c.quiescent(s.runtime.elapsed()));
-                let all_ready = inflight.iter().all(|&(payer, wallet, hash, _, _)| {
-                    let received = s
-                        .wallet_invoice_status_from_store(&tenant_ids[wallet], hash)
-                        .unwrap_or(None)
-                        == Some(CkbInvoiceStatus::Received);
-                    let failed_in_transit = match payer {
-                        Some(p) => s.runtime.payment_status(p, hash) == Some(PaymentStatus::Failed),
-                        None => {
-                            s.runtime.store(lsp_node).ok().and_then(|store| {
-                                let tstore =
-                                    store.namespaced(fnn::store::NodeNamespace::hosted_tenant(
-                                        tenant_ids[0].as_str(),
-                                    ));
-                                tstore
-                                    .get_payment_session(hash)
-                                    .map(|sess| sess.effective_status(&tstore))
-                            }) == Some(PaymentStatus::Failed)
-                        }
-                    };
-                    received || failed_in_transit
-                });
-                Ok((chaos_drained && all_ready).then_some(()))
-            },
-        )?;
+        // Wait for concurrent public-mesh chaos to drain first, then restore the LSP and hosted
+        // tenants (which may have gone cold if the LSP node restarted during chaos) before
+        // expecting every in-flight payment to reach Received or Failed.
+        self.until("concurrent public chaos drains", |s| {
+            let chaos_drained = s
+                .chaos
+                .as_ref()
+                .is_none_or(|c| c.quiescent(s.runtime.elapsed()));
+            Ok(chaos_drained.then_some(()))
+        })?;
         self.chaos.take();
-        // Because LSP node is no longer shielded from `lsp_chaos`, ensure LSP & tenants
-        // are back online before checking eviction and settling/cancelling held invoices.
         self.wait_lsp_ready()?;
         for wallet in 0..2 {
             self.ensure_wallet_online(wallet)?;
@@ -3769,6 +3744,32 @@ impl Driver {
             })?;
             self.wait_tenant_channel_online(&tenant_ids[wallet], tenant_channels[wallet])?;
         }
+
+        // Wait until every in-flight payment either reaches Received or failed cleanly under
+        // public relay faults.
+        self.until("all LSP/SDK hold invoices reach Received or Failed", |s| {
+            let all_ready = inflight.iter().all(|&(payer, wallet, hash, _, _)| {
+                let received = s
+                    .wallet_invoice_status_from_store(&tenant_ids[wallet], hash)
+                    .unwrap_or(None)
+                    == Some(CkbInvoiceStatus::Received);
+                let failed_in_transit = match payer {
+                    Some(p) => s.runtime.payment_status(p, hash) == Some(PaymentStatus::Failed),
+                    None => {
+                        s.runtime.store(lsp_node).ok().and_then(|store| {
+                            let tstore = store.namespaced(
+                                fnn::store::NodeNamespace::hosted_tenant(tenant_ids[0].as_str()),
+                            );
+                            tstore
+                                .get_payment_session(hash)
+                                .map(|sess| sess.effective_status(&tstore))
+                        }) == Some(PaymentStatus::Failed)
+                    }
+                };
+                received || failed_in_transit
+            });
+            Ok(all_ready.then_some(()))
+        })?;
         self.runtime.wallets.borrow()[1].sdk_fault.set(None);
         let tamper_after = self.runtime.wallets.borrow()[1].sdk_rejections_verified;
         self.coverage.add(
@@ -3928,20 +3929,52 @@ impl Driver {
         let _ =
             self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[1].clone(), reply))?;
 
-        let mut candidates = public_peers.to_vec();
-        candidates.shuffle(rng);
-        if let Some(payer) = self.pick_public_payer(&candidates, &inv2.invoice_address)? {
+        let mut untried = public_peers.to_vec();
+        untried.shuffle(rng);
+        let mut buffered_payer = None;
+        while let Some(candidate) = self.pick_public_payer(&untried, &inv2.invoice_address)? {
+            untried.retain(|&p| p != candidate);
+            let trace_len_before = self.runtime.trace.borrow().len();
             let _ = self.pay(
-                payer,
+                candidate,
                 SendPaymentCommand {
-                    invoice: Some(inv2.invoice_address),
+                    invoice: Some(inv2.invoice_address.clone()),
                     ..Default::default()
                 },
             )?;
-            self.until("cold SDK-2 payment buffered as Deferred", |s| {
-                Ok(s.lsp_delivery_now(payment_hash)
-                    .filter(|d| matches!(d.status, LspPaymentDeliveryStatus::Deferred)))
+            let buffered = self.until("cold SDK-2 payment buffered as Deferred", |s| {
+                if s.lsp_delivery_now(payment_hash)
+                    .is_some_and(|d| matches!(d.status, LspPaymentDeliveryStatus::Deferred))
+                {
+                    return Ok(Some(true));
+                }
+                if s.runtime.payment_status(candidate, payment_hash) == Some(PaymentStatus::Failed)
+                {
+                    let delivery_recorded = s.lsp_delivery_now(payment_hash).is_some();
+                    let lsp_recv_prefix = format!("{} receive from ", NAMES[lsp_node]);
+                    let hash_tag = format!("payment={payment_hash}");
+                    let lsp_received_add_tlc = s.runtime.trace.borrow()[trace_len_before..]
+                        .iter()
+                        .any(|line| {
+                            line.contains(&lsp_recv_prefix)
+                                && line.contains("AddTlc")
+                                && line.contains(&hash_tag)
+                        });
+                    if delivery_recorded || lsp_received_add_tlc {
+                        anyhow::bail!(
+                            "cold SDK-2 payment {payment_hash} failed after reaching LSP (delivery_recorded={delivery_recorded}, lsp_received_add_tlc={lsp_received_add_tlc})"
+                        );
+                    }
+                    return Ok(Some(false));
+                }
+                Ok(None)
             })?;
+            if buffered {
+                buffered_payer = Some(candidate);
+                break;
+            }
+        }
+        if let Some(payer) = buffered_payer {
             // LSP-02: when both active slots hold idle tenants, touching SDK-0 makes SDK-1 LRU
             // so EnsureTenant(SDK-2) automatically evicts idle SDK-1 without manual intervention.
             self.wait_tenant_idle(&tenant_ids[0])?;
