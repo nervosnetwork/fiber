@@ -950,3 +950,77 @@ fn test_udt_reserve_exposure_with_long_shutdown_script() {
     );
     assert_eq!(exposure(99), 42 * CKB_SHANNONS);
 }
+
+#[tokio::test]
+async fn test_force_close_confirmed_marks_channel_down_in_network_graph() {
+    use std::sync::{Arc, Mutex};
+
+    let down_outpoints: Arc<Mutex<Vec<OutPoint>>> = Arc::new(Mutex::new(Vec::new()));
+
+    struct GraphDownObserver(Arc<Mutex<Vec<OutPoint>>>);
+    #[async_trait::async_trait]
+    impl Actor for GraphDownObserver {
+        type Msg = FiberActorMessage;
+        type State = ();
+        type Arguments = ();
+        async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
+            Ok(())
+        }
+        async fn handle(
+            &self,
+            _: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut (),
+        ) -> Result<(), ActorProcessingErr> {
+            match message {
+                FiberActorMessage::Event(FiberActorEvent::OwnedChannelUpdateEvent(
+                    super::super::graph::OwnedChannelUpdateEvent::Down(outpoint),
+                )) => {
+                    self.0.lock().unwrap().push(outpoint);
+                }
+                FiberActorMessage::Command(FiberActorCommand::GetInflightPaymentCount(reply)) => {
+                    let _ = reply.send(Ok(0));
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    let (network, net_task) = Actor::spawn(None, GraphDownObserver(down_outpoints.clone()), ())
+        .await
+        .unwrap();
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state.state = ChannelState::ChannelReady;
+    state.network = Some(network.clone().into());
+    let funding_tx = ckb_types::core::TransactionBuilder::default().build();
+    state.funding_tx = Some(funding_tx.data());
+    let expected_outpoint = state
+        .get_funding_transaction_outpoint()
+        .expect("funding outpoint must exist");
+
+    state
+        .update_close_transaction_confirmed(H256::from([0x3c; 32]), true, false)
+        .await
+        .expect("confirmed remote force close must succeed");
+    assert!(
+        state.is_waiting_onchain_settlement(),
+        "force-closed channel must still be waiting on-chain settlement"
+    );
+    let _ = ractor::call_t!(
+        network,
+        |reply| FiberActorMessage::new_command(FiberActorCommand::GetInflightPaymentCount(reply)),
+        5000
+    )
+    .unwrap()
+    .unwrap();
+    network.stop(None);
+    net_task.await.unwrap();
+
+    assert_eq!(
+        down_outpoints.lock().unwrap().as_slice(),
+        &[expected_outpoint],
+        "force close confirmation must emit OwnedChannelUpdateEvent::Down before post_stop"
+    );
+}
