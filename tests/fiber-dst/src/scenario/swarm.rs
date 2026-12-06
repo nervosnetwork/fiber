@@ -1363,24 +1363,33 @@ impl Driver {
                 if (tick == max_ticks || quiet_hold_ready)
                     && self.next_pending_hold_expire_at(payments).is_some()
                 {
-                    if let Some(target_ms) = self.next_pending_hold_expire_at(payments) {
-                        self.advance_clock_past(target_ms);
-                        quiet_ticks = 0;
-                        max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
-                        self.runtime.note(format_args!(
-                            "swarm {phase} fast-forwarding virtual clock to {target_ms} for pending hold TLC timeout"
-                        ));
-                    }
-                } else if (tick == max_ticks || quiet_hold_ready)
-                    && self.next_expiring_hold_tlc_target(payments).is_some()
-                {
-                    if let Some(target_ms) = self.next_expiring_hold_tlc_target(payments) {
+                    if let Some(hold_target_ms) = self.next_pending_hold_expire_at(payments) {
+                        // Never teleport past an earlier live TLC's expiry in one step, which
+                        // would collapse multi-hop CLTV safety margins simultaneously.
+                        let target_ms = self
+                            .earliest_live_tlc_expiry()
+                            .map_or(hold_target_ms, |earliest| earliest.min(hold_target_ms));
                         self.advance_clock_past(target_ms);
                         self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
                         quiet_ticks = 0;
                         max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
                         self.runtime.note(format_args!(
-                            "swarm {phase} fast-forwarding virtual clock to {target_ms} for HoldAction::Expire"
+                            "swarm {phase} fast-forwarding virtual clock to {target_ms} for pending hold TLC timeout (hold_target={hold_target_ms})"
+                        ));
+                    }
+                } else if (tick == max_ticks || quiet_hold_ready)
+                    && self.next_expiring_hold_tlc_target(payments).is_some()
+                {
+                    if let Some(hold_target_ms) = self.next_expiring_hold_tlc_target(payments) {
+                        let target_ms = self
+                            .earliest_live_tlc_expiry()
+                            .map_or(hold_target_ms, |earliest| earliest.min(hold_target_ms));
+                        self.advance_clock_past(target_ms);
+                        self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
+                        quiet_ticks = 0;
+                        max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
+                        self.runtime.note(format_args!(
+                            "swarm {phase} fast-forwarding virtual clock to {target_ms} for HoldAction::Expire (hold_target={hold_target_ms})"
                         ));
                     }
                 } else if self.runtime.watchtowers.is_some() {
@@ -1460,8 +1469,31 @@ impl Driver {
         Ok(session.effective_status(&payer.store))
     }
 
-    /// Snapshot on-chain drain progress across all online nodes:
-    /// `(confirmed_settlement_txs, unresolved_onchain_tlcs, any_waiting_onchain_settlement)`.
+    fn earliest_live_tlc_expiry(&self) -> Option<u64> {
+        let now = self.clock_ms();
+        let mut earliest: Option<u64> = None;
+        for node in 0..self.runtime.peers.len() {
+            let Ok(store) = self.runtime.store(node) else {
+                continue;
+            };
+            for state in store.get_all_channel_states() {
+                if state.is_closed() {
+                    continue;
+                }
+                for tlc in state.tlc_state.all_tlcs() {
+                    if !tlc
+                        .applied_flags
+                        .contains(fnn::fiber_types::AppliedFlags::REMOVE)
+                        && tlc.expiry > now
+                    {
+                        earliest = Some(earliest.map_or(tlc.expiry, |cur| cur.min(tlc.expiry)));
+                    }
+                }
+            }
+        }
+        earliest
+    }
+
     fn next_pending_hold_expire_at(&self, payments: &[Payment]) -> Option<u64> {
         let now = self.clock_ms();
         let mut target: Option<u64> = None;
@@ -1478,7 +1510,7 @@ impl Driver {
             for hold in store.get_payment_hold_tlcs(payment.hash) {
                 if hold.hold_expire_at > now {
                     target = Some(
-                        target.map_or(hold.hold_expire_at, |cur| cur.max(hold.hold_expire_at)),
+                        target.map_or(hold.hold_expire_at, |cur| cur.min(hold.hold_expire_at)),
                     );
                 }
             }
@@ -1515,7 +1547,7 @@ impl Driver {
                     if tlc.payment_hash == payment.hash && tlc.forwarding_tlc.is_none() {
                         let wake_at = tlc.expiry.saturating_sub(half_safety);
                         if wake_at > now {
-                            target = Some(target.map_or(wake_at, |cur| cur.max(wake_at)));
+                            target = Some(target.map_or(wake_at, |cur| cur.min(wake_at)));
                         }
                     }
                 }

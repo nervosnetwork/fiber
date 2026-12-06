@@ -2236,6 +2236,7 @@ impl Driver {
                             lsp_node,
                             &candidates,
                             &inv.invoice_address,
+                            amount,
                         )?;
                         replacement_public_edge = edge;
                         Some(payer)
@@ -5806,6 +5807,7 @@ impl Driver {
         lsp_node: usize,
         candidates: &[usize],
         invoice: &str,
+        amount: u128,
     ) -> Result<(usize, Option<Edge>)> {
         let (payer, errors) = self.pick_public_payer_with_diagnostics(candidates, invoice)?;
         if let Some(payer) = payer {
@@ -5813,20 +5815,36 @@ impl Driver {
         }
 
         // Replenish the topology only if the public wave either closed every LSP public
-        // channel or drained every public peer's outbound liquidity below the probe amount.
-        let has_open_public_channel = self
+        // channel or drained every open LSP public channel's inbound liquidity below the probe amount.
+        let has_usable_open_public_channel = self
             .runtime
             .store(lsp_node)?
             .get_all_channel_states()
             .iter()
-            .any(|state| state.is_public() && !state.is_closed());
+            .any(|state| {
+                if !state.is_public() || state.is_closed() || state.get_remote_balance() < amount {
+                    return false;
+                }
+                let peer_insufficient = self
+                    .runtime
+                    .peers
+                    .iter()
+                    .position(|pk| *pk == state.remote_pubkey)
+                    .is_some_and(|peer| {
+                        let prefix = format!("{}: ", NAMES[peer]);
+                        errors.iter().any(|err| {
+                            err.starts_with(&prefix) && err.contains("Insufficient balance")
+                        })
+                    });
+                !peer_insufficient
+            });
         let all_liquidity_depleted = !errors.is_empty()
             && errors
                 .iter()
                 .all(|err| err.contains("Insufficient balance"));
         ensure!(
-            !has_open_public_channel || all_liquidity_depleted,
-            "forced oversized SDK snapshot probe has no reachable public payer with open LSP public channels: {}",
+            !has_usable_open_public_channel || all_liquidity_depleted,
+            "forced oversized SDK snapshot probe has no reachable public payer with usable open LSP public channels: {}",
             errors.join("; ")
         );
         let peer = candidates.iter().copied().find(|&peer| {
