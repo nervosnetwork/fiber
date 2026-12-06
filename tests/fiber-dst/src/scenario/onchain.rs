@@ -2851,4 +2851,527 @@ impl Driver {
         ));
         Ok(())
     }
+
+    /// Seeded 2-block deep reorg (two-stage force-close commitment + TLC settlement interlocked
+    /// rollback) probe for `random --chaos`:
+    /// opens a fresh channel with a live in-flight hold TLC (seeded between preimage-known claim
+    /// and expiry timeout sweep), confirms the force-close commitment at height `H` and its
+    /// 2nd-stage TLC settlement at height `H_settle > H`, then triggers a 2-block deep reorg back
+    /// to `H-1` rolling back BOTH `H_settle` and `H`:
+    /// - Variant A: rolls `commitment_a` back to mempool (`Pending`), mines empty fork blocks, and
+    ///   re-confirms `commitment_a` + 2nd-stage settlement on the canonical fork.
+    /// - Variant B: evicts `commitment_a` and confirms the counterparty's competing commitment
+    ///   `commitment_b` on the canonical fork, forcing `ChannelActor` and `WatchtowerActor` to
+    ///   re-derive and confirm a brand-new 2nd-stage settlement tx spending `commitment_b`.
+    pub(super) fn run_seeded_deep_two_block_reorg_settlement_probe(
+        &mut self,
+        seed: u64,
+    ) -> Result<()> {
+        use ckb_types::core::tx_pool::TxStatus;
+        use rand::seq::IndexedRandom;
+        use rand::Rng;
+
+        let mut rng = domain_rng(seed, b"deep2rg0");
+        let trigger_prob = if super::faults::FaultProfile::from_seed(seed)
+            == super::faults::FaultProfile::ChainReorgStress
+        {
+            0.9
+        } else {
+            0.5
+        };
+        if !rng.random_bool(trigger_prob) {
+            return Ok(());
+        }
+
+        let n_peers = self.runtime.peers.len();
+        let mut pairs = Vec::new();
+        for u in 0..n_peers {
+            if !self.runtime.node_available(u) {
+                continue;
+            }
+            for v in 0..n_peers {
+                if u != v && self.runtime.node_available(v) && self.runtime.link(u, v) {
+                    pairs.push((u, v));
+                }
+            }
+        }
+        let Some(&(payer, payee)) = pairs.choose(&mut rng) else {
+            return Ok(());
+        };
+        let endpoints = [payer, payee];
+        let claim_via_preimage = rng.random_bool(0.5);
+        let competing_commitment = rng.random_bool(0.5);
+        let preimage = Hash256::from(rng.random::<[u8; 32]>());
+
+        self.start_watchtowers(endpoints)?;
+        self.drain_external_watchtowers()?;
+        let edge = self.public_edge(payer, payee, super::FUNDING_AMOUNT, 0)?;
+        let channel = edge.channel;
+
+        let wallet_capacity = |node: usize, driver: &Driver| {
+            driver
+                .runtime
+                .chain
+                .watchtower_wallet_capacity(fnn::fiber::Privkey::from([(node + 1) as u8; 32]))
+        };
+        let shared_wallet_capacity = |driver: &Driver| {
+            driver
+                .runtime
+                .chain
+                .watchtower_wallet_capacity(fnn::fiber::Privkey::from([0x57; 32]))
+        };
+        let initial = [payer, payee].map(|node| wallet_capacity(node, self));
+        let initial_shared = shared_wallet_capacity(self);
+
+        let [from, to] = endpoints.map(|node| {
+            self.runtime
+                .channel(node, &channel)
+                .context("deep-2blk-reorg missing channel state")
+        });
+        let from = from?;
+        let to = to?;
+        let funding = from
+            .get_funding_transaction_outpoint()
+            .context("deep-2blk-reorg funding output")?;
+        let amount = (1_000 * 100_000_000).min(from.get_local_balance());
+        ensure!(
+            amount > 0,
+            "no available balance for deep-2blk-reorg probe"
+        );
+        let from_total = from.get_local_balance() + u128::from(from.local_reserved_ckb_amount);
+        let to_total = to.get_local_balance() + u128::from(to.local_reserved_ckb_amount);
+        let expected = if claim_via_preimage {
+            [from_total - amount, to_total + amount]
+        } else {
+            [from_total, to_total]
+        };
+
+        let payment: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let payee_key = fnn::fiber::Privkey::from([(payee + 1) as u8; 32]);
+        let invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(amount))
+            .payment_hash(payment)
+            .payee_pub_key(self.runtime.peers[payee].into())
+            .build_with_sign(|message| {
+                secp256k1::SECP256K1.sign_ecdsa_recoverable(message, &payee_key.0)
+            })?;
+        let invoice_string = invoice.to_string();
+        let mut reply = self.runtime.request(payee, |reply| {
+            FiberActorCommand::AddInvoice(invoice, None, reply)
+        })?;
+        self.until("deep-2blk-reorg hold invoice recorded", |_| {
+            receive(&mut reply)?.transpose().map_err(Into::into)
+        })?;
+        let reply = self.runtime.request(payer, |reply| {
+            FiberActorCommand::SendPaymentWithRouter(
+                SendPaymentWithRouterCommand {
+                    invoice: Some(invoice_string),
+                    router: vec![RouterHop {
+                        target: self.runtime.peers[payee],
+                        channel_outpoint: funding.clone(),
+                        amount_received: amount,
+                        incoming_tlc_expiry: DEFAULT_FINAL_TLC_EXPIRY_DELTA,
+                    }],
+                    ..Default::default()
+                },
+                reply,
+            )
+        })?;
+        ensure!(
+            self.reply("submit deep-2blk-reorg payment", reply)?
+                .payment_hash
+                == payment
+        );
+
+        let (tlc_id, tlc_expiry) = self.until("both nodes committed held TLC for deep-2blk-reorg", |s| {
+            let received = s.runtime.nodes.borrow()[payee]
+                .node
+                .as_ref()
+                .and_then(|node| node.store.get_invoice_status(&payment))
+                == Some(CkbInvoiceStatus::Received);
+            let [f, t] = [payer, payee].map(|node| s.runtime.channel(node, &channel));
+            let Some((f, t)) = f.zip(t) else {
+                return Ok(None);
+            };
+            if !received || f.tlc_state.waiting_ack || t.tlc_state.waiting_ack {
+                return Ok(None);
+            }
+            let found = t
+                .tlc_state
+                .all_tlcs()
+                .find(|tlc| tlc.payment_hash == payment)
+                .map(|tlc| (tlc.tlc_id, tlc.expiry));
+            Ok(found)
+        })?;
+        self.drain_external_watchtowers()?;
+
+        // Snapshot counterparty's competing commitment tx before force-close for Variant B.
+        let peer_commitment_tx = self.runtime.snapshot_commitment_tx(payee, &channel)?;
+        let peer_commitment: Hash256 = peer_commitment_tx.hash().into();
+
+        // Stage 1 (height H): payer force-closes and confirms its local commitment `commitment_a`.
+        let commitment_a = self.confirm_force_close(channel, payer, payee)?;
+        ensure!(
+            self.runtime.chain.confirmed_spend(&funding) == Some(commitment_a),
+            "deep-2blk-reorg: funding must be spent by commitment_a {commitment_a}"
+        );
+        ensure!(
+            peer_commitment != commitment_a,
+            "deep-2blk-reorg: competing commitment {peer_commitment} must differ from {commitment_a}"
+        );
+        let commit_block = match self.runtime.chain.tx_status(commitment_a) {
+            Some(TxStatus::Committed(block_num, ..)) => block_num,
+            other => anyhow::bail!(
+                "deep-2blk-reorg: expected commitment_a {commitment_a} Committed, got {other:?}"
+            ),
+        };
+
+        // Stage 2 (height H_settle > H): confirm 2nd-stage TLC settlement (preimage claim or timeout).
+        if claim_via_preimage {
+            self.reveal_preimage(payee, payment, preimage)?;
+            self.drain_external_watchtowers()?;
+            self.advance_clock_by(10_000);
+        } else {
+            self.advance_clock_past(tlc_expiry);
+        }
+
+        let first_spend = self.until(
+            "deep-2blk-reorg: watchtower confirms full 2nd-stage TLC settlement lineage",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(25) {
+                    s.watchtower_check(payee)?;
+                    s.watchtower_check(payer)?;
+                }
+                if !s.runtime.chain.commitment_settled(commitment_a) {
+                    return Ok(None);
+                }
+                Ok(s.runtime.chain.commitment_spend(commitment_a))
+            },
+        )?;
+        // Collect all confirmed settlement txs descending from `commitment_a` in
+        // parent-before-child order so rollback evicts children before parents.
+        let mut settlement_chain = Vec::new();
+        let mut cursor = first_spend;
+        loop {
+            settlement_chain.push(cursor);
+            let next_spend = self
+                .runtime
+                .chain
+                .confirmed_spend(&ckb_types::packed::OutPoint::new(cursor.into(), 0));
+            match next_spend {
+                Some(next) if next != cursor => cursor = next,
+                _ => break,
+            }
+        }
+        let all_settlements = self.runtime.chain.commitment_settlements(commitment_a);
+        ensure!(
+            settlement_chain.len() == all_settlements.len()
+                && settlement_chain.iter().all(|h| all_settlements.contains(h)),
+            "deep-2blk-reorg: settlement lineage {settlement_chain:?} does not match full settlement set {all_settlements:?}"
+        );
+        let mut max_settle_block = 0u64;
+        for &tx_hash in &settlement_chain {
+            let block_num = match self.runtime.chain.tx_status(tx_hash) {
+                Some(TxStatus::Committed(block_num, ..)) => block_num,
+                other => anyhow::bail!(
+                    "deep-2blk-reorg: expected initial settlement {tx_hash} Committed, got {other:?}"
+                ),
+            };
+            ensure!(
+                block_num > commit_block,
+                "deep-2blk-reorg: 2nd-stage settlement block {block_num} must be strictly after commitment block {commit_block}"
+            );
+            max_settle_block = max_settle_block.max(block_num);
+        }
+
+        // Trigger 2-block deep reorg back to H-1: roll back ALL 2nd-stage settlement txs AND
+        // the confirmed force-close commitment tx `commitment_a`.
+        for tx_hash in settlement_chain.iter().rev() {
+            ensure!(
+                self.runtime.chain.reorg_and_evict_tx(*tx_hash),
+                "deep-2blk-reorg: failed to evict 2nd-stage settlement tx {tx_hash}"
+            );
+        }
+
+        let delay_steps = rng.random_range(2..=4usize);
+        let winning_commitment = if competing_commitment {
+            // Variant B: evict `commitment_a` and confirm counterparty's competing commitment on
+            // the heavier canonical fork, forcing re-derivation of a brand-new 2nd-stage sweep.
+            ensure!(
+                self.runtime.chain.reorg_and_evict_tx(commitment_a),
+                "deep-2blk-reorg Variant B: failed to evict commitment_a {commitment_a}"
+            );
+            ensure!(
+                self.runtime.chain.confirmed_spend(&funding).is_none()
+                    && self.runtime.chain.live_cell(&funding).is_some()
+                    && self.runtime.chain.tx_status(commitment_a).is_none()
+                    && self.runtime.chain.commitment_spend(commitment_a).is_none(),
+                "deep-2blk-reorg Variant B: funding cell must be live and commitment_a evicted"
+            );
+
+            // Advance past WATCHTOWER_HOLD_MS (30 min, well before 24h HTLC expiry) so fee cells
+            // leave mempool-hold and empty fork blocks establish a strictly higher canonical chain.
+            self.advance_clock_by(31 * 60 * 1000);
+
+            self.runtime.chain.set_mempool_delay_steps(delay_steps);
+            self.runtime.chain.stage_pending_tx(peer_commitment_tx);
+            let mut remaining = self.runtime.chain.mempool_delay_steps();
+            while !self
+                .runtime
+                .chain
+                .advance_mempool_step(peer_commitment, &mut remaining)
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "deep-2blk-reorg Variant B advance mempool for {peer_commitment}: {err}"
+                    )
+                })?
+            {
+                self.scan_onchain(endpoints)?;
+                self.runtime.step()?;
+                self.advance_clock_by(1_000);
+            }
+            self.runtime.chain.set_mempool_delay_steps(0);
+            ensure!(
+                self.runtime.chain.confirmed_spend(&funding) == Some(peer_commitment),
+                "deep-2blk-reorg Variant B: competing commitment {peer_commitment} must spend funding"
+            );
+            peer_commitment
+        } else {
+            // Variant A: roll `commitment_a` back to mempool (`Pending`), mine 2+ empty fork blocks
+            // from H-1 while scanning on-chain, then re-confirm `commitment_a` at a new height.
+            ensure!(
+                self.runtime.chain.reorg_committed_tx(commitment_a),
+                "deep-2blk-reorg Variant A: failed to roll back commitment_a {commitment_a}"
+            );
+            ensure!(
+                self.runtime.chain.confirmed_spend(&funding).is_none()
+                    && self.runtime.chain.live_cell(&funding).is_some()
+                    && self.runtime.chain.tx_status(commitment_a) == Some(TxStatus::Pending)
+                    && self.runtime.chain.commitment_spend(commitment_a).is_none(),
+                "deep-2blk-reorg Variant A: funding cell must be live and commitment_a Pending"
+            );
+
+            // Advance past WATCHTOWER_HOLD_MS (30 min) so fee cells leave mempool-hold and the
+            // new canonical fork is strictly heavier/higher than `first_block`.
+            self.advance_clock_by(31 * 60 * 1000);
+
+            let mut remaining = delay_steps;
+            while !self
+                .runtime
+                .chain
+                .advance_mempool_step(commitment_a, &mut remaining)
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "deep-2blk-reorg Variant A advance mempool for {commitment_a}: {err}"
+                    )
+                })?
+            {
+                self.scan_onchain(endpoints)?;
+                self.runtime.step()?;
+                self.advance_clock_by(1_000);
+            }
+            ensure!(
+                self.runtime.chain.confirmed_spend(&funding) == Some(commitment_a),
+                "deep-2blk-reorg Variant A: re-mined commitment_a {commitment_a} must spend funding"
+            );
+            commitment_a
+        };
+
+        let new_commit_block = match self.runtime.chain.tx_status(winning_commitment) {
+            Some(TxStatus::Committed(block_num, ..)) => block_num,
+            other => anyhow::bail!(
+                "deep-2blk-reorg: expected winning commitment {winning_commitment} Committed, got {other:?}"
+            ),
+        };
+        ensure!(
+            new_commit_block > max_settle_block,
+            "deep-2blk-reorg: canonical commitment block {new_commit_block} must be strictly above orphaned settlement block {max_settle_block}"
+        );
+        self.runtime.note(format_args!(
+            "deep-2blk-reorg: {}->{} ch={channel} path={} variant={} evicted_commit={commitment_a}@{commit_block} evicted_settle={settlement_chain:?}@{max_settle_block} winner={winning_commitment}@{new_commit_block}",
+            NAMES[payer],
+            NAMES[payee],
+            if claim_via_preimage { "preimage" } else { "timeout" },
+            if competing_commitment { "B-competing" } else { "A-remine" },
+        ));
+
+        self.advance_clock_by(10_000);
+        let reswept_spend = self
+            .finish_onchain_close(endpoints, channel, winning_commitment)
+            .with_context(|| {
+                let payer_st = self.runtime.channel(payer, &channel);
+                let payee_st = self.runtime.channel(payee, &channel);
+                format!(
+                    "deep-2blk-reorg finish_onchain_close failed: path={} variant={} winner={winning_commitment} winner_spend={:?} winner_settled={} payer_state={:?} payer_tx={:?} payee_state={:?} payee_tx={:?}",
+                    if claim_via_preimage { "preimage" } else { "timeout" },
+                    if competing_commitment { "B" } else { "A" },
+                    self.runtime.chain.commitment_spend(winning_commitment),
+                    self.runtime.chain.commitment_settled(winning_commitment),
+                    payer_st.as_ref().map(|s| s.state),
+                    payer_st.as_ref().and_then(|s| s.shutdown_transaction_hash.clone()),
+                    payee_st.as_ref().map(|s| s.state),
+                    payee_st.as_ref().and_then(|s| s.shutdown_transaction_hash.clone()),
+                )
+            })?;
+        let reswept_block = match self.runtime.chain.tx_status(reswept_spend) {
+            Some(TxStatus::Committed(block_num, ..)) => block_num,
+            other => anyhow::bail!(
+                "deep-2blk-reorg: expected reswept settlement {reswept_spend} Committed, got {other:?}"
+            ),
+        };
+        ensure!(
+            reswept_block >= new_commit_block && reswept_block > max_settle_block,
+            "deep-2blk-reorg: reswept settlement block {reswept_block} must be on new canonical fork (new_commit={new_commit_block}, max_settle={max_settle_block})"
+        );
+        ensure!(
+            self.runtime.chain.commitment_settled(winning_commitment),
+            "deep-2blk-reorg: winning commitment {winning_commitment} is not fully settled"
+        );
+        for node in endpoints {
+            let st = self
+                .runtime
+                .channel(node, &channel)
+                .context("deep-2blk-reorg missing closed channel state")?;
+            ensure!(
+                matches!(st.state, ChannelState::Closed(_)) && !st.is_waiting_onchain_settlement(),
+                "deep-2blk-reorg: node {} left channel {channel} in {:?} (dangling WaitingOnchainSettlement)",
+                NAMES[node],
+                st.state
+            );
+        }
+
+        // Verify payment & invoice outcome consistency on both endpoints.
+        if claim_via_preimage {
+            self.until(
+                "deep-2blk-reorg: Fiber reconciles preimage-claimed payment",
+                |s| {
+                    if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                        s.scan_onchain(endpoints)?;
+                    }
+                    let settled = s.runtime.payment_status(payer, payment)
+                        == Some(PaymentStatus::Success)
+                        && s.runtime.nodes.borrow()[payee]
+                            .node
+                            .as_ref()
+                            .and_then(|node| node.store.get_invoice_status(&payment))
+                            == Some(CkbInvoiceStatus::Paid);
+                    Ok(settled.then_some(()))
+                },
+            )?;
+            let receipt = self.runtime.nodes.borrow()[payee]
+                .node
+                .as_ref()
+                .context("deep-2blk-reorg payee offline")?
+                .store
+                .get_onchain_tlc_settlement(&NodeId::local(), &channel, tlc_id, &payment)
+                .context("deep-2blk-reorg missing on-chain TLC settlement receipt")?;
+            ensure!(
+                receipt.preimage == Some(preimage),
+                "deep-2blk-reorg recorded wrong preimage: expected {preimage}, got {:?}",
+                receipt.preimage
+            );
+        } else {
+            self.until(
+                "deep-2blk-reorg: Fiber reconciles timed-out payment as Failed",
+                |s| {
+                    if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                        s.scan_onchain(endpoints)?;
+                    }
+                    Ok((s.runtime.payment_status(payer, payment) == Some(PaymentStatus::Failed))
+                        .then_some(()))
+                },
+            )?;
+            ensure!(
+                self.runtime.nodes.borrow()[payee]
+                    .node
+                    .as_ref()
+                    .and_then(|node| node.store.get_invoice_status(&payment))
+                    != Some(CkbInvoiceStatus::Paid),
+                "deep-2blk-reorg: timed-out invoice was unexpectedly marked Paid"
+            );
+        }
+
+        // Verify strict CKB payout conservation.
+        let (payer_payout, payee_payout) = if self.is_shared_external_watchtower() {
+            let shared_payout = shared_wallet_capacity(self)
+                .checked_sub(initial_shared)
+                .context("deep-2blk-reorg did not credit shared watchtower wallet")?;
+            let expected_total = expected[0] + expected[1];
+            ensure!(
+                shared_payout <= expected_total && expected_total - shared_payout < 200_000_000,
+                "deep-2blk-reorg unexpected shared watchtower payout {shared_payout} for expected {expected_total}"
+            );
+            (shared_payout, 0)
+        } else {
+            let payout = [0, 1]
+                .map(|side| wallet_capacity(endpoints[side], self).checked_sub(initial[side]));
+            let [Some(payer_payout), Some(payee_payout)] = payout else {
+                anyhow::bail!("deep-2blk-reorg did not credit both wallets: {payout:?}");
+            };
+            for (actual, exp) in [payer_payout, payee_payout].into_iter().zip(expected) {
+                ensure!(
+                    actual <= exp && exp - actual < 100_000_000,
+                    "deep-2blk-reorg unexpected payout {actual} for expected {exp}"
+                );
+            }
+            (payer_payout, payee_payout)
+        };
+
+        // Verify exact canonical spend uniqueness across all canonical settlements.
+        let mut spent_inputs = std::collections::BTreeSet::new();
+        let settlements = self.runtime.chain.commitment_settlements(winning_commitment);
+        ensure!(
+            settlements.contains(&reswept_spend),
+            "deep-2blk-reorg missing canonical reswept settlement"
+        );
+        for tx_hash in settlements {
+            let tx = self
+                .runtime
+                .chain
+                .confirmed_transaction(tx_hash)
+                .context("deep-2blk-reorg missing canonical settlement transaction")?;
+            for input in tx.input_pts_iter() {
+                ensure!(
+                    spent_inputs.insert(input.clone()),
+                    "deep-2blk-reorg canonical settlements reused {input}"
+                );
+                ensure!(
+                    self.runtime.chain.confirmed_spend(&input) == Some(tx_hash),
+                    "deep-2blk-reorg canonical spend of {input} disagrees with settlement {tx_hash}"
+                );
+            }
+        }
+
+        // Verify watch-set, consistency oracle, and payment-hash index integrity.
+        self.drain_external_watchtowers()?;
+        crate::oracle::WatchtowerWatchSetOracle::audit(&self.runtime)?;
+        crate::oracle::ConsistencyOracle::audit(
+            &self.runtime,
+            &[(
+                crate::oracle::Endpoint::Public(payer),
+                crate::oracle::Endpoint::Public(payee),
+                payment,
+            )],
+            &[(
+                crate::oracle::Endpoint::Public(payer),
+                crate::oracle::Endpoint::Public(payee),
+                channel,
+            )],
+        )?;
+        for node in endpoints {
+            let store = self.runtime.store(node)?;
+            fnn::simulation::verify_payment_hash_index(&store)
+                .map_err(|err| anyhow::anyhow!("{} payment-hash index: {err}", NAMES[node]))?;
+        }
+
+        self.coverage.hit("chaos_deep_two_block_reorg_settlement");
+        self.runtime.note(format_args!(
+            "deep-2blk-reorg passed: {}->{} ch={channel} path={} variant={} winner={winning_commitment}@{new_commit_block} reswept={reswept_spend}@{reswept_block} payouts=[{payer_payout}, {payee_payout}]",
+            NAMES[payer],
+            NAMES[payee],
+            if claim_via_preimage { "preimage" } else { "timeout" },
+            if competing_commitment { "B-competing" } else { "A-remine" },
+        ));
+        Ok(())
+    }
 }

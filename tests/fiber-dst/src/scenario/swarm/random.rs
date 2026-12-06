@@ -628,6 +628,7 @@ impl Driver {
             {
                 excluded.push(reorg_ch);
             }
+            self.run_seeded_deep_two_block_reorg_settlement_probe(seed)?;
             self.run_random_double_adjacent_force_close(&edges, &excluded, &mut post_rng)?;
             self.run_random_watchtower_early_sweep_and_combined_terminal(
                 &edges,
