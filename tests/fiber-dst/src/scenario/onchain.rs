@@ -716,7 +716,16 @@ impl Driver {
             ));
         }
 
+        const RBF_RETRY: &str = "chaos_watchtower_rbf_retry";
         self.exercise_watchtower_faults(endpoints, payee, commitment)?;
+        // Let the existing timeout test finish before rejecting a submission that reaches the pool.
+        let rbf = self
+            .runtime
+            .chain
+            .arm_watchtower_rbf_rejection(commitment)?;
+        if rbf.is_some() {
+            self.coverage.arm(RBF_RETRY);
+        }
         // Refresh tower_store handle in case external watchtower restarted after SQLite fault.
         let tower_store = server_tower
             .store
@@ -805,6 +814,18 @@ impl Driver {
             }
             (payer_payout, payee_payout)
         };
+        if let Some(rbf) = rbf {
+            ensure!(
+                self.runtime.chain.commitment_settled(commitment),
+                "watchtower RBF retry left a live commitment cell for {commitment}"
+            );
+            let rejected = rbf.verify_retry(spend)?;
+            self.coverage.record_fired(RBF_RETRY, 1);
+            self.coverage.hit(RBF_RETRY);
+            self.runtime.note(format_args!(
+                "watchtower PoolRejectedRBF (-1111) commitment={commitment} rejected={rejected} confirmed={spend}"
+            ));
+        }
         self.runtime.note(format_args!("watchtower settled in-flight TLC {payment} commitment={commitment} spend={spend} receipt={} payouts=[{payer_payout}, {payee_payout}]", receipt.tx_hash));
         Ok(())
     }

@@ -2,12 +2,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 
+use ckb_jsonrpc_types::{
+    BlockNumber, CellWithStatus, HeaderView, JsonBytes, OutPoint as JsonOutPoint, OutputsValidator,
+    Timestamp, Transaction as JsonTransaction, TransactionWithStatusResponse, Uint32,
+};
+use ckb_sdk::{
+    rpc::ckb_indexer::{Cell, Order, Pagination, SearchKey, Tx},
+    traits::CellCollector,
+    RpcError,
+};
 use ckb_types::{
     core::{tx_pool::TxStatus, TransactionView},
-    packed::{CellDep, CellOutput, OutPoint, Script},
-    prelude::{Builder, Entity, Unpack},
+    packed::{CellDep, CellOutput, OutPoint, Script, Transaction},
+    prelude::{Builder, Entity, IntoTransactionView, Unpack},
+    H256,
 };
 use fnn::ckb::contracts::{get_cell_deps, get_cell_deps_count, get_script_by_contract, Contract};
 use fnn::ckb::signer::LocalSigner;
@@ -17,10 +27,10 @@ use fnn::fiber::{FiberConfig, Privkey};
 use fnn::fiber_types::{Hash256, NodeId};
 use fnn::simulation::SimulatedNode;
 use fnn::store::Store;
-use fnn::watchtower::{WatchtowerActor, WatchtowerMessage, WatchtowerStore};
+use fnn::watchtower::{WatchtowerActor, WatchtowerChain, WatchtowerMessage, WatchtowerStore};
 use ractor::{Actor, ActorRef};
 
-use crate::chain_fault::SimulatedChainAccess;
+use crate::chain_fault::{ChainEndpoint, SimulatedChainAccess};
 use crate::watchtower_chain::{live_cells, SimulatedChainClock, SimulatedWatchtowerChain};
 
 /// Chain state shared by all simulated nodes and retained across host crashes.
@@ -29,6 +39,8 @@ pub struct SimulatedChain {
     state: Arc<StdRwLock<MockChainState>>,
     clock: Arc<SimulatedChainClock>,
     mempool_delay_steps: Arc<AtomicUsize>,
+    watchtower_rbf_probe_enabled: bool,
+    watchtower_rbf_rejection: Arc<Mutex<Option<WatchtowerRbfRejection>>>,
 }
 
 impl Default for SimulatedChain {
@@ -40,6 +52,8 @@ impl Default for SimulatedChain {
             state: Arc::new(StdRwLock::new(state)),
             clock,
             mempool_delay_steps: Arc::new(AtomicUsize::new(0)),
+            watchtower_rbf_probe_enabled: false,
+            watchtower_rbf_rejection: Arc::default(),
         }
     }
 }
@@ -78,16 +92,28 @@ impl SimulatedChain {
         can_submit: bool,
         signing_events: fnn::signing::SigningEvents,
     ) -> anyhow::Result<(ActorRef<WatchtowerMessage>, tokio::task::JoinHandle<()>)> {
-        let chain = Arc::new(SimulatedWatchtowerChain::new(
+        let chain = SimulatedWatchtowerChain::new(
             self.state.clone(),
             self.clock.clone(),
-            access,
+            access.clone(),
             signer,
             can_submit,
-        )?);
+        )?;
+        let signer = chain.signer();
+        let chain: Arc<dyn WatchtowerChain> = if can_submit {
+            Arc::new(RbfWatchtowerChain {
+                chain,
+                state: self.state.clone(),
+                access,
+                rejection: self.watchtower_rbf_rejection.clone(),
+                signer: *signer.pubkey_hash(),
+            })
+        } else {
+            Arc::new(chain)
+        };
         let actor = WatchtowerActor::new(store)
             .with_signing_events(signing_events)
-            .with_signer(chain.signer())
+            .with_signer(signer)
             .with_chain(chain);
         Ok(Actor::spawn(None, actor, Default::default()).await?)
     }
@@ -197,6 +223,32 @@ impl SimulatedChain {
         }
         self.commit_staged_tx(tx_hash)?;
         Ok(true)
+    }
+
+    /// Enable the scoped one-shot settlement rejection for this simulation.
+    pub(crate) fn enable_watchtower_rbf_probe(&mut self) {
+        self.watchtower_rbf_probe_enabled = true;
+    }
+
+    /// Reject the first watchtower submission spending this commitment output.
+    /// Dropping the returned guard disarms the rejection on every exit path.
+    pub(crate) fn arm_watchtower_rbf_rejection(
+        &self,
+        commitment: Hash256,
+    ) -> anyhow::Result<Option<WatchtowerRbfGuard>> {
+        if !self.watchtower_rbf_probe_enabled {
+            return Ok(None);
+        }
+        let mut slot = self.watchtower_rbf_rejection.lock().unwrap();
+        anyhow::ensure!(slot.is_none(), "watchtower RBF rejection already armed");
+        *slot = Some(WatchtowerRbfRejection {
+            outpoint: OutPoint::new(commitment.into(), 0),
+            rejected: None,
+            retry: None,
+        });
+        Ok(Some(WatchtowerRbfGuard {
+            rejection: self.watchtower_rbf_rejection.clone(),
+        }))
     }
 
     /// Arm a `-1111` tx-pool duplicate/conflict RPC rejection for the next submission of `hash`.
@@ -719,6 +771,153 @@ impl fnn::ckb::client::CkbChainClient for SimulatedChain {
         self.clock.activate();
         let state = self.state.read().unwrap();
         Ok(self.clock.current_tip(&state).number())
+    }
+}
+
+struct WatchtowerRbfRejection {
+    outpoint: OutPoint,
+    rejected: Option<(Hash256, [u8; 20])>,
+    retry: Option<Hash256>,
+}
+
+/// A scoped rejection and its observed retry at the submitting watchtower RPC boundary.
+pub(crate) struct WatchtowerRbfGuard {
+    rejection: Arc<Mutex<Option<WatchtowerRbfRejection>>>,
+}
+
+impl WatchtowerRbfGuard {
+    /// Verify that the tower that received `-1111` also submitted the confirmed spend.
+    pub(crate) fn verify_retry(&self, confirmed_spend: Hash256) -> anyhow::Result<Hash256> {
+        let slot = self.rejection.lock().unwrap();
+        let probe = slot.as_ref().expect("live watchtower RBF guard");
+        let (rejected, _) = probe.rejected.ok_or_else(|| {
+            anyhow::anyhow!(
+                "watchtower RBF rejection did not fire for {}",
+                probe.outpoint
+            )
+        })?;
+        anyhow::ensure!(
+            probe.retry == Some(confirmed_spend),
+            "watchtower did not retry rejected settlement {rejected} and confirm {confirmed_spend}"
+        );
+        Ok(rejected)
+    }
+}
+
+impl Drop for WatchtowerRbfGuard {
+    fn drop(&mut self) {
+        self.rejection.lock().unwrap().take();
+    }
+}
+
+/// Intercept broadcasts from submitting watchtowers at the simulated RPC boundary.
+struct RbfWatchtowerChain {
+    chain: SimulatedWatchtowerChain,
+    state: Arc<StdRwLock<MockChainState>>,
+    access: SimulatedChainAccess,
+    rejection: Arc<Mutex<Option<WatchtowerRbfRejection>>>,
+    signer: [u8; 20],
+}
+
+#[async_trait::async_trait]
+impl WatchtowerChain for RbfWatchtowerChain {
+    fn cell_collector(&self) -> Box<dyn CellCollector + Send> {
+        self.chain.cell_collector()
+    }
+
+    async fn get_transaction(
+        &self,
+        hash: H256,
+    ) -> Result<Option<TransactionWithStatusResponse>, RpcError> {
+        self.chain.get_transaction(hash).await
+    }
+
+    async fn get_tip_header(&self) -> Result<HeaderView, RpcError> {
+        self.chain.get_tip_header().await
+    }
+
+    async fn get_header_by_number(
+        &self,
+        number: BlockNumber,
+    ) -> Result<Option<HeaderView>, RpcError> {
+        self.chain.get_header_by_number(number).await
+    }
+
+    async fn get_block_median_time(&self, hash: H256) -> Result<Option<Timestamp>, RpcError> {
+        self.chain.get_block_median_time(hash).await
+    }
+
+    async fn get_live_cell(
+        &self,
+        outpoint: JsonOutPoint,
+        with_data: bool,
+    ) -> Result<CellWithStatus, RpcError> {
+        self.chain.get_live_cell(outpoint, with_data).await
+    }
+
+    async fn get_cells(
+        &self,
+        key: SearchKey,
+        order: Order,
+        limit: Uint32,
+        after: Option<JsonBytes>,
+    ) -> Result<Pagination<Cell>, RpcError> {
+        self.chain.get_cells(key, order, limit, after).await
+    }
+
+    async fn get_transactions(
+        &self,
+        key: SearchKey,
+        order: Order,
+        limit: Uint32,
+        after: Option<JsonBytes>,
+    ) -> Result<Pagination<Tx>, RpcError> {
+        self.chain.get_transactions(key, order, limit, after).await
+    }
+
+    async fn send_transaction(
+        &self,
+        tx: JsonTransaction,
+        _: Option<OutputsValidator>,
+    ) -> Result<H256, RpcError> {
+        self.access
+            .before(ChainEndpoint::Watchtower, "send_transaction")
+            .await
+            .map_err(RpcError::Other)?;
+        let tx = Transaction::from(tx).into_view();
+        let hash = Hash256::from(tx.hash());
+        let mut state = self.state.write().unwrap();
+        let mut slot = self.rejection.lock().unwrap();
+        let Some(probe) = slot
+            .as_mut()
+            .filter(|probe| tx.input_pts_iter().any(|input| input == probe.outpoint))
+        else {
+            state.submit_transaction(tx)?;
+            return Ok(hash.into());
+        };
+        if probe.rejected.is_none() {
+            // Arm and consume the mock pool rejection under the same chain lock.
+            state.arm_tx_pool_conflict(hash);
+            let result = state.submit_transaction(tx);
+            if matches!(&result, Err(RpcError::Rpc(error)) if error.code.code() == -1111) {
+                probe.rejected = Some((hash, self.signer));
+            }
+            result?;
+        } else {
+            let already_committed = state
+                .txs
+                .get(&hash)
+                .is_some_and(|record| matches!(record.tx_status, TxStatus::Committed(..)));
+            state.submit_transaction(tx)?;
+            if !already_committed
+                && probe
+                    .rejected
+                    .is_some_and(|(_, signer)| signer == self.signer)
+            {
+                probe.retry.get_or_insert(hash);
+            }
+        }
+        Ok(hash.into())
     }
 }
 

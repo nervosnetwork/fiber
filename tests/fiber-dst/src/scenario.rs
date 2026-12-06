@@ -13,6 +13,8 @@ use crate::harness::{Harness, HarnessOptions, LspSetup, EPOCH, TICK};
 use crate::host::Trace;
 use crate::tower::TowerMode;
 
+use self::faults::FaultProfile;
+
 mod adversarial;
 mod byzantine;
 pub mod coverage;
@@ -51,7 +53,12 @@ fn swarm_tower_mode(seed: u64) -> TowerMode {
 }
 
 fn swarm_shared_external_watchtower(seed: u64) -> bool {
-    domain_rng(seed, b"shrwtmod").random_ratio(1, 4)
+    let mut rng = domain_rng(seed, b"shrwtmod");
+    if FaultProfile::from_seed(seed) == FaultProfile::WatchtowerHostile {
+        rng.random_ratio(2, 3)
+    } else {
+        rng.random_ratio(1, 4)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -766,7 +773,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         .then_some(0),
                     lsp,
                 };
-                let runtime = if shared_watchtower.is_some() {
+                let mut runtime = if shared_watchtower.is_some() {
                     Harness::new_with_shared_watchtower(
                         seed,
                         directory.path(),
@@ -778,6 +785,21 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                 } else {
                     Harness::new(seed, directory.path(), trace.clone(), edges, options)?
                 };
+                if matches!(
+                    scenario,
+                    Scenario::Random {
+                        fault_policy: RandomFaultPolicy::Continuous,
+                        ..
+                    }
+                ) {
+                    let denominator = match FaultProfile::from_seed(seed) {
+                        FaultProfile::WatchtowerHostile | FaultProfile::ChainReorgStress => 2,
+                        _ => 5,
+                    };
+                    if domain_rng(seed, b"rbfretry").random_ratio(1, denominator) {
+                        runtime.chain.enable_watchtower_rbf_probe();
+                    }
+                }
                 error_oracle.register_secrets(&runtime.secrets);
                 let mut driver = Driver {
                     runtime,
