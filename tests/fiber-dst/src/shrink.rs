@@ -422,6 +422,7 @@ pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
         "amountless-mpp-partial-onchain" => Scenario::AmountlessMppPartialOnchain,
         "hold-expiry-split-write-crash" => Scenario::HoldExpirySplitWriteCrash,
         "cch-restart-accepted-eviction" => Scenario::CchRestartAcceptedEviction,
+        "cch-send-btc-force-close-reorg" => Scenario::CchSendBtcForceCloseReorg,
         "gossip-stale-spent-announcement" => Scenario::GossipStaleSpentAnnouncement,
         "lsp-eviction-start-failure" => Scenario::LspEvictionStartFailure,
         "onchain-watchtower-reorg-resweep" => Scenario::OnchainWatchtowerReorgResweep,

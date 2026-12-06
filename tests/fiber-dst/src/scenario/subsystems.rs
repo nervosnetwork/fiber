@@ -476,6 +476,15 @@ impl SimLndBackend {
             .get(payment_hash)
             .is_some_and(|subs| !subs.is_empty())
     }
+
+    fn has_active_payment_subscriber(&self, payment_hash: &Hash256) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .payment_subscribers
+            .get(payment_hash)
+            .is_some_and(|subs| subs.iter().any(|tx| !tx.is_closed()))
+    }
 }
 
 #[async_trait::async_trait]
@@ -3419,6 +3428,566 @@ impl Driver {
         self.coverage.hit("chaos_cch_force_close_reorg");
         self.runtime.note(format_args!(
             "CCH force-close reorg settled seed={seed} payment={payment_hash} channel={channel} commitment={commitment}@{first_block}->{remined_block} spend={spend} shared={shared} UDT payouts={deltas:?} Fiber=Success LND=Settled CCH=Success"
+        ));
+        Ok(())
+    }
+
+    /// Carry a live `SendBTC` (Fiber -> BTC) swap through either:
+    /// - Variant A (force-close + 1-block reorg + CchActor restart): incoming Fiber channel is
+    ///   force-closed and reorged out/re-mined while LND payment is in flight; `CchActor`
+    ///   restarts, learns the preimage from `SimLndBackend`, and claims the incoming Fiber hold
+    ///   TLC on-chain via watchtower settlement after the reorg.
+    /// - Variant B (LND failure + Fiber node & CchActor restart): `SimLndBackend` fails the
+    ///   outgoing BTC payment while both the Fiber CCH node and `CchActor` are restarted; after
+    ///   recovery `CchActor` cancels the incoming hold invoice and the hold TLC fails back
+    ///   cleanly to the payer with zero hung TLCs and intact balances.
+    pub(super) fn run_seeded_cch_send_btc_force_close_reorg_probe(
+        &mut self,
+        seed: u64,
+    ) -> Result<()> {
+        use rand::Rng;
+
+        let mut rng = super::domain_rng(seed, b"cchsndr0");
+        let trigger = if super::faults::FaultProfile::from_seed(seed)
+            == super::faults::FaultProfile::ChainReorgStress
+        {
+            rng.random_ratio(2, 3)
+        } else {
+            rng.random_ratio(1, 2)
+        };
+        if !trigger {
+            return Ok(());
+        }
+
+        let lnd_fail_restart_variant = (seed & 1) == 1;
+        let emit_before_cch_restart = rng.random_bool(0.5);
+        self.run_cch_send_btc_force_close_reorg_inner(
+            seed,
+            lnd_fail_restart_variant,
+            emit_before_cch_restart,
+            "cch-send-btc-force-close-reorg",
+            [0x3f; 32],
+        )
+    }
+
+    /// Deterministic fixture exercising both `SendBTC` (Fiber -> BTC) recovery paths:
+    /// 1. Incoming Fiber channel force-close + 1-block reorg + `CchActor` restart + on-chain claim.
+    /// 2. LND outgoing payment failure + Fiber CCH node & `CchActor` restart + clean hold cancel.
+    pub(super) fn cch_send_btc_force_close_reorg(&mut self, seed: u64) -> Result<()> {
+        self.until("SendBTC fixture peers connected", |s| {
+            Ok(s.runtime.link(0, 1).then_some(()))
+        })?;
+        self.run_cch_send_btc_force_close_reorg_inner(
+            seed,
+            false,
+            (seed & 1) == 1,
+            "cch-send-btc-fc-reorg-success",
+            [0x3f; 32],
+        )?;
+        self.run_cch_send_btc_force_close_reorg_inner(
+            seed ^ 0x55AA_55AA_55AA_55AA,
+            true,
+            false,
+            "cch-send-btc-fc-reorg-lnd-fail",
+            [0x40; 32],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn run_cch_send_btc_force_close_reorg_inner(
+        &mut self,
+        seed: u64,
+        lnd_fail_restart_variant: bool,
+        emit_before_cch_restart: bool,
+        store_tag: &str,
+        udt_args: [u8; 32],
+    ) -> Result<()> {
+        use fnn::fiber_types::channel::{OutboundTlcStatus, TlcStatus};
+        use fnn::invoice::PreimageStore;
+        use rand::Rng;
+
+        use crate::oracle::{ConsistencyOracle, Endpoint};
+
+        let mut rng = super::domain_rng(seed, b"cchsndr1");
+        let payer = 0;
+        let cch_node = (1..self.runtime.peers.len())
+            .find(|&peer| self.runtime.link(payer, peer))
+            .context("CCH SendBTC force-close reorg probe needs a connected peer")?;
+        let endpoints = [payer, cch_node];
+        self.start_watchtowers(endpoints)?;
+
+        let udt_script = fnn::ckb::contracts::get_script_by_contract(
+            fnn::ckb::contracts::Contract::SimpleUDT,
+            &udt_args,
+        );
+        let ch = self.open_udt_channel(payer, cch_node, 100_000, 0, udt_script.clone())?;
+        let channel = ch.channel;
+
+        let preimage = Hash256::from(rng.random::<[u8; 32]>());
+        let payment_hash: Hash256 = HashAlgorithm::Sha256.hash(preimage).into();
+        let now_secs = fnn::now_timestamp_as_millis_u64() / 1_000;
+        let btc_pay_req = build_simulated_bolt11_invoice(
+            Currency::Fibd,
+            payment_hash,
+            10_000_000, // 10_000 sats
+            24,
+            72 * 3600,
+            now_secs,
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()?;
+        let cch_dir = self.runtime.storage_root.join(store_tag);
+        let _disk = SimulatedDisk::new(&cch_dir).map_err(|err| anyhow::anyhow!(err))?;
+        let store =
+            open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|err| anyhow::anyhow!(err))?;
+        let sim_lnd = Arc::new(SimLndBackend::new(Currency::Fibd));
+        let wrapped_btc: ckb_jsonrpc_types::Script = udt_script.clone().into();
+        let cch_config = CchConfig {
+            wrapped_btc_type_script: Some(serde_json::to_string(&wrapped_btc)?),
+            order_expiry_delta_seconds: 36 * 3600,
+            btc_final_tlc_expiry_delta_blocks: 360,
+            min_outgoing_invoice_expiry_delta_seconds: 6 * 3600,
+            ..Default::default()
+        };
+        let cch_keypair = fnn::fiber::KeyPair::try_from([(cch_node + 1) as u8; 32].as_slice())
+            .map_err(|err| anyhow::anyhow!("cch_node keypair: {err}"))?;
+
+        let token1 = CancellationToken::new();
+        let tracker1 = TaskTracker::new();
+        let (actor1, handle1) = rt.block_on(Actor::spawn(
+            None,
+            CchActor::<Store>::with_lnd_clients(sim_lnd.clone(), sim_lnd.clone()),
+            CchArgs {
+                config: cch_config.clone(),
+                tracker: tracker1.clone(),
+                token: token1.clone(),
+                network_actor: Some(self.runtime.actor(cch_node)?),
+                node_keypair: Some(cch_keypair.clone()),
+                store: store.clone(),
+                currency: Currency::Fibd,
+            },
+        ))?;
+        self.runtime
+            .store_change_port(cch_node)?
+            .subscribe(actor1.clone());
+        for _ in 0..5 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        actor1.send_message(CchMessage::SendBTC(
+            SendBTC {
+                btc_pay_req,
+                currency: Currency::Fibd,
+            },
+            tx.into(),
+        ))?;
+        let created = self.until(
+            "create live CCH SendBTC order for force-close reorg",
+            |_| {
+                tick_rt(&rt, Duration::from_millis(10));
+                receive(&mut rx)?
+                    .transpose()
+                    .map_err(|err| anyhow::anyhow!(err))
+            },
+        )?;
+        ensure!(
+            created.payment_hash == payment_hash && created.status == CchOrderStatus::Pending,
+            "unexpected initial SendBTC CCH order for {payment_hash}: status={:?}",
+            created.status
+        );
+        let CchInvoice::Fiber(fiber_invoice) = created.incoming_invoice else {
+            anyhow::bail!("expected Fiber incoming invoice for SendBTC order {payment_hash}");
+        };
+        let incoming_amount = fiber_invoice
+            .amount()
+            .context("SendBTC Fiber invoice missing amount")?;
+        let fiber_pay_req = fiber_invoice.to_string();
+
+        let sent_hash = self.pay(
+            payer,
+            SendPaymentCommand {
+                invoice: Some(fiber_pay_req),
+                ..Default::default()
+            },
+        )?;
+        ensure!(
+            sent_hash == payment_hash,
+            "SendBTC payer payment_hash mismatch: expected {payment_hash}, got {sent_hash}"
+        );
+
+        self.until(
+            "SendBTC incoming Fiber hold TLC committed and outgoing LND payment in flight",
+            |s| {
+                tick_rt(&rt, Duration::from_millis(10));
+                let order = store.get_cch_order(&payment_hash)?;
+                ensure!(
+                    order.status != CchOrderStatus::Failed,
+                    "SendBTC CCH order {payment_hash} failed prematurely: {:?}",
+                    order.failure_reason
+                );
+                let offered = s.runtime.channel(payer, &channel).is_some_and(|state| {
+                    !state.tlc_state.waiting_ack
+                        && state.tlc_state.all_tlcs().any(|tlc| {
+                            tlc.payment_hash == payment_hash
+                                && tlc.status == TlcStatus::Outbound(OutboundTlcStatus::Committed)
+                        })
+                });
+                let received = s.runtime.channel(cch_node, &channel).is_some_and(|state| {
+                    !state.tlc_state.waiting_ack
+                        && state
+                            .tlc_state
+                            .get_committed_received_tlcs()
+                            .any(|tlc| tlc.payment_hash == payment_hash)
+                });
+                let lnd_dispatched = sim_lnd
+                    .sent_payments()
+                    .iter()
+                    .any(|(hash, _, _)| *hash == payment_hash)
+                    && sim_lnd.has_active_payment_subscriber(&payment_hash);
+                Ok((offered
+                    && received
+                    && lnd_dispatched
+                    && order.status == CchOrderStatus::OutgoingInFlight
+                    && s.runtime.payment_status(payer, payment_hash)
+                        == Some(PaymentStatus::Inflight)
+                    && s.runtime.store(cch_node)?.get_invoice_status(&payment_hash)
+                        == Some(CkbInvoiceStatus::Received))
+                .then_some(()))
+            },
+        )?;
+        self.drain_external_watchtowers()?;
+
+        if lnd_fail_restart_variant {
+            // Variant B: LND fails outgoing BTC payment while both CchActor and Fiber cch_node
+            // crash and restart. Verify incoming Fiber hold TLC cancels cleanly with zero hung TLCs.
+            self.runtime.note(format_args!(
+                "CCH SendBTC LND-fail+restart seed={seed} payment={payment_hash} channel={channel}"
+            ));
+            token1.cancel();
+            actor1.stop(None);
+            tracker1.close();
+            rt.block_on(handle1)?;
+            rt.block_on(tracker1.wait());
+            ensure!(
+                !sim_lnd.has_active_payment_subscriber(&payment_hash),
+                "SendBTC LND payment subscription survived first CchActor shutdown"
+            );
+
+            self.runtime.crash(cch_node);
+            for _ in 0..3 {
+                self.step()?;
+            }
+            sim_lnd.emit_payment_update(
+                payment_hash,
+                lnd_lnrpc::payment::PaymentStatus::Failed,
+                None,
+            );
+            self.runtime.restart(cch_node);
+            self.until("SendBTC cch_node restarted and channel online", |s| {
+                Ok((s.runtime.node_available(cch_node)
+                    && s.runtime.channel_online(payer, cch_node, &channel))
+                .then_some(()))
+            })?;
+
+            let token2 = CancellationToken::new();
+            let tracker2 = TaskTracker::new();
+            let (actor2, handle2) = rt.block_on(Actor::spawn(
+                None,
+                CchActor::<Store>::with_lnd_clients(sim_lnd.clone(), sim_lnd.clone()),
+                CchArgs {
+                    config: cch_config,
+                    tracker: tracker2.clone(),
+                    token: token2.clone(),
+                    network_actor: Some(self.runtime.actor(cch_node)?),
+                    node_keypair: Some(cch_keypair),
+                    store: store.clone(),
+                    currency: Currency::Fibd,
+                },
+            ))?;
+            self.runtime
+                .store_change_port(cch_node)?
+                .subscribe(actor2.clone());
+
+            let failed_order = self.until(
+                "SendBTC LND failure cancels incoming Fiber hold TLC and fails payer payment",
+                |s| {
+                    tick_rt(&rt, Duration::from_millis(10));
+                    let order = store.get_cch_order(&payment_hash)?;
+                    ensure!(
+                        order.status != CchOrderStatus::Success,
+                        "SendBTC order {payment_hash} unexpectedly succeeded after LND Failed"
+                    );
+                    let payer_failed =
+                        s.runtime.payment_status(payer, payment_hash) == Some(PaymentStatus::Failed);
+                    let invoice_cancelled = s
+                        .runtime
+                        .store(cch_node)?
+                        .get_invoice_status(&payment_hash)
+                        == Some(CkbInvoiceStatus::Cancelled);
+                    let no_hung_tlcs = [payer, cch_node].into_iter().all(|node| {
+                        s.runtime.channel(node, &channel).is_some_and(|state| {
+                            !state.tlc_state.waiting_ack && !state.any_tlc_pending()
+                        })
+                    });
+                    Ok((order.status == CchOrderStatus::Failed
+                        && order.payment_preimage.is_none()
+                        && payer_failed
+                        && invoice_cancelled
+                        && no_hung_tlcs)
+                        .then_some(order))
+                },
+            )?;
+            self.wait_payment_actor(payer)?;
+
+            let payer_bal = self
+                .runtime
+                .channel(payer, &channel)
+                .context("payer channel missing after SendBTC cancel")?
+                .get_local_balance();
+            let cch_bal = self
+                .runtime
+                .channel(cch_node, &channel)
+                .context("cch_node channel missing after SendBTC cancel")?
+                .get_local_balance();
+            ensure!(
+                payer_bal == ch.before[0] && cch_bal == ch.before[1],
+                "SendBTC cancel balance mismatch: payer={payer_bal} (expected {}) cch={cch_bal} (expected {})",
+                ch.before[0],
+                ch.before[1]
+            );
+
+            token2.cancel();
+            actor2.stop(None);
+            tracker2.close();
+            rt.block_on(handle2)?;
+            rt.block_on(tracker2.wait());
+            ensure!(
+                !sim_lnd.has_active_payment_subscriber(&payment_hash),
+                "SendBTC LND payment subscription survived second CchActor shutdown"
+            );
+            ConsistencyOracle::audit(
+                &self.runtime,
+                &[(Endpoint::Public(payer), Endpoint::Public(cch_node), payment_hash)],
+                &[],
+            )?;
+            self.coverage.hit("chaos_cch_send_btc_force_close_reorg");
+            self.runtime.note(format_args!(
+                "CCH SendBTC LND-fail+restart verified seed={seed} payment={payment_hash} channel={channel} status={:?} payer=Failed invoice=Cancelled",
+                failed_order.status
+            ));
+            return Ok(());
+        }
+
+        // Variant A: Incoming Fiber channel force-close + 1-block reorg + CchActor restart +
+        // LND Succeeded preimage reveal -> on-chain watchtower claim.
+        let shared = self.is_shared_external_watchtower();
+        let payer_payout = ch.before[0]
+            .checked_sub(incoming_amount)
+            .context("SendBTC amount exceeds channel balance")?;
+        let cch_payout = ch.before[1] + incoming_amount;
+        let payouts = if shared {
+            vec![(Privkey::from([0x57; 32]), payer_payout + cch_payout)]
+        } else {
+            vec![
+                (Privkey::from([(payer + 1) as u8; 32]), payer_payout),
+                (Privkey::from([(cch_node + 1) as u8; 32]), cch_payout),
+            ]
+        };
+        let payouts: Vec<_> = payouts
+            .into_iter()
+            .map(|(key, expected)| {
+                let lock = SimulatedChain::wallet_lock_script(key);
+                let before = self.runtime.chain.lock_udt_balance(&lock, &udt_script);
+                (lock, before, expected)
+            })
+            .collect();
+
+        self.runtime.note(format_args!(
+            "CCH SendBTC force-close reorg seed={seed} payment={payment_hash} channel={channel} amount={incoming_amount} emit_before_restart={emit_before_cch_restart}"
+        ));
+        let commitment = self.confirm_force_close(channel, payer, cch_node)?;
+        let Some(TxStatus::Committed(first_block, ..)) = self.runtime.chain.tx_status(commitment)
+        else {
+            anyhow::bail!("SendBTC commitment {commitment} is not confirmed before reorg");
+        };
+        ensure!(
+            self.runtime.chain.reorg_committed_tx(commitment),
+            "failed to reorg SendBTC commitment {commitment}"
+        );
+        for _ in 0..3 {
+            self.step()?;
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+        self.advance_clock_by(10_000);
+        ensure!(
+            self.runtime.chain.propose_staged_tx(commitment),
+            "failed to propose reorged SendBTC commitment {commitment}"
+        );
+        self.runtime
+            .chain
+            .commit_staged_tx(commitment)
+            .map_err(|err| anyhow::anyhow!("re-mine SendBTC commitment {commitment}: {err}"))?;
+        let Some(TxStatus::Committed(remined_block, ..)) =
+            self.runtime.chain.tx_status(commitment)
+        else {
+            anyhow::bail!("SendBTC commitment {commitment} is not confirmed after reorg");
+        };
+        ensure!(
+            remined_block > first_block,
+            "SendBTC commitment {commitment} re-mined at {remined_block}, first block {first_block}"
+        );
+        ensure!(
+            self.runtime.chain.commitment_spend(commitment).is_none()
+                && self.runtime.payment_status(payer, payment_hash)
+                    == Some(PaymentStatus::Inflight)
+                && self.runtime.store(payer)?.get_preimage(&payment_hash).is_none()
+                && store.get_cch_order(&payment_hash)?.status == CchOrderStatus::OutgoingInFlight,
+            "SendBTC payment {payment_hash} did not remain in flight through reorg"
+        );
+
+        // Restart CchActor around LND preimage learning to exercise durable OutgoingInFlight recovery.
+        token1.cancel();
+        actor1.stop(None);
+        tracker1.close();
+        rt.block_on(handle1)?;
+        rt.block_on(tracker1.wait());
+        ensure!(
+            !sim_lnd.has_active_payment_subscriber(&payment_hash),
+            "SendBTC LND payment subscription survived CchActor restart shutdown"
+        );
+
+        if emit_before_cch_restart {
+            sim_lnd.emit_payment_update(
+                payment_hash,
+                lnd_lnrpc::payment::PaymentStatus::Succeeded,
+                Some(preimage),
+            );
+        }
+
+        let token2 = CancellationToken::new();
+        let tracker2 = TaskTracker::new();
+        let (actor2, handle2) = rt.block_on(Actor::spawn(
+            None,
+            CchActor::<Store>::with_lnd_clients(sim_lnd.clone(), sim_lnd.clone()),
+            CchArgs {
+                config: cch_config,
+                tracker: tracker2.clone(),
+                token: token2.clone(),
+                network_actor: Some(self.runtime.actor(cch_node)?),
+                node_keypair: Some(cch_keypair),
+                store: store.clone(),
+                currency: Currency::Fibd,
+            },
+        ))?;
+        self.runtime
+            .store_change_port(cch_node)?
+            .subscribe(actor2.clone());
+
+        if !emit_before_cch_restart {
+            self.until("restarted CchActor re-subscribed to LND track_payment_v2", |_| {
+                tick_rt(&rt, Duration::from_millis(10));
+                Ok(sim_lnd.has_active_payment_subscriber(&payment_hash).then_some(()))
+            })?;
+            sim_lnd.emit_payment_update(
+                payment_hash,
+                lnd_lnrpc::payment::PaymentStatus::Succeeded,
+                Some(preimage),
+            );
+        }
+
+        self.until(
+            "restarted CchActor learns preimage and settles incoming Fiber hold invoice",
+            |s| {
+                tick_rt(&rt, Duration::from_millis(10));
+                let order = store.get_cch_order(&payment_hash)?;
+                ensure!(
+                    order.status != CchOrderStatus::Failed,
+                    "SendBTC order {payment_hash} failed after LND Succeeded: {:?}",
+                    order.failure_reason
+                );
+                Ok((order.payment_preimage == Some(preimage)
+                    && matches!(
+                        order.status,
+                        CchOrderStatus::OutgoingSuccess | CchOrderStatus::Success
+                    )
+                    && s.runtime.store(cch_node)?.get_preimage(&payment_hash) == Some(preimage))
+                .then_some(()))
+            },
+        )?;
+
+        self.drain_external_watchtowers()?;
+        self.advance_clock_past(self.clock_ms());
+        let spend = self.finish_onchain_close(endpoints, channel, commitment)?;
+
+        self.until("on-chain SendBTC Fiber payment reconciles", |s| {
+            tick_rt(&rt, Duration::from_millis(10));
+            if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                s.scan_onchain(endpoints)?;
+            }
+            let fiber_status = s.runtime.payment_status(payer, payment_hash);
+            ensure!(
+                fiber_status != Some(PaymentStatus::Failed),
+                "SendBTC payer Fiber payment {payment_hash} failed after watchtower settlement {spend}"
+            );
+            Ok((fiber_status == Some(PaymentStatus::Success)
+                && s.runtime.store(payer)?.get_preimage(&payment_hash) == Some(preimage)
+                && s.runtime.store(cch_node)?.get_invoice_status(&payment_hash)
+                    == Some(CkbInvoiceStatus::Paid))
+            .then_some(()))
+        })?;
+
+        let settled = self.until("SendBTC CCH order reaches Success after on-chain claim", |_| {
+            tick_rt(&rt, Duration::from_millis(10));
+            let order = store.get_cch_order(&payment_hash)?;
+            ensure!(
+                order.status != CchOrderStatus::Failed,
+                "SendBTC order {payment_hash} failed after on-chain Fiber claim: {:?}",
+                order.failure_reason
+            );
+            Ok((order.status == CchOrderStatus::Success).then_some(order))
+        })?;
+        ensure!(
+            settled.payment_preimage == Some(preimage),
+            "SendBTC order {payment_hash} settled without matching preimage"
+        );
+        self.wait_payment_actor(payer)?;
+
+        let mut deltas = Vec::new();
+        for (lock, before, expected) in payouts {
+            let after = self.runtime.chain.lock_udt_balance(&lock, &udt_script);
+            let delta = after.checked_sub(before);
+            if delta != Some(expected) {
+                self.coverage
+                    .record_never_violation("never:balance_conservation_violation");
+                anyhow::bail!(
+                    "SendBTC UDT payout mismatch channel={channel} shared={shared} lock={lock}: before={before} after={after} expected_delta={expected}"
+                );
+            }
+            deltas.push(expected);
+        }
+
+        token2.cancel();
+        actor2.stop(None);
+        tracker2.close();
+        rt.block_on(handle2)?;
+        rt.block_on(tracker2.wait());
+        ensure!(
+            !sim_lnd.has_active_payment_subscriber(&payment_hash),
+            "SendBTC LND payment subscription survived final CchActor shutdown"
+        );
+        ConsistencyOracle::audit(
+            &self.runtime,
+            &[(Endpoint::Public(payer), Endpoint::Public(cch_node), payment_hash)],
+            &[(Endpoint::Public(payer), Endpoint::Public(cch_node), channel)],
+        )?;
+        self.coverage.hit("chaos_cch_send_btc_force_close_reorg");
+        self.runtime.note(format_args!(
+            "CCH SendBTC force-close reorg settled seed={seed} payment={payment_hash} channel={channel} commitment={commitment}@{first_block}->{remined_block} spend={spend} shared={shared} UDT payouts={deltas:?} Fiber=Success LND=Succeeded CCH=Success"
         ));
         Ok(())
     }
