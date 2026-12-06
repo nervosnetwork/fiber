@@ -1,16 +1,17 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use ckb_types::core::EpochNumberWithFraction;
 use ckb_types::prelude::{Builder, Entity, Pack};
 use fnn::fiber::channel::{
-    ChannelActorStateStore, ChannelCommand, ChannelCommandWithId, DEFAULT_COMMITMENT_FEE_RATE,
-    DEFAULT_FEE_RATE, MAX_TLC_NUMBER_IN_FLIGHT, MIN_COMMITMENT_DELAY_EPOCHS, UpdateCommand,
+    ChannelActorStateStore, ChannelCommand, ChannelCommandWithId, UpdateCommand,
+    DEFAULT_COMMITMENT_FEE_RATE, DEFAULT_FEE_RATE, MAX_TLC_NUMBER_IN_FLIGHT,
+    MIN_COMMITMENT_DELAY_EPOCHS,
 };
 use fnn::fiber::config::DEFAULT_HOLD_TLC_TIMEOUT;
 use fnn::fiber::graph::NetworkGraphStateStore;
-use fnn::fiber::network::{SendPaymentResponse, get_chain_hash};
+use fnn::fiber::network::{get_chain_hash, SendPaymentResponse};
 use fnn::fiber::payment::{PaymentSessionExt, SendPaymentCommand};
 use fnn::fiber::types::{ChannelFlags, FiberMessage, OpenChannelV2};
 use fnn::fiber::{
@@ -21,16 +22,16 @@ use fnn::invoice::{
     SettleInvoiceError,
 };
 use fnn::simulation;
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{rngs::StdRng, Rng, SeedableRng};
 use secp256k1::SECP256K1;
 use tokio::sync::oneshot;
 
 use crate::host::{InjectedWireAction, NAMES};
 
 use super::{
-    Driver, FUNDING_AMOUNT, PHASE_TICKS, TICK,
-    faults::{Fault, FaultWindow, Injection, schedule_fault_windows},
+    faults::{schedule_fault_windows, Fault, FaultWindow, Injection},
     funding::Edge,
+    Driver, FUNDING_AMOUNT, PHASE_TICKS, TICK,
 };
 
 mod ledger;
@@ -257,6 +258,7 @@ impl InWaveChaosScheduler {
                         .copied()
                         .filter(|&(sender, receiver, channel)| {
                             driver.runtime.channel_online(sender, receiver, &channel)
+                                && !self.disabled_channels.contains(&(sender, channel))
                         })
                         .collect();
                     if online_edges.is_empty() {

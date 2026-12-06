@@ -5525,15 +5525,20 @@ impl Driver {
             return Ok((payer, None));
         }
 
-        // Only replenish the topology if the public wave closed every LSP public channel.
+        // Replenish the topology only if the public wave either closed every LSP public
+        // channel or drained every public peer's outbound liquidity below the probe amount.
         let has_open_public_channel = self
             .runtime
             .store(lsp_node)?
             .get_all_channel_states()
             .iter()
             .any(|state| state.is_public() && !state.is_closed());
+        let all_liquidity_depleted = !errors.is_empty()
+            && errors
+                .iter()
+                .all(|err| err.contains("Insufficient balance"));
         ensure!(
-            !has_open_public_channel,
+            !has_open_public_channel || all_liquidity_depleted,
             "forced oversized SDK snapshot probe has no reachable public payer with open LSP public channels: {}",
             errors.join("; ")
         );
