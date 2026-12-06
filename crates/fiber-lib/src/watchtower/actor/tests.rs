@@ -1596,3 +1596,189 @@ fn test_build_settlement_tx_prioritizes_preimage_over_timeout_for_local_signer()
     assert!(parsed.unlocks[0].with_preimage);
     assert_eq!(parsed.unlocks[0].preimage, Some(preimage_earlier));
 }
+
+#[tokio::test]
+async fn reconcile_watchtower_held_cells_releases_reorged_tx_but_keeps_active_ones() {
+    use std::collections::HashMap;
+
+    use ckb_jsonrpc_types::{
+        BlockNumber, CellWithStatus, HeaderView, JsonBytes, OutPoint as JsonOutPoint,
+        OutputsValidator, Status, Timestamp, Transaction as JsonTransaction,
+        TransactionWithStatusResponse, TxStatus, Uint32,
+    };
+    use ckb_sdk::rpc::ckb_indexer::{Cell, Order, Pagination, SearchKey, Tx};
+    use ckb_sdk::traits::{CellCollector, CellCollectorError, CellQueryOptions, LiveCell};
+    use ckb_sdk::RpcError;
+    use ckb_types::H256;
+
+    struct StatusChain {
+        statuses: HashMap<H256, Result<Option<Status>, String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl WatchtowerChain for StatusChain {
+        fn cell_collector(&self) -> Box<dyn CellCollector + Send> {
+            Box::new(new_default_cell_collector("http://127.0.0.1:8114"))
+        }
+
+        async fn get_transaction(
+            &self,
+            hash: H256,
+        ) -> Result<Option<TransactionWithStatusResponse>, RpcError> {
+            match self.statuses.get(&hash) {
+                Some(Ok(Some(status))) => Ok(Some(TransactionWithStatusResponse {
+                    transaction: None,
+                    tx_status: TxStatus {
+                        status: status.clone(),
+                        block_hash: None,
+                        block_number: None,
+                        tx_index: None,
+                        reason: None,
+                    },
+                    cycles: None,
+                    time_added_to_pool: None,
+                    fee: None,
+                    min_replace_fee: None,
+                })),
+                Some(Ok(None)) | None => Ok(None),
+                Some(Err(msg)) => Err(RpcError::Other(anyhow::anyhow!("{msg}"))),
+            }
+        }
+
+        async fn get_tip_header(&self) -> Result<HeaderView, RpcError> {
+            unimplemented!()
+        }
+
+        async fn get_header_by_number(
+            &self,
+            _number: BlockNumber,
+        ) -> Result<Option<HeaderView>, RpcError> {
+            unimplemented!()
+        }
+
+        async fn get_block_median_time(&self, _hash: H256) -> Result<Option<Timestamp>, RpcError> {
+            unimplemented!()
+        }
+
+        async fn get_live_cell(
+            &self,
+            _outpoint: JsonOutPoint,
+            _with_data: bool,
+        ) -> Result<CellWithStatus, RpcError> {
+            unimplemented!()
+        }
+
+        async fn get_cells(
+            &self,
+            _key: SearchKey,
+            _order: Order,
+            _limit: Uint32,
+            _after: Option<JsonBytes>,
+        ) -> Result<Pagination<Cell>, RpcError> {
+            unimplemented!()
+        }
+
+        async fn get_transactions(
+            &self,
+            _key: SearchKey,
+            _order: Order,
+            _limit: Uint32,
+            _after: Option<JsonBytes>,
+        ) -> Result<Pagination<Tx>, RpcError> {
+            unimplemented!()
+        }
+
+        async fn send_transaction(
+            &self,
+            _tx: JsonTransaction,
+            _outputs_validator: Option<OutputsValidator>,
+        ) -> Result<H256, RpcError> {
+            unimplemented!()
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingCollector(Vec<OutPoint>);
+
+    #[async_trait::async_trait]
+    impl CellCollector for RecordingCollector {
+        async fn collect_live_cells_async(
+            &mut self,
+            _query: &CellQueryOptions,
+            _apply_changes: bool,
+        ) -> Result<(Vec<LiveCell>, u64), CellCollectorError> {
+            Ok((vec![], 0))
+        }
+
+        fn lock_cell(&mut self, out_point: OutPoint, _: u64) -> Result<(), CellCollectorError> {
+            self.0.push(out_point);
+            Ok(())
+        }
+
+        fn apply_tx(&mut self, _: Transaction, _: u64) -> Result<(), CellCollectorError> {
+            Ok(())
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    let _serial = crate::ckb::held_cells::TEST_SERIAL.lock().await;
+    let now_ms = 10_000u64;
+    let tx_reorged_unknown = Hash256::from([0xa1; 32]);
+    let tx_reorged_none = Hash256::from([0xa2; 32]);
+    let tx_pending = Hash256::from([0xa3; 32]);
+    let tx_committed = Hash256::from([0xa4; 32]);
+    let tx_rpc_err = Hash256::from([0xa5; 32]);
+
+    let c_unknown = OutPoint::new([0xb1; 32].pack(), 0);
+    let c_none = OutPoint::new([0xb2; 32].pack(), 0);
+    let c_pending = OutPoint::new([0xb3; 32].pack(), 0);
+    let c_committed = OutPoint::new([0xb4; 32].pack(), 0);
+    let c_err = OutPoint::new([0xb5; 32].pack(), 0);
+
+    crate::ckb::held_cells::hold_for_watchtower_tx(tx_reorged_unknown, [c_unknown.clone()], now_ms);
+    crate::ckb::held_cells::hold_for_watchtower_tx(tx_reorged_none, [c_none.clone()], now_ms);
+    crate::ckb::held_cells::hold_for_watchtower_tx(tx_pending, [c_pending.clone()], now_ms);
+    crate::ckb::held_cells::hold_for_watchtower_tx(tx_committed, [c_committed.clone()], now_ms);
+    crate::ckb::held_cells::hold_for_watchtower_tx(tx_rpc_err, [c_err.clone()], now_ms);
+
+    let chain = StatusChain {
+        statuses: HashMap::from([
+            (tx_reorged_unknown.into(), Ok(Some(Status::Unknown))),
+            (tx_reorged_none.into(), Ok(None)),
+            (tx_pending.into(), Ok(Some(Status::Pending))),
+            (tx_committed.into(), Ok(Some(Status::Committed))),
+            (tx_rpc_err.into(), Err("transient rpc timeout".to_string())),
+        ]),
+    };
+
+    reconcile_watchtower_held_cells(&chain, now_ms).await;
+
+    let mut collector = RecordingCollector::default();
+    crate::ckb::held_cells::lock_held(&mut collector, now_ms).unwrap();
+
+    assert!(
+        !collector.0.contains(&c_unknown),
+        "Unknown/reorged tx fee cell must be released immediately"
+    );
+    assert!(
+        !collector.0.contains(&c_none),
+        "Missing/evicted tx fee cell must be released immediately"
+    );
+    assert!(
+        collector.0.contains(&c_pending),
+        "Pending tx fee cell must remain held"
+    );
+    assert!(
+        collector.0.contains(&c_committed),
+        "Committed tx fee cell must remain held"
+    );
+    assert!(
+        collector.0.contains(&c_err),
+        "Transient RPC error must preserve hold conservatively"
+    );
+
+    crate::ckb::held_cells::release_for_watchtower_tx(tx_pending);
+    crate::ckb::held_cells::release_for_watchtower_tx(tx_committed);
+    crate::ckb::held_cells::release_for_watchtower_tx(tx_rpc_err);
+}

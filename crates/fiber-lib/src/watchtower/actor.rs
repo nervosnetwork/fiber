@@ -331,6 +331,11 @@ async fn run_periodic_check_with_chain<S>(
     let mut channels = store.get_watch_channels_with_nodes();
     channels.sort_by_key(|(node, channel)| (node.to_string(), channel.channel_id));
     let now_ms = crate::now_timestamp_as_millis_u64();
+    // Release held fee cells of any watchtower transaction that is no longer in the mempool or
+    // canonical chain (for example after a 1-2 block reorg or pool eviction), so the watchtower
+    // can immediately re-sweep revoked commitments or pending settlements instead of stalling
+    // for `WATCHTOWER_HOLD_MS`.
+    reconcile_watchtower_held_cells(chain, now_ms).await;
     // Not the cells an opening put in its funding, nor those of this watchtower's own
     // transactions still in the pool (`held_cells`).
     if let Err(err) = crate::ckb::held_cells::lock_held(cell_collector.as_mut(), now_ms) {
@@ -1111,11 +1116,40 @@ pub(crate) fn expire_channel_external_signing_requests<S: WatchtowerStore>(
     );
 }
 
+/// Reconciles watchtower-held cells against current chain/mempool state, releasing holds for
+/// transactions that are neither in the mempool (`Pending`/`Proposed`) nor `Committed` on chain.
+async fn reconcile_watchtower_held_cells(chain: &(impl WatchtowerChain + ?Sized), now_ms: u64) {
+    for tx_hash in crate::ckb::held_cells::watchtower_held_tx_hashes(now_ms) {
+        match chain.get_transaction(tx_hash.into()).await {
+            Ok(Some(resp))
+                if matches!(
+                    resp.tx_status.status,
+                    Status::Pending | Status::Proposed | Status::Committed
+                ) => {}
+            Ok(_) => {
+                info!(
+                    %tx_hash,
+                    "Watchtower transaction no longer on chain or in pool; releasing held cells"
+                );
+                crate::ckb::held_cells::release_for_watchtower_tx(tx_hash);
+            }
+            Err(err) => {
+                debug!(
+                    %tx_hash,
+                    "Failed to query watchtower transaction status while reconciling held cells: {:?}",
+                    err
+                );
+            }
+        }
+    }
+}
+
 /// Holds the cells `tx` spends (`held_cells`), and locks them in `cell_collector` for the rest of
 /// this round.
 fn hold_sent(tx: &TransactionView, cell_collector: &mut dyn CellCollector) {
     let cells: Vec<OutPoint> = tx.input_pts_iter().collect();
-    crate::ckb::held_cells::hold_for_watchtower(
+    crate::ckb::held_cells::hold_for_watchtower_tx(
+        tx.hash().into(),
         cells.iter().cloned(),
         crate::now_timestamp_as_millis_u64(),
     );
