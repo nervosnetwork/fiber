@@ -4,7 +4,8 @@ use crate::chain_fault::{ChainEndpoint, ChainFault};
 use crate::sqlite_vfs::DiskFault;
 use anyhow::{anyhow, ensure, Context, Result};
 use fnn::fiber::channel::{
-    ChannelActorMessage, ChannelCommand, ChannelCommandWithId, ShutdownCommand,
+    ChannelActorMessage, ChannelActorStateStore, ChannelCommand, ChannelCommandWithId,
+    ShutdownCommand,
 };
 use fnn::fiber::{ChannelState, FiberActorCommand, Hash256, PaymentStatus};
 use fnn::fiber_types::CloseFlags;
@@ -23,6 +24,7 @@ mod window;
 #[cfg(test)]
 pub(super) use chaos::metadata_batch_write;
 pub(super) use chaos::Chaos;
+pub(crate) use chaos::FaultProfile;
 pub(super) use injection::{Fault, Injection, MailboxTarget, ProtocolPoint};
 pub(super) use window::{schedule_fault_windows, FaultWindow};
 
@@ -163,6 +165,182 @@ impl Driver {
             self.advance_clock_past(self.clock_ms());
             self.finish_onchain_close([closer, peer], channel, tx)?;
         }
+        crate::oracle::ChannelCloseNotificationOracle::audit(&self.runtime)?;
+        Ok(())
+    }
+
+    /// Deterministically exercise one of the two opening/abort `ProtocolPoint` boundaries
+    /// (`ChannelIdRewritten` on ~25% of seeds, `FundingAbortDeletedBeforeWatchtowerNotify` on ~25%
+    /// of seeds) in random swarm mode.
+    pub(super) fn run_wave_opening_cut(&mut self, seed: u64) -> Result<()> {
+        let mode = super::domain_rng(seed, b"opencutp").random_range(0..4);
+        if mode >= 2 {
+            return Ok(());
+        }
+        let Some((opener, acceptor)) = self
+            .runtime
+            .links
+            .keys()
+            .copied()
+            .find(|&(a, b)| {
+                a < b
+                    && self.runtime.lsp_node != Some(a)
+                    && self.runtime.lsp_node != Some(b)
+                    && self.runtime.link(a, b)
+                    && self.runtime.node_available(a)
+                    && self.runtime.node_available(b)
+            })
+            .or_else(|| {
+                self.runtime.links.keys().copied().find(|&(a, b)| {
+                    a < b
+                        && self.runtime.link(a, b)
+                        && self.runtime.node_available(a)
+                        && self.runtime.node_available(b)
+                })
+            })
+        else {
+            return Ok(());
+        };
+        if mode == 0 {
+            let temporary = self.begin_open(opener, acceptor, FUNDING_AMOUNT / 4, 0, false)?;
+            self.coverage.arm("pause:ChannelIdRewritten");
+            let injection = Fault::ProtocolPause {
+                node: opener,
+                channel: temporary,
+                point: ProtocolPoint::ChannelIdRewritten,
+                preceding_hits: 0,
+            }
+            .inject(&mut self.runtime)?;
+            let reply = self.accept_open(acceptor, temporary, FUNDING_AMOUNT / 4)?;
+            let response = self.reply("opening cut accept channel for ID rewrite", reply)?;
+            let channel = response.new_channel_id;
+            ensure!(response.old_channel_id == temporary && temporary != channel);
+            self.until("opening cut ChannelIdRewritten hit", |s| {
+                Ok(injection.hit(&s.runtime).then_some(()))
+            })?;
+            self.coverage.hit("pause:ChannelIdRewritten");
+            self.coverage.record_fired("pause:ChannelIdRewritten", 1);
+            self.runtime.crash(opener);
+            injection.heal(&mut self.runtime);
+            self.step()?;
+            self.runtime.restart(opener);
+            let online = self
+                .until("opening cut ChannelIdRewritten reconciles", |s| {
+                    if !s.runtime.node_available(opener) {
+                        return Ok(None);
+                    }
+                    if s.runtime.channel_online(opener, acceptor, &channel) {
+                        return Ok(Some(true));
+                    }
+                    let both_absent = s.runtime.link(opener, acceptor)
+                        && s.runtime.funding_record_absent(opener, temporary)?
+                        && s.runtime.funding_record_absent(opener, channel)?
+                        && s.runtime.funding_record_absent(acceptor, channel)?;
+                    Ok(both_absent.then_some(false))
+                })
+                .with_context(|| {
+                    format!("opening cut ChannelIdRewritten {temporary} -> {channel}")
+                })?;
+            self.until(
+                "opening cut ChannelIdRewritten channels reestablished",
+                |s| {
+                    let stuck = s
+                        .runtime
+                        .store(opener)?
+                        .get_all_channel_states()
+                        .into_iter()
+                        .any(|st| {
+                            matches!(st.state, ChannelState::ChannelReady)
+                                && st.reestablishing
+                                && s.runtime.peers.contains(&st.remote_pubkey)
+                        });
+                    Ok((!stuck).then_some(()))
+                },
+            )?;
+            self.drain_external_watchtowers()?;
+            crate::oracle::OpeningRecordOracle::audit(&self.runtime)?;
+            crate::oracle::ConsistencyOracle::audit(&self.runtime, &[], &[])?;
+            self.runtime.note(format_args!(
+                "opening cut ChannelIdRewritten recovered {}->{} temp={temporary} channel={channel} online={online}",
+                NAMES[opener], NAMES[acceptor]
+            ));
+            return Ok(());
+        }
+
+        let temporary = self.begin_open(opener, acceptor, FUNDING_AMOUNT / 10, 0, false)?;
+        let ckb_fault = Fault::Chain {
+            node: opener,
+            request: None,
+            fault: ChainFault::Offline,
+        }
+        .inject(&mut self.runtime)?;
+        let reply = self.accept_open(acceptor, temporary, FUNDING_AMOUNT / 10)?;
+        let response = self.reply("opening cut accept channel for funding abort", reply)?;
+        let channel = response.new_channel_id;
+        ensure!(response.old_channel_id == temporary && temporary != channel);
+        self.coverage
+            .arm("pause:FundingAbortDeletedBeforeWatchtowerNotify");
+        let injection = Fault::ProtocolPause {
+            node: acceptor,
+            channel,
+            point: ProtocolPoint::FundingAbortDeletedBeforeWatchtowerNotify,
+            preceding_hits: 0,
+        }
+        .inject(&mut self.runtime)?;
+        self.until(
+            "opening cut FundingAbortDeletedBeforeWatchtowerNotify hit",
+            |s| Ok(injection.hit(&s.runtime).then_some(())),
+        )?;
+        self.coverage
+            .hit("pause:FundingAbortDeletedBeforeWatchtowerNotify");
+        self.coverage
+            .record_fired("pause:FundingAbortDeletedBeforeWatchtowerNotify", 1);
+        self.runtime.crash(acceptor);
+        injection.heal(&mut self.runtime);
+        ckb_fault.heal(&mut self.runtime);
+        self.step()?;
+        self.runtime.restart(acceptor);
+        self.until(
+            "opening cut FundingAbortDeletedBeforeWatchtowerNotify reconciles",
+            |s| {
+                if !s.runtime.node_available(acceptor) {
+                    return Ok(None);
+                }
+                let both_absent = s.runtime.link(opener, acceptor)
+                    && s.runtime.funding_record_absent(opener, temporary)?
+                    && s.runtime.funding_record_absent(opener, channel)?
+                    && s.runtime.funding_record_absent(acceptor, channel)?;
+                Ok(both_absent.then_some(()))
+            },
+        )
+        .with_context(|| {
+            format!(
+                "opening cut FundingAbortDeletedBeforeWatchtowerNotify {temporary} -> {channel}"
+            )
+        })?;
+        self.until(
+            "opening cut FundingAbortDeletedBeforeWatchtowerNotify channels reestablished",
+            |s| {
+                let stuck = s
+                    .runtime
+                    .store(acceptor)?
+                    .get_all_channel_states()
+                    .into_iter()
+                    .any(|st| {
+                        matches!(st.state, ChannelState::ChannelReady)
+                            && st.reestablishing
+                            && s.runtime.peers.contains(&st.remote_pubkey)
+                    });
+                Ok((!stuck).then_some(()))
+            },
+        )?;
+        self.drain_external_watchtowers()?;
+        crate::oracle::WatchtowerWatchSetOracle::audit(&self.runtime)?;
+        crate::oracle::OpeningRecordOracle::audit(&self.runtime)?;
+        self.runtime.note(format_args!(
+            "opening cut FundingAbortDeletedBeforeWatchtowerNotify recovered {}->{} channel={channel}",
+            NAMES[opener], NAMES[acceptor]
+        ));
         Ok(())
     }
 

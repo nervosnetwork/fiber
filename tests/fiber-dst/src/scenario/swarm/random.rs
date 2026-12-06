@@ -15,7 +15,8 @@ use secp256k1::SECP256K1;
 use crate::host::{TcpFault, NAMES};
 
 use crate::scenario::faults::{
-    long_delay_rng, sample_long_delay, schedule_fault_windows, Chaos, Fault, FaultWindow,
+    long_delay_rng, sample_long_delay, schedule_fault_windows, Chaos, Fault, FaultProfile,
+    FaultWindow,
 };
 use crate::scenario::funding::{BatchFault, FundingOrder, OpeningFault};
 use crate::scenario::{domain_rng, RandomFaultPolicy, TICK};
@@ -104,6 +105,13 @@ impl Driver {
             tower.enabled.send_replace(true);
         }
         let continuous = fault_policy != RandomFaultPolicy::Windows;
+        if continuous {
+            let fault_profile = FaultProfile::from_seed(seed);
+            self.coverage
+                .hit(format!("swarm_profile:{fault_profile:?}"));
+            self.runtime
+                .note(format_args!("swarm fault profile={fault_profile:?}"));
+        }
         if fault_policy == RandomFaultPolicy::Continuous {
             let chaos = Chaos::new(seed)
                 .with_swarm_funding(seed)
@@ -609,6 +617,7 @@ impl Driver {
             let mut excluded = vec![edge.channel];
             self.run_random_manual_hold_and_relay_collision(&edges, &excluded, &mut post_rng)?;
             self.run_random_abandon_channel_restart(topology.nodes, &mut post_rng)?;
+            self.run_wave_opening_cut(seed)?;
             if let Some(coop_ch) =
                 self.run_random_coop_close_reorg(&edges, &excluded, &mut post_rng)?
             {
@@ -1935,7 +1944,12 @@ impl Driver {
         excluded: &[Hash256],
     ) -> Result<Option<Hash256>> {
         let mut rng = domain_rng(seed, b"actreorg");
-        if !rng.random_bool(0.5) {
+        let trigger_prob = if FaultProfile::from_seed(seed) == FaultProfile::ChainReorgStress {
+            0.9
+        } else {
+            0.5
+        };
+        if !rng.random_bool(trigger_prob) {
             return Ok(None);
         }
         let min_bal: u128 = 100 * 100_000_000;

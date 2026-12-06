@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use crate::chain_fault::ChainFault;
 use crate::sqlite_vfs::{BatchTarget, DiskFault};
 use anyhow::Result;
 use fnn::fiber::channel::{ChannelActorState, ChannelActorStateStore};
@@ -9,7 +10,7 @@ use fnn::fiber::types::{
     AddTlc, ChannelReadyV2, ClosingSignedV2, CommitmentSignedV2, FiberMessage,
     ReestablishChannelV2, RemoveTlc,
 };
-use fnn::fiber::{ChannelConnectivityState, ChannelState, Hash256};
+use fnn::fiber::{ChannelConnectivityState, ChannelState, FiberActorCommand, Hash256};
 use fnn::fiber_types::schema::{
     CKB_INVOICE_STATUS_PREFIX, HOLD_TLC_PREFIX, PAYMENT_SESSION_PREFIX, PREIMAGE_PREFIX,
 };
@@ -71,12 +72,33 @@ const PAYMENT_POINTS: [ProtocolPoint; 12] = [
     ProtocolPoint::InvoiceMarkedReceived,
 ];
 
-const CLOSE_POINTS: [ProtocolPoint; 4] = [
+const CLOSE_POINTS: [ProtocolPoint; 5] = [
     ProtocolPoint::ShutdownPersistedBeforeSend,
+    ProtocolPoint::ClosingSignedPersisted,
     ProtocolPoint::CoopCloseBroadcastBeforePersist,
     ProtocolPoint::ForceCloseBroadcastBeforePersist,
     ProtocolPoint::WatchtowerTxSent,
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FaultProfile {
+    Balanced,
+    WatchtowerHostile,
+    RelayCrashStorm,
+    ChainReorgStress,
+}
+
+impl FaultProfile {
+    pub(crate) fn from_seed(seed: u64) -> Self {
+        const ALL: [FaultProfile; 4] = [
+            FaultProfile::Balanced,
+            FaultProfile::WatchtowerHostile,
+            FaultProfile::RelayCrashStorm,
+            FaultProfile::ChainReorgStress,
+        ];
+        ALL[domain_rng(seed, b"faultpro").random_range(0..ALL.len())]
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::scenario) enum BatchWrite {
@@ -130,6 +152,7 @@ pub(in crate::scenario) struct Chaos {
     long_delay_rng: Option<StdRng>,
     adversarial_rng: Option<StdRng>,
     storage_chaos_rng: Option<StdRng>,
+    profile: FaultProfile,
 }
 
 impl Chaos {
@@ -152,6 +175,7 @@ impl Chaos {
             long_delay_rng: super::long_delay_rng(seed),
             adversarial_rng: None,
             storage_chaos_rng: None,
+            profile: FaultProfile::from_seed(seed),
         }
     }
 
@@ -185,10 +209,47 @@ impl Chaos {
             DiskFault::DiskFull,
             DiskFault::SyncIo,
         ];
-        let mut points = PAYMENT_POINTS.to_vec();
-        points.shuffle(&mut domain_rng(seed, b"paym-cut"));
+        let mut paym_rng = domain_rng(seed, b"paym-cut");
+        let mut points = if self.profile == FaultProfile::RelayCrashStorm {
+            let mut priority = vec![
+                ProtocolPoint::ForwardFulfill,
+                ProtocolPoint::ForwardRemoveFail,
+                ProtocolPoint::InboundCommittedBeforeApplyAdd,
+            ];
+            let mut rest: Vec<_> = PAYMENT_POINTS
+                .iter()
+                .copied()
+                .filter(|p| {
+                    !matches!(
+                        p,
+                        ProtocolPoint::ForwardFulfill
+                            | ProtocolPoint::ForwardRemoveFail
+                            | ProtocolPoint::InboundCommittedBeforeApplyAdd
+                    )
+                })
+                .collect();
+            priority.shuffle(&mut paym_rng);
+            rest.shuffle(&mut paym_rng);
+            priority.extend(rest);
+            priority
+        } else {
+            let mut pts = PAYMENT_POINTS.to_vec();
+            pts.shuffle(&mut paym_rng);
+            pts
+        };
+        let _ = &mut points;
         let mut channel_rng = domain_rng(seed, b"chnbatch");
         let mut metadata_rng = domain_rng(seed, b"metafalt");
+        let mut close_rng = domain_rng(seed, b"closecut");
+        let close_point = match self.profile {
+            FaultProfile::WatchtowerHostile if close_rng.random_bool(0.5) => {
+                ProtocolPoint::WatchtowerTxSent
+            }
+            FaultProfile::ChainReorgStress if close_rng.random_bool(0.5) => {
+                ProtocolPoint::ForceCloseBroadcastBeforePersist
+            }
+            _ => CLOSE_POINTS[close_rng.random_range(0..CLOSE_POINTS.len())],
+        };
         self.payment_wave = Some(PaymentWave {
             points,
             cut_hits: 0,
@@ -199,8 +260,7 @@ impl Chaos {
                 metadata_batch_write(seed),
                 BATCH_FAULTS[metadata_rng.random_range(0..BATCH_FAULTS.len())],
             )),
-            close_point: CLOSE_POINTS
-                [domain_rng(seed, b"closecut").random_range(0..CLOSE_POINTS.len())],
+            close_point,
         });
         self.next = now + Duration::from_millis(self.rng.random_range(55..=115));
         self.stop_at(stop);
@@ -652,6 +712,7 @@ impl Chaos {
                     ProtocolPoint::HoldTlcSettledBeforeRelay
                     | ProtocolPoint::InvoiceMarkedReceived
                     | ProtocolPoint::ShutdownPersistedBeforeSend
+                    | ProtocolPoint::ClosingSignedPersisted
                     | ProtocolPoint::CoopCloseBroadcastBeforePersist
                     | ProtocolPoint::ForceCloseBroadcastBeforePersist
                     | ProtocolPoint::WatchtowerTxSent => true,
@@ -725,22 +786,41 @@ impl Chaos {
         };
         self.next = now + Duration::from_millis(self.rng.random_range(interval));
 
+        let tower_ratio = if self.profile == FaultProfile::WatchtowerHostile {
+            (4, 5)
+        } else {
+            (1, 2)
+        };
         if self.payment_wave.is_some()
             && self
                 .storage_chaos_rng
                 .as_mut()
-                .is_some_and(|rng| rng.random_ratio(1, 2))
+                .is_some_and(|rng| rng.random_ratio(tower_ratio.0, tower_ratio.1))
             && self.launch_tower_fault(harness, coverage, now)?
         {
             self.launched += 1;
             return Ok(());
         }
 
+        if self.payment_wave.is_some()
+            && self.profile == FaultProfile::ChainReorgStress
+            && self.rng.random_ratio(1, 3)
+            && self.launch_chain_fault(harness, coverage, now)?
+        {
+            self.launched += 1;
+            return Ok(());
+        }
+
+        let storage_ratio = if self.profile == FaultProfile::RelayCrashStorm {
+            (1, 4)
+        } else {
+            (1, 10)
+        };
         if self.launched > 1
             && self
                 .storage_chaos_rng
                 .as_mut()
-                .is_some_and(|rng| rng.random_ratio(1, 10))
+                .is_some_and(|rng| rng.random_ratio(storage_ratio.0, storage_ratio.1))
             && self.launch_storage_fault(harness, coverage, now)?
         {
             self.launched += 1;
@@ -759,12 +839,22 @@ impl Chaos {
         }
 
         let action = if self.payment_wave.is_some() {
-            match self.rng.random_range(0..10) {
-                0 => 0,
-                1 => 1,
-                2..=3 => 2,
-                4..=6 => 3,
-                _ => 4,
+            if self.profile == FaultProfile::RelayCrashStorm {
+                match self.rng.random_range(0..10) {
+                    0..=1 => 0,
+                    2..=4 => 1,
+                    5 => 2,
+                    6..=7 => 3,
+                    _ => 4,
+                }
+            } else {
+                match self.rng.random_range(0..10) {
+                    0 => 0,
+                    1 => 1,
+                    2..=3 => 2,
+                    4..=6 => 3,
+                    _ => 4,
+                }
             }
         } else if self.launched == 0 {
             // Even a short startup exercises recovery.
@@ -981,7 +1071,12 @@ impl Chaos {
         let Some(node) = candidates.into_iter().choose(rng) else {
             return Ok(false);
         };
-        if rng.random_bool(0.5) && node < harness.watchtower_disks.len() {
+        let sqlite_prob = if self.profile == FaultProfile::WatchtowerHostile {
+            0.25
+        } else {
+            0.5
+        };
+        if rng.random_bool(sqlite_prob) && node < harness.watchtower_disks.len() {
             let length = rng.random_range(120..=260);
             harness.note(format_args!(
                 "chaos watchtower-sqlite {} Busy duration={length}ms",
@@ -1001,38 +1096,74 @@ impl Chaos {
             });
             return Ok(true);
         }
-        let tower_fault = match rng.random_range(0..7) {
-            0 => TowerRpcFault::DelayRequest {
-                method: None,
-                duration: Duration::from_millis(rng.random_range(15..=45)),
-                once: true,
-            },
-            1 => TowerRpcFault::DuplicateRequest {
-                method: None,
-                copies: 2,
-                once: true,
-            },
-            2 => TowerRpcFault::ConcurrentDuplicateRequest {
-                method: None,
-                copies: 2,
-                once: true,
-            },
-            3 => TowerRpcFault::DropResponseAfterCommit {
-                method: None,
-                once: true,
-            },
-            4 => TowerRpcFault::PartialFrameEof {
-                method: None,
-                once: true,
-            },
-            5 => TowerRpcFault::DropRequest {
-                method: None,
-                once: true,
-            },
-            _ => TowerRpcFault::AuthRejectionProbe {
-                method: None,
-                once: true,
-            },
+        let tower_fault = if self.profile == FaultProfile::WatchtowerHostile {
+            match rng.random_range(0..11) {
+                0..=2 => TowerRpcFault::DropRequest {
+                    method: None,
+                    once: true,
+                },
+                3..=5 => TowerRpcFault::AuthRejectionProbe {
+                    method: None,
+                    once: true,
+                },
+                6 => TowerRpcFault::DelayRequest {
+                    method: None,
+                    duration: Duration::from_millis(rng.random_range(15..=45)),
+                    once: true,
+                },
+                7 => TowerRpcFault::DuplicateRequest {
+                    method: None,
+                    copies: 2,
+                    once: true,
+                },
+                8 => TowerRpcFault::ConcurrentDuplicateRequest {
+                    method: None,
+                    copies: 2,
+                    once: true,
+                },
+                9 => TowerRpcFault::DropResponseAfterCommit {
+                    method: None,
+                    once: true,
+                },
+                _ => TowerRpcFault::PartialFrameEof {
+                    method: None,
+                    once: true,
+                },
+            }
+        } else {
+            match rng.random_range(0..7) {
+                0 => TowerRpcFault::DelayRequest {
+                    method: None,
+                    duration: Duration::from_millis(rng.random_range(15..=45)),
+                    once: true,
+                },
+                1 => TowerRpcFault::DuplicateRequest {
+                    method: None,
+                    copies: 2,
+                    once: true,
+                },
+                2 => TowerRpcFault::ConcurrentDuplicateRequest {
+                    method: None,
+                    copies: 2,
+                    once: true,
+                },
+                3 => TowerRpcFault::DropResponseAfterCommit {
+                    method: None,
+                    once: true,
+                },
+                4 => TowerRpcFault::PartialFrameEof {
+                    method: None,
+                    once: true,
+                },
+                5 => TowerRpcFault::DropRequest {
+                    method: None,
+                    once: true,
+                },
+                _ => TowerRpcFault::AuthRejectionProbe {
+                    method: None,
+                    once: true,
+                },
+            }
         };
         let label = match tower_fault {
             TowerRpcFault::DropRequest { .. } => "tower-rpc-drop-request",
@@ -1085,7 +1216,11 @@ impl Chaos {
             DiskFault::Locked,
             DiskFault::Busy,
         ];
-        let disk_fault = FAULTS[rng.random_range(0..FAULTS.len())];
+        let disk_fault = if self.profile == FaultProfile::RelayCrashStorm && rng.random_bool(0.5) {
+            DiskFault::ReadIo
+        } else {
+            FAULTS[rng.random_range(0..FAULTS.len())]
+        };
         let length = rng.random_range(120..=260);
         harness.note(format_args!(
             "chaos sqlite {} {disk_fault:?} duration={length}ms",
@@ -1103,6 +1238,59 @@ impl Chaos {
             ends: now + Duration::from_millis(length),
             fault: injection,
             label: "sqlite",
+        });
+        Ok(true)
+    }
+
+    fn launch_chain_fault(
+        &mut self,
+        harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
+        now: Duration,
+    ) -> Result<bool> {
+        if self
+            .active
+            .iter()
+            .any(|active| active.label == "chain-fault")
+        {
+            return Ok(false);
+        }
+        let candidates: Vec<_> = (0..harness.peers.len())
+            .filter(|&node| self.node_can_fault(harness, node))
+            .collect();
+        let Some(node) = candidates.into_iter().choose(&mut self.rng) else {
+            return Ok(false);
+        };
+        let fault = match self.rng.random_range(0..3) {
+            0 => ChainFault::Slow(Duration::from_millis(self.rng.random_range(15..=40))),
+            1 => ChainFault::Timeout(Duration::from_millis(self.rng.random_range(15..=35))),
+            _ => ChainFault::Offline,
+        };
+        let length = self.rng.random_range(40..=110);
+        harness.note(format_args!(
+            "chaos chain-fault {} {fault:?} duration={length}ms",
+            NAMES[node]
+        ));
+        coverage.arm("chaos:chain-fault");
+        let injection = Fault::Chain {
+            node,
+            request: None,
+            fault,
+        }
+        .inject(harness)?;
+        if let Some(live) = harness.nodes.borrow()[node].node.as_ref() {
+            let _ = crate::host::send(
+                &live.actor,
+                fnn::fiber::NetworkActorMessage::new_command(
+                    FiberActorCommand::CheckChannelsShutdown,
+                ),
+            );
+        }
+        self.active.push(Active {
+            target: Target::Node(node),
+            ends: now + Duration::from_millis(length),
+            fault: injection,
+            label: "chain-fault",
         });
         Ok(true)
     }
