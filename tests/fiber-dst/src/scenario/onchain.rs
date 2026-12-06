@@ -3109,9 +3109,10 @@ impl Driver {
                 "deep-2blk-reorg Variant B: funding cell must be live and commitment_a evicted"
             );
 
-            // Advance past WATCHTOWER_HOLD_MS (30 min, well before 24h HTLC expiry) so fee cells
-            // leave mempool-hold and empty fork blocks establish a strictly higher canonical chain.
-            self.advance_clock_by(31 * 60 * 1000);
+            // Do NOT advance past WATCHTOWER_HOLD_MS (30 min): leave the evicted 2nd-stage
+            // settlement's fee cells within the hold window so post-reorg resweep genuinely
+            // exercises `reconcile_watchtower_held_cells` immediately on the new canonical fork.
+            self.advance_clock_by(10_000);
 
             self.runtime.chain.set_mempool_delay_steps(delay_steps);
             self.runtime.chain.stage_pending_tx(peer_commitment_tx);
@@ -3151,9 +3152,10 @@ impl Driver {
                 "deep-2blk-reorg Variant A: funding cell must be live and commitment_a Pending"
             );
 
-            // Advance past WATCHTOWER_HOLD_MS (30 min) so fee cells leave mempool-hold and the
-            // new canonical fork is strictly heavier/higher than `first_block`.
-            self.advance_clock_by(31 * 60 * 1000);
+            // Do NOT advance past WATCHTOWER_HOLD_MS (30 min): leave the evicted 2nd-stage
+            // settlement's fee cells within the hold window so post-reorg resweep genuinely
+            // exercises `reconcile_watchtower_held_cells` immediately on the new canonical fork.
+            self.advance_clock_by(10_000);
 
             let mut remaining = delay_steps;
             while !self
@@ -3196,6 +3198,83 @@ impl Driver {
         ));
 
         self.advance_clock_by(10_000);
+
+        // When external watchtower(s) are active on the preimage-claim path, inject a transient
+        // Watchtower RPC fault (seeded between `DropRequest` and `AuthRejectionProbe`, `once: true`)
+        // right before the post-reorg resweep window by re-announcing the preimage, then clear the
+        // fault and re-deliver on `DropRequest` so the watchtower recovers and completes resweep cleanly.
+        if claim_via_preimage
+            && self
+                .tower(payee)
+                .is_ok_and(|tower| tower.mode == TowerMode::External && *tower.enabled.borrow())
+        {
+            let client_tower = self.tower(payee)?.clone();
+            let is_drop = rng.random_bool(0.5);
+            let (fault, fault_cov_key) = if is_drop {
+                (
+                    TowerRpcFault::DropRequest {
+                        method: Some("create_preimage"),
+                        once: true,
+                    },
+                    "chaos:tower-rpc-drop-request",
+                )
+            } else {
+                (
+                    TowerRpcFault::AuthRejectionProbe {
+                        method: Some("create_preimage"),
+                        once: true,
+                    },
+                    "chaos:tower-rpc-auth-rejection",
+                )
+            };
+            let hits_before = client_tower.rpc.hits();
+            let failures_before = client_tower.preimage_failures();
+            struct TowerRpcFaultGuard(crate::tower::TowerRpcControl);
+            impl Drop for TowerRpcFaultGuard {
+                fn drop(&mut self) {
+                    self.0.set_fault(None);
+                }
+            }
+            self.coverage.arm("chaos:tower-rpc");
+            self.runtime.note(format_args!(
+                "deep-2blk-reorg arming transient external watchtower RPC fault on {}: {fault:?}",
+                NAMES[payee]
+            ));
+            client_tower.rpc.set_fault(Some(fault));
+            let _fault_guard = TowerRpcFaultGuard(client_tower.rpc.clone());
+            self.reveal_preimage(payee, payment, preimage)?;
+            self.until(
+                "deep-2blk-reorg external watchtower RPC fault hits before resweep",
+                |_| Ok((client_tower.rpc.hits() > hits_before).then_some(())),
+            )?;
+            drop(_fault_guard);
+            if is_drop {
+                // Re-deliver after the transient DropRequest clears so watchtower recovery is exercised.
+                self.reveal_preimage(payee, payment, preimage)?;
+            }
+            self.drain_external_watchtowers()?;
+            let failures_after = client_tower.preimage_failures();
+            if is_drop {
+                ensure!(
+                    failures_after == failures_before + 1,
+                    "deep-2blk-reorg expected exactly 1 preimage RPC failure under DropRequest and clean recovery on {}, before={failures_before} after={failures_after}",
+                    NAMES[payee]
+                );
+            } else {
+                ensure!(
+                    failures_after == failures_before,
+                    "deep-2blk-reorg AuthRejectionProbe reported an auth-bypass or unexpected preimage RPC failure on {}, before={failures_before} after={failures_after}",
+                    NAMES[payee]
+                );
+            }
+            self.coverage.record_fired("chaos:tower-rpc", 1);
+            self.coverage.hit(fault_cov_key);
+            self.runtime.note(format_args!(
+                "deep-2blk-reorg cleared transient external watchtower RPC fault on {}: key={fault_cov_key} hit=true",
+                NAMES[payee]
+            ));
+        }
+
         let reswept_spend = self
             .finish_onchain_close(endpoints, channel, winning_commitment)
             .with_context(|| {
@@ -3365,6 +3444,8 @@ impl Driver {
         }
 
         self.coverage.hit("chaos_deep_two_block_reorg_settlement");
+        self.coverage
+            .hit("chaos_deep_reorg_immediate_held_cell_release");
         self.runtime.note(format_args!(
             "deep-2blk-reorg passed: {}->{} ch={channel} path={} variant={} winner={winning_commitment}@{new_commit_block} reswept={reswept_spend}@{reswept_block} payouts=[{payer_payout}, {payee_payout}]",
             NAMES[payer],
