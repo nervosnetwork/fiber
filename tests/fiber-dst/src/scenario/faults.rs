@@ -835,4 +835,577 @@ impl Driver {
         ));
         Ok(())
     }
+
+    /// Seeded funding-confirmation 1-2 block reorg probe for `random --chaos`:
+    /// runs on ~45% of seeds (~75% under `ChainReorgStress`).
+    ///
+    /// Opens a fresh public channel (`funding_tx` confirmed at height `H`), rolls `funding_tx`
+    /// back to `Pending` via `reorg_committed_tx`, mines 2-3 empty fork blocks while scanning
+    /// on-chain (optionally restarting one endpoint on 50% of seeds), re-confirms `funding_tx`
+    /// at `H_new > H`, completes a live payment across the reorged channel, audits consistency,
+    /// and cleanly closes the temporary channel.
+    pub(super) fn run_seeded_funding_reorg_probe(&mut self, seed: u64) -> Result<()> {
+        use ckb_types::core::tx_pool::TxStatus;
+        use fnn::fiber_types::HashAlgorithm;
+        use fnn::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
+        use rand::seq::IndexedRandom;
+
+        let mut rng = super::domain_rng(seed, b"fundreog");
+        let trigger_prob = if FaultProfile::from_seed(seed) == FaultProfile::ChainReorgStress {
+            0.75
+        } else {
+            0.45
+        };
+        if !rng.random_bool(trigger_prob) {
+            return Ok(());
+        }
+
+        let n_peers = self.runtime.peers.len();
+        let mut pairs = Vec::new();
+        for u in 0..n_peers {
+            if self.runtime.lsp_node == Some(u) || !self.runtime.node_available(u) {
+                continue;
+            }
+            for v in 0..n_peers {
+                if u != v
+                    && self.runtime.lsp_node != Some(v)
+                    && self.runtime.node_available(v)
+                    && self.runtime.link(u, v)
+                {
+                    pairs.push((u, v));
+                }
+            }
+        }
+        let Some(&(a, b)) = pairs.choose(&mut rng) else {
+            return Ok(());
+        };
+
+        let edge = self.public_edge(a, b, FUNDING_AMOUNT, 0)?;
+        let channel = edge.channel;
+        let funding_tx_hash = edge.funding_tx;
+        let funding_outpoint = self
+            .runtime
+            .channel(a, &channel)
+            .context("funding reorg missing channel state on opener")?
+            .get_funding_transaction_outpoint()
+            .context("funding reorg missing funding outpoint")?;
+        let initial_height = match self.runtime.chain.tx_status(funding_tx_hash) {
+            Some(TxStatus::Committed(h, ..)) => h,
+            other => {
+                return Err(anyhow!(
+                    "funding reorg expected Committed funding tx {funding_tx_hash}, got {other:?}"
+                ));
+            }
+        };
+        ensure!(
+            self.runtime.channel_online(a, b, &channel),
+            "funding reorg expected channel {channel} online after open"
+        );
+
+        // Roll funding_tx back to Pending (1-2 block shallow reorg).
+        ensure!(
+            self.runtime.chain.reorg_committed_tx(funding_tx_hash),
+            "funding reorg failed to roll back committed funding tx {funding_tx_hash}"
+        );
+        ensure!(
+            matches!(
+                self.runtime.chain.tx_status(funding_tx_hash),
+                Some(TxStatus::Pending)
+            ),
+            "funding reorg expected Pending status for {funding_tx_hash}"
+        );
+        ensure!(
+            self.runtime.chain.cell_output(&funding_outpoint).is_none()
+                && self.runtime.chain.live_cell(&funding_outpoint).is_none(),
+            "funding outpoint {funding_outpoint} must not be confirmed during reorg"
+        );
+
+        let fork_blocks: usize = rng.random_range(2..=3);
+        let restart_victim = rng
+            .random_bool(0.5)
+            .then(|| if rng.random() { a } else { b });
+        self.runtime.note(format_args!(
+            "funding-reorg probe {}->{} channel={channel} funding_tx={funding_tx_hash} H={initial_height} fork_blocks={fork_blocks} restart={:?}",
+            NAMES[a],
+            NAMES[b],
+            restart_victim.map(|n| NAMES[n])
+        ));
+
+        for block_idx in 0..fork_blocks {
+            self.advance_clock_by(5);
+            self.scan_onchain([a, b])?;
+            self.step()?;
+            if block_idx == 0 {
+                if let Some(victim) = restart_victim {
+                    self.runtime.crash(victim);
+                    self.step()?;
+                    self.runtime.restart(victim);
+                    self.until("funding reorg restarted endpoint available", |s| {
+                        Ok(s.runtime.node_available(victim).then_some(()))
+                    })?;
+                }
+            }
+        }
+
+        // Re-confirm funding_tx at H_new > H.
+        self.runtime
+            .chain
+            .commit_staged_tx(funding_tx_hash)
+            .map_err(|e| anyhow!("funding reorg recommit {funding_tx_hash}: {e}"))?;
+        let new_height = match self.runtime.chain.tx_status(funding_tx_hash) {
+            Some(TxStatus::Committed(h, ..)) => h,
+            other => {
+                return Err(anyhow!(
+                    "funding reorg expected Committed after recommit {funding_tx_hash}, got {other:?}"
+                ));
+            }
+        };
+        ensure!(
+            new_height > initial_height,
+            "funding reorg expected H_new ({new_height}) > H ({initial_height})"
+        );
+        ensure!(
+            self.runtime.chain.live_cell(&funding_outpoint).is_some(),
+            "funding outpoint {funding_outpoint} must be live after recommit"
+        );
+
+        self.until("funding reorg channel ready on both endpoints", |s| {
+            if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                s.scan_onchain([a, b])?;
+            }
+            let ready = s.runtime.channel_online(a, b, &channel)
+                && [a, b].into_iter().all(|node| {
+                    s.runtime
+                        .channel(node, &channel)
+                        .is_some_and(|st| st.is_ready() && !st.reestablishing)
+                });
+            Ok(ready.then_some(()))
+        })?;
+
+        // Complete a live payment across the reorged channel.
+        let preimage = Hash256::from(rng.random::<[u8; 32]>());
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let a_bal_before = self
+            .runtime
+            .channel(a, &channel)
+            .context("funding reorg missing channel on a before payment")?
+            .get_local_balance();
+        let b_bal_before = self
+            .runtime
+            .channel(b, &channel)
+            .context("funding reorg missing channel on b before payment")?
+            .get_local_balance();
+        let amount = (100 * 100_000_000).min(a_bal_before / 2);
+        ensure!(amount > 0, "funding reorg requires positive payment amount");
+
+        let payee_key = fnn::fiber::Privkey::from([(b + 1) as u8; 32]);
+        let invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(amount))
+            .payment_hash(payment_hash)
+            .payee_pub_key(self.runtime.peers[b].into())
+            .build_with_sign(|msg| {
+                secp256k1::SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0)
+            })?;
+        let invoice_str = invoice.to_string();
+        let mut inv_reply = self.runtime.request(b, |reply| {
+            FiberActorCommand::AddInvoice(invoice, Some(preimage), reply)
+        })?;
+        self.until("funding reorg invoice added", |_| {
+            receive(&mut inv_reply)?.transpose().map_err(Into::into)
+        })?;
+        self.send_direct_routed_payment(
+            a,
+            b,
+            funding_outpoint.clone(),
+            invoice_str,
+            amount,
+            payment_hash,
+        )?;
+        self.until("funding reorg live payment settles", |s| {
+            let paid = s.runtime.payment_status(a, payment_hash) == Some(PaymentStatus::Success)
+                && s.runtime.store(b)?.get_invoice_status(&payment_hash)
+                    == Some(CkbInvoiceStatus::Paid);
+            let settled = [a, b].into_iter().all(|node| {
+                s.runtime
+                    .channel(node, &channel)
+                    .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
+            });
+            Ok((paid && settled).then_some(()))
+        })?;
+
+        let a_bal_after = self
+            .runtime
+            .channel(a, &channel)
+            .context("funding reorg missing channel on a after payment")?
+            .get_local_balance();
+        let b_bal_after = self
+            .runtime
+            .channel(b, &channel)
+            .context("funding reorg missing channel on b after payment")?
+            .get_local_balance();
+        ensure!(
+            a_bal_after == a_bal_before - amount && b_bal_after == b_bal_before + amount,
+            "funding reorg balance mismatch: a {a_bal_before}->{a_bal_after}, b {b_bal_before}->{b_bal_after}, amount={amount}"
+        );
+        crate::oracle::ConsistencyOracle::audit(&self.runtime, &[], &[])?;
+
+        // Cleanly close the temporary channel so no dangling state remains.
+        let close_reply = self.runtime.request(a, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: channel,
+                command: ChannelCommand::Shutdown(
+                    ShutdownCommand {
+                        close_script: None,
+                        fee_rate: None,
+                        force: false,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        self.reply("funding reorg cooperative close", close_reply)?;
+        self.until("funding reorg temporary channel closed on both endpoints", |s| {
+            if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                s.scan_onchain([a, b])?;
+            }
+            let closed = s.runtime.chain.confirmed_spend(&funding_outpoint).is_some()
+                && [a, b].into_iter().all(|node| {
+                    s.runtime
+                        .channel(node, &channel)
+                        .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)))
+                });
+            Ok(closed.then_some(()))
+        })?;
+        if restart_victim.is_some() {
+            self.wait_all_ready_channels_reestablished(
+                "funding reorg post-restart channels reestablished",
+            )?;
+        }
+        crate::oracle::ConsistencyOracle::audit(&self.runtime, &[], &[])?;
+        self.coverage.hit("chaos_funding_confirm_reorg");
+        self.runtime.note(format_args!(
+            "funding-reorg probe passed channel={channel} H={initial_height}->H_new={new_height}"
+        ));
+        Ok(())
+    }
+
+    /// Seeded mutual concurrent cooperative shutdown race probe with an active hold TLC:
+    /// runs on ~50% of seeds.
+    ///
+    /// Opens a fresh public channel `(a, b)`, commits a live hold TLC on both endpoints,
+    /// simultaneously enqueues cooperative `ShutdownChannel` commands to BOTH `a` and `b`,
+    /// optionally injects a brief link disconnect or single-node restart (50%), resolves the
+    /// hold TLC (50% settle / 50% cancel), confirms the closing tx on-chain, and strictly
+    /// verifies terminal closed state, zero pending TLCs, payment/invoice outcome consistency,
+    /// exact CKB balance conservation on-chain, and `ConsistencyOracle::audit`.
+    pub(super) fn run_seeded_mutual_shutdown_race_probe(&mut self, seed: u64) -> Result<()> {
+        use ckb_types::prelude::Unpack;
+        use fnn::fiber_types::HashAlgorithm;
+        use fnn::invoice::{CkbInvoiceStatus, InvoiceStore};
+        use rand::seq::IndexedRandom;
+
+        let mut rng = super::domain_rng(seed, b"mutshut0");
+        if !rng.random_bool(0.5) {
+            return Ok(());
+        }
+
+        let n_peers = self.runtime.peers.len();
+        let mut pairs = Vec::new();
+        for u in 0..n_peers {
+            if self.runtime.lsp_node == Some(u) || !self.runtime.node_available(u) {
+                continue;
+            }
+            for v in 0..n_peers {
+                if u != v
+                    && self.runtime.lsp_node != Some(v)
+                    && self.runtime.node_available(v)
+                    && self.runtime.link(u, v)
+                {
+                    pairs.push((u, v));
+                }
+            }
+        }
+        let Some(&(a, b)) = pairs.choose(&mut rng) else {
+            return Ok(());
+        };
+
+        let edge = self.public_edge(a, b, FUNDING_AMOUNT, 0)?;
+        let channel = edge.channel;
+        let st_a = self
+            .runtime
+            .channel(a, &channel)
+            .context("mutual shutdown missing channel on a")?;
+        let st_b = self
+            .runtime
+            .channel(b, &channel)
+            .context("mutual shutdown missing channel on b")?;
+        let funding_outpoint = st_a
+            .get_funding_transaction_outpoint()
+            .context("mutual shutdown missing funding outpoint")?;
+        let funding_cell_capacity: u64 = self
+            .runtime
+            .chain
+            .cell_output(&funding_outpoint)
+            .context("mutual shutdown missing funding cell")?
+            .capacity()
+            .unpack();
+        let a_total_before = st_a.get_local_balance() + u128::from(st_a.local_reserved_ckb_amount);
+        let b_total_before = st_b.get_local_balance() + u128::from(st_b.local_reserved_ckb_amount);
+        ensure!(
+            a_total_before + b_total_before == u128::from(funding_cell_capacity),
+            "mutual shutdown funding capacity mismatch: a={a_total_before} b={b_total_before} cell={funding_cell_capacity}"
+        );
+        let lock_a = crate::chain::SimulatedChain::wallet_lock_script(fnn::fiber::Privkey::from([
+            (a + 1) as u8; 32
+        ]));
+        let lock_b = crate::chain::SimulatedChain::wallet_lock_script(fnn::fiber::Privkey::from([
+            (b + 1) as u8; 32
+        ]));
+        ensure!(
+            lock_a != lock_b,
+            "mutual shutdown requires distinct payout locks for endpoints"
+        );
+        let wallet_a_before = self.runtime.chain.lock_capacity(&lock_a);
+        let wallet_b_before = self.runtime.chain.lock_capacity(&lock_b);
+
+        let preimage = Hash256::from(rng.random::<[u8; 32]>());
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let amount = (rng.random_range(100..=300) * 100_000_000).min(st_a.get_local_balance() / 2);
+        ensure!(
+            amount > 0,
+            "mutual shutdown requires positive hold TLC amount"
+        );
+        let invoice = self.create_public_hold_invoice(b, amount, payment_hash)?;
+        self.send_direct_routed_payment(
+            a,
+            b,
+            funding_outpoint.clone(),
+            invoice,
+            amount,
+            payment_hash,
+        )?;
+
+        self.until("mutual shutdown hold TLC committed on both endpoints", |s| {
+            let received = s.runtime.store(b)?.get_invoice_status(&payment_hash)
+                == Some(CkbInvoiceStatus::Received);
+            let [sa, sb] = [a, b].map(|node| s.runtime.channel(node, &channel));
+            let ready = sa.zip(sb).is_some_and(|(sa, sb)| {
+                !sa.tlc_state.waiting_ack
+                    && !sb.tlc_state.waiting_ack
+                    && sa.tlc_state.all_tlcs().any(|t| t.payment_hash == payment_hash)
+                    && sb.tlc_state.all_tlcs().any(|t| t.payment_hash == payment_hash)
+            });
+            Ok((received && ready).then_some(()))
+        })?;
+
+        // Simultaneously enqueue cooperative ShutdownChannel commands to BOTH endpoints before
+        // driving either reply so both race ShutdownV2 frames while the hold TLC is active.
+        let mut reply_a = self.runtime.request(a, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: channel,
+                command: ChannelCommand::Shutdown(
+                    ShutdownCommand {
+                        close_script: Some(lock_a.clone()),
+                        fee_rate: None,
+                        force: false,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        let mut reply_b = self.runtime.request(b, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: channel,
+                command: ChannelCommand::Shutdown(
+                    ShutdownCommand {
+                        close_script: Some(lock_b.clone()),
+                        fee_rate: None,
+                        force: false,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        let res_a = self.until("mutual shutdown reply a", |_| receive(&mut reply_a))?;
+        let res_b = self.until("mutual shutdown reply b", |_| receive(&mut reply_b))?;
+        ensure!(
+            res_a.is_ok() && res_b.is_ok(),
+            "mutual shutdown: expected both concurrent shutdown commands to succeed: a={res_a:?}, b={res_b:?}"
+        );
+
+        self.until("mutual shutdown both endpoints enter ShuttingDown", |s| {
+            let shutting = [a, b].into_iter().all(|node| {
+                s.runtime
+                    .channel(node, &channel)
+                    .is_some_and(|st| matches!(st.state, ChannelState::ShuttingDown(_)))
+            });
+            Ok(shutting.then_some(()))
+        })?;
+
+        let disrupt_mode = if rng.random_bool(0.5) {
+            if rng.random_bool(0.5) {
+                self.runtime.reset_link(a, b);
+                self.step()?;
+                self.until("mutual shutdown link reconnected", |s| {
+                    Ok(s.runtime.link(a, b).then_some(()))
+                })?;
+                "reset_link"
+            } else {
+                let victim = if rng.random() { a } else { b };
+                self.runtime.crash(victim);
+                self.step()?;
+                self.runtime.restart(victim);
+                self.until(
+                    "mutual shutdown restarted node available and reconnected",
+                    |s| Ok((s.runtime.node_available(victim) && s.runtime.link(a, b)).then_some(())),
+                )?;
+                "restart"
+            }
+        } else {
+            "none"
+        };
+
+        let settle_hold = rng.random_bool(0.5);
+        self.runtime.note(format_args!(
+            "mutual-shutdown-race probe {}<->{} channel={channel} amount={amount} disrupt={disrupt_mode} settle={settle_hold}",
+            NAMES[a], NAMES[b]
+        ));
+
+        if settle_hold {
+            let mut settle_reply = self.runtime.request(b, |reply| {
+                FiberActorCommand::SettleInvoice(payment_hash, preimage, reply)
+            })?;
+            self.until("mutual shutdown SettleInvoice reply", |_| {
+                receive(&mut settle_reply)?
+                    .transpose()
+                    .map_err(|e| anyhow!("{e:?}"))
+            })?;
+        } else {
+            let mut cancel_reply = self.runtime.request(b, |reply| {
+                FiberActorCommand::CancelInvoice(payment_hash, reply)
+            })?;
+            self.until("mutual shutdown CancelInvoice reply", |_| {
+                receive(&mut cancel_reply)?
+                    .transpose()
+                    .map_err(|e| anyhow!("{e:?}"))
+            })?;
+        }
+
+        let close_tx_hash = self.until(
+            "mutual shutdown cooperative close confirmed on both endpoints",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([a, b])?;
+                }
+                let Some(tx_hash) = s.runtime.chain.confirmed_spend(&funding_outpoint) else {
+                    return Ok(None);
+                };
+                let both_closed = [a, b].into_iter().all(|node| {
+                    s.runtime.channel(node, &channel).is_some_and(|st| {
+                        matches!(st.state, ChannelState::Closed(flags) if flags.contains(CloseFlags::COOPERATIVE))
+                            && st.shutdown_transaction_hash.clone().map(Hash256::from) == Some(tx_hash)
+                            && !st.any_tlc_pending()
+                    })
+                });
+                Ok(both_closed.then_some(tx_hash))
+            },
+        )?;
+
+        let expected_payment = if settle_hold {
+            PaymentStatus::Success
+        } else {
+            PaymentStatus::Failed
+        };
+        let expected_invoice = if settle_hold {
+            CkbInvoiceStatus::Paid
+        } else {
+            CkbInvoiceStatus::Cancelled
+        };
+        self.until("mutual shutdown payment/invoice reach expected terminal status", |s| {
+            let p_ok = s.runtime.payment_status(a, payment_hash) == Some(expected_payment);
+            let i_ok =
+                s.runtime.store(b)?.get_invoice_status(&payment_hash) == Some(expected_invoice);
+            Ok((p_ok && i_ok).then_some(()))
+        })?;
+
+        // Exact CKB balance conservation on-chain.
+        let close_tx = self
+            .runtime
+            .chain
+            .confirmed_transaction(close_tx_hash)
+            .context("mutual shutdown missing confirmed closing tx")?;
+        let mut out_a: u128 = 0;
+        let mut out_b: u128 = 0;
+        let mut out_total: u128 = 0;
+        for output in close_tx.outputs() {
+            let cap = u128::from(Unpack::<u64>::unpack(&output.capacity()));
+            out_total += cap;
+            if output.lock() == lock_a {
+                out_a += cap;
+            } else if output.lock() == lock_b {
+                out_b += cap;
+            }
+        }
+        let funding_cap = u128::from(funding_cell_capacity);
+        ensure!(
+            out_total == out_a + out_b && out_total <= funding_cap,
+            "mutual shutdown unexpected closing tx outputs: out_a={out_a} out_b={out_b} out_total={out_total} funding={funding_cap}"
+        );
+        let closing_fee = funding_cap - out_total;
+        let (expected_a, expected_b) = if settle_hold {
+            (a_total_before - amount, b_total_before + amount)
+        } else {
+            (a_total_before, b_total_before)
+        };
+        ensure!(
+            out_a <= expected_a && out_b <= expected_b,
+            "mutual shutdown payout exceeded expected: out=({out_a},{out_b}) expected=({expected_a},{expected_b})"
+        );
+        ensure!(
+            (expected_a - out_a) + (expected_b - out_b) == closing_fee,
+            "mutual shutdown CKB conservation failed: fee={closing_fee} deltas=({},{})",
+            expected_a - out_a,
+            expected_b - out_b
+        );
+        let wallet_a_after = self.runtime.chain.lock_capacity(&lock_a);
+        let wallet_b_after = self.runtime.chain.lock_capacity(&lock_b);
+        ensure!(
+            wallet_a_after == wallet_a_before + out_a && wallet_b_after == wallet_b_before + out_b,
+            "mutual shutdown on-chain wallet delta mismatch: a {wallet_a_before}->{wallet_a_after} (out {out_a}), b {wallet_b_before}->{wallet_b_after} (out {out_b})"
+        );
+
+        if disrupt_mode == "restart" {
+            self.wait_all_ready_channels_reestablished(
+                "mutual shutdown post-restart channels reestablished",
+            )?;
+        }
+        crate::oracle::ConsistencyOracle::audit(&self.runtime, &[], &[])?;
+        crate::oracle::ChannelCloseNotificationOracle::audit(&self.runtime)?;
+        self.coverage.hit("chaos_mutual_shutdown_tlc_race");
+        self.runtime.note(format_args!(
+            "mutual-shutdown-race probe passed channel={channel} close_tx={close_tx_hash} fee={closing_fee} settle={settle_hold} disrupt={disrupt_mode}"
+        ));
+        Ok(())
+    }
+
+    fn wait_all_ready_channels_reestablished(&mut self, label: &str) -> Result<()> {
+        self.until(label, |s| {
+            let stuck = (0..s.runtime.peers.len()).any(|node| {
+                if !s.runtime.node_available(node) {
+                    return false;
+                }
+                s.runtime
+                    .store(node)
+                    .map(|store| {
+                        store.get_all_channel_states().into_iter().any(|st| {
+                            matches!(st.state, ChannelState::ChannelReady)
+                                && st.reestablishing
+                                && s.runtime.peers.contains(&st.remote_pubkey)
+                        })
+                    })
+                    .unwrap_or(false)
+            });
+            Ok((!stuck).then_some(()))
+        })
+    }
 }
