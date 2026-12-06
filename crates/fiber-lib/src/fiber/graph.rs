@@ -3150,6 +3150,11 @@ pub trait NetworkGraphStateStore {
         status: Option<PaymentStatus>,
     ) -> Vec<PaymentSession>;
     fn insert_payment_session(&self, session: PaymentSession);
+    /// Atomically persists a payment session together with an attempt and its channel index.
+    fn insert_payment_session_and_attempt(&self, session: PaymentSession, attempt: Attempt) {
+        self.insert_payment_session(session);
+        self.insert_attempt(attempt);
+    }
     /// Publish the current effective result without rewriting the session record.
     fn publish_payment_result(&self, payment_hash: impl Into<PaymentSessionKey>);
     fn insert_payment_history_result(

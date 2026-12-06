@@ -2417,6 +2417,62 @@ impl NetworkGraphStateStore for Store {
         }
     }
 
+    fn insert_payment_session_and_attempt(&self, session: PaymentSession, attempt: Attempt) {
+        assert_ne!(attempt.id, 0, "Attempt ID should not be zero");
+        assert_eq!(
+            session.session_key(),
+            attempt.session_key(),
+            "Payment session and attempt must belong to the same session"
+        );
+
+        let payment_hash = session.payment_hash();
+        let is_public = session.request.upstream_tlc_key.is_none();
+        let first_hop_outpoint = attempt.first_hop_channel_outpoint().cloned();
+        let previous = self.get_attempt(attempt.session_key(), attempt.id);
+        let previous_outpoint = previous
+            .as_ref()
+            .and_then(|a| a.first_hop_channel_outpoint());
+
+        let mut batch = self.batch();
+
+        let session_kv = KeyValue::PaymentSession(session.session_key(), session);
+        batch.put(session_kv.key(), session_kv.value());
+
+        let attempt_kv = KeyValue::Attempt((attempt.session_key(), attempt.id), attempt.clone());
+        batch.put(attempt_kv.key(), attempt_kv.value());
+
+        // Keep session creation, first attempt, and wake-up index in one atomic batch
+        // so a crash cannot leave an unindexed `Created` session that restart skips.
+        if previous.is_none() || previous_outpoint != first_hop_outpoint.as_ref() {
+            if let Some(outpoint) = previous_outpoint {
+                batch.delete(
+                    KeyValue::AttemptChannelIndex((
+                        outpoint.clone(),
+                        attempt.session_key(),
+                        attempt.id,
+                    ))
+                    .key(),
+                );
+            }
+            if let Some(outpoint) = first_hop_outpoint {
+                let index_kv =
+                    KeyValue::AttemptChannelIndex((outpoint, attempt.session_key(), attempt.id));
+                batch.put(index_kv.key(), index_kv.value());
+            }
+        }
+
+        batch.commit();
+        if is_public {
+            self.publish_payment_result(payment_hash);
+        }
+        if attempt.upstream_tlc_key.is_none() {
+            self.notify(StoreChange::PutAttempt {
+                payment_hash: attempt.payment_hash,
+                attempt_status: attempt.status,
+            });
+        }
+    }
+
     fn publish_payment_result(&self, session_key: impl Into<PaymentSessionKey>) {
         let session_key = session_key.into();
         // Public subscriptions are hash addressed, never disclose hosted execution outcomes.

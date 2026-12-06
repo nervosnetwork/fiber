@@ -1656,7 +1656,8 @@ where
             attempt.update_route(hops);
         }
 
-        self.send_attempt(myself, state, session, attempt).await?;
+        self.send_attempt(myself, state, session, attempt, &mut false)
+            .await?;
         Ok(())
     }
 
@@ -1929,6 +1930,7 @@ where
         &self,
         session: &mut PaymentSession,
         attempt: &mut Attempt,
+        persist_session_with_attempt: &mut bool,
     ) -> Result<(), Error> {
         check_trampoline_outgoing_tlc_expiry(session, &attempt.route_hops)?;
 
@@ -1955,7 +1957,13 @@ where
         };
 
         if !session.is_dry_run() {
-            self.store.insert_attempt(attempt.clone());
+            if *persist_session_with_attempt {
+                self.store
+                    .insert_payment_session_and_attempt(session.clone(), attempt.clone());
+                *persist_session_with_attempt = false;
+            } else {
+                self.store.insert_attempt(attempt.clone());
+            }
         }
 
         // A timeout cannot cancel a channel Add already queued for admission.
@@ -2095,8 +2103,12 @@ where
         state: &mut PaymentActorState,
         session: &mut PaymentSession,
         attempt: &mut Attempt,
+        persist_session_with_attempt: &mut bool,
     ) -> Result<(), Error> {
-        if let Err(err) = self.send_payment_onion_packet(session, attempt).await {
+        if let Err(err) = self
+            .send_payment_onion_packet(session, attempt, persist_session_with_attempt)
+            .await
+        {
             if matches!(err, Error::PaymentAdmissionInterrupted(_)) {
                 // Losing a reply does not prove that the channel rejected the Add.
                 // Preserve the attempt for channel/restart recovery, without resending.
@@ -2131,14 +2143,26 @@ where
             return Err(Error::InvalidParameter(session_key.to_string()));
         };
 
+        self.resume_loaded_payment_session(myself, state, &mut session, attempt_id, false)
+            .await
+    }
+
+    async fn resume_loaded_payment_session(
+        &self,
+        myself: ActorRef<PaymentActorMessage>,
+        state: &mut PaymentActorState,
+        session: &mut PaymentSession,
+        attempt_id: Option<u64>,
+        mut persist_session_with_first_attempt: bool,
+    ) -> Result<(), Error> {
         if !session.can_retry() {
             return Ok(());
         }
 
-        self.retry_payment_attempt(myself.clone(), state, &mut session, attempt_id)
+        self.retry_payment_attempt(myself.clone(), state, session, attempt_id)
             .await?;
 
-        if !self.payment_need_more_retry(&mut session)? {
+        if !self.payment_need_more_retry(session)? {
             return Ok(());
         }
 
@@ -2146,20 +2170,26 @@ where
         // it depends on the path finding algorithm to create how many of attempts,
         // if a payment can not be met in the network graph, an build path error will be returned
         // and no attempts be stored in the payment session and db.
-        let mut attempts = self
-            .build_payment_routes(&mut session)
-            .await
-            .inspect_err(|e| {
-                let code = Self::update_route_failure_code(&mut session, e);
-                self.set_payment_fail_with_error(&mut session, &e.to_string(), code);
-            })?;
+        let mut attempts = self.build_payment_routes(session).await.inspect_err(|e| {
+            let code = Self::update_route_failure_code(session, e);
+            self.set_payment_fail_with_error(session, &e.to_string(), code);
+        })?;
 
         for attempt in attempts.iter_mut() {
-            self.send_attempt(myself.clone(), state, &mut session, attempt)
-                .await?;
+            // A dispatch error can end this loop. Later planned shards must not
+            // count as active work when deciding how to handle that error.
+            session.append_attempt(attempt.clone());
+            self.send_attempt(
+                myself.clone(),
+                state,
+                session,
+                attempt,
+                &mut persist_session_with_first_attempt,
+            )
+            .await?;
         }
 
-        if let Ok(true) = self.payment_need_more_retry(&mut session) {
+        if let Ok(true) = self.payment_need_more_retry(session) {
             self.register_payment_retry(myself, state, None);
         }
 
@@ -2231,7 +2261,7 @@ where
                         attempt_id = attempt.id,
                         "Retrying orphan Created payment attempt"
                     );
-                    self.send_attempt(myself, state, session, &mut attempt)
+                    self.send_attempt(myself, state, session, &mut attempt, &mut false)
                         .await?;
                 }
             }
@@ -2812,9 +2842,14 @@ where
         assert!(payment_session
             .attempts()
             .all(|attempt| attempt.is_success()));
-        self.store.insert_payment_session(payment_session.clone());
-
-        let dispatch = self.resume_payment_session(myself, state, None).await;
+        // Defer persisting the new `Created` session until the first attempt and
+        // its channel wake-up index are committed atomically. Otherwise a crash
+        // during graph refresh or route building leaves an unindexed `Created`
+        // session that restart recovery skips forever.
+        self.update_graph().await;
+        let dispatch = self
+            .resume_loaded_payment_session(myself, state, &mut payment_session, None, true)
+            .await;
         self.advance_payment_result(state);
         payment_session.flush_attempts(&self.store);
         if let Err(error) = dispatch {
