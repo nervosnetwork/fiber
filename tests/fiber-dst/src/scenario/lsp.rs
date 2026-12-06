@@ -3122,6 +3122,8 @@ impl Driver {
 
             self.run_random_lsp_lifecycle_probe(state, &public_peers, &mut rng)?;
             succeeded += 1;
+
+            self.run_random_external_signer_force_close_probe(seed, state)?;
         }
         let dups_after: u64 = (0..2).map(|w| self.wallet_rpc(w).duplicates_sent()).sum();
         let drops_after: u64 = (0..2).map(|w| self.wallet_rpc(w).responses_dropped()).sum();
@@ -5121,6 +5123,328 @@ impl Driver {
             self.runtime.wallets.borrow()[0].watchtower_sigs_applied
         ));
         Ok(true)
+    }
+
+    /// Random-swarm probe (~33% of all random swarm seeds, 2/3 of `TowerMode::BuiltIn` seeds)
+    /// exercising uncooperative force-close of an active hosted-tenant channel while the external
+    /// SDK signer is disrupted (crashed mid-signing or slow-signing an in-flight payment),
+    /// followed by SDK recovery and watchtower on-chain settlement.
+    ///
+    /// Gated on `TowerMode::BuiltIn` (matching `run_random_lsp_offline_force_close_probe`) because
+    /// hosted-tenant `ExternalFundingRequired` watchtower settlement runs on the LSP node's
+    /// built-in watchtower store rather than an external/shared watchtower server.
+    fn run_random_external_signer_force_close_probe(
+        &mut self,
+        seed: u64,
+        state: &RandomLspState,
+    ) -> Result<()> {
+        let lsp_node = state.lsp_node;
+        let Some(towers) = &self.runtime.watchtowers else {
+            return Ok(());
+        };
+        if towers[lsp_node].mode != crate::tower::TowerMode::BuiltIn {
+            return Ok(());
+        }
+        let mut rng = domain_rng(seed, b"extsgfc1");
+        if !rng.random_ratio(2, 3) {
+            return Ok(());
+        }
+
+        // Use SDK-0 so SDK-1/SDK-2 (which execute `WalletCommand::SettleInvoice` later in
+        // `run_random_lsp_tenant_isolation_and_notify_probe`) never iterate over a closed channel.
+        let wallet = 0usize;
+        let tenant_id = state.tenant_ids[wallet].clone();
+        let primary_channel = state.tenant_channels[wallet];
+
+        for w in 0..2 {
+            self.ensure_wallet_online(w)?;
+            let _ = self.lsp_call(|reply| {
+                LspServiceMessage::EnsureTenant(state.tenant_ids[w].clone(), reply)
+            })?;
+            self.wait_tenant_idle(&state.tenant_ids[w])?;
+            self.wait_tenant_channel_online(&state.tenant_ids[w], state.tenant_channels[w])?;
+        }
+
+        // Open a dedicated hosted channel on SDK-wallet sized strictly above `primary_channel`'s
+        // local balance so direct `SDK-wallet -> LSP` payments above `primary_balance` route
+        // deterministically over `probe_channel` while primary channels remain untouched for
+        // subsequent probes.
+        let primary_balance = self
+            .tenant_channel_state(&tenant_id, primary_channel)?
+            .context("missing primary hosted channel state")?
+            .get_local_balance();
+        let warmup_amount = primary_balance.saturating_add(1_000 * 100_000_000);
+        let disrupted_amount = primary_balance.saturating_add(500 * 100_000_000);
+        let probe_funding = primary_balance
+            .saturating_mul(2)
+            .saturating_add(4_000 * 100_000_000);
+
+        let probe_channel = self.wallet_call(wallet, |reply| WalletCommand::OpenChannel {
+            funding_amount: probe_funding,
+            reply,
+        })?;
+        self.wait_tenant_channel_online(&tenant_id, probe_channel)?;
+
+        // Warm up `probe_channel` with one settled direct payment (`SDK-wallet -> LSP`) so both
+        // LSP and hosted tenant hold non-zero balances on `probe_channel` (ensuring LSP watchtower
+        // sweeps `to_local` across BuiltIn, per-node External, and shared External watchtower modes).
+        let lsp_key = fnn::fiber::Privkey::from([(lsp_node + 1) as u8; 32]);
+        let mut warmup_pre_bytes = [0u8; 32];
+        rng.fill(&mut warmup_pre_bytes);
+        let warmup_preimage = Hash256::from(warmup_pre_bytes);
+        let warmup_hash: Hash256 = HashAlgorithm::CkbHash.hash(warmup_preimage).into();
+        let warmup_invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(warmup_amount))
+            .payment_hash(warmup_hash)
+            .payee_pub_key(self.runtime.peers[lsp_node].into())
+            .build_with_sign(|msg| secp256k1::SECP256K1.sign_ecdsa_recoverable(msg, &lsp_key.0))?;
+        let warmup_invoice_str = warmup_invoice.to_string();
+        let mut warmup_add_reply = self.runtime.request(lsp_node, |reply| {
+            FiberActorCommand::AddInvoice(warmup_invoice, Some(warmup_preimage), reply)
+        })?;
+        self.until("ext-signer force-close warmup LSP invoice recorded", |_| {
+            receive(&mut warmup_add_reply)?
+                .transpose()
+                .map_err(Into::into)
+        })?;
+        let _: GetPaymentCommandResult =
+            self.wallet_call(wallet, |reply| WalletCommand::SendPayment {
+                channel_id: probe_channel,
+                invoice: warmup_invoice_str,
+                amount: warmup_amount,
+                payment_hash: warmup_hash,
+                use_trampoline: false,
+                reply,
+            })?;
+        self.until("ext-signer force-close warmup payment succeeded", |s| {
+            let paid = s.runtime.nodes.borrow()[lsp_node]
+                .node
+                .as_ref()
+                .and_then(|node| node.store.get_invoice_status(&warmup_hash))
+                == Some(CkbInvoiceStatus::Paid);
+            let payer_ok = s.wallet_payment_status_from_store(&tenant_id, warmup_hash)
+                == Some(PaymentStatus::Success);
+            Ok((paid && payer_ok).then_some(()))
+        })?;
+        self.wait_tenant_idle(&tenant_id)?;
+        let lsp_probe_balance = self
+            .runtime
+            .channel(lsp_node, &probe_channel)
+            .map(|st| st.get_local_balance())
+            .unwrap_or(0);
+        ensure!(
+            lsp_probe_balance >= warmup_amount,
+            "warmup payment did not route over probe_channel {probe_channel} (lsp local balance={lsp_probe_balance})"
+        );
+
+        // Initiate an in-flight hold payment (`SDK-wallet -> LSP`) on `probe_channel` while
+        // disrupting the external signer (either crashing SDK-wallet mid-signing or injecting
+        // SlowSigner + RPC signing delay), then force-close `probe_channel` from LSP while
+        // signing is disrupted.
+        let mut pre_bytes = [0u8; 32];
+        rng.fill(&mut pre_bytes);
+        let preimage = Hash256::from(pre_bytes);
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let hold_invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(disrupted_amount))
+            .payment_hash(payment_hash)
+            .payee_pub_key(self.runtime.peers[lsp_node].into())
+            .build_with_sign(|msg| secp256k1::SECP256K1.sign_ecdsa_recoverable(msg, &lsp_key.0))?;
+        let hold_invoice_str = hold_invoice.to_string();
+        let mut hold_add_reply = self.runtime.request(lsp_node, |reply| {
+            FiberActorCommand::AddInvoice(hold_invoice, None, reply)
+        })?;
+        self.until("ext-signer force-close hold LSP invoice recorded", |_| {
+            receive(&mut hold_add_reply)?
+                .transpose()
+                .map_err(Into::into)
+        })?;
+
+        let crash_mid_signing = rng.random_bool(0.5);
+        if crash_mid_signing {
+            self.runtime.wallets.borrow()[wallet]
+                .signing_paused
+                .set(true);
+        } else {
+            {
+                let wallets = self.runtime.wallets.borrow();
+                let mut policy = wallets[wallet].sdk_policy.borrow_mut();
+                policy.poll_delay = Duration::from_millis(80);
+                policy.sign_delay = Duration::from_millis(120);
+            }
+            self.wallet_rpc(wallet)
+                .set_fault(Some(LspRpcFault::DelayRequest {
+                    method: Some("submit_channel_signature"),
+                    duration: Duration::from_millis(120),
+                    once: true,
+                }));
+        }
+
+        let _: GetPaymentCommandResult =
+            self.wallet_call(wallet, |reply| WalletCommand::SendPayment {
+                channel_id: probe_channel,
+                invoice: hold_invoice_str,
+                amount: disrupted_amount,
+                payment_hash,
+                use_trampoline: false,
+                reply,
+            })?;
+
+        self.until(
+            "ext-signer force-close probe reaches awaiting external signature on probe_channel",
+            |s| {
+                if s.tenant_channel_awaiting_signature(&tenant_id, probe_channel) {
+                    return Ok(Some(()));
+                }
+                if s.wallet_payment_status_from_store(&tenant_id, payment_hash)
+                    == Some(PaymentStatus::Failed)
+                {
+                    return Ok(Some(()));
+                }
+                Ok(None)
+            },
+        )?;
+
+        if crash_mid_signing {
+            self.runtime.crash_wallet(wallet);
+            for _ in 0..3 {
+                self.step()?;
+            }
+        }
+
+        // Trigger uncooperative force-close from LSP while external signing is disrupted.
+        let shutdown_reply = self.runtime.request(lsp_node, |reply| {
+            FiberActorCommand::ControlFiberChannel(fnn::fiber::channel::ChannelCommandWithId {
+                channel_id: probe_channel,
+                command: fnn::fiber::channel::ChannelCommand::Shutdown(
+                    fnn::fiber::channel::ShutdownCommand {
+                        close_script: None,
+                        fee_rate: None,
+                        force: true,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        self.reply(
+            "ext-signer force-close shutdown hosted channel",
+            shutdown_reply,
+        )?;
+
+        let commitment = self.until("ext-signer force-close commitment confirmed on chain", |s| {
+            Ok(s.runtime.channel(lsp_node, &probe_channel).and_then(|st| {
+                matches!(st.state, ChannelState::Closed(flags) if flags.contains(CloseFlags::UNCOOPERATIVE_LOCAL))
+                    .then(|| st.shutdown_transaction_hash.clone().map(Hash256::from))
+                    .flatten()
+            }))
+        })?;
+
+        // Recover SDK-wallet and clear slow-signer / RPC faults.
+        self.clear_sdk_policies();
+        self.wallet_rpc(wallet).set_fault(None);
+        if !self.runtime.wallets.borrow()[wallet].online {
+            self.runtime.restart_wallet(wallet);
+            self.wait_wallet_online(wallet)?;
+        }
+        self.runtime.wallets.borrow()[wallet]
+            .signing_paused
+            .set(false);
+
+        // Start LSP watchtower (works in BuiltIn, per-node External, and shared External modes)
+        // and advance clock past commitment delay (plus any committed TLC expiry).
+        self.start_lsp_watchtower()?;
+        let max_tlc_expiry = self
+            .runtime
+            .channel(lsp_node, &probe_channel)
+            .and_then(|st| {
+                st.tlc_state
+                    .offered_tlcs
+                    .tlcs
+                    .iter()
+                    .chain(st.tlc_state.received_tlcs.tlcs.iter())
+                    .map(|tlc| tlc.expiry)
+                    .max()
+            });
+        match max_tlc_expiry {
+            Some(expiry) => self.advance_clock_past(expiry.saturating_add(10_000)),
+            None => self.advance_clock_past(self.clock_ms()),
+        }
+
+        let tenant_ctx = self
+            .lsp_call(|reply| LspServiceMessage::GetTenantRpcContext(tenant_id.clone(), reply))?;
+        let settle_res = self.until(
+            "ext-signer force-close settled on-chain on both LSP and hosted tenant",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([lsp_node])?;
+                    tenant_ctx.check_channels_shutdown();
+                }
+                let settled = s.runtime.chain.commitment_settled(commitment);
+                let lsp_closed = s
+                    .runtime
+                    .channel(lsp_node, &probe_channel)
+                    .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement());
+                let tenant_closed = s
+                    .tenant_channel_state(&tenant_id, probe_channel)?
+                    .is_some_and(|st| {
+                        st.is_closed()
+                            && !st.is_waiting_onchain_settlement()
+                            && !st.signing_context.is_awaiting_signature()
+                    });
+                Ok((settled && lsp_closed && tenant_closed).then_some(()))
+            },
+        );
+        drop(tenant_ctx);
+        if let Err(err) = settle_res {
+            let settled = self.runtime.chain.commitment_settled(commitment);
+            let lsp_st = self
+                .runtime
+                .channel(lsp_node, &probe_channel)
+                .map(|st| (st.state, st.is_waiting_onchain_settlement()));
+            let tenant_st = self
+                .tenant_channel_state(&tenant_id, probe_channel)?
+                .map(|st| {
+                    (
+                        st.state,
+                        st.is_waiting_onchain_settlement(),
+                        st.signing_context.is_awaiting_signature(),
+                    )
+                });
+            return Err(err.context(format!(
+                "ext-signer force-close settlement diagnostics: channel={probe_channel} commitment={commitment} settled={settled} lsp={lsp_st:?} tenant={tenant_st:?} shared_wt={} crash_mid_signing={crash_mid_signing}",
+                self.is_shared_external_watchtower()
+            )));
+        }
+
+        // Verify the disrupted payment reached a clean terminal state (never stuck Inflight).
+        let final_payment_status =
+            self.until(
+                "ext-signer force-close disrupted payment reaches terminal state",
+                |s| {
+                    let status = s.wallet_payment_status_from_store(&tenant_id, payment_hash);
+                    Ok(status
+                        .filter(|st| matches!(st, PaymentStatus::Failed | PaymentStatus::Success)))
+                },
+            )?;
+        ensure!(
+            final_payment_status == PaymentStatus::Failed,
+            "expected disrupted unsettled payment {payment_hash} to fail cleanly, got {final_payment_status:?}"
+        );
+
+        // Ensure both tenants are idle and their primary channels remain healthy.
+        for w in 0..2 {
+            self.wait_tenant_idle(&state.tenant_ids[w])?;
+            self.wait_tenant_channel_online(&state.tenant_ids[w], state.tenant_channels[w])?;
+        }
+        self.assert_all_cold_tenants_channels_offline()?;
+
+        self.coverage.hit("lsp_random_external_signer_force_close");
+        self.runtime.note(format_args!(
+            "lsp-random external-signer force-close settled wallet={} channel={probe_channel} commitment={commitment} crash_mid_signing={crash_mid_signing} shared_wt={}",
+            WALLET_HOSTS[wallet],
+            self.is_shared_external_watchtower(),
+        ));
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
