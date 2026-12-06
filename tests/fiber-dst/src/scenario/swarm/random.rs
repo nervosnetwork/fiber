@@ -684,6 +684,7 @@ impl Driver {
                     .context("random watchtower breach probe")?;
             }
             self.run_random_pending_offer_eviction_probe(&edges, seed)?;
+            self.run_seeded_cch_force_close_reorg_probe(seed)?;
         }
         // Pillar 4 Global Oracles: Failed-Op Atomicity + Resource & Lifecycle invariants.
         crate::oracle::FailedOpAtomicityOracle::audit(&self.runtime, &self.coverage)?;

@@ -2,15 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
-use biscuit_auth::{Algorithm, KeyPair, PrivateKey, macros::biscuit};
+use anyhow::{ensure, Context, Result};
+use biscuit_auth::{macros::biscuit, Algorithm, KeyPair, PrivateKey};
 use ckb_sdk::rpc::ckb_indexer::{ScriptType, SearchKey, SearchMode};
-use ckb_types::core::TransactionBuilder;
 use ckb_types::core::tx_pool::TxStatus;
+use ckb_types::core::TransactionBuilder;
 use ckb_types::packed::{Bytes, CellOutput, OutPoint};
 use ckb_types::prelude::*;
-use fiber_store::StorageBackend;
 use fiber_store::migration::{LATEST_DB_VERSION, MIGRATION_VERSION_KEY};
+use fiber_store::StorageBackend;
 use fnn::cch::{
     CchActor, CchArgs, CchConfig, CchError, CchMessage, CchOrderEvent, CchOrderStateMachine,
     CchOrderStore, CchTrackingEvent, InvoiceSource, LndInvoiceStream, LndInvoicesRpcClient,
@@ -22,14 +22,14 @@ use fnn::ckb::{
 };
 use fnn::fiber::channel::ChannelActorStateStore;
 use fnn::fiber::gossip::GossipMessageStore;
-use fnn::fiber::network::{PeerDisconnectReason, PublicNetworkCommand, get_chain_hash};
+use fnn::fiber::network::{get_chain_hash, PeerDisconnectReason, PublicNetworkCommand};
 use fnn::fiber::payment::SendPaymentCommand;
 use fnn::fiber::types::{BroadcastMessageWithTimestamp, Cursor};
 use fnn::fiber::{
     ChannelState, FiberActorCommand, Hash256, NetworkActorMessage, PaymentStatus, Privkey, Pubkey,
 };
 use fnn::fiber_types::schema::{
-    CHANNEL_PAYMENT_HASHES_PREFIX, PAYMENT_HASH_CHANNEL_ID_PREFIX, payment_hash_channel_id_key,
+    payment_hash_channel_id_key, CHANNEL_PAYMENT_HASHES_PREFIX, PAYMENT_HASH_CHANNEL_ID_PREFIX,
 };
 use fnn::fiber_types::{
     AnnouncedNodeName, CchInvoice, CchOrder, CchOrderStatus, CchReceiveBtcOrderCreation,
@@ -42,16 +42,16 @@ use fnn::rpc::middleware::RpcAuthorization;
 use fnn::rpc::pubsub::register_pub_sub_rpc;
 use fnn::rpc::subscription::SubscriptionRpcServerImpl;
 use fnn::simulation::{
-    self, Bolt11Invoice, ByteRateLimitConfig, CancellationToken, ChannelUpdateLimiter,
+    self, build_simulated_bolt11_invoice, futures_mpsc, lnd_invoicesrpc, lnd_lnrpc, lnd_routerrpc,
+    tonic, Bolt11Invoice, ByteRateLimitConfig, CancellationToken, ChannelUpdateLimiter,
     ChannelUpdateLimiterKey, ChannelUpdateRateLimitConfig, GetBroadcastMessagesResult,
     GossipBanConfig, GossipConfig, GossipMessage, GossipPolicyConfig, GossipPolicyState,
     GossipService, GossipViolation, SimulatedGossipHandle, SimulatedGossipTransport, TaskTracker,
-    TentacleSessionId, build_simulated_bolt11_invoice, futures_mpsc, lnd_invoicesrpc, lnd_lnrpc,
-    lnd_routerrpc, tonic,
+    TentacleSessionId,
 };
 use fnn::store::actor::{StoreActor, StoreActorInitializationParameter, StoreActorMessage};
 use fnn::store::store_impl::{StoreChange, StoreChangePort};
-use fnn::store::{Store, open_store_with_migration};
+use fnn::store::{open_store_with_migration, Store};
 use jsonrpsee::RpcModule;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use secp256k1::SECP256K1;
@@ -59,7 +59,7 @@ use secp256k1::SECP256K1;
 use crate::chain::SimulatedChain;
 use crate::sqlite_vfs::SimulatedDisk;
 
-use super::{Driver, receive};
+use super::{receive, Driver};
 
 struct NoopSupervisor;
 
@@ -330,6 +330,15 @@ impl SimLndBackend {
             .settled_preimages
             .get(payment_hash)
             .copied()
+    }
+
+    fn invoice_state(&self, payment_hash: &Hash256) -> Option<lnd_lnrpc::invoice::InvoiceState> {
+        self.state
+            .lock()
+            .unwrap()
+            .invoices
+            .get(payment_hash)
+            .map(|invoice| invoice.state)
     }
 
     fn was_cancelled(&self, payment_hash: &Hash256) -> bool {
@@ -2006,11 +2015,9 @@ impl Driver {
             failure_reason: None,
         };
         reopened_cch.complete_receive_btc_order_creation(order.clone())?;
-        ensure!(
-            reopened_cch
-                .get_receive_btc_order_creation(&payment_hash)
-                .is_err()
-        );
+        ensure!(reopened_cch
+            .get_receive_btc_order_creation(&payment_hash)
+            .is_err());
 
         // #1546: OutgoingPaymentChanged rejected while Pending.
         ensure!(matches!(
@@ -2044,27 +2051,23 @@ impl Driver {
             )? == Some(CchOrderStatus::OutgoingInFlight)
         );
         // #1573/#1602: Late cancel and stale Created ignored while OutgoingInFlight.
-        ensure!(
-            CchOrderStateMachine::apply(
-                &mut order,
-                CchOrderEvent::IncomingInvoiceChanged {
-                    status: CkbInvoiceStatus::Cancelled,
-                    failure_reason: Some("late cancel".to_owned()),
-                },
-            )?
-            .is_none()
-        );
-        ensure!(
-            CchOrderStateMachine::apply(
-                &mut order,
-                CchOrderEvent::OutgoingPaymentChanged {
-                    status: PaymentStatus::Created,
-                    payment_preimage: None,
-                    failure_reason: None,
-                },
-            )?
-            .is_none()
-        );
+        ensure!(CchOrderStateMachine::apply(
+            &mut order,
+            CchOrderEvent::IncomingInvoiceChanged {
+                status: CkbInvoiceStatus::Cancelled,
+                failure_reason: Some("late cancel".to_owned()),
+            },
+        )?
+        .is_none());
+        ensure!(CchOrderStateMachine::apply(
+            &mut order,
+            CchOrderEvent::OutgoingPaymentChanged {
+                status: PaymentStatus::Created,
+                payment_preimage: None,
+                failure_reason: None,
+            },
+        )?
+        .is_none());
         // #1498: Missing or mismatched preimage rejected.
         ensure!(matches!(
             CchOrderStateMachine::apply(
@@ -3131,11 +3134,300 @@ impl Driver {
         Ok(())
     }
 
+    /// Carry a live ReceiveBTC swap through a re-mined UDT commitment and watchtower settlement.
+    pub(super) fn run_seeded_cch_force_close_reorg_probe(&mut self, seed: u64) -> Result<()> {
+        use fnn::fiber_types::channel::{OutboundTlcStatus, TlcStatus};
+        use fnn::invoice::PreimageStore;
+        use lnd_lnrpc::invoice::InvoiceState;
+        use rand::Rng;
+
+        use crate::oracle::{ConsistencyOracle, Endpoint};
+
+        let mut rng = super::domain_rng(seed, b"cchreorg");
+        let trigger = if super::faults::FaultProfile::from_seed(seed)
+            == super::faults::FaultProfile::ChainReorgStress
+        {
+            rng.random_ratio(2, 3)
+        } else {
+            rng.random_ratio(1, 3)
+        };
+        if !trigger {
+            return Ok(());
+        }
+
+        let a = 0;
+        let b = (1..self.runtime.peers.len())
+            .find(|&peer| self.runtime.link(a, peer))
+            .context("CCH force-close reorg probe needs a connected peer")?;
+        let endpoints = [a, b];
+        self.start_watchtowers(endpoints)?;
+        let udt_script = fnn::ckb::contracts::get_script_by_contract(
+            fnn::ckb::contracts::Contract::SimpleUDT,
+            &[0x3e; 32],
+        );
+        let ch = self.open_udt_channel(a, b, 100_000, 0, udt_script.clone())?;
+        let channel = ch.channel;
+        let amount = 10_000;
+        let preimage = Hash256::from(rng.random::<[u8; 32]>());
+        let payment_hash: Hash256 = HashAlgorithm::Sha256.hash(preimage).into();
+        let payee_key = Privkey::from([(b + 1) as u8; 32]);
+        let invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(amount))
+            .udt_type_script(udt_script.clone())
+            .payment_hash(payment_hash)
+            .hash_algorithm(HashAlgorithm::Sha256)
+            .payment_secret(Hash256::from(rng.random::<[u8; 32]>()))
+            .expiry_time(Duration::from_secs(72 * 3600))
+            .final_expiry_delta(6 * 3600 * 1000)
+            .payee_pub_key(payee_key.pubkey().into())
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
+        let fiber_pay_req = invoice.to_string();
+        let mut reply = self.runtime.request(b, |reply| {
+            FiberActorCommand::AddInvoice(invoice, None, reply)
+        })?;
+        self.until("record CCH Fiber hold invoice", |_| {
+            receive(&mut reply)?.transpose().map_err(Into::into)
+        })?;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()?;
+        let cch_dir = self.runtime.storage_root.join("cch-force-close-reorg");
+        let _disk = SimulatedDisk::new(&cch_dir).map_err(|err| anyhow::anyhow!(err))?;
+        let store =
+            open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|err| anyhow::anyhow!(err))?;
+        let sim_lnd = Arc::new(SimLndBackend::new(Currency::Fibd));
+        let wrapped_btc: ckb_jsonrpc_types::Script = udt_script.clone().into();
+        let token = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let (actor, handle) = rt.block_on(Actor::spawn(
+            None,
+            CchActor::<Store>::with_lnd_clients(sim_lnd.clone(), sim_lnd.clone()),
+            CchArgs {
+                config: CchConfig {
+                    wrapped_btc_type_script: Some(serde_json::to_string(&wrapped_btc)?),
+                    order_expiry_delta_seconds: 36 * 3600,
+                    btc_final_tlc_expiry_delta_blocks: 360,
+                    min_outgoing_invoice_expiry_delta_seconds: 6 * 3600,
+                    ..Default::default()
+                },
+                tracker: tracker.clone(),
+                token: token.clone(),
+                network_actor: Some(self.runtime.actor(a)?),
+                node_keypair: None,
+                store: store.clone(),
+                currency: Currency::Fibd,
+            },
+        ))?;
+        self.runtime.store_change_port(a)?.subscribe(actor.clone());
+        // Let the empty-store startup recovery process its continuation before accepting orders.
+        for _ in 0..5 {
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        actor.send_message(CchMessage::ReceiveBTC(
+            ReceiveBTC { fiber_pay_req },
+            tx.into(),
+        ))?;
+        let created = self.until(
+            "create live CCH ReceiveBTC order for force-close reorg",
+            |_| {
+                tick_rt(&rt, Duration::from_millis(10));
+                receive(&mut rx)?
+                    .transpose()
+                    .map_err(|err| anyhow::anyhow!(err))
+            },
+        )?;
+        ensure!(
+            created.payment_hash == payment_hash
+                && created.status == CchOrderStatus::Pending
+                && matches!(created.incoming_invoice, CchInvoice::Lightning(_))
+                && sim_lnd.invoice_state(&payment_hash) == Some(InvoiceState::Open),
+            "unexpected initial CCH order for {payment_hash}"
+        );
+
+        sim_lnd.accept_invoice(payment_hash);
+        self.until(
+            "accepted CCH order has a committed hold TLC on both endpoints",
+            |s| {
+                tick_rt(&rt, Duration::from_millis(10));
+                let order = store.get_cch_order(&payment_hash)?;
+                ensure!(
+                    order.status != CchOrderStatus::Failed,
+                    "CCH order {payment_hash} failed before force close: {:?}",
+                    order.failure_reason
+                );
+                let offered = s.runtime.channel(a, &channel).is_some_and(|state| {
+                    !state.tlc_state.waiting_ack
+                        && state.tlc_state.all_tlcs().any(|tlc| {
+                            tlc.payment_hash == payment_hash
+                                && tlc.status == TlcStatus::Outbound(OutboundTlcStatus::Committed)
+                        })
+                });
+                let received = s.runtime.channel(b, &channel).is_some_and(|state| {
+                    !state.tlc_state.waiting_ack
+                        && state
+                            .tlc_state
+                            .get_committed_received_tlcs()
+                            .any(|tlc| tlc.payment_hash == payment_hash)
+                });
+                Ok((offered
+                    && received
+                    && order.status == CchOrderStatus::OutgoingInFlight
+                    && s.runtime.payment_status(a, payment_hash) == Some(PaymentStatus::Inflight)
+                    && s.runtime.store(b)?.get_invoice_status(&payment_hash)
+                        == Some(CkbInvoiceStatus::Received)
+                    && sim_lnd.invoice_state(&payment_hash) == Some(InvoiceState::Accepted))
+                .then_some(()))
+            },
+        )?;
+        self.drain_external_watchtowers()?;
+
+        // Snapshot live UDT balances after funding, before either watchtower can pay out.
+        let shared = self.is_shared_external_watchtower();
+        let sender_payout = ch.before[0]
+            .checked_sub(amount)
+            .context("CCH amount exceeds channel balance")?;
+        let receiver_payout = ch.before[1] + amount;
+        let payouts = if shared {
+            vec![(Privkey::from([0x57; 32]), sender_payout + receiver_payout)]
+        } else {
+            vec![
+                (Privkey::from([(a + 1) as u8; 32]), sender_payout),
+                (payee_key, receiver_payout),
+            ]
+        };
+        let payouts: Vec<_> = payouts
+            .into_iter()
+            .map(|(key, expected)| {
+                let lock = SimulatedChain::wallet_lock_script(key);
+                let before = self.runtime.chain.lock_udt_balance(&lock, &udt_script);
+                (lock, before, expected)
+            })
+            .collect();
+
+        self.runtime.note(format_args!("CCH force-close reorg seed={seed} payment={payment_hash} channel={channel} LND=Accepted Fiber=Inflight"));
+        let commitment = self.confirm_force_close(channel, a, b)?;
+        let Some(TxStatus::Committed(first_block, ..)) = self.runtime.chain.tx_status(commitment)
+        else {
+            anyhow::bail!("CCH commitment {commitment} is not confirmed before reorg");
+        };
+        ensure!(
+            self.runtime.chain.reorg_committed_tx(commitment),
+            "failed to reorg CCH commitment {commitment}"
+        );
+        for _ in 0..3 {
+            self.step()?;
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+        self.advance_clock_by(10_000);
+        ensure!(
+            self.runtime.chain.propose_staged_tx(commitment),
+            "failed to propose reorged CCH commitment {commitment}"
+        );
+        self.runtime
+            .chain
+            .commit_staged_tx(commitment)
+            .map_err(|err| anyhow::anyhow!("re-mine CCH commitment {commitment}: {err}"))?;
+        let Some(TxStatus::Committed(remined_block, ..)) = self.runtime.chain.tx_status(commitment)
+        else {
+            anyhow::bail!("CCH commitment {commitment} is not confirmed after reorg");
+        };
+        ensure!(
+            remined_block > first_block,
+            "CCH commitment {commitment} re-mined at {remined_block}, first block {first_block}"
+        );
+        ensure!(
+            self.runtime.chain.commitment_spend(commitment).is_none()
+                && self.runtime.payment_status(a, payment_hash) == Some(PaymentStatus::Inflight)
+                && self.runtime.store(a)?.get_preimage(&payment_hash).is_none()
+                && sim_lnd.invoice_state(&payment_hash) == Some(InvoiceState::Accepted),
+            "CCH payment {payment_hash} did not remain in flight through reorg"
+        );
+
+        let mut reply = self.runtime.request(b, |reply| {
+            FiberActorCommand::SettleInvoice(payment_hash, preimage, reply)
+        })?;
+        self.until("reveal CCH Fiber preimage after reorg", |_| {
+            tick_rt(&rt, Duration::from_millis(10));
+            receive(&mut reply)?.transpose().map_err(Into::into)
+        })?;
+        self.drain_external_watchtowers()?;
+        self.advance_clock_past(self.clock_ms());
+        let spend = self.finish_onchain_close(endpoints, channel, commitment)?;
+
+        self.until("on-chain CCH Fiber payment reconciles", |s| {
+            tick_rt(&rt, Duration::from_millis(10));
+            if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                s.scan_onchain(endpoints)?;
+            }
+            let fiber_status = s.runtime.payment_status(a, payment_hash);
+            ensure!(fiber_status != Some(PaymentStatus::Failed), "CCH outgoing Fiber payment {payment_hash} failed after watchtower settlement {spend}");
+            Ok((fiber_status == Some(PaymentStatus::Success)
+                && s.runtime.store(a)?.get_preimage(&payment_hash) == Some(preimage)
+                && s.runtime.store(b)?.get_invoice_status(&payment_hash) == Some(CkbInvoiceStatus::Paid))
+                .then_some(()))
+        })?;
+        let settled = self.until("on-chain Fiber success settles the CCH LND invoice", |_| {
+            tick_rt(&rt, Duration::from_millis(10));
+            let order = store.get_cch_order(&payment_hash)?;
+            ensure!(
+                order.status != CchOrderStatus::Failed,
+                "CCH order {payment_hash} failed after on-chain Fiber success: {:?}",
+                order.failure_reason
+            );
+            Ok((order.status == CchOrderStatus::Success).then_some(order))
+        })?;
+        ensure!(
+            settled.payment_preimage == Some(preimage)
+                && sim_lnd.settled_preimage(&payment_hash) == Some(preimage)
+                && sim_lnd.invoice_state(&payment_hash) == Some(InvoiceState::Settled),
+            "CCH order {payment_hash} did not settle LND using the exact on-chain preimage"
+        );
+        self.wait_payment_actor(a)?;
+
+        let mut deltas = Vec::new();
+        for (lock, before, expected) in payouts {
+            let after = self.runtime.chain.lock_udt_balance(&lock, &udt_script);
+            let delta = after.checked_sub(before);
+            if delta != Some(expected) {
+                self.coverage
+                    .record_never_violation("never:balance_conservation_violation");
+                anyhow::bail!(
+                    "CCH UDT payout mismatch channel={channel} shared={shared} lock={lock}: before={before} after={after} expected_delta={expected}"
+                );
+            }
+            deltas.push(expected);
+        }
+
+        token.cancel();
+        actor.stop(None);
+        tracker.close();
+        rt.block_on(handle)?;
+        rt.block_on(tracker.wait());
+        ensure!(
+            !sim_lnd.has_active_invoice_subscriber(&payment_hash),
+            "CCH LND invoice subscription survived actor shutdown"
+        );
+        ConsistencyOracle::audit(
+            &self.runtime,
+            &[(Endpoint::Public(a), Endpoint::Public(b), payment_hash)],
+            &[(Endpoint::Public(a), Endpoint::Public(b), channel)],
+        )?;
+        self.coverage.hit("chaos_cch_force_close_reorg");
+        self.runtime.note(format_args!(
+            "CCH force-close reorg settled seed={seed} payment={payment_hash} channel={channel} commitment={commitment}@{first_block}->{remined_block} spend={spend} shared={shared} UDT payouts={deltas:?} Fiber=Success LND=Settled CCH=Success"
+        ));
+        Ok(())
+    }
+
     /// Seeded Swarm chaos probe exercising CCH-02 (cross-backend `PaymentChanged` source isolation)
     /// and CCH-03 (eviction of stale unpaid tracker reservations so 100 unpaid orders cannot starve
     /// legitimate swaps for 36h).
     pub(super) fn run_seeded_cch_chaos_probe(&mut self, seed: u64) -> Result<()> {
-        use rand::{Rng, SeedableRng, rngs::StdRng};
+        use rand::{rngs::StdRng, Rng, SeedableRng};
 
         let mut rng = StdRng::seed_from_u64(seed ^ 0x4343_4832_4343_4833);
 
@@ -3636,7 +3928,7 @@ impl Driver {
     /// `MAX_TRACKED_INVOICES` (100), and verifies `Pending` orders may be evicted while
     /// `IncomingAccepted` orders are NEVER evicted and remain subscribed.
     fn run_seeded_cch_restart_accepted_probe(&mut self, seed: u64) -> Result<()> {
-        use rand::{Rng, SeedableRng, rngs::StdRng};
+        use rand::{rngs::StdRng, Rng, SeedableRng};
 
         let mut rng = StdRng::seed_from_u64(seed ^ 0x4343_4835_5245_5354);
         let num_accepted: usize = rng.random_range(1..=4);
@@ -3661,7 +3953,7 @@ impl Driver {
         rng_seed: u64,
         is_swarm_probe: bool,
     ) -> Result<()> {
-        use rand::{Rng, SeedableRng, rngs::StdRng};
+        use rand::{rngs::StdRng, Rng, SeedableRng};
 
         const MAX_TRACKED_INVOICES: usize = 100;
         ensure!(
