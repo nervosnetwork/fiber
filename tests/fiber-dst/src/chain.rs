@@ -1,6 +1,7 @@
 //! Shared in-memory CKB chain wrapper and inspection helpers for Fiber DST.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 
 use ckb_types::{
@@ -27,6 +28,7 @@ use crate::watchtower_chain::{live_cells, SimulatedChainClock, SimulatedWatchtow
 pub struct SimulatedChain {
     state: Arc<StdRwLock<MockChainState>>,
     clock: Arc<SimulatedChainClock>,
+    mempool_delay_steps: Arc<AtomicUsize>,
 }
 
 impl Default for SimulatedChain {
@@ -37,6 +39,7 @@ impl Default for SimulatedChain {
         Self {
             state: Arc::new(StdRwLock::new(state)),
             clock,
+            mempool_delay_steps: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -134,6 +137,66 @@ impl SimulatedChain {
     /// Simulate a 1-block chain reorg rolling a committed transaction back to `Pending`.
     pub fn reorg_committed_tx(&self, hash: Hash256) -> bool {
         self.state.write().unwrap().reorg_committed_tx(hash)
+    }
+
+    /// Evict a non-committed (`Pending`, `Proposed`, or `Rejected`) transaction from the
+    /// simulated mempool so `get_transaction` returns `Unknown` and competing transactions
+    /// spending the same inputs can replace it.
+    pub fn drop_reorged_tx(&self, tx_hash: Hash256) -> bool {
+        let mut state = self.state.write().unwrap();
+        let can_drop = state
+            .txs
+            .get(&tx_hash)
+            .is_some_and(|record| !matches!(record.tx_status, TxStatus::Committed(..)));
+        if !can_drop {
+            return false;
+        }
+        state.txs.remove(&tx_hash);
+        state
+            .tx_notifications
+            .send(fnn::ckb::tests::test_utils::MockTxNotification::Tx(
+                fnn::ckb::CkbTxTracingResult::new(tx_hash, TxStatus::Unknown),
+            ));
+        true
+    }
+
+    /// Reorg a committed transaction (un-consuming its inputs) and evict it from the
+    /// mempool so a competing transaction spending the same funding outpoint can confirm.
+    pub fn reorg_and_evict_tx(&self, tx_hash: Hash256) -> bool {
+        self.reorg_committed_tx(tx_hash) && self.drop_reorged_tx(tx_hash)
+    }
+
+    /// Configure the opt-in deterministic mempool confirmation delay (in steps) used when
+    /// staging competing or delayed transactions before proposal and commitment.
+    pub fn set_mempool_delay_steps(&self, steps: usize) {
+        self.mempool_delay_steps.store(steps, Ordering::Relaxed);
+    }
+
+    /// Return the configured opt-in deterministic mempool confirmation delay (in steps).
+    pub fn mempool_delay_steps(&self) -> usize {
+        self.mempool_delay_steps.load(Ordering::Relaxed)
+    }
+
+    /// Advance a staged mempool transaction by one deterministic step:
+    /// - while `*remaining_steps > 1`, keeps it `Pending` and decrements `*remaining_steps`;
+    /// - when `*remaining_steps == 1`, promotes it to `Proposed` and sets `*remaining_steps = 0`;
+    /// - when `*remaining_steps == 0`, commits it on chain and returns `Ok(true)`.
+    pub fn advance_mempool_step(
+        &self,
+        tx_hash: Hash256,
+        remaining_steps: &mut usize,
+    ) -> Result<bool, ckb_sdk::RpcError> {
+        if *remaining_steps > 1 {
+            *remaining_steps -= 1;
+            return Ok(false);
+        }
+        if *remaining_steps == 1 {
+            *remaining_steps = 0;
+            let _ = self.propose_staged_tx(tx_hash);
+            return Ok(false);
+        }
+        self.commit_staged_tx(tx_hash)?;
+        Ok(true)
     }
 
     /// Arm a `-1111` tx-pool duplicate/conflict RPC rejection for the next submission of `hash`.
@@ -721,6 +784,92 @@ mod tests {
                         chain.lock_capacity(&payout_lock),
                         1_000 * 100_000_000 - 1_000
                     );
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn simulated_chain_reorg_and_evict_allows_competing_spend_with_mempool_delay() {
+        use ckb_types::core::tx_pool::TxStatus;
+
+        let _ = fnn::ckb::contracts::try_set_contracts_context(
+            fnn::ckb::tests::test_utils::MOCK_CONTEXT
+                .read()
+                .expect("read mock contracts context")
+                .contracts_context
+                .clone(),
+        );
+        fnn::simulation::run(
+            1,
+            || Some(1_700_000_000_000),
+            || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let chain = SimulatedChain::default();
+                    let owner_key = Privkey::from([0x51u8; 32]);
+                    let payout_a = SimulatedChain::wallet_lock_script(Privkey::from([0x52u8; 32]));
+                    let payout_b = SimulatedChain::wallet_lock_script(Privkey::from([0x53u8; 32]));
+                    let owner_lock = SimulatedChain::wallet_lock_script(owner_key.clone());
+
+                    let genesis = TransactionBuilder::default()
+                        .output(
+                            CellOutput::new_builder()
+                                .capacity(1_000 * 100_000_000u64)
+                                .lock(owner_lock)
+                                .build(),
+                        )
+                        .output_data(Bytes::default())
+                        .build();
+                    let genesis_hash = chain.submit_raw_transaction(genesis).unwrap();
+                    let outpoint = OutPoint::new(genesis_hash.into(), 0);
+
+                    let tx_a = chain
+                        .spend_outpoint_conflict(outpoint.clone(), owner_key.clone(), payout_a)
+                        .await
+                        .expect("tx_a commits");
+                    assert_eq!(chain.confirmed_spend(&outpoint), Some(tx_a));
+                    assert!(chain.live_cell(&outpoint).is_none());
+
+                    // Reorg and evict tx_a: funding cell becomes live again and tx_a is gone.
+                    assert!(chain.reorg_and_evict_tx(tx_a));
+                    assert!(chain.tx_status(tx_a).is_none());
+                    assert!(chain.confirmed_spend(&outpoint).is_none());
+                    assert!(chain.live_cell(&outpoint).is_some());
+
+                    // Competing tx_b can now spend the same outpoint, exercising mempool delay.
+                    let tx_b_hash = chain
+                        .spend_outpoint_conflict(outpoint.clone(), owner_key, payout_b.clone())
+                        .await
+                        .expect("competing tx_b commits");
+                    assert_ne!(tx_a, tx_b_hash);
+                    let tx_b = chain.confirmed_transaction(tx_b_hash).unwrap();
+                    assert!(chain.reorg_and_evict_tx(tx_b_hash));
+
+                    chain.set_mempool_delay_steps(2);
+                    assert_eq!(chain.mempool_delay_steps(), 2);
+                    chain.stage_pending_tx(tx_b);
+                    let mut remaining = chain.mempool_delay_steps();
+                    assert!(!chain
+                        .advance_mempool_step(tx_b_hash, &mut remaining)
+                        .unwrap());
+                    assert_eq!(chain.tx_status(tx_b_hash), Some(TxStatus::Pending));
+                    assert!(!chain
+                        .advance_mempool_step(tx_b_hash, &mut remaining)
+                        .unwrap());
+                    assert_eq!(chain.tx_status(tx_b_hash), Some(TxStatus::Proposed));
+                    assert!(chain
+                        .advance_mempool_step(tx_b_hash, &mut remaining)
+                        .unwrap());
+                    assert!(matches!(
+                        chain.tx_status(tx_b_hash),
+                        Some(TxStatus::Committed(..))
+                    ));
+                    assert_eq!(chain.confirmed_spend(&outpoint), Some(tx_b_hash));
+                    assert_eq!(chain.lock_capacity(&payout_b), 1_000 * 100_000_000 - 1_000);
                 });
             },
         );

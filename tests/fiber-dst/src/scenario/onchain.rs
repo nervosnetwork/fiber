@@ -13,7 +13,7 @@ use crate::chain_fault::{ChainEndpoint, ChainFault};
 use fnn::watchtower::{WatchtowerMessage, WatchtowerStore};
 
 use super::faults::Fault;
-use super::{receive, Driver};
+use super::{domain_rng, receive, Driver};
 use crate::host::{FrameDelay, FrameLoss, NAMES};
 use crate::tower::{Tower, TowerMode, TowerRpcFault};
 
@@ -2296,8 +2296,12 @@ impl Driver {
         restart_external_tower: bool,
     ) -> Result<()> {
         use ckb_types::core::tx_pool::TxStatus;
+        use rand::Rng;
 
         let [payer, payee] = endpoints;
+        let probe_seed = u64::from_le_bytes(preimage.as_ref()[..8].try_into().expect("8 bytes"));
+        let mut conflict_rng = domain_rng(probe_seed, b"confrg01");
+        let conflicting_reorg = conflict_rng.random_bool(0.5);
         self.start_watchtowers(endpoints)?;
         self.drain_external_watchtowers()?;
         let wallet_capacity = |node: usize, driver: &Driver| {
@@ -2393,6 +2397,205 @@ impl Driver {
             Ok(found)
         })?;
         self.drain_external_watchtowers()?;
+
+        if conflicting_reorg {
+            let peer_commitment_tx = self.runtime.snapshot_commitment_tx(payee, &channel)?;
+            let peer_commitment: Hash256 = peer_commitment_tx.hash().into();
+
+            // 1. Node A (payer) force-closes and confirms its local commitment `tx_a`.
+            let reply = self.runtime.request(payer, |reply| {
+                FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                    channel_id: channel,
+                    command: ChannelCommand::Shutdown(
+                        ShutdownCommand {
+                            close_script: None,
+                            fee_rate: None,
+                            force: true,
+                        },
+                        reply,
+                    ),
+                })
+            })?;
+            self.reply("broadcast conflicting-reorg initial force close", reply)?;
+            let local_commitment_h256 = self.until(
+                "conflicting-reorg initial force close confirmed on payer",
+                |s| {
+                    Ok(s.runtime.channel(payer, &channel).and_then(|state| {
+                        if matches!(state.state, ChannelState::Closed(flags)
+                            if flags.contains(CloseFlags::UNCOOPERATIVE_LOCAL))
+                        {
+                            state.shutdown_transaction_hash.clone()
+                        } else {
+                            None
+                        }
+                    }))
+                },
+            )?;
+            let commitment_a = Hash256::from(local_commitment_h256);
+            ensure!(self.runtime.chain.confirmed_spend(&funding) == Some(commitment_a));
+            ensure!(
+                peer_commitment != commitment_a,
+                "peer competing commitment {peer_commitment} must differ from payer commitment {commitment_a}"
+            );
+
+            // 2. 1-block shallow reorg evicting `tx_a` from chain + mempool (un-consuming `funding`).
+            ensure!(
+                self.runtime.chain.reorg_and_evict_tx(commitment_a),
+                "conflicting reorg failed to evict initial commitment {commitment_a}"
+            );
+            ensure!(
+                self.runtime.chain.confirmed_spend(&funding).is_none()
+                    && self.runtime.chain.live_cell(&funding).is_some(),
+                "funding cell must be live again after evicting {commitment_a}"
+            );
+
+            // 3. Stage peer B's competing commitment `tx_b` in mempool (`Pending`), hold for a few
+            //    deterministic ticks while exercising `scan_onchain`, then propose and confirm `tx_b`.
+            let delay_steps = conflict_rng.random_range(2..=4usize);
+            self.runtime.chain.set_mempool_delay_steps(delay_steps);
+            self.runtime.chain.stage_pending_tx(peer_commitment_tx);
+            let mut remaining = self.runtime.chain.mempool_delay_steps();
+            while !self
+                .runtime
+                .chain
+                .advance_mempool_step(peer_commitment, &mut remaining)
+                .map_err(|err| {
+                    anyhow::anyhow!("advance mempool step for {peer_commitment}: {err}")
+                })?
+            {
+                self.scan_onchain([payer, payee])?;
+                self.runtime.step()?;
+                self.advance_clock_by(1_000);
+            }
+            self.runtime.chain.set_mempool_delay_steps(0);
+            ensure!(
+                self.runtime.chain.confirmed_spend(&funding) == Some(peer_commitment),
+                "competing peer commitment {peer_commitment} must spend funding after reorg"
+            );
+            self.runtime.note(format_args!(
+                "random conflicting-force-close-reorg evicted={commitment_a} winner={peer_commitment} delay_steps={delay_steps}"
+            ));
+
+            // 4. Reveal preimage at payee and drive watchtower + Fiber reconciliation on `[payer, payee]`.
+            self.reveal_preimage(payee, payment, preimage)?;
+            self.drain_external_watchtowers()?;
+            self.advance_clock_by(10_000);
+
+            let spend = self
+                .finish_onchain_close([payer, payee], channel, peer_commitment)
+                .with_context(|| {
+                    let payer_st = self.runtime.channel(payer, &channel);
+                    let payee_st = self.runtime.channel(payee, &channel);
+                    format!(
+                        "conflicting reorg finish_onchain_close failed: evicted={commitment_a} winner={peer_commitment} winner_spend={:?} winner_settled={} payer_state={:?} payer_shutdown_tx={:?} payee_state={:?} payee_shutdown_tx={:?}",
+                        self.runtime.chain.commitment_spend(peer_commitment),
+                        self.runtime.chain.commitment_settled(peer_commitment),
+                        payer_st.as_ref().map(|s| s.state),
+                        payer_st.as_ref().and_then(|s| s.shutdown_transaction_hash.clone()),
+                        payee_st.as_ref().map(|s| s.state),
+                        payee_st.as_ref().and_then(|s| s.shutdown_transaction_hash.clone()),
+                    )
+                })?;
+            ensure!(
+                self.runtime.chain.commitment_settled(peer_commitment),
+                "winning commitment {peer_commitment} is not fully settled after conflicting reorg"
+            );
+
+            self.until(
+                "Fiber reconciles active-tlc payment after conflicting commitment reorg",
+                |s| {
+                    if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                        s.scan_onchain([payer, payee])?;
+                    }
+                    let settled = s.runtime.payment_status(payer, payment)
+                        == Some(PaymentStatus::Success)
+                        && s.runtime.nodes.borrow()[payee]
+                            .node
+                            .as_ref()
+                            .and_then(|node| node.store.get_invoice_status(&payment))
+                            == Some(CkbInvoiceStatus::Paid);
+                    Ok(settled.then_some(()))
+                },
+            )?;
+            let receipt = self.runtime.nodes.borrow()[payee]
+                .node
+                .as_ref()
+                .context("payee offline")?
+                .store
+                .get_onchain_tlc_settlement(&NodeId::local(), &channel, tlc_id, &payment)
+                .context("missing on-chain TLC settlement receipt after conflicting reorg")?;
+            ensure!(
+                receipt.preimage == Some(preimage),
+                "conflicting reorg recorded wrong preimage: expected {preimage}, got {:?}",
+                receipt.preimage
+            );
+
+            // Verify payout consistency.
+            let (payer_payout, payee_payout) = if self.is_shared_external_watchtower() {
+                let shared_payout = shared_wallet_capacity(self)
+                    .checked_sub(initial_shared)
+                    .context(
+                        "conflicting reorg settlement did not credit shared watchtower wallet",
+                    )?;
+                let expected_total = expected[0] + expected[1];
+                ensure!(
+                    shared_payout <= expected_total && expected_total - shared_payout < 200_000_000,
+                    "unexpected shared watchtower conflicting reorg payout {shared_payout} for expected {expected_total}"
+                );
+                (shared_payout, 0)
+            } else {
+                let payout = [0, 1]
+                    .map(|side| wallet_capacity(endpoints[side], self).checked_sub(initial[side]));
+                let [Some(payer_payout), Some(payee_payout)] = payout else {
+                    anyhow::bail!(
+                        "conflicting reorg settlement did not credit both wallets: {payout:?}"
+                    );
+                };
+                for (actual, exp) in [payer_payout, payee_payout].into_iter().zip(expected) {
+                    ensure!(
+                        actual <= exp && exp - actual < 100_000_000,
+                        "unexpected conflicting reorg payout {actual} for expected {exp}"
+                    );
+                }
+                (payer_payout, payee_payout)
+            };
+
+            // Verify exact canonical spend uniqueness across all canonical settlements of `tx_b`.
+            let mut spent_inputs = std::collections::BTreeSet::new();
+            let settlements = self.runtime.chain.commitment_settlements(peer_commitment);
+            ensure!(
+                settlements.contains(&spend),
+                "missing canonical conflicting-reorg settlement"
+            );
+            for tx_hash in settlements {
+                let tx = self
+                    .runtime
+                    .chain
+                    .confirmed_transaction(tx_hash)
+                    .context("missing canonical conflicting-reorg settlement transaction")?;
+                for input in tx.input_pts_iter() {
+                    ensure!(
+                        spent_inputs.insert(input.clone()),
+                        "canonical conflicting-reorg settlements reused {input}"
+                    );
+                    ensure!(
+                        self.runtime.chain.confirmed_spend(&input) == Some(tx_hash),
+                        "canonical spend of {input} disagrees with settlement {tx_hash}"
+                    );
+                }
+            }
+
+            // Verify watch-set consistency.
+            self.drain_external_watchtowers()?;
+            crate::oracle::WatchtowerWatchSetOracle::audit(&self.runtime)?;
+
+            self.coverage.hit("chaos_conflicting_force_close_reorg");
+            self.runtime.note(format_args!(
+                "random conflicting-force-close-reorg passed: {}->{} ch={channel} evicted={commitment_a} winner={peer_commitment} spend={spend} payouts=[{payer_payout}, {payee_payout}]",
+                NAMES[payer], NAMES[payee]
+            ));
+            return Ok(());
+        }
 
         let commitment = self.confirm_force_close(channel, payer, payee)?;
         ensure!(self.runtime.chain.confirmed_spend(&funding) == Some(commitment));
