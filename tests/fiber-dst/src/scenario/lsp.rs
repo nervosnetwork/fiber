@@ -2116,6 +2116,10 @@ impl Driver {
 
         let public_peers: Vec<usize> = (0..public_nodes).filter(|&n| n != lsp_node).collect();
         let mut rng = StdRng::seed_from_u64(seed ^ 0x6c73_702d_6473);
+        // Sample explicit hops independently of payment and fault selection. Hosted invoices
+        // also carry an LSP hint that the payment actor can use when no hop is supplied.
+        let mut trampoline_rng = domain_rng(seed, b"lsptramp");
+        let mut public_invoice_rng = domain_rng(seed, b"lspoutph");
         let mut adv_rng = StdRng::seed_from_u64(seed ^ 0x6164_766c_7370_6473);
         let mut client_adv_rng = StdRng::seed_from_u64(seed ^ 0x6d61_6c73_646b_6164);
         let mut client_attack_order = [0u8, 1, 2];
@@ -2170,6 +2174,7 @@ impl Driver {
         let mut replacement_public_edge = None;
 
         for seq in 0..payments {
+            let use_trampoline = trampoline_rng.random_ratio(3, 10);
             if let Some((start, end, slow_wallet)) = slow_window {
                 if seq == start {
                     let poll_ms = adv_rng.random_range(15..=60);
@@ -2247,6 +2252,7 @@ impl Driver {
                             payment_hash,
                             preimage,
                             &inv.invoice_address,
+                            use_trampoline,
                             chaos,
                             &mut rng,
                         )?;
@@ -2901,7 +2907,7 @@ impl Driver {
                         NAMES[payer], WALLET_HOSTS[wallet]
                     ));
                 }
-                // 2: Hosted SDK wallet -> Any reachable public peer (via LSP trampoline + multi-hop!)
+                // 2: Hosted SDK wallet -> Any reachable public peer, including multi-hop routes.
                 2 => {
                     let wallet = rng.random_range(0..2);
                     self.ensure_wallet_online(wallet)?;
@@ -2912,10 +2918,16 @@ impl Driver {
                         if !self.runtime.node_available(payee) {
                             continue;
                         }
+                        // A rejected candidate leaves an unpaid invoice. Give each candidate its
+                        // own preimage so another candidate or the tenant fallback can settle safely.
+                        let candidate_preimage =
+                            Hash256::from(public_invoice_rng.random::<[u8; 32]>());
+                        let candidate_hash: Hash256 =
+                            HashAlgorithm::CkbHash.hash(candidate_preimage).into();
                         let payee_key = fnn::fiber::Privkey::from([(payee + 1) as u8; 32]);
                         let invoice = InvoiceBuilder::new(Currency::Fibd)
                             .amount(Some(amount))
-                            .payment_hash(payment_hash)
+                            .payment_hash(candidate_hash)
                             .payee_pub_key(self.runtime.peers[payee].into())
                             .allow_trampoline_routing(true)
                             .build_with_sign(|msg| {
@@ -2923,7 +2935,7 @@ impl Driver {
                             })?;
                         let invoice_str = invoice.to_string();
                         let mut reply = self.runtime.request(payee, |reply| {
-                            FiberActorCommand::AddInvoice(invoice, Some(preimage), reply)
+                            FiberActorCommand::AddInvoice(invoice, Some(candidate_preimage), reply)
                         })?;
                         self.until("public payee invoice recorded", |_| {
                             receive(&mut reply)?.transpose().map_err(Into::into)
@@ -2956,12 +2968,12 @@ impl Driver {
                             channel_id: tenant_channels[wallet],
                             invoice: invoice_str,
                             amount,
-                            payment_hash,
-                            use_trampoline: true,
+                            payment_hash: candidate_hash,
+                            use_trampoline,
                             reply,
                         }) {
                             Ok(_) => {
-                                sent_to = Some(payee);
+                                sent_to = Some((payee, candidate_hash));
                                 break;
                             }
                             Err(_) => {
@@ -2974,7 +2986,7 @@ impl Driver {
                             }
                         }
                     }
-                    if let Some(payee) = sent_to {
+                    if let Some((payee, payment_hash)) = sent_to {
                         let outcome =
                             self.until("random outbound tenant payment finalized", |s| {
                                 let payee_paid =
@@ -2995,6 +3007,9 @@ impl Driver {
                             })?;
                         if outcome == PaymentStatus::Success {
                             succeeded += 1;
+                            if use_trampoline {
+                                self.coverage.hit("lsp_random_trampoline_payment");
+                            }
                             self.runtime.note(format_args!(
                                 "lsp-random #{seq} {}->{} succeeded {payment_hash} amount={amount}",
                                 WALLET_HOSTS[wallet], NAMES[payee]
@@ -3027,6 +3042,7 @@ impl Driver {
                             payment_hash,
                             preimage,
                             &inv.invoice_address,
+                            use_trampoline,
                             chaos,
                             &mut rng,
                         )?;
@@ -3069,6 +3085,7 @@ impl Driver {
                         payment_hash,
                         preimage,
                         &inv.invoice_address,
+                        use_trampoline,
                         chaos,
                         &mut rng,
                     )?;
@@ -3101,7 +3118,13 @@ impl Driver {
                 wave_sdk_faults,
                 _wave_dups,
                 _wave_drops,
-            ) = self.run_random_lsp_concurrent_wave(seed, state, &public_peers, &mut rng)?;
+            ) = self.run_random_lsp_concurrent_wave(
+                seed,
+                state,
+                &public_peers,
+                &mut rng,
+                trampoline_rng.random_ratio(3, 10),
+            )?;
             concurrent_payments = wave_count;
             succeeded += wave_count.saturating_sub(wave_cancelled);
             cancelled_invoices += wave_cancelled;
@@ -3517,6 +3540,7 @@ impl Driver {
         state: &RandomLspState,
         public_peers: &[usize],
         rng: &mut StdRng,
+        use_trampoline: bool,
     ) -> Result<(usize, usize, usize, usize, usize, usize)> {
         let lsp_node = state.lsp_node;
         let tenant_ids = &state.tenant_ids;
@@ -3610,7 +3634,7 @@ impl Driver {
                 invoice: t2t_inv.invoice_address,
                 amount: t2t_amount,
                 payment_hash: t2t_hash,
-                use_trampoline: false,
+                use_trampoline,
                 reply,
             })?;
         inflight.push((None, 1, t2t_hash, t2t_preimage, false));
@@ -3884,6 +3908,12 @@ impl Driver {
                 ));
             }
             return Err(error);
+        }
+        if use_trampoline
+            && self.wallet_payment_status_from_store(&tenant_ids[0], t2t_hash)
+                == Some(PaymentStatus::Success)
+        {
+            self.coverage.hit("lsp_random_trampoline_payment");
         }
 
         let count = inflight.len();
@@ -5459,6 +5489,7 @@ impl Driver {
         payment_hash: Hash256,
         preimage: Hash256,
         invoice_address: &str,
+        use_trampoline: bool,
         chaos: bool,
         rng: &mut StdRng,
     ) -> Result<()> {
@@ -5476,7 +5507,7 @@ impl Driver {
                 invoice: invoice_address.to_owned(),
                 amount,
                 payment_hash,
-                use_trampoline: false,
+                use_trampoline,
                 reply,
             })?;
         self.until("tenant-to-tenant hold invoice received", |s| {
@@ -5501,6 +5532,9 @@ impl Driver {
                 == Some(PaymentStatus::Success);
             Ok((paid && payer_ok).then_some(()))
         })?;
+        if use_trampoline {
+            self.coverage.hit("lsp_random_trampoline_payment");
+        }
         self.runtime.note(format_args!(
             "lsp-random #{seq} {}->{} succeeded {payment_hash} amount={amount}",
             WALLET_HOSTS[from_wallet], WALLET_HOSTS[to_wallet]
