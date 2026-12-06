@@ -4600,7 +4600,11 @@ where
             }
             ChannelEvent::ClosingTransactionConfirmed(tx_hash, force, close_by_us) => {
                 if !force
-                    && matches!(state.state, ChannelState::Closed(_))
+                    && matches!(
+                        state.state,
+                        ChannelState::Closed(flags)
+                            if !flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+                    )
                     && self.store.has_watch_channel(&state.get_id())
                 {
                     self.network
@@ -10936,6 +10940,9 @@ impl ChannelActorState {
             | ChannelState::ShuttingDown(..)
             | ChannelState::AwaitingChannelReady(_)
                 if force => {}
+            ChannelState::Closed(flags)
+                if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+                    && self.shutdown_transaction_hash.as_ref() != Some(&tx_hash) => {}
             _ => {
                 return Err(ProcessingChannelError::InvalidState(format!(
                     "Expecting commitment transaction confirmed event in unexpected state {:?} force {force} close_by_us {close_by_us}",

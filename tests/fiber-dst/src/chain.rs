@@ -689,20 +689,15 @@ impl fnn::ckb::client::CkbChainClient for SimulatedChain {
         _order: ckb_sdk::rpc::ckb_indexer::Order,
         _limit: u32,
         _after: Option<ckb_jsonrpc_types::JsonBytes>,
-    ) -> Result<
-        ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Cell>,
-        anyhow::Error,
-    > {
+    ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Cell>, anyhow::Error>
+    {
         Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
             objects: self.state.read().unwrap().indexer_cells.clone(),
             last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
         })
     }
 
-    async fn get_block_timestamp(
-        &self,
-        block_hash: Hash256,
-    ) -> Result<Option<u64>, anyhow::Error> {
+    async fn get_block_timestamp(&self, block_hash: Hash256) -> Result<Option<u64>, anyhow::Error> {
         Ok(Some(
             fnn::ckb::tests::test_utils::get_block_timestamp(block_hash.into()).await,
         ))
