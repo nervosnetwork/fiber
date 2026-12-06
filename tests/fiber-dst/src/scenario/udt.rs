@@ -97,12 +97,19 @@ impl Driver {
             )
         })?;
 
+        let shared_tower = self.is_shared_external_watchtower();
+        let lock_shared =
+            crate::chain::SimulatedChain::wallet_lock_script(Privkey::from([0x57; 32]));
         let lock_sender = crate::chain::SimulatedChain::wallet_lock_script(Privkey::from(
             [(sender + 1) as u8; 32],
         ));
         let lock_receiver = crate::chain::SimulatedChain::wallet_lock_script(Privkey::from(
             [(receiver + 1) as u8; 32],
         ));
+        let udt_before_shared = self
+            .runtime
+            .chain
+            .lock_udt_balance(&lock_shared, &udt_script);
         let udt_before_sender = self
             .runtime
             .chain
@@ -134,24 +141,45 @@ impl Driver {
         })?;
         self.wait_payment_actor(sender)?;
 
-        let udt_after_sender = self
-            .runtime
-            .chain
-            .lock_udt_balance(&lock_sender, &udt_script);
-        let udt_after_receiver = self
-            .runtime
-            .chain
-            .lock_udt_balance(&lock_receiver, &udt_script);
-        let delta_udt_sender = udt_after_sender.saturating_sub(udt_before_sender);
-        let delta_udt_receiver = udt_after_receiver.saturating_sub(udt_before_receiver);
-        if delta_udt_sender != expected_udt_sender || delta_udt_receiver != expected_udt_receiver {
-            self.coverage
-                .record_never_violation("never:balance_conservation_violation");
-            anyhow::bail!(
-                "UDT on-chain force-close conservation violation on {}: actual=[{delta_udt_sender}, {delta_udt_receiver}] expected=[{expected_udt_sender}, {expected_udt_receiver}]",
-                ch.channel
-            );
-        }
+        let payouts_log = if shared_tower {
+            let udt_after_shared = self
+                .runtime
+                .chain
+                .lock_udt_balance(&lock_shared, &udt_script);
+            let delta_udt_shared = udt_after_shared.saturating_sub(udt_before_shared);
+            let expected_total = expected_udt_sender + expected_udt_receiver;
+            if delta_udt_shared != expected_total {
+                self.coverage
+                    .record_never_violation("never:balance_conservation_violation");
+                anyhow::bail!(
+                    "UDT on-chain force-close shared watchtower conservation violation on {}: actual={delta_udt_shared} expected={expected_total}",
+                    ch.channel
+                );
+            }
+            format!("[shared={delta_udt_shared}]")
+        } else {
+            let udt_after_sender = self
+                .runtime
+                .chain
+                .lock_udt_balance(&lock_sender, &udt_script);
+            let udt_after_receiver = self
+                .runtime
+                .chain
+                .lock_udt_balance(&lock_receiver, &udt_script);
+            let delta_udt_sender = udt_after_sender.saturating_sub(udt_before_sender);
+            let delta_udt_receiver = udt_after_receiver.saturating_sub(udt_before_receiver);
+            if delta_udt_sender != expected_udt_sender
+                || delta_udt_receiver != expected_udt_receiver
+            {
+                self.coverage
+                    .record_never_violation("never:balance_conservation_violation");
+                anyhow::bail!(
+                    "UDT on-chain force-close conservation violation on {}: actual=[{delta_udt_sender}, {delta_udt_receiver}] expected=[{expected_udt_sender}, {expected_udt_receiver}]",
+                    ch.channel
+                );
+            }
+            format!("[{delta_udt_sender}, {delta_udt_receiver}]")
+        };
         for node in [sender, receiver] {
             let store = self.runtime.store(node)?;
             simulation::verify_payment_hash_index(&store).map_err(|err| {
@@ -160,7 +188,7 @@ impl Driver {
         }
         self.coverage.hit("udt_force_close_watchtower_settled");
         self.runtime.note(format_args!(
-            "UDT force-close watchtower settled {}-{} channel={} commitment={commitment} spend={spend} payouts=[{delta_udt_sender}, {delta_udt_receiver}]",
+            "UDT force-close watchtower settled {}-{} channel={} commitment={commitment} spend={spend} payouts={payouts_log}",
             NAMES[sender], NAMES[receiver], ch.channel
         ));
         Ok(())
