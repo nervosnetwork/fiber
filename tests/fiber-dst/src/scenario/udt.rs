@@ -194,11 +194,285 @@ impl Driver {
         Ok(())
     }
 
+    /// Open a 2-hop `SimpleUDT` channel chain `sender - relay - receiver`, hold a 2-hop
+    /// UDT TLC in flight across both hops, force-close the downstream channel `relay - receiver`,
+    /// trigger a 1-block shallow reorg on the commitment tx and re-confirm it on a higher block,
+    /// reveal the preimage on `receiver`, settle the downstream UDT commitment via watchtower
+    /// (executing real RISC-V `SimpleUDT` verification in ckb-vm), and verify upstream preimage
+    /// relay, exact upstream UDT balance shift, exact downstream on-chain UDT conservation, and
+    /// payment-hash index integrity across all three nodes.
+    fn udt_multihop_force_close_reorg_on(
+        &mut self,
+        seed: u64,
+        sender: usize,
+        relay: usize,
+        receiver: usize,
+    ) -> Result<()> {
+        let udt_script = fnn::ckb::contracts::get_script_by_contract(
+            fnn::ckb::contracts::Contract::SimpleUDT,
+            &[0x2au8; 32],
+        );
+        let ch_up =
+            self.open_udt_channel(sender, relay, UDT_FUNDING_AMOUNT, 0, udt_script.clone())?;
+        let ch_down = self.open_udt_channel(
+            relay,
+            receiver,
+            UDT_FUNDING_AMOUNT,
+            UDT_RELAY_FEE_PPM,
+            udt_script.clone(),
+        )?;
+        self.step()?;
+
+        let udt_pay_amount: u128 = 12_500;
+        let expected_fee = (udt_pay_amount * UDT_RELAY_FEE_PPM).div_ceil(1_000_000);
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x7564_745f_6d68_6663);
+        let preimage = Hash256::from(rng.random::<[u8; 32]>());
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let inv = self.add_udt_invoice(
+            receiver,
+            udt_pay_amount,
+            preimage,
+            false,
+            udt_script.clone(),
+        )?;
+
+        let sent = self.pay(
+            sender,
+            SendPaymentCommand {
+                invoice: Some(inv),
+                max_fee_rate: Some(20_000),
+                ..Default::default()
+            },
+        )?;
+        ensure!(sent == payment_hash);
+        self.until(
+            "2-hop UDT held TLC reaches Received with active TLCs on both hops",
+            |s| {
+                let received = s.runtime.store(receiver)?.get_invoice_status(&payment_hash)
+                    == Some(CkbInvoiceStatus::Received);
+                if !received {
+                    return Ok(None);
+                }
+                let up_ready = [sender, relay].into_iter().all(|node| {
+                    s.runtime.channel(node, &ch_up.channel).is_some_and(|st| {
+                        !st.tlc_state.waiting_ack
+                            && st
+                                .tlc_state
+                                .all_tlcs()
+                                .any(|tlc| tlc.payment_hash == payment_hash)
+                    })
+                });
+                let down_ready = [relay, receiver].into_iter().all(|node| {
+                    s.runtime.channel(node, &ch_down.channel).is_some_and(|st| {
+                        !st.tlc_state.waiting_ack
+                            && st
+                                .tlc_state
+                                .all_tlcs()
+                                .any(|tlc| tlc.payment_hash == payment_hash)
+                    })
+                });
+                Ok((up_ready && down_ready).then_some(()))
+            },
+        )?;
+        self.drain_external_watchtowers()?;
+
+        let shared_tower = self.is_shared_external_watchtower();
+        let lock_shared =
+            crate::chain::SimulatedChain::wallet_lock_script(Privkey::from([0x57; 32]));
+        let lock_relay = crate::chain::SimulatedChain::wallet_lock_script(Privkey::from(
+            [(relay + 1) as u8; 32],
+        ));
+        let lock_receiver = crate::chain::SimulatedChain::wallet_lock_script(Privkey::from(
+            [(receiver + 1) as u8; 32],
+        ));
+        let udt_before_shared = self
+            .runtime
+            .chain
+            .lock_udt_balance(&lock_shared, &udt_script);
+        let udt_before_relay = self
+            .runtime
+            .chain
+            .lock_udt_balance(&lock_relay, &udt_script);
+        let udt_before_receiver = self
+            .runtime
+            .chain
+            .lock_udt_balance(&lock_receiver, &udt_script);
+        let expected_udt_relay = ch_down.before[0] - udt_pay_amount;
+        let expected_udt_receiver = ch_down.before[1] + udt_pay_amount;
+
+        // Force-close downstream channel `relay - receiver` while the 2-hop UDT TLC is in flight.
+        let commitment = self.confirm_force_close(ch_down.channel, relay, receiver)?;
+        let first_block = match self.runtime.chain.tx_status(commitment) {
+            Some(ckb_types::core::tx_pool::TxStatus::Committed(block_num, ..)) => block_num,
+            other => anyhow::bail!(
+                "expected UDT multihop commitment {commitment} to be Committed, got {other:?}"
+            ),
+        };
+
+        // 1-block shallow reorg: roll commitment back to Pending, let nodes observe, then re-mine
+        // on a strictly higher canonical block.
+        let reorged = self.runtime.chain.reorg_committed_tx(commitment);
+        ensure!(
+            reorged,
+            "failed to 1-block reorg UDT multihop commitment tx {commitment}"
+        );
+        for _ in 0..3 {
+            self.step()?;
+        }
+        self.advance_clock_by(10_000);
+        let _ = self.runtime.chain.propose_staged_tx(commitment);
+        self.runtime
+            .chain
+            .commit_staged_tx(commitment)
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "re-confirm UDT multihop commitment {commitment} after reorg: {err}"
+                )
+            })?;
+        let remined_block = match self.runtime.chain.tx_status(commitment) {
+            Some(ckb_types::core::tx_pool::TxStatus::Committed(block_num, ..)) => block_num,
+            other => anyhow::bail!(
+                "expected re-mined UDT multihop commitment {commitment} to be Committed, got {other:?}"
+            ),
+        };
+        ensure!(
+            remined_block > first_block,
+            "UDT multihop commitment {commitment} was not re-mined on a higher block: first={first_block} remined={remined_block}"
+        );
+
+        // Reveal preimage on receiver, advance past commitment delay, and settle downstream via watchtower.
+        let mut settle_reply = self.runtime.request(receiver, |reply| {
+            FiberActorCommand::SettleInvoice(payment_hash, preimage, reply)
+        })?;
+        self.until("reveal 2-hop UDT preimage on receiver", |_| {
+            receive(&mut settle_reply)?.transpose().map_err(Into::into)
+        })?;
+        self.drain_external_watchtowers()?;
+        self.advance_clock_past(self.clock_ms());
+        let spend = self.finish_onchain_close([relay, receiver], ch_down.channel, commitment)?;
+
+        // Verify upstream preimage relay and end-to-end payment reconciliation.
+        self.until(
+            "2-hop UDT payment reconciles upstream after downstream force-close reorg",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([relay, receiver])?;
+                }
+                let ok_sender =
+                    s.runtime.payment_status(sender, payment_hash) == Some(PaymentStatus::Success);
+                let ok_receiver = s.runtime.store(receiver)?.get_invoice_status(&payment_hash)
+                    == Some(CkbInvoiceStatus::Paid);
+                Ok((ok_sender && ok_receiver).then_some(()))
+            },
+        )?;
+        self.wait_udt_channels_drained(&[&ch_up])?;
+        self.wait_payment_actor(sender)?;
+
+        // Verify upstream channel `sender - relay` stayed healthy with exact UDT balance shift.
+        let expected_up_debit = udt_pay_amount + expected_fee;
+        let expected_up_sender = ch_up.before[0] - expected_up_debit;
+        let expected_up_relay = ch_up.before[1] + expected_up_debit;
+        let s_up_sender = self
+            .runtime
+            .channel(sender, &ch_up.channel)
+            .context("missing upstream UDT sender state after downstream force-close")?;
+        let s_up_relay = self
+            .runtime
+            .channel(relay, &ch_up.channel)
+            .context("missing upstream UDT relay state after downstream force-close")?;
+        ensure!(
+            s_up_sender.get_local_balance() == expected_up_sender
+                && s_up_sender.get_remote_balance() == expected_up_relay
+                && s_up_relay.get_local_balance() == expected_up_relay
+                && s_up_relay.get_remote_balance() == expected_up_sender,
+            "upstream UDT balance mismatch on {}: sender=[{}, {}] relay=[{}, {}] expected=[{expected_up_sender}, {expected_up_relay}]",
+            ch_up.channel,
+            s_up_sender.get_local_balance(),
+            s_up_sender.get_remote_balance(),
+            s_up_relay.get_remote_balance(),
+            s_up_relay.get_local_balance(),
+        );
+
+        // Verify exact on-chain SimpleUDT conservation on the force-closed downstream channel.
+        let payouts_log = if shared_tower {
+            let udt_after_shared = self
+                .runtime
+                .chain
+                .lock_udt_balance(&lock_shared, &udt_script);
+            let expected_total = expected_udt_relay + expected_udt_receiver;
+            let Some(delta_udt_shared) = udt_after_shared.checked_sub(udt_before_shared) else {
+                self.coverage
+                    .record_never_violation("never:balance_conservation_violation");
+                anyhow::bail!(
+                    "2-hop UDT force-close reorg shared watchtower balance decreased on {}: before={udt_before_shared} after={udt_after_shared}",
+                    ch_down.channel
+                );
+            };
+            if delta_udt_shared != expected_total {
+                self.coverage
+                    .record_never_violation("never:balance_conservation_violation");
+                anyhow::bail!(
+                    "2-hop UDT force-close reorg shared watchtower conservation violation on {}: actual={delta_udt_shared} expected={expected_total}",
+                    ch_down.channel
+                );
+            }
+            format!("[shared={delta_udt_shared}]")
+        } else {
+            let udt_after_relay = self
+                .runtime
+                .chain
+                .lock_udt_balance(&lock_relay, &udt_script);
+            let udt_after_receiver = self
+                .runtime
+                .chain
+                .lock_udt_balance(&lock_receiver, &udt_script);
+            let (Some(delta_udt_relay), Some(delta_udt_receiver)) = (
+                udt_after_relay.checked_sub(udt_before_relay),
+                udt_after_receiver.checked_sub(udt_before_receiver),
+            ) else {
+                self.coverage
+                    .record_never_violation("never:balance_conservation_violation");
+                anyhow::bail!(
+                    "2-hop UDT force-close reorg balance decreased on {}: relay=({udt_before_relay}->{udt_after_relay}) receiver=({udt_before_receiver}->{udt_after_receiver})",
+                    ch_down.channel
+                );
+            };
+            if delta_udt_relay != expected_udt_relay || delta_udt_receiver != expected_udt_receiver
+            {
+                self.coverage
+                    .record_never_violation("never:balance_conservation_violation");
+                anyhow::bail!(
+                    "2-hop UDT force-close reorg conservation violation on {}: actual=[{delta_udt_relay}, {delta_udt_receiver}] expected=[{expected_udt_relay}, {expected_udt_receiver}]",
+                    ch_down.channel
+                );
+            }
+            format!("[{delta_udt_relay}, {delta_udt_receiver}]")
+        };
+
+        for node in [sender, relay, receiver] {
+            let store = self.runtime.store(node)?;
+            simulation::verify_payment_hash_index(&store).map_err(|err| {
+                anyhow::anyhow!(
+                    "{} 2-hop UDT force-close reorg payment-hash index: {err}",
+                    NAMES[node]
+                )
+            })?;
+        }
+        self.coverage.hit("udt_multihop_force_close_reorg_settled");
+        self.runtime.note(format_args!(
+            "UDT multihop force-close reorg settled {}-{}-{} up={} down={} commitment={commitment}@{first_block}->{remined_block} spend={spend} payouts={payouts_log}",
+            NAMES[sender], NAMES[relay], NAMES[receiver], ch_up.channel, ch_down.channel
+        ));
+        Ok(())
+    }
+
     /// Open a 2-hop public UDT channel chain `a - relay - dst` using `Script::default()` (the
     /// mock UDT type script registered in `MockContext`), execute bidirectional multi-hop UDT
     /// payments with a relay crash at `ForwardFulfill` and a hold-invoice cancellation, and
     /// verify exact UDT balance conservation and payment-hash index integrity. On ~33% of seeds
-    /// (domain-separated), also executes a real `SimpleUDT` force-close + watchtower settlement.
+    /// (domain-separated), also executes a 1-hop `SimpleUDT` force-close + watchtower settlement,
+    /// and on ~33% of seeds executes a 2-hop `SimpleUDT` force-close + 1-block shallow reorg +
+    /// watchtower settlement + upstream preimage relay.
     pub(super) fn run_udt_multihop_workload(
         &mut self,
         seed: u64,
@@ -489,8 +763,14 @@ impl Driver {
         }
         if seeded_force_close && inject_faults {
             let mut fc_rng = StdRng::seed_from_u64(seed ^ 0x7564_745f_6663_7365);
-            if fc_rng.random_ratio(1, 3) {
-                self.udt_force_close_watchtower_settlement_on(seed ^ 0x5345_4544, a, relay)?;
+            match fc_rng.random_range(0..3u8) {
+                0 => {
+                    self.udt_force_close_watchtower_settlement_on(seed ^ 0x5345_4544, a, relay)?;
+                }
+                1 => {
+                    self.udt_multihop_force_close_reorg_on(seed ^ 0x5345_4545, a, relay, dst)?;
+                }
+                _ => {}
             }
         }
         self.runtime.note(format_args!(
