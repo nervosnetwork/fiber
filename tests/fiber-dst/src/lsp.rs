@@ -624,6 +624,11 @@ pub(crate) enum WalletCommand {
         funding_amount: u128,
         reply: oneshot::Sender<Result<Hash256>>,
     },
+    OpenUdtChannel {
+        funding_amount: u128,
+        udt_script: Script,
+        reply: oneshot::Sender<Result<Hash256>>,
+    },
     CreateHoldInvoice {
         amount: u128,
         payment_hash: Hash256,
@@ -1117,7 +1122,14 @@ impl WalletHost {
                             ).await;
                             let _ = reply.send(res);
                         }
-                        WalletCommand::OpenChannel { funding_amount, reply } => {
+                        open @ (WalletCommand::OpenChannel { .. } | WalletCommand::OpenUdtChannel { .. }) => {
+                            let (funding_amount, asset, reply) = match open {
+                                WalletCommand::OpenChannel { funding_amount, reply } => (funding_amount, None, reply),
+                                WalletCommand::OpenUdtChannel { funding_amount, udt_script, reply } => {
+                                    (funding_amount, Some(udt_script), reply)
+                                }
+                                _ => unreachable!("matched wallet channel opening"),
+                            };
                             let res = self.open_channel(
                                 &mut session,
                                 &store,
@@ -1128,6 +1140,7 @@ impl WalletHost {
                                 &rpc,
                                 &wallet_lock,
                                 funding_amount,
+                                asset,
                             ).await;
                             let _ = reply.send(res);
                         }
@@ -1772,6 +1785,7 @@ impl WalletHost {
         rpc: &LspRpcClient,
         wallet_lock: &Script,
         funding_amount: u128,
+        funding_udt_type_script: Option<Script>,
     ) -> Result<Hash256> {
         let material = if let Some(key_id) = session.pending_channel_key_id() {
             session
@@ -1798,6 +1812,28 @@ impl WalletHost {
         };
         let (funding_lock, commitment_lock, commitment_cell_deps) =
             self.chain.opening_network_scripts();
+        let commitment_cell_deps = if let Some(udt_script) = &funding_udt_type_script {
+            use ckb_types::core::TransactionBuilder;
+            use ckb_types::packed::CellOutput;
+            use fnn::ckb::contracts::{get_cell_deps_count, Contract};
+
+            // Bootstrap the wallet with a simulator fixture cell. The mock chain builds
+            // channel funding drafts without inputs, as it does for the CKB openings.
+            let fixture = TransactionBuilder::default()
+                .output(
+                    CellOutput::new_builder()
+                        .capacity(500 * 100_000_000u64)
+                        .lock(wallet_lock.clone())
+                        .type_(Some(udt_script.clone()).pack())
+                        .build(),
+                )
+                .output_data(funding_amount.to_le_bytes().pack())
+                .build();
+            self.chain.submit_raw_transaction(fixture)?;
+            get_cell_deps_count(vec![Contract::FundingLock], &funding_udt_type_script)
+        } else {
+            commitment_cell_deps
+        };
         let network = OpeningNetwork {
             funding_lock,
             commitment_lock,
@@ -1810,7 +1846,7 @@ impl WalletHost {
             funding_amount,
             funding_lock_script: wallet_lock.clone().into(),
             funding_lock_script_cell_deps: None,
-            funding_udt_type_script: None,
+            funding_udt_type_script: funding_udt_type_script.map(Into::into),
             shutdown_script: wallet_lock.clone().into(),
             public: Some(false),
             commitment_delay_epoch: Some(
@@ -3054,7 +3090,7 @@ impl WalletHost {
             .channel_signer(channel_id)
             .await
             .map_err(|err| anyhow!("open channel signer for watchtower: {err}"))?;
-        let mut source = None;
+        let mut source_record = None;
         let records = signer
             .recovery_records()
             .await
@@ -3065,11 +3101,11 @@ impl WalletHost {
                 .await
                 .is_ok()
             {
-                source = Some(record.reference.clone());
+                source_record = Some(record);
                 break;
             }
         }
-        let source = source.ok_or_else(|| {
+        let source_record = source_record.ok_or_else(|| {
             let known: Vec<_> = records
                 .iter()
                 .map(|r| {
@@ -3085,7 +3121,25 @@ impl WalletHost {
                 known.join(", ")
             )
         })?;
-        let cell_deps = self.chain.settlement_cell_deps().await;
+        let source = source_record.reference.clone();
+        let udt_type_script = source_record
+            .transaction
+            .raw()
+            .outputs()
+            .get(0)
+            .and_then(|output| output.type_().to_opt());
+        let cell_deps = if udt_type_script.is_some() {
+            fnn::ckb::contracts::get_cell_deps(
+                vec![fnn::ckb::contracts::Contract::CommitmentLock],
+                &udt_type_script,
+            )
+            .await
+            .map_err(|err| anyhow!("simulated UDT settlement cell deps: {err}"))?
+            .into_iter()
+            .collect()
+        } else {
+            self.chain.settlement_cell_deps().await
+        };
         let auth = OnchainSpendAuthorization {
             source,
             destination: wallet_lock.clone(),

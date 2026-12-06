@@ -5,6 +5,7 @@ use fiber_json_types::{
     ChannelSigningTransition, CkbInvoiceStatus as JsonInvoiceStatus, GetInvoiceResult,
     GetPaymentCommandResult, InvoiceResult, PaymentStatus as JsonPaymentStatus,
 };
+use fnn::ckb::contracts::{get_script_by_contract, Contract};
 use fnn::fiber::channel::ChannelActorStateStore;
 use fnn::fiber::gossip::{GossipMessageStore, GossipMessageUpdates};
 use fnn::fiber::graph::NetworkGraphStateStore;
@@ -3147,6 +3148,7 @@ impl Driver {
             succeeded += 1;
 
             self.run_random_external_signer_force_close_probe(seed, state)?;
+            self.run_random_hosted_udt_force_close_probe(seed, state)?;
         }
         let dups_after: u64 = (0..2).map(|w| self.wallet_rpc(w).duplicates_sent()).sum();
         let drops_after: u64 = (0..2).map(|w| self.wallet_rpc(w).responses_dropped()).sum();
@@ -5473,6 +5475,257 @@ impl Driver {
             "lsp-random external-signer force-close settled wallet={} channel={probe_channel} commitment={commitment} crash_mid_signing={crash_mid_signing} shared_wt={}",
             WALLET_HOSTS[wallet],
             self.is_shared_external_watchtower(),
+        ));
+        Ok(())
+    }
+
+    /// Force-close a dedicated hosted SimpleUDT channel during external signing.
+    fn run_random_hosted_udt_force_close_probe(
+        &mut self,
+        seed: u64,
+        state: &RandomLspState,
+    ) -> Result<()> {
+        use fnn::fiber::channel::{ChannelCommand, ChannelCommandWithId, ShutdownCommand};
+        use fnn::fiber::config::MILLI_SECONDS_PER_EPOCH;
+
+        let lsp_node = state.lsp_node;
+        let mut rng = domain_rng(seed, b"lspudtfc");
+        let Some(towers) = &self.runtime.watchtowers else {
+            return Ok(());
+        };
+        if towers[lsp_node].mode != crate::tower::TowerMode::BuiltIn || !rng.random_ratio(1, 3) {
+            return Ok(());
+        }
+
+        const WALLET: usize = 0;
+        const FUNDING: u128 = 100_000;
+        const WARMUP: u128 = 25_000;
+        const HELD: u128 = 12_500;
+
+        let tenant_id = &state.tenant_ids[WALLET];
+        self.ensure_wallet_online(WALLET)?;
+        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_id.clone(), reply))?;
+        self.wait_tenant_idle(tenant_id)?;
+        self.wait_tenant_channel_online(tenant_id, state.tenant_channels[WALLET])?;
+        let udt_script = get_script_by_contract(Contract::SimpleUDT, &[0x3d; 32]);
+
+        // The LSP host auto-accepts hosted tenant channel offers with `FUNDING_AMOUNT`.
+        let channel = self.wallet_call(WALLET, |reply| WalletCommand::OpenUdtChannel {
+            funding_amount: FUNDING,
+            udt_script: udt_script.clone(),
+            reply,
+        })?;
+        self.wait_tenant_channel_online(tenant_id, channel)?;
+
+        let tenant = self
+            .tenant_channel_state(tenant_id, channel)?
+            .context("missing hosted SimpleUDT channel")?;
+        let lsp = self
+            .runtime
+            .channel(lsp_node, &channel)
+            .context("missing LSP SimpleUDT channel")?;
+        let lsp_funding = lsp.get_local_balance();
+        ensure!(
+            tenant.funding_udt_type_script.as_ref() == Some(&udt_script)
+                && lsp.funding_udt_type_script.as_ref() == Some(&udt_script)
+                && tenant.get_local_balance() == FUNDING
+                && lsp_funding == FUNDING_AMOUNT,
+            "unexpected hosted SimpleUDT funding on {channel}: tenant={} lsp={lsp_funding}",
+            tenant.get_local_balance()
+        );
+        let funding = lsp
+            .get_funding_transaction_outpoint()
+            .context("missing SimpleUDT funding outpoint")?;
+        let (funding_cell, funding_data) = self
+            .runtime
+            .chain
+            .live_cell(&funding)
+            .context("hosted SimpleUDT funding output is not live")?;
+        ensure!(
+            funding_cell.type_().to_opt().as_ref() == Some(&udt_script)
+                && funding_data == (FUNDING + lsp_funding).to_le_bytes(),
+            "incorrect on-chain funding for hosted SimpleUDT channel {channel}"
+        );
+        let lsp_key = fnn::fiber::Privkey::from([(lsp_node + 1) as u8; 32]);
+        let tenant_lock = tenant.get_local_shutdown_script();
+        let lsp_lock = crate::chain::SimulatedChain::wallet_lock_script(lsp_key.clone());
+        let balances = |s: &Self| {
+            [&tenant_lock, &lsp_lock]
+                .map(|lock| s.runtime.chain.lock_udt_balance(lock, &udt_script))
+        };
+        let [tenant_before, lsp_before] = balances(self);
+        ensure!(
+            tenant_before == FUNDING,
+            "SDK-0 SimpleUDT fixture funding is missing"
+        );
+
+        let mut invoice = |s: &mut Self, amount, settle: bool| -> Result<_> {
+            let preimage = Hash256::from(rng.random::<[u8; 32]>());
+            let payment_hash = HashAlgorithm::CkbHash.hash(preimage).into();
+            let invoice = InvoiceBuilder::new(Currency::Fibd)
+                .amount(Some(amount))
+                .payment_hash(payment_hash)
+                .udt_type_script(udt_script.clone())
+                .payee_pub_key(s.runtime.peers[lsp_node].into())
+                .build_with_sign(|msg| {
+                    secp256k1::SECP256K1.sign_ecdsa_recoverable(msg, &lsp_key.0)
+                })?;
+            let invoice_str = invoice.to_string();
+            let mut reply = s.runtime.request(lsp_node, |reply| {
+                FiberActorCommand::AddInvoice(invoice, settle.then_some(preimage), reply)
+            })?;
+            s.until("LSP records hosted SimpleUDT invoice", |_| {
+                receive(&mut reply)?.transpose().map_err(Into::into)
+            })?;
+            Ok((payment_hash, invoice_str))
+        };
+        let send_payment = |s: &mut Self, (payment_hash, invoice), amount| -> Result<()> {
+            s.wallet_call(WALLET, |reply| WalletCommand::SendPayment {
+                channel_id: channel,
+                invoice,
+                amount,
+                payment_hash,
+                use_trampoline: false,
+                reply,
+            })?;
+            Ok(())
+        };
+
+        let (warmup_hash, warmup_invoice) = invoice(self, WARMUP, true)?;
+        send_payment(self, (warmup_hash, warmup_invoice), WARMUP)?;
+        self.until("hosted SimpleUDT warm-up payment succeeds", |s| {
+            let paid = s.runtime.store(lsp_node)?.get_invoice_status(&warmup_hash)
+                == Some(CkbInvoiceStatus::Paid);
+            let succeeded = s.wallet_payment_status_from_store(tenant_id, warmup_hash)
+                == Some(PaymentStatus::Success);
+            Ok((paid && succeeded).then_some(()))
+        })?;
+        self.wait_tenant_idle(tenant_id)?;
+        ensure!(
+            self.runtime.channel(lsp_node, &channel).is_some_and(|st| {
+                st.get_local_balance() == lsp_funding + WARMUP
+                    && st.get_remote_balance() == FUNDING - WARMUP
+            }),
+            "warm-up payment did not settle on hosted SimpleUDT channel {channel}"
+        );
+
+        let (held_hash, held_invoice) = invoice(self, HELD, false)?;
+        self.runtime.wallets.borrow()[WALLET]
+            .signing_paused
+            .set(true);
+        send_payment(self, (held_hash, held_invoice), HELD)?;
+        let expiry = self.until("held SimpleUDT TLC awaits SDK-0 signature", |s| {
+            let status = s.wallet_payment_status_from_store(tenant_id, held_hash);
+            ensure!(
+                !matches!(status, Some(PaymentStatus::Failed | PaymentStatus::Success)),
+                "held SimpleUDT payment {held_hash} terminated before signer disruption: {status:?}"
+            );
+            Ok(s.tenant_channel_state(tenant_id, channel)?
+                .filter(|st| st.signing_context.is_awaiting_signature())
+                .and_then(|st| {
+                    st.tlc_state
+                        .offered_tlcs
+                        .tlcs
+                        .iter()
+                        .find(|tlc| tlc.payment_hash == held_hash)
+                        .map(|tlc| tlc.expiry)
+                }))
+        })?;
+        self.runtime.crash_wallet(WALLET);
+        self.step()?;
+
+        let shutdown = self.runtime.request(lsp_node, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: channel,
+                command: ChannelCommand::Shutdown(
+                    ShutdownCommand {
+                        close_script: None,
+                        fee_rate: None,
+                        force: true,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        self.reply("LSP force-closes hosted SimpleUDT channel", shutdown)?;
+        let commitment = self.until("hosted SimpleUDT commitment confirmed", |s| {
+            Ok(s.runtime
+                .channel(lsp_node, &channel)
+                .filter(|st| {
+                    matches!(st.state, ChannelState::Closed(flags)
+                    if flags.contains(CloseFlags::UNCOOPERATIVE_LOCAL))
+                })
+                .and_then(|st| st.shutdown_transaction_hash.clone())
+                .map(Hash256::from))
+        })?;
+        ensure!(
+            self.runtime.chain.confirmed_spend(&funding) == Some(commitment),
+            "hosted SimpleUDT commitment {commitment} did not spend funding output {funding}"
+        );
+        self.runtime.wallets.borrow()[WALLET]
+            .signing_paused
+            .set(false);
+        self.ensure_wallet_online(WALLET)?;
+        self.start_lsp_watchtower()?;
+        let maturity = self.clock_ms().saturating_add(MILLI_SECONDS_PER_EPOCH);
+        self.advance_clock_past(expiry.max(maturity).saturating_add(10_000));
+
+        let tenant_ctx = self
+            .lsp_call(|reply| LspServiceMessage::GetTenantRpcContext(tenant_id.clone(), reply))?;
+        let finalized = |st: &fnn::fiber::channel::ChannelActorState| {
+            st.is_closed()
+                && !st.is_waiting_onchain_settlement()
+                && !st.signing_context.is_awaiting_signature()
+        };
+        self.until("watchtower settles hosted SimpleUDT commitment on both sides", |s| {
+            if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                s.scan_onchain([lsp_node])?;
+                tenant_ctx.check_channels_shutdown();
+            }
+            let settled = s.runtime.chain.commitment_settled(commitment)
+                && s.runtime.channel(lsp_node, &channel).as_deref().is_some_and(finalized)
+                && s.tenant_channel_state(tenant_id, channel)?.as_ref().is_some_and(finalized);
+            Ok(settled.then_some(()))
+        }).with_context(|| format!("hosted SimpleUDT close channel={channel} commitment={commitment} payment={held_hash}"))?;
+        drop(tenant_ctx);
+
+        let status = self.until("held SimpleUDT payment reaches terminal status", |s| {
+            Ok(s.wallet_payment_status_from_store(tenant_id, held_hash)
+                .filter(|status| matches!(status, PaymentStatus::Failed | PaymentStatus::Success)))
+        })?;
+        ensure!(
+            status == PaymentStatus::Failed,
+            "held SimpleUDT payment {held_hash} finished as {status:?}"
+        );
+        self.wait_tenant_idle(tenant_id)?;
+
+        let [tenant_after, lsp_after] = balances(self);
+        let tenant_payout = tenant_after.checked_sub(tenant_before);
+        let lsp_payout = lsp_after.checked_sub(lsp_before);
+        if tenant_payout != Some(FUNDING - WARMUP) || lsp_payout != Some(lsp_funding + WARMUP) {
+            self.coverage
+                .record_never_violation("never:balance_conservation_violation");
+            anyhow::bail!("hosted SimpleUDT payout mismatch on {channel}: SDK-0={tenant_payout:?} LSP={lsp_payout:?}");
+        }
+
+        use crate::oracle::{ConsistencyOracle, Endpoint};
+
+        let payer = Endpoint::Tenant(tenant_id.clone());
+        let payee = Endpoint::Public(lsp_node);
+        ConsistencyOracle::audit(
+            &self.runtime,
+            &[
+                (payer.clone(), payee.clone(), warmup_hash),
+                (payer.clone(), payee.clone(), held_hash),
+            ],
+            &[(payer, payee, channel)],
+        )?;
+
+        self.coverage.hit("lsp_random_hosted_udt_force_close");
+        self.runtime.note(format_args!(
+            "lsp-random hosted SimpleUDT settled channel={channel} commitment={commitment} payment={held_hash} status={status:?} payouts=[{},{}]",
+            FUNDING - WARMUP,
+            lsp_funding + WARMUP,
         ));
         Ok(())
     }
