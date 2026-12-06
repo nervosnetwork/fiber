@@ -26,11 +26,13 @@ random 710009 --payments 8 --phases 2 --chaos --no-lsp # attempt preimage persis
 random 320009 --payments 24 --phases 3 --chaos --no-lsp # MPP sole attempt retry exhaustion must fail session instead of stalling in Created
 random 4248596418355577597 --payments 12 --phases 3 --chaos # parallel MPP delay faults must occupy distinct directed-peer blackhole slots
 random 109291004 --payments 32 --phases 5 --chaos # Received manual hold invoice must expire after on-chain TLC timeout instead of sticking in Received
+random 16592289708169359894 --payments 128 --phases 8 --chaos # a39703b4: PaymentSession(Created) must not be persisted before first indexed attempt under ReadIo in update_graph
 
 # Production close and settlement regressions. Seeds 5 and 6 select the close cuts with Swarm FaultProfile.
 random 6 --payments 4 --phases 1 --chaos --no-lsp # 0174855f: ForceCloseBroadcastBeforePersist must recover a local close confirmed before persistence
 random 5 --payments 4 --phases 1 --chaos --no-lsp # 0174855f: CoopCloseBroadcastBeforePersist must publish ChannelClosed only after the closed state is durable
-random 3 --payments 4 --phases 1 --chaos --no-lsp # b694b470: a conflicting commitment reorg must replace the WAITING_ONCHAIN_SETTLEMENT transaction
+random 3 --payments 4 --phases 1 --chaos --no-lsp # b694b470 & 1ea1694b: conflicting commitment reorg replaces WAITING_ONCHAIN_SETTLEMENT tx + CKB 1-block drop-penalty watchtower resweep
+random 9 --payments 4 --phases 1 --chaos --no-lsp # 1ea1694b: watchtower must release held fee cells on 2-block SimpleUDT swap-breach reorg (shared external watchtower)
 
 # Targeted Wave 1-4 Adversarial, Security, Dual-Write, and Subsystem Regressions
 fixture swarm 510069 # PaymentHistory::cannot_send zero fail_amount must relax exponentially instead of blackholing route for hours
@@ -75,3 +77,4 @@ fixture gossip-stale-spent-announcement 42 # PR #1798 Issue #6: drop stale spent
 fixture lsp-eviction-start-failure 42 # PR #1798 Issue #8: evicting an idle tenant before replacement startup failure must still mark its channels offline
 fixture onchain-watchtower-reorg-resweep 42 # P1: watchtower re-detects unspent commitment after settlement reorg and re-sweeps on new canonical fork
 fixture onchain-timeout-preimage-race 42 # P1: payee watchtower wins on-chain preimage claim race against adversarial payer force-close near TLC expiry
+fixture cch-send-btc-force-close-reorg 42 # 1738d4d3: live CCH SendBTC force-close + 1-block reorg + CchActor restart settlement and LND failure hold cancel
