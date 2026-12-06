@@ -1166,12 +1166,14 @@ impl LndTrackerState {
             let myself_clone = myself.clone();
             self.tracker.spawn(async move {
                 let completed_successfully = tracker.run().await;
-                myself_clone
-                    .cast(LndTrackerMessage::InvoiceTrackerCompleted {
-                        payment_hash,
-                        completed_successfully,
-                    })
-                    .expect("cast LndTrackerMessage");
+                if let Err(err) = myself_clone.cast(LndTrackerMessage::InvoiceTrackerCompleted {
+                    payment_hash,
+                    completed_successfully,
+                }) {
+                    tracing::debug!(
+                        "LndTrackerActor stopped before InvoiceTrackerCompleted for {payment_hash}: {err}"
+                    );
+                }
             });
 
             tracing::debug!(
