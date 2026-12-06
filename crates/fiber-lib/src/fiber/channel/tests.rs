@@ -1948,13 +1948,14 @@ async fn test_local_force_close_confirmed_from_pre_force_close_states() {
 async fn test_closing_transaction_persisted_emitted_only_after_store_persist() {
     use std::sync::{Arc, Mutex};
 
+    type PersistedStateLog = Arc<Mutex<Vec<(Hash256, Option<ChannelState>)>>>;
+
     let (store, _dir) = crate::tests::test_utils::generate_store();
-    let observed_persisted_state: Arc<Mutex<Vec<(Hash256, Option<ChannelState>)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    let observed_persisted_state: PersistedStateLog = Arc::new(Mutex::new(Vec::new()));
 
     struct PersistedObserver {
         store: crate::store::Store,
-        observed: Arc<Mutex<Vec<(Hash256, Option<ChannelState>)>>>,
+        observed: PersistedStateLog,
     }
     #[async_trait::async_trait]
     impl Actor for PersistedObserver {
