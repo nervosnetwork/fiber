@@ -5670,11 +5670,32 @@ where
             }
         };
 
-        let Some(tx) = tx_response.transaction else {
+        let Some(tx) = tx_response
+            .transaction
+            .filter(|_| matches!(tx_response.tx_status, TxStatus::Committed(..)))
+        else {
             debug!(
-                "Commitment tx {:?} not available when checking settlement",
-                tx_hash
+                "Commitment tx {:?} is not committed ({:?}) when checking settlement; re-checking canonical funding spend",
+                tx_hash, tx_response.tx_status
             );
+            // If the previously observed commitment tx was reorged out and replaced on chain by
+            // a competing commitment (or cooperative close), re-query the funding cell spend so
+            // `handle_remote_channel_shutdown` can switch to the canonical closing transaction.
+            match chain_client
+                .get_shutdown_tx(state.get_funding_lock_script())
+                .await
+            {
+                Ok(shutdown_tx) => {
+                    let _ = myself.send_message(FiberActorMessage::Command(
+                        FiberActorCommand::RemoteForceShutdownChannel(channel_id, shutdown_tx),
+                    ));
+                }
+                Err(err) => {
+                    tracing::error!(
+                        "Failed to re-check shutdown tx for channel {channel_id:?}: {err:?}"
+                    );
+                }
+            }
             return;
         };
 
@@ -5822,12 +5843,17 @@ where
             return;
         };
 
+        let waiting_settlement = matches!(
+            state.state,
+            ChannelState::Closed(flags) if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+        );
         if !matches!(
             state.state,
             ChannelState::ChannelReady
                 | ChannelState::ShuttingDown(..)
                 | ChannelState::AwaitingChannelReady(_)
-        ) {
+        ) && !waiting_settlement
+        {
             return;
         }
 
@@ -5836,6 +5862,11 @@ where
             tx_status: TxStatus::Committed(..),
         } = response
         {
+            if waiting_settlement
+                && state.shutdown_transaction_hash.as_ref() == Some(&tx.hash().unpack())
+            {
+                return;
+            }
             if matches_cooperative_close_tx(&state, &tx.hash()) {
                 let channel_id = state.get_id();
                 let pubkey = state.get_remote_pubkey();

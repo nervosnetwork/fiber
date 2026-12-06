@@ -1145,3 +1145,66 @@ async fn test_shutdown_settlement_recovered_settles_excluded_fulfilled_tlcs_imme
         "ShutdownSettlementRecovered must immediately relay excluded fulfilled TLCs without waiting for MaintainChannelTlcs"
     );
 }
+
+#[tokio::test]
+async fn test_conflicting_reorg_replaces_waiting_onchain_settlement_commitment() {
+    let (network, net_task) = Actor::spawn(None, NoopFiberActor, ()).await.unwrap();
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    let evicted_tx = H256::from([0x11; 32]);
+    let competing_tx = H256::from([0x22; 32]);
+    state.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    state.shutdown_transaction_hash = Some(evicted_tx.clone());
+    state.network = Some(network.clone().into());
+
+    // Duplicate confirmation for the same tx must still be rejected as InvalidState.
+    assert!(state
+        .update_close_transaction_confirmed(evicted_tx, true, true)
+        .await
+        .is_err());
+
+    // A competing remote commitment confirmed after a conflicting reorg must replace the
+    // orphaned local commitment hash and flip CloseFlags to UNCOOPERATIVE_REMOTE.
+    state
+        .update_close_transaction_confirmed(competing_tx.clone(), true, false)
+        .await
+        .expect("competing commitment after reorg must replace waiting_onchain_settlement tx");
+    assert_eq!(
+        state.state,
+        ChannelState::Closed(
+            CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT
+        )
+    );
+    assert_eq!(state.shutdown_transaction_hash, Some(competing_tx));
+
+    // A cooperative close replacing a reorged force-close while WAITING_ONCHAIN_SETTLEMENT
+    // must still transition to Closed(COOPERATIVE) rather than short-circuiting on watch_channel.
+    let coop_tx = H256::from([0x33; 32]);
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    store.insert_channel_actor_state_for_test(state.clone());
+    let (myself, channel_task) = Actor::spawn(None, NoticeChannelMailbox, ()).await.unwrap();
+    let actor = ChannelActor::new(
+        state.local_pubkey,
+        state.remote_pubkey,
+        network.clone(),
+        store.clone(),
+        None,
+    );
+    actor
+        .handle_event(
+            &myself,
+            &mut state,
+            ChannelEvent::ClosingTransactionConfirmed(coop_tx.clone(), false, true),
+        )
+        .await
+        .expect("cooperative close replacing reorged force close must succeed");
+    assert_eq!(state.state, ChannelState::Closed(CloseFlags::COOPERATIVE));
+    assert_eq!(state.shutdown_transaction_hash, Some(coop_tx));
+    myself.stop(None);
+    channel_task.await.unwrap();
+
+    network.stop(None);
+    net_task.await.unwrap();
+}
