@@ -37,6 +37,16 @@ pub trait InvoiceStore {
         Ok(true)
     }
 
+    /// Atomically transition a `Received` invoice to `Expired` after all its received TLCs
+    /// timed out on-chain, even when its preimage is present in `PreimageStore`.
+    fn expire_received_invoice_after_timeout(&self, id: &Hash256) -> Result<bool, InvoiceError> {
+        if self.get_invoice_status(id) != Some(CkbInvoiceStatus::Received) {
+            return Ok(false);
+        }
+        self.update_invoice_status(id, CkbInvoiceStatus::Expired)?;
+        Ok(true)
+    }
+
     /// Return payment hashes of all invoices currently in `Received` status.
     fn list_received_invoice_hashes(&self) -> Vec<Hash256> {
         Vec::new()

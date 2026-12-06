@@ -2412,6 +2412,25 @@ impl InvoiceStore for Store {
         Ok(true)
     }
 
+    fn expire_received_invoice_after_timeout(&self, id: &Hash256) -> Result<bool, InvoiceError> {
+        {
+            let _guard = self.invoice_status_write_lock.lock();
+            self.get_invoice(id).ok_or(InvoiceError::InvoiceNotFound)?;
+            if self.get_invoice_status(id) != Some(CkbInvoiceStatus::Received) {
+                return Ok(false);
+            }
+            let mut batch = self.batch();
+            let kv = KeyValue::CkbInvoiceStatus(*id, CkbInvoiceStatus::Expired);
+            batch.put(kv.key(), kv.value());
+            batch.commit();
+        }
+        self.notify(StoreChange::PutCkbInvoiceStatus {
+            payment_hash: *id,
+            invoice_status: CkbInvoiceStatus::Expired,
+        });
+        Ok(true)
+    }
+
     fn list_received_invoice_hashes(&self) -> Vec<Hash256> {
         const PAGE_SIZE: usize = 256;
         let prefix = [CKB_INVOICE_STATUS_PREFIX];

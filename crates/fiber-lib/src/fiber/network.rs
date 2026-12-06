@@ -126,7 +126,8 @@ use crate::fiber::types::{
 };
 use crate::fiber::{
     settle_tlc_set_command::{
-        expire_received_invoice_if_unfulfillable, reconcile_received_invoices_expiry,
+        expire_received_invoice_if_unfulfillable,
+        expire_received_invoice_if_unfulfillable_with_timeout, reconcile_received_invoices_expiry,
         SettleOnChainFulfilledInvoiceCommand, TlcSettlement,
     },
     SettleTlcSetCommand,
@@ -3238,7 +3239,7 @@ where
                 self.settle_onchain_fulfilled_invoice(payment_hash);
             }
             FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash) => {
-                self.reconcile_received_invoice_expiry(&myself, payment_hash);
+                self.reconcile_received_invoice_expiry(&myself, payment_hash, true);
             }
             FiberActorCommand::GetV2PaymentExecution(hash, attempt_id, reply) => {
                 let execution = attempt_id
@@ -5161,19 +5162,28 @@ where
         let mut timed_out_received_hashes = HashSet::new();
         for tlc in collect_onchain_received_timeout_settled_tlcs(actor_state, &self.store) {
             let tlc_id = TLCId::Received(tlc.tlc_id);
+            let timeout_reason = || {
+                RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+                    TlcErr::new(TlcErrorCode::ExpiryTooSoon),
+                    &NO_SHARED_SECRET,
+                ))
+            };
             let payment_hash = if actor_state
                 .tlc_state
                 .get(&tlc_id)
                 .is_some_and(|existing| existing.removed_reason.is_none())
             {
-                let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                    TlcErr::new(TlcErrorCode::ExpiryTooSoon),
-                    &NO_SHARED_SECRET,
-                ));
                 actor_state
                     .tlc_state
-                    .set_received_tlc_removed(tlc.tlc_id, reason)
-            } else if let Some(existing) = actor_state.tlc_state.get(&tlc_id) {
+                    .set_received_tlc_removed(tlc.tlc_id, timeout_reason())
+            } else if let Some(existing) = actor_state.tlc_state.get_mut(&tlc_id) {
+                if matches!(
+                    existing.removed_reason,
+                    Some(RemoveTlcReason::RemoveTlcFulfill(_))
+                ) {
+                    // On-chain timeout is authoritative over an uncommitted off-chain fulfill.
+                    existing.removed_reason = Some(timeout_reason());
+                }
                 existing.payment_hash
             } else {
                 continue;
@@ -5249,7 +5259,7 @@ where
         let mut timed_out_received_hashes: Vec<_> = timed_out_received_hashes.into_iter().collect();
         timed_out_received_hashes.sort_unstable();
         for payment_hash in timed_out_received_hashes {
-            self.reconcile_received_invoice_expiry(&state.network, payment_hash);
+            self.reconcile_received_invoice_expiry(&state.network, payment_hash, true);
         }
 
         // Keep waiting while any TLC outcome is still unknown. Once the settlement was confirmed
@@ -5292,7 +5302,7 @@ where
                 signing_update.publish();
                 self.store.delete_shutdown_settlement_record(&channel_id);
                 for payment_hash in completed_unfulfilled_hashes {
-                    self.reconcile_received_invoice_expiry(&state.network, payment_hash);
+                    self.reconcile_received_invoice_expiry(&state.network, payment_hash, true);
                 }
                 if let Some(ref store_actor) = state.store_actor {
                     if let Err(err) = store_actor.cast(StoreActorMessage::RequestBackup) {
@@ -5353,9 +5363,17 @@ where
         }
     }
 
-    fn reconcile_received_invoice_expiry(&self, myself: &FiberActorRef, payment_hash: Hash256) {
-        if expire_received_invoice_if_unfulfillable(&self.store, payment_hash)
-            && !self.store.get_payment_hold_tlcs(payment_hash).is_empty()
+    fn reconcile_received_invoice_expiry(
+        &self,
+        myself: &FiberActorRef,
+        payment_hash: Hash256,
+        received_tlc_timed_out: bool,
+    ) {
+        if expire_received_invoice_if_unfulfillable_with_timeout(
+            &self.store,
+            payment_hash,
+            received_tlc_timed_out,
+        ) && !self.store.get_payment_hold_tlcs(payment_hash).is_empty()
         {
             let _ = myself.send_message(FiberActorMessage::new_command(
                 FiberActorCommand::SettleHoldTlcSet(payment_hash),
@@ -5421,7 +5439,7 @@ where
                 })
                 .collect();
             if eligible_hold_tlcs.is_empty() {
-                self.reconcile_received_invoice_expiry(myself, payment_hash);
+                self.reconcile_received_invoice_expiry(myself, payment_hash, false);
                 continue;
             }
 

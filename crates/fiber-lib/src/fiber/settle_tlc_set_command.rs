@@ -717,17 +717,31 @@ pub fn expire_received_invoice_if_unfulfillable<S>(store: &S, payment_hash: Hash
 where
     S: InvoiceStore + PreimageStore + ChannelActorStateStore,
 {
-    if store.get_invoice_status(&payment_hash) != Some(CkbInvoiceStatus::Received)
-        || store.get_preimage(&payment_hash).is_some()
-    {
+    expire_received_invoice_if_unfulfillable_with_timeout(store, payment_hash, false)
+}
+
+/// Same as `expire_received_invoice_if_unfulfillable`, additionally permitting a `Received`
+/// invoice whose preimage is already known to advance to `Expired` when the caller has concrete
+/// received-TLC timeout/failure evidence and zero claimable or fulfilled TLCs remain.
+pub fn expire_received_invoice_if_unfulfillable_with_timeout<S>(
+    store: &S,
+    payment_hash: Hash256,
+    received_tlc_timed_out: bool,
+) -> bool
+where
+    S: InvoiceStore + PreimageStore + ChannelActorStateStore,
+{
+    if store.get_invoice_status(&payment_hash) != Some(CkbInvoiceStatus::Received) {
         return false;
     }
+    let has_preimage = store.get_preimage(&payment_hash).is_some();
     let Some(invoice) = store.get_invoice(&payment_hash) else {
         return false;
     };
     let now = crate::now_timestamp_as_millis_u64();
     let mut seen = HashSet::new();
     let mut claimable_tlcs: Vec<(u128, Option<u128>)> = Vec::new();
+    let mut has_onchain_timed_out_received_tlc = received_tlc_timed_out;
 
     for hold in store.get_payment_hold_tlcs(payment_hash) {
         let Some(state) = store.get_channel_actor_state(&hold.channel_id) else {
@@ -758,23 +772,40 @@ where
         let Some(state) = store.get_channel_actor_state(&channel_id) else {
             continue;
         };
-        if !is_closed_awaiting_onchain_settlement(&state) {
+        if !state.is_closed() {
+            // An open channel with any live, non-failed, or already-fulfilled received TLC for
+            // a revealed-preimage invoice must not expire the invoice.
+            if has_preimage
+                && state.core.tlc_state.received_tlcs.tlcs.iter().any(|tlc| {
+                    tlc.payment_hash == payment_hash
+                        && tlc.forwarding_tlc.is_none()
+                        && is_tlc_eligible_for_invoice(&state, tlc, &invoice)
+                        && ((!tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                            && !is_tlc_failed_or_queued_fail(&state, tlc))
+                            || matches!(
+                                tlc.removed_reason,
+                                Some(RemoveTlcReason::RemoveTlcFulfill(_))
+                            ))
+                })
+            {
+                return false;
+            }
             continue;
         }
         for tlc in &state.core.tlc_state.received_tlcs.tlcs {
             if tlc.payment_hash != payment_hash
                 || tlc.forwarding_tlc.is_some()
                 || state.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
-                || is_tlc_failed_or_queued_fail(&state, tlc)
                 || !is_tlc_eligible_for_invoice(&state, tlc, &invoice)
-                || !matches!(
-                    tlc.status,
-                    TlcStatus::Inbound(
-                        InboundTlcStatus::Committed | InboundTlcStatus::LocalRemoved
-                    )
-                )
             {
                 continue;
+            }
+            if crate::fiber::onchain_tlc_reconcile::onchain_confirmed_received_fulfill_preimage(
+                &state, store, tlc,
+            )
+            .is_some()
+            {
+                return false;
             }
             match resolve_onchain_tlc(
                 &channel_id,
@@ -784,16 +815,46 @@ where
                 tlc.hash_algorithm,
             ) {
                 OnChainTlcResolution::Fulfilled(_) => return false,
-                OnChainTlcResolution::Unknown if tlc.expiry > now => {
-                    if seen.insert((channel_id, tlc.tlc_id)) {
-                        claimable_tlcs.push((tlc.amount, tlc.total_amount));
+                OnChainTlcResolution::SettledWithoutPreimage
+                | OnChainTlcResolution::SettledWithInvalidPreimage => {
+                    has_onchain_timed_out_received_tlc = true;
+                }
+                OnChainTlcResolution::Unknown => {
+                    let uncommitted_local_remove =
+                        matches!(
+                            tlc.status,
+                            TlcStatus::Inbound(InboundTlcStatus::RemoveAckConfirmed)
+                        ) && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                            && !tlc
+                                .applied_flags
+                                .contains(AppliedFlags::LOCAL_REMOVE_COMMITTED);
+                    if is_closed_awaiting_onchain_settlement(&state)
+                        && !is_tlc_failed_or_queued_fail(&state, tlc)
+                        && (matches!(
+                            tlc.status,
+                            TlcStatus::Inbound(
+                                InboundTlcStatus::Committed | InboundTlcStatus::LocalRemoved
+                            )
+                        ) || uncommitted_local_remove)
+                    {
+                        if has_preimage {
+                            // Never expire a revealed-preimage invoice while a closed channel
+                            // still has an unresolved received TLC awaiting on-chain settlement.
+                            return false;
+                        }
+                        if tlc.expiry > now && seen.insert((channel_id, tlc.tlc_id)) {
+                            claimable_tlcs.push((tlc.amount, tlc.total_amount));
+                        }
                     }
                 }
-                OnChainTlcResolution::Unknown
-                | OnChainTlcResolution::SettledWithoutPreimage
-                | OnChainTlcResolution::SettledWithInvalidPreimage => {}
             }
         }
+    }
+
+    // Preserve existing semantics for invoices with an already-revealed preimage unless
+    // we have concrete on-chain timeout evidence and no remaining claimable TLCs.
+    if has_preimage && !has_onchain_timed_out_received_tlc {
+        return false;
     }
 
     let still_fulfillable = if invoice.allow_mpp() {
@@ -828,7 +889,12 @@ where
         return false;
     }
 
-    match store.expire_received_invoice_if_unsettled(&payment_hash) {
+    let result = if has_preimage {
+        store.expire_received_invoice_after_timeout(&payment_hash)
+    } else {
+        store.expire_received_invoice_if_unsettled(&payment_hash)
+    };
+    match result {
         Ok(expired) => expired,
         Err(err) => {
             tracing::error!(

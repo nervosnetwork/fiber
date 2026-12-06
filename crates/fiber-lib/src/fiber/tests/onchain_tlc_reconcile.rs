@@ -5945,3 +5945,167 @@ fn collect_onchain_excluded_tlcs_includes_committed_tlc_missing_from_local_commi
             )
     }));
 }
+
+#[test]
+fn inbound_remove_ack_confirmed_waits_for_local_commitment_signed_and_reconciles_onchain() {
+    let channel_id = gen_rand_sha256_hash();
+    let preimage = gen_rand_sha256_hash();
+    let hash_algorithm = HashAlgorithm::Sha256;
+    let payment_hash = Hash256::from(hash_algorithm.hash(preimage));
+
+    let mut state = empty_channel_state(channel_id);
+    let mut tlc = tlc_info(
+        TLCId::Received(6),
+        TlcStatus::Inbound(InboundTlcStatus::LocalRemoved),
+        payment_hash,
+        hash_algorithm,
+    );
+    tlc.removed_reason = Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+        payment_preimage: preimage,
+    }));
+    let mut snapshot_tlc = settlement_tlc_for(&tlc);
+    // Local commitment settlement data stores TLC IDs from the remote perspective.
+    snapshot_tlc.tlc_id = snapshot_tlc.tlc_id.flip();
+    state.tlc_state.received_tlcs.tlcs.push(tlc);
+
+    // Peer replies with RevokeAndAckV2 without sending CommitmentSignedV2 yet:
+    // Received(6) is RemoveAckConfirmed, but still present in our local commitment.
+    state
+        .tlc_state
+        .update_for_revoke_and_ack(CommitmentNumbers::default());
+    let received = state.tlc_state.get(&TLCId::Received(6)).unwrap();
+    assert_eq!(
+        received.status,
+        TlcStatus::Inbound(InboundTlcStatus::RemoveAckConfirmed)
+    );
+    assert!(received.removed_confirmed_at.is_some());
+    assert!(
+        !received
+            .applied_flags
+            .contains(AppliedFlags::LOCAL_REMOVE_COMMITTED),
+        "LOCAL_REMOVE_COMMITTED must stay clear until peer's CommitmentSignedV2"
+    );
+
+    // Local force-close snapshot (`for_remote = false`) still contains Received(6) (stored as Offered(6)).
+    let settlement_data = SettlementData {
+        local_amount: 100_000,
+        remote_amount: 100_000,
+        tlcs: vec![snapshot_tlc],
+    };
+    assert!(
+        can_reconcile_onchain_fulfillment(received),
+        "uncommitted local inbound removal must remain eligible for on-chain reconciliation"
+    );
+    assert!(
+        has_unresolved_onchain_tlcs_for_snapshot(&state, &settlement_data, false),
+        "must block finalization until on-chain settlement reconciles Received(6)"
+    );
+
+    // 1. On-chain preimage claim reconciles Received(6).
+    let claim_store = MockStore::new().with_onchain_preimage(
+        channel_id,
+        TLCId::Received(6),
+        payment_hash,
+        hash_algorithm,
+        preimage,
+    );
+    let fulfilled = collect_onchain_fulfilled_tlcs(&state, &claim_store);
+    assert_eq!(fulfilled.len(), 1);
+    assert_eq!(fulfilled[0].tlc_id, TLCId::Received(6));
+    assert_eq!(fulfilled[0].preimage, preimage);
+
+    // 2. On-chain timeout also reconciles Received(6) so settlement cannot wedge.
+    let timeout_store = MockStore::new().with_onchain_settled(
+        channel_id,
+        TLCId::Received(6),
+        payment_hash,
+        hash_algorithm,
+    );
+    let timed_out = collect_onchain_received_timeout_settled_tlcs(&state, &timeout_store);
+    assert_eq!(timed_out.len(), 1);
+    assert_eq!(timed_out[0].tlc_id, 6);
+
+    // 2b. Remote force-close commitment excluding Received(6) (`for_remote = true`) reconciles via
+    //     collect_onchain_excluded_fulfilled_tlcs and does not block finalization.
+    let mut remote_state = state.clone();
+    remote_state.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_REMOTE | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    let remote_store = MockStore::new();
+    let remote_empty_settlement = SettlementData {
+        local_amount: 110_000,
+        remote_amount: 90_000,
+        tlcs: vec![],
+    };
+    install_unit_snapshot(
+        &mut remote_state,
+        &remote_store,
+        true,
+        remote_empty_settlement,
+    );
+    assert!(!has_unresolved_onchain_tlcs_for_snapshot(
+        &remote_state,
+        &SettlementData {
+            local_amount: 110_000,
+            remote_amount: 90_000,
+            tlcs: vec![],
+        },
+        true
+    ));
+    let excluded_fulfilled = collect_onchain_excluded_fulfilled_tlcs(&remote_state, &remote_store);
+    assert_eq!(excluded_fulfilled.len(), 1);
+    assert_eq!(excluded_fulfilled[0].tlc_id, TLCId::Received(6));
+    assert_eq!(excluded_fulfilled[0].preimage, preimage);
+
+    // 2c. Uncommitted local inbound RemoveAckConfirmed with RemoveTlcFail also reconciles on timeout.
+    let mut fail_state = state.clone();
+    fail_state
+        .tlc_state
+        .get_mut(&TLCId::Received(6))
+        .unwrap()
+        .removed_reason = Some(RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+        TlcErr::new(TlcErrorCode::TemporaryChannelFailure),
+        &[0u8; 32],
+    )));
+    let fail_timed_out = collect_onchain_received_timeout_settled_tlcs(&fail_state, &timeout_store);
+    assert_eq!(fail_timed_out.len(), 1);
+    assert_eq!(fail_timed_out[0].tlc_id, 6);
+
+    // 3. Marking AppliedFlags::REMOVE after on-chain reconciliation unblocks finalization,
+    //    and a confirmed on-chain timeout must NOT be misreported as a confirmed fulfill.
+    state
+        .tlc_state
+        .get_mut(&TLCId::Received(6))
+        .unwrap()
+        .applied_flags
+        .insert(AppliedFlags::REMOVE);
+    assert!(
+        crate::fiber::onchain_tlc_reconcile::onchain_confirmed_received_fulfill_preimage(
+            &state,
+            &timeout_store,
+            state.tlc_state.get(&TLCId::Received(6)).unwrap(),
+        )
+        .is_none(),
+        "confirmed on-chain timeout must never report a stale off-chain fulfill preimage"
+    );
+    assert!(!has_unresolved_onchain_tlcs_for_snapshot(
+        &state,
+        &settlement_data,
+        false
+    ));
+
+    // 4. Off-chain path: peer's CommitmentSignedV2 sets LOCAL_REMOVE_COMMITTED so
+    //    apply_settled_remove_tlcs can safely apply and delete the inbound TLC.
+    state
+        .tlc_state
+        .get_mut(&TLCId::Received(6))
+        .unwrap()
+        .applied_flags
+        .remove(AppliedFlags::REMOVE);
+    state.tlc_state.update_for_commitment_signed();
+    let committed = state.tlc_state.get(&TLCId::Received(6)).unwrap();
+    assert!(committed
+        .applied_flags
+        .contains(AppliedFlags::LOCAL_REMOVE_COMMITTED));
+    assert!(!can_reconcile_onchain_fulfillment(committed));
+}

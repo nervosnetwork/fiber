@@ -121,6 +121,9 @@ bitflags! {
     pub struct AppliedFlags: u8 {
         const ADD = 1;
         const REMOVE = 1 << 1;
+        /// Peer's `CommitmentSignedV2` has excluded this already-ACKed inbound removal
+        /// from our local commitment, so applying/deleting it locally is safe.
+        const LOCAL_REMOVE_COMMITTED = 1 << 2;
     }
 }
 
@@ -880,13 +883,20 @@ impl TlcState {
             }
         }
         for tlc in self.received_tlcs.tlcs.iter_mut() {
-            if tlc.inbound_status() == InboundTlcStatus::RemoteAnnounced {
-                let status = if self.waiting_ack {
-                    InboundTlcStatus::AnnounceWaitPrevAck
-                } else {
-                    InboundTlcStatus::AnnounceWaitAck
-                };
-                tlc.status = TlcStatus::Inbound(status)
+            match tlc.inbound_status() {
+                InboundTlcStatus::RemoteAnnounced => {
+                    let status = if self.waiting_ack {
+                        InboundTlcStatus::AnnounceWaitPrevAck
+                    } else {
+                        InboundTlcStatus::AnnounceWaitAck
+                    };
+                    tlc.status = TlcStatus::Inbound(status);
+                }
+                InboundTlcStatus::RemoveAckConfirmed => {
+                    tlc.applied_flags
+                        .insert(AppliedFlags::LOCAL_REMOVE_COMMITTED);
+                }
+                _ => {}
             }
         }
         self.need_another_commitment_signed()
