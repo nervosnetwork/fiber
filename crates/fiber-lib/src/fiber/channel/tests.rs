@@ -2122,3 +2122,124 @@ async fn test_force_close_confirmed_marks_channel_down_in_network_graph() {
         "force close confirmation must emit OwnedChannelUpdateEvent::Down before post_stop"
     );
 }
+
+#[tokio::test]
+async fn test_shutdown_settlement_recovered_settles_excluded_fulfilled_tlcs_immediately() {
+    use std::sync::{Arc, Mutex};
+
+    let relayed: Arc<Mutex<Vec<(Hash256, TLCId, Hash256)>>> = Arc::new(Mutex::new(Vec::new()));
+
+    struct RelayObserver(Arc<Mutex<Vec<(Hash256, TLCId, Hash256)>>>);
+    #[async_trait::async_trait]
+    impl Actor for RelayObserver {
+        type Msg = FiberActorMessage;
+        type State = ();
+        type Arguments = ();
+        async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
+            Ok(())
+        }
+        async fn handle(
+            &self,
+            _: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut (),
+        ) -> Result<(), ActorProcessingErr> {
+            match message {
+                FiberActorMessage::Command(FiberActorCommand::RelayOnChainTlcRemove {
+                    downstream_channel_id,
+                    downstream_tlc_id,
+                    payment_hash,
+                    ..
+                }) => {
+                    self.0.lock().unwrap().push((
+                        downstream_channel_id,
+                        downstream_tlc_id,
+                        payment_hash,
+                    ));
+                }
+                FiberActorMessage::Command(FiberActorCommand::GetInflightPaymentCount(reply)) => {
+                    let _ = reply.send(Ok(0));
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let (network, net_task) = Actor::spawn(None, RelayObserver(relayed.clone()), ())
+        .await
+        .unwrap();
+    let (myself, channel_task) = Actor::spawn(None, NoticeChannelMailbox, ()).await.unwrap();
+
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    let shutdown_tx_hash = H256::from([0x44; 32]);
+    state.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    state.shutdown_transaction_hash = Some(shutdown_tx_hash.clone());
+    state.network = Some(network.clone().into());
+
+    let preimage = Hash256::from([0x55; 32]);
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+    let mut tlc = failed_remove_ack_confirmed_tlc(TLCId::Offered(0), 10_000);
+    tlc.payment_hash = payment_hash;
+    tlc.hash_algorithm = HashAlgorithm::CkbHash;
+    tlc.expiry = 1_000_000;
+    tlc.forwarding_tlc = Some((Hash256::from([0x66; 32]), 7));
+    tlc.status = TlcStatus::Outbound(OutboundTlcStatus::Committed);
+    tlc.applied_flags = AppliedFlags::empty();
+    tlc.removed_confirmed_at = None;
+    tlc.removed_reason = Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+        payment_preimage: preimage,
+    }));
+    state.tlc_state.offered_tlcs.tlcs.push(tlc);
+    let channel_id = state.id;
+    store.insert_channel_actor_state_for_test(state.clone());
+
+    let record = ShutdownSettlementRecord {
+        shutdown_tx_hash,
+        for_remote: false,
+        commitment_number: 1,
+        settlement_data: SettlementData {
+            local_amount: 100_000,
+            remote_amount: 100_000,
+            tlcs: vec![],
+        },
+    };
+    store.store_shutdown_settlement_record(&channel_id, &record);
+
+    let actor = ChannelActor::new(
+        state.local_pubkey,
+        state.remote_pubkey,
+        network.clone(),
+        store,
+        None,
+    );
+    actor
+        .handle_event(
+            &myself,
+            &mut state,
+            ChannelEvent::ShutdownSettlementRecovered(record),
+        )
+        .await
+        .expect("ShutdownSettlementRecovered should succeed");
+    let _ = ractor::call_t!(
+        network,
+        |reply| FiberActorMessage::new_command(FiberActorCommand::GetInflightPaymentCount(reply)),
+        5000
+    )
+    .unwrap()
+    .unwrap();
+    myself.stop(None);
+    channel_task.await.unwrap();
+    network.stop(None);
+    net_task.await.unwrap();
+
+    assert_eq!(
+        relayed.lock().unwrap().as_slice(),
+        &[(channel_id, TLCId::Offered(0), payment_hash)],
+        "ShutdownSettlementRecovered must immediately relay excluded fulfilled TLCs without waiting for MaintainChannelTlcs"
+    );
+}

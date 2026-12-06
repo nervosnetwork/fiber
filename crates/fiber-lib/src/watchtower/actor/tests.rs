@@ -1435,3 +1435,164 @@ fn test_wt02_reconcile_combined_terminal_witness_htlc_before_balance() {
         "unclaimed HTLC 1 in terminal sweep must still be recorded with preimage=None"
     );
 }
+
+#[test]
+fn test_build_settlement_tx_prioritizes_preimage_over_timeout_for_local_signer() {
+    use crate::fiber::onchain_tlc_reconcile::tracked_settlement_tlcs;
+    use crate::fiber::types::HashAlgorithm;
+    use fiber_types::SettlementTlc;
+
+    let local_settlement_key = Privkey::from(&[11u8; 32]);
+    let remote_settlement_key = Privkey::from(&[12u8; 32]).pubkey();
+    let preimage_later = Hash256::from([0x21u8; 32]);
+    let hash_later: Hash256 = HashAlgorithm::CkbHash.hash(preimage_later).into();
+    let preimage_earlier = Hash256::from([0x22u8; 32]);
+    let hash_earlier: Hash256 = HashAlgorithm::CkbHash.hash(preimage_earlier).into();
+    let timeout_hash = Hash256::from([0x23u8; 32]);
+
+    // Index 0: expired offered TLC (timeout claimable by us when for_remote=false -> TLCId::Received
+    // in local settlement_data corresponds to our offered TLC because for_remote=false flips TLCId).
+    // Index 1: received TLC with known preimage, later expiry (2000).
+    // Index 2: received TLC with known preimage, earlier expiry (1500) -> MUST win!
+    let settlement_data = SettlementData {
+        local_amount: 50_000_000_000,
+        remote_amount: 50_000_000_000,
+        tlcs: vec![
+            SettlementTlc {
+                tlc_id: TLCId::Received(0),
+                payment_amount: 10_000_000_000,
+                payment_hash: timeout_hash,
+                hash_algorithm: HashAlgorithm::CkbHash,
+                expiry: 1_000,
+                local_key: Some(local_settlement_key.clone()),
+                local_key_pubkey: None,
+                local_key_commitment_number: None,
+                remote_key: remote_settlement_key,
+            },
+            SettlementTlc {
+                tlc_id: TLCId::Offered(1),
+                payment_amount: 20_000_000_000,
+                payment_hash: hash_later,
+                hash_algorithm: HashAlgorithm::CkbHash,
+                expiry: 2_000,
+                local_key: Some(local_settlement_key.clone()),
+                local_key_pubkey: None,
+                local_key_commitment_number: None,
+                remote_key: remote_settlement_key,
+            },
+            SettlementTlc {
+                tlc_id: TLCId::Offered(2),
+                payment_amount: 5_000_000_000,
+                payment_hash: hash_earlier,
+                hash_algorithm: HashAlgorithm::CkbHash,
+                expiry: 1_500,
+                local_key: Some(local_settlement_key.clone()),
+                local_key_pubkey: None,
+                local_key_commitment_number: None,
+                remote_key: remote_settlement_key,
+            },
+        ],
+    };
+
+    let channel_data = ChannelData {
+        channel_id: Hash256::from([19u8; 32]),
+        funding_udt_type_script: None,
+        local_settlement_key: Some(local_settlement_key),
+        local_settlement_key_pubkey: None,
+        remote_settlement_key,
+        local_funding_pubkey: Privkey::from(&[13u8; 32]).pubkey(),
+        remote_funding_pubkey: Privkey::from(&[14u8; 32]).pubkey(),
+        remote_settlement_data: settlement_data.clone(),
+        pending_remote_settlement_data: settlement_data.clone(),
+        local_settlement_data: settlement_data.clone(),
+        revocation_data: None,
+        channel_features: ChannelFeatures::V2,
+    };
+    let witness = settlement_data_to_witness(
+        &settlement_data,
+        false,
+        channel_data.local_settlement_pubkey(),
+        channel_data.remote_settlement_key,
+    );
+    let since = Since::new(
+        SinceType::EpochNumberWithFraction,
+        EpochNumberWithFraction::new(3, 0, 1).full_value(),
+        true,
+    )
+    .value();
+    let mut args =
+        ckb_hash::blake2b_256(channel_data_x_only_aggregated_pubkey(&channel_data, true))[..20]
+            .to_vec();
+    args.extend_from_slice(&since.to_le_bytes());
+    args.extend_from_slice(&1u64.to_be_bytes());
+    args.extend_from_slice(&blake160(&witness).0);
+    args.push(0);
+    args.push(ChannelFeatures::V2.bits());
+    let commitment_lock = get_script_by_contract(Contract::CommitmentLock, &args);
+    let commitment_cell = Cell {
+        output: CellOutput::new_builder()
+            .capacity(200_000_000_000u64)
+            .lock(commitment_lock)
+            .build()
+            .into(),
+        output_data: Some(ckb_jsonrpc_types::JsonBytes::from_vec(vec![])),
+        out_point: OutPoint::new(Byte32::from([18u8; 32]), 0).into(),
+        block_number: 1u64.into(),
+        tx_index: 1u32.into(),
+    };
+
+    let signer = LocalSigner::new(SecretKey::from_slice(&[17u8; 32]).unwrap());
+    let mut collector = SettlementFeeCollector(ckb_sdk::traits::LiveCell {
+        output: CellOutput::new_builder()
+            .capacity(200_000_000_000u64)
+            .lock(get_script_by_contract(
+                Contract::Secp256k1Lock,
+                signer.pubkey_hash(),
+            ))
+            .build(),
+        output_data: Default::default(),
+        out_point: OutPoint::new(Byte32::from([17u8; 32]), 0),
+        block_number: 1,
+        tx_index: 1,
+    });
+    let store = TestWatchtowerStore::default();
+    store
+        .channels
+        .lock()
+        .unwrap()
+        .push((NodeId::local(), channel_data.clone()));
+    store.insert_watch_preimage(NodeId::local(), hash_later, preimage_later);
+    store.insert_watch_preimage(NodeId::local(), hash_earlier, preimage_earlier);
+    let tracked = tracked_settlement_tlcs(&settlement_data, false, ChannelFeatures::V2);
+
+    let tx = build_settlement_tx(
+        &Default::default(),
+        commitment_cell,
+        EpochNumberWithFraction::new(10, 0, 1),
+        EpochNumberWithFraction::new(13, 0, 1),
+        3_000, // all TLCs expired, so index 0 timeout AND index 1/2 preimages are all eligible
+        &NodeId::local(),
+        false,
+        channel_data,
+        &settlement_data,
+        None,
+        &tracked,
+        &signer,
+        &mut collector,
+        &store,
+    )
+    .expect("build settlement")
+    .expect("eligible preimage TLC must produce a settlement tx");
+
+    let raw_witness = tx.witnesses().get(0).unwrap().raw_data();
+    let parsed =
+        SettlementWitness::build_from_witness(&raw_witness[XUDT_COMPATIBLE_WITNESS.len()..])
+            .expect("valid settlement witness");
+    assert_eq!(parsed.unlocks.len(), 1);
+    assert_eq!(
+        parsed.unlocks[0].unlock_type, 2,
+        "local signer must prioritize earliest-expiry preimage claim (index 2) over timeout (index 0) and later-expiry preimage (index 1)"
+    );
+    assert!(parsed.unlocks[0].with_preimage);
+    assert_eq!(parsed.unlocks[0].preimage, Some(preimage_earlier));
+}

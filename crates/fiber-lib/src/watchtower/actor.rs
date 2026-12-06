@@ -2926,12 +2926,21 @@ fn build_settlement_tx<S: WatchtowerStore>(
     let is_udt_channel = channel_data.funding_udt_type_script.is_some();
     let self_fundable_min =
         fiber_types::watchtower::EXTERNAL_SELF_FUNDABLE_CKB_MIN_CAPACITY as u128;
-    // Rank eligible TLC candidates for externally funded channels so a wallet without spare cells
-    // can claim a self-fundable CKB preimage payout (>= 61 CKB + fee buffer) instead of starving
-    // behind a smaller or timeout TLC that requires an auxiliary wallet input.
-    let tlc_candidate_priority = |with_preimage: bool, amount: u128| -> (bool, u128) {
-        let self_fundable = !is_udt_channel && with_preimage && amount >= self_fundable_min;
-        (self_fundable, amount)
+    // Rank eligible TLC candidates so raced preimage claims always outrank non-raced timeouts
+    // (earliest expiry first), while preserving self-fundable CKB priority for externally funded
+    // channels so a wallet without spare cells does not starve behind a smaller or timeout TLC.
+    let tlc_candidate_priority = |with_preimage: bool,
+                                  expiry: u64,
+                                  amount: u128|
+     -> (bool, bool, std::cmp::Reverse<u64>, u128) {
+        let self_fundable =
+            external_signer && !is_udt_channel && with_preimage && amount >= self_fundable_min;
+        (
+            self_fundable,
+            with_preimage,
+            std::cmp::Reverse(expiry),
+            amount,
+        )
     };
     let is_unlock_pending = |base_settlement_witness: &[u8], unlock: &Unlock| -> bool {
         let Some(ext) = existing_external_state.as_ref() else {
@@ -3024,7 +3033,8 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     let mut pending_tlcs_count = sw.pending_htlcs.len();
                     let mut all_tlcs_expired = true;
                     let mut unlock_option: Option<(Unlock, u128, Option<Privkey>)> = None;
-                    let mut best_priority: Option<(bool, u128)> = None;
+                    let mut best_priority: Option<(bool, bool, std::cmp::Reverse<u64>, u128)> =
+                        None;
                     for (i, tlc) in sw.pending_htlcs.iter().enumerate() {
                         let expiry = match tlc.absolute_expiry() {
                             Some(expiry) => expiry,
@@ -3073,11 +3083,8 @@ fn build_settlement_tx<S: WatchtowerStore>(
                             None
                         };
                         if let Some(cand) = candidate {
-                            if !external_signer {
-                                unlock_option = Some(cand);
-                                break;
-                            }
-                            let priority = tlc_candidate_priority(cand.0.with_preimage, cand.1);
+                            let priority =
+                                tlc_candidate_priority(cand.0.with_preimage, expiry, cand.1);
                             if best_priority.is_none_or(|best| priority > best) {
                                 best_priority = Some(priority);
                                 unlock_option = Some(cand);
@@ -3091,7 +3098,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         && local_balance_unsettled
                         && all_tlcs_expired
                         && our_balance_amount >= self_fundable_min
-                        && (best_priority.is_none_or(|(self_fundable, _)| !self_fundable)
+                        && (best_priority.is_none_or(|(self_fundable, _, _, _)| !self_fundable)
                             || unlock_option.as_ref().is_some_and(
                                 |(cand_unlock, cand_amount, _)| {
                                     our_balance_amount > *cand_amount
@@ -3150,7 +3157,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 Option<Privkey>,
                 EpochNumberWithFraction,
             )> = None;
-            let mut best_priority: Option<(bool, u128)> = None;
+            let mut best_priority: Option<(bool, bool, std::cmp::Reverse<u64>, u128)> = None;
             for (i, tlc) in settlement_data.tlcs.iter().enumerate() {
                 if current_time <= tlc.expiry {
                     all_tlcs_expired = false;
@@ -3219,11 +3226,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     }
                 };
                 if let Some(cand) = candidate {
-                    if !external_signer {
-                        unlock_option = Some(cand);
-                        break;
-                    }
-                    let priority = tlc_candidate_priority(cand.0.with_preimage, cand.1);
+                    let priority = tlc_candidate_priority(cand.0.with_preimage, tlc.expiry, cand.1);
                     if best_priority.is_none_or(|best| priority > best) {
                         best_priority = Some(priority);
                         unlock_option = Some(cand);
@@ -3244,7 +3247,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 && full_delay_matured
                 && all_tlcs_expired
                 && settlement_data.local_amount >= self_fundable_min
-                && (best_priority.is_none_or(|(self_fundable, _)| !self_fundable)
+                && (best_priority.is_none_or(|(self_fundable, _, _, _)| !self_fundable)
                     || unlock_option
                         .as_ref()
                         .is_some_and(|(cand_unlock, cand_amount, _, _)| {
