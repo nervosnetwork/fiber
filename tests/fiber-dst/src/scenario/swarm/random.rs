@@ -684,6 +684,8 @@ impl Driver {
                     .context("random watchtower breach probe")?;
             }
             self.run_random_pending_offer_eviction_probe(&edges, seed)?;
+            self.run_seeded_revoked_breach_reorg_probe(seed)
+                .context("random revoked breach reorg resweep probe")?;
             self.run_seeded_cch_force_close_reorg_probe(seed)?;
         }
         // Pillar 4 Global Oracles: Failed-Op Atomicity + Resource & Lifecycle invariants.

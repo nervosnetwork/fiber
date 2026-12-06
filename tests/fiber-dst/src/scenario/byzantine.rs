@@ -941,4 +941,617 @@ impl Driver {
         ));
         Ok(())
     }
+
+    /// Seeded Swarm chaos probe (Track 2): Revoked Commitment Breach + 1-2 Block Reorg +
+    /// Watchtower Penalty Re-Sweep across both CKB and SimpleUDT channels.
+    ///
+    /// Exercises:
+    /// 1. Fresh CKB or SimpleUDT channel (50/50) advanced through 2+ payments to produce two
+    ///    distinct revoked commitment states (`breach_tx_1`, `breach_tx_2`) plus a newer current
+    ///    commitment.
+    /// 2. Malicious peer broadcasts `breach_tx_1` -> confirmed on chain (block `H`).
+    /// 3. Watchtower (local, external, or shared external) detects `breach_tx_1` and confirms
+    ///    `penalty_tx_1` (block `H+1`).
+    /// 4. Reorg:
+    ///    - Variant A (1-block reorg on penalty tx): roll back & evict `penalty_tx_1`, advance
+    ///      chain with an empty competing block -> Watchtower re-detects and re-sweeps
+    ///      `breach_tx_1`.
+    ///    - Variant B (2-block reorg swapping breach tx): roll back & evict BOTH `penalty_tx_1`
+    ///      and `breach_tx_1`, confirm competing revoked `breach_tx_2` -> Watchtower detects
+    ///      `breach_tx_2`, builds & confirms a new penalty sweep for `breach_tx_2`.
+    /// 5. Strict assertions on canonical chain spend, exact CKB & SimpleUDT conservation, zero
+    ///    cheater gain, and zero leaked TLCs / stuck watchtower state.
+    pub(super) fn run_seeded_revoked_breach_reorg_probe(&mut self, seed: u64) -> Result<()> {
+        use ckb_types::core::tx_pool::TxStatus;
+        use ckb_types::packed::OutPoint;
+
+        let mut rng = super::domain_rng(seed, b"brchrg02");
+        let trigger = if super::faults::FaultProfile::from_seed(seed)
+            == super::faults::FaultProfile::ChainReorgStress
+        {
+            rng.random_ratio(3, 4)
+        } else {
+            rng.random_bool(0.5)
+        };
+        if !trigger {
+            return Ok(());
+        }
+
+        let use_udt = rng.random_bool(0.5);
+        let swap_breach_variant = rng.random_bool(0.5);
+
+        let mut pairs = Vec::new();
+        let node_count = self.runtime.peers.len();
+        for a in 0..node_count {
+            if !self.runtime.node_available(a) {
+                continue;
+            }
+            for b in (a + 1)..node_count {
+                if self.runtime.node_available(b) && self.runtime.link(a, b) {
+                    pairs.push((a, b));
+                }
+            }
+        }
+        let &(p0, p1) = pairs
+            .choose(&mut rng)
+            .context("revoked breach reorg probe needs a connected pair of available peers")?;
+        let (cheater, victim) = if rng.random_bool(0.5) {
+            (p0, p1)
+        } else {
+            (p1, p0)
+        };
+
+        self.start_watchtowers([cheater, victim])?;
+        self.drain_external_watchtowers()?;
+
+        let shared_tower = self.is_shared_external_watchtower();
+        let victim_tower_idx = self.tower_server_index(victim);
+        let victim_owner_id = self.tower_owner_node_id(victim);
+        let tower_mode = self.tower(victim_tower_idx)?.mode;
+
+        // Use explicit, distinct payout locks for cheater and victim (and distinct from the
+        // watchtower fee-payer wallet lock) so CKB & SimpleUDT conservation and zero-cheater-gain
+        // assertions are 100% exact without colliding on the default mock shutdown script.
+        let mut cheater_payout_key_bytes = [0xc1u8; 32];
+        cheater_payout_key_bytes[0] = (cheater + 1) as u8;
+        let mut victim_payout_key_bytes = [0xc2u8; 32];
+        victim_payout_key_bytes[0] = (victim + 1) as u8;
+        let cheater_payout_lock = crate::chain::SimulatedChain::wallet_lock_script(Privkey::from(
+            cheater_payout_key_bytes,
+        ));
+        let victim_payout_lock = crate::chain::SimulatedChain::wallet_lock_script(Privkey::from(
+            victim_payout_key_bytes,
+        ));
+
+        let (ch, udt_script, total_udt_balance, pay_amount) = {
+            use fnn::fiber::network::{AcceptChannelCommand, OpenChannelCommand};
+            let (udt_script, funding_amt, pay_amt) = if use_udt {
+                let script = fnn::ckb::contracts::get_script_by_contract(
+                    fnn::ckb::contracts::Contract::SimpleUDT,
+                    &[0x4bu8; 32],
+                );
+                (Some(script), 100_000u128, 10_000u128)
+            } else {
+                (None, FUNDING_AMOUNT, 100 * 100_000_000u128)
+            };
+            self.until("breach-reorg peers connected", |s| {
+                Ok(s.runtime.link(cheater, victim).then_some(()))
+            })?;
+            let payee = self.runtime.peers[victim];
+            let open_reply = self.runtime.request(cheater, |reply| {
+                FiberActorCommand::OpenChannel(
+                    OpenChannelCommand {
+                        pubkey: payee,
+                        funding_amount: funding_amt,
+                        public: true,
+                        one_way: false,
+                        shutdown_script: Some(cheater_payout_lock.clone()),
+                        funding_udt_type_script: udt_script.clone(),
+                        commitment_fee_rate: None,
+                        commitment_delay_epoch: None,
+                        funding_fee_rate: None,
+                        tlc_expiry_delta: None,
+                        tlc_min_value: None,
+                        tlc_fee_proportional_millionths: Some(0),
+                        max_tlc_value_in_flight: None,
+                        max_tlc_number_in_flight: None,
+                    },
+                    reply,
+                )
+            })?;
+            let temp_id = self
+                .reply("breach-reorg open channel", open_reply)?
+                .channel_id;
+            self.until("breach-reorg channel acceptance pending", |s| {
+                Ok(s.runtime.nodes.borrow()[victim]
+                    .pending_channels
+                    .contains(&temp_id)
+                    .then_some(()))
+            })?;
+            let accept_reply = self.runtime.request(victim, |reply| {
+                FiberActorCommand::AcceptChannel(
+                    AcceptChannelCommand {
+                        temp_channel_id: temp_id,
+                        funding_amount: funding_amt,
+                        shutdown_script: Some(victim_payout_lock.clone()),
+                        max_tlc_value_in_flight: None,
+                        max_tlc_number_in_flight: None,
+                        min_tlc_value: None,
+                        tlc_fee_proportional_millionths: Some(0),
+                        tlc_expiry_delta: None,
+                    },
+                    reply,
+                )
+            })?;
+            let channel = self
+                .reply("breach-reorg accept channel", accept_reply)?
+                .new_channel_id;
+            self.wait_online(cheater, victim, &channel)?;
+            let total_udt = if udt_script.is_some() {
+                funding_amt * 2
+            } else {
+                0
+            };
+            (channel, udt_script, total_udt, pay_amt)
+        };
+
+        let funding = self
+            .runtime
+            .channel(cheater, &ch)
+            .context("missing cheater channel state")?
+            .get_funding_transaction_outpoint()
+            .context("missing funding outpoint")?;
+
+        let inspect_commitment =
+            |tx: &ckb_types::core::TransactionView, expect_udt: bool| -> Result<(u64, u128, u128)> {
+                let out0 = tx
+                    .output(0)
+                    .context("revoked commitment missing output 0")?;
+                let cap = u128::from(Unpack::<u64>::unpack(&out0.capacity()));
+                let args = out0.lock().args().raw_data();
+                ensure!(
+                    args.len() >= 36,
+                    "unexpected commitment lock args length {}",
+                    args.len()
+                );
+                let commit_num =
+                    u64::from_be_bytes(args[28..36].try_into().expect("8-byte commitment number"));
+                let udt_amt = if expect_udt {
+                    let data = tx
+                        .outputs_data()
+                        .get(0)
+                        .context("UDT commitment missing output data 0")?
+                        .raw_data();
+                    ensure!(
+                        data.len() >= 16,
+                        "UDT commitment output data too short: {}",
+                        data.len()
+                    );
+                    u128::from_le_bytes(data[..16].try_into().expect("16-byte UDT amount"))
+                } else {
+                    0
+                };
+                Ok((commit_num, cap, udt_amt))
+            };
+
+        let send_advance_payment =
+            |driver: &mut Self, rng: &mut StdRng, step_label: &str| -> Result<()> {
+                let preimage = Hash256::from(rng.random::<[u8; 32]>());
+                let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+                let victim_key = Privkey::from([(victim + 1) as u8; 32]);
+                let mut builder = InvoiceBuilder::new(Currency::Fibd)
+                    .amount(Some(pay_amount))
+                    .payment_hash(payment_hash)
+                    .payee_pub_key(driver.runtime.peers[victim].into());
+                if let Some(script) = udt_script.clone() {
+                    builder = builder.udt_type_script(script);
+                }
+                let invoice = builder.build_with_sign(|msg| {
+                    secp256k1::SECP256K1.sign_ecdsa_recoverable(msg, &victim_key.0)
+                })?;
+                let invoice_str = invoice.to_string();
+                let mut add_reply = driver.runtime.request(victim, |reply| {
+                    FiberActorCommand::AddInvoice(invoice, Some(preimage), reply)
+                })?;
+                let inv_label = format!("breach-reorg {step_label} invoice recorded");
+                driver.until(&inv_label, |_| {
+                    receive(&mut add_reply)?.transpose().map_err(Into::into)
+                })?;
+
+                let pay_reply = driver.runtime.request(cheater, |reply| {
+                    FiberActorCommand::SendPaymentWithRouter(
+                        SendPaymentWithRouterCommand {
+                            invoice: Some(invoice_str),
+                            router: vec![RouterHop {
+                                target: driver.runtime.peers[victim],
+                                channel_outpoint: funding.clone(),
+                                amount_received: pay_amount,
+                                incoming_tlc_expiry: DEFAULT_FINAL_TLC_EXPIRY_DELTA,
+                            }],
+                            ..Default::default()
+                        },
+                        reply,
+                    )
+                })?;
+                let pay_label = format!("breach-reorg {step_label} payment");
+                ensure!(driver.reply(&pay_label, pay_reply)?.payment_hash == payment_hash);
+                let settle_label = format!("breach-reorg {step_label} payment settles");
+                driver.until(&settle_label, |s| {
+                    let ok = s.runtime.payment_status(cheater, payment_hash)
+                        == Some(PaymentStatus::Success);
+                    let idle = [cheater, victim].into_iter().all(|n| {
+                        s.runtime
+                            .channel(n, &ch)
+                            .is_some_and(|st| !st.tlc_state.waiting_ack && !st.any_tlc_pending())
+                    });
+                    Ok((ok && idle).then_some(()))
+                })?;
+                driver.wait_payment_actor(cheater)?;
+                Ok(())
+            };
+
+        // Snapshot Breach Tx #1 (initial commitment), then advance via Payment #1 to revoke it.
+        let breach_tx_1 = self.runtime.snapshot_commitment_tx(cheater, &ch)?;
+        let (breach_num_1, breach_1_cap, breach_1_udt) =
+            inspect_commitment(&breach_tx_1, use_udt)?;
+        send_advance_payment(self, &mut rng, "advance-1")?;
+
+        // Snapshot Breach Tx #2 (post-Payment #1 commitment), then advance via Payment #2 to revoke it.
+        let breach_tx_2 = self.runtime.snapshot_commitment_tx(cheater, &ch)?;
+        let (breach_num_2, breach_2_cap, breach_2_udt) =
+            inspect_commitment(&breach_tx_2, use_udt)?;
+        ensure!(
+            breach_tx_2.hash() != breach_tx_1.hash() && breach_num_2 > breach_num_1,
+            "breach tx #2 must differ from breach tx #1 (num1={breach_num_1}, num2={breach_num_2})"
+        );
+        send_advance_payment(self, &mut rng, "advance-2")?;
+
+        // Wait until victim's watchtower persists revocation data covering both revoked commitments.
+        self.until(
+            "victim watchtower persists revocation data covering both breach commitments",
+            |s| {
+                let towers = s
+                    .runtime
+                    .watchtowers
+                    .as_ref()
+                    .context("watchtower controls missing")?;
+                let store = towers[victim_tower_idx].store.borrow();
+                let has_revocation = store.as_ref().is_some_and(|store| {
+                    store
+                        .get_watch_channels_with_nodes()
+                        .into_iter()
+                        .find(|(owner, item)| *owner == victim_owner_id && item.channel_id == ch)
+                        .and_then(|(_, item)| item.revocation_data)
+                        .is_some_and(|rev| rev.commitment_number >= breach_num_2)
+                });
+                Ok(has_revocation.then_some(()))
+            },
+        )?;
+        self.drain_external_watchtowers()?;
+
+        let cheater_shutdown_lock = self
+            .runtime
+            .channel(cheater, &ch)
+            .context("missing cheater channel state")?
+            .get_local_shutdown_script();
+        let victim_shutdown_lock = self
+            .runtime
+            .channel(victim, &ch)
+            .context("missing victim channel state")?
+            .get_local_shutdown_script();
+        let fee_payer_key = if shared_tower {
+            Privkey::from([0x57; 32])
+        } else {
+            Privkey::from([(victim + 1) as u8; 32])
+        };
+        let fee_payer_lock = crate::chain::SimulatedChain::wallet_lock_script(fee_payer_key);
+
+        let cheater_ckb_before = self.runtime.chain.lock_capacity(&cheater_shutdown_lock);
+        let victim_ckb_before = self.runtime.chain.lock_capacity(&victim_shutdown_lock);
+        let fee_payer_ckb_before = self.runtime.chain.lock_capacity(&fee_payer_lock);
+        let victim_udt_before = udt_script
+            .as_ref()
+            .map(|s| self.runtime.chain.lock_udt_balance(&victim_shutdown_lock, s))
+            .unwrap_or(0);
+        let cheater_udt_before = udt_script
+            .as_ref()
+            .map(|s| {
+                self.runtime
+                    .chain
+                    .lock_udt_balance(&cheater_shutdown_lock, s)
+            })
+            .unwrap_or(0);
+
+        // Step 2: Broadcast Breach Tx #1 -> confirmed on chain (block H).
+        let breach_hash_1 = self.runtime.chain.submit_raw_transaction(breach_tx_1)?;
+        ensure!(
+            self.runtime.chain.confirmed_spend(&funding) == Some(breach_hash_1),
+            "breach tx #1 {breach_hash_1} must spend funding {funding}"
+        );
+        self.advance_clock_by(10);
+
+        // Step 3: Watchtower detects Breach Tx #1 and confirms Penalty Tx #1 (block H+1).
+        self.scan_onchain([victim])?;
+        let penalty_hash_1 = self.until(
+            "watchtower confirms initial penalty sweep for breach tx #1",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(25) {
+                    s.scan_onchain([victim])?;
+                }
+                if !s.runtime.chain.commitment_settled(breach_hash_1) {
+                    return Ok(None);
+                }
+                Ok(s.runtime.chain.commitment_spend(breach_hash_1))
+            },
+        )?;
+        let penalty_1_tx = self
+            .runtime
+            .chain
+            .confirmed_transaction(penalty_hash_1)
+            .context("missing initial confirmed penalty sweep tx")?;
+        let penalty_1_w0 = penalty_1_tx
+            .witnesses()
+            .get(0)
+            .context("initial penalty sweep missing witness 0")?;
+        ensure!(
+            penalty_1_w0.raw_data().get(16) == Some(&0x00),
+            "initial penalty sweep witness did not use revocation unlock_count=0x00"
+        );
+        let penalty_1_block = match self.runtime.chain.tx_status(penalty_hash_1) {
+            Some(TxStatus::Committed(block_num, ..)) => block_num,
+            other => anyhow::bail!(
+                "expected initial penalty tx {penalty_hash_1} to be Committed, got {other:?}"
+            ),
+        };
+
+        let variant_label = if swap_breach_variant {
+            "2blk_swap_breach"
+        } else {
+            "1blk_drop_penalty"
+        };
+        let asset_label = if use_udt { "SimpleUDT" } else { "CKB" };
+        self.runtime.note(format_args!(
+            "breach-reorg probe ({asset_label}, {variant_label}, tower={tower_mode:?}, shared={shared_tower}) {}->{} ch={ch} breach1={breach_hash_1}#{breach_num_1} penalty1={penalty_hash_1}@blk{penalty_1_block}",
+            NAMES[cheater], NAMES[victim]
+        ));
+
+        // Step 4: Trigger reorg (Variant A or Variant B) and verify Watchtower re-sweeps!
+        let (canonical_breach_hash, canonical_breach_cap, canonical_breach_udt, final_penalty_hash) =
+            if !swap_breach_variant {
+                // Variant A (1-block reorg on penalty tx): roll back & evict block H+1's penalty tx,
+                // mine a competing empty block, and verify Watchtower re-detects & re-sweeps breach #1.
+                ensure!(
+                    self.runtime.chain.reorg_and_evict_tx(penalty_hash_1),
+                    "Variant A failed to reorg & evict initial penalty tx {penalty_hash_1}"
+                );
+                let breach_1_outpoint = OutPoint::new(breach_hash_1.into(), 0);
+                ensure!(
+                    self.runtime.chain.commitment_spend(breach_hash_1).is_none()
+                        && self.runtime.chain.live_cell(&breach_1_outpoint).is_some(),
+                    "breach tx #1 commitment output must be live again after Variant A 1-block reorg"
+                );
+                // Mine competing empty block(s) and let nodes/watchtower step.
+                self.advance_clock_by(20);
+                for _ in 0..3 {
+                    self.step()?;
+                }
+
+                let resweep_hash = self.until(
+                    "watchtower re-sweeps breach tx #1 after 1-block penalty reorg",
+                    |s| {
+                        if s.runtime.elapsed().as_millis().is_multiple_of(25) {
+                            s.scan_onchain([victim])?;
+                        }
+                        if !s.runtime.chain.commitment_settled(breach_hash_1) {
+                            return Ok(None);
+                        }
+                        Ok(s.runtime.chain.commitment_spend(breach_hash_1))
+                    },
+                )?;
+                (breach_hash_1, breach_1_cap, breach_1_udt, resweep_hash)
+            } else {
+                // Variant B (2-block reorg swapping breach tx): roll back BOTH H+1 (penalty #1)
+                // and H (breach #1), confirm competing revoked breach #2, and verify Watchtower
+                // detects breach #2 and confirms a new penalty sweep for breach #2.
+                ensure!(
+                    self.runtime.chain.reorg_and_evict_tx(penalty_hash_1),
+                    "Variant B failed to reorg & evict initial penalty tx {penalty_hash_1}"
+                );
+                ensure!(
+                    self.runtime.chain.reorg_and_evict_tx(breach_hash_1),
+                    "Variant B failed to reorg & evict initial breach tx {breach_hash_1}"
+                );
+                ensure!(
+                    self.runtime.chain.confirmed_spend(&funding).is_none()
+                        && self.runtime.chain.live_cell(&funding).is_some(),
+                    "funding cell {funding} must be live again after Variant B 2-block reorg"
+                );
+                self.advance_clock_by(20);
+                for _ in 0..3 {
+                    self.step()?;
+                }
+
+                let breach_hash_2 = self.runtime.chain.submit_raw_transaction(breach_tx_2)?;
+                ensure!(
+                    self.runtime.chain.confirmed_spend(&funding) == Some(breach_hash_2),
+                    "competing breach tx #2 {breach_hash_2} must spend funding {funding}"
+                );
+                ensure!(
+                    self.runtime
+                        .chain
+                        .confirmed_transaction(breach_hash_1)
+                        .is_none()
+                        && self
+                            .runtime
+                            .chain
+                            .confirmed_transaction(penalty_hash_1)
+                            .is_none(),
+                    "reorged breach #1 and penalty #1 must not remain confirmed on canonical chain"
+                );
+                self.advance_clock_by(10);
+
+                let penalty_hash_2 = self.until(
+                    "watchtower detects breach tx #2 and confirms new penalty sweep after 2-block reorg",
+                    |s| {
+                        if s.runtime.elapsed().as_millis().is_multiple_of(25) {
+                            s.scan_onchain([victim])?;
+                        }
+                        if !s.runtime.chain.commitment_settled(breach_hash_2) {
+                            return Ok(None);
+                        }
+                        Ok(s.runtime.chain.commitment_spend(breach_hash_2))
+                    },
+                )?;
+                ensure!(
+                    penalty_hash_2 != penalty_hash_1,
+                    "Variant B penalty sweep for breach #2 must be a distinct transaction from penalty #1"
+                );
+                (breach_hash_2, breach_2_cap, breach_2_udt, penalty_hash_2)
+            };
+
+        // Step 5: Strict canonical chain, witness, CKB & SimpleUDT conservation, and state audits.
+        let final_penalty_block = match self.runtime.chain.tx_status(final_penalty_hash) {
+            Some(TxStatus::Committed(block_num, ..)) => block_num,
+            other => anyhow::bail!(
+                "expected final penalty tx {final_penalty_hash} to be Committed, got {other:?}"
+            ),
+        };
+        ensure!(
+            final_penalty_block > penalty_1_block,
+            "final penalty tx {final_penalty_hash} must confirm on a strictly higher block after reorg (before={penalty_1_block}, after={final_penalty_block})"
+        );
+        ensure!(
+            self.runtime.chain.confirmed_spend(&funding) == Some(canonical_breach_hash)
+                && self.runtime.chain.commitment_spend(canonical_breach_hash)
+                    == Some(final_penalty_hash)
+                && self.runtime.chain.commitment_settled(canonical_breach_hash),
+            "canonical chain must contain final penalty sweep {final_penalty_hash} spending {canonical_breach_hash}"
+        );
+
+        let final_penalty_tx = self
+            .runtime
+            .chain
+            .confirmed_transaction(final_penalty_hash)
+            .context("missing confirmed final penalty sweep transaction")?;
+        let final_w0 = final_penalty_tx
+            .witnesses()
+            .get(0)
+            .context("final penalty sweep missing witness 0")?;
+        ensure!(
+            final_w0.raw_data().get(16) == Some(&0x00),
+            "final penalty sweep witness did not use revocation unlock_count=0x00"
+        );
+        let penalty_output = final_penalty_tx
+            .output(0)
+            .context("final penalty sweep missing output 0")?;
+        ensure!(
+            penalty_output.lock() == victim_shutdown_lock,
+            "final penalty sweep output 0 did not pay to honest victim shutdown lock"
+        );
+        let penalty_ckb = u128::from(Unpack::<u64>::unpack(&penalty_output.capacity()));
+        ensure!(
+            penalty_ckb + 100_000_000 >= canonical_breach_cap,
+            "final penalty sweep CKB output {penalty_ckb} too small for commitment capacity {canonical_breach_cap}"
+        );
+
+        let cheater_ckb_after = self.runtime.chain.lock_capacity(&cheater_shutdown_lock);
+        let victim_ckb_after = self.runtime.chain.lock_capacity(&victim_shutdown_lock);
+        let fee_payer_ckb_after = self.runtime.chain.lock_capacity(&fee_payer_lock);
+
+        if cheater_shutdown_lock != victim_shutdown_lock {
+            ensure!(
+                cheater_ckb_after == cheater_ckb_before,
+                "cheater CKB balance changed after revoked breach reorg: before={cheater_ckb_before} after={cheater_ckb_after}"
+            );
+        }
+        if let Some(script) = udt_script.as_ref() {
+            ensure!(
+                penalty_output.type_().to_opt().as_ref() == Some(script),
+                "SimpleUDT penalty sweep output 0 missing SimpleUDT type script"
+            );
+            let penalty_data = final_penalty_tx
+                .outputs_data()
+                .get(0)
+                .context("SimpleUDT penalty sweep missing output data 0")?
+                .raw_data();
+            ensure!(
+                penalty_data.len() >= 16,
+                "SimpleUDT penalty sweep output data too short: {}",
+                penalty_data.len()
+            );
+            let penalty_udt =
+                u128::from_le_bytes(penalty_data[..16].try_into().expect("16-byte UDT amount"));
+            ensure!(
+                penalty_udt == total_udt_balance && penalty_udt == canonical_breach_udt,
+                "SimpleUDT penalty sweep amount mismatch: output={penalty_udt} expected={total_udt_balance} breach={canonical_breach_udt}"
+            );
+            let victim_udt_after = self
+                .runtime
+                .chain
+                .lock_udt_balance(&victim_shutdown_lock, script);
+            let cheater_udt_after = self
+                .runtime
+                .chain
+                .lock_udt_balance(&cheater_shutdown_lock, script);
+            ensure!(
+                victim_udt_after == victim_udt_before + total_udt_balance,
+                "SimpleUDT conservation violation on victim lock: before={victim_udt_before} after={victim_udt_after} expected_delta={total_udt_balance}"
+            );
+            ensure!(
+                cheater_udt_after == cheater_udt_before,
+                "cheater gained SimpleUDT from revoked breach: before={cheater_udt_before} after={cheater_udt_after}"
+            );
+            ensure!(
+                fee_payer_ckb_after < fee_payer_ckb_before,
+                "watchtower fee wallet did not pay fee for SimpleUDT penalty resweep: before={fee_payer_ckb_before} after={fee_payer_ckb_after}"
+            );
+        } else {
+            ensure!(
+                penalty_output.type_().is_none(),
+                "CKB penalty sweep output 0 unexpectedly carried a type script"
+            );
+            if victim_shutdown_lock != fee_payer_lock {
+                ensure!(
+                    victim_ckb_after == victim_ckb_before + penalty_ckb,
+                    "CKB conservation violation on victim shutdown lock: before={victim_ckb_before} after={victim_ckb_after} expected_delta={penalty_ckb}"
+                );
+                ensure!(
+                    fee_payer_ckb_after < fee_payer_ckb_before,
+                    "watchtower fee wallet did not pay fee for CKB penalty resweep: before={fee_payer_ckb_before} after={fee_payer_ckb_after}"
+                );
+            } else {
+                ensure!(
+                    victim_ckb_after + 100_000_000 >= victim_ckb_before + penalty_ckb
+                        && victim_ckb_after < victim_ckb_before + penalty_ckb,
+                    "CKB conservation violation on combined victim/fee lock: before={victim_ckb_before} after={victim_ckb_after} penalty={penalty_ckb}"
+                );
+            }
+        }
+
+        // Verify both endpoints settle cleanly with zero leaked TLCs and no stuck watchtower state.
+        self.scan_onchain([cheater, victim])?;
+        self.until(
+            "victim and cheater converge after revoked breach reorg penalty resweep",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([cheater, victim])?;
+                }
+                let converged = [cheater, victim].into_iter().all(|node| {
+                    s.runtime.channel(node, &ch).is_some_and(|st| {
+                        st.is_closed()
+                            && !st.is_waiting_onchain_settlement()
+                            && st.tlc_state.all_tlcs().next().is_none()
+                    })
+                });
+                Ok(converged.then_some(()))
+            },
+        )?;
+
+        self.coverage.hit("swarm_revoked_breach_reorg_resweep");
+        self.runtime.note(format_args!(
+            "breach-reorg probe PASSED ({asset_label}, {variant_label}, tower={tower_mode:?}, shared={shared_tower}): {} swept {canonical_breach_hash} via {final_penalty_hash}@blk{final_penalty_block} ckb={penalty_ckb} udt={total_udt_balance}",
+            NAMES[victim]
+        ));
+        Ok(())
+    }
 }
