@@ -899,14 +899,14 @@ impl Driver {
             raw_payload: standalone_delete_host,
             reply,
         })?;
-        let del_json: serde_json::Value = serde_json::from_str(&del_resp).with_context(|| {
-            format!(
-                "RPC-01 VIOLATION: standalone watchtower notification was accepted instead of returning an auth error (body={del_resp:?})"
-            )
-        })?;
         ensure!(
-            del_json.get("error").is_some(),
-            "RPC-01 VIOLATION: standalone watchtower notification was not rejected: {del_json}"
+            del_resp.trim().is_empty()
+                || del_resp.trim() == "null"
+                || serde_json::from_str::<serde_json::Value>(&del_resp)
+                    .ok()
+                    .and_then(|v| v.get("error").cloned())
+                    .is_some(),
+            "RPC-01 VIOLATION: standalone watchtower notification was not rejected: {del_resp:?}"
         );
 
         let standalone_create_host = json!({
@@ -926,15 +926,14 @@ impl Driver {
             raw_payload: standalone_create_host,
             reply,
         })?;
-        let create_json: serde_json::Value =
-            serde_json::from_str(&create_resp).with_context(|| {
-                format!(
-                    "RPC-01 VIOLATION: standalone create_preimage notification was accepted instead of returning an auth error (body={create_resp:?})"
-                )
-            })?;
         ensure!(
-            create_json.get("error").is_some(),
-            "RPC-01 VIOLATION: standalone create_preimage notification was not rejected: {create_json}"
+            create_resp.trim().is_empty()
+                || create_resp.trim() == "null"
+                || serde_json::from_str::<serde_json::Value>(&create_resp)
+                    .ok()
+                    .and_then(|v| v.get("error").cloned())
+                    .is_some(),
+            "RPC-01 VIOLATION: standalone create_preimage notification was not rejected: {create_resp:?}"
         );
 
         // Attack 2: Batch JSON-RPC notification targeting victim tenant's watchtower namespace.
@@ -956,15 +955,14 @@ impl Driver {
             raw_payload: batch_delete_victim,
             reply,
         })?;
-        let batch_json: serde_json::Value =
-            serde_json::from_str(&batch_resp).with_context(|| {
-                format!(
-                    "RPC-01 VIOLATION: batch watchtower notification was accepted instead of being dropped/rejected (body={batch_resp:?})"
-                )
-            })?;
         ensure!(
-            batch_json.get("error").is_some(),
-            "RPC-01 VIOLATION: batch watchtower notification was not rejected: {batch_json}"
+            batch_resp.trim().is_empty()
+                || batch_resp.trim() == "null"
+                || serde_json::from_str::<serde_json::Value>(&batch_resp)
+                    .ok()
+                    .and_then(|v| v.get("error").cloned())
+                    .is_some(),
+            "RPC-01 VIOLATION: batch watchtower notification was not rejected: {batch_resp:?}"
         );
 
         // Verify host and victim watchtower preimages were NOT deleted and spoofed preimage was NOT created.

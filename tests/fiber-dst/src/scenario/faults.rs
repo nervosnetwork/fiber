@@ -268,10 +268,12 @@ impl Driver {
         }
 
         let temporary = self.begin_open(opener, acceptor, FUNDING_AMOUNT / 10, 0, false)?;
+        // Fail opener's `Fund` request after a short delay so `accept_open` returns
+        // `new_channel_id` and `ProtocolPause` is armed on `acceptor` before `TxAbort` arrives.
         let ckb_fault = Fault::Chain {
             node: opener,
             request: None,
-            fault: ChainFault::Offline,
+            fault: ChainFault::Timeout(Duration::from_millis(20)),
         }
         .inject(&mut self.runtime)?;
         let reply = self.accept_open(acceptor, temporary, FUNDING_AMOUNT / 10)?;
@@ -287,10 +289,14 @@ impl Driver {
             preceding_hits: 0,
         }
         .inject(&mut self.runtime)?;
-        self.until(
-            "opening cut FundingAbortDeletedBeforeWatchtowerNotify hit",
-            |s| Ok(injection.hit(&s.runtime).then_some(())),
-        )?;
+        let deadline = self.runtime.elapsed() + Duration::from_secs(45);
+        while !injection.hit(&self.runtime) {
+            ensure!(
+                self.runtime.elapsed() < deadline,
+                "timed out waiting for opening cut FundingAbortDeletedBeforeWatchtowerNotify hit"
+            );
+            self.step()?;
+        }
         self.coverage
             .hit("pause:FundingAbortDeletedBeforeWatchtowerNotify");
         self.coverage

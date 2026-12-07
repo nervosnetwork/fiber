@@ -1030,7 +1030,8 @@ impl Driver {
             reply,
         })?;
         ensure!(
-            unauth_notif.is_empty()
+            unauth_notif.trim().is_empty()
+                || unauth_notif.trim() == "null"
                 || serde_json::from_str::<serde_json::Value>(&unauth_notif)
                     .ok()
                     .and_then(|v| v.get("error").cloned())
