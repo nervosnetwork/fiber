@@ -1556,10 +1556,7 @@ fn payment_cut_target_for_channel(state: &ChannelActorState, point: ProtocolPoin
         | ProtocolPoint::CommitmentSignedPersisted
         | ProtocolPoint::RemoveConfirmedBeforeRelay => state.any_tlc_pending(),
         ProtocolPoint::InboundCommittedBeforeApplyAdd => {
-            state.tlc_state.received_tlcs.tlcs.iter().any(|tlc| {
-                tlc.removed_reason.is_none()
-                    && !tlc.applied_flags.contains(fnn::fiber::AppliedFlags::ADD)
-            })
+            state.any_tlc_pending() || state.tlc_state.waiting_ack
         }
         ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify
         | ProtocolPoint::AttemptPreimagePersistedBeforeSession

@@ -886,6 +886,12 @@ impl Driver {
             return Ok(());
         };
 
+        // ~35% of triggers exercise unconfirmed funding-tx abandonment (simulating permanent
+        // eviction / double-spend before confirmation) and verify clean dual-endpoint teardown.
+        if rng.random_bool(0.35) {
+            return self.run_funding_unconfirmed_abandon_variant(a, b);
+        }
+
         let edge = self.public_edge(a, b, FUNDING_AMOUNT, 0)?;
         let channel = edge.channel;
         let funding_tx_hash = edge.funding_tx;
@@ -1091,6 +1097,100 @@ impl Driver {
         self.coverage.hit("chaos_funding_confirm_reorg");
         self.runtime.note(format_args!(
             "funding-reorg probe passed channel={channel} H={initial_height}->H_new={new_height}"
+        ));
+        Ok(())
+    }
+
+    fn run_funding_unconfirmed_abandon_variant(&mut self, a: usize, b: usize) -> Result<()> {
+        struct SendTxOfflineGuard {
+            a_access: crate::chain_fault::SimulatedChainAccess,
+            b_access: crate::chain_fault::SimulatedChainAccess,
+        }
+        impl Drop for SendTxOfflineGuard {
+            fn drop(&mut self) {
+                self.a_access.set_for(
+                    crate::chain_fault::ChainEndpoint::Actor,
+                    "SendTx",
+                    ChainFault::Healthy,
+                );
+                self.b_access.set_for(
+                    crate::chain_fault::ChainEndpoint::Actor,
+                    "SendTx",
+                    ChainFault::Healthy,
+                );
+            }
+        }
+        self.runtime.chain_access[a].set_for(
+            crate::chain_fault::ChainEndpoint::Actor,
+            "SendTx",
+            ChainFault::Offline,
+        );
+        self.runtime.chain_access[b].set_for(
+            crate::chain_fault::ChainEndpoint::Actor,
+            "SendTx",
+            ChainFault::Offline,
+        );
+        let send_tx_guard = SendTxOfflineGuard {
+            a_access: self.runtime.chain_access[a].clone(),
+            b_access: self.runtime.chain_access[b].clone(),
+        };
+
+        let temporary = self.begin_open(a, b, FUNDING_AMOUNT / 10, 0, false)?;
+        let reply = self.accept_open(b, temporary, FUNDING_AMOUNT / 10)?;
+        let response = self.reply("funding unconfirmed abandon accept channel", reply)?;
+        let channel = response.new_channel_id;
+        ensure!(response.old_channel_id == temporary && temporary != channel);
+
+        // Wait until opener has built and signed the funding tx while `SendTx` is held offline.
+        let funding_tx_hash = self.until("funding unconfirmed signed tx ready", |s| {
+            let Some(st) = s.runtime.channel(a, &channel) else {
+                return Ok(None);
+            };
+            if st.is_ready() || st.funding_tx_confirmed_at.is_some() {
+                return Ok(None);
+            }
+            let Some(funding_tx) = st
+                .funding_tx
+                .as_ref()
+                .map(|tx| ckb_types::prelude::IntoTransactionView::into_view(tx.clone()))
+            else {
+                return Ok(None);
+            };
+            Ok(Some(Hash256::from(funding_tx.hash())))
+        })?;
+        ensure!(
+            self.runtime.chain.tx_status(funding_tx_hash).is_none(),
+            "funding unconfirmed abandon expected unconfirmed funding tx {funding_tx_hash}"
+        );
+
+        // Abandon the unconfirmed channel on opener (as after permanent mempool eviction /
+        // funding input double-spend) and verify both endpoints clean up with zero zombie state.
+        let abandon_reply = self.runtime.request(a, |reply| {
+            FiberActorCommand::AbandonChannel(channel, reply)
+        })?;
+        self.reply("funding unconfirmed abandon channel", abandon_reply)?;
+        self.until(
+            "funding unconfirmed channel aborted cleanly on both endpoints",
+            |s| {
+                let aborted = s.runtime.funding_record_absent(a, temporary)?
+                    && s.runtime.funding_record_absent(a, channel)?
+                    && s.runtime.funding_record_absent(b, channel)?;
+                Ok(aborted.then_some(()))
+            },
+        )?;
+        drop(send_tx_guard);
+        ensure!(
+            self.runtime.chain.tx_status(funding_tx_hash).is_none(),
+            "abandoned unconfirmed funding tx {funding_tx_hash} must not be confirmed"
+        );
+        self.drain_external_watchtowers()?;
+        crate::oracle::OpeningRecordOracle::audit(&self.runtime)?;
+        crate::oracle::WatchtowerWatchSetOracle::audit(&self.runtime)?;
+        crate::oracle::ConsistencyOracle::audit(&self.runtime, &[], &[])?;
+        self.coverage.hit("chaos_funding_unconfirmed_abandon");
+        self.runtime.note(format_args!(
+            "funding-unconfirmed-abandon probe passed {}->{} channel={channel} tx={funding_tx_hash}",
+            NAMES[a], NAMES[b]
         ));
         Ok(())
     }
