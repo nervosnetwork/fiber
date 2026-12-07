@@ -739,15 +739,43 @@ where
         self.history.reset();
     }
 
+    fn validated_channel_update_info(channel_update: &ChannelUpdate) -> Option<ChannelUpdateInfo> {
+        // the channel_update RPC has already checked the tlc_expiry_delta is in the range
+        // but a malicious node may send a channel update with a too large expiry delta
+        // which makes the network graph contains a channel update with a too large expiry delta.
+        // We need to check it again here to avoid any malicious channel update
+        // Note: we don't check the tlc_expiry_delta is too small here, because it does not effect
+        // the path finding, and a too small tlc_expiry_delta only makes the hop itself more risky.
+        if channel_update.tlc_expiry_delta > MAX_PAYMENT_TLC_EXPIRY_LIMIT {
+            error!(
+                "Channel update has too large expiry delta: {} > {}, channel update: {:?}",
+                channel_update.tlc_expiry_delta, MAX_PAYMENT_TLC_EXPIRY_LIMIT, &channel_update
+            );
+            return None;
+        }
+        if channel_update.tlc_fee_proportional_millionths > u64::MAX as u128 {
+            error!(
+                "Channel update has too large fee rate: {} > {}, channel update: {:?}",
+                channel_update.tlc_fee_proportional_millionths,
+                u64::MAX,
+                &channel_update
+            );
+            return None;
+        }
+        Some(ChannelUpdateInfo::from(channel_update))
+    }
+
     fn load_channel_updates_from_store(&self, channel_info: &mut ChannelInfo) {
         let channel_update_of_node1 = self
             .store
             .get_latest_channel_update(&channel_info.channel_outpoint, true)
-            .map(Into::into);
+            .as_ref()
+            .and_then(Self::validated_channel_update_info);
         let channel_update_of_node2 = self
             .store
             .get_latest_channel_update(&channel_info.channel_outpoint, false)
-            .map(Into::into);
+            .as_ref()
+            .and_then(Self::validated_channel_update_info);
         channel_info.update_of_node1 = channel_update_of_node1;
         channel_info.update_of_node2 = channel_update_of_node2;
     }
@@ -835,28 +863,7 @@ where
     }
 
     fn process_channel_update(&mut self, channel_update: ChannelUpdate) -> Option<Cursor> {
-        // the channel_update RPC has already checked the tlc_expiry_delta is in the range
-        // but a malicious node may send a channel update with a too large expiry delta
-        // which makes the network graph contains a channel update with a too large expiry delta.
-        // We need to check it again here to avoid any malicious channel update
-        // Note: we don't check the tlc_expiry_delta is too small here, because it does not effect
-        // the path finding, and a too small tlc_expiry_delta only makes the hop itself more risky.
-        if channel_update.tlc_expiry_delta > MAX_PAYMENT_TLC_EXPIRY_LIMIT {
-            error!(
-                "Channel update has too large expiry delta: {} > {}, channel update: {:?}",
-                channel_update.tlc_expiry_delta, MAX_PAYMENT_TLC_EXPIRY_LIMIT, &channel_update
-            );
-            return None;
-        }
-        if channel_update.tlc_fee_proportional_millionths > u64::MAX as u128 {
-            error!(
-                "Channel update has too large fee rate: {} > {}, channel update: {:?}",
-                channel_update.tlc_fee_proportional_millionths,
-                u64::MAX,
-                &channel_update
-            );
-            return None;
-        }
+        let channel_update_info = Self::validated_channel_update_info(&channel_update)?;
         match self.get_channel(&channel_update.channel_outpoint) {
             Some(channel)
                 if !self
@@ -891,7 +898,7 @@ where
                     "Saving new channel update to the graph: {:?}",
                     &channel_update
                 );
-                *update_info = Some(ChannelUpdateInfo::from(&channel_update));
+                *update_info = Some(channel_update_info);
                 self.history.process_channel_update(&channel_update);
                 return Some(cursor);
             }
