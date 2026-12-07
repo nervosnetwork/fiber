@@ -1745,6 +1745,13 @@ impl VerifiedSpentOutpoints {
     }
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum SpentOutpointCheckOutcome {
+    UntrackedOrLive,
+    ConfirmedSpent,
+    Inconclusive,
+}
+
 fn advance_cursor(latest: &mut Option<Cursor>, cursor: Cursor) {
     *latest = Some(match latest.take() {
         Some(existing) if existing > cursor => existing,
@@ -1800,35 +1807,44 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         }
     }
 
-    async fn is_stale_channel_update_for_spent_outpoint(
+    async fn check_channel_update_for_spent_outpoint(
         &mut self,
         message: &BroadcastMessage,
-    ) -> bool {
+        live_cell_cache: &mut HashMap<OutPoint, Option<bool>>,
+    ) -> SpentOutpointCheckOutcome {
         let BroadcastMessage::ChannelUpdate(channel_update) = message else {
-            return false;
+            return SpentOutpointCheckOutcome::UntrackedOrLive;
         };
         if channel_update.chain_hash != get_chain_hash()
             || channel_update.timestamp > max_acceptable_gossip_message_timestamp()
+            || channel_update.signature.is_none()
             || !self
                 .verified_spent_channel_outpoints
                 .contains(&channel_update.channel_outpoint)
         {
-            return false;
+            return SpentOutpointCheckOutcome::UntrackedOrLive;
         }
         // Revalidate cached spent outpoints against current CKB chain state before dropping a
         // ChannelUpdate or advancing the sync cursor: a reorganization may have restored the cell.
-        match self
-            .chain_client
-            .is_live_cell(channel_update.channel_outpoint.clone())
-            .await
-        {
-            Ok(false) => true,
-            Ok(true) => {
+        let is_live = if let Some(&cached) = live_cell_cache.get(&channel_update.channel_outpoint) {
+            cached
+        } else {
+            let result = self
+                .chain_client
+                .is_live_cell(channel_update.channel_outpoint.clone())
+                .await
+                .ok();
+            live_cell_cache.insert(channel_update.channel_outpoint.clone(), result);
+            result
+        };
+        match is_live {
+            Some(false) => SpentOutpointCheckOutcome::ConfirmedSpent,
+            Some(true) => {
                 self.verified_spent_channel_outpoints
                     .remove(&channel_update.channel_outpoint);
-                false
+                SpentOutpointCheckOutcome::UntrackedOrLive
             }
-            Err(_) => false,
+            None => SpentOutpointCheckOutcome::Inconclusive,
         }
     }
 
@@ -2421,24 +2437,36 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         let mut to_verify: Vec<(BroadcastMessage, bool)> = Vec::with_capacity(messages.len());
         let mut deferred_channel_updates: Vec<ChannelUpdate> = Vec::new();
         let mut no_deps_channel_updates: Vec<ChannelUpdate> = Vec::new();
-        let mut duplicate_pending_channel_updates: Vec<ChannelUpdate> = Vec::new();
+        let mut newly_confirmed_spent_outpoints: HashSet<OutPoint> = HashSet::new();
+        let mut live_cell_cache: HashMap<OutPoint, Option<bool>> = HashMap::new();
 
         for message in messages {
-            if self
-                .is_stale_channel_update_for_spent_outpoint(&message)
+            match self
+                .check_channel_update_for_spent_outpoint(&message, &mut live_cell_cache)
                 .await
             {
-                self.remove_pending_message(&message, &[*peer]);
-                observe_rejected_broadcast_message("verify_stale_channel_announcement");
-                trace!(
-                    "Dropping stale channel update {:?} for verified spent outpoint without penalizing peer {:?}",
-                    message,
-                    peer
-                );
-                if let BroadcastMessage::ChannelUpdate(channel_update) = &message {
-                    advance_cursor(&mut latest_validated_cursor, channel_update.cursor());
+                SpentOutpointCheckOutcome::ConfirmedSpent => {
+                    self.remove_pending_message(&message, &[*peer]);
+                    observe_rejected_broadcast_message("verify_stale_channel_announcement");
+                    trace!(
+                        "Dropping stale channel update {:?} for verified spent outpoint without penalizing peer {:?}",
+                        message,
+                        peer
+                    );
+                    if let BroadcastMessage::ChannelUpdate(channel_update) = &message {
+                        advance_cursor(&mut latest_validated_cursor, channel_update.cursor());
+                    }
+                    continue;
                 }
-                continue;
+                SpentOutpointCheckOutcome::Inconclusive => {
+                    skipped_ckb_deferred += 1;
+                    warn!(
+                        "Deferred active sync spent-outpoint revalidation for {:?} from peer {:?}",
+                        message, peer
+                    );
+                    continue;
+                }
+                SpentOutpointCheckOutcome::UntrackedOrLive => {}
             }
 
             if !matches!(
@@ -2489,20 +2517,28 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                 }
                 Ok(InsertMessageStatus::Duplicate) => {
                     observe_duplicate_broadcast_message();
-                    match get_existing_broadcast_message(&message, &self.store) {
-                        Some(_) => {
-                            if let Some(cursor) = self.cursor_for_known_message(&message) {
-                                advance_cursor(&mut latest_validated_cursor, cursor);
-                            }
-                            continue;
+                    if get_existing_newer_broadcast_message(&message, &self.store).is_some() {
+                        if let Some(cursor) = self.cursor_for_known_message(&message) {
+                            advance_cursor(&mut latest_validated_cursor, cursor);
                         }
-                        None => {
-                            if let BroadcastMessage::ChannelUpdate(channel_update) = message {
-                                duplicate_pending_channel_updates.push(channel_update);
-                            }
-                            continue;
-                        }
+                        continue;
                     }
+                    if !self.has_dependencies_available(&message) {
+                        skipped_no_deps += 1;
+                        observe_missing_dependency_message(broadcast_message_type(&message));
+                        if let BroadcastMessage::ChannelUpdate(channel_update) = message {
+                            no_deps_channel_updates.push(channel_update);
+                        }
+                        continue;
+                    }
+                    if self.should_defer_message_verification(&message) {
+                        skipped_deferred += 1;
+                        if let BroadcastMessage::ChannelUpdate(channel_update) = message {
+                            deferred_channel_updates.push(channel_update);
+                        }
+                        continue;
+                    }
+                    to_verify.push((message, false));
                 }
                 Err(error @ GossipMessageProcessingError::NewerMessageSaved(_)) => {
                     observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
@@ -2588,6 +2624,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         if let BroadcastMessage::ChannelAnnouncement(ca) = &message {
                             self.verified_spent_channel_outpoints
                                 .insert(ca.channel_outpoint.clone());
+                            newly_confirmed_spent_outpoints.insert(ca.channel_outpoint.clone());
                             self.remove_pending_channel_updates_for_outpoint(&ca.channel_outpoint);
                         }
                         observe_rejected_broadcast_message(
@@ -2649,14 +2686,11 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         }
 
         for channel_update in deferred_channel_updates {
-            if self
-                .verified_spent_channel_outpoints
-                .contains(&channel_update.channel_outpoint)
-            {
+            if newly_confirmed_spent_outpoints.contains(&channel_update.channel_outpoint) {
                 skipped_deferred = skipped_deferred.saturating_sub(1);
                 observe_rejected_broadcast_message("verify_stale_channel_announcement");
                 trace!(
-                    "Dropping deferred stale channel update {:?} for verified spent outpoint without penalizing peer {:?}",
+                    "Dropping deferred stale channel update {:?} for newly confirmed spent outpoint without penalizing peer {:?}",
                     channel_update,
                     peer
                 );
@@ -2664,28 +2698,11 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             }
         }
         for channel_update in no_deps_channel_updates {
-            if self
-                .verified_spent_channel_outpoints
-                .contains(&channel_update.channel_outpoint)
-            {
+            if newly_confirmed_spent_outpoints.contains(&channel_update.channel_outpoint) {
                 skipped_no_deps = skipped_no_deps.saturating_sub(1);
                 observe_rejected_broadcast_message("verify_stale_channel_announcement");
                 trace!(
-                    "Dropping stale channel update {:?} for verified spent outpoint without penalizing peer {:?}",
-                    channel_update,
-                    peer
-                );
-                advance_cursor(&mut latest_validated_cursor, channel_update.cursor());
-            }
-        }
-        for channel_update in duplicate_pending_channel_updates {
-            if self
-                .verified_spent_channel_outpoints
-                .contains(&channel_update.channel_outpoint)
-            {
-                observe_rejected_broadcast_message("verify_stale_channel_announcement");
-                trace!(
-                    "Dropping duplicate stale channel update {:?} for verified spent outpoint without penalizing peer {:?}",
+                    "Dropping stale channel update {:?} for newly confirmed spent outpoint without penalizing peer {:?}",
                     channel_update,
                     peer
                 );
@@ -2694,7 +2711,9 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         }
 
         self.broadcast_messages(&verified_messages);
-        if skipped_no_deps > 0 || skipped_deferred > 0 || skipped_ckb_deferred > 0 {
+        if let Some(ActiveSyncSaveMessagesResult::Rejected(violation)) = result {
+            ActiveSyncSaveMessagesResult::Rejected(violation)
+        } else if skipped_no_deps > 0 || skipped_deferred > 0 || skipped_ckb_deferred > 0 {
             ActiveSyncSaveMessagesResult::Pending
         } else {
             result.unwrap_or_else(|| {
@@ -2969,11 +2988,17 @@ impl<
 
             ExtendedGossipMessageStoreMessage::SaveMessages(peer, messages) => {
                 let now_ms = now_timestamp_as_millis_u64();
+                let mut live_cell_cache = HashMap::new();
                 for message in messages {
-                    if state
-                        .is_stale_channel_update_for_spent_outpoint(&message)
-                        .await
-                    {
+                    if matches!(
+                        state
+                            .check_channel_update_for_spent_outpoint(
+                                &message,
+                                &mut live_cell_cache,
+                            )
+                            .await,
+                        SpentOutpointCheckOutcome::ConfirmedSpent
+                    ) {
                         state.remove_pending_message(&message, &[peer]);
                         observe_rejected_broadcast_message("verify_stale_channel_announcement");
                         trace!(
