@@ -501,28 +501,42 @@ impl Chaos {
             NAMES[node],
             preceding_hits + 1
         ));
-        let watched_payment = matches!(
-            point,
+        let watched_payment = match point {
             ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify
-                | ProtocolPoint::AttemptPreimagePersistedBeforeSession
-                | ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck
-        )
-        .then(|| {
-            harness.channel(node, &channel).and_then(|state| {
+            | ProtocolPoint::AttemptPreimagePersistedBeforeSession
+            | ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck => {
+                harness.channel(node, &channel).and_then(|state| {
+                    state
+                        .tlc_state
+                        .offered_tlcs
+                        .tlcs
+                        .iter()
+                        .find(|tlc| {
+                            tlc.attempt_id.is_some()
+                                && tlc.forwarding_tlc.is_none()
+                                && tlc.removed_reason.is_none()
+                        })
+                        .map(|tlc| tlc.payment_hash)
+                })
+            }
+            ProtocolPoint::ForwardFulfill => harness.channel(node, &channel).and_then(|state| {
                 state
                     .tlc_state
                     .offered_tlcs
                     .tlcs
                     .iter()
+                    .chain(state.session.remove_effects.iter().map(|(tlc, _)| tlc))
                     .find(|tlc| {
-                        tlc.attempt_id.is_some()
-                            && tlc.forwarding_tlc.is_none()
-                            && tlc.removed_reason.is_none()
+                        tlc.forwarding_tlc.is_some()
+                            && !matches!(
+                                tlc.removed_reason,
+                                Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFail(_))
+                            )
                     })
                     .map(|tlc| tlc.payment_hash)
-            })
-        })
-        .flatten();
+            }),
+            _ => None,
+        };
         coverage.arm(format!("pause:{point:?}"));
         self.cuts.push(Cut {
             node,
@@ -685,13 +699,21 @@ impl Chaos {
                     ProtocolPoint::ForwardFulfill => harness
                         .channel(cut.node, &cut.channel)
                         .is_some_and(|state| {
-                            state.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
-                                tlc.forwarding_tlc.is_some()
-                                    && !matches!(
-                                        tlc.removed_reason,
-                                        Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFail(_))
-                                    )
-                            })
+                            state
+                                .tlc_state
+                                .offered_tlcs
+                                .tlcs
+                                .iter()
+                                .chain(state.session.remove_effects.iter().map(|(tlc, _)| tlc))
+                                .any(|tlc| {
+                                    tlc.forwarding_tlc.is_some()
+                                        && !matches!(
+                                            tlc.removed_reason,
+                                            Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFail(
+                                                _
+                                            ))
+                                        )
+                                })
                         }),
                     ProtocolPoint::CommitmentAck
                     | ProtocolPoint::CommitmentSignedPersisted
@@ -705,7 +727,24 @@ impl Chaos {
                     | ProtocolPoint::AttemptPreimagePersistedBeforeSession
                     | ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck => harness
                         .channel(cut.node, &cut.channel)
-                        .is_some_and(|state| has_payer_attempt_work(&state)),
+                        .is_some_and(|state| {
+                            state
+                                .tlc_state
+                                .offered_tlcs
+                                .tlcs
+                                .iter()
+                                .chain(state.session.remove_effects.iter().map(|(tlc, _)| tlc))
+                                .any(|tlc| {
+                                    tlc.attempt_id.is_some()
+                                        && tlc.forwarding_tlc.is_none()
+                                        && !matches!(
+                                            tlc.removed_reason,
+                                            Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFail(
+                                                _
+                                            ))
+                                        )
+                                })
+                        }),
                     ProtocolPoint::ReestablishBeforePersist => harness
                         .channel(cut.node, &cut.channel)
                         .is_none_or(|state| state.reestablishing),
@@ -750,12 +789,19 @@ impl Chaos {
                     }
                 } else {
                     if let Some(payment_hash) = cut.watched_payment {
-                        let payment_succeeded = harness.store(cut.node).is_ok_and(|store| {
-                            store.get_persisted_payment_status(
-                                fnn::fiber_types::PaymentSessionKey::from(payment_hash),
-                            ) == Some(fnn::fiber::PaymentStatus::Success)
-                        });
-                        if !payment_succeeded {
+                        let should_have_fired =
+                            if matches!(cut.point, ProtocolPoint::ForwardFulfill) {
+                                harness
+                                    .store(cut.node)
+                                    .is_ok_and(|store| store.get_preimage(&payment_hash).is_some())
+                            } else {
+                                harness.store(cut.node).is_ok_and(|store| {
+                                    store.get_persisted_payment_status(
+                                        fnn::fiber_types::PaymentSessionKey::from(payment_hash),
+                                    ) == Some(fnn::fiber::PaymentStatus::Success)
+                                })
+                            };
+                        if !should_have_fired {
                             coverage.disarm(format!("pause:{:?}", cut.point));
                         }
                     }
@@ -1551,7 +1597,14 @@ fn payment_cut_target_for_channel(state: &ChannelActorState, point: ProtocolPoin
             .offered_tlcs
             .tlcs
             .iter()
-            .any(|tlc| tlc.forwarding_tlc.is_some() && tlc.removed_reason.is_none()),
+            .chain(state.session.remove_effects.iter().map(|(tlc, _)| tlc))
+            .any(|tlc| {
+                tlc.forwarding_tlc.is_some()
+                    && !matches!(
+                        tlc.removed_reason,
+                        Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFail(_))
+                    )
+            }),
         ProtocolPoint::CommitmentAck
         | ProtocolPoint::CommitmentSignedPersisted
         | ProtocolPoint::RemoveConfirmedBeforeRelay => state.any_tlc_pending(),

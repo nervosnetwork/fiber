@@ -1509,7 +1509,7 @@ impl Driver {
         Ok(())
     }
 
-    fn wait_all_ready_channels_reestablished(&mut self, label: &str) -> Result<()> {
+    pub(super) fn wait_all_ready_channels_reestablished(&mut self, label: &str) -> Result<()> {
         self.until(label, |s| {
             let stuck = (0..s.runtime.peers.len()).any(|node| {
                 if !s.runtime.node_available(node) {
