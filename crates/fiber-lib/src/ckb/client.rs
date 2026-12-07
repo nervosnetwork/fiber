@@ -126,10 +126,8 @@ pub trait CkbChainClient: Send + Sync {
     ) -> Result<Option<GetShutdownTxResponse>, anyhow::Error>;
     async fn is_live_cell(
         &self,
-        _out_point: ckb_types::packed::OutPoint,
-    ) -> Result<bool, anyhow::Error> {
-        Ok(true)
-    }
+        out_point: ckb_types::packed::OutPoint,
+    ) -> Result<bool, anyhow::Error>;
 }
 
 #[derive(Clone)]

@@ -77,6 +77,13 @@ impl CkbChainClient for MockChainClient {
     ) -> Result<Option<GetShutdownTxResponse>, anyhow::Error> {
         Ok(None)
     }
+
+    async fn is_live_cell(
+        &self,
+        _out_point: ckb_types::packed::OutPoint,
+    ) -> Result<bool, anyhow::Error> {
+        Err(anyhow::anyhow!("is_live_cell not configured"))
+    }
 }
 
 struct TestChainState {
