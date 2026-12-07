@@ -100,8 +100,8 @@ use crate::fiber::delivery::{DeliveryDispatchError, TrampolineForwardingRequest}
 use crate::fiber::fee::{check_open_channel_parameters, check_tlc_delta_with_epochs};
 use crate::fiber::gossip::{GossipConfig, GossipService, SubscribableGossipMessageStore};
 use crate::fiber::onchain_tlc_reconcile::{
-    collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_tlcs,
-    collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
+    collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_fulfilled_tlcs,
+    collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
     confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs, onchain_fulfilled_preimage,
     recover_shutdown_settlement_data_with_superseded, verify_and_select_settlement_data,
@@ -419,6 +419,60 @@ fn should_reconcile_closed_channel_without_live_actor(channel_state: ChannelStat
                     CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::UNCOOPERATIVE_REMOTE
                 )
     )
+}
+
+fn matches_cooperative_close_tx(state: &ChannelActorState, tx_hash: &Byte32) -> bool {
+    state
+        .session
+        .closing
+        .as_ref()
+        .and_then(|close| close.transaction.as_ref())
+        .is_some_and(|closing_tx| &closing_tx.calc_tx_hash() == tx_hash)
+}
+
+fn onchain_upstream_relay_already_handled(
+    channel_state: &ChannelActorState,
+    forwarding_tlc_id: u64,
+    reason: &RemoveTlcReason,
+    onchain_outcome_recorded: bool,
+) -> bool {
+    if channel_state.is_closed()
+        && channel_state.is_waiting_onchain_settlement()
+        && matches!(reason, RemoveTlcReason::RemoveTlcFulfill(_))
+    {
+        // A force-closed upstream channel still awaiting on-chain settlement may already have a
+        // matching `removed_reason` before the watchtower durably receives `PreimageCreated`.
+        // Keep retrying until an on-chain outcome is recorded or settlement finishes.
+        return onchain_outcome_recorded;
+    }
+    if onchain_upstream_removed_reason_matches(channel_state, forwarding_tlc_id, reason) {
+        return true;
+    }
+    channel_state.is_closed()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn count_active_hosted_tlcs(channel: &ChannelActorState) -> usize {
+    let pending_delivery = usize::from(channel.has_pending_tlc_delivery());
+    // Cooperative close cannot settle TLCs on-chain, and any closed channel that is no longer
+    // waiting for on-chain settlement has already completed reconciliation (even if a settled TLC
+    // record remains after finalization deletes `shutdown_settlement_record`).
+    if let ChannelState::Closed(flags) = channel.state {
+        if flags.contains(CloseFlags::COOPERATIVE) || !channel.is_waiting_onchain_settlement() {
+            return pending_delivery;
+        }
+    }
+    // Failed/cancelled TLCs remain in `tlc_state` with `removed_confirmed_at` and
+    // `AppliedFlags::REMOVE` until the next commitment calls `clean_up_failed_tlcs`.
+    let active_tlcs = channel
+        .tlc_state
+        .all_tlcs()
+        .filter(|tlc| {
+            !(tlc.removed_confirmed_at.is_some()
+                && tlc.applied_flags.contains(AppliedFlags::REMOVE))
+        })
+        .count();
+    active_tlcs.max(pending_delivery)
 }
 
 #[cfg(test)]
@@ -1351,6 +1405,10 @@ pub enum NetworkServiceEvent {
     ChannelOffline(Pubkey, Hash256, OutPoint),
     ChannelClosed(Pubkey, Hash256, Byte32),
     ChannelAbandon(Hash256),
+    /// An unaccepted inbound channel offer expired from `to_be_accepted_channels`.
+    /// Kept separate from `ChannelAbandon` so watchtower consumers never retire an
+    /// active channel watch if a peer reuses an existing channel ID as a temporary ID.
+    PendingChannelOfferExpired(Hash256),
     ChannelFundingAborted(Hash256),
     // A RevokeAndAck is received from the peer. Other data relevant to this
     // RevokeAndAck message are also assembled here. The watch tower may use this.
@@ -1833,6 +1891,7 @@ where
             channels_funding_lock_script_cache: Default::default(),
             outpoint_channel_map: Default::default(),
             to_be_accepted_channels: ToBeAcceptedChannels::new_with_config(config),
+            orphaned_inbound_offers: Default::default(),
             pending_channels: Default::default(),
             chain_actor: self.chain_actor.clone(),
             chain_client: self.chain_client.clone(),
@@ -1851,6 +1910,8 @@ where
                 external_funding_timeout_seconds: config.external_funding_timeout_seconds,
                 external_funding: Default::default(),
                 is_internal_channel: false,
+                paused_ack_peer_response_wait_ms: 0,
+                paused_close_peer_response_wait_ms: 0,
             },
             inflight_payments: Default::default(),
             pending_trampoline_settlements: Default::default(),
@@ -1869,6 +1930,7 @@ where
             pending_channel_ready_retry_scans: Default::default(),
             pending_remove_tlcs: Default::default(),
             inflight_tracers: Default::default(),
+            published_channel_closed: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             delivery_port: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2090,15 +2152,7 @@ where
                     .await
                 {
                     Ok(()) => {
-                        let auto_accept = if let Some(udt_type_script) =
-                            open_channel.funding_udt_type_script.as_ref()
-                        {
-                            is_udt_type_auto_accept(udt_type_script, open_channel.funding_amount)
-                        } else {
-                            state.auto_accept_channel_ckb_funding_amount > 0
-                                && open_channel.funding_amount
-                                    >= state.open_channel_auto_accept_min_ckb_funding_amount as u128
-                        };
+                        let auto_accept = state.will_auto_accept_open_channel(&open_channel);
                         if auto_accept {
                             let accept_channel = AcceptChannelCommand {
                                 temp_channel_id,
@@ -2740,11 +2794,10 @@ where
             if source_attempt_id != attempt_id {
                 return Ok(());
             }
-            // The source determines the local failure; do not trust a stale event reason.
-            remove_tlc_reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                TlcErr::new(error_code),
-                &tlc.shared_secret,
-            ));
+            // The source determines the local failure; preserve a peer-recorded error packet
+            // when the excluded TLC already received `RemoveTlcFail` before force-close.
+            let has_recorded_fail = tlc.recorded_fail.is_some();
+            remove_tlc_reason = tlc.remove_reason(error_code);
             // A missing payer record cannot accept this chain outcome. Acknowledge it
             // so CheckChannels stops selecting the same TLC.
             let acknowledge = |reason: RemoveTlcReason| {
@@ -2792,12 +2845,14 @@ where
                 acknowledge(remove_tlc_reason)?;
                 return Ok(());
             }
-            local_error = Some(TlcErr::new_channel_fail(
-                error_code,
-                channel.get_local_pubkey(),
-                channel_outpoint.clone(),
-                None,
-            ));
+            if !has_recorded_fail {
+                local_error = Some(TlcErr::new_channel_fail(
+                    error_code,
+                    channel.get_local_pubkey(),
+                    channel_outpoint.clone(),
+                    None,
+                ));
+            }
             completion = Some(PaymentTlcRemoveContext {
                 channel_id,
                 tlc_id,
@@ -3144,7 +3199,11 @@ where
             } => {
                 state.pending_remove_tlcs.remove(&(channel_id, tlc_id));
                 match result {
-                    Ok(()) | Err(ProcessingChannelError::WaitingTlcAck) => {
+                    Ok(()) => {
+                        // Applied live removals already deleted the hold row inside `ChannelActor`
+                        // before replying, so avoid a redundant SQLite delete here.
+                    }
+                    Err(ProcessingChannelError::WaitingTlcAck) => {
                         if let Some(payment_hash) = hold_payment_hash {
                             self.store
                                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc_id);
@@ -3260,6 +3319,7 @@ where
                 let _ = reply.send(Ok(state.inflight_payments.len() as u32));
             }
             FiberActorCommand::GetPendingAcceptChannels(rpc) => {
+                state.prune_expired_to_be_accepted_channels();
                 let pending = state
                     .to_be_accepted_channels
                     .map
@@ -3447,6 +3507,7 @@ where
     ) -> crate::Result<()> {
         match command {
             FiberActorCommand::CheckChannels => {
+                state.prune_expired_to_be_accepted_channels();
                 let now = now_timestamp_as_millis_u64();
 
                 for (_pubkey, channel_id, channel_state) in self.store.get_channel_states(None) {
@@ -3746,23 +3807,55 @@ where
                         match result {
                             Ok(()) | Err(ProcessingChannelError::WaitingTlcAck) => true,
                             Err(err) => {
-                                let already_removed_with_same_reason = self
+                                let upstream_state =
+                                    self.store.get_channel_actor_state(&forwarding_channel_id);
+                                let onchain_outcome_recorded = self
                                     .store
-                                    .get_channel_actor_state(&forwarding_channel_id)
-                                    .is_some_and(|channel_state| {
-                                        onchain_upstream_removed_reason_matches(
-                                            &channel_state,
+                                    .get_onchain_tlc_settlement(
+                                        &forwarding_channel_id,
+                                        TLCId::Received(forwarding_tlc_id),
+                                        &payment_hash,
+                                    )
+                                    .is_some();
+                                let already_handled_upstream =
+                                    upstream_state.as_ref().is_some_and(|channel_state| {
+                                        onchain_upstream_relay_already_handled(
+                                            channel_state,
                                             forwarding_tlc_id,
                                             &reason,
+                                            onchain_outcome_recorded,
                                         )
                                     });
-                                if !already_removed_with_same_reason {
+                                if !already_handled_upstream {
+                                    // If the upstream channel is force-closed and still waiting
+                                    // for on-chain settlement, durably record the preimage and
+                                    // re-notify the watchtower on each retry until the upstream
+                                    // claim settles.
+                                    if let RemoveTlcReason::RemoveTlcFulfill(fulfill) = &reason {
+                                        if upstream_state
+                                            .as_ref()
+                                            .is_some_and(|st| st.is_waiting_onchain_settlement())
+                                        {
+                                            self.store.insert_preimage(
+                                                payment_hash,
+                                                fulfill.payment_preimage,
+                                            );
+                                            myself
+                                                .send_message(FiberActorMessage::new_notification(
+                                                    NetworkServiceEvent::PreimageCreated(
+                                                        payment_hash,
+                                                        fulfill.payment_preimage,
+                                                    ),
+                                                ))
+                                                .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+                                        }
+                                    }
                                     error!(
                                         "Failed to relay on-chain resolved tlc {:?} upstream to channel {:?}: {}; will retry on next maintenance tick",
                                         forwarding_tlc_id, forwarding_channel_id, err
                                     );
                                 }
-                                already_removed_with_same_reason
+                                already_handled_upstream
                             }
                         }
                     }
@@ -4790,10 +4883,20 @@ where
             }
         }
 
-        // Resolve fulfilled TLCs only from confirmed channel-scoped on-chain settlement records.
+        // Resolve fulfilled TLCs only from confirmed channel-scoped on-chain settlement records,
+        // plus offered TLCs whose off-chain fulfillment was already folded into the confirmed
+        // commitment balances before `AppliedFlags::REMOVE` was applied.
         // Forwarded offered TLCs relay upstream before the downstream channel is marked removed;
         // source payments and payee invoices are completed locally.
-        let fulfilled = collect_onchain_fulfilled_tlcs(actor_state, &self.store);
+        let mut fulfilled = collect_onchain_fulfilled_tlcs(actor_state, &self.store);
+        for tlc in collect_onchain_excluded_fulfilled_tlcs(actor_state, &self.store) {
+            if !fulfilled
+                .iter()
+                .any(|existing| existing.tlc_id == tlc.tlc_id)
+            {
+                fulfilled.push(tlc);
+            }
+        }
         let mut invoice_hashes = Vec::new();
         for tlc in fulfilled {
             match tlc.tlc_id {
@@ -4813,12 +4916,19 @@ where
                                 reason: fulfill,
                             },
                         );
+                        payer_effects_applied = false;
                     } else {
                         self.store.insert_preimage(tlc.payment_hash, tlc.preimage);
-                        actor_state
+                        if actor_state
                             .tlc_state
-                            .set_offered_tlc_removed(id, fulfill.clone());
-                        actor_state_changed = true;
+                            .get(&tlc.tlc_id)
+                            .is_some_and(|existing| existing.removed_reason.is_none())
+                        {
+                            actor_state
+                                .tlc_state
+                                .set_offered_tlc_removed(id, fulfill.clone());
+                            actor_state_changed = true;
+                        }
                         if let Some(attempt_id) = tlc.attempt_id {
                             updated_payments.insert(tlc.session_key());
                             if let Err(err) = self
@@ -4837,17 +4947,22 @@ where
                                     tlc.tlc_id, channel_id, err
                                 );
                                 payer_effects_applied = false;
-                            } else {
-                                confirm_onchain_payer_fulfill(
-                                    actor_state,
-                                    OnChainConfirmedPayerTlc {
-                                        upstream_tlc_key: tlc.upstream_tlc_key,
-                                        tlc_id: tlc.tlc_id,
-                                        payment_hash: tlc.payment_hash,
-                                        attempt_id,
-                                        preimage: tlc.preimage,
-                                    },
-                                );
+                            } else if confirm_onchain_payer_fulfill(
+                                actor_state,
+                                OnChainConfirmedPayerTlc {
+                                    upstream_tlc_key: tlc.upstream_tlc_key,
+                                    tlc_id: tlc.tlc_id,
+                                    payment_hash: tlc.payment_hash,
+                                    attempt_id,
+                                    preimage: tlc.preimage,
+                                },
+                            ) {
+                                actor_state_changed = true;
+                            }
+                        } else if let Some(existing) = actor_state.tlc_state.get_mut(&tlc.tlc_id) {
+                            if !existing.applied_flags.contains(AppliedFlags::REMOVE) {
+                                existing.applied_flags.insert(AppliedFlags::REMOVE);
+                                actor_state_changed = true;
                             }
                         }
                     }
@@ -4891,25 +5006,39 @@ where
         invoice_hashes.extend(self.already_fulfilled_onchain_invoice_hashes(actor_state));
 
         // Received TLCs that timed out on chain are terminal for the payee side: remove the hold
-        // record and keep invoice settlement untouched.
+        // record and advance any unfulfillable Received manual hold invoice to Expired.
+        let mut timed_out_received_hashes = HashSet::new();
         for tlc in collect_onchain_received_timeout_settled_tlcs(actor_state, &self.store) {
-            let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                TlcErr::new(TlcErrorCode::ExpiryTooSoon),
-                &NO_SHARED_SECRET,
-            ));
-            let payment_hash = actor_state
+            let tlc_id = TLCId::Received(tlc.tlc_id);
+            let payment_hash = if actor_state
                 .tlc_state
-                .set_received_tlc_removed(tlc.tlc_id, reason);
+                .get(&tlc_id)
+                .is_some_and(|existing| existing.removed_reason.is_none())
+            {
+                let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+                    TlcErr::new(TlcErrorCode::ExpiryTooSoon),
+                    &NO_SHARED_SECRET,
+                ));
+                actor_state
+                    .tlc_state
+                    .set_received_tlc_removed(tlc.tlc_id, reason)
+            } else if let Some(existing) = actor_state.tlc_state.get(&tlc_id) {
+                existing.payment_hash
+            } else {
+                continue;
+            };
+            if let Some(existing) = actor_state.tlc_state.get_mut(&tlc_id) {
+                existing.applied_flags.insert(AppliedFlags::REMOVE);
+            }
             self.store
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc.tlc_id);
+            timed_out_received_hashes.insert(payment_hash);
             actor_state_changed = true;
         }
 
         for tlc in collect_onchain_excluded_tlcs(actor_state, &self.store) {
-            let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                TlcErr::new(TlcErrorCode::PermanentChannelFailure),
-                &tlc.shared_secret,
-            ));
+            let session_key = tlc.session_key();
+            let reason = tlc.remove_reason(TlcErrorCode::PermanentChannelFailure);
             match tlc.role {
                 OnChainTimeoutTlcRole::Forwarded {
                     forwarding_channel_id,
@@ -4933,7 +5062,7 @@ where
                         .network
                         .send_message(FiberActorMessage::new_event(
                             FiberActorEvent::TlcRemoveReceived(
-                                tlc.session_key(),
+                                session_key,
                                 attempt_id,
                                 reason,
                                 Some((channel_id, tlc.tlc_id)),
@@ -4964,6 +5093,7 @@ where
         for payment_hash in invoice_hashes {
             self.settle_onchain_fulfilled_invoice(payment_hash);
         }
+        let _ = timed_out_received_hashes;
 
         // Keep waiting while any TLC outcome is still unknown. Once the settlement was confirmed
         // and every TLC is terminal, clear the close flags and drop the funding-script cache entry.
@@ -4978,6 +5108,21 @@ where
             }
         } else if let ChannelState::Closed(mut flags) = actor_state.state {
             if flags.contains(CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED) {
+                for tlc in &mut actor_state.tlc_state.received_tlcs.tlcs {
+                    if tlc.forwarding_tlc.is_none()
+                        && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                        && !matches!(
+                            tlc.removed_reason,
+                            Some(RemoveTlcReason::RemoveTlcFulfill(_))
+                        )
+                    {
+                        if let TLCId::Received(id) = tlc.tlc_id {
+                            self.store
+                                .remove_payment_hold_tlc(&tlc.payment_hash, &channel_id, id);
+                        }
+                        tlc.applied_flags.insert(AppliedFlags::REMOVE);
+                    }
+                }
                 flags.remove(
                     CloseFlags::WAITING_ONCHAIN_SETTLEMENT
                         | CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED,
@@ -5149,6 +5294,16 @@ where
                 .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc_id);
             return;
         };
+        // Never time out an upstream TLC that belongs to an active or queued downstream forward (#1).
+        if tlc.forwarding_tlc.is_some()
+            || channel_actor_state
+                .as_ref()
+                .is_some_and(|st| st.is_waiting_forward_result_for_received_tlc(tlc.tlc_id))
+        {
+            self.store
+                .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc_id);
+            return;
+        }
 
         debug!(
             "Removing timeout hold tlc: payment_hash={:?} channel_id={:?} tlc_id={:?}",
@@ -5258,9 +5413,20 @@ where
         payment_hash: Hash256,
         channel_tlc_ids: Vec<(Hash256, u64)>,
     ) {
-        let settle_command = SettleTlcSetCommand::new(payment_hash, channel_tlc_ids, &self.store);
+        let settle_command = if channel_tlc_ids.is_empty() {
+            SettleTlcSetCommand::new_hold_tlc_set(payment_hash, &self.store)
+        } else {
+            let channel_tlc_ids: Vec<_> = channel_tlc_ids
+                .into_iter()
+                .filter(|key| !state.pending_remove_tlcs.contains_key(key))
+                .collect();
+            if channel_tlc_ids.is_empty() {
+                return;
+            }
+            SettleTlcSetCommand::new_immediate_tlc_set(payment_hash, channel_tlc_ids, &self.store)
+        };
 
-        self.apply_tlc_settlements(myself, state, settle_command.run(), None);
+        self.apply_tlc_settlements(myself, state, settle_command.run(), Some(payment_hash));
     }
 
     fn apply_tlc_settlements(
@@ -5526,13 +5692,35 @@ where
             tx_status: TxStatus::Committed(..),
         } = response
         {
+            if matches_cooperative_close_tx(&state, &tx.hash()) {
+                let channel_id = state.get_id();
+                let pubkey = state.get_remote_pubkey();
+                let tx_hash = tx.hash();
+                tracing::debug!(
+                    "channel {channel_id:?} cooperative close tx {tx_hash:?} observed committed on chain; routing through confirmation tracer"
+                );
+                myself
+                    .send_message(FiberActorMessage::Event(
+                        FiberActorEvent::ClosingTransactionPending(channel_id, pubkey, tx, false),
+                    ))
+                    .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                return;
+            }
             // we only check remote sent force close transaction here
             if tx.outputs().len() == 1 {
                 if let Some(output) = tx.outputs().get(0) {
                     // Check if channel is force closed by counter party
+                    let expected_commitment_lock = crate::ckb::contracts::get_script_by_contract(
+                        crate::ckb::contracts::Contract::CommitmentLock,
+                        &[],
+                    );
+                    let output_lock = output.lock();
                     let lock_args =
                         &blake2b_256(state.get_commitment_lock_script_xonly(true))[0..20];
-                    if &output.lock().args().raw_data()[0..20] == lock_args {
+                    if output_lock.code_hash() == expected_commitment_lock.code_hash()
+                        && output_lock.hash_type() == expected_commitment_lock.hash_type()
+                        && output_lock.args().raw_data().get(0..20) == Some(lock_args)
+                    {
                         let channel_id = state.get_id();
                         let pubkey = state.get_remote_pubkey();
                         let tx_hash = tx.hash();
@@ -7325,6 +7513,9 @@ pub struct FiberActorState<S, C> {
     // Channels in this hashmap are pending for acceptance. The user needs to
     // issue an AcceptChannelCommand with the amount of funding to accept the channel.
     to_be_accepted_channels: ToBeAcceptedChannels,
+    // Durable inbound WaitingForPeer opening records left orphaned across restart (id -> created_at),
+    // tracked in memory so pruning them stays O(pending) rather than rescanning all open records.
+    orphaned_inbound_offers: HashMap<Hash256, u64>,
     // Channels in this hashmap are pending for funding transaction confirmation.
     pending_channels: HashMap<OutPoint, Hash256>,
     // Used to broadcast and query network info.
@@ -7367,6 +7558,8 @@ pub struct FiberActorState<S, C> {
     // Active in-flight CKB tx tracers by tx_hash. Stores actor refs so
     // send_tx can upgrade a trace-only actor with the actual transaction.
     inflight_tracers: HashMap<Hash256, ActorRef<InFlightCkbTxActorMessage>>,
+    // Deduplicate cooperative `NetworkServiceEvent::ChannelClosed` publications per (channel, tx).
+    published_channel_closed: HashSet<(Hash256, Byte32)>,
     // Optional trampoline-delivery policy. This is data-plane behavior rather than
     // public P2P runtime state, and is absent for ordinary nodes and hosted tenants.
     #[cfg(not(target_arch = "wasm32"))]
@@ -7498,10 +7691,13 @@ where
     }
 
     async fn enforce_inbound_peer_budget(&mut self) {
-        let peers = self.inbound_no_channel_peers_in_connected_order();
+        let mut peers = self.inbound_no_channel_peers_in_connected_order();
         if peers.len() <= self.public.max_inbound_peers {
             return;
         }
+        // Evict newest/least-established inbound no-channel peers first so a burst of new
+        // inbound connections cannot displace established honest inbound peers.
+        peers.sort_by_key(|(_, session_id)| std::cmp::Reverse(*session_id));
         let excess = peers.len() - self.public.max_inbound_peers;
         for (pubkey, session_id) in peers.into_iter().take(excess) {
             debug!(
@@ -7510,12 +7706,10 @@ where
             );
             match self.public.control.disconnect(session_id).await {
                 Ok(()) => {
-                    if matches!(
-                        self.public.peer_session_map.get(&pubkey),
-                        Some(peer) if peer.session_id == session_id
-                    ) {
-                        self.public.peer_session_map.remove(&pubkey);
-                    }
+                    // Run full disconnect cleanup immediately so `p2p_peers`, `p2p_peer_features`,
+                    // `peer_message_policy`, and `to_be_accepted_channels` do not leak when
+                    // Tentacle's async `PeerDisconnected` event arrives later.
+                    self.on_peer_disconnected(pubkey, session_id);
                 }
                 Err(err) => error!(
                     "Failed to disconnect inbound no-channel peer {:?} on session {:?}: {}",
@@ -7792,6 +7986,7 @@ where
         for channel_id in failed_channels {
             self.fiber.store.delete_channel_open_record(&channel_id);
             self.fiber.to_be_accepted_channels.remove(&channel_id);
+            self.fiber.orphaned_inbound_offers.remove(&channel_id);
         }
         let peer_id = PeerId::from_public_key(&super::types::pubkey_to_tentacle(pubkey));
         if self.public.requested_disconnect_peers.contains(&pubkey) {
@@ -7958,19 +8153,20 @@ where
 {
     #[cfg(not(target_arch = "wasm32"))]
     fn hosted_tenant_activity(&self) -> HostedTenantActivity {
-        let active_tlcs = self
-            .store
-            .get_all_channel_states()
-            .into_iter()
-            .map(|channel| channel.tlc_state.all_tlcs().count())
-            .sum();
+        let all_channels = self.store.get_all_channel_states();
+        let active_tlcs = all_channels.iter().map(count_active_hosted_tlcs).sum();
+        let closing_channels = all_channels
+            .iter()
+            .filter(|channel| matches!(channel.state, ChannelState::ShuttingDown(_)))
+            .count();
         HostedTenantActivity {
             inflight_payments: self.inflight_payments.len(),
             active_tlcs,
             pending_channel_operations: self.pending_channels.len()
                 + self.to_be_accepted_channels.map.len()
                 + self.pending_external_funding_replies.len()
-                + self.pending_remove_tlcs.len(),
+                + self.pending_remove_tlcs.len()
+                + closing_channels,
         }
     }
 
@@ -8631,6 +8827,7 @@ where
                 "hosted tenants do not accept inbound channels".into(),
             ));
         }
+        self.prune_expired_to_be_accepted_channels();
         let store = self.store.clone();
         let AcceptChannelCommand {
             temp_channel_id,
@@ -8659,20 +8856,20 @@ where
             pending_open.1.open_channel.commitment_delay_epoch,
         )?;
 
+        let shutdown_script =
+            shutdown_script.unwrap_or_else(|| self.default_shutdown_script.clone());
+        let (funding_amount, reserved_ckb_amount) = get_funding_and_reserved_amount(
+            funding_amount,
+            &shutdown_script,
+            &pending_open.1.open_channel.funding_udt_type_script,
+        )?;
+
         let (remote_pubkey, pending_open) = self
             .to_be_accepted_channels
             .remove(&temp_channel_id)
             .ok_or(ProcessingChannelError::InvalidParameter(
             format!("No channel with temp id {:?} found", &temp_channel_id),
         ))?;
-
-        let shutdown_script =
-            shutdown_script.unwrap_or_else(|| self.default_shutdown_script.clone());
-        let (funding_amount, reserved_ckb_amount) = get_funding_and_reserved_amount(
-            funding_amount,
-            &shutdown_script,
-            &pending_open.open_channel.funding_udt_type_script,
-        )?;
 
         let network = self.network.clone();
         let id = pending_open.open_channel.channel_id;
@@ -8747,17 +8944,25 @@ where
         self.p2p_peers.contains_key(pubkey) || self.in_process_peers.contains_key(pubkey)
     }
 
-    fn check_pending_channel_limit(&self, peer_pubkey: Pubkey) -> ProcessingChannelResult {
-        let global_limit = self.pending_channels_number_limit;
-        let total_count = self.peer_channel_index.opening_channel_count()
-            + self.to_be_accepted_channels.map.len();
-
-        if total_count.saturating_add(1) > global_limit {
-            return Err(ProcessingChannelError::ToBeAcceptedChannelsExceedLimit(
-                format!("Global pending channel count exceeds the limit {global_limit}"),
-            ));
+    fn will_auto_accept_open_channel(&self, open_channel: &OpenChannelV2) -> bool {
+        if let Some(udt_type_script) = open_channel.funding_udt_type_script.as_ref() {
+            is_udt_type_auto_accept(udt_type_script, open_channel.funding_amount)
+        } else {
+            self.auto_accept_channel_ckb_funding_amount > 0
+                && open_channel.funding_amount
+                    >= self.open_channel_auto_accept_min_ckb_funding_amount as u128
         }
+    }
 
+    fn unaccepted_channel_global_limit(&self) -> usize {
+        if self.pending_channels_number_limit == 0 {
+            0
+        } else {
+            (self.pending_channels_number_limit / 2).max(1)
+        }
+    }
+
+    fn check_peer_pending_channel_limit(&self, peer_pubkey: Pubkey) -> ProcessingChannelResult {
         let peer_limit = self.to_be_accepted_channels.total_number_limit;
         let peer_count = self
             .peer_channel_index
@@ -8771,8 +8976,41 @@ where
                 format!("Peer pending channel count exceeds the limit {peer_limit}"),
             ));
         }
-
         Ok(())
+    }
+
+    fn check_pending_channel_limit(
+        &self,
+        peer_pubkey: Pubkey,
+        auto_accept: bool,
+        evicted_unaccepted: usize,
+    ) -> ProcessingChannelResult {
+        let global_limit = self.pending_channels_number_limit;
+        let projected_unaccepted = self
+            .to_be_accepted_channels
+            .map
+            .len()
+            .saturating_sub(evicted_unaccepted);
+        let total_count = self.peer_channel_index.opening_channel_count() + projected_unaccepted;
+
+        if total_count.saturating_add(1) > global_limit {
+            return Err(ProcessingChannelError::ToBeAcceptedChannelsExceedLimit(
+                format!("Global pending channel count exceeds the limit {global_limit}"),
+            ));
+        }
+
+        if !auto_accept {
+            let unaccepted_limit = self.unaccepted_channel_global_limit();
+            if projected_unaccepted.saturating_add(1) > unaccepted_limit {
+                return Err(ProcessingChannelError::ToBeAcceptedChannelsExceedLimit(
+                    format!(
+                        "Global unaccepted channel offer count exceeds the limit {unaccepted_limit}"
+                    ),
+                ));
+            }
+        }
+
+        self.check_peer_pending_channel_limit(peer_pubkey)
     }
 
     fn check_feature_compatibility(&self, pubkey: &Pubkey) -> ProcessingChannelResult {
@@ -9398,6 +9636,26 @@ where
             let Some(channel_actor_state) = self.store.get_channel_actor_state(&channel_id) else {
                 continue;
             };
+            if channel_actor_state.state == ChannelState::Closed(CloseFlags::FUNDING_ABORTED) {
+                // The channel can persist its terminal state before the network actor
+                // deletes it. Replay the normal cleanup if a crash interrupted that step.
+                self.network
+                    .send_message(FiberActorMessage::new_event(
+                        FiberActorEvent::ChannelActorStopped(channel_id, StopReason::AbortFunding),
+                    ))
+                    .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                continue;
+            }
+            if channel_actor_state.state == ChannelState::Closed(CloseFlags::ABANDONED) {
+                // Replay abandonment cleanup if a crash interrupted between persisting
+                // `Closed(ABANDONED)` and updating the opening record / deleting actor state (#8).
+                self.network
+                    .send_message(FiberActorMessage::new_event(
+                        FiberActorEvent::ChannelActorStopped(channel_id, StopReason::Abandon),
+                    ))
+                    .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                continue;
+            }
             // Recover final outcomes from live upstream TLCs, not completed payment history.
             if !channel_actor_state.is_closed() {
                 for tlc in channel_actor_state
@@ -9513,6 +9771,25 @@ where
                     }
                 }
             }
+            if !channel_actor_state.is_closed()
+                && self
+                    .store
+                    .get_channel_open_record(&channel_id)
+                    .is_some_and(|r| r.status == ChannelOpeningStatus::Failed)
+            {
+                // Finish a recorded funding abort that crashed between writing
+                // `ChannelOpeningStatus::Failed` and persisting `Closed(FUNDING_ABORTED)`.
+                if self
+                    .store
+                    .get_tenant_channel_opening(&channel_id)
+                    .is_some_and(|opening| !opening.terminated)
+                {
+                    self.store.delete_tenant_channel_opening(&channel_id);
+                }
+                self.on_channel_actor_stopped(channel_id, StopReason::AbortFunding)
+                    .await;
+                continue;
+            }
             if channel_actor_state.offline_restore_mode().is_none() {
                 continue;
             }
@@ -9522,6 +9799,46 @@ where
                     "Failed to restore persisted channel actor {:x}: {:?}",
                     channel_id, err
                 );
+            }
+        }
+        // Reconcile durable opening records on startup:
+        // - Re-emit idempotent `ChannelFundingAborted` for failed openings whose actor state was
+        //   already deleted so watchtower cleanup survives crashes between delete and notify (#7).
+        // - Expire durable inbound offers left in `WaitingForPeer` past deadline across restart (#10).
+        let now_ms = now_timestamp_as_millis_u64();
+        let offer_ttl_ms = self.to_be_accepted_channels.ttl_ms;
+        for record in self.store.get_channel_open_records() {
+            let needs_abort_replay = record.status == ChannelOpeningStatus::Failed;
+            let needs_offer_expiry =
+                record.is_acceptor && record.status == ChannelOpeningStatus::WaitingForPeer;
+            if !needs_abort_replay && !needs_offer_expiry {
+                continue;
+            }
+            if self
+                .store
+                .get_channel_actor_state(&record.channel_id)
+                .is_some()
+            {
+                continue;
+            }
+            if needs_abort_replay {
+                self.network
+                    .send_message(FiberActorMessage::new_notification(
+                        NetworkServiceEvent::ChannelFundingAborted(record.channel_id),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            } else if needs_offer_expiry {
+                if now_ms.saturating_sub(record.created_at) >= offer_ttl_ms {
+                    self.store.delete_channel_open_record(&record.channel_id);
+                    self.network
+                        .send_message(FiberActorMessage::new_notification(
+                            NetworkServiceEvent::PendingChannelOfferExpired(record.channel_id),
+                        ))
+                        .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+                } else {
+                    self.orphaned_inbound_offers
+                        .insert(record.channel_id, record.created_at);
+                }
             }
         }
         payment_hashes
@@ -9546,6 +9863,46 @@ where
                         );
                     }
                 }
+            }
+        }
+    }
+
+    fn prune_expired_to_be_accepted_channels(&mut self) {
+        let now_ms = now_timestamp_as_millis_u64();
+        let expired = self.to_be_accepted_channels.prune_expired(now_ms);
+        for channel_id in expired {
+            self.store.delete_channel_open_record(&channel_id);
+            self.network
+                .send_message(FiberActorMessage::new_notification(
+                    NetworkServiceEvent::PendingChannelOfferExpired(channel_id),
+                ))
+                .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+        }
+        // Also prune durable inbound offers orphaned across restart (#10) in O(pending).
+        let offer_ttl_ms = self.to_be_accepted_channels.ttl_ms;
+        let orphaned_expired: Vec<Hash256> = self
+            .orphaned_inbound_offers
+            .iter()
+            .filter_map(|(&channel_id, &created_at)| {
+                (now_ms.saturating_sub(created_at) >= offer_ttl_ms).then_some(channel_id)
+            })
+            .collect();
+        for channel_id in orphaned_expired {
+            self.orphaned_inbound_offers.remove(&channel_id);
+            let Some(record) = self.store.get_channel_open_record(&channel_id) else {
+                continue;
+            };
+            if record.is_acceptor
+                && record.status == ChannelOpeningStatus::WaitingForPeer
+                && !self.to_be_accepted_channels.map.contains_key(&channel_id)
+                && self.store.get_channel_actor_state(&channel_id).is_none()
+            {
+                self.store.delete_channel_open_record(&channel_id);
+                self.network
+                    .send_message(FiberActorMessage::new_notification(
+                        NetworkServiceEvent::PendingChannelOfferExpired(channel_id),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
             }
         }
     }
@@ -9626,6 +9983,12 @@ where
         force: bool,
         close_by_us: bool,
     ) {
+        let already_durably_closed = !force
+            && !self.store.has_watch_channel(channel_id)
+            && self
+                .store
+                .get_channel_actor_state(channel_id)
+                .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)));
         match self.channels.get(channel_id) {
             Some(channel_actor) => {
                 let _ = channel_actor.send_message(ChannelActorMessage::Event(
@@ -9671,12 +10034,30 @@ where
 
         self.peer_channel_index.remove_channel(pubkey, channel_id);
         if !force {
-            // Notify outside observers.
-            self.network
-                .send_message(FiberActorMessage::new_notification(
-                    NetworkServiceEvent::ChannelClosed(*pubkey, *channel_id, tx_hash.clone()),
-                ))
-                .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            // Bound deduplication set by retiring entries whose channels are durably closed
+            // and no longer have an active actor (#15).
+            if self.published_channel_closed.len() >= 256 {
+                let store = &self.store;
+                let channels = &self.channels;
+                self.published_channel_closed.retain(|(cid, _)| {
+                    channels.contains_key(cid)
+                        || store
+                            .get_channel_actor_state(cid)
+                            .is_some_and(|st| !matches!(st.state, ChannelState::Closed(_)))
+                });
+            }
+            if !already_durably_closed
+                && self
+                    .published_channel_closed
+                    .insert((*channel_id, tx_hash.clone()))
+            {
+                // Notify outside observers at most once per (channel_id, tx_hash).
+                self.network
+                    .send_message(FiberActorMessage::new_notification(
+                        NetworkServiceEvent::ChannelClosed(*pubkey, *channel_id, tx_hash.clone()),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+            }
         }
     }
 
@@ -9740,6 +10121,7 @@ where
         }
 
         self.to_be_accepted_channels.remove(&channel_id);
+        self.orphaned_inbound_offers.remove(&channel_id);
         if let Some((outpoint, _)) = self
             .outpoint_channel_map
             .iter()
@@ -9773,6 +10155,14 @@ where
             )));
         }
 
+        if self.channels.contains_key(&id) || self.store.get_channel_actor_state(&id).is_some() {
+            return Err(ProcessingChannelError::RepeatedProcessing(format!(
+                "Channel {:?} already exists",
+                id
+            )));
+        }
+
+        self.prune_expired_to_be_accepted_channels();
         let result = self
             .check_feature_compatibility(&peer_pubkey)
             .and_then(|_| {
@@ -9787,8 +10177,33 @@ where
                 )
             })
             .and_then(|_| {
+                let mut evicted_candidate = None;
                 if !self.to_be_accepted_channels.map.contains_key(&id) {
-                    self.check_pending_channel_limit(peer_pubkey)?;
+                    let auto_accept = self.will_auto_accept_open_channel(&open_channel);
+                    if !auto_accept {
+                        self.check_peer_pending_channel_limit(peer_pubkey)?;
+                        let unaccepted_limit = self.unaccepted_channel_global_limit();
+                        evicted_candidate = self
+                            .to_be_accepted_channels
+                            .select_eviction_candidate(&peer_pubkey, unaccepted_limit);
+                    }
+                    self.check_pending_channel_limit(
+                        peer_pubkey,
+                        auto_accept,
+                        usize::from(evicted_candidate.is_some()),
+                    )?;
+                }
+                self.to_be_accepted_channels
+                    .check_can_insert(&id, &peer_pubkey, &open_channel)?;
+                if let Some(evicted_id) = evicted_candidate {
+                    self.to_be_accepted_channels.remove(&evicted_id);
+                    self.store.delete_channel_open_record(&evicted_id);
+                    self.orphaned_inbound_offers.remove(&evicted_id);
+                    let _ = self
+                        .network
+                        .send_message(FiberActorMessage::new_notification(
+                            NetworkServiceEvent::PendingChannelOfferExpired(evicted_id),
+                        ));
                 }
                 self.to_be_accepted_channels
                     .try_insert(id, peer_pubkey, open_channel)
@@ -11393,12 +11808,14 @@ fn target_default_transport_matches(addr: &Multiaddr) -> bool {
 struct ToBeAcceptedChannels {
     total_number_limit: usize,
     total_bytes_limit: usize,
+    ttl_ms: u64,
     map: HashMap<Hash256, (Pubkey, PendingOpenChannel)>,
 }
 
 #[derive(Debug)]
 struct PendingOpenChannel {
     open_channel: OpenChannelV2,
+    created_at: u64,
 }
 
 impl Default for ToBeAcceptedChannels {
@@ -11406,6 +11823,7 @@ impl Default for ToBeAcceptedChannels {
         Self {
             total_number_limit: usize::MAX,
             total_bytes_limit: usize::MAX,
+            ttl_ms: DEFAULT_TO_BE_ACCEPTED_CHANNEL_TTL_MS,
             map: HashMap::default(),
         }
     }
@@ -11417,9 +11835,14 @@ const DEFAULT_TO_BE_ACCEPTED_CHANNELS_NUMBER_LIMIT: usize = 20;
 const DEFAULT_TO_BE_ACCEPTED_CHANNELS_BYTES_LIMIT: usize = 51200;
 // Remember to sync fiber/config.rs
 const DEFAULT_PENDING_CHANNELS_NUMBER_LIMIT: usize = 100;
+const DEFAULT_TO_BE_ACCEPTED_CHANNEL_TTL_MS: u64 = 300_000;
 
 impl ToBeAcceptedChannels {
     fn new_with_config(config: &FiberConfig) -> Self {
+        let ttl_ms = config
+            .funding_timeout_seconds
+            .saturating_mul(1_000)
+            .max(1_000);
         Self {
             total_number_limit: config
                 .to_be_accepted_channels_number_limit
@@ -11427,8 +11850,22 @@ impl ToBeAcceptedChannels {
             total_bytes_limit: config
                 .to_be_accepted_channels_bytes_limit
                 .unwrap_or(DEFAULT_TO_BE_ACCEPTED_CHANNELS_BYTES_LIMIT),
+            ttl_ms,
             map: HashMap::default(),
         }
+    }
+
+    fn prune_expired(&mut self, now_ms: u64) -> Vec<Hash256> {
+        let expired: Vec<Hash256> = self
+            .map
+            .iter()
+            .filter(|(_, (_, entry))| now_ms.saturating_sub(entry.created_at) >= self.ttl_ms)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &expired {
+            self.map.remove(id);
+        }
+        expired
     }
 
     fn remove(&mut self, id: &Hash256) -> Option<(Pubkey, PendingOpenChannel)> {
@@ -11442,17 +11879,44 @@ impl ToBeAcceptedChannels {
             .count()
     }
 
-    // insert and apply throttle control
-    fn try_insert(
-        &mut self,
-        id: Hash256,
-        pubkey: Pubkey,
-        open_channel: OpenChannelV2,
+    /// When the unaccepted offer queue has reached `global_unaccepted_limit`, deterministically
+    /// select the oldest offer belonging to the peer holding the most unaccepted offers if the
+    /// incoming peer holds strictly fewer offers (`incoming_count + 1 < max_count`).
+    /// Does not mutate the queue so callers can verify admission before committing eviction.
+    fn select_eviction_candidate(
+        &self,
+        incoming_peer: &Pubkey,
+        global_unaccepted_limit: usize,
+    ) -> Option<Hash256> {
+        if self.map.len() < global_unaccepted_limit {
+            return None;
+        }
+        let mut counts: HashMap<Pubkey, usize> = HashMap::new();
+        for (peer, _) in self.map.values() {
+            *counts.entry(*peer).or_insert(0) += 1;
+        }
+        let max_count = counts.values().copied().max()?;
+        let incoming_count = counts.get(incoming_peer).copied().unwrap_or(0);
+        if incoming_count.saturating_add(1) >= max_count {
+            return None;
+        }
+        self.map
+            .iter()
+            .filter(|(_, (peer, _))| counts.get(peer).copied().unwrap_or(0) == max_count)
+            .min_by_key(|(id, (_, entry))| (entry.created_at, **id))
+            .map(|(id, _)| *id)
+    }
+
+    fn check_can_insert(
+        &self,
+        id: &Hash256,
+        pubkey: &Pubkey,
+        open_channel: &OpenChannelV2,
     ) -> ProcessingChannelResult {
-        if let Some(existing_value) = self.map.get(&id) {
+        if let Some(existing_value) = self.map.get(id) {
             let err_message = format!(
                 "A channel from {:?} of id {:?} is already awaiting to be accepted",
-                &pubkey, &id,
+                pubkey, id,
             );
             warn!("{}: {:?}", err_message, existing_value);
             return Err(ProcessingChannelError::RepeatedProcessing(err_message));
@@ -11463,7 +11927,7 @@ impl ToBeAcceptedChannels {
         let (total_number, total_bytes) = self
             .map
             .values()
-            .filter(|(saved_pubkey, _)| *saved_pubkey == pubkey)
+            .filter(|(saved_pubkey, _)| saved_pubkey == pubkey)
             .fold(
                 (1, open_channel.mem_size()),
                 |(count, size), (_, saved_open_channel)| {
@@ -11482,12 +11946,32 @@ impl ToBeAcceptedChannels {
             ));
         }
 
+        Ok(())
+    }
+
+    // insert and apply throttle control
+    fn try_insert(
+        &mut self,
+        id: Hash256,
+        pubkey: Pubkey,
+        open_channel: OpenChannelV2,
+    ) -> ProcessingChannelResult {
+        self.check_can_insert(&id, &pubkey, &open_channel)?;
+
         debug!(
             "Channel from {:?} of id {:?} is now awaiting to be accepted: {:?}",
             &pubkey, &id, &open_channel
         );
-        self.map
-            .insert(id, (pubkey, PendingOpenChannel { open_channel }));
+        self.map.insert(
+            id,
+            (
+                pubkey,
+                PendingOpenChannel {
+                    open_channel,
+                    created_at: now_timestamp_as_millis_u64(),
+                },
+            ),
+        );
         Ok(())
     }
 }
