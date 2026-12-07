@@ -7293,3 +7293,191 @@ async fn test_v2_force_close_during_ready_keeps_restart_state_valid() {
     network.stop(None);
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn test_v2_reestablish_refreshes_replayed_add_tlc_created_at_after_reverse_commitment_advance(
+) {
+    for deliver_initial_add_tlc in [false, true] {
+        let (a, b, id) =
+            create_nodes_with_established_channel(100_000_000_000, 100_000_000_000, false).await;
+        let mut state_a = a.get_channel_actor_state(id);
+        let mut state_b = b.get_channel_actor_state(id);
+
+        let cap_a = Arc::new(Mutex::new(Vec::new()));
+        let cap_b = Arc::new(Mutex::new(Vec::new()));
+        let (net_a, task_a) = Actor::spawn(None, CaptureNetwork, cap_a.clone())
+            .await
+            .unwrap();
+        let (net_b, task_b) = Actor::spawn(None, CaptureNetwork, cap_b.clone())
+            .await
+            .unwrap();
+        state_a.network = Some(net_a.clone().into());
+        state_b.network = Some(net_b.clone().into());
+
+        let actor_a = ChannelActor::new(a.pubkey, b.pubkey, net_a.clone(), a.store.clone(), None);
+        let actor_b = ChannelActor::new(b.pubkey, a.pubkey, net_b.clone(), b.store.clone(), None);
+        let (myself_a, handle_a) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
+        let (myself_b, handle_b) = Actor::spawn(None, NoopChannelActor, ()).await.unwrap();
+
+        // 1. A sends AddTlc + CommitmentSignedV2 at (L, R). Drop CommitmentSignedV2 (and
+        //    optionally also drop AddTlc, matching the Soak v18 Run 59 drop-frame failure).
+        actor_a.register_retryable_tlc_add(&myself_a, &mut state_a, retry_batch_add(11, 206_344));
+        actor_a
+            .apply_retryable_tlc_operations(&myself_a, &mut state_a, false)
+            .await;
+        capture_barrier(&net_a, id).await;
+        let wire_a1 = take_wire_messages(&cap_a);
+        assert!(state_a.tlc_state.waiting_ack);
+        if deliver_initial_add_tlc {
+            let add_msg = wire_a1
+                .into_iter()
+                .find_map(|msg| match msg.message {
+                    FiberMessage::ChannelNormalOperation(FiberChannelMessage::AddTlc(add)) => {
+                        Some(add)
+                    }
+                    _ => None,
+                })
+                .expect("A emitted AddTlc");
+            actor_b
+                .handle_peer_message(
+                    &myself_b,
+                    &mut state_b,
+                    FiberChannelMessage::AddTlc(add_msg),
+                )
+                .await
+                .unwrap();
+        }
+
+        // 2. Before reconnect, B advances the reverse commitment direction (R -> R+1) by sending
+        //    its own AddTlc + CommitmentSignedV2 and receiving A's RevokeAndAckV2.
+        actor_b.register_retryable_tlc_add(&myself_b, &mut state_b, retry_batch_add(22, 100_000));
+        actor_b
+            .apply_retryable_tlc_operations(&myself_b, &mut state_b, false)
+            .await;
+        capture_barrier(&net_b, id).await;
+        for msg in take_wire_messages(&cap_b) {
+            if let FiberMessage::ChannelNormalOperation(ch_msg) = msg.message {
+                actor_a
+                    .handle_peer_message(&myself_a, &mut state_a, ch_msg)
+                    .await
+                    .unwrap();
+            }
+        }
+        capture_barrier(&net_a, id).await;
+        for msg in take_wire_messages(&cap_a) {
+            if let FiberMessage::ChannelNormalOperation(ch_msg) = msg.message {
+                actor_b
+                    .handle_peer_message(&myself_b, &mut state_b, ch_msg)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            state_a.commitment_numbers.remote,
+            state_b.commitment_numbers.local
+        );
+        assert_eq!(
+            state_a.commitment_numbers.local,
+            state_b.commitment_numbers.remote
+        );
+
+        // 3. Simulate disconnect + ReestablishChannelV2 on both sides.
+        state_a.reestablishing = true;
+        state_b.reestablishing = true;
+        let reest_a = state_a.reestablish_message_v2();
+        let reest_b = state_b.reestablish_message_v2();
+        actor_b
+            .handle_peer_message(
+                &myself_b,
+                &mut state_b,
+                FiberChannelMessage::ReestablishChannelV2(reest_a),
+            )
+            .await
+            .unwrap();
+        actor_a
+            .handle_peer_message(
+                &myself_a,
+                &mut state_a,
+                FiberChannelMessage::ReestablishChannelV2(reest_b),
+            )
+            .await
+            .unwrap();
+
+        // 4. Deliver A's replayed AddTlc + re-signed CommitmentSignedV2 to B.
+        //    Without refreshing `created_at` on re-sign (and on RemoteAnnounced replay), B
+        //    derived a different TLC pubkey and rejected CommitmentSignedV2 with
+        //    `InvalidState("failed to verify signature: signature is invalid")`.
+        capture_barrier(&net_a, id).await;
+        let mut saw_resigned_cs = false;
+        for msg in take_wire_messages(&cap_a) {
+            if let FiberMessage::ChannelNormalOperation(ch_msg) = msg.message {
+                if matches!(ch_msg, FiberChannelMessage::CommitmentSignedV2(_)) {
+                    saw_resigned_cs = true;
+                }
+                actor_b
+                    .handle_peer_message(&myself_b, &mut state_b, ch_msg)
+                    .await
+                    .expect("B must accept re-signed CommitmentSignedV2 after reverse advance");
+            }
+        }
+        assert!(
+            saw_resigned_cs,
+            "A must emit a re-signed CommitmentSignedV2"
+        );
+
+        // 5. Deliver B's RevokeAndAckV2 back to A (and any follow-up reciprocal CS/ACK round)
+        //    and verify both sides converge cleanly.
+        for _ in 0..4 {
+            capture_barrier(&net_b, id).await;
+            let from_b = take_wire_messages(&cap_b);
+            for msg in &from_b {
+                if let FiberMessage::ChannelNormalOperation(ch_msg) = &msg.message {
+                    actor_a
+                        .handle_peer_message(&myself_a, &mut state_a, ch_msg.clone())
+                        .await
+                        .unwrap();
+                }
+            }
+            capture_barrier(&net_a, id).await;
+            let from_a = take_wire_messages(&cap_a);
+            for msg in &from_a {
+                if let FiberMessage::ChannelNormalOperation(ch_msg) = &msg.message {
+                    actor_b
+                        .handle_peer_message(&myself_b, &mut state_b, ch_msg.clone())
+                        .await
+                        .unwrap();
+                }
+            }
+            if from_a.is_empty() && from_b.is_empty() {
+                break;
+            }
+        }
+        assert!(!state_a.tlc_state.waiting_ack);
+        assert!(!state_b.tlc_state.waiting_ack);
+        assert_eq!(
+            state_a.commitment_numbers.local,
+            state_b.commitment_numbers.remote
+        );
+        assert_eq!(
+            state_a.commitment_numbers.remote,
+            state_b.commitment_numbers.local
+        );
+        let offered = state_a
+            .tlc_state
+            .get(&fiber_types::TLCId::Offered(0))
+            .expect("A offered TLC committed");
+        let received = state_b
+            .tlc_state
+            .get(&fiber_types::TLCId::Received(0))
+            .expect("B received TLC committed");
+        assert_eq!(offered.created_at.local, received.created_at.remote);
+        assert_eq!(offered.created_at.remote, received.created_at.local);
+
+        handle_a.abort();
+        handle_b.abort();
+        net_a.stop(None);
+        net_b.stop(None);
+        task_a.await.unwrap();
+        task_b.await.unwrap();
+    }
+}

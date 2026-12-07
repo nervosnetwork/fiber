@@ -2137,12 +2137,28 @@ where
         // A reconnect replays the updates we never saw acknowledged, so the peer can resend an
         // AddTlc that is already applied here. Rejecting the duplicate aborted recovery and wedged
         // the channel; accept it as a no-op when it describes the same TLC.
-        if let Some(existing) = state.tlc_state.get(&tlc_info.tlc_id) {
+        let peer_will_resign = (state.channel_signer.is_local()
+            && !state.signing_context.peer_external_funding)
+            || state
+                .session
+                .own_retired
+                .iter()
+                .any(|n| n.number == state.get_remote_commitment_number());
+        if let Some(existing) = state.tlc_state.get_mut(&tlc_info.tlc_id) {
             let identical = existing.amount == tlc_info.amount
                 && existing.payment_hash == tlc_info.payment_hash
                 && existing.expiry == tlc_info.expiry
                 && existing.is_offered() == tlc_info.is_offered();
             return if identical {
+                // When the peer will re-sign its unacknowledged V2 CommitmentSigned against
+                // the current commitment numbers (always true for local-signer channels, or
+                // when our verification nonce rotated into `own_retired`), refresh `created_at`
+                // on `RemoteAnnounced` TLCs so our derived TLC pubkey matches the peer's.
+                if existing.status == TlcStatus::Inbound(InboundTlcStatus::RemoteAnnounced)
+                    && peer_will_resign
+                {
+                    existing.created_at = tlc_info.created_at;
+                }
                 Ok(())
             } else {
                 Err(ProcessingChannelError::InvalidParameter(format!(
@@ -13319,6 +13335,18 @@ where
             && state.signing_context.accepted_signature().is_none()
         {
             return Ok(());
+        }
+        if state.resigning_outgoing_v2 && !resuming_accepted {
+            // The reverse commitment direction may have advanced since an unacknowledged
+            // `AddTlc` was originally created. Refresh `created_at` on `LocalAnnounced`
+            // offered TLCs before re-signing so our derived TLC pubkeys match what the
+            // peer stamps when processing the replayed `AddTlc`.
+            let current_commitments = state.get_current_commitment_numbers();
+            for tlc in &mut state.tlc_state.offered_tlcs.tlcs {
+                if tlc.status == TlcStatus::Outbound(OutboundTlcStatus::LocalAnnounced) {
+                    tlc.created_at = current_commitments;
+                }
+            }
         }
         let (request, settlement) =
             match state.prepare_outgoing_v2_with_replace(flags.is_some(), replacing_outgoing) {

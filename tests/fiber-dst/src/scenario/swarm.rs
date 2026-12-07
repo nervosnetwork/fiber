@@ -1396,6 +1396,7 @@ impl Driver {
                     if let Some(expiry) = ledger.next_onchain_expiry(self) {
                         // The fault schedule uses Turmoil elapsed time. Only the Unix clock
                         // shared by Fiber and the synthetic CKB advances between faults.
+                        self.drain_external_watchtowers()?;
                         last_onchain_state = self.onchain_drain_state();
                         nudged_final_delay = false;
                         self.advance_clock_past(expiry);
@@ -1414,6 +1415,7 @@ impl Driver {
                                 current.0, current.1
                             ));
                         } else if current.2 && !nudged_final_delay {
+                            self.drain_external_watchtowers()?;
                             last_onchain_state = current;
                             nudged_final_delay = true;
                             self.advance_clock_past(self.clock_ms());

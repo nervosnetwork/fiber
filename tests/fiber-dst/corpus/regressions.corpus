@@ -80,3 +80,4 @@ fixture lsp-eviction-start-failure 42 # PR #1798 Issue #8: evicting an idle tena
 fixture onchain-watchtower-reorg-resweep 42 # P1: watchtower re-detects unspent commitment after settlement reorg and re-sweeps on new canonical fork
 fixture onchain-timeout-preimage-race 42 # P1: payee watchtower wins on-chain preimage claim race against adversarial payer force-close near TLC expiry
 fixture cch-send-btc-force-close-reorg 42 # 1738d4d3: live CCH SendBTC force-close + 1-block reorg + CchActor restart settlement and LND failure hold cancel
+random 10660547626079694262 --payments 128 --phases 8 --chaos # PROD_BUG #11: V2 reestablish replayed AddTlc created_at divergence after reverse commitment advance + external watchtower drain before clock jump
