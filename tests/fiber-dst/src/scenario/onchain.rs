@@ -3837,4 +3837,480 @@ impl Driver {
         ));
         Ok(Some(closed_ch))
     }
+
+    /// Seeded random-swarm probe exercising public multi-hop **Trampoline MPP (2+ shards)**
+    /// (`payer -> relay => [shard_0, shard_1] => payee`) combined with hybrid on-chain/off-chain
+    /// settlement: force-close ONLY one downstream shard's channel (`shard_0`), settle the hold
+    /// invoice on `payee` (settling `shard_1` off-chain and `shard_0` on-chain), evict `shard_0`'s
+    /// settlement via a 1-block reorg, optionally crash & restart `relay`, and verify immediate
+    /// held-cell release + canonical resweep + end-to-end balance/index/consistency oracles.
+    pub(super) fn run_seeded_trampoline_mpp_force_close_reorg_probe(
+        &mut self,
+        seed: u64,
+    ) -> Result<Option<Hash256>> {
+        use ckb_types::core::tx_pool::TxStatus;
+        use fnn::fiber::channel::ChannelActorStateStore;
+        use rand::seq::IndexedRandom;
+        use rand::Rng;
+
+        let mut rng = domain_rng(seed, b"trampmpp");
+        let profile = super::faults::FaultProfile::from_seed(seed);
+        let trigger_prob = if matches!(
+            profile,
+            super::faults::FaultProfile::ChainReorgStress
+                | super::faults::FaultProfile::RelayCrashStorm
+        ) {
+            0.75
+        } else {
+            0.4
+        };
+        if !rng.random_bool(trigger_prob) {
+            return Ok(None);
+        }
+
+        let n_peers = self.runtime.peers.len();
+        let mut triples = Vec::new();
+        for payer in 0..n_peers {
+            if !self.runtime.node_available(payer) {
+                continue;
+            }
+            for relay in 0..n_peers {
+                if relay == payer
+                    || !self.runtime.node_available(relay)
+                    || !self.runtime.link(payer, relay)
+                {
+                    continue;
+                }
+                for payee in 0..n_peers {
+                    if payee == payer
+                        || payee == relay
+                        || !self.runtime.node_available(payee)
+                        || !self.runtime.link(relay, payee)
+                    {
+                        continue;
+                    }
+                    triples.push((payer, relay, payee));
+                }
+            }
+        }
+        let Some(&(payer, relay, payee)) = triples.choose(&mut rng) else {
+            return Ok(None);
+        };
+
+        let crash_relay = rng.random_bool(0.6);
+        let preimage = Hash256::from(rng.random::<[u8; 32]>());
+        let payment: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+        let payment_secret = Hash256::from(rng.random::<[u8; 32]>());
+
+        // Size the 2 fresh downstream CKB channels strictly above any existing CKB channel on
+        // `relay` and set `amount = 1.5 * down_cap` so `relay`'s Trampoline router MUST split into
+        // >= 2 MPP shards across distinct downstream channels.
+        let max_existing_relay_balance = self
+            .runtime
+            .store(relay)?
+            .get_active_channel_states(None)
+            .into_iter()
+            .filter_map(|(_, ch_id, _)| {
+                self.runtime
+                    .channel(relay, &ch_id)
+                    .filter(|st| st.funding_udt_type_script.is_none())
+                    .map(|st| st.get_local_balance())
+            })
+            .max()
+            .unwrap_or(0);
+        let Some(down_cap) = max_existing_relay_balance
+            .checked_add(super::FUNDING_AMOUNT)
+            .map(|cap| cap.max(super::FUNDING_AMOUNT * 2))
+        else {
+            return Ok(None);
+        };
+        let Some(amount) = down_cap.checked_mul(3).map(|v| v / 2) else {
+            return Ok(None);
+        };
+        let Some(up_cap) = down_cap
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(super::FUNDING_AMOUNT))
+        else {
+            return Ok(None);
+        };
+        const RESERVE_HEADROOM: u128 = 1_000 * 100_000_000;
+        if up_cap
+            .checked_add(RESERVE_HEADROOM)
+            .is_none_or(|total| total > u128::from(u64::MAX))
+        {
+            return Ok(None);
+        }
+
+        self.start_watchtowers([payer, relay])?;
+        self.start_watchtowers([relay, payee])?;
+        self.drain_external_watchtowers()?;
+        let _upstream_edge = self.public_edge(payer, relay, up_cap, 0)?;
+        let _down_edge_1 = self.public_edge(relay, payee, down_cap, 0)?;
+        let _down_edge_2 = self.public_edge(relay, payee, down_cap, 0)?;
+        self.step()?;
+
+        let payee_key = fnn::fiber::Privkey::from([(payee + 1) as u8; 32]);
+        let invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(amount))
+            .payment_hash(payment)
+            .payment_secret(payment_secret)
+            .payee_pub_key(self.runtime.peers[payee].into())
+            .allow_mpp(true)
+            .allow_trampoline_routing(true)
+            .build_with_sign(|msg| {
+                secp256k1::SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0)
+            })?;
+        let mut add = self.runtime.request(payee, |reply| {
+            FiberActorCommand::AddInvoice(invoice.clone(), None, reply)
+        })?;
+        self.until("trampoline-mpp-fc-reorg add hold invoice", |_| {
+            receive(&mut add)?.transpose().map_err(Into::into)
+        })?;
+
+        let sent = self.pay(
+            payer,
+            fnn::fiber::payment::SendPaymentCommand {
+                invoice: Some(invoice.to_string()),
+                trampoline_hops: Some(vec![self.runtime.peers[relay]]),
+                max_fee_amount: Some(amount / 10),
+                ..Default::default()
+            },
+        )?;
+        ensure!(
+            sent == payment,
+            "trampoline-mpp-fc-reorg payment hash mismatch"
+        );
+
+        // Resolve the actual upstream channel(s) and >= 2 distinct downstream shard channels on
+        // `relay` carrying committed TLCs for `payment`.
+        let (actual_upstreams, actual_downstreams) = self.until(
+            "trampoline-mpp-fc-reorg 2+ MPP shards reach payee and commit on relay",
+            |s| {
+                let received = s.runtime.store(payee)?.get_invoice_status(&payment)
+                    == Some(CkbInvoiceStatus::Received);
+                if !received {
+                    return Ok(None);
+                }
+                let relay_store = s.runtime.store(relay)?;
+                let mut ups = Vec::new();
+                let mut downs = Vec::new();
+                for ch_id in relay_store.get_channel_ids_by_payment_hash(&payment) {
+                    let Some(st) = s.runtime.channel(relay, &ch_id) else {
+                        continue;
+                    };
+                    if st.tlc_state.waiting_ack {
+                        return Ok(None);
+                    }
+                    let Some(peer_idx) =
+                        s.runtime.peers.iter().position(|p| *p == st.remote_pubkey)
+                    else {
+                        continue;
+                    };
+                    if s.runtime
+                        .channel(peer_idx, &ch_id)
+                        .is_none_or(|peer_st| peer_st.tlc_state.waiting_ack)
+                    {
+                        return Ok(None);
+                    }
+                    if st
+                        .tlc_state
+                        .received_tlcs
+                        .tlcs
+                        .iter()
+                        .any(|tlc| tlc.payment_hash == payment && tlc.removed_reason.is_none())
+                    {
+                        ups.push((ch_id, peer_idx));
+                    }
+                    if st
+                        .tlc_state
+                        .offered_tlcs
+                        .tlcs
+                        .iter()
+                        .any(|tlc| tlc.payment_hash == payment && tlc.removed_reason.is_none())
+                    {
+                        downs.push((ch_id, peer_idx));
+                    }
+                }
+                if ups.is_empty() || downs.len() < 2 {
+                    return Ok(None);
+                }
+                Ok(Some((ups, downs)))
+            },
+        )?;
+        self.drain_external_watchtowers()?;
+        for &(_, up_peer) in &actual_upstreams {
+            self.start_watchtowers([up_peer, relay])?;
+        }
+        for &(_, down_peer) in &actual_downstreams {
+            self.start_watchtowers([relay, down_peer])?;
+        }
+
+        // Snapshot relay's total upstream local balance before settling.
+        let relay_upstream_balance_before: u128 = actual_upstreams
+            .iter()
+            .map(|(ch, _)| {
+                self.runtime
+                    .channel(relay, ch)
+                    .map(|st| st.get_local_balance())
+                    .unwrap_or(0)
+            })
+            .sum();
+
+        // Force-close ONLY the first downstream shard channel; keep the remaining shard channel(s)
+        // and upstream channel(s) open to exercise hybrid on-chain + off-chain Trampoline MPP!
+        let (closed_ch, closed_down_peer) = actual_downstreams[0];
+        let closed_pair = [relay, closed_down_peer];
+        let surviving_downs = &actual_downstreams[1..];
+        let relay_surviving_down_balance_before: u128 = surviving_downs
+            .iter()
+            .map(|(ch, _)| {
+                self.runtime
+                    .channel(relay, ch)
+                    .map(|st| st.get_local_balance())
+                    .unwrap_or(0)
+            })
+            .sum();
+        let surviving_down_shard_sum: u128 = surviving_downs
+            .iter()
+            .map(|(ch, _)| {
+                self.runtime
+                    .channel(relay, ch)
+                    .map(|st| {
+                        st.tlc_state
+                            .offered_tlcs
+                            .tlcs
+                            .iter()
+                            .filter(|tlc| {
+                                tlc.payment_hash == payment && tlc.removed_reason.is_none()
+                            })
+                            .map(|tlc| tlc.amount)
+                            .sum::<u128>()
+                    })
+                    .unwrap_or(0)
+            })
+            .sum();
+        ensure!(
+            surviving_down_shard_sum > 0,
+            "trampoline-mpp-fc-reorg expected positive committed shard sum on surviving downstream channel(s)"
+        );
+        let commitment = self.confirm_force_close(closed_ch, closed_pair[0], closed_pair[1])?;
+
+        // Settle the hold invoice on payee: surviving shard(s) settle off-chain while `closed_ch`'s
+        // shard must be claimed on-chain by payee's watchtower.
+        let mut settle = self.runtime.request(payee, |reply| {
+            FiberActorCommand::SettleInvoice(payment, preimage, reply)
+        })?;
+        self.until("trampoline-mpp-fc-reorg payee settles hold invoice", |_| {
+            receive(&mut settle)?.transpose().map_err(Into::into)
+        })?;
+        self.drain_external_watchtowers()?;
+        self.advance_clock_by(10_000);
+
+        let first_spend = self.until(
+            "trampoline-mpp-fc-reorg initial on-chain shard settlement confirms",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(25) {
+                    s.watchtower_check(closed_pair[0])?;
+                    s.watchtower_check(closed_pair[1])?;
+                }
+                if !s.runtime.chain.commitment_settled(commitment) {
+                    return Ok(None);
+                }
+                Ok(s.runtime.chain.commitment_spend(commitment))
+            },
+        )?;
+        let first_block = match self.runtime.chain.tx_status(first_spend) {
+            Some(TxStatus::Committed(block_num, ..)) => block_num,
+            other => anyhow::bail!(
+                "trampoline-mpp-fc-reorg expected first settlement {first_spend} Committed, got {other:?}"
+            ),
+        };
+
+        // 1-block reorg: evict all confirmed settlement txs descending from `commitment` while
+        // keeping `commitment` confirmed on chain.
+        let mut settlement_chain = Vec::new();
+        let mut cursor = first_spend;
+        loop {
+            settlement_chain.push(cursor);
+            let next_spend = self
+                .runtime
+                .chain
+                .confirmed_spend(&ckb_types::packed::OutPoint::new(cursor.into(), 0));
+            match next_spend {
+                Some(next) if next != cursor => cursor = next,
+                _ => break,
+            }
+        }
+        for tx_hash in settlement_chain.iter().rev() {
+            let reorged = self.runtime.chain.reorg_committed_tx(*tx_hash);
+            ensure!(
+                reorged,
+                "trampoline-mpp-fc-reorg failed to evict settlement tx {tx_hash}"
+            );
+        }
+        ensure!(
+            matches!(
+                self.runtime.chain.tx_status(commitment),
+                Some(TxStatus::Committed(..))
+            ),
+            "trampoline-mpp-fc-reorg commitment {commitment} must remain confirmed after settlement reorg"
+        );
+        ensure!(
+            self.runtime.chain.commitment_spend(commitment).is_none()
+                && !self.runtime.chain.commitment_settled(commitment),
+            "trampoline-mpp-fc-reorg commitment cell must be live immediately after settlement reorg"
+        );
+
+        if crash_relay {
+            self.runtime.crash(relay);
+            self.step()?;
+            self.runtime.restart(relay);
+            self.until("trampoline-mpp-fc-reorg relay restarted", |s| {
+                Ok(s.runtime.node_available(relay).then_some(()))
+            })?;
+            for &(_, up_peer) in &actual_upstreams {
+                self.start_watchtowers([up_peer, relay])?;
+            }
+            for &(_, down_peer) in &actual_downstreams {
+                self.start_watchtowers([relay, down_peer])?;
+            }
+            self.wait_all_ready_channels_reestablished("trampoline-mpp-fc-reorg")?;
+        }
+
+        // Advance slightly (well below 30m WATCHTOWER_HOLD_MS) to verify immediate held-cell
+        // release on reorg and watchtower resweep on a new canonical block.
+        self.advance_clock_by(10_000);
+        let reswept_spend = self.finish_onchain_close(closed_pair, closed_ch, commitment)?;
+        let reswept_block = match self.runtime.chain.tx_status(reswept_spend) {
+            Some(TxStatus::Committed(block_num, ..)) => block_num,
+            other => anyhow::bail!(
+                "trampoline-mpp-fc-reorg expected reswept settlement {reswept_spend} Committed, got {other:?}"
+            ),
+        };
+        ensure!(
+            reswept_spend != first_spend || reswept_block > first_block,
+            "trampoline-mpp-fc-reorg settlement was not re-confirmed on a new canonical block: first=({first_spend}@{first_block}) reswept=({reswept_spend}@{reswept_block})"
+        );
+        ensure!(
+            self.runtime.chain.commitment_settled(commitment),
+            "trampoline-mpp-fc-reorg commitment {commitment} not settled after resweep"
+        );
+        // Cryptographic proof that the on-chain shard HTLC on `closed_ch` was claimed with
+        // `preimage`.
+        let settlements = self.runtime.chain.commitment_settlements(commitment);
+        let preimage_claimed_onchain = settlements.iter().any(|tx_hash| {
+            self.runtime
+                .chain
+                .confirmed_transaction(*tx_hash)
+                .is_some_and(|tx| {
+                    tx.witnesses().into_iter().any(|witness| {
+                        witness
+                            .raw_data()
+                            .windows(32)
+                            .any(|chunk| chunk == preimage.as_ref())
+                    })
+                })
+        });
+        ensure!(
+            preimage_claimed_onchain,
+            "trampoline-mpp-fc-reorg expected on-chain settlement witness containing preimage {preimage} for commitment {commitment}"
+        );
+
+        self.until(
+            "trampoline-mpp-fc-reorg payer, relay, and payee reconcile to Success/Paid",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([payer, relay, payee])?;
+                    for &(_, p) in actual_upstreams.iter().chain(actual_downstreams.iter()) {
+                        if p != payer && p != relay && p != payee {
+                            s.scan_onchain([p])?;
+                        }
+                    }
+                }
+                let ok_payer =
+                    s.runtime.payment_status(payer, payment) == Some(PaymentStatus::Success);
+                let ok_payee = s.runtime.store(payee)?.get_invoice_status(&payment)
+                    == Some(CkbInvoiceStatus::Paid);
+                let up_idle = actual_upstreams.iter().all(|&(ch, p)| {
+                    [relay, p].into_iter().all(|n| {
+                        s.runtime.channel(n, &ch).is_some_and(|st| {
+                            st.state == fnn::fiber::ChannelState::ChannelReady
+                                && !st.any_tlc_pending()
+                                && !st.tlc_state.waiting_ack
+                        })
+                    })
+                });
+                let down_idle = surviving_downs.iter().all(|&(ch, p)| {
+                    [relay, p].into_iter().all(|n| {
+                        s.runtime.channel(n, &ch).is_some_and(|st| {
+                            st.state == fnn::fiber::ChannelState::ChannelReady
+                                && !st.any_tlc_pending()
+                                && !st.tlc_state.waiting_ack
+                        })
+                    })
+                });
+                Ok((ok_payer && ok_payee && up_idle && down_idle).then_some(()))
+            },
+        )?;
+        let relay_upstream_balance_after: u128 = actual_upstreams
+            .iter()
+            .map(|(ch, _)| {
+                self.runtime
+                    .channel(relay, ch)
+                    .map(|st| st.get_local_balance())
+                    .unwrap_or(0)
+            })
+            .sum();
+        ensure!(
+            relay_upstream_balance_after.saturating_sub(relay_upstream_balance_before) >= amount,
+            "trampoline-mpp-fc-reorg relay upstream balance did not increase by >= {amount}: before={relay_upstream_balance_before} after={relay_upstream_balance_after}"
+        );
+        let relay_surviving_down_balance_after: u128 = surviving_downs
+            .iter()
+            .map(|(ch, _)| {
+                self.runtime
+                    .channel(relay, ch)
+                    .map(|st| st.get_local_balance())
+                    .unwrap_or(0)
+            })
+            .sum();
+        ensure!(
+            relay_surviving_down_balance_before.saturating_sub(relay_surviving_down_balance_after)
+                >= surviving_down_shard_sum,
+            "trampoline-mpp-fc-reorg relay surviving downstream balance did not decrease by >= {surviving_down_shard_sum}: before={relay_surviving_down_balance_before} after={relay_surviving_down_balance_after}"
+        );
+
+        self.wait_payment_actor(payer)?;
+        self.drain_external_watchtowers()?;
+        crate::oracle::WatchtowerWatchSetOracle::audit(&self.runtime)?;
+        crate::oracle::ConsistencyOracle::audit(
+            &self.runtime,
+            &[(
+                crate::oracle::Endpoint::Public(payer),
+                crate::oracle::Endpoint::Public(payee),
+                payment,
+            )],
+            &[(
+                crate::oracle::Endpoint::Public(closed_pair[0]),
+                crate::oracle::Endpoint::Public(closed_pair[1]),
+                closed_ch,
+            )],
+        )?;
+        for node in [payer, relay, payee] {
+            let store = self.runtime.store(node)?;
+            fnn::simulation::verify_payment_hash_index(&store)
+                .map_err(|err| anyhow::anyhow!("{} payment-hash index: {err}", NAMES[node]))?;
+        }
+
+        self.coverage.hit("chaos_trampoline_mpp_force_close_reorg");
+        self.runtime.note(format_args!(
+            "trampoline-mpp-fc-reorg passed: {}->{}->{} shards={} crash_relay={} first={first_spend}@{first_block} reswept={reswept_spend}@{reswept_block}",
+            NAMES[payer],
+            NAMES[relay],
+            NAMES[payee],
+            actual_downstreams.len(),
+            crash_relay,
+        ));
+        Ok(Some(closed_ch))
+    }
 }

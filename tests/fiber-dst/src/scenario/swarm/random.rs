@@ -632,6 +632,11 @@ impl Driver {
             if let Some(tramp_ch) = self.run_seeded_trampoline_force_close_reorg_probe(seed)? {
                 excluded.push(tramp_ch);
             }
+            if let Some(tramp_mpp_ch) =
+                self.run_seeded_trampoline_mpp_force_close_reorg_probe(seed)?
+            {
+                excluded.push(tramp_mpp_ch);
+            }
             self.run_random_double_adjacent_force_close(&edges, &excluded, &mut post_rng)?;
             self.run_random_watchtower_early_sweep_and_combined_terminal(
                 &edges,
