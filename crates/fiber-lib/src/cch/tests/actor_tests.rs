@@ -850,6 +850,12 @@ async fn assert_cch_real_mpp_outcome(stop_retry: bool, success: bool, restart: b
             attempt.try_limit = 0;
             payer.store.insert_attempt(attempt);
         }
+        // Detach the second shard from payee's hold-invoice auto-expiry so payee does not
+        // automatically reject `held[1]` when `held[0]` fails and leaves the manual MPP
+        // invoice underpaid; this test drives `held[1]` manually below.
+        payee
+            .store
+            .remove_payment_hold_tlc(&hash, &held[1].channel_id, held[1].tlc_id);
         call!(payee.network_actor, |reply| {
             NetworkActorMessage::new_command(FiberActorCommand::ControlFiberChannel(
                 ChannelCommandWithId {

@@ -542,11 +542,9 @@ impl Driver {
                 == Some(CkbInvoiceStatus::Received))
             .then_some(()))
         })?;
-        let mut cancel_mismatch = self
-            .runtime
-            .request(2, |reply| {
-                FiberActorCommand::CancelInvoice(mismatch_hash, reply)
-            })?;
+        let mut cancel_mismatch = self.runtime.request(2, |reply| {
+            FiberActorCommand::CancelInvoice(mismatch_hash, reply)
+        })?;
         self.until("probe5a cancel baseline trampoline invoice", |_| {
             receive(&mut cancel_mismatch)?
                 .transpose()

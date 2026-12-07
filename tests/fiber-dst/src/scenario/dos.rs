@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use ckb_types::core::EpochNumberWithFraction;
 use fiber_json_types::{
     ListChannelsParams, ListLspTenantsResult, LspPaymentDelivery as JsonLspPaymentDelivery,
@@ -26,12 +26,12 @@ use secp256k1::SECP256K1;
 use serde_json::json;
 
 use crate::host::{FrameKindFilter, FrameMatcher, InjectedWireAction, NAMES};
-use crate::lsp::{RpcFloodKind, RpcFloodReport, RpcFloodSpec, WALLET_HOSTS, WalletCommand};
+use crate::lsp::{RpcFloodKind, RpcFloodReport, RpcFloodSpec, WalletCommand, WALLET_HOSTS};
 use crate::oracle::{ConsistencyOracle, Endpoint, LivenessOracle, ResourceLimits};
 
 use super::faults::Fault;
 use super::funding::OpeningFault;
-use super::{Driver, FUNDING_AMOUNT, receive};
+use super::{receive, Driver, FUNDING_AMOUNT};
 
 const TENANT_FUNDING_AMOUNT: u128 = 50_000 * 100_000_000;
 const P2P_OVERSIZED_FRAME_LEN: u32 =
@@ -1724,7 +1724,7 @@ impl Driver {
         use ckb_types::core::{ScriptHashType, TransactionBuilder};
         use ckb_types::packed::{Bytes, CellInput, CellOutput, OutPoint, Script};
         use ckb_types::prelude::*;
-        use fnn::ckb::contracts::{Contract, get_script_by_contract};
+        use fnn::ckb::contracts::{get_script_by_contract, Contract};
         use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
         use fnn::fiber::gossip::GossipMessageStore;
         use fnn::fiber::network::{
@@ -2440,7 +2440,7 @@ impl Driver {
         use ckb_types::core::TransactionBuilder;
         use ckb_types::packed::{Bytes, CellOutput, OutPoint, Script};
         use ckb_types::prelude::*;
-        use fnn::ckb::contracts::{Contract, get_script_by_contract};
+        use fnn::ckb::contracts::{get_script_by_contract, Contract};
         use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
         use fnn::fiber::config::FiberConfig;
         use fnn::fiber::gossip::GossipMessageStore;
@@ -3067,7 +3067,7 @@ impl Driver {
         use ckb_types::core::{ScriptHashType, TransactionBuilder};
         use ckb_types::packed::{Bytes, CellInput, CellOutput, OutPoint, Script};
         use ckb_types::prelude::*;
-        use fnn::ckb::contracts::{Contract, get_script_by_contract};
+        use fnn::ckb::contracts::{get_script_by_contract, Contract};
         use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
         use fnn::fiber::gossip::GossipMessageStore;
         use fnn::fiber::network::{
@@ -3868,7 +3868,7 @@ impl Driver {
         use ckb_types::core::{ScriptHashType, TransactionBuilder};
         use ckb_types::packed::{Bytes, CellInput, CellOutput, OutPoint, Script};
         use ckb_types::prelude::*;
-        use fnn::ckb::contracts::{Contract, get_script_by_contract};
+        use fnn::ckb::contracts::{get_script_by_contract, Contract};
         use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
         use fnn::fiber::gossip::GossipMessageStore;
         use fnn::fiber::network::{
@@ -3886,7 +3886,7 @@ impl Driver {
         };
         use fnn::store::open_store_with_migration;
         use ractor::{Actor, ActorProcessingErr, ActorRef};
-        use rand::{Rng, SeedableRng, rngs::StdRng};
+        use rand::{rngs::StdRng, Rng, SeedableRng};
         use std::sync::{Arc, Mutex, RwLock};
         use std::time::Duration;
 

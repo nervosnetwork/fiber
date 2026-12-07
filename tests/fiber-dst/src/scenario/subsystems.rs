@@ -3722,13 +3722,11 @@ impl Driver {
                         order.status != CchOrderStatus::Success,
                         "SendBTC order {payment_hash} unexpectedly succeeded after LND Failed"
                     );
-                    let payer_failed =
-                        s.runtime.payment_status(payer, payment_hash) == Some(PaymentStatus::Failed);
-                    let invoice_cancelled = s
-                        .runtime
-                        .store(cch_node)?
-                        .get_invoice_status(&payment_hash)
-                        == Some(CkbInvoiceStatus::Cancelled);
+                    let payer_failed = s.runtime.payment_status(payer, payment_hash)
+                        == Some(PaymentStatus::Failed);
+                    let invoice_cancelled =
+                        s.runtime.store(cch_node)?.get_invoice_status(&payment_hash)
+                            == Some(CkbInvoiceStatus::Cancelled);
                     let no_hung_tlcs = [payer, cch_node].into_iter().all(|node| {
                         s.runtime.channel(node, &channel).is_some_and(|state| {
                             !state.tlc_state.waiting_ack && !state.any_tlc_pending()
@@ -3772,7 +3770,11 @@ impl Driver {
             );
             ConsistencyOracle::audit(
                 &self.runtime,
-                &[(Endpoint::Public(payer), Endpoint::Public(cch_node), payment_hash)],
+                &[(
+                    Endpoint::Public(payer),
+                    Endpoint::Public(cch_node),
+                    payment_hash,
+                )],
                 &[],
             )?;
             self.coverage.hit("chaos_cch_send_btc_force_close_reorg");
@@ -3832,8 +3834,7 @@ impl Driver {
             .chain
             .commit_staged_tx(commitment)
             .map_err(|err| anyhow::anyhow!("re-mine SendBTC commitment {commitment}: {err}"))?;
-        let Some(TxStatus::Committed(remined_block, ..)) =
-            self.runtime.chain.tx_status(commitment)
+        let Some(TxStatus::Committed(remined_block, ..)) = self.runtime.chain.tx_status(commitment)
         else {
             anyhow::bail!("SendBTC commitment {commitment} is not confirmed after reorg");
         };
@@ -3845,7 +3846,11 @@ impl Driver {
             self.runtime.chain.commitment_spend(commitment).is_none()
                 && self.runtime.payment_status(payer, payment_hash)
                     == Some(PaymentStatus::Inflight)
-                && self.runtime.store(payer)?.get_preimage(&payment_hash).is_none()
+                && self
+                    .runtime
+                    .store(payer)?
+                    .get_preimage(&payment_hash)
+                    .is_none()
                 && store.get_cch_order(&payment_hash)?.status == CchOrderStatus::OutgoingInFlight,
             "SendBTC payment {payment_hash} did not remain in flight through reorg"
         );
@@ -3889,10 +3894,15 @@ impl Driver {
             .subscribe(actor2.clone());
 
         if !emit_before_cch_restart {
-            self.until("restarted CchActor re-subscribed to LND track_payment_v2", |_| {
-                tick_rt(&rt, Duration::from_millis(10));
-                Ok(sim_lnd.has_active_payment_subscriber(&payment_hash).then_some(()))
-            })?;
+            self.until(
+                "restarted CchActor re-subscribed to LND track_payment_v2",
+                |_| {
+                    tick_rt(&rt, Duration::from_millis(10));
+                    Ok(sim_lnd
+                        .has_active_payment_subscriber(&payment_hash)
+                        .then_some(()))
+                },
+            )?;
             sim_lnd.emit_payment_update(
                 payment_hash,
                 lnd_lnrpc::payment::PaymentStatus::Succeeded,
@@ -3941,16 +3951,19 @@ impl Driver {
             .then_some(()))
         })?;
 
-        let settled = self.until("SendBTC CCH order reaches Success after on-chain claim", |_| {
-            tick_rt(&rt, Duration::from_millis(10));
-            let order = store.get_cch_order(&payment_hash)?;
-            ensure!(
-                order.status != CchOrderStatus::Failed,
-                "SendBTC order {payment_hash} failed after on-chain Fiber claim: {:?}",
-                order.failure_reason
-            );
-            Ok((order.status == CchOrderStatus::Success).then_some(order))
-        })?;
+        let settled = self.until(
+            "SendBTC CCH order reaches Success after on-chain claim",
+            |_| {
+                tick_rt(&rt, Duration::from_millis(10));
+                let order = store.get_cch_order(&payment_hash)?;
+                ensure!(
+                    order.status != CchOrderStatus::Failed,
+                    "SendBTC order {payment_hash} failed after on-chain Fiber claim: {:?}",
+                    order.failure_reason
+                );
+                Ok((order.status == CchOrderStatus::Success).then_some(order))
+            },
+        )?;
         ensure!(
             settled.payment_preimage == Some(preimage),
             "SendBTC order {payment_hash} settled without matching preimage"
@@ -3982,7 +3995,11 @@ impl Driver {
         );
         ConsistencyOracle::audit(
             &self.runtime,
-            &[(Endpoint::Public(payer), Endpoint::Public(cch_node), payment_hash)],
+            &[(
+                Endpoint::Public(payer),
+                Endpoint::Public(cch_node),
+                payment_hash,
+            )],
             &[(Endpoint::Public(payer), Endpoint::Public(cch_node), channel)],
         )?;
         self.coverage.hit("chaos_cch_send_btc_force_close_reorg");

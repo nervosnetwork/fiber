@@ -8973,38 +8973,42 @@ async fn test_shutdown_channel_with_different_size_shutdown_script() {
         .expect("node_b alive")
         .expect("successfully shutdown channel");
 
-    let node_a_shutdown_tx_hash = node_a
-        .expect_to_process_event(|event| match event {
-            NetworkServiceEvent::ChannelClosed(pubkey, channel_id, tx_hash) => {
-                println!(
-                    "Shutdown tx ({:?}) from {:?} for channel {:?} received",
-                    &tx_hash, &pubkey, channel_id
-                );
-                assert_eq!(pubkey, &node_b.pubkey);
-                assert_eq!(channel_id, &new_channel_id);
-                Some(tx_hash.clone())
+    async fn wait_for_close(
+        node: &mut NetworkNode,
+        expected_peer: Pubkey,
+        expected_channel_id: Hash256,
+    ) -> ckb_types::packed::Byte32 {
+        let tx_hash = std::cell::RefCell::new(None);
+        let saw_debug = std::cell::Cell::new(false);
+        node.expect_to_process_event(|event| {
+            match event {
+                NetworkServiceEvent::ChannelClosed(pubkey, channel_id, hash) => {
+                    println!(
+                        "Shutdown tx ({:?}) from {:?} for channel {:?} received",
+                        hash, pubkey, channel_id
+                    );
+                    assert_eq!(pubkey, &expected_peer);
+                    assert_eq!(channel_id, &expected_channel_id);
+                    *tx_hash.borrow_mut() = Some(hash.clone());
+                }
+                NetworkServiceEvent::DebugEvent(DebugEvent::Common(msg))
+                    if msg == "ChannelClosed" =>
+                {
+                    saw_debug.set(true);
+                }
+                _ => {}
             }
-            _ => None,
-        })
-        .await;
-
-    let node_b_shutdown_tx_hash = node_b
-        .expect_to_process_event(|event| match event {
-            NetworkServiceEvent::ChannelClosed(pubkey, channel_id, tx_hash) => {
-                println!(
-                    "Shutdown tx ({:?}) from {:?} for channel {:?} received",
-                    &tx_hash, &pubkey, channel_id
-                );
-                assert_eq!(pubkey, &node_a.pubkey);
-                assert_eq!(channel_id, &new_channel_id);
-                Some(tx_hash.clone())
+            if saw_debug.get() {
+                tx_hash.borrow().clone()
+            } else {
+                None
             }
-            _ => None,
         })
-        .await;
+        .await
+    }
 
-    node_a.expect_debug_event("ChannelClosed").await;
-    node_b.expect_debug_event("ChannelClosed").await;
+    let node_a_shutdown_tx_hash = wait_for_close(&mut node_a, node_b.pubkey, new_channel_id).await;
+    let node_b_shutdown_tx_hash = wait_for_close(&mut node_b, node_a.pubkey, new_channel_id).await;
 
     assert_eq!(node_a_shutdown_tx_hash, node_b_shutdown_tx_hash);
 

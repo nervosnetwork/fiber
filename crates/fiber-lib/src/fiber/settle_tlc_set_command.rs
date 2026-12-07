@@ -709,9 +709,9 @@ where
 /// received TLCs is removed due to timeout/failure (on-chain or off-chain).
 ///
 /// `CkbInvoiceStatus` is strictly monotonic (`Open -> Received -> Expired | Cancelled | Paid`),
-/// so once no claimable received TLCs remain, the status advances to `Expired` rather than
-/// reverting to `Open`. If at least one claimable received TLC is still held (for example, a
-/// partial MPP shard that CCH/trampoline settlement can still fulfill), keep the invoice
+/// so once the surviving claimable received TLCs can no longer satisfy `invoice.amount()` (or
+/// none remain), the status advances to `Expired` rather than reverting to `Open`. If the
+/// surviving claimable received TLCs still satisfy `invoice.amount()`, keep the invoice
 /// `Received`. Returns `true` if transitioned.
 pub fn expire_received_invoice_if_unfulfillable<S>(store: &S, payment_hash: Hash256) -> bool
 where

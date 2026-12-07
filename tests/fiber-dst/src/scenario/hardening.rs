@@ -11,7 +11,7 @@
 //! 6. `FinalizedForceCloseHostedTenantIdle`: finalized force-closed hosted tenant channel with a
 //!    retained TLC settled on-chain must allow the tenant to become idle and be evicted.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use ckb_types::core::EpochNumberWithFraction;
 use fnn::fiber::channel::{
     ChannelActorStateStore, ChannelCommand, ChannelCommandWithId, DEFAULT_COMMITMENT_FEE_RATE,
@@ -25,8 +25,8 @@ use fnn::fiber::{
     ChannelConnectivityState, ChannelState, FiberActorCommand, Hash256, HashAlgorithm,
     PaymentStatus, Privkey,
 };
-use fnn::fiber_types::CloseFlags;
 use fnn::fiber_types::schema::{CHANNEL_ACTOR_STATE_PREFIX, CKB_INVOICE_STATUS_PREFIX};
+use fnn::fiber_types::CloseFlags;
 use fnn::invoice::{CkbInvoiceStatus, InvoiceStore};
 use fnn::lsp::LspServiceMessage;
 
@@ -39,7 +39,7 @@ use crate::sqlite_vfs::{BatchTarget, DiskFault};
 
 use super::faults::Fault;
 use super::funding::OpeningFault;
-use super::{Driver, FUNDING_AMOUNT, HardeningProbe};
+use super::{Driver, HardeningProbe, FUNDING_AMOUNT};
 
 const TENANT_FUNDING_AMOUNT: u128 = 50_000 * 100_000_000;
 const MANUAL_ACCEPT_WAIT_MS: u64 = 6 * 60 * 1_000;
@@ -530,7 +530,7 @@ impl Driver {
         use ckb_types::prelude::{Builder, Entity, Pack};
         use fnn::fiber_types::{NodeId, SettlementKey, WatchChannelKeys};
         use fnn::watchtower::WatchtowerStore;
-        use rand::{Rng, SeedableRng, rngs::StdRng};
+        use rand::{rngs::StdRng, Rng, SeedableRng};
 
         let mut rng = StdRng::seed_from_u64(seed ^ 0x004f_4646_4552_4556);
         let node_count = self.runtime.nodes.borrow().len();

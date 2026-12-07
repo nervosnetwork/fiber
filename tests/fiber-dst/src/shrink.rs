@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 
-use crate::{HardeningProbe, RandomFaultPolicy, Scenario, run_with_report};
+use crate::{run_with_report, HardeningProbe, RandomFaultPolicy, Scenario};
 
 /// Minimized reproduction parameters produced by [`shrink_random_seed`].
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -9,14 +9,14 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{anyhow, ensure, Context, Result};
 use fnn::fiber::channel::ChannelActorStateStore;
 use fnn::fiber::{
     ChannelConnectivityState, ChannelState, FiberActorCommand, Hash256, HashAlgorithm,
     PaymentStatus,
 };
 use fnn::invoice::{CkbInvoiceStatus, InvoiceStore};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use crate::oracle::{
     ConsistencyOracle, Endpoint, HoldDeadlinePreservationOracle, LivenessOracle,

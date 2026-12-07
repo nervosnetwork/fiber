@@ -4908,6 +4908,12 @@ async fn test_trampoline_partial_mpp_preimage_settles_upstream() {
     let held = node_c.store.get_payment_hold_tlcs(payment_hash);
     assert_eq!(held.len(), 2);
 
+    // Detach the second shard from C's honest hold-invoice expiry reconciliation so failing
+    // the first shard does not auto-fail the second; this test models a malicious C.
+    node_c
+        .store
+        .remove_payment_hold_tlc(&payment_hash, &held[1].channel_id, held[1].tlc_id);
+
     // C violates MPP: fail one committed shard, then reveal the preimage on
     // only the other. B may report a partial downstream failure, but A must pay.
     let failed = &held[0];
@@ -5065,6 +5071,11 @@ async fn assert_trampoline_success_drains_remaining_tlc(restart: bool) {
     .await;
     let held = node_c.store.get_payment_hold_tlcs(payment_hash);
     assert_eq!(held.len(), 2);
+    // Detach the second shard from C's honest hold-invoice expiry reconciliation so failing
+    // the first shard does not auto-fail the second; this test models a malicious C.
+    node_c
+        .store
+        .remove_payment_hold_tlc(&payment_hash, &held[1].channel_id, held[1].tlc_id);
     // C fails one shard before revealing the preimage. Hold its commitment exchange so B
     // still has an in-flight attempt when the other shard succeeds. Merely holding messages
     // without failing the TLC lets C's hold-invoice retry fulfill it as well.
@@ -5110,11 +5121,14 @@ async fn assert_trampoline_success_drains_remaining_tlc(restart: bool) {
         ),
         "the failed shard must be removed before the preimage is exposed"
     );
-    let remaining = node_c.store.get_payment_hold_tlcs(payment_hash);
-    assert_eq!(remaining.len(), 1, "only the other shard remains held");
-    assert_eq!(
-        (remaining[0].channel_id, remaining[0].tlc_id),
-        (held[1].channel_id, held[1].tlc_id)
+    assert!(
+        node_c
+            .get_tlc(held[1].channel_id, TLCId::Received(held[1].tlc_id))
+            .is_some_and(|tlc| {
+                tlc.status == TlcStatus::Inbound(InboundTlcStatus::Committed)
+                    && tlc.removed_reason.is_none()
+            }),
+        "only the other shard remains committed and unremoved"
     );
 
     // Learn the proof while another real outgoing TLC is still committed.

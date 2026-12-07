@@ -8021,8 +8021,7 @@ pub use tentacle::{
 };
 
 /// Bottom-layer P2P service control abstraction wrapping Tentacle's [`ServiceAsyncControl`].
-#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[async_trait::async_trait]
 pub trait P2pServiceControl: Send + Sync {
     async fn send_message_to(
         &self,
@@ -8035,8 +8034,7 @@ pub trait P2pServiceControl: Send + Sync {
     async fn close(&self) -> crate::Result<()>;
 }
 
-#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[async_trait::async_trait]
 impl P2pServiceControl for ServiceAsyncControl {
     async fn send_message_to(
         &self,

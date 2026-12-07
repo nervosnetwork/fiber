@@ -2934,10 +2934,7 @@ impl Driver {
             .get_funding_transaction_outpoint()
             .context("deep-2blk-reorg funding output")?;
         let amount = (1_000 * 100_000_000).min(from.get_local_balance());
-        ensure!(
-            amount > 0,
-            "no available balance for deep-2blk-reorg probe"
-        );
+        ensure!(amount > 0, "no available balance for deep-2blk-reorg probe");
         let from_total = from.get_local_balance() + u128::from(from.local_reserved_ckb_amount);
         let to_total = to.get_local_balance() + u128::from(to.local_reserved_ckb_amount);
         let expected = if claim_via_preimage {
@@ -2983,26 +2980,27 @@ impl Driver {
                 == payment
         );
 
-        let (tlc_id, tlc_expiry) = self.until("both nodes committed held TLC for deep-2blk-reorg", |s| {
-            let received = s.runtime.nodes.borrow()[payee]
-                .node
-                .as_ref()
-                .and_then(|node| node.store.get_invoice_status(&payment))
-                == Some(CkbInvoiceStatus::Received);
-            let [f, t] = [payer, payee].map(|node| s.runtime.channel(node, &channel));
-            let Some((f, t)) = f.zip(t) else {
-                return Ok(None);
-            };
-            if !received || f.tlc_state.waiting_ack || t.tlc_state.waiting_ack {
-                return Ok(None);
-            }
-            let found = t
-                .tlc_state
-                .all_tlcs()
-                .find(|tlc| tlc.payment_hash == payment)
-                .map(|tlc| (tlc.tlc_id, tlc.expiry));
-            Ok(found)
-        })?;
+        let (tlc_id, tlc_expiry) =
+            self.until("both nodes committed held TLC for deep-2blk-reorg", |s| {
+                let received = s.runtime.nodes.borrow()[payee]
+                    .node
+                    .as_ref()
+                    .and_then(|node| node.store.get_invoice_status(&payment))
+                    == Some(CkbInvoiceStatus::Received);
+                let [f, t] = [payer, payee].map(|node| s.runtime.channel(node, &channel));
+                let Some((f, t)) = f.zip(t) else {
+                    return Ok(None);
+                };
+                if !received || f.tlc_state.waiting_ack || t.tlc_state.waiting_ack {
+                    return Ok(None);
+                }
+                let found = t
+                    .tlc_state
+                    .all_tlcs()
+                    .find(|tlc| tlc.payment_hash == payment)
+                    .map(|tlc| (tlc.tlc_id, tlc.expiry));
+                Ok(found)
+            })?;
         self.drain_external_watchtowers()?;
 
         // Snapshot counterparty's competing commitment tx before force-close for Variant B.
@@ -3356,8 +3354,10 @@ impl Driver {
                     if s.runtime.elapsed().as_millis().is_multiple_of(50) {
                         s.scan_onchain(endpoints)?;
                     }
-                    Ok((s.runtime.payment_status(payer, payment) == Some(PaymentStatus::Failed))
-                        .then_some(()))
+                    Ok(
+                        (s.runtime.payment_status(payer, payment) == Some(PaymentStatus::Failed))
+                            .then_some(()),
+                    )
                 },
             )?;
             ensure!(
@@ -3398,7 +3398,10 @@ impl Driver {
 
         // Verify exact canonical spend uniqueness across all canonical settlements.
         let mut spent_inputs = std::collections::BTreeSet::new();
-        let settlements = self.runtime.chain.commitment_settlements(winning_commitment);
+        let settlements = self
+            .runtime
+            .chain
+            .commitment_settlements(winning_commitment);
         ensure!(
             settlements.contains(&reswept_spend),
             "deep-2blk-reorg missing canonical reswept settlement"

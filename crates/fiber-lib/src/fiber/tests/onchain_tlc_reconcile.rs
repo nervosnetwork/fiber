@@ -2590,7 +2590,11 @@ impl MockSettlementChainClient {
             hash,
             Ok(GetTxResponse {
                 transaction: Some(tx),
-                tx_status: ckb_types::core::tx_pool::TxStatus::Unknown,
+                tx_status: ckb_types::core::tx_pool::TxStatus::Committed(
+                    1,
+                    gen_rand_sha256_hash().into(),
+                    0,
+                ),
             }),
         );
     }
@@ -2835,7 +2839,11 @@ async fn assert_confirmed_snapshot_recovery(wrong_direction: bool, revoked: bool
         preceding_tx_hash.into(),
         GetTxResponse {
             transaction: Some(preceding_tx),
-            ..Default::default()
+            tx_status: ckb_types::core::tx_pool::TxStatus::Committed(
+                1,
+                gen_rand_sha256_hash().into(),
+                0,
+            ),
         },
     );
     // Exercise the production scheduler, RPC recovery, recovered-event delivery,

@@ -1076,18 +1076,21 @@ impl Driver {
             })
         })?;
         self.reply("funding reorg cooperative close", close_reply)?;
-        self.until("funding reorg temporary channel closed on both endpoints", |s| {
-            if s.runtime.elapsed().as_millis().is_multiple_of(50) {
-                s.scan_onchain([a, b])?;
-            }
-            let closed = s.runtime.chain.confirmed_spend(&funding_outpoint).is_some()
-                && [a, b].into_iter().all(|node| {
-                    s.runtime
-                        .channel(node, &channel)
-                        .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)))
-                });
-            Ok(closed.then_some(()))
-        })?;
+        self.until(
+            "funding reorg temporary channel closed on both endpoints",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    s.scan_onchain([a, b])?;
+                }
+                let closed = s.runtime.chain.confirmed_spend(&funding_outpoint).is_some()
+                    && [a, b].into_iter().all(|node| {
+                        s.runtime
+                            .channel(node, &channel)
+                            .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)))
+                    });
+                Ok(closed.then_some(()))
+            },
+        )?;
         if restart_victim.is_some() {
             self.wait_all_ready_channels_reestablished(
                 "funding reorg post-restart channels reestablished",
@@ -1165,9 +1168,9 @@ impl Driver {
 
         // Abandon the unconfirmed channel on opener (as after permanent mempool eviction /
         // funding input double-spend) and verify both endpoints clean up with zero zombie state.
-        let abandon_reply = self.runtime.request(a, |reply| {
-            FiberActorCommand::AbandonChannel(channel, reply)
-        })?;
+        let abandon_reply = self
+            .runtime
+            .request(a, |reply| FiberActorCommand::AbandonChannel(channel, reply))?;
         self.reply("funding unconfirmed abandon channel", abandon_reply)?;
         self.until(
             "funding unconfirmed channel aborted cleanly on both endpoints",
@@ -1261,12 +1264,12 @@ impl Driver {
             a_total_before + b_total_before == u128::from(funding_cell_capacity),
             "mutual shutdown funding capacity mismatch: a={a_total_before} b={b_total_before} cell={funding_cell_capacity}"
         );
-        let lock_a = crate::chain::SimulatedChain::wallet_lock_script(fnn::fiber::Privkey::from([
-            (a + 1) as u8; 32
-        ]));
-        let lock_b = crate::chain::SimulatedChain::wallet_lock_script(fnn::fiber::Privkey::from([
-            (b + 1) as u8; 32
-        ]));
+        let lock_a = crate::chain::SimulatedChain::wallet_lock_script(fnn::fiber::Privkey::from(
+            [(a + 1) as u8; 32],
+        ));
+        let lock_b = crate::chain::SimulatedChain::wallet_lock_script(fnn::fiber::Privkey::from(
+            [(b + 1) as u8; 32],
+        ));
         ensure!(
             lock_a != lock_b,
             "mutual shutdown requires distinct payout locks for endpoints"
@@ -1291,18 +1294,27 @@ impl Driver {
             payment_hash,
         )?;
 
-        self.until("mutual shutdown hold TLC committed on both endpoints", |s| {
-            let received = s.runtime.store(b)?.get_invoice_status(&payment_hash)
-                == Some(CkbInvoiceStatus::Received);
-            let [sa, sb] = [a, b].map(|node| s.runtime.channel(node, &channel));
-            let ready = sa.zip(sb).is_some_and(|(sa, sb)| {
-                !sa.tlc_state.waiting_ack
-                    && !sb.tlc_state.waiting_ack
-                    && sa.tlc_state.all_tlcs().any(|t| t.payment_hash == payment_hash)
-                    && sb.tlc_state.all_tlcs().any(|t| t.payment_hash == payment_hash)
-            });
-            Ok((received && ready).then_some(()))
-        })?;
+        self.until(
+            "mutual shutdown hold TLC committed on both endpoints",
+            |s| {
+                let received = s.runtime.store(b)?.get_invoice_status(&payment_hash)
+                    == Some(CkbInvoiceStatus::Received);
+                let [sa, sb] = [a, b].map(|node| s.runtime.channel(node, &channel));
+                let ready = sa.zip(sb).is_some_and(|(sa, sb)| {
+                    !sa.tlc_state.waiting_ack
+                        && !sb.tlc_state.waiting_ack
+                        && sa
+                            .tlc_state
+                            .all_tlcs()
+                            .any(|t| t.payment_hash == payment_hash)
+                        && sb
+                            .tlc_state
+                            .all_tlcs()
+                            .any(|t| t.payment_hash == payment_hash)
+                });
+                Ok((received && ready).then_some(()))
+            },
+        )?;
 
         // Simultaneously enqueue cooperative ShutdownChannel commands to BOTH endpoints before
         // driving either reply so both race ShutdownV2 frames while the hold TLC is active.
@@ -1427,12 +1439,15 @@ impl Driver {
         } else {
             CkbInvoiceStatus::Cancelled
         };
-        self.until("mutual shutdown payment/invoice reach expected terminal status", |s| {
-            let p_ok = s.runtime.payment_status(a, payment_hash) == Some(expected_payment);
-            let i_ok =
-                s.runtime.store(b)?.get_invoice_status(&payment_hash) == Some(expected_invoice);
-            Ok((p_ok && i_ok).then_some(()))
-        })?;
+        self.until(
+            "mutual shutdown payment/invoice reach expected terminal status",
+            |s| {
+                let p_ok = s.runtime.payment_status(a, payment_hash) == Some(expected_payment);
+                let i_ok =
+                    s.runtime.store(b)?.get_invoice_status(&payment_hash) == Some(expected_invoice);
+                Ok((p_ok && i_ok).then_some(()))
+            },
+        )?;
 
         // Exact CKB balance conservation on-chain.
         let close_tx = self

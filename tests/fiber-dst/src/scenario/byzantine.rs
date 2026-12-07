@@ -1102,37 +1102,38 @@ impl Driver {
             .get_funding_transaction_outpoint()
             .context("missing funding outpoint")?;
 
-        let inspect_commitment =
-            |tx: &ckb_types::core::TransactionView, expect_udt: bool| -> Result<(u64, u128, u128)> {
-                let out0 = tx
-                    .output(0)
-                    .context("revoked commitment missing output 0")?;
-                let cap = u128::from(Unpack::<u64>::unpack(&out0.capacity()));
-                let args = out0.lock().args().raw_data();
+        let inspect_commitment = |tx: &ckb_types::core::TransactionView,
+                                  expect_udt: bool|
+         -> Result<(u64, u128, u128)> {
+            let out0 = tx
+                .output(0)
+                .context("revoked commitment missing output 0")?;
+            let cap = u128::from(Unpack::<u64>::unpack(&out0.capacity()));
+            let args = out0.lock().args().raw_data();
+            ensure!(
+                args.len() >= 36,
+                "unexpected commitment lock args length {}",
+                args.len()
+            );
+            let commit_num =
+                u64::from_be_bytes(args[28..36].try_into().expect("8-byte commitment number"));
+            let udt_amt = if expect_udt {
+                let data = tx
+                    .outputs_data()
+                    .get(0)
+                    .context("UDT commitment missing output data 0")?
+                    .raw_data();
                 ensure!(
-                    args.len() >= 36,
-                    "unexpected commitment lock args length {}",
-                    args.len()
+                    data.len() >= 16,
+                    "UDT commitment output data too short: {}",
+                    data.len()
                 );
-                let commit_num =
-                    u64::from_be_bytes(args[28..36].try_into().expect("8-byte commitment number"));
-                let udt_amt = if expect_udt {
-                    let data = tx
-                        .outputs_data()
-                        .get(0)
-                        .context("UDT commitment missing output data 0")?
-                        .raw_data();
-                    ensure!(
-                        data.len() >= 16,
-                        "UDT commitment output data too short: {}",
-                        data.len()
-                    );
-                    u128::from_le_bytes(data[..16].try_into().expect("16-byte UDT amount"))
-                } else {
-                    0
-                };
-                Ok((commit_num, cap, udt_amt))
+                u128::from_le_bytes(data[..16].try_into().expect("16-byte UDT amount"))
+            } else {
+                0
             };
+            Ok((commit_num, cap, udt_amt))
+        };
 
         let send_advance_payment =
             |driver: &mut Self, rng: &mut StdRng, step_label: &str| -> Result<()> {
@@ -1192,14 +1193,12 @@ impl Driver {
 
         // Snapshot Breach Tx #1 (initial commitment), then advance via Payment #1 to revoke it.
         let breach_tx_1 = self.runtime.snapshot_commitment_tx(cheater, &ch)?;
-        let (breach_num_1, breach_1_cap, breach_1_udt) =
-            inspect_commitment(&breach_tx_1, use_udt)?;
+        let (breach_num_1, breach_1_cap, breach_1_udt) = inspect_commitment(&breach_tx_1, use_udt)?;
         send_advance_payment(self, &mut rng, "advance-1")?;
 
         // Snapshot Breach Tx #2 (post-Payment #1 commitment), then advance via Payment #2 to revoke it.
         let breach_tx_2 = self.runtime.snapshot_commitment_tx(cheater, &ch)?;
-        let (breach_num_2, breach_2_cap, breach_2_udt) =
-            inspect_commitment(&breach_tx_2, use_udt)?;
+        let (breach_num_2, breach_2_cap, breach_2_udt) = inspect_commitment(&breach_tx_2, use_udt)?;
         ensure!(
             breach_tx_2.hash() != breach_tx_1.hash() && breach_num_2 > breach_num_1,
             "breach tx #2 must differ from breach tx #1 (num1={breach_num_1}, num2={breach_num_2})"
@@ -1251,7 +1250,11 @@ impl Driver {
         let fee_payer_ckb_before = self.runtime.chain.lock_capacity(&fee_payer_lock);
         let victim_udt_before = udt_script
             .as_ref()
-            .map(|s| self.runtime.chain.lock_udt_balance(&victim_shutdown_lock, s))
+            .map(|s| {
+                self.runtime
+                    .chain
+                    .lock_udt_balance(&victim_shutdown_lock, s)
+            })
             .unwrap_or(0);
         let cheater_udt_before = udt_script
             .as_ref()

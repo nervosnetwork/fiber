@@ -12,16 +12,16 @@
 //! 5. `ActorlessCloseWatchtowerLeak`: crash between persisting `ChannelState::Closed` and
 //!    publishing `ChannelClosed` must still allow watchtower cleanup on replayed confirmation.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use fnn::fiber::channel::{
     ChannelActorStateStore, ChannelCommand, ChannelCommandWithId, RemoveTlcCommand, ShutdownCommand,
 };
 use fnn::fiber::payment::SendPaymentCommand;
 use fnn::fiber::{ChannelState, FiberActorCommand, Hash256, HashAlgorithm, Privkey};
 use fnn::fiber_types::{
-    AppliedFlags, CloseFlags, InboundTlcStatus, NO_SHARED_SECRET, NodeId, RemoveTlcReason,
-    RetryableTlcOperation, ShuttingDownFlags, TLCId, TlcErr, TlcErrPacket, TlcErrorCode, TlcStatus,
-    WatchChannelKeys,
+    AppliedFlags, CloseFlags, InboundTlcStatus, NodeId, RemoveTlcReason, RetryableTlcOperation,
+    ShuttingDownFlags, TLCId, TlcErr, TlcErrPacket, TlcErrorCode, TlcStatus, WatchChannelKeys,
+    NO_SHARED_SECRET,
 };
 use fnn::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore, PreimageStore};
 use fnn::lsp::LspServiceMessage;
@@ -32,7 +32,7 @@ use crate::lsp::WalletCommand;
 
 use super::faults::Fault;
 use super::funding::OpeningFault;
-use super::{Driver, FUNDING_AMOUNT, receive};
+use super::{receive, Driver, FUNDING_AMOUNT};
 
 const TENANT_FUNDING_AMOUNT: u128 = 50_000 * 100_000_000;
 
@@ -523,10 +523,10 @@ impl Driver {
     pub(super) fn probe_rpc_notification_silent(&mut self) -> Result<()> {
         use fnn::rpc::biscuit::BiscuitAuth;
         use fnn::rpc::middleware::BiscuitAuthMiddleware;
-        use jsonrpsee::MethodResponse;
         use jsonrpsee::core::middleware::{Batch, BatchEntry, Notification};
         use jsonrpsee::server::middleware::rpc::RpcServiceT;
         use jsonrpsee::types::{ErrorCode, Id, Request};
+        use jsonrpsee::MethodResponse;
         use std::sync::Arc;
 
         #[derive(Clone)]
@@ -623,15 +623,15 @@ impl Driver {
         use ckb_types::core::TransactionBuilder;
         use ckb_types::packed::{Bytes, CellInput, CellOutput, OutPoint};
         use ckb_types::prelude::*;
-        use fnn::ckb::contracts::{Contract, get_script_by_contract};
+        use fnn::ckb::contracts::{get_script_by_contract, Contract};
         use fnn::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
-        use fnn::fiber::SchnorrSignature;
         use fnn::fiber::gossip::GossipMessageStore;
         use fnn::fiber::network::get_chain_hash;
         use fnn::fiber::types::{
             BroadcastMessage, ChannelAnnouncement, ChannelUpdate, ChannelUpdateChannelFlags,
             ChannelUpdateMessageFlags, Cursor,
         };
+        use fnn::fiber::SchnorrSignature;
         use fnn::simulation::{
             GossipConfig, GossipMessage, GossipPolicyConfig, GossipService,
             SimulatedGossipTransport, TentacleSessionId,
@@ -881,9 +881,9 @@ impl Driver {
             LndRouterRpcClient,
         };
         use fnn::simulation::{
-            CancellationToken, InvoiceTrackingReservationResult, LndConnectionInfo,
-            LndTrackerActor, LndTrackerArgs, LndTrackerMessage, TaskTracker, futures_mpsc,
-            lnd_invoicesrpc, lnd_lnrpc, lnd_routerrpc, tonic,
+            futures_mpsc, lnd_invoicesrpc, lnd_lnrpc, lnd_routerrpc, tonic, CancellationToken,
+            InvoiceTrackingReservationResult, LndConnectionInfo, LndTrackerActor, LndTrackerArgs,
+            LndTrackerMessage, TaskTracker,
         };
         use ractor::{Actor, OutputPort};
         use std::collections::HashMap;

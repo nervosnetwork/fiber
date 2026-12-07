@@ -6095,11 +6095,14 @@ async fn test_send_payment_shutdown_channel_actor_may_already_stopped() {
                 .send_channel_shutdown_tx_confirmed_event(nodes[i + 1].pubkey, channels[i], true)
                 .await;
         }
-        let channel_actor_state = nodes[i].get_channel_actor_state(channels[i]);
-        assert!(matches!(
-            channel_actor_state.state,
-            ChannelState::Closed(flags) if flags.contains(CloseFlags::UNCOOPERATIVE_LOCAL)
-        ));
+        wait_until_timeout(5000, || {
+            let channel_actor_state = nodes[i].get_channel_actor_state(channels[i]);
+            matches!(
+                channel_actor_state.state,
+                ChannelState::Closed(flags) if flags.contains(CloseFlags::UNCOOPERATIVE_LOCAL)
+            )
+        })
+        .await;
     }
 
     tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
