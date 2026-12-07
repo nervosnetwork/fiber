@@ -245,10 +245,22 @@ impl Driver {
             })?;
 
         // Arm a targeted SQLite WriteIo fault on Node 1's next CKB_INVOICE_STATUS_PREFIX batch.
-        // Advance into the receiver's safety window (15s before `tlc_expiry`) so Node 1 removes
-        // the expiring hold TLC off-chain without triggering an initiator force-close on Node 0;
+        // Advance into the receiver's safety window (`CHECK_CHANNELS_INTERVAL` before
+        // `tlc_expiry - tlc_expiry_delay(commitment_delay_epoch)`) so Node 1 removes the expiring
+        // hold TLC off-chain without entering Node 0's offered-TLC force-close window;
         // `remove_payment_hold_tlc` commits first while `expire_received_invoice_if_unfulfillable`
         // aborts with SQLITE_IOERR_WRITE.
+        let delay_epoch = ckb_types::core::EpochNumberWithFraction::from_full_value(
+            self.runtime
+                .channel(1, &ch)
+                .context("missing receiver channel state")?
+                .commitment_delay_epoch,
+        );
+        let epoch_delay_ms = ((delay_epoch.number() as f64
+            + delay_epoch.index() as f64 / delay_epoch.length() as f64)
+            * (4 * 60 * 60 * 1000) as f64
+            * 2.0
+            / 3.0) as u64;
         self.runtime.disks[1].arm_batch(
             DiskFault::WriteIo,
             BatchTarget {
@@ -256,7 +268,11 @@ impl Driver {
                 delete_prefix: None,
             },
         );
-        self.advance_clock_past(tlc_expiry.saturating_sub(15_000));
+        self.advance_clock_past(
+            tlc_expiry
+                .saturating_sub(epoch_delay_ms)
+                .saturating_sub(15_000),
+        );
         self.trigger_channel_maintenance([1])?;
         self.until(
             "Node 1 hits SQLite WriteIo on CKB_INVOICE_STATUS_PREFIX after removing last hold",

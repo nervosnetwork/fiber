@@ -3840,10 +3840,12 @@ impl Driver {
 
     /// Seeded random-swarm probe exercising public multi-hop **Trampoline MPP (2+ shards)**
     /// (`payer -> relay => [shard_0, shard_1] => payee`) combined with hybrid on-chain/off-chain
-    /// settlement: force-close ONLY one downstream shard's channel (`shard_0`), settle the hold
-    /// invoice on `payee` (settling `shard_1` off-chain and `shard_0` on-chain), evict `shard_0`'s
-    /// settlement via a 1-block reorg, optionally crash & restart `relay`, and verify immediate
-    /// held-cell release + canonical resweep + end-to-end balance/index/consistency oracles.
+    /// settlement: force-close ONLY one downstream shard's channel (`shard_0`), then 50/50 either
+    /// settle the hold invoice on `payee` (`SettleInvoice`: `shard_1` off-chain + `shard_0`
+    /// on-chain preimage claim) or cancel it (`CancelInvoice`: `shard_1` off-chain fail +
+    /// `shard_0` on-chain timeout), evict `shard_0`'s settlement via a 1-block reorg, optionally
+    /// crash & restart `relay`, and verify immediate held-cell release + canonical resweep +
+    /// end-to-end balance/index/consistency oracles.
     pub(super) fn run_seeded_trampoline_mpp_force_close_reorg_probe(
         &mut self,
         seed: u64,
@@ -3898,6 +3900,7 @@ impl Driver {
         };
 
         let crash_relay = rng.random_bool(0.6);
+        let settle_with_preimage = rng.random_bool(0.5);
         let preimage = Hash256::from(rng.random::<[u8; 32]>());
         let payment: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
         let payment_secret = Hash256::from(rng.random::<[u8; 32]>());
@@ -4093,18 +4096,44 @@ impl Driver {
             surviving_down_shard_sum > 0,
             "trampoline-mpp-fc-reorg expected positive committed shard sum on surviving downstream channel(s)"
         );
+        let closed_shard_expiry = self
+            .runtime
+            .channel(relay, &closed_ch)
+            .and_then(|st| {
+                st.tlc_state
+                    .offered_tlcs
+                    .tlcs
+                    .iter()
+                    .filter(|tlc| tlc.payment_hash == payment && tlc.removed_reason.is_none())
+                    .map(|tlc| tlc.expiry)
+                    .max()
+            })
+            .context("trampoline-mpp-fc-reorg missing committed shard TLC on closed_ch")?;
         let commitment = self.confirm_force_close(closed_ch, closed_pair[0], closed_pair[1])?;
 
-        // Settle the hold invoice on payee: surviving shard(s) settle off-chain while `closed_ch`'s
-        // shard must be claimed on-chain by payee's watchtower.
-        let mut settle = self.runtime.request(payee, |reply| {
-            FiberActorCommand::SettleInvoice(payment, preimage, reply)
-        })?;
-        self.until("trampoline-mpp-fc-reorg payee settles hold invoice", |_| {
-            receive(&mut settle)?.transpose().map_err(Into::into)
-        })?;
-        self.drain_external_watchtowers()?;
-        self.advance_clock_by(10_000);
+        if settle_with_preimage {
+            // Settle the hold invoice on payee: surviving shard(s) settle off-chain while
+            // `closed_ch`'s shard must be claimed on-chain by payee's watchtower.
+            let mut settle = self.runtime.request(payee, |reply| {
+                FiberActorCommand::SettleInvoice(payment, preimage, reply)
+            })?;
+            self.until("trampoline-mpp-fc-reorg payee settles hold invoice", |_| {
+                receive(&mut settle)?.transpose().map_err(Into::into)
+            })?;
+            self.drain_external_watchtowers()?;
+            self.advance_clock_by(10_000);
+        } else {
+            // Cancel the hold invoice on payee (failing surviving shard(s) off-chain) and advance
+            // past `closed_shard_expiry` so `relay` times out `closed_ch`'s shard on-chain.
+            let mut cancel = self.runtime.request(payee, |reply| {
+                FiberActorCommand::CancelInvoice(payment, reply)
+            })?;
+            self.until("trampoline-mpp-fc-reorg payee cancels hold invoice", |_| {
+                receive(&mut cancel)?.transpose().map_err(Into::into)
+            })?;
+            self.drain_external_watchtowers()?;
+            self.advance_clock_past(closed_shard_expiry);
+        }
 
         let first_spend = self.until(
             "trampoline-mpp-fc-reorg initial on-chain shard settlement confirms",
@@ -4195,8 +4224,8 @@ impl Driver {
             self.runtime.chain.commitment_settled(commitment),
             "trampoline-mpp-fc-reorg commitment {commitment} not settled after resweep"
         );
-        // Cryptographic proof that the on-chain shard HTLC on `closed_ch` was claimed with
-        // `preimage`.
+        // Cryptographic proof of the on-chain settlement path: `preimage` must appear in the
+        // canonical settlement witness iff `settle_with_preimage` is true (never on timeout).
         let settlements = self.runtime.chain.commitment_settlements(commitment);
         let preimage_claimed_onchain = settlements.iter().any(|tx_hash| {
             self.runtime
@@ -4212,12 +4241,12 @@ impl Driver {
                 })
         });
         ensure!(
-            preimage_claimed_onchain,
-            "trampoline-mpp-fc-reorg expected on-chain settlement witness containing preimage {preimage} for commitment {commitment}"
+            preimage_claimed_onchain == settle_with_preimage,
+            "trampoline-mpp-fc-reorg on-chain preimage witness mismatch (expected={settle_with_preimage}, actual={preimage_claimed_onchain}) for commitment {commitment}"
         );
 
         self.until(
-            "trampoline-mpp-fc-reorg payer, relay, and payee reconcile to Success/Paid",
+            "trampoline-mpp-fc-reorg payer, relay, and payee reconcile to terminal state",
             |s| {
                 if s.runtime.elapsed().as_millis().is_multiple_of(50) {
                     s.scan_onchain([payer, relay, payee])?;
@@ -4227,10 +4256,20 @@ impl Driver {
                         }
                     }
                 }
-                let ok_payer =
-                    s.runtime.payment_status(payer, payment) == Some(PaymentStatus::Success);
-                let ok_payee = s.runtime.store(payee)?.get_invoice_status(&payment)
-                    == Some(CkbInvoiceStatus::Paid);
+                let ok_payer = if settle_with_preimage {
+                    s.runtime.payment_status(payer, payment) == Some(PaymentStatus::Success)
+                } else {
+                    s.runtime.payment_status(payer, payment) == Some(PaymentStatus::Failed)
+                };
+                let ok_payee = if settle_with_preimage {
+                    s.runtime.store(payee)?.get_invoice_status(&payment)
+                        == Some(CkbInvoiceStatus::Paid)
+                } else {
+                    matches!(
+                        s.runtime.store(payee)?.get_invoice_status(&payment),
+                        Some(CkbInvoiceStatus::Cancelled | CkbInvoiceStatus::Expired)
+                    )
+                };
                 let up_idle = actual_upstreams.iter().all(|&(ch, p)| {
                     [relay, p].into_iter().all(|n| {
                         s.runtime.channel(n, &ch).is_some_and(|st| {
@@ -4261,10 +4300,6 @@ impl Driver {
                     .unwrap_or(0)
             })
             .sum();
-        ensure!(
-            relay_upstream_balance_after.saturating_sub(relay_upstream_balance_before) >= amount,
-            "trampoline-mpp-fc-reorg relay upstream balance did not increase by >= {amount}: before={relay_upstream_balance_before} after={relay_upstream_balance_after}"
-        );
         let relay_surviving_down_balance_after: u128 = surviving_downs
             .iter()
             .map(|(ch, _)| {
@@ -4274,11 +4309,28 @@ impl Driver {
                     .unwrap_or(0)
             })
             .sum();
-        ensure!(
-            relay_surviving_down_balance_before.saturating_sub(relay_surviving_down_balance_after)
-                >= surviving_down_shard_sum,
-            "trampoline-mpp-fc-reorg relay surviving downstream balance did not decrease by >= {surviving_down_shard_sum}: before={relay_surviving_down_balance_before} after={relay_surviving_down_balance_after}"
-        );
+        if settle_with_preimage {
+            ensure!(
+                relay_upstream_balance_after.saturating_sub(relay_upstream_balance_before)
+                    >= amount,
+                "trampoline-mpp-fc-reorg relay upstream balance did not increase by >= {amount}: before={relay_upstream_balance_before} after={relay_upstream_balance_after}"
+            );
+            ensure!(
+                relay_surviving_down_balance_before
+                    .saturating_sub(relay_surviving_down_balance_after)
+                    >= surviving_down_shard_sum,
+                "trampoline-mpp-fc-reorg relay surviving downstream balance did not decrease by >= {surviving_down_shard_sum}: before={relay_surviving_down_balance_before} after={relay_surviving_down_balance_after}"
+            );
+        } else {
+            ensure!(
+                relay_upstream_balance_after == relay_upstream_balance_before,
+                "trampoline-mpp-fc-reorg timeout path mutated relay upstream balance: before={relay_upstream_balance_before} after={relay_upstream_balance_after}"
+            );
+            ensure!(
+                relay_surviving_down_balance_after == relay_surviving_down_balance_before,
+                "trampoline-mpp-fc-reorg timeout path mutated relay surviving downstream balance: before={relay_surviving_down_balance_before} after={relay_surviving_down_balance_after}"
+            );
+        }
 
         self.wait_payment_actor(payer)?;
         self.drain_external_watchtowers()?;
@@ -4303,11 +4355,17 @@ impl Driver {
         }
 
         self.coverage.hit("chaos_trampoline_mpp_force_close_reorg");
+        self.coverage.hit(if settle_with_preimage {
+            "chaos_trampoline_mpp_fc_settle"
+        } else {
+            "chaos_trampoline_mpp_fc_timeout"
+        });
         self.runtime.note(format_args!(
-            "trampoline-mpp-fc-reorg passed: {}->{}->{} shards={} crash_relay={} first={first_spend}@{first_block} reswept={reswept_spend}@{reswept_block}",
+            "trampoline-mpp-fc-reorg passed: {}->{}->{} path={} shards={} crash_relay={} first={first_spend}@{first_block} reswept={reswept_spend}@{reswept_block}",
             NAMES[payer],
             NAMES[relay],
             NAMES[payee],
+            if settle_with_preimage { "settle" } else { "timeout" },
             actual_downstreams.len(),
             crash_relay,
         ));
