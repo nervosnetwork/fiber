@@ -32,6 +32,129 @@ fn outbound_policy(global_burst_bytes: u64, peer_burst_bytes: u64) -> GossipPoli
     })
 }
 
+fn signed_node_announcement(feature_len: usize, timestamp: u64) -> NodeAnnouncement {
+    let key = crate::gen_rand_fiber_private_key();
+    NodeAnnouncement::new_signed(
+        "node".into(),
+        crate::fiber::FeatureVector::from(vec![0; feature_len]),
+        vec![],
+        &key,
+        get_chain_hash(),
+        timestamp,
+        0,
+        Default::default(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    )
+}
+
+#[test]
+fn test_oversized_node_announcement_is_rejected() {
+    let (store, _dir) = crate::test_utils::generate_store();
+    let announcement = signed_node_announcement(70_000, crate::now_timestamp_as_millis_u64());
+    assert!(announcement.verify(), "the signature itself is valid");
+    let single_frame =
+        GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult::new(vec![
+            BroadcastMessage::NodeAnnouncement(announcement.clone()),
+        ]));
+    assert!(
+        single_frame.to_molecule_bytes().len() < MAX_SERVICE_PROTOCOAL_DATA_SIZE,
+        "the malicious announcement fits in one inbound frame"
+    );
+    assert!(verify_node_announcement(&announcement, &store).is_err());
+}
+
+#[test]
+fn test_filter_result_with_many_valid_announcements_fits_gossip_frame() {
+    let (store, _dir) = crate::test_utils::generate_store();
+    let messages = (0..100)
+        .map(|offset| {
+            let announcement =
+                signed_node_announcement(2_000, crate::now_timestamp_as_millis_u64() + offset);
+            assert!(verify_node_announcement(&announcement, &store).is_ok());
+            BroadcastMessageWithTimestamp::NodeAnnouncement(announcement)
+        })
+        .collect();
+    let updates = GossipMessageUpdates::new(messages);
+    let results = updates.create_broadcast_messages_filter_results();
+    assert!(results.len() > 1);
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result.messages.len())
+            .sum::<usize>(),
+        100
+    );
+    for result in results {
+        assert!(
+            GossipMessage::BroadcastMessagesFilterResult(result)
+                .to_molecule_bytes()
+                .len()
+                <= MAX_SERVICE_PROTOCOAL_DATA_SIZE
+        );
+    }
+}
+
+#[test]
+fn test_get_result_with_many_valid_announcements_fits_gossip_frame() {
+    let (store, _dir) = crate::test_utils::generate_store();
+    let now = crate::now_timestamp_as_millis_u64();
+    for offset in 0..100 {
+        store.save_node_announcement(signed_node_announcement(2_000, now + offset));
+    }
+    let mut cursor = Cursor::default();
+    let mut received = 0;
+    loop {
+        let result = bounded_get_broadcast_messages_result(1, &store, &cursor, 100);
+        if result.messages.is_empty() {
+            break;
+        }
+        assert!(
+            GossipMessage::GetBroadcastMessagesResult(result.clone())
+                .to_molecule_bytes()
+                .len()
+                <= MAX_SERVICE_PROTOCOAL_DATA_SIZE
+        );
+        received += result.messages.len();
+        cursor = result.messages.last().unwrap().cursor().unwrap();
+    }
+    assert_eq!(received, 100);
+}
+
+#[test]
+fn test_filter_does_not_relay_oversized_announcements_from_old_store() {
+    let now = crate::now_timestamp_as_millis_u64();
+    let honest = signed_node_announcement(0, now + 2);
+    let updates = GossipMessageUpdates::new(vec![
+        BroadcastMessageWithTimestamp::NodeAnnouncement(signed_node_announcement(70_000, now)),
+        BroadcastMessageWithTimestamp::NodeAnnouncement(signed_node_announcement(70_000, now + 1)),
+        BroadcastMessageWithTimestamp::NodeAnnouncement(honest.clone()),
+    ]);
+    let results = updates.create_broadcast_messages_filter_results();
+    let messages: Vec<_> = results
+        .into_iter()
+        .flat_map(|result| result.messages)
+        .collect();
+    assert_eq!(messages, vec![BroadcastMessage::NodeAnnouncement(honest)]);
+}
+
+#[test]
+fn test_get_skips_oversized_announcements_from_old_store() {
+    let (store, _dir) = crate::test_utils::generate_store();
+    let now = crate::now_timestamp_as_millis_u64();
+    store.save_node_announcement(signed_node_announcement(5_000, now));
+    store.save_node_announcement(signed_node_announcement(5_000, now + 1));
+    let honest = signed_node_announcement(0, now + 2);
+    store.save_node_announcement(honest.clone());
+
+    // Fetch only the two legacy records first; the server must scan past this
+    // page instead of returning an empty response and ending active sync.
+    let result = bounded_get_broadcast_messages_result(1, &store, &Cursor::default(), 2);
+    assert_eq!(
+        result.messages,
+        vec![BroadcastMessage::NodeAnnouncement(honest)]
+    );
+}
+
 #[test]
 fn test_broadcast_result_len_validation_enforces_request_and_protocol_limit() {
     assert!(is_valid_broadcast_message_result_len(100, 100));
