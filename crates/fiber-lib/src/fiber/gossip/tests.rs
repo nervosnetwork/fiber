@@ -34,11 +34,19 @@ fn outbound_policy(global_burst_bytes: u64, peer_burst_bytes: u64) -> GossipPoli
 
 fn signed_node_announcement(feature_len: usize, timestamp: u64) -> NodeAnnouncement {
     let key = crate::gen_rand_fiber_private_key();
+    signed_node_announcement_for_key(&key, feature_len, timestamp)
+}
+
+fn signed_node_announcement_for_key(
+    key: &crate::fiber::Privkey,
+    feature_len: usize,
+    timestamp: u64,
+) -> NodeAnnouncement {
     NodeAnnouncement::new_signed(
         "node".into(),
         crate::fiber::FeatureVector::from(vec![0; feature_len]),
         vec![],
-        &key,
+        key,
         get_chain_hash(),
         timestamp,
         0,
@@ -153,6 +161,82 @@ fn test_get_skips_oversized_announcements_from_old_store() {
         result.messages,
         vec![BroadcastMessage::NodeAnnouncement(honest)]
     );
+}
+
+#[tokio::test]
+async fn test_query_result_with_repeated_valid_announcement_fits_gossip_frame() {
+    let (store, _dir) = crate::test_utils::generate_store();
+    let channel_context = ChannelTestContext::gen().await;
+    let now = crate::now_timestamp_as_millis_u64();
+    let announcement = signed_node_announcement_for_key(&channel_context.node1_sk, 2_000, now);
+    let channel_announcement = channel_context.channel_announcement;
+    let channel_outpoint = channel_announcement.channel_outpoint.clone();
+    store.save_channel_announcement(now, channel_announcement);
+    store.save_node_announcement(announcement);
+
+    let queries = vec![
+        BroadcastMessageQuery {
+            channel_outpoint,
+            flags: BroadcastMessageQueryFlags::NodeAnnouncementNode1,
+        };
+        100
+    ];
+    let result = bounded_query_broadcast_messages_result(1, &store, queries);
+    assert!(
+        GossipMessage::QueryBroadcastMessagesResult(result.clone())
+            .to_molecule_bytes()
+            .len()
+            <= MAX_SERVICE_PROTOCOAL_DATA_SIZE
+    );
+    assert!(!result.missing_queries.is_empty());
+    assert_eq!(result.messages.len() + result.missing_queries.len(), 100);
+    assert!(result
+        .missing_queries
+        .iter()
+        .all(|index| usize::from(*index) >= result.messages.len()));
+}
+
+#[tokio::test]
+async fn test_query_result_skips_oversized_stored_announcement() {
+    let (store, _dir) = crate::test_utils::generate_store();
+    let channel_context = ChannelTestContext::gen().await;
+    let now = crate::now_timestamp_as_millis_u64();
+    let announcement = signed_node_announcement_for_key(&channel_context.node1_sk, 70_000, now);
+    let channel_announcement = channel_context.channel_announcement;
+    let channel_outpoint = channel_announcement.channel_outpoint.clone();
+    store.save_channel_announcement(now, channel_announcement.clone());
+    store.save_node_announcement(announcement);
+
+    let result = bounded_query_broadcast_messages_result(
+        1,
+        &store,
+        vec![
+            BroadcastMessageQuery {
+                channel_outpoint: channel_outpoint.clone(),
+                flags: BroadcastMessageQueryFlags::NodeAnnouncementNode1,
+            },
+            BroadcastMessageQuery {
+                channel_outpoint,
+                flags: BroadcastMessageQueryFlags::ChannelAnnouncement,
+            },
+        ],
+    );
+    assert_eq!(result.missing_queries, vec![0]);
+    assert_eq!(
+        result.messages,
+        vec![BroadcastMessage::ChannelAnnouncement(channel_announcement)]
+    );
+}
+
+#[test]
+fn test_outbound_gossip_frame_limit_rejects_oversized_result() {
+    let announcement = signed_node_announcement(2_000, crate::now_timestamp_as_millis_u64());
+    let result = GossipMessage::QueryBroadcastMessagesResult(QueryBroadcastMessagesResult {
+        id: 1,
+        messages: vec![BroadcastMessage::NodeAnnouncement(announcement); 100],
+        missing_queries: Vec::new(),
+    });
+    assert!(encode_gossip_message_for_frame(result).is_err());
 }
 
 #[test]

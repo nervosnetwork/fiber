@@ -440,18 +440,9 @@ fn split_broadcast_messages_by_frame(
     let mut batch = Vec::new();
     let mut batch_size = empty_result_size;
     for message in messages {
-        let encoded: fiber_types::gen::gossip::BroadcastMessage = message.clone().into();
-        let encoded_len = encoded.as_slice().len();
-        if matches!(message, BroadcastMessage::NodeAnnouncement(_))
-            && encoded_len > MAX_NODE_ANNOUNCEMENT_BYTES
-        {
-            // Existing stores may already contain announcements accepted by older releases.
-            // Never relay them to peers that would reject them under the new size limit.
-            warn!(encoded_len, "Skipping oversized stored node announcement");
+        let Some(message_size) = broadcast_message_frame_size(&message) else {
             continue;
-        }
-        // Molecule's dynamic vector adds one four-byte offset per element.
-        let message_size = encoded_len + std::mem::size_of::<u32>();
+        };
         if empty_result_size + message_size > MAX_SERVICE_PROTOCOAL_DATA_SIZE {
             warn!(
                 message_size,
@@ -472,6 +463,21 @@ fn split_broadcast_messages_by_frame(
         batches.push(batch);
     }
     batches
+}
+
+fn broadcast_message_frame_size(message: &BroadcastMessage) -> Option<usize> {
+    let encoded: fiber_types::gen::gossip::BroadcastMessage = message.clone().into();
+    let encoded_len = encoded.as_slice().len();
+    if matches!(message, BroadcastMessage::NodeAnnouncement(_))
+        && encoded_len > MAX_NODE_ANNOUNCEMENT_BYTES
+    {
+        // Existing stores may already contain announcements accepted by older releases.
+        // Never relay them to peers that would reject them under the new size limit.
+        warn!(encoded_len, "Skipping oversized stored node announcement");
+        return None;
+    }
+    // Molecule's dynamic vector adds one four-byte offset per element.
+    Some(encoded_len + std::mem::size_of::<u32>())
 }
 
 fn bounded_get_broadcast_messages_result<S: GossipMessageStore>(
@@ -513,6 +519,59 @@ fn bounded_get_broadcast_messages_result<S: GossipMessageStore>(
         }
         cursor = last_cursor;
     }
+}
+
+fn bounded_query_broadcast_messages_result<S: GossipMessageStore>(
+    id: u64,
+    store: &S,
+    queries: Vec<BroadcastMessageQuery>,
+) -> QueryBroadcastMessagesResult {
+    // Reserve space for every index before adding results. Replacing one missing
+    // index with a message then has a predictable effect on the encoded frame size.
+    let all_missing: Vec<u16> = (0..queries.len()).map(|index| index as u16).collect();
+    let mut frame_size =
+        GossipMessage::QueryBroadcastMessagesResult(QueryBroadcastMessagesResult {
+            id,
+            messages: Vec::new(),
+            missing_queries: all_missing,
+        })
+        .to_molecule_bytes()
+        .len();
+    let mut messages = Vec::new();
+    let mut missing_queries = Vec::new();
+
+    for (index, query) in queries.into_iter().enumerate() {
+        let Some(message) = store.query_broadcast_message(query).map(Into::into) else {
+            missing_queries.push(index as u16);
+            continue;
+        };
+        let Some(message_size) = broadcast_message_frame_size(&message) else {
+            missing_queries.push(index as u16);
+            continue;
+        };
+        let additional_size = message_size - std::mem::size_of::<u16>();
+        if frame_size + additional_size > MAX_SERVICE_PROTOCOAL_DATA_SIZE {
+            // The wire format has one response per request and no continuation marker.
+            // Report an unsent result as missing so the requester can try another peer.
+            missing_queries.push(index as u16);
+            continue;
+        }
+        frame_size += additional_size;
+        messages.push(message);
+    }
+
+    let result = QueryBroadcastMessagesResult {
+        id,
+        messages,
+        missing_queries,
+    };
+    debug_assert_eq!(
+        GossipMessage::QueryBroadcastMessagesResult(result.clone())
+            .to_molecule_bytes()
+            .len(),
+        frame_size
+    );
+    result
 }
 
 /// New messages will be added to the store every now and then.
@@ -3434,12 +3493,25 @@ fn classify_verify_and_save_broadcast_message_error(
     }
 }
 
+fn encode_gossip_message_for_frame(
+    message: GossipMessage,
+) -> crate::Result<molecule::bytes::Bytes> {
+    let payload = message.to_molecule_bytes();
+    let payload_len = payload.len();
+    if payload_len > MAX_SERVICE_PROTOCOAL_DATA_SIZE {
+        return Err(Error::InvalidParameter(format!(
+            "Gossip message exceeds frame limit: {payload_len} bytes (max {MAX_SERVICE_PROTOCOAL_DATA_SIZE})"
+        )));
+    }
+    Ok(payload)
+}
+
 async fn send_message_to_session(
     control: &ServiceAsyncControl,
     session_id: SessionId,
     message: GossipMessage,
 ) -> crate::Result<()> {
-    let payload = message.to_molecule_bytes();
+    let payload = encode_gossip_message_for_frame(message)?;
     let payload_len = payload.len();
     control
         .send_message_to(session_id, GOSSIP_PROTOCOL_ID, payload)
@@ -4477,14 +4549,9 @@ where
                         );
                         return Ok(());
                     }
-                    let (results, missing_queries) =
-                        state.get_store().query_broadcast_messages(queries);
-                    let result =
-                        GossipMessage::QueryBroadcastMessagesResult(QueryBroadcastMessagesResult {
-                            id,
-                            messages: results.into_iter().map(|m| m.into()).collect(),
-                            missing_queries,
-                        });
+                    let result = GossipMessage::QueryBroadcastMessagesResult(
+                        bounded_query_broadcast_messages_result(id, state.get_store(), queries),
+                    );
                     if let Err(error) = state.send_message_to_peer(&pubkey, result).await {
                         error!(
                             "Failed to send QueryBroadcastMessagesResult to peer {:?}: {:?}",
