@@ -2398,6 +2398,7 @@ fn reconcile_settlement_witness<S: WatchtowerStore>(
 
     let tx_hash: Hash256 = tx.calc_tx_hash().into();
     let mut settled_indices = HashSet::new();
+    let mut saw_final_party_unlock = false;
     for unlock in settlement_witness.unlocks {
         if unlock.unlock_type >= 0xFE {
             debug!(
@@ -2407,29 +2408,7 @@ fn reconcile_settlement_witness<S: WatchtowerStore>(
                 tracked_tlcs.len(),
                 tx.calc_tx_hash(),
             );
-            if terminal {
-                // The unlock consumes the last commitment cell, so the contract only admits
-                // the sweep when every still-pending TLC is claimable by the sweeping party
-                // (expired or already fulfilled). Each remaining TLC is therefore settled
-                // without a preimage here. Without an exact record, the channel would keep
-                // ONCHAIN_SETTLEMENT_CONFIRMED forever and never propagate `RemoveTlc`
-                // upstream (issue #1611).
-                for (index, tlc) in tracked_tlcs.iter().enumerate() {
-                    store.insert_onchain_tlc_settlement(
-                        self_node_id,
-                        channel_id,
-                        tlc.tlc_id,
-                        OnChainTlcSettlement {
-                            payment_hash: tlc.payment_hash,
-                            hash_algorithm: tlc.hash_algorithm,
-                            preimage: None,
-                            tx_hash,
-                            tlc_index: index as u8,
-                        },
-                    );
-                }
-                return Some(Vec::new());
-            }
+            saw_final_party_unlock = true;
             continue;
         }
 
@@ -2476,6 +2455,32 @@ fn reconcile_settlement_witness<S: WatchtowerStore>(
                 tlc_index: unlock.unlock_type,
             },
         );
+    }
+
+    if terminal && saw_final_party_unlock {
+        // The unlock consumes the last commitment cell, so the contract only admits
+        // the sweep when every still-pending TLC is claimable by the sweeping party
+        // (expired or already fulfilled). Record `preimage: None` only for TLCs that
+        // were NOT already explicitly unlocked in this transaction so combined
+        // terminal witnesses never drop or overwrite preimage proofs (issue #1611).
+        for (index, tlc) in tracked_tlcs.iter().enumerate() {
+            if settled_indices.contains(&index) {
+                continue;
+            }
+            store.insert_onchain_tlc_settlement(
+                self_node_id,
+                channel_id,
+                tlc.tlc_id,
+                OnChainTlcSettlement {
+                    payment_hash: tlc.payment_hash,
+                    hash_algorithm: tlc.hash_algorithm,
+                    preimage: None,
+                    tx_hash,
+                    tlc_index: index as u8,
+                },
+            );
+        }
+        return Some(Vec::new());
     }
 
     Some(

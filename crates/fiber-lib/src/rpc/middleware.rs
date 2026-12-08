@@ -12,7 +12,7 @@ use hyper::header::{HeaderValue, AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL};
 use hyper::HeaderMap;
 use jsonrpsee::core::middleware::{Batch, BatchEntry, BatchEntryErr, Notification};
 use jsonrpsee::server::middleware::rpc::RpcServiceT;
-use jsonrpsee::types::{ErrorObject, ErrorObjectOwned, Id, Request};
+use jsonrpsee::types::{ErrorObject, ErrorObjectOwned, Request};
 use jsonrpsee::MethodResponse;
 
 use crate::rpc::biscuit::extract_token_metadata;
@@ -188,11 +188,18 @@ impl<S> BiscuitAuthMiddleware<S> {
     /// Authorize the notification
     fn auth_notify(&self, notify: &mut Notification<'_>) -> Result<()> {
         let authorization = self.authorization()?;
-        if let Some((token, _)) = authorization.authorize(notify.method_name())? {
+        if let Some((token, rule)) = authorization.authorize(notify.method_name())? {
+            if rule.require_rpc_context {
+                bail!("JSON-RPC notifications are not supported for context-scoped RPC methods");
+            }
             if let Some(tenant_id) = extract_token_metadata(&token)?.tenant_id {
                 notify
                     .extensions_mut()
                     .insert(AuthenticatedTenant(tenant_id));
+            }
+        } else if let Ok(rule) = self.auth.get_rule(notify.method_name()) {
+            if rule.require_rpc_context {
+                bail!("JSON-RPC notifications are not supported for context-scoped RPC methods");
             }
         }
         notify.extensions_mut().insert(authorization);
@@ -234,6 +241,7 @@ where
     }
 
     fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = Self::BatchResponse> + Send + 'a {
+        let batch_was_non_empty = !batch.is_empty();
         let entries: Vec<_> = batch
             .into_iter()
             .filter_map(|entry| match entry {
@@ -245,7 +253,7 @@ where
                     }
                 },
                 Ok(BatchEntry::Notification(mut notif)) => {
-                    // ignore permissionless notification
+                    // ignore permissionless or unsupported notification
                     match self.auth_notify(&mut notif) {
                         Ok(()) => Some(Ok(BatchEntry::Notification(notif))),
                         Err(err) => {
@@ -258,7 +266,15 @@ where
             })
             .collect();
 
-        self.inner.batch(Batch::from(entries))
+        let this = self.clone();
+        async move {
+            // If a non-empty batch contained only rejected notifications, return a silent
+            // notification response rather than forwarding an empty batch (`Invalid request`).
+            if batch_was_non_empty && entries.is_empty() {
+                return MethodResponse::notification();
+            }
+            this.inner.batch(Batch::from(entries)).await
+        }
     }
 
     fn notification<'a>(
@@ -266,14 +282,17 @@ where
         mut n: Notification<'a>,
     ) -> impl Future<Output = Self::NotificationResponse> + Send + 'a {
         let this = self.clone();
-        let auth_error = this
-            .auth_notify(&mut n)
-            .err()
-            .map(|err| auth_reject_error(n.method_name(), &err));
+        let rejected = match this.auth_notify(&mut n) {
+            Ok(()) => false,
+            Err(err) => {
+                log_auth_rejection(n.method_name(), &err);
+                true
+            }
+        };
 
         async move {
-            if let Some(err) = auth_error {
-                return MethodResponse::error(Id::Null, err);
+            if rejected {
+                return MethodResponse::notification();
             }
             this.inner.notification(n).await
         }

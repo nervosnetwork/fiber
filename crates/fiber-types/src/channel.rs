@@ -2462,7 +2462,7 @@ impl From<&ChannelTlcInfo> for ChannelUpdateInfo {
             outbound_liquidity: None,
             tlc_expiry_delta: info.tlc_expiry_delta,
             tlc_minimum_value: info.tlc_minimum_value,
-            fee_rate: info.tlc_fee_proportional_millionths as u64,
+            fee_rate: u64::try_from(info.tlc_fee_proportional_millionths).unwrap_or(u64::MAX),
         }
     }
 }
@@ -2487,7 +2487,7 @@ impl From<&crate::protocol::ChannelUpdate> for ChannelUpdateInfo {
             outbound_liquidity: None,
             tlc_expiry_delta: update.tlc_expiry_delta,
             tlc_minimum_value: update.tlc_minimum_value,
-            fee_rate: update.tlc_fee_proportional_millionths as u64,
+            fee_rate: u64::try_from(update.tlc_fee_proportional_millionths).unwrap_or(u64::MAX),
         }
     }
 }
