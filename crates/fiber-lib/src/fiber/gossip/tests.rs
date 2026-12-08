@@ -1,10 +1,11 @@
 use super::*;
 use crate::{
+    ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient},
     fiber::{
         gossip_policy::{ByteRateLimitConfig, GossipBanConfig},
         types::ChannelUpdateChannelFlags,
     },
-    tests::gen_utils::gen_rand_fiber_public_key,
+    tests::{gen_utils::gen_rand_fiber_public_key, test_utils::get_test_root_actor},
     ChannelTestContext,
 };
 
@@ -45,7 +46,9 @@ fn signed_node_announcement_for_key(
     NodeAnnouncement::new_signed(
         "node".into(),
         crate::fiber::FeatureVector::from(vec![0; feature_len]),
-        vec![],
+        vec!["/dns4/example.com/tcp/8346"
+            .parse()
+            .expect("public-looking node address")],
         key,
         get_chain_hash(),
         timestamp,
@@ -60,6 +63,10 @@ fn test_oversized_node_announcement_is_rejected() {
     let (store, _dir) = crate::test_utils::generate_store();
     let announcement = signed_node_announcement(70_000, crate::now_timestamp_as_millis_u64());
     assert!(announcement.verify(), "the signature itself is valid");
+    assert!(announcement
+        .addresses
+        .iter()
+        .any(crate::utils::is_addr_reachable));
     let single_frame =
         GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult::new(vec![
             BroadcastMessage::NodeAnnouncement(announcement.clone()),
@@ -69,6 +76,45 @@ fn test_oversized_node_announcement_is_rejected() {
         "the malicious announcement fits in one inbound frame"
     );
     assert!(verify_node_announcement(&announcement, &store).is_err());
+}
+
+#[tokio::test]
+async fn test_oversized_node_announcement_is_rejected_before_pending_queue() {
+    let (store, _dir) = crate::test_utils::generate_store();
+    let chain_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let chain_actor = Actor::spawn(None, MockChainActor::new(), (None, chain_state.clone()))
+        .await
+        .expect("start mock chain actor")
+        .0;
+    let chain_client = MockCkbChainClient::new(chain_state);
+    let root_actor = get_test_root_actor().await;
+    let (_, gossip_handle) = GossipService::start(
+        GossipConfig::default(),
+        store.clone(),
+        chain_actor.clone(),
+        chain_client.clone(),
+        None,
+        PeerChannelIndex::default(),
+        root_actor.get_cell(),
+    )
+    .await;
+    let mut state = ExtendedGossipMessageStoreState::new(
+        false,
+        ChannelUpdateRateLimitConfig::default(),
+        store,
+        gossip_handle.actor().clone(),
+        Arc::new(AtomicU64::new(0)),
+        chain_actor,
+        chain_client,
+    );
+    let announcement = signed_node_announcement(70_000, crate::now_timestamp_as_millis_u64());
+    let peer = gen_rand_fiber_public_key();
+
+    let result = state
+        .insert_message_to_be_saved_list(&peer, &BroadcastMessage::NodeAnnouncement(announcement))
+        .await;
+    assert!(result.is_err());
+    assert!(state.messages_to_be_saved.is_empty());
 }
 
 #[test]

@@ -480,6 +480,12 @@ fn broadcast_message_frame_size(message: &BroadcastMessage) -> Option<usize> {
     Some(encoded_len + std::mem::size_of::<u32>())
 }
 
+fn node_announcement_encoded_len(announcement: &NodeAnnouncement) -> usize {
+    let encoded: fiber_types::gen::gossip::BroadcastMessage =
+        BroadcastMessage::NodeAnnouncement(announcement.clone()).into();
+    encoded.as_slice().len()
+}
+
 fn bounded_get_broadcast_messages_result<S: GossipMessageStore>(
     id: u64,
     store: &S,
@@ -2287,6 +2293,17 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             )));
         }
 
+        // Reject before adding to the pending queue, not only when the queue is
+        // later verified. The backlog caps count messages rather than bytes.
+        if let BroadcastMessage::NodeAnnouncement(announcement) = message {
+            let encoded_len = node_announcement_encoded_len(announcement);
+            if encoded_len > MAX_NODE_ANNOUNCEMENT_BYTES {
+                return Err(GossipMessageProcessingError::ProcessingError(format!(
+                    "Node announcement is too large: {encoded_len} bytes (max {MAX_NODE_ANNOUNCEMENT_BYTES})"
+                )));
+            }
+        }
+
         if let Some(existing_messages) = self.messages_to_be_saved.get(pubkey) {
             if existing_messages.contains(message) {
                 return Ok(InsertMessageStatus::Duplicate);
@@ -3936,9 +3953,7 @@ fn verify_node_announcement<S: GossipMessageStore>(
     node_announcement: &NodeAnnouncement,
     store: &S,
 ) -> Result<bool, VerifyBroadcastMessageError> {
-    let encoded: fiber_types::gen::gossip::BroadcastMessage =
-        BroadcastMessage::NodeAnnouncement(node_announcement.clone()).into();
-    let encoded_len = encoded.as_slice().len();
+    let encoded_len = node_announcement_encoded_len(node_announcement);
     if encoded_len > MAX_NODE_ANNOUNCEMENT_BYTES {
         return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
             "Node announcement is too large: {encoded_len} bytes (max {MAX_NODE_ANNOUNCEMENT_BYTES})"
