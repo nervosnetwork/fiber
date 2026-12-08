@@ -473,7 +473,7 @@ fn broadcast_message_frame_size(message: &BroadcastMessage) -> Option<usize> {
     {
         // Existing stores may already contain announcements accepted by older releases.
         // Never relay them to peers that would reject them under the new size limit.
-        warn!(encoded_len, "Skipping oversized stored node announcement");
+        debug!(encoded_len, "Skipping oversized stored node announcement");
         return None;
     }
     // Molecule's dynamic vector adds one four-byte offset per element.
