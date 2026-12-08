@@ -109,7 +109,7 @@ pub async fn create_funding_tx(x_only: &XOnlyPublicKey) -> TransactionView {
             CellOutput::new_builder()
                 .capacity(capacity)
                 .lock(get_script_by_contract(
-                    Contract::CommitmentLock,
+                    Contract::FundingLock,
                     commitment_lock_script_args.as_slice(),
                 ))
                 .build(),

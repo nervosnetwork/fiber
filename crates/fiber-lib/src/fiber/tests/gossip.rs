@@ -1557,3 +1557,410 @@ async fn test_gossip_store_prune_channel_update() {
         vec![]
     );
 }
+
+#[tokio::test]
+async fn test_max_cursor_filter_stops_peer_filter_actor_and_allows_resubscribe() {
+    use crate::fiber::{
+        network::GossipMessageWithTarget,
+        types::{BroadcastMessagesFilter, GossipMessage},
+    };
+
+    let mut node_a = NetworkNode::new().await;
+    let mut node_b = NetworkNode::new().await;
+    node_b.connect_to(&mut node_a).await;
+
+    // Stop node_b's gossip actor so it does not race by sending its own
+    // BroadcastMessagesFilter while we drive subscribe/unsubscribe/resubscribe on node_a.
+    if let Some(b_gossip) = node_b.gossip_actor.as_ref() {
+        b_gossip.stop(Some("test control".to_string()));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let peer_b = node_b.pubkey;
+    let actor_name = format!(
+        "peer filter actor for peer {:?} supervised by {:?}",
+        &peer_b,
+        node_a.gossip_actor.as_ref().expect("gossip actor").get_id(),
+    );
+
+    // Subscribe peer_b with an initial cursor.
+    node_a.send_message_to_gossip_actor(GossipActorMessage::GossipMessageReceived(
+        GossipMessageWithTarget {
+            target: peer_b,
+            message: GossipMessage::BroadcastMessagesFilter(BroadcastMessagesFilter {
+                chain_hash: get_chain_hash(),
+                after_cursor: Cursor::default(),
+            }),
+        },
+    ));
+
+    let mut first_actor = None;
+    for _ in 0..40 {
+        if let Some(cell) = ractor::registry::where_is(actor_name.clone()) {
+            first_actor = Some(cell);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let first_actor = first_actor.expect("peer filter actor should be spawned on subscribe");
+
+    // Unsubscribe peer_b with Cursor::max() — must stop the actor and release its registered name.
+    node_a.send_message_to_gossip_actor(GossipActorMessage::GossipMessageReceived(
+        GossipMessageWithTarget {
+            target: peer_b,
+            message: GossipMessage::BroadcastMessagesFilter(BroadcastMessagesFilter {
+                chain_hash: get_chain_hash(),
+                after_cursor: Cursor::max(),
+            }),
+        },
+    ));
+
+    let mut stopped = false;
+    for _ in 0..40 {
+        if ractor::registry::where_is(actor_name.clone()).is_none() {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        stopped,
+        "peer filter actor must stop and release its registered name on Cursor::max() unsubscribe"
+    );
+
+    // Resubscribe peer_b — a fresh peer filter actor should spawn cleanly.
+    node_a.send_message_to_gossip_actor(GossipActorMessage::GossipMessageReceived(
+        GossipMessageWithTarget {
+            target: peer_b,
+            message: GossipMessage::BroadcastMessagesFilter(BroadcastMessagesFilter {
+                chain_hash: get_chain_hash(),
+                after_cursor: Cursor::default(),
+            }),
+        },
+    ));
+
+    let mut second_actor = None;
+    for _ in 0..40 {
+        if let Some(cell) = ractor::registry::where_is(actor_name.clone()) {
+            second_actor = Some(cell);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let second_actor =
+        second_actor.expect("peer filter actor should be spawned cleanly on resubscribe");
+    assert_ne!(
+        first_actor.get_id(),
+        second_actor.get_id(),
+        "resubscription must spawn a new peer filter actor instance"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum FakeCellLiveness {
+    Live,
+    Spent,
+    RpcError,
+}
+
+#[derive(Default)]
+struct FakeChainState {
+    txs: std::collections::HashMap<ckb_types::H256, (TransactionView, fiber_types::Hash256)>,
+    cells: std::collections::HashMap<OutPoint, FakeCellLiveness>,
+}
+
+#[derive(Clone, Default)]
+struct CountingFakeChainClient {
+    state: Arc<std::sync::Mutex<FakeChainState>>,
+    live_cell_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingFakeChainClient {
+    fn insert_channel(&self, ch: &ChannelTestContext, liveness: FakeCellLiveness) {
+        let mut s = self.state.lock().unwrap();
+        s.txs.insert(
+            ch.funding_tx.hash().unpack(),
+            (ch.funding_tx.clone(), fiber_types::Hash256::from([7u8; 32])),
+        );
+        s.cells.insert(ch.channel_outpoint().clone(), liveness);
+    }
+
+    fn set_liveness(&self, outpoint: &OutPoint, liveness: FakeCellLiveness) {
+        self.state
+            .lock()
+            .unwrap()
+            .cells
+            .insert(outpoint.clone(), liveness);
+    }
+
+    fn reset_live_cell_calls(&self) {
+        self.live_cell_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn live_cell_calls(&self) -> usize {
+        self.live_cell_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::ckb::client::CkbChainClient for CountingFakeChainClient {
+    async fn get_transaction(
+        &self,
+        hash: ckb_types::H256,
+    ) -> Result<crate::ckb::GetTxResponse, anyhow::Error> {
+        Ok(match self.state.lock().unwrap().txs.get(&hash).cloned() {
+            Some((tx, block_hash)) => crate::ckb::GetTxResponse {
+                transaction: Some(tx),
+                tx_status: TxStatus::Committed(1, block_hash.into(), 0),
+            },
+            None => crate::ckb::GetTxResponse::default(),
+        })
+    }
+
+    async fn get_cells(
+        &self,
+        _: ckb_sdk::rpc::ckb_indexer::SearchKey,
+        _: ckb_sdk::rpc::ckb_indexer::Order,
+        _: u32,
+        _: Option<ckb_jsonrpc_types::JsonBytes>,
+    ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Cell>, anyhow::Error>
+    {
+        Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
+            objects: Vec::new(),
+            last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
+        })
+    }
+
+    async fn get_block_timestamp(
+        &self,
+        _: fiber_types::Hash256,
+    ) -> Result<Option<u64>, anyhow::Error> {
+        Ok(Some(1_000))
+    }
+
+    async fn get_shutdown_tx(
+        &self,
+        _: ckb_types::packed::Script,
+    ) -> Result<Option<crate::ckb::client::GetShutdownTxResponse>, anyhow::Error> {
+        Ok(None)
+    }
+
+    async fn is_live_cell(&self, out_point: OutPoint) -> Result<bool, anyhow::Error> {
+        self.live_cell_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.state.lock().unwrap().cells.get(&out_point).copied() {
+            Some(FakeCellLiveness::Live) => Ok(true),
+            Some(FakeCellLiveness::Spent) | None => Ok(false),
+            Some(FakeCellLiveness::RpcError) => Err(anyhow::anyhow!("injected is_live_cell error")),
+        }
+    }
+}
+
+struct FastFakeChainActor;
+
+#[async_trait::async_trait]
+impl Actor for FastFakeChainActor {
+    type Msg = CkbChainMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _: &mut (),
+    ) -> Result<(), ActorProcessingErr> {
+        if let CkbChainMessage::CreateTxTracer(tracer) = message {
+            let _ = tracer
+                .callback
+                .send(crate::ckb::CkbTxTracingResult::unknown(tracer.tx_hash));
+        }
+        Ok(())
+    }
+}
+
+struct FakeChainGossipContext {
+    chain_client: CountingFakeChainClient,
+    _gossip_actor: ActorRef<GossipActorMessage>,
+    gossip_service: GossipService<Store, CountingFakeChainClient>,
+}
+
+impl FakeChainGossipContext {
+    async fn new() -> Self {
+        let mut gossip_config = GossipConfig {
+            gossip_store_maintenance_interval: std::time::Duration::from_secs(3_600),
+            gossip_network_maintenance_interval: std::time::Duration::from_secs(3_600),
+            ..GossipConfig::default()
+        };
+        gossip_config.policy.inbound_channel_update =
+            crate::fiber::gossip_policy::ChannelUpdateRateLimitConfig {
+                interval_ms: 0,
+                burst: 0,
+            };
+        let store = open_store(TempDir::new("test-gossip-fake-chain")).unwrap();
+        let chain_actor = Actor::spawn(None, FastFakeChainActor, ()).await.unwrap().0;
+        let chain_client = CountingFakeChainClient::default();
+        let root_actor = get_test_root_actor().await;
+        let (gossip_service, handle) = GossipService::start(
+            gossip_config,
+            store,
+            chain_actor,
+            chain_client.clone(),
+            None,
+            PeerChannelIndex::default(),
+            root_actor.get_cell(),
+        )
+        .await;
+        Self {
+            chain_client,
+            _gossip_actor: handle.actor().clone(),
+            gossip_service,
+        }
+    }
+
+    async fn save_active_sync(
+        &self,
+        peer: crate::fiber::Pubkey,
+        messages: Vec<BroadcastMessage>,
+    ) -> ActiveSyncSaveMessagesResult {
+        call!(
+            self.gossip_service.get_extended_actor(),
+            ExtendedGossipMessageStoreMessage::SaveActiveSyncMessages,
+            peer,
+            messages
+        )
+        .unwrap()
+    }
+
+    async fn save_passive(&self, peer: crate::fiber::Pubkey, messages: Vec<BroadcastMessage>) {
+        self.gossip_service
+            .get_extended_actor()
+            .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+                peer, messages,
+            ))
+            .unwrap();
+        let _ = self.save_active_sync(peer, Vec::new()).await;
+    }
+}
+
+fn make_cu(ch: &ChannelTestContext, ts: u64) -> crate::fiber::types::ChannelUpdate {
+    ch.create_channel_update_of_node1(ChannelUpdateChannelFlags::empty(), 42, 42, 42, Some(ts))
+}
+
+#[tokio::test]
+async fn test_active_sync_inconclusive_lookup_keeps_cursor_pending() {
+    let ctx = FakeChainGossipContext::new().await;
+    let peer = crate::gen_rand_fiber_public_key();
+    let (_, valid_na) = gen_rand_node_announcement();
+
+    // 1. CA verification with `is_live_cell` Err stays Pending across retries (`Duplicate`).
+    let ch1 = ChannelTestContext::gen().await;
+    let op1 = ch1.channel_outpoint().clone();
+    ctx.chain_client
+        .insert_channel(&ch1, FakeCellLiveness::RpcError);
+    let ca_batch = vec![
+        BroadcastMessage::ChannelAnnouncement(ch1.channel_announcement.clone()),
+        BroadcastMessage::NodeAnnouncement(valid_na.clone()),
+    ];
+    for _ in 0..2 {
+        assert!(matches!(
+            ctx.save_active_sync(peer, ca_batch.clone()).await,
+            ActiveSyncSaveMessagesResult::Pending
+        ));
+    }
+    ctx.chain_client.set_liveness(&op1, FakeCellLiveness::Live);
+    assert!(matches!(
+        ctx.save_active_sync(peer, ca_batch).await,
+        ActiveSyncSaveMessagesResult::Validated(c) if c == valid_na.cursor()
+    ));
+
+    // 2. Cached spent outpoint revalidation with `is_live_cell` Err stays Pending across retries.
+    let ch2 = ChannelTestContext::gen().await;
+    let op2 = ch2.channel_outpoint().clone();
+    ctx.chain_client
+        .insert_channel(&ch2, FakeCellLiveness::Spent);
+    assert!(matches!(
+        ctx.save_active_sync(
+            peer,
+            vec![BroadcastMessage::ChannelAnnouncement(
+                ch2.channel_announcement.clone(),
+            )],
+        )
+        .await,
+        ActiveSyncSaveMessagesResult::Validated(_)
+    ));
+
+    ctx.chain_client
+        .set_liveness(&op2, FakeCellLiveness::RpcError);
+    let cu_batch = vec![
+        BroadcastMessage::ChannelUpdate(make_cu(&ch2, 1_500)),
+        BroadcastMessage::NodeAnnouncement(valid_na.clone()),
+    ];
+    for _ in 0..2 {
+        assert!(matches!(
+            ctx.save_active_sync(peer, cu_batch.clone()).await,
+            ActiveSyncSaveMessagesResult::Pending
+        ));
+    }
+    ctx.chain_client.set_liveness(&op2, FakeCellLiveness::Spent);
+    assert!(matches!(
+        ctx.save_active_sync(peer, cu_batch).await,
+        ActiveSyncSaveMessagesResult::Validated(c) if c == valid_na.cursor()
+    ));
+}
+
+#[tokio::test]
+async fn test_repeated_spent_outpoint_updates_share_lookup_on_both_ingress_paths() {
+    let ctx = FakeChainGossipContext::new().await;
+    let peer = crate::gen_rand_fiber_public_key();
+    let ch = ChannelTestContext::gen().await;
+    let op = ch.channel_outpoint().clone();
+    ctx.chain_client
+        .insert_channel(&ch, FakeCellLiveness::Spent);
+    let _ = ctx
+        .save_active_sync(
+            peer,
+            vec![BroadcastMessage::ChannelAnnouncement(
+                ch.channel_announcement.clone(),
+            )],
+        )
+        .await;
+
+    // Unsigned updates do not trigger `is_live_cell`.
+    let mut unsigned = make_cu(&ch, 2_000);
+    unsigned.signature = None;
+    ctx.chain_client.reset_live_cell_calls();
+    ctx.save_passive(peer, vec![BroadcastMessage::ChannelUpdate(unsigned)])
+        .await;
+    assert_eq!(ctx.chain_client.live_cell_calls(), 0);
+
+    // 16 signed updates for the same spent outpoint share 1 lookup per batch on both paths.
+    let batch = |base: u64| -> Vec<BroadcastMessage> {
+        (0..16u64)
+            .map(|i| BroadcastMessage::ChannelUpdate(make_cu(&ch, base + i * 4)))
+            .collect()
+    };
+    for (liveness, expect_validated) in [
+        (FakeCellLiveness::Spent, true),
+        (FakeCellLiveness::RpcError, false),
+    ] {
+        ctx.chain_client.set_liveness(&op, liveness);
+        ctx.chain_client.reset_live_cell_calls();
+        ctx.save_passive(peer, batch(10_000)).await;
+        assert_eq!(ctx.chain_client.live_cell_calls(), 1);
+
+        ctx.chain_client.reset_live_cell_calls();
+        let res = ctx.save_active_sync(peer, batch(20_000)).await;
+        assert_eq!(
+            matches!(res, ActiveSyncSaveMessagesResult::Validated(_)),
+            expect_validated
+        );
+        assert_eq!(ctx.chain_client.live_cell_calls(), 1);
+    }
+}

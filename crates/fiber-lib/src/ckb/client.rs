@@ -124,6 +124,10 @@ pub trait CkbChainClient: Send + Sync {
         &self,
         funding_lock_script: Script,
     ) -> Result<Option<GetShutdownTxResponse>, anyhow::Error>;
+    async fn is_live_cell(
+        &self,
+        out_point: ckb_types::packed::OutPoint,
+    ) -> Result<bool, anyhow::Error>;
 }
 
 #[derive(Clone)]
@@ -332,6 +336,16 @@ impl CkbChainClient for CkbRpcClient {
         let async_client = self.config.ckb_rpc_client();
         let tx_with_status = async_client.get_transaction(tx_hash).await?;
         Ok(Some(tx_with_status.into()))
+    }
+
+    async fn is_live_cell(
+        &self,
+        out_point: ckb_types::packed::OutPoint,
+    ) -> Result<bool, anyhow::Error> {
+        let client = self.config.ckb_rpc_client();
+        with_ckb_rpc_timeout(client.get_live_cell(out_point.into(), false))
+            .await
+            .map(|cell| cell.status == "live")
     }
 }
 
