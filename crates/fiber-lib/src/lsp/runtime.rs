@@ -33,6 +33,9 @@ use crate::rpc::tenant::{HostedTenantRpcContext, TenantRuntimeLease};
 
 use super::{HostedTenantRecord, LspConfig, TenantId};
 
+const IDLE_CHECK_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_EVICTION_PASS_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// A running tenant-scoped Fiber runtime. It reuses the channel/payment
 /// coordinator but has no listening P2P endpoint or gossip service.
 pub struct HostedTenantRuntime {
@@ -49,12 +52,16 @@ impl HostedTenantRuntime {
     }
 
     async fn ensure_idle(&self) -> Result<(), String> {
+        self.ensure_idle_within(IDLE_CHECK_TIMEOUT_MS).await
+    }
+
+    async fn ensure_idle_within(&self, timeout_ms: u64) -> Result<(), String> {
         let activity = ractor::call_t!(
             self.runtime_actor,
             |reply| FiberActorMessage::new_command(FiberActorCommand::GetHostedTenantActivity(
                 reply
             )),
-            5_000
+            timeout_ms
         )
         .map_err(|error| format!("failed to inspect hosted tenant activity: {error}"))?;
         if activity.is_idle() {
@@ -368,6 +375,7 @@ impl ManagedTenantRuntime {
 pub struct TenantSupervisor {
     factory: Arc<dyn TenantRuntimeFactory>,
     max_active_tenants: usize,
+    eviction_pass_budget: std::time::Duration,
     runtimes: HashMap<TenantId, ManagedTenantRuntime>,
     activity_seq: u64,
 }
@@ -377,9 +385,16 @@ impl TenantSupervisor {
         Self {
             factory,
             max_active_tenants,
+            eviction_pass_budget: DEFAULT_EVICTION_PASS_BUDGET,
             runtimes: HashMap::new(),
             activity_seq: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_eviction_pass_budget(mut self, budget: std::time::Duration) -> Self {
+        self.eviction_pass_budget = budget;
+        self
     }
 
     fn next_activity_seq(&mut self) -> u64 {
@@ -433,6 +448,7 @@ impl TenantSupervisor {
             };
         }
         if self.runtimes.len() >= self.max_active_tenants {
+            let deadline = tokio::time::Instant::now() + self.eviction_pass_budget;
             let mut candidates: Vec<(u64, TenantId)> = self
                 .runtimes
                 .iter()
@@ -446,11 +462,19 @@ impl TenantSupervisor {
                 if !can_evict(&candidate_id) {
                     continue;
                 }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let timeout_ms = remaining
+                    .as_millis()
+                    .clamp(1, IDLE_CHECK_TIMEOUT_MS as u128)
+                    as u64;
                 let is_idle = match self.runtimes.get(&candidate_id) {
                     Some(entry) if !entry.runtime.is_running() => true,
                     Some(entry) if entry.active_lease_count() > 0 => false,
                     Some(entry) => {
-                        entry.runtime.ensure_idle().await.is_ok()
+                        entry.runtime.ensure_idle_within(timeout_ms).await.is_ok()
                             && self
                                 .runtimes
                                 .get(&candidate_id)
