@@ -973,6 +973,14 @@ impl MockCkbChainClient {
     }
 }
 
+fn unknown_live_cell() -> ckb_jsonrpc_types::CellWithStatus {
+    ckb_jsonrpc_types::CellWithStatus {
+        cell: None,
+        status: "unknown".to_owned(),
+        block_hash: None,
+    }
+}
+
 #[async_trait::async_trait]
 impl CkbChainClient for MockCkbChainClient {
     async fn get_transaction(&self, hash: ckb_types::H256) -> Result<GetTxResponse, anyhow::Error> {
@@ -1039,24 +1047,26 @@ impl CkbChainClient for MockCkbChainClient {
         Ok(None)
     }
 
-    async fn is_live_cell(
+    async fn get_live_cell(
         &self,
         out_point: ckb_types::packed::OutPoint,
-    ) -> Result<bool, anyhow::Error> {
+        with_data: bool,
+    ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error> {
         let state = self.state.read().unwrap();
         let tx_hash: Hash256 = out_point.tx_hash().into();
         let output_index: u32 = out_point.index().unpack();
-        let exists_committed = state.txs.get(&tx_hash).is_some_and(|response| {
-            matches!(response.tx_status, TxStatus::Committed(..))
-                && response
-                    .transaction
-                    .as_ref()
-                    .and_then(|tx| tx.outputs().get(output_index as usize))
-                    .is_some()
-        });
-        if !exists_committed {
-            return Ok(false);
-        }
+        let Some(response) = state.txs.get(&tx_hash) else {
+            return Ok(unknown_live_cell());
+        };
+        let TxStatus::Committed(_, block_hash, _) = &response.tx_status else {
+            return Ok(unknown_live_cell());
+        };
+        let Some(tx) = &response.transaction else {
+            return Ok(unknown_live_cell());
+        };
+        let Some(output) = tx.outputs().get(output_index as usize) else {
+            return Ok(unknown_live_cell());
+        };
         let spent_committed = state.txs.values().any(|response| {
             matches!(response.tx_status, TxStatus::Committed(..))
                 && response
@@ -1064,6 +1074,27 @@ impl CkbChainClient for MockCkbChainClient {
                     .as_ref()
                     .is_some_and(|tx| tx.input_pts_iter().any(|input| input == out_point))
         });
-        Ok(!spent_committed)
+        if spent_committed {
+            return Ok(unknown_live_cell());
+        }
+        let data = if with_data {
+            tx.outputs_data().get(output_index as usize).map(|data| {
+                let content = data.raw_data();
+                ckb_jsonrpc_types::CellData {
+                    hash: H256::from(ckb_hash::blake2b_256(&content)),
+                    content: ckb_jsonrpc_types::JsonBytes::from_vec(content.to_vec()),
+                }
+            })
+        } else {
+            None
+        };
+        Ok(ckb_jsonrpc_types::CellWithStatus {
+            cell: Some(ckb_jsonrpc_types::CellInfo {
+                output: output.clone().into(),
+                data,
+            }),
+            status: "live".to_owned(),
+            block_hash: Some(block_hash.clone()),
+        })
     }
 }

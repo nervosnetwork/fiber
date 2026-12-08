@@ -78,11 +78,12 @@ impl CkbChainClient for MockChainClient {
         Ok(None)
     }
 
-    async fn is_live_cell(
+    async fn get_live_cell(
         &self,
         _out_point: ckb_types::packed::OutPoint,
-    ) -> Result<bool, anyhow::Error> {
-        Err(anyhow::anyhow!("is_live_cell not configured"))
+        _with_data: bool,
+    ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error> {
+        Err(anyhow::anyhow!("get_live_cell not configured"))
     }
 }
 

@@ -55,7 +55,7 @@ jobs:
       - name: Setup Dependencies
         uses: ./.github/actions/setup-dependencies
         with:
-          ckb-version: "0.202.0"
+          ckb-version: "0.209.0"
           cache-prefix: "gossip-benchmark"
 
       - name: Cache build artifacts

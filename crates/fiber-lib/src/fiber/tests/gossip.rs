@@ -1747,13 +1747,54 @@ impl crate::ckb::client::CkbChainClient for CountingFakeChainClient {
         Ok(None)
     }
 
-    async fn is_live_cell(&self, out_point: OutPoint) -> Result<bool, anyhow::Error> {
+    async fn get_live_cell(
+        &self,
+        out_point: OutPoint,
+        with_data: bool,
+    ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error> {
         self.live_cell_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        match self.state.lock().unwrap().cells.get(&out_point).copied() {
-            Some(FakeCellLiveness::Live) => Ok(true),
-            Some(FakeCellLiveness::Spent) | None => Ok(false),
-            Some(FakeCellLiveness::RpcError) => Err(anyhow::anyhow!("injected is_live_cell error")),
+        let state = self.state.lock().unwrap();
+        match state.cells.get(&out_point).copied() {
+            Some(FakeCellLiveness::Live) => {
+                let tx_hash = out_point.tx_hash().unpack();
+                let (tx, block_hash) = state
+                    .txs
+                    .get(&tx_hash)
+                    .ok_or_else(|| anyhow::anyhow!("missing funding transaction"))?;
+                let output_index: u32 = out_point.index().unpack();
+                let output = tx
+                    .outputs()
+                    .get(output_index as usize)
+                    .ok_or_else(|| anyhow::anyhow!("missing funding output"))?;
+                let data = if with_data {
+                    tx.outputs_data().get(output_index as usize).map(|data| {
+                        let content = data.raw_data();
+                        ckb_jsonrpc_types::CellData {
+                            hash: ckb_types::H256::from(ckb_hash::blake2b_256(&content)),
+                            content: ckb_jsonrpc_types::JsonBytes::from_vec(content.to_vec()),
+                        }
+                    })
+                } else {
+                    None
+                };
+                Ok(ckb_jsonrpc_types::CellWithStatus {
+                    cell: Some(ckb_jsonrpc_types::CellInfo {
+                        output: output.clone().into(),
+                        data,
+                    }),
+                    status: "live".to_owned(),
+                    block_hash: Some((*block_hash).into()),
+                })
+            }
+            Some(FakeCellLiveness::Spent) | None => Ok(ckb_jsonrpc_types::CellWithStatus {
+                cell: None,
+                status: "unknown".to_owned(),
+                block_hash: None,
+            }),
+            Some(FakeCellLiveness::RpcError) => {
+                Err(anyhow::anyhow!("injected get_live_cell error"))
+            }
         }
     }
 }
@@ -1859,7 +1900,7 @@ async fn test_active_sync_inconclusive_lookup_keeps_cursor_pending() {
     let peer = crate::gen_rand_fiber_public_key();
     let (_, valid_na) = gen_rand_node_announcement();
 
-    // 1. CA verification with `is_live_cell` Err stays Pending across retries (`Duplicate`).
+    // 1. CA verification with `get_live_cell` Err stays Pending across retries (`Duplicate`).
     let ch1 = ChannelTestContext::gen().await;
     let op1 = ch1.channel_outpoint().clone();
     ctx.chain_client
@@ -1880,7 +1921,7 @@ async fn test_active_sync_inconclusive_lookup_keeps_cursor_pending() {
         ActiveSyncSaveMessagesResult::Validated(c) if c == valid_na.cursor()
     ));
 
-    // 2. Cached spent outpoint revalidation with `is_live_cell` Err stays Pending across retries.
+    // 2. Cached spent outpoint revalidation with `get_live_cell` Err stays Pending across retries.
     let ch2 = ChannelTestContext::gen().await;
     let op2 = ch2.channel_outpoint().clone();
     ctx.chain_client
@@ -1932,7 +1973,7 @@ async fn test_repeated_spent_outpoint_updates_share_lookup_on_both_ingress_paths
         )
         .await;
 
-    // Unsigned updates do not trigger `is_live_cell`.
+    // Unsigned updates do not trigger `get_live_cell`.
     let mut unsigned = make_cu(&ch, 2_000);
     unsigned.signature = None;
     ctx.chain_client.reset_live_cell_calls();
