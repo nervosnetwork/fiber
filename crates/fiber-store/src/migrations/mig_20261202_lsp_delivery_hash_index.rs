@@ -63,13 +63,17 @@ fn rebuild_namespace(store: &dyn MigrationStore, namespace_prefix: &[u8]) -> Res
     let delivery_prefix = [namespace_prefix, PAYMENT_DELIVERY_PREFIX].concat();
 
     // Start from no rows so a rerun after an interrupted migration produces the same index
-    // and all legacy 94-byte keys are retired.
-    let deletes: Vec<Vec<u8>> = store
-        .iter_prefix(&hash_index_prefix)
-        .map(|(key, _)| key)
-        .collect();
-    for chunk in deletes.chunks(BATCH_SIZE) {
-        store.write_batch(&[], chunk);
+    // and all legacy 94-byte keys are retired, paging deletions to keep memory bounded.
+    loop {
+        let deletes: Vec<Vec<u8>> = store
+            .iter_prefix(&hash_index_prefix)
+            .take(BATCH_SIZE)
+            .map(|(key, _)| key)
+            .collect();
+        if deletes.is_empty() {
+            break;
+        }
+        store.write_batch(&[], &deletes);
     }
 
     let mut puts = Vec::new();

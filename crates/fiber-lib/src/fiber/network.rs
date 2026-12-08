@@ -7981,9 +7981,14 @@ where
                 live_tlcs + pending_delivery
             })
             .sum();
-        let closing_channels = all_channels
+        let in_progress_channels = all_channels
             .iter()
-            .filter(|channel| matches!(channel.state, ChannelState::ShuttingDown(_)))
+            .filter(|channel| {
+                matches!(
+                    channel.state,
+                    ChannelState::AwaitingChannelReady(_) | ChannelState::ShuttingDown(_)
+                )
+            })
             .count();
         HostedTenantActivity {
             inflight_payments: self.inflight_payments.len(),
@@ -7992,7 +7997,7 @@ where
                 + self.to_be_accepted_channels.map.len()
                 + self.pending_external_funding_replies.len()
                 + self.pending_remove_tlcs.len()
-                + closing_channels,
+                + in_progress_channels,
         }
     }
 

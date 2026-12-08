@@ -6555,3 +6555,210 @@ async fn non_hosted_trampoline_delivery_port_bypasses_stalled_lsp_past_timeout()
     ensure_task.await.unwrap();
     service.stop_and_wait(None, None).await.unwrap();
 }
+
+struct HangingIdleActor;
+
+#[async_trait]
+impl Actor for HangingIdleActor {
+    type Msg = NetworkActorMessage;
+    type State = Vec<ractor::RpcReplyPort<HostedTenantActivity>>;
+    type Arguments = ();
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<Self::Msg>,
+        _: (),
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(Vec::new())
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        if let NetworkActorMessage::Fiber(FiberActorMessage::Command(
+            FiberActorCommand::GetHostedTenantActivity(reply),
+        )) = message
+        {
+            // Keep the reply port alive so `ensure_idle_within` genuinely waits until timeout.
+            state.push(reply);
+        }
+        Ok(())
+    }
+}
+
+struct HangingRuntimeFactory;
+
+#[async_trait]
+impl TenantRuntimeFactory for HangingRuntimeFactory {
+    fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
+        Ok(HostedTenantRecord {
+            tenant_id: tenant_id.clone(),
+            root_signer_pubkey: None,
+            tenant_pubkey: Privkey::from(&[5; 32]).pubkey(),
+            created_at: 42,
+            token_epoch: 0,
+        })
+    }
+
+    async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
+        let actor = Actor::spawn(None, HangingIdleActor, ())
+            .await
+            .map_err(|e| e.to_string())?
+            .0;
+        Ok(HostedTenantRuntime::network_backed(
+            record.tenant_pubkey,
+            actor,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn tenant_supervisor_eviction_pass_respects_shared_deadline() {
+    let factory = Arc::new(HangingRuntimeFactory);
+    let mut supervisor = TenantSupervisor::new(factory.clone(), 2)
+        .with_eviction_pass_budget(Duration::from_millis(80));
+    let u1 = factory.provision(&TenantId::new("u1").unwrap()).unwrap();
+    let u2 = factory.provision(&TenantId::new("u2").unwrap()).unwrap();
+    let u3 = factory.provision(&TenantId::new("u3").unwrap()).unwrap();
+
+    supervisor.ensure(&u1).await.unwrap();
+    supervisor.ensure(&u2).await.unwrap();
+
+    let started = tokio::time::Instant::now();
+    let err = supervisor.ensure(&u3).await.unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(
+        err.contains("active tenant limit 2 reached"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "eviction pass with two hanging candidates must share the 80ms budget, took {elapsed:?}"
+    );
+    assert!(supervisor.is_active(&u1.tenant_id));
+    assert!(supervisor.is_active(&u2.tenant_id));
+}
+
+#[tokio::test]
+async fn hosted_tenant_eviction_blocks_awaiting_channel_ready_and_allows_idle_channel_ready() {
+    use crate::fiber_types::{AwaitingChannelReadyFlags, ChannelState};
+    use crate::lsp::FiberTenantRuntimeFactory;
+    use crate::tests::NetworkNode;
+    use biscuit_auth::KeyPair;
+
+    let public_t = NetworkNode::new_n_interconnected_nodes_with_config(1, |index| {
+        crate::tests::NetworkNodeConfigBuilder::new()
+            .node_name(Some(format!("awaiting-ready-evict-{index}")))
+            .base_dir_prefix(&format!("awaiting-ready-evict-{index}-"))
+            .build()
+    })
+    .await
+    .pop()
+    .expect("one node");
+
+    let root = tempdir().expect("temporary LSP directory");
+    let mut config = lsp_config(root.path().join("lsp"));
+    config.max_active_tenants = 1;
+    let root_actor = crate::tests::get_test_root_actor().await;
+    let runtime_factory = Arc::new(FiberTenantRuntimeFactory::new(
+        public_t.signing_events.clone(),
+        config.clone(),
+        public_t.fiber_config.clone(),
+        public_t.chain_client.clone(),
+        public_t.chain_actor.clone(),
+        public_t.network_actor.clone(),
+        public_t.store.clone(),
+        root_actor.get_cell(),
+        Script::default(),
+    ));
+    let biscuit_root = KeyPair::new();
+    let token_issuer = BiscuitTokenIssuer::from_private_key(
+        &biscuit_root.private().to_prefixed_string(),
+        &biscuit_root.public().to_string(),
+    )
+    .expect("configure test Biscuit issuer");
+    let service = Actor::spawn_linked(
+        None,
+        LspService,
+        LspServiceArgs {
+            config,
+            public_node_id: public_t.pubkey,
+            public_network_actor: public_t.network_actor.clone(),
+            store: public_t.store.namespaced(NodeNamespace::lsp_metadata()),
+            runtime_factory,
+            signing_key: public_t.private_key.clone(),
+            token_issuer,
+            watchtower_store: public_t.store.clone(),
+            signing_events: public_t.signing_events.clone(),
+        },
+        root_actor.get_cell(),
+    )
+    .await
+    .expect("start LSP service")
+    .0;
+
+    let tenant_a_id =
+        register_authenticated_test_tenant(&service, &public_t.private_key, &test_root_signer())
+            .await;
+    let tenant_b_id = register_authenticated_test_tenant(
+        &service,
+        &public_t.private_key,
+        &Privkey::from(&[0x88; 32]),
+    )
+    .await;
+
+    // Activate tenant A and persist an AwaitingChannelReady channel in its store.
+    let tenant_a_ctx = ractor::call!(service, |reply| {
+        LspServiceMessage::GetTenantRpcContext(tenant_a_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant A");
+
+    let channel_id = Hash256::from([0x99; 32]);
+    let mut channel_state = crate::fiber::tests::create_test_channel_state_with_tlc(
+        channel_id,
+        0,
+        0,
+        Hash256::from([0x11; 32]),
+        None,
+    );
+    channel_state.tlc_state.received_tlcs.tlcs.clear();
+    channel_state.state = ChannelState::AwaitingChannelReady(AwaitingChannelReadyFlags::empty());
+    tenant_a_ctx
+        .store
+        .insert_channel_actor_state_for_test(channel_state.clone());
+    drop(tenant_a_ctx);
+
+    // At capacity 1, tenant B cannot evict tenant A while its channel is AwaitingChannelReady.
+    let err = match ractor::call!(service, |reply| {
+        LspServiceMessage::GetTenantRpcContext(tenant_b_id.clone(), reply)
+    })
+    .unwrap()
+    {
+        Ok(_) => panic!("AwaitingChannelReady channel must block eviction"),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("active tenant limit 1 reached"),
+        "unexpected error: {err}"
+    );
+
+    // Once the channel transitions to idle ChannelReady, tenant A can be evicted for tenant B.
+    channel_state.state = ChannelState::ChannelReady;
+    public_t
+        .store
+        .namespaced(NodeNamespace::hosted_tenant(tenant_a_id.as_str()))
+        .insert_channel_actor_state_for_test(channel_state);
+    let tenant_b_ctx = ractor::call!(service, |reply| {
+        LspServiceMessage::GetTenantRpcContext(tenant_b_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("idle ChannelReady tenant A must be evicted so tenant B can activate");
+    drop(tenant_b_ctx);
+
+    service.stop_and_wait(None, None).await.unwrap();
+}
