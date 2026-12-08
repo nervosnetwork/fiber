@@ -1289,3 +1289,94 @@ pub(crate) fn expire_external_signing_requests<S: WatchtowerStore>(
         );
     }
 }
+
+#[test]
+fn test_clamp_watchtower_fee_rate_enforces_ceiling() {
+    assert_eq!(
+        clamp_watchtower_fee_rate(1_000, 5_000, 10_000),
+        (5_000, 10_000)
+    );
+    assert_eq!(
+        clamp_watchtower_fee_rate(1_000, 50_000, 10_000),
+        (10_000, 10_000)
+    );
+    // If configured_fee_rate already exceeds max_fee_rate, keep configured_fee_rate.
+    assert_eq!(
+        clamp_watchtower_fee_rate(20_000, 50_000, 10_000),
+        (20_000, 20_000)
+    );
+}
+
+#[test]
+fn test_pending_settlement_does_not_match_revocation_in_flight_check() {
+    #[derive(Default)]
+    struct MemSweeperStore(std::sync::Mutex<Vec<crate::ckb::BumpTarget>>);
+
+    impl crate::ckb::SweeperStore for MemSweeperStore {
+        fn get_bump_target(&self, parent_tx_hash: &Hash256) -> Option<crate::ckb::BumpTarget> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|t| &t.parent_tx_hash == parent_tx_hash)
+                .cloned()
+        }
+        fn insert_bump_target(&self, target: crate::ckb::BumpTarget) {
+            self.0.lock().unwrap().push(target);
+        }
+        fn delete_bump_target(&self, parent_tx_hash: &Hash256) {
+            self.0
+                .lock()
+                .unwrap()
+                .retain(|t| &t.parent_tx_hash != parent_tx_hash);
+        }
+        fn get_all_bump_targets(&self) -> Vec<crate::ckb::BumpTarget> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    let commitment_outpoint = OutPoint::new([0x11; 32].pack(), 0);
+    let tracked = (Hash256::from([0x11; 32]), 0u32);
+    let store = MemSweeperStore::default();
+    let settlement_target = crate::ckb::BumpTarget {
+        parent_tx_hash: [0x22; 32].into(),
+        parent_size: 500,
+        parent_fee: Some(1_000),
+        bump_output_index: 1,
+        bump_output_capacity: 10_000_000_000,
+        tracked_input: Some(tracked),
+        is_revocation: false,
+        registered_at_ms: 1_000,
+        bump_count: 0,
+        current_child: None,
+    };
+    store.insert_bump_target(settlement_target);
+
+    // Settlement check sees the pending settlement.
+    assert_eq!(
+        matching_in_flight_watchtower_targets(&store, &commitment_outpoint, false).len(),
+        1
+    );
+    // Revocation check must NOT be suppressed by a pending settlement.
+    assert!(matching_in_flight_watchtower_targets(&store, &commitment_outpoint, true).is_empty());
+
+    let revocation_target = crate::ckb::BumpTarget {
+        parent_tx_hash: [0x33; 32].into(),
+        parent_size: 500,
+        parent_fee: Some(1_000),
+        bump_output_index: 1,
+        bump_output_capacity: 10_000_000_000,
+        tracked_input: Some(tracked),
+        is_revocation: true,
+        registered_at_ms: 2_000,
+        bump_count: 0,
+        current_child: None,
+    };
+    store.insert_bump_target(revocation_target);
+
+    // Once a revocation tx itself is in flight, revocation check sees it.
+    let revocation_matches =
+        matching_in_flight_watchtower_targets(&store, &commitment_outpoint, true);
+    assert_eq!(revocation_matches.len(), 1);
+    assert_eq!(revocation_matches[0].parent_tx_hash, [0x33; 32].into());
+}

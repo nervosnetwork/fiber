@@ -447,6 +447,7 @@ impl Actor for CkbChainActor {
                             tx,
                             parent_fee: None,
                             tracked_input: None,
+                            is_revocation: false,
                         });
                     }
                 }

@@ -275,6 +275,7 @@ where
                 let node_id = self.node_id.clone();
                 let rpc_url = state.config.rpc_url.clone();
                 let configured_fee_rate = state.config.watchtower_fee_rate;
+                let max_fee_rate = state.config.sweeper_max_fee_rate;
                 let sweeper = self.sweeper.clone();
                 let sweeper_store = self.sweeper_store.clone();
                 let periodic_check_running = state.periodic_check_running.clone();
@@ -291,6 +292,7 @@ where
                         signer,
                         rpc_url,
                         configured_fee_rate,
+                        max_fee_rate,
                         sweeper,
                         sweeper_store,
                     );
@@ -312,12 +314,38 @@ impl Drop for PeriodicCheckGuard {
     }
 }
 
+fn clamp_watchtower_fee_rate(
+    configured_fee_rate: u64,
+    pool_min_fee_rate: u64,
+    max_fee_rate: u64,
+) -> (u64, u64) {
+    let base = configured_fee_rate.max(1);
+    let ceiling = max_fee_rate.max(base);
+    (base.max(pool_min_fee_rate).min(ceiling), ceiling)
+}
+
 /// Resolve the initial fee rate (shannons/KB) for watchtower transactions by taking
-/// `max(configured_fee_rate, tx_pool_info.min_fee_rate)`.
-fn resolve_watchtower_fee_rate(ckb_client: &CkbRpcClient, configured_fee_rate: u64) -> u64 {
+/// `max(configured_fee_rate, tx_pool_info.min_fee_rate)` clamped to `max(configured_fee_rate, max_fee_rate)`.
+fn resolve_watchtower_fee_rate(
+    ckb_client: &CkbRpcClient,
+    configured_fee_rate: u64,
+    max_fee_rate: u64,
+) -> u64 {
     let base = configured_fee_rate.max(1);
     match ckb_client.tx_pool_info() {
-        Ok(info) => base.max(info.min_fee_rate.value()),
+        Ok(info) => {
+            let pool_min = info.min_fee_rate.value();
+            let (resolved, ceiling) =
+                clamp_watchtower_fee_rate(configured_fee_rate, pool_min, max_fee_rate);
+            if pool_min > ceiling {
+                warn!(
+                    pool_min_fee_rate = pool_min,
+                    fee_ceiling = ceiling,
+                    "CKB tx_pool_info min_fee_rate exceeds watchtower fee ceiling; clamping"
+                );
+            }
+            resolved
+        }
         Err(err) => {
             tracing::debug!(
                 "Failed to query CKB tx_pool_info for watchtower fee rate; using configured {base}: {err:?}"
@@ -327,23 +355,41 @@ fn resolve_watchtower_fee_rate(ckb_client: &CkbRpcClient, configured_fee_rate: u
     }
 }
 
+fn matching_in_flight_watchtower_targets(
+    store: &(dyn SweeperStore + Send + Sync),
+    commitment_outpoint: &OutPoint,
+    for_revocation: bool,
+) -> Vec<crate::ckb::BumpTarget> {
+    store
+        .find_bump_targets_by_tracked_input(commitment_outpoint)
+        .into_iter()
+        .filter(|target| !for_revocation || target.is_revocation)
+        .collect()
+}
+
 /// Check whether the sweeper is already tracking an in-flight parent tx for `commitment_outpoint`
 /// that is still `Pending` or `Proposed` in the CKB mempool.
+///
+/// When `for_revocation` is `true`, only an in-flight revocation tx suppresses rebuilding so a
+/// pending settlement can never block a higher-priority revocation claim.
 fn has_active_in_flight_watchtower_tx(
     sweeper_store: Option<&(dyn SweeperStore + Send + Sync)>,
     ckb_client: &CkbRpcClient,
     commitment_outpoint: &OutPoint,
+    for_revocation: bool,
 ) -> bool {
     let Some(store) = sweeper_store else {
         return false;
     };
-    let Some(target) = store.find_bump_target_by_tracked_input(commitment_outpoint) else {
-        return false;
-    };
-    match ckb_client.get_transaction(target.parent_tx_hash.into()) {
-        Ok(Some(res)) => matches!(res.tx_status.status, Status::Pending | Status::Proposed),
-        _ => false,
-    }
+    matching_in_flight_watchtower_targets(store, commitment_outpoint, for_revocation)
+        .into_iter()
+        .any(|target| {
+            matches!(
+                ckb_client.get_transaction(target.parent_tx_hash.into()),
+                Ok(Some(res))
+                    if matches!(res.tx_status.status, Status::Pending | Status::Proposed)
+            )
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -354,6 +400,7 @@ fn run_periodic_check<S>(
     signer: LocalSigner,
     rpc_url: String,
     configured_fee_rate: u64,
+    max_fee_rate: u64,
     sweeper: Option<ActorRef<SweeperMessage>>,
     sweeper_store: Option<Arc<dyn SweeperStore + Send + Sync>>,
 ) where
@@ -379,7 +426,7 @@ fn run_periodic_check<S>(
         builder.timeout(CKB_RPC_TIMEOUT).no_proxy()
     })
     .expect("create ckb rpc client should not fail");
-    let fee_rate = resolve_watchtower_fee_rate(&ckb_client, configured_fee_rate);
+    let fee_rate = resolve_watchtower_fee_rate(&ckb_client, configured_fee_rate, max_fee_rate);
     for (channel_node_id, channel_data) in channels {
         let channel_id = channel_data.channel_id;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -544,6 +591,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                         sweeper_store,
                                                         ckb_client,
                                                         &first_commitment_tx_out_point,
+                                                        true,
                                                     ) {
                                                         tracing::debug!(
                                                             channel_id = %channel_data.channel_id,
@@ -579,6 +627,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                                             tx: tx.clone(),
                                                                             parent_fee: None,
                                                                             tracked_input: Some(first_commitment_tx_out_point),
+                                                                            is_revocation: true,
                                                                         });
                                                                     }
                                                                 }
@@ -598,6 +647,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                                                 tx: tx.clone(),
                                                                                 parent_fee: None,
                                                                                 tracked_input: Some(first_commitment_tx_out_point),
+                                                                                is_revocation: true,
                                                                             });
                                                                         }
                                                                     } else {
@@ -1485,6 +1535,7 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                             sweeper_store,
                             ckb_client,
                             &commitment_outpoint,
+                            false,
                         )
                     {
                         tracing::debug!(
@@ -1522,6 +1573,7 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                                                     tx: tx.clone(),
                                                     parent_fee: None,
                                                     tracked_input: Some(commitment_outpoint),
+                                                    is_revocation: false,
                                                 },
                                             );
                                         }
@@ -1551,6 +1603,7 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                                                         tx: tx.clone(),
                                                         parent_fee: None,
                                                         tracked_input: Some(commitment_outpoint),
+                                                        is_revocation: false,
                                                     },
                                                 );
                                             }

@@ -228,6 +228,7 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
         bump_output_index: 1,
         bump_output_capacity: min_change + 10_000_000,
         tracked_input: None,
+        is_revocation: false,
         registered_at_ms: 1_000,
         bump_count: 0,
         current_child: None,
@@ -245,6 +246,7 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
         &signer,
         &mut collector,
         &[],
+        None,
     )
     .await
     .expect("build self-funded CPFP child")
@@ -284,6 +286,7 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
         &signer,
         &mut collector2,
         &[],
+        None,
     )
     .await
     .expect("build topped-up CPFP child")
@@ -314,6 +317,7 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
         &signer,
         &mut collector2,
         &built1.extra_fee_inputs,
+        None,
     )
     .await
     .expect("build RBF replacement CPFP child")
@@ -340,6 +344,7 @@ fn sweeper_store_persists_and_recovers_bump_targets() {
         bump_output_index: 1,
         bump_output_capacity: 100_0000_0000,
         tracked_input: Some((Hash256::from([0x55; 32]), 0)),
+        is_revocation: true,
         registered_at_ms: 123_456,
         bump_count: 1,
         current_child: Some(ChildBumpState {
@@ -358,14 +363,160 @@ fn sweeper_store_persists_and_recovers_bump_targets() {
     store.insert_bump_target(target.clone());
     assert_eq!(store.get_bump_target(&parent_hash), Some(target.clone()));
     assert_eq!(
-        store.find_bump_target_by_tracked_input(&tracked_op),
-        Some(target.clone())
+        store.find_bump_targets_by_tracked_input(&tracked_op),
+        vec![target.clone()]
     );
     assert_eq!(store.get_all_bump_targets(), vec![target]);
 
     // Ensure deletion cleans up completely.
     store.delete_bump_target(&parent_hash);
     assert_eq!(store.get_bump_target(&parent_hash), None);
-    assert_eq!(store.find_bump_target_by_tracked_input(&tracked_op), None);
+    assert!(store
+        .find_bump_targets_by_tracked_input(&tracked_op)
+        .is_empty());
     assert!(store.get_all_bump_targets().is_empty());
+}
+
+#[test]
+fn sweeper_store_skips_unreadable_bump_target_records_on_load() {
+    use fiber_store::{BatchWriter, StorageBackend};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = crate::store::open_store(dir.path()).expect("open store");
+
+    let valid_target = BumpTarget {
+        parent_tx_hash: Hash256::from([0x88; 32]),
+        parent_size: 500,
+        parent_fee: Some(500),
+        bump_output_index: 0,
+        bump_output_capacity: 100_0000_0000,
+        tracked_input: None,
+        is_revocation: false,
+        registered_at_ms: 10_000,
+        bump_count: 0,
+        current_child: None,
+    };
+    store.insert_bump_target(valid_target.clone());
+
+    // Inject a corrupt record under SWEEPER_BUMP_TARGET_PREFIX.
+    let bad_hash = Hash256::from([0x99; 32]);
+    let bad_key = [
+        &[crate::fiber_types::schema::SWEEPER_BUMP_TARGET_PREFIX],
+        bad_hash.as_ref(),
+    ]
+    .concat();
+    let mut batch = store.batch();
+    batch.put(bad_key, vec![0xFF, 0x00, 0xAB]);
+    batch.commit();
+
+    // Loading targets must skip the corrupt entry instead of panicking startup.
+    assert_eq!(store.get_all_bump_targets(), vec![valid_target]);
+    assert!(store.get_bump_target(&bad_hash).is_none());
+}
+
+#[test]
+fn verify_extra_fee_input_cell_rejects_inconsistent_or_non_pure_ckb_cells() {
+    use super::verify_extra_fee_input_cell;
+
+    let local_lock = Script::new_builder().args([0x11u8; 20].pack()).build();
+    let foreign_lock = Script::new_builder().args([0x22u8; 20].pack()).build();
+    let expected = ExtraFeeInput {
+        tx_hash: Hash256::from([0xAA; 32]),
+        index: 0,
+        capacity: 100_0000_0000,
+    };
+    let valid_output = CellOutput::new_builder()
+        .lock(local_lock.clone())
+        .capacity(100_0000_0000u64)
+        .build();
+
+    assert_eq!(
+        verify_extra_fee_input_cell(
+            &expected,
+            &local_lock,
+            "live",
+            Some(&valid_output),
+            Some(&[])
+        )
+        .unwrap(),
+        100_0000_0000
+    );
+    // Capacity mismatch (understated indexer capacity would overpay fee on-chain).
+    let larger_output = valid_output
+        .clone()
+        .as_builder()
+        .capacity(200_0000_0000u64)
+        .build();
+    assert!(verify_extra_fee_input_cell(
+        &expected,
+        &local_lock,
+        "live",
+        Some(&larger_output),
+        Some(&[])
+    )
+    .is_err());
+    // Non-live, foreign lock, typed cell, or non-empty data must all be rejected.
+    assert!(verify_extra_fee_input_cell(
+        &expected,
+        &local_lock,
+        "unknown",
+        Some(&valid_output),
+        Some(&[])
+    )
+    .is_err());
+    let foreign_output = valid_output.clone().as_builder().lock(foreign_lock).build();
+    assert!(verify_extra_fee_input_cell(
+        &expected,
+        &local_lock,
+        "live",
+        Some(&foreign_output),
+        Some(&[])
+    )
+    .is_err());
+    let typed_output = valid_output
+        .clone()
+        .as_builder()
+        .type_(Some(Script::default()).pack())
+        .build();
+    assert!(verify_extra_fee_input_cell(
+        &expected,
+        &local_lock,
+        "live",
+        Some(&typed_output),
+        Some(&[])
+    )
+    .is_err());
+    assert!(verify_extra_fee_input_cell(
+        &expected,
+        &local_lock,
+        "live",
+        Some(&valid_output),
+        Some(&[1, 2, 3]),
+    )
+    .is_err());
+}
+
+#[test]
+fn failed_child_broadcast_rollback_keeps_ambiguous_or_accepted_children() {
+    use super::should_rollback_failed_child_broadcast;
+    use ckb_jsonrpc_types::Status;
+
+    assert!(should_rollback_failed_child_broadcast(Ok(None)));
+    assert!(should_rollback_failed_child_broadcast(Ok(Some(
+        Status::Rejected
+    ))));
+    assert!(should_rollback_failed_child_broadcast(Ok(Some(
+        Status::Unknown
+    ))));
+
+    assert!(!should_rollback_failed_child_broadcast(Ok(Some(
+        Status::Pending
+    ))));
+    assert!(!should_rollback_failed_child_broadcast(Ok(Some(
+        Status::Proposed
+    ))));
+    assert!(!should_rollback_failed_child_broadcast(Ok(Some(
+        Status::Committed
+    ))));
+    assert!(!should_rollback_failed_child_broadcast(Err(())));
 }

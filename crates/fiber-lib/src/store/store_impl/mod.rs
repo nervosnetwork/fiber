@@ -3757,8 +3757,16 @@ impl CchOrderStore for Store {
 impl SweeperStore for Store {
     fn get_bump_target(&self, parent_tx_hash: &Hash256) -> Option<BumpTarget> {
         let key = [&[SWEEPER_BUMP_TARGET_PREFIX], parent_tx_hash.as_ref()].concat();
-        self.get(&key)
-            .map(|v| bincode::deserialize(&v).expect("deserialize BumpTarget should be ok"))
+        self.get(&key).and_then(|v| match bincode::deserialize(&v) {
+            Ok(target) => Some(target),
+            Err(err) => {
+                tracing::error!(
+                    %parent_tx_hash,
+                    "Skipping unreadable sweeper BumpTarget record: {err}"
+                );
+                None
+            }
+        })
     }
 
     fn insert_bump_target(&self, target: BumpTarget) {
@@ -3784,7 +3792,16 @@ impl SweeperStore for Store {
         const PREFIX: [u8; 1] = [SWEEPER_BUMP_TARGET_PREFIX];
         self.collect_by_prefix(&PREFIX)
             .into_iter()
-            .map(|kv| bincode::deserialize(&kv.value).expect("deserialize BumpTarget should be ok"))
+            .filter_map(|kv| match bincode::deserialize(&kv.value) {
+                Ok(target) => Some(target),
+                Err(err) => {
+                    tracing::error!(
+                        key = hex::encode(&kv.key),
+                        "Skipping unreadable sweeper BumpTarget record: {err}"
+                    );
+                    None
+                }
+            })
             .collect()
     }
 }

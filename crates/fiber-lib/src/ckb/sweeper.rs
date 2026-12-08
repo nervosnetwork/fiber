@@ -85,6 +85,10 @@ pub struct BumpTarget {
     /// Optional watched parent input (e.g. a commitment cell outpoint for watchtower txs)
     /// used to detect that an in-flight transaction already exists for the same input.
     pub tracked_input: Option<(Hash256, u32)>,
+    /// True when the parent tx is a watchtower revocation (penalty) transaction.
+    /// Used so an in-flight settlement never suppresses a higher-priority revocation claim.
+    #[serde(default)]
+    pub is_revocation: bool,
     pub registered_at_ms: u64,
     pub bump_count: u32,
     pub current_child: Option<ChildBumpState>,
@@ -97,13 +101,14 @@ pub trait SweeperStore {
     fn delete_bump_target(&self, parent_tx_hash: &Hash256);
     fn get_all_bump_targets(&self) -> Vec<BumpTarget>;
 
-    /// Return an active bump target whose `tracked_input` matches `out_point`, if any.
-    fn find_bump_target_by_tracked_input(&self, out_point: &OutPoint) -> Option<BumpTarget> {
+    /// Return all active bump targets whose `tracked_input` matches `out_point`.
+    fn find_bump_targets_by_tracked_input(&self, out_point: &OutPoint) -> Vec<BumpTarget> {
         let tx_hash: Hash256 = out_point.tx_hash().into();
         let index: u32 = out_point.index().unpack();
         self.get_all_bump_targets()
             .into_iter()
-            .find(|target| target.tracked_input == Some((tx_hash, index)))
+            .filter(|target| target.tracked_input == Some((tx_hash, index)))
+            .collect()
     }
 }
 
@@ -257,6 +262,103 @@ pub struct BuiltCpfpChild {
     pub newly_picked_inputs: Vec<OutPoint>,
 }
 
+/// Validate an extra CPFP input against the live cell returned by CKB RPC before signing.
+/// Rejects spent/missing cells, foreign locks, typed/data-bearing cells, or capacity mismatches
+/// so an inconsistent indexer cannot push the actual on-chain fee above the operator's ceiling.
+fn verify_extra_fee_input_cell(
+    expected: &ExtraFeeInput,
+    local_lock_script: &Script,
+    status: &str,
+    output: Option<&CellOutput>,
+    data: Option<&[u8]>,
+) -> Result<u64, anyhow::Error> {
+    if status != "live" {
+        return Err(anyhow!(
+            "extra CPFP input {}:{} is not live (status={status})",
+            expected.tx_hash,
+            expected.index
+        ));
+    }
+    let output = output.ok_or_else(|| {
+        anyhow!(
+            "extra CPFP input {}:{} missing cell output from get_live_cell",
+            expected.tx_hash,
+            expected.index
+        )
+    })?;
+    if output.lock() != *local_lock_script {
+        return Err(anyhow!(
+            "extra CPFP input {}:{} lock script does not match local lock",
+            expected.tx_hash,
+            expected.index
+        ));
+    }
+    if output.type_().is_some() {
+        return Err(anyhow!(
+            "extra CPFP input {}:{} unexpectedly has a type script",
+            expected.tx_hash,
+            expected.index
+        ));
+    }
+    if data.is_some_and(|bytes| !bytes.is_empty()) {
+        return Err(anyhow!(
+            "extra CPFP input {}:{} unexpectedly has non-empty data",
+            expected.tx_hash,
+            expected.index
+        ));
+    }
+    let actual_capacity: u64 = output.capacity().unpack();
+    if actual_capacity != expected.capacity {
+        return Err(anyhow!(
+            "extra CPFP input {}:{} capacity mismatch: expected {}, on-chain {}",
+            expected.tx_hash,
+            expected.index,
+            expected.capacity,
+            actual_capacity
+        ));
+    }
+    Ok(actual_capacity)
+}
+
+async fn verify_extra_fee_inputs(
+    ckb_client: &CkbRpcAsyncClient,
+    extra_inputs: &[ExtraFeeInput],
+    local_lock_script: &Script,
+) -> Result<u64, anyhow::Error> {
+    let mut verified_extra_capacity: u64 = 0;
+    for extra in extra_inputs {
+        let cell_with_status = ckb_client
+            .get_live_cell(extra.out_point().into(), true)
+            .await
+            .map_err(|err| {
+                anyhow!(
+                    "failed to verify extra CPFP input {}:{}: {err:?}",
+                    extra.tx_hash,
+                    extra.index
+                )
+            })?;
+        let output = cell_with_status
+            .cell
+            .as_ref()
+            .map(|cell| CellOutput::from(cell.output.clone()));
+        let data = cell_with_status
+            .cell
+            .as_ref()
+            .and_then(|cell| cell.data.as_ref().map(|d| d.content.as_bytes()));
+        let verified_cap = verify_extra_fee_input_cell(
+            extra,
+            local_lock_script,
+            &cell_with_status.status,
+            output.as_ref(),
+            data,
+        )?;
+        verified_extra_capacity = verified_extra_capacity
+            .checked_add(verified_cap)
+            .ok_or_else(|| anyhow!("verified CPFP extra input capacity overflow"))?;
+    }
+    Ok(verified_extra_capacity)
+}
+
 /// Build and sign a CPFP child transaction spending `target`'s bumpable output (plus any
 /// reused or newly collected local wallet cells if needed to cover `child_fee` + min change).
 #[allow(clippy::too_many_arguments)]
@@ -272,6 +374,7 @@ pub async fn build_cpfp_child_tx<C: CellCollector>(
     signer: &LocalSigner,
     cell_collector: &mut C,
     reusable_extra_inputs: &[ExtraFeeInput],
+    ckb_client: Option<&CkbRpcAsyncClient>,
 ) -> Result<Option<BuiltCpfpChild>, anyhow::Error> {
     let change_output_template = CellOutput::new_builder()
         .lock(local_lock_script.clone())
@@ -356,6 +459,42 @@ pub async fn build_cpfp_child_tx<C: CellCollector>(
             let unsigned_tx = assemble_unsigned(&extra_inputs, change_capacity);
             let final_size = u64::try_from(unsigned_tx.data().serialized_size_in_block())
                 .map_err(|_| anyhow!("CPFP child tx size does not fit into u64"))?;
+            let max_pkg_fee = u128::from(max_fee_rate)
+                .saturating_mul(
+                    u128::from(target.parent_size).saturating_add(u128::from(final_size)),
+                )
+                .div_ceil(1000);
+            if u128::from(parent_fee).saturating_add(u128::from(child_fee)) > max_pkg_fee {
+                held_cells::release_for_sweeper(newly_picked_inputs);
+                return Ok(None);
+            }
+            if !extra_inputs.is_empty() {
+                if let Some(client) = ckb_client {
+                    let verified_extra_cap =
+                        match verify_extra_fee_inputs(client, &extra_inputs, local_lock_script)
+                            .await
+                        {
+                            Ok(cap) => cap,
+                            Err(err) => {
+                                held_cells::release_for_sweeper(newly_picked_inputs);
+                                return Err(err);
+                            }
+                        };
+                    let verified_total_cap = target
+                        .bump_output_capacity
+                        .checked_add(verified_extra_cap)
+                        .ok_or_else(|| anyhow!("verified CPFP input capacity overflow"))?;
+                    if verified_total_cap.checked_sub(change_capacity) != Some(child_fee) {
+                        held_cells::release_for_sweeper(newly_picked_inputs);
+                        return Err(anyhow!(
+                            "verified CPFP fee accounting mismatch: inputs {} - change {} != {}",
+                            verified_total_cap,
+                            change_capacity,
+                            child_fee
+                        ));
+                    }
+                }
+            }
             let signed_tx = sign_secp256k1_group_tx(unsigned_tx, signer);
             return Ok(Some(BuiltCpfpChild {
                 tx: signed_tx,
@@ -420,6 +559,7 @@ pub enum SweeperMessage {
         tx: TransactionView,
         parent_fee: Option<u64>,
         tracked_input: Option<OutPoint>,
+        is_revocation: bool,
     },
     /// Periodic check to inspect all tracked parent transactions and bump stuck ones.
     SweepTick,
@@ -506,6 +646,7 @@ where
                 tx,
                 parent_fee,
                 tracked_input,
+                is_revocation,
             } => {
                 if !state.config.sweeper_enabled {
                     return Ok(());
@@ -535,6 +676,7 @@ where
                     bump_output_capacity,
                     tracked_input: tracked_input
                         .map(|op| (op.tx_hash().into(), op.index().unpack())),
+                    is_revocation,
                     registered_at_ms: crate::now_timestamp_as_millis_u64(),
                     bump_count: 0,
                     current_child: None,
@@ -749,6 +891,7 @@ async fn run_sweep_tick<S: SweeperStore>(
             signer,
             &mut cell_collector,
             &reusable_extra_inputs,
+            Some(&ckb_client),
         )
         .await
         {
@@ -772,20 +915,28 @@ async fn run_sweep_tick<S: SweeperStore>(
         };
 
         let child_tx_hash: Hash256 = built.tx.hash().into();
+        let previous_child = target.current_child.clone();
+        let previous_bump_count = target.bump_count;
+
+        // Persist the child record and hold its extra inputs BEFORE broadcast so an ambiguous
+        // RPC failure (e.g. timeout after mempool acceptance) never leaves an accepted child
+        // untracked across ticks or restarts.
+        held_cells::hold_for_sweeper(
+            built.extra_fee_inputs.iter().map(ExtraFeeInput::out_point),
+            now_ms,
+        );
+        target.bump_count = target.bump_count.saturating_add(1);
+        target.current_child = Some(ChildBumpState {
+            tx_hash: child_tx_hash,
+            fee: built.fee,
+            size: built.size,
+            extra_fee_inputs: built.extra_fee_inputs,
+            sent_at_ms: now_ms,
+        });
+        store.insert_bump_target(target.clone());
+
         match send_child_tx(&ckb_client, &built.tx).await {
             Ok(()) => {
-                held_cells::hold_for_sweeper(
-                    built.extra_fee_inputs.iter().map(ExtraFeeInput::out_point),
-                    now_ms,
-                );
-                target.bump_count = target.bump_count.saturating_add(1);
-                target.current_child = Some(ChildBumpState {
-                    tx_hash: child_tx_hash,
-                    fee: built.fee,
-                    size: built.size,
-                    extra_fee_inputs: built.extra_fee_inputs,
-                    sent_at_ms: now_ms,
-                });
                 info!(
                     parent_tx_hash = %target.parent_tx_hash,
                     %child_tx_hash,
@@ -794,18 +945,42 @@ async fn run_sweep_tick<S: SweeperStore>(
                     bump_count = target.bump_count,
                     "Broadcast CPFP child transaction"
                 );
-                store.insert_bump_target(target);
             }
             Err(err) => {
-                held_cells::release_for_sweeper(built.newly_picked_inputs);
-                warn!(
-                    parent_tx_hash = %target.parent_tx_hash,
-                    %child_tx_hash,
-                    "Failed to broadcast CPFP child tx: {err:?}"
-                );
+                // Only roll back if CKB confirms the child is not in the mempool/chain.
+                let confirmed_status = ckb_client
+                    .get_transaction(child_tx_hash.into())
+                    .await
+                    .map(|opt| opt.map(|res| res.tx_status.status))
+                    .map_err(|_| ());
+                if should_rollback_failed_child_broadcast(confirmed_status) {
+                    let parent_tx_hash = target.parent_tx_hash;
+                    target.current_child = previous_child;
+                    target.bump_count = previous_bump_count;
+                    store.insert_bump_target(target);
+                    held_cells::release_for_sweeper(built.newly_picked_inputs);
+                    warn!(
+                        %parent_tx_hash,
+                        %child_tx_hash,
+                        "Failed to broadcast CPFP child tx (confirmed absent); rolled back state: {err:?}"
+                    );
+                } else {
+                    warn!(
+                        parent_tx_hash = %target.parent_tx_hash,
+                        %child_tx_hash,
+                        "Ambiguous CPFP child tx broadcast failure; retaining persisted child for recovery: {err:?}"
+                    );
+                }
             }
         }
     }
+}
+
+fn should_rollback_failed_child_broadcast(status: Result<Option<Status>, ()>) -> bool {
+    matches!(
+        status,
+        Ok(None) | Ok(Some(Status::Rejected | Status::Unknown))
+    )
 }
 
 async fn send_child_tx(
