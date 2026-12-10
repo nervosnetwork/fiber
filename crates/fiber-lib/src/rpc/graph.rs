@@ -115,6 +115,8 @@ where
         self.graph_channels(params).await
     }
 }
+const DEFAULT_MAX_LIMIT: u64 = 500;
+
 impl<S> GraphRpcServerImpl<S>
 where
     S: NetworkGraphStateStore
@@ -129,9 +131,6 @@ where
         &self,
         params: GraphNodesParams,
     ) -> Result<GraphNodesResult, ErrorObjectOwned> {
-        let network_graph = self.network_graph.read().await;
-        let default_max_limit = 500;
-        let limit = params.limit.unwrap_or(default_max_limit) as usize;
         let cursor = params
             .after
             .as_ref()
@@ -140,6 +139,17 @@ where
             .map_err(|e| {
                 ErrorObjectOwned::owned(INVALID_PARAMS_CODE, e.to_string(), Option::<()>::None)
             })?;
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_MAX_LIMIT)
+            .min(DEFAULT_MAX_LIMIT) as usize;
+        if limit == 0 {
+            return Ok(GraphNodesResult {
+                nodes: Vec::new(),
+                last_cursor: JsonBytes::default(),
+            });
+        }
+        let network_graph = self.network_graph.read().await;
         let nodes = network_graph.get_nodes_with_params(limit, cursor);
         let last_cursor = nodes
             .last()
@@ -154,9 +164,6 @@ where
         &self,
         params: GraphChannelsParams,
     ) -> Result<GraphChannelsResult, ErrorObjectOwned> {
-        let default_max_limit = 500;
-        let network_graph = self.network_graph.read().await;
-        let limit = params.limit.unwrap_or(default_max_limit) as usize;
         let cursor = params
             .after
             .as_ref()
@@ -165,7 +172,17 @@ where
             .map_err(|e| {
                 ErrorObjectOwned::owned(INVALID_PARAMS_CODE, e.to_string(), Option::<()>::None)
             })?;
-
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_MAX_LIMIT)
+            .min(DEFAULT_MAX_LIMIT) as usize;
+        if limit == 0 {
+            return Ok(GraphChannelsResult {
+                channels: Vec::new(),
+                last_cursor: JsonBytes::default(),
+            });
+        }
+        let network_graph = self.network_graph.read().await;
         let channels = network_graph.get_channels_with_params(limit, cursor);
         let last_cursor = channels
             .last()

@@ -4,7 +4,10 @@ use crate::ckb::config::CKB_RPC_TIMEOUT;
 use crate::ckb::CkbConfig;
 use ckb_jsonrpc_types::JsonBytes;
 use ckb_sdk::rpc::ckb_indexer::{Cell, CellType, Order, Pagination, ScriptType, SearchKey, Tx};
-use ckb_types::{prelude::Entity, prelude::IntoTransactionView, H256};
+use ckb_types::{
+    prelude::{Entity, IntoTransactionView},
+    H256,
+};
 
 use ckb_types::{
     core::{tx_pool::TxStatus, TransactionView},
@@ -124,6 +127,13 @@ pub trait CkbChainClient: Send + Sync {
         &self,
         funding_lock_script: Script,
     ) -> Result<Option<GetShutdownTxResponse>, anyhow::Error>;
+
+    /// Fetch a live cell, including the block that created it when CKB provides one.
+    async fn get_live_cell(
+        &self,
+        out_point: ckb_types::packed::OutPoint,
+        with_data: bool,
+    ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error>;
 }
 
 #[derive(Clone)]
@@ -332,6 +342,15 @@ impl CkbChainClient for CkbRpcClient {
         let async_client = self.config.ckb_rpc_client();
         let tx_with_status = async_client.get_transaction(tx_hash).await?;
         Ok(Some(tx_with_status.into()))
+    }
+
+    async fn get_live_cell(
+        &self,
+        out_point: ckb_types::packed::OutPoint,
+        with_data: bool,
+    ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error> {
+        let client = self.config.ckb_rpc_client();
+        with_ckb_rpc_timeout(client.get_live_cell(out_point.into(), with_data)).await
     }
 }
 

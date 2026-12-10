@@ -14,11 +14,15 @@ pub(crate) const DEFAULT_GOSSIP_BAN_MAX_TRACKED_PEERS: usize = 50_000;
 pub(crate) const DEFAULT_GOSSIP_GLOBAL_MSG_RATE_BYTES: u64 = 1_024_000;
 pub(crate) const DEFAULT_GOSSIP_GLOBAL_MSG_BURST_BYTES: u64 = 2_048_000;
 pub(crate) const DEFAULT_GOSSIP_PEER_MSG_RATE_BYTES: u64 = 51_200;
-pub(crate) const DEFAULT_GOSSIP_PEER_MSG_BURST_BYTES: u64 = 102_400;
+// A valid gossip response may fill one protocol frame. The default burst must hold it so
+// the next response can enter the delayed queue rather than being dropped immediately.
+pub(crate) const DEFAULT_GOSSIP_PEER_MSG_BURST_BYTES: u64 =
+    super::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE as u64;
 pub(crate) const DEFAULT_GOSSIP_OUTBOUND_DELAY_QUEUE_CAPACITY: usize = 1_024;
 pub(crate) const DEFAULT_GOSSIP_CHANNEL_UPDATE_INTERVAL_MS: u64 = 60_000;
 pub(crate) const DEFAULT_GOSSIP_CHANNEL_UPDATE_BURST: u32 = 10;
 pub(crate) const DEFAULT_GOSSIP_CHANNEL_UPDATE_MAX_TRACKED_KEYS: usize = 50_000;
+pub(crate) const DEFAULT_GOSSIP_CHANNEL_UPDATE_MAX_TRACKED_KEYS_PER_PEER: usize = 2_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct GossipPolicyConfig {
@@ -534,6 +538,13 @@ impl DiscreteTokenBucket {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelUpdateLimitDecision {
+    Allowed,
+    PeerRateLimited,
+    GlobalCapacityExceeded,
+}
+
 #[derive(Clone, Debug)]
 struct ChannelUpdateLimiterEntry {
     bucket: DiscreteTokenBucket,
@@ -544,33 +555,79 @@ struct ChannelUpdateLimiterEntry {
 pub(crate) struct ChannelUpdateLimiter {
     config: ChannelUpdateRateLimitConfig,
     max_entries: usize,
+    max_entries_per_peer: usize,
     buckets: HashMap<ChannelUpdateLimiterKey, ChannelUpdateLimiterEntry>,
+    peer_entry_counts: HashMap<Pubkey, usize>,
 }
 
 impl ChannelUpdateLimiter {
     pub(crate) fn new(config: ChannelUpdateRateLimitConfig) -> Self {
-        Self::with_max_entries(config, DEFAULT_GOSSIP_CHANNEL_UPDATE_MAX_TRACKED_KEYS)
+        Self::with_limits(
+            config,
+            DEFAULT_GOSSIP_CHANNEL_UPDATE_MAX_TRACKED_KEYS,
+            DEFAULT_GOSSIP_CHANNEL_UPDATE_MAX_TRACKED_KEYS_PER_PEER,
+        )
     }
 
     pub(crate) fn with_max_entries(
         config: ChannelUpdateRateLimitConfig,
         max_entries: usize,
     ) -> Self {
+        Self::with_limits(config, max_entries, max_entries)
+    }
+
+    pub(crate) fn with_limits(
+        config: ChannelUpdateRateLimitConfig,
+        max_entries: usize,
+        max_entries_per_peer: usize,
+    ) -> Self {
+        let max_entries = max_entries.max(1);
         Self {
             config,
-            max_entries: max_entries.max(1),
+            max_entries,
+            max_entries_per_peer: max_entries_per_peer.max(1).min(max_entries),
             buckets: HashMap::new(),
+            peer_entry_counts: HashMap::new(),
         }
     }
 
     pub(crate) fn try_acquire(&mut self, key: &ChannelUpdateLimiterKey, now_ms: u64) -> bool {
+        matches!(
+            self.try_acquire_decision(key, now_ms),
+            ChannelUpdateLimitDecision::Allowed
+        )
+    }
+
+    pub(crate) fn try_acquire_decision(
+        &mut self,
+        key: &ChannelUpdateLimiterKey,
+        now_ms: u64,
+    ) -> ChannelUpdateLimitDecision {
         if self.config.is_disabled() {
-            return true;
+            return ChannelUpdateLimitDecision::Allowed;
         }
 
         if let Some(entry) = self.buckets.get_mut(key) {
             entry.last_used_ms = now_ms;
-            return entry.bucket.try_consume(now_ms);
+            return if entry.bucket.try_consume(now_ms) {
+                ChannelUpdateLimitDecision::Allowed
+            } else {
+                ChannelUpdateLimitDecision::PeerRateLimited
+            };
+        }
+
+        let peer_count = self.peer_entry_counts.get(&key.peer).copied().unwrap_or(0);
+        if peer_count >= self.max_entries_per_peer {
+            self.prune_idle_entries(now_ms);
+            let peer_count = self.peer_entry_counts.get(&key.peer).copied().unwrap_or(0);
+            if peer_count >= self.max_entries_per_peer {
+                warn!(
+                    peer = format!("{:?}", key.peer),
+                    max_entries_per_peer = self.max_entries_per_peer,
+                    "Rejecting channel update rate-limit key due to per-peer capacity limit"
+                );
+                return ChannelUpdateLimitDecision::PeerRateLimited;
+            }
         }
 
         if self.buckets.len() >= self.max_entries {
@@ -580,9 +637,9 @@ impl ChannelUpdateLimiter {
         if self.buckets.len() >= self.max_entries {
             warn!(
                 max_entries = self.max_entries,
-                "Rejecting channel update rate-limit key due to capacity limit"
+                "Rejecting channel update rate-limit key due to global capacity limit"
             );
-            return false;
+            return ChannelUpdateLimitDecision::GlobalCapacityExceeded;
         }
 
         let mut entry = ChannelUpdateLimiterEntry {
@@ -591,13 +648,28 @@ impl ChannelUpdateLimiter {
         };
         let allowed = entry.bucket.try_consume(now_ms);
         self.buckets.insert(key.clone(), entry);
-        allowed
+        *self.peer_entry_counts.entry(key.peer).or_insert(0) += 1;
+        if allowed {
+            ChannelUpdateLimitDecision::Allowed
+        } else {
+            ChannelUpdateLimitDecision::PeerRateLimited
+        }
     }
 
     fn prune_idle_entries(&mut self, now_ms: u64) {
-        self.buckets.retain(|_, entry| {
+        let peer_entry_counts = &mut self.peer_entry_counts;
+        self.buckets.retain(|key, entry| {
             entry.bucket.refill(now_ms);
-            !entry.bucket.is_full()
+            let keep = !entry.bucket.is_full();
+            if !keep {
+                if let Some(count) = peer_entry_counts.get_mut(&key.peer) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        peer_entry_counts.remove(&key.peer);
+                    }
+                }
+            }
+            keep
         });
     }
 }

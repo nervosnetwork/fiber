@@ -739,15 +739,43 @@ where
         self.history.reset();
     }
 
+    fn validated_channel_update_info(channel_update: &ChannelUpdate) -> Option<ChannelUpdateInfo> {
+        // the channel_update RPC has already checked the tlc_expiry_delta is in the range
+        // but a malicious node may send a channel update with a too large expiry delta
+        // which makes the network graph contains a channel update with a too large expiry delta.
+        // We need to check it again here to avoid any malicious channel update
+        // Note: we don't check the tlc_expiry_delta is too small here, because it does not effect
+        // the path finding, and a too small tlc_expiry_delta only makes the hop itself more risky.
+        if channel_update.tlc_expiry_delta > MAX_PAYMENT_TLC_EXPIRY_LIMIT {
+            error!(
+                "Channel update has too large expiry delta: {} > {}, channel update: {:?}",
+                channel_update.tlc_expiry_delta, MAX_PAYMENT_TLC_EXPIRY_LIMIT, &channel_update
+            );
+            return None;
+        }
+        if channel_update.tlc_fee_proportional_millionths > u64::MAX as u128 {
+            error!(
+                "Channel update has too large fee rate: {} > {}, channel update: {:?}",
+                channel_update.tlc_fee_proportional_millionths,
+                u64::MAX,
+                &channel_update
+            );
+            return None;
+        }
+        Some(ChannelUpdateInfo::from(channel_update))
+    }
+
     fn load_channel_updates_from_store(&self, channel_info: &mut ChannelInfo) {
         let channel_update_of_node1 = self
             .store
             .get_latest_channel_update(&channel_info.channel_outpoint, true)
-            .map(Into::into);
+            .as_ref()
+            .and_then(Self::validated_channel_update_info);
         let channel_update_of_node2 = self
             .store
             .get_latest_channel_update(&channel_info.channel_outpoint, false)
-            .map(Into::into);
+            .as_ref()
+            .and_then(Self::validated_channel_update_info);
         channel_info.update_of_node1 = channel_update_of_node1;
         channel_info.update_of_node2 = channel_update_of_node2;
     }
@@ -835,19 +863,7 @@ where
     }
 
     fn process_channel_update(&mut self, channel_update: ChannelUpdate) -> Option<Cursor> {
-        // the channel_update RPC has already checked the tlc_expiry_delta is in the range
-        // but a malicious node may send a channel update with a too large expiry delta
-        // which makes the network graph contains a channel update with a too large expiry delta.
-        // We need to check it again here to avoid any malicious channel update
-        // Note: we don't check the tlc_expiry_delta is too small here, because it does not effect
-        // the path finding, and a too small tlc_expiry_delta only makes the hop itself more risky.
-        if channel_update.tlc_expiry_delta > MAX_PAYMENT_TLC_EXPIRY_LIMIT {
-            error!(
-                "Channel update has too large expiry delta: {} > {}, channel update: {:?}",
-                channel_update.tlc_expiry_delta, MAX_PAYMENT_TLC_EXPIRY_LIMIT, &channel_update
-            );
-            return None;
-        }
+        let channel_update_info = Self::validated_channel_update_info(&channel_update)?;
         match self.get_channel(&channel_update.channel_outpoint) {
             Some(channel)
                 if !self
@@ -882,7 +898,7 @@ where
                     "Saving new channel update to the graph: {:?}",
                     &channel_update
                 );
-                *update_info = Some(ChannelUpdateInfo::from(&channel_update));
+                *update_info = Some(channel_update_info);
                 self.history.process_channel_update(&channel_update);
                 return Some(cursor);
             }
@@ -1083,31 +1099,29 @@ where
             })
             .collect();
 
-        // Iterating over HashMap's values is not guaranteed to be in order,
-        // which may introduce randomness in the path finding.
-        // We will first sort the channels by outbound_liquidity, then capacity, and at last update time.
-        // This is because the weight algorithm in find_path does not considering outbound_liquidity and capacity,
-        // so the channel with larger outbound_liquidity/capacity maybe have the same weight with the channel
-        // with smaller outbound_liquidity/capacity, even though the former have better chance to success.
-        channels.sort_by(
-            |(_, _, a_channel_info, a_channel_update_info),
-             (_, _, b_channel_info, b_channel_update_info)| {
-                b_channel_update_info
-                    .outbound_liquidity
-                    .cmp(&a_channel_update_info.outbound_liquidity)
-                    .then(
-                        b_channel_info
-                            .capacity()
-                            .cmp(&a_channel_info.capacity())
-                            .then(
-                                b_channel_info
-                                    .channel_last_update_time()
-                                    .cmp(&a_channel_info.channel_last_update_time()),
-                            ),
-                    )
-            },
-        );
+        // Prefer higher liquidity, capacity, and fresher updates when path costs tie.
+        // The channel index is a HashSet, so finish with a stable outpoint order.
+        channels.sort_unstable_by(|(_, _, a, a_update), (_, _, b, b_update)| {
+            Self::compare_inbound_channel_candidates(a, a_update, b, b_update)
+        });
         channels.into_iter()
+    }
+
+    pub(crate) fn compare_inbound_channel_candidates(
+        a: &ChannelInfo,
+        a_update: &ChannelUpdateInfo,
+        b: &ChannelInfo,
+        b_update: &ChannelUpdateInfo,
+    ) -> std::cmp::Ordering {
+        b_update
+            .outbound_liquidity
+            .cmp(&a_update.outbound_liquidity)
+            .then_with(|| b.capacity().cmp(&a.capacity()))
+            .then_with(|| {
+                b.channel_last_update_time()
+                    .cmp(&a.channel_last_update_time())
+            })
+            .then_with(|| a.out_point().cmp(b.out_point()))
     }
 
     pub fn get_source_pubkey(&self) -> Pubkey {

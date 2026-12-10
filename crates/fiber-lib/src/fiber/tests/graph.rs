@@ -3025,3 +3025,65 @@ fn test_graph_find_path_rejects_hop_hint_expiry_delta_overflow() {
     eprintln!("debug router: {:?}", route);
     assert!(matches!(route, Err(PathFindError::Overflow(_))));
 }
+
+#[test]
+fn test_graph_channels_filters_oversized_fee_rate_consistently_with_memory_graph() {
+    let (store, _dir) = generate_store();
+    let keys = generate_key_pairs(3);
+    let (source_pk, node1_pk, node2_pk) = (
+        Pubkey::from(keys[0].1),
+        Pubkey::from(keys[1].1),
+        Pubkey::from(keys[2].1),
+    );
+    let outpoint = OutPoint::from_slice(&[7u8; 36]).unwrap();
+    let xonly = XOnlyPublicKey::from(keys[1].1);
+
+    let ca = ChannelAnnouncement::new_unsigned(
+        &node1_pk,
+        &node2_pk,
+        outpoint.clone(),
+        get_chain_hash(),
+        &xonly,
+        1_000,
+        None,
+    );
+    store.save_channel_announcement(1_000, ca);
+
+    // Pre-upgrade store fixture: node1 has fee > u64::MAX (would truncate to 42 with `as u64`),
+    // while node2 is at the exact u64::MAX boundary and should remain accepted.
+    let oversized_update = new_channel_update_unsigned(
+        outpoint.clone(),
+        2_000,
+        ChannelUpdateMessageFlags::UPDATE_OF_NODE1,
+        ChannelUpdateChannelFlags::empty(),
+        DEFAULT_TLC_EXPIRY_DELTA,
+        0,
+        (1u128 << 64) + 42,
+    );
+    store.save_channel_update(oversized_update);
+
+    let boundary_update = new_channel_update_unsigned(
+        outpoint.clone(),
+        2_001,
+        ChannelUpdateMessageFlags::UPDATE_OF_NODE2,
+        ChannelUpdateChannelFlags::empty(),
+        DEFAULT_TLC_EXPIRY_DELTA,
+        0,
+        u64::MAX as u128,
+    );
+    store.save_channel_update(boundary_update);
+
+    let graph = NetworkGraph::new(store, source_pk, true);
+    let in_memory = graph.get_channel(&outpoint).expect("channel in memory");
+    let rpc_channels = graph.get_channels_with_params(10, None);
+    assert_eq!(rpc_channels.len(), 1);
+    let from_rpc = &rpc_channels[0];
+
+    assert_eq!(in_memory.update_of_node1, None);
+    assert_eq!(from_rpc.update_of_node1, None);
+    assert_eq!(
+        in_memory.update_of_node2.map(|u| u.fee_rate),
+        Some(u64::MAX)
+    );
+    assert_eq!(from_rpc.update_of_node2.map(|u| u.fee_rate), Some(u64::MAX));
+}

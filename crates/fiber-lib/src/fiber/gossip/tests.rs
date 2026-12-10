@@ -111,10 +111,38 @@ async fn test_oversized_node_announcement_is_rejected_before_pending_queue() {
     let peer = gen_rand_fiber_public_key();
 
     let result = state
-        .insert_message_to_be_saved_list(&peer, &BroadcastMessage::NodeAnnouncement(announcement))
+        .insert_message_to_be_saved_list(
+            &peer,
+            &BroadcastMessage::NodeAnnouncement(announcement.clone()),
+        )
         .await;
-    assert!(result.is_err());
+    assert!(matches!(
+        &result,
+        Err(GossipMessageProcessingError::OversizedNodeAnnouncement(_))
+    ));
+    assert!(result
+        .expect_err("oversized announcement")
+        .violation()
+        .is_none());
     assert!(state.messages_to_be_saved.is_empty());
+    let cursor = announcement.cursor();
+    assert!(matches!(
+        state
+            .save_active_sync_messages(
+                &peer,
+                vec![BroadcastMessage::NodeAnnouncement(announcement.clone())],
+            )
+            .await,
+        ActiveSyncSaveMessagesResult::Validated(validated) if validated == cursor
+    ));
+    let mut unsigned = announcement;
+    unsigned.signature = None;
+    assert!(matches!(
+        state
+            .save_active_sync_messages(&peer, vec![BroadcastMessage::NodeAnnouncement(unsigned)])
+            .await,
+        ActiveSyncSaveMessagesResult::Rejected(GossipViolation::InvalidBroadcastMessage)
+    ));
 }
 
 #[test]
@@ -129,7 +157,9 @@ fn test_filter_result_with_many_valid_announcements_fits_gossip_frame() {
         })
         .collect();
     let updates = GossipMessageUpdates::new(messages);
-    let results = updates.create_broadcast_messages_filter_results();
+    let mut policy = GossipPolicyState::default();
+    let limit = outbound_batch_frame_limit(&policy);
+    let results = updates.create_broadcast_messages_filter_results(limit);
     assert!(results.len() > 1);
     assert_eq!(
         results
@@ -138,14 +168,40 @@ fn test_filter_result_with_many_valid_announcements_fits_gossip_frame() {
             .sum::<usize>(),
         100
     );
+    let peer = gen_rand_fiber_public_key();
+    let mut delayed = DelayedGossipMessageQueue::new(16);
     for result in results {
-        assert!(
-            GossipMessage::BroadcastMessagesFilterResult(result)
-                .to_molecule_bytes()
-                .len()
-                <= MAX_SERVICE_PROTOCOAL_DATA_SIZE
-        );
+        let message = GossipMessage::BroadcastMessagesFilterResult(result);
+        assert!(message.clone().to_molecule_bytes().len() <= limit);
+        reserve_or_delay_outbound_message(&mut policy, &mut delayed, &peer, message, 0)
+            .expect("consecutive passive batches must not be dropped");
     }
+}
+
+#[test]
+fn test_filter_packing_respects_custom_burst_but_keeps_single_message() {
+    let now = crate::now_timestamp_as_millis_u64();
+    let updates = GossipMessageUpdates::new(
+        (0..3)
+            .map(|offset| {
+                BroadcastMessageWithTimestamp::NodeAnnouncement(signed_node_announcement(
+                    2_000,
+                    now + offset,
+                ))
+            })
+            .collect(),
+    );
+    let policy = outbound_policy(3_000, 3_000);
+    let results =
+        updates.create_broadcast_messages_filter_results(outbound_batch_frame_limit(&policy));
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|result| result.messages.len() == 1));
+    assert!(results.into_iter().all(|result| {
+        GossipMessage::BroadcastMessagesFilterResult(result)
+            .to_molecule_bytes()
+            .len()
+            <= MAX_SERVICE_PROTOCOAL_DATA_SIZE
+    }));
 }
 
 #[test]
@@ -157,21 +213,50 @@ fn test_get_result_with_many_valid_announcements_fits_gossip_frame() {
     }
     let mut cursor = Cursor::default();
     let mut received = 0;
+    let mut policy = GossipPolicyState::default();
+    let limit = outbound_batch_frame_limit(&policy);
+    let peer = gen_rand_fiber_public_key();
+    let mut delayed = DelayedGossipMessageQueue::new(16);
     loop {
-        let result = bounded_get_broadcast_messages_result(1, &store, &cursor, 100);
+        let result = bounded_get_broadcast_messages_result(1, &store, &cursor, 100, limit);
         if result.messages.is_empty() {
             break;
         }
-        assert!(
-            GossipMessage::GetBroadcastMessagesResult(result.clone())
-                .to_molecule_bytes()
-                .len()
-                <= MAX_SERVICE_PROTOCOAL_DATA_SIZE
-        );
+        let message = GossipMessage::GetBroadcastMessagesResult(result.clone());
+        assert!(message.clone().to_molecule_bytes().len() <= limit);
+        reserve_or_delay_outbound_message(&mut policy, &mut delayed, &peer, message, 0)
+            .expect("consecutive active-sync pages must not be dropped");
         received += result.messages.len();
         cursor = result.messages.last().unwrap().cursor().unwrap();
     }
     assert_eq!(received, 100);
+}
+
+#[test]
+fn test_get_packing_stops_after_first_frame() {
+    let announcement = signed_node_announcement(2_000, crate::now_timestamp_as_millis_u64());
+    let visited = std::cell::Cell::new(0);
+    let messages = (0..100).map(|_| {
+        visited.set(visited.get() + 1);
+        BroadcastMessage::NodeAnnouncement(announcement.clone())
+    });
+    let empty_size = GossipMessage::GetBroadcastMessagesResult(GetBroadcastMessagesResult {
+        id: 1,
+        messages: Vec::new(),
+    })
+    .to_molecule_bytes()
+    .len();
+    let batches = split_broadcast_messages_by_frame(
+        messages,
+        empty_size,
+        outbound_batch_frame_limit(&GossipPolicyState::default()),
+        1,
+    );
+    assert_eq!(batches.len(), 1);
+    assert!(
+        visited.get() < 100,
+        "later store records must not be encoded"
+    );
 }
 
 #[test]
@@ -183,7 +268,9 @@ fn test_filter_does_not_relay_oversized_announcements_from_old_store() {
         BroadcastMessageWithTimestamp::NodeAnnouncement(signed_node_announcement(70_000, now + 1)),
         BroadcastMessageWithTimestamp::NodeAnnouncement(honest.clone()),
     ]);
-    let results = updates.create_broadcast_messages_filter_results();
+    let results = updates.create_broadcast_messages_filter_results(outbound_batch_frame_limit(
+        &GossipPolicyState::default(),
+    ));
     let messages: Vec<_> = results
         .into_iter()
         .flat_map(|result| result.messages)
@@ -192,20 +279,75 @@ fn test_filter_does_not_relay_oversized_announcements_from_old_store() {
 }
 
 #[test]
-fn test_get_skips_oversized_announcements_from_old_store() {
+fn test_startup_prunes_oversized_announcements_and_their_timestamp_indexes() {
     let (store, _dir) = crate::test_utils::generate_store();
     let now = crate::now_timestamp_as_millis_u64();
-    store.save_node_announcement(signed_node_announcement(5_000, now));
-    store.save_node_announcement(signed_node_announcement(5_000, now + 1));
-    let honest = signed_node_announcement(0, now + 2);
+    let oversized: Vec<_> = (0..25)
+        .map(|offset| signed_node_announcement(5_000, now + offset))
+        .collect();
+    for announcement in &oversized {
+        store.save_node_announcement(announcement.clone());
+    }
+    let honest = signed_node_announcement(0, now + 25);
     store.save_node_announcement(honest.clone());
 
-    // Fetch only the two legacy records first; the server must scan past this
-    // page instead of returning an empty response and ending active sync.
-    let result = bounded_get_broadcast_messages_result(1, &store, &Cursor::default(), 2);
+    assert_eq!(
+        store.prune_oversized_node_announcements(MAX_NODE_ANNOUNCEMENT_BYTES),
+        oversized.len()
+    );
+    assert_eq!(
+        store.prune_oversized_node_announcements(MAX_NODE_ANNOUNCEMENT_BYTES),
+        0,
+        "startup cleanup must be idempotent"
+    );
+    for announcement in oversized {
+        assert_eq!(
+            store.get_latest_node_announcement_timestamp(&announcement.node_id),
+            None,
+            "deleting a broadcast record must also remove its timestamp index"
+        );
+    }
+    let result = bounded_get_broadcast_messages_result(
+        1,
+        &store,
+        &Cursor::default(),
+        1,
+        outbound_batch_frame_limit(&GossipPolicyState::default()),
+    );
     assert_eq!(
         result.messages,
         vec![BroadcastMessage::NodeAnnouncement(honest)]
+    );
+}
+
+#[tokio::test]
+async fn test_gossip_service_prunes_legacy_announcements_before_sync() {
+    let (store, _dir) = crate::test_utils::generate_store();
+    let announcement = signed_node_announcement(5_000, crate::now_timestamp_as_millis_u64());
+    store.save_node_announcement(announcement.clone());
+    let chain_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let chain_actor = Actor::spawn(None, MockChainActor::new(), (None, chain_state.clone()))
+        .await
+        .expect("start mock chain actor")
+        .0;
+    let root_actor = get_test_root_actor().await;
+    let _service = GossipService::start(
+        GossipConfig::default(),
+        store.clone(),
+        chain_actor,
+        MockCkbChainClient::new(chain_state),
+        None,
+        PeerChannelIndex::default(),
+        root_actor.get_cell(),
+    )
+    .await;
+
+    assert!(store
+        .get_broadcast_messages(&Cursor::default(), 1)
+        .is_empty());
+    assert_eq!(
+        store.get_latest_node_announcement_timestamp(&announcement.node_id),
+        None
     );
 }
 
@@ -227,13 +369,17 @@ async fn test_query_result_with_repeated_valid_announcement_fits_gossip_frame() 
         };
         100
     ];
-    let result = bounded_query_broadcast_messages_result(1, &store, queries);
-    assert!(
-        GossipMessage::QueryBroadcastMessagesResult(result.clone())
-            .to_molecule_bytes()
-            .len()
-            <= MAX_SERVICE_PROTOCOAL_DATA_SIZE
-    );
+    let mut policy = GossipPolicyState::default();
+    let limit = outbound_batch_frame_limit(&policy);
+    let result = bounded_query_broadcast_messages_result(1, &store, queries, limit);
+    let message = GossipMessage::QueryBroadcastMessagesResult(result.clone());
+    assert!(message.clone().to_molecule_bytes().len() <= limit);
+    let peer = gen_rand_fiber_public_key();
+    let mut delayed = DelayedGossipMessageQueue::new(16);
+    for _ in 0..2 {
+        reserve_or_delay_outbound_message(&mut policy, &mut delayed, &peer, message.clone(), 0)
+            .expect("consecutive query replies must not be dropped");
+    }
     assert!(!result.missing_queries.is_empty());
     assert_eq!(result.messages.len() + result.missing_queries.len(), 100);
     assert!(result
@@ -266,6 +412,7 @@ async fn test_query_result_skips_oversized_stored_announcement() {
                 flags: BroadcastMessageQueryFlags::ChannelAnnouncement,
             },
         ],
+        outbound_batch_frame_limit(&GossipPolicyState::default()),
     );
     assert_eq!(result.missing_queries, vec![0]);
     assert_eq!(

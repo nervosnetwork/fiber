@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cch::{CchOrderStore, CchStoreError};
-use crate::fiber::gossip::GossipMessageStore;
+use crate::fiber::gossip::{node_announcement_encoded_len, GossipMessageStore};
 use crate::fiber::onchain_tlc_reconcile::OnChainTlcSettlement;
 use crate::fiber::types::HoldTlc;
 #[cfg(feature = "watchtower")]
@@ -3441,6 +3441,52 @@ impl GossipMessageStore for Store {
         let mut batch = self.batch();
         batch.delete(key);
         batch.commit();
+    }
+
+    fn prune_oversized_node_announcements(&self, max_encoded_len: usize) -> usize {
+        const PAGE_SIZE: usize = 256;
+        let mut cursor = Cursor::default();
+        let mut removed = 0;
+        loop {
+            let page = self.get_broadcast_messages(&cursor, PAGE_SIZE);
+            let Some(last_cursor) = page.last().map(|message| message.cursor()) else {
+                break;
+            };
+            for message in page {
+                let crate::fiber::types::BroadcastMessageWithTimestamp::NodeAnnouncement(
+                    announcement,
+                ) = &message
+                else {
+                    continue;
+                };
+                if node_announcement_encoded_len(announcement) <= max_encoded_len {
+                    continue;
+                }
+                let mut batch = self.batch();
+                let message_key = [
+                    &[BROADCAST_MESSAGE_PREFIX],
+                    message.cursor().to_bytes().as_slice(),
+                ]
+                .concat();
+                batch.delete(message_key);
+                if self.get_latest_node_announcement_timestamp(&announcement.node_id)
+                    == Some(announcement.timestamp)
+                {
+                    let index = KeyValue::BroadcastMessageTimestamp(
+                        BroadcastMessageID::NodeAnnouncement(announcement.node_id),
+                        announcement.timestamp,
+                    );
+                    batch.delete(index.key());
+                }
+                batch.commit();
+                removed += 1;
+            }
+            if last_cursor <= cursor {
+                break;
+            }
+            cursor = last_cursor;
+        }
+        removed
     }
 
     fn save_channel_announcement(
