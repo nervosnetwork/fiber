@@ -2704,3 +2704,38 @@ fn test_mixed_live_and_external_mpp_total_amount_consistency_and_zero_amount_rej
         Some(CkbInvoiceStatus::Open)
     );
 }
+
+#[test]
+fn test_onchain_fulfilled_invoice_reconciles_unapplied_announce_wait_ack_tlc() {
+    use crate::fiber::settle_tlc_set_command::SettleOnChainFulfilledInvoiceCommand;
+    use fiber_types::{AppliedFlags, RemoveTlcFulfill, RemoveTlcReason};
+
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+    let invoice = create_test_invoice(payment_hash, Some(1000), false);
+    let channel_id = gen_rand_sha256_hash();
+    let mut state = create_test_channel_state_with_tlc(channel_id, 0, 1000, payment_hash, None);
+    // Simulate a TLC that went on-chain in AnnounceWaitAck before off-chain AppliedFlags::ADD
+    // was set, and was reconciled as fulfilled on-chain with the valid preimage.
+    state.tlc_state.received_tlcs.tlcs[0].applied_flags = AppliedFlags::empty();
+    state.tlc_state.received_tlcs.tlcs[0].removed_reason =
+        Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+            payment_preimage: preimage,
+        }));
+
+    let store = MockStore::new()
+        .with_invoice(invoice, CkbInvoiceStatus::Received)
+        .with_channel_state(state)
+        .with_onchain_preimage(
+            channel_id,
+            TLCId::Received(0),
+            payment_hash,
+            HashAlgorithm::CkbHash,
+            preimage,
+        );
+    assert!(SettleOnChainFulfilledInvoiceCommand::new(payment_hash, &store).run());
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Paid)
+    );
+}
