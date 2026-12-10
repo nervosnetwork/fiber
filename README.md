@@ -30,6 +30,10 @@ TODO
 - [ ] Advanced channel liquidity management — under active development (Loop In/Out and provider mode), not yet released
 - [ ] Atomic multi-path payment — long-term research direction (Basic MPP already released)
 
+## Requirements
+
+FNN requires a CKB node **v0.209.0 or newer**. Older CKB versions do not return `block_hash` from `get_live_cell`, which Fiber uses to validate channel announcements.
+
 ## Quick Install (One-liner)
 
 ```bash

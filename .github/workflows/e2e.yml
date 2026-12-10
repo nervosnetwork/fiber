@@ -47,7 +47,7 @@ jobs:
           - watchtower/force-close-with-pending-tlcs-and-udt
           - watchtower/revocation
         release:
-          - "0.202.0"
+          - "0.209.0"
         test_env:
           - "test"
         extra_bru_args:
@@ -56,30 +56,30 @@ jobs:
           # add an extra workflow to run udt using the env file xudt-test
           - workflow: "udt"
             test_env: "xudt-test"
-            release: "0.202.0"
+            release: "0.209.0"
           # add an extra workflow to run 3-nodes-transfer with sha256 hash algorithm
           - workflow: "3-nodes-transfer"
             test_env: "test"
-            release: "0.202.0"
+            release: "0.209.0"
             extra_bru_args: "--env-var HASH_ALGORITHM=sha256"
 
           ######################################
           # Funding Tx Verification Test Cases
           - workflow: "funding-tx-verification"
             test_env: "test"
-            release: "0.202.0"
+            release: "0.209.0"
             extra_bru_args: "--env-var FUNDING_TX_VERIFICATION_CASE=remove_change"
           - workflow: "funding-tx-verification"
             test_env: "test"
-            release: "0.202.0"
+            release: "0.209.0"
             extra_bru_args: "--env-var FUNDING_TX_VERIFICATION_CASE=modify_change"
           - workflow: "funding-tx-verification"
             test_env: "test"
-            release: "0.202.0"
+            release: "0.209.0"
             extra_bru_args: "--env-var FUNDING_TX_VERIFICATION_CASE=fund_from_peer"
           - workflow: "funding-tx-verification"
             test_env: "test"
-            release: "0.202.0"
+            release: "0.209.0"
             extra_bru_args: "--env-var FUNDING_TX_VERIFICATION_CASE=missing_inputs"
 
     runs-on: ubuntu-24.04

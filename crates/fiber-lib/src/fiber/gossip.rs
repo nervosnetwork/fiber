@@ -1831,9 +1831,10 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         } else {
             let result = self
                 .chain_client
-                .is_live_cell(channel_update.channel_outpoint.clone())
+                .get_live_cell(channel_update.channel_outpoint.clone(), false)
                 .await
-                .ok();
+                .ok()
+                .map(|cell| cell.status == "live");
             live_cell_cache.insert(channel_update.channel_outpoint.clone(), result);
             result
         };
@@ -2004,7 +2005,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             if self.should_defer_message_verification(&message) {
                 continue;
             }
-            if let Ok((verified_message, is_newly_applied)) = verify_and_save_broadcast_message(
+            match verify_and_save_broadcast_message(
                 &message,
                 &self.store,
                 &self.chain_actor,
@@ -2012,16 +2013,42 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             )
             .await
             {
-                self.remove_pending_message(&message, &peers);
-                if is_newly_applied {
-                    self.latest_remote_broadcast_timestamp
-                        .fetch_max(verified_message.cursor().timestamp, Ordering::AcqRel);
-                    observe_applied_broadcast_message();
-                    observe_applied_propagation_latency(&verified_message);
-                } else {
-                    observe_duplicate_broadcast_message();
+                Ok((verified_message, is_newly_applied)) => {
+                    self.remove_pending_message(&message, &peers);
+                    if is_newly_applied {
+                        self.latest_remote_broadcast_timestamp
+                            .fetch_max(verified_message.cursor().timestamp, Ordering::AcqRel);
+                        observe_applied_broadcast_message();
+                        observe_applied_propagation_latency(&verified_message);
+                    } else {
+                        observe_duplicate_broadcast_message();
+                    }
+                    verified_sorted_messages.push(verified_message);
                 }
-                verified_sorted_messages.push(verified_message);
+                Err(VerifyBroadcastMessageError::DeferredChannelAnnouncementVerification(_, _)) => {
+                }
+                Err(error) => {
+                    self.remove_pending_message(&message, &peers);
+                    observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
+                    trace!(
+                        "Failed to verify and save message {:?} from peers {:?}: {:?}",
+                        message,
+                        peers,
+                        error
+                    );
+                    if let Some(violation) =
+                        classify_verify_and_save_broadcast_message_error(&message, &error)
+                    {
+                        for peer in peers {
+                            self.gossip_actor
+                                .send_message(GossipActorMessage::MaliciousPeerFound {
+                                    peer,
+                                    violation,
+                                })
+                                .expect("gossip actor alive");
+                        }
+                    }
+                }
             }
         }
 
@@ -3866,9 +3893,84 @@ async fn get_channel_on_chain_info(
     chain: &ActorRef<CkbChainMessage>,
     client: &impl CkbChainClient,
 ) -> Result<ChannelOnchainInfo, VerifyBroadcastMessageError> {
+    match client.get_live_cell(outpoint.clone(), true).await {
+        Ok(live) if live.status == "live" => {
+            let cell = live.cell.ok_or_else(|| {
+                VerifyBroadcastMessageError::InvalidParameter(format!(
+                    "Live funding cell is missing cell data: {:?}",
+                    outpoint
+                ))
+            })?;
+            let block_hash = live.block_hash.ok_or_else(|| {
+                VerifyBroadcastMessageError::DeferredChannelAnnouncementVerification(
+                    outpoint.clone(),
+                    format!("live funding cell has no block hash: {:?}", outpoint),
+                )
+            })?;
+            let data = cell.data.ok_or_else(|| {
+                VerifyBroadcastMessageError::InvalidParameter(format!(
+                    "Live funding cell is missing output data: {:?}",
+                    outpoint
+                ))
+            })?;
+            let timestamp =
+                get_channel_block_timestamp(outpoint, block_hash.into(), client).await?;
+            Ok(ChannelOnchainInfo {
+                timestamp,
+                first_output: cell.output,
+                first_output_data: ckb_types::packed::Bytes::from(data.content.as_bytes()),
+                is_live: true,
+            })
+        }
+        // CKB only returns `block_hash` for live cells. Keep the old transaction-based
+        // path for spent/unknown cells so stale announcements still advance the cursor
+        // to the block timestamp that created them.
+        Ok(_) => get_channel_on_chain_info_from_tx(outpoint, chain, client).await,
+        Err(err) => Err(
+            VerifyBroadcastMessageError::DeferredChannelAnnouncementVerification(
+                outpoint.clone(),
+                format!(
+                    "error while checking live cell status for {:?}: {:?}",
+                    outpoint, err
+                ),
+            ),
+        ),
+    }
+}
+
+async fn get_channel_block_timestamp(
+    outpoint: &OutPoint,
+    block_hash: Hash256,
+    client: &impl CkbChainClient,
+) -> Result<u64, VerifyBroadcastMessageError> {
+    match client.get_block_timestamp(block_hash).await {
+        Ok(Some(timestamp)) => Ok(timestamp),
+        Ok(None) => Err(
+            VerifyBroadcastMessageError::DeferredChannelAnnouncementVerification(
+                outpoint.clone(),
+                format!("unable to find block timestamp for block {:?}", &block_hash),
+            ),
+        ),
+        Err(err) => Err(
+            VerifyBroadcastMessageError::DeferredChannelAnnouncementVerification(
+                outpoint.clone(),
+                format!(
+                    "error while trying to obtain block {:?} timestamp: {:?}",
+                    block_hash, err
+                ),
+            ),
+        ),
+    }
+}
+
+async fn get_channel_on_chain_info_from_tx(
+    outpoint: &OutPoint,
+    chain: &ActorRef<CkbChainMessage>,
+    client: &impl CkbChainClient,
+) -> Result<ChannelOnchainInfo, VerifyBroadcastMessageError> {
     let (tx, block_hash) = get_channel_tx(outpoint, chain, client).await?;
-    let is_live = match client.is_live_cell(outpoint.clone()).await {
-        Ok(is_live) => is_live,
+    let is_live = match client.get_live_cell(outpoint.clone(), false).await {
+        Ok(cell) => cell.status == "live",
         Err(err) => {
             return Err(
                 VerifyBroadcastMessageError::DeferredChannelAnnouncementVerification(
