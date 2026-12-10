@@ -726,6 +726,53 @@ async fn test_retryable_attempt_limit_does_not_fail_mpp_session() {
     );
     assert_eq!(session.status, PaymentStatus::Failed);
 
+    // Control 2: for a non-MPP session, when attempt.try_limit < session.try_limit and the attempt
+    // exhausts its own try_limit on a retryable error, the session MUST terminate immediately as
+    // Failed (cannot re-split) and preserve the attempt's last_error.
+    let non_mpp_hash = gen_rand_sha256_hash();
+    let non_mpp_invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(1000))
+        .payment_hash(non_mpp_hash)
+        .allow_mpp(false)
+        .payment_secret(gen_rand_sha256_hash())
+        .build_with_sign(|h| secp256k1::SECP256K1.sign_ecdsa_recoverable(h, &b.private_key.0))
+        .unwrap();
+    let non_mpp_request = super::SendPaymentCommand {
+        target_pubkey: Some(b.pubkey),
+        invoice: Some(non_mpp_invoice.to_string()),
+        allow_self_payment: false,
+        ..Default::default()
+    }
+    .build_send_payment_data(Currency::Fibd)
+    .unwrap();
+    let mut non_mpp_session = PaymentSession::new_session(&a.store, non_mpp_request, 10);
+    assert!(!non_mpp_session.allow_mpp());
+    a.store.insert_payment_session(non_mpp_session.clone());
+    let mut non_mpp_attempt = attempt.clone();
+    non_mpp_attempt.id = 1;
+    non_mpp_attempt.payment_hash = non_mpp_hash;
+    non_mpp_attempt.hash = non_mpp_hash;
+    non_mpp_attempt.status = AttemptStatus::Inflight;
+    non_mpp_attempt.try_limit = 2;
+    non_mpp_attempt.tried_times = 3;
+    non_mpp_attempt.last_error = None;
+    a.store.insert_attempt(non_mpp_attempt.clone());
+    non_mpp_session.append_attempt(non_mpp_attempt.clone());
+
+    actor.set_attempt_fail_with_error(
+        &mut non_mpp_session,
+        &mut non_mpp_attempt,
+        None,
+        "non-mpp attempt limit reached",
+        true,
+    );
+    assert_eq!(non_mpp_attempt.status, AttemptStatus::Failed);
+    assert_eq!(non_mpp_session.status, PaymentStatus::Failed);
+    assert_eq!(
+        non_mpp_attempt.last_error.as_deref(),
+        Some("non-mpp attempt limit reached")
+    );
+
     network.stop(None);
     network_task.await.unwrap();
 }

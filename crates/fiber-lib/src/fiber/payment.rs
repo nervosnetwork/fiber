@@ -2044,15 +2044,20 @@ where
     ) {
         let should_retry = retryable && session.can_retry();
         attempt.set_failed_status(error, should_retry);
-        // Only terminate the whole session immediately on a non-retryable failure with no other
-        // active attempts; a single attempt exhausting its own `attempt.try_limit` on a retryable
-        // error must still allow the MPP session (`session.try_limit = max_parts * 3`) to retry or
-        // re-split via new attempts.
-        let terminal_session = !retryable
+        // Only an MPP session with remaining `session.try_limit` budget can spawn/re-split new
+        // attempts after a single attempt exhausts `attempt.try_limit` on a retryable failure.
+        // Keep this condition strictly symmetric with `handle_add_tlc_result_event` and
+        // `handle_remove_tlc_event` so non-MPP or exhausted sessions always persist `Failed` with
+        // `last_error` / `last_error_code` before updating the attempt.
+        let can_resplit_mpp = session.allow_mpp()
+            && retryable
+            && !session.status.is_final()
+            && session.retry_times() < session.try_limit;
+        let terminal_session = (!retryable || (attempt.is_failed() && !can_resplit_mpp))
             && !session.status.is_final()
             && !session.active_attempts().iter().any(|a| a.id != attempt.id);
         // Persist the terminal session decision before updating the attempt so a crash between
-        // writes cannot restore a non-retryable failure as `Created` with 0 active attempts.
+        // writes cannot restore a terminal failure as `Created` with 0 active attempts.
         if terminal_session {
             self.set_payment_fail_with_error(session, error, error_code);
         }
