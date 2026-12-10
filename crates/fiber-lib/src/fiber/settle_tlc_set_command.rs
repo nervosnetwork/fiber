@@ -275,6 +275,16 @@ where
             return Vec::new();
         }
         let external = self.counted_external_received_tlcs(&invoice, include_already_fulfilled);
+        if invoice.allow_mpp() && external.count > 0 && !self.tlcs.is_empty() {
+            let live_total_amount = self.tlcs[0].total_amount;
+            if external.has_inconsistent_total_amount
+                || external.first_total_amount != Some(live_total_amount)
+            {
+                let mut rejected = self.reject_all(TlcErrorCode::IncorrectOrUnknownPaymentDetails);
+                rejected.extend(pre_rejected);
+                return rejected;
+            }
+        }
         let mut rejected = self.leave_just_fulfilled_tlcs_with_already_fulfilled(
             &invoice,
             external.count,
@@ -289,7 +299,8 @@ where
                 if external.count > 0 && !external.has_inconsistent_total_amount {
                     if let Some(declared_total_amount) = external.declared_total_amount {
                         let required_total = invoice.amount.unwrap_or(declared_total_amount);
-                        declared_total_amount >= invoice.amount.unwrap_or_default()
+                        required_total > 0
+                            && declared_total_amount >= invoice.amount.unwrap_or_default()
                             && external.amount >= required_total
                     } else {
                         false
@@ -468,6 +479,9 @@ where
         // that exceeds it must not be able to block settlement, including for TLCs
         // persisted before acceptance-time validation was added.
         let total_amount = invoice.amount.unwrap_or(declared_total_amount);
+        if total_amount == 0 {
+            return self.reject_all(TlcErrorCode::IncorrectOrUnknownPaymentDetails);
+        }
 
         let mut accumulated_amount = already_fulfilled_amount;
         // Remove overpaid TLCs

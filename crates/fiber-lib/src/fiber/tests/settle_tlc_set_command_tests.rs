@@ -2652,3 +2652,55 @@ fn test_onchain_tlc_claimability_enforces_whole_second_safety_margin() {
         Some(CkbInvoiceStatus::Received)
     );
 }
+
+#[test]
+fn test_mixed_live_and_external_mpp_total_amount_consistency_and_zero_amount_rejected() {
+    use fiber_types::CloseFlags;
+
+    let now = now_timestamp_as_millis_u64();
+    let future_expiry = now + 10_000_000;
+
+    // Case 1: Amountless MPP invoice with 1 live shard declaring total=1000 and 1 force-closed
+    // external shard declaring total=500 must reject live shards as inconsistent instead of
+    // combining mismatched total_amounts.
+    let payment_hash = gen_rand_sha256_hash();
+    let invoice = create_test_invoice(payment_hash, None, true);
+    let ch_closed = gen_rand_sha256_hash();
+    let mut closed_state =
+        create_test_channel_state_with_tlc(ch_closed, 0, 500, payment_hash, Some(500));
+    closed_state.state = ChannelState::Closed(CloseFlags::WAITING_ONCHAIN_SETTLEMENT);
+    closed_state.tlc_state.received_tlcs.tlcs[0].expiry = future_expiry;
+
+    let ch_open = gen_rand_sha256_hash();
+    let mut open_state =
+        create_test_channel_state_with_tlc(ch_open, 1, 500, payment_hash, Some(1000));
+    open_state.tlc_state.received_tlcs.tlcs[0].expiry = future_expiry;
+
+    let store = MockStore::new()
+        .with_invoice(invoice, CkbInvoiceStatus::Open)
+        .with_channel_state(closed_state)
+        .with_channel_state(open_state);
+    let settlements = SettleTlcSetCommand::new(payment_hash, vec![(ch_open, 1)], &store).run();
+    assert_eq!(settlements.len(), 1);
+    assert!(!is_fulfill_settlement(&settlements[0]));
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Open)
+    );
+
+    // Case 2: onchain_complete must NOT transition Open -> Received when total_amount == Some(0).
+    let zero_hash = gen_rand_sha256_hash();
+    let zero_invoice = create_test_invoice(zero_hash, None, true);
+    let ch_zero = gen_rand_sha256_hash();
+    let mut zero_state = create_test_channel_state_with_tlc(ch_zero, 2, 0, zero_hash, Some(0));
+    zero_state.state = ChannelState::Closed(CloseFlags::WAITING_ONCHAIN_SETTLEMENT);
+    zero_state.tlc_state.received_tlcs.tlcs[0].expiry = future_expiry;
+    let zero_store = MockStore::new()
+        .with_invoice(zero_invoice, CkbInvoiceStatus::Open)
+        .with_channel_state(zero_state);
+    let _ = SettleTlcSetCommand::new(zero_hash, vec![], &zero_store).run();
+    assert_eq!(
+        zero_store.get_invoice_status(&zero_hash),
+        Some(CkbInvoiceStatus::Open)
+    );
+}
