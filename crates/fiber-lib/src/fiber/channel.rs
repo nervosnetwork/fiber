@@ -577,27 +577,15 @@ where
     }
 
     fn persist_state_and_publish_pending_effects(&self, state: &mut ChannelActorState) {
-        self.persist_state_with_hold_tlcs_and_publish_pending_effects(state, &[]);
-    }
-
-    fn persist_state_with_hold_tlcs_and_publish_pending_effects(
-        &self,
-        state: &mut ChannelActorState,
-        hold_tlcs: &[(Hash256, HoldTlc)],
-    ) {
         let count = std::mem::take(&mut state.pending_remove_effects_v2);
-        let removed_hold_tlcs = std::mem::take(&mut state.pending_removed_hold_tlcs);
         let signing_update = self.signing_events.prepare(state);
-        if hold_tlcs.is_empty() {
-            self.store.insert_channel_actor_state(state.clone());
-        } else {
-            self.store
-                .insert_channel_actor_state_with_hold_tlcs(state.clone(), hold_tlcs);
-        }
+        // Persist channel state while `pending_notify_settle_tlcs` and `pending_removed_hold_tlcs`
+        // are still populated so `insert_channel_actor_state` atomically stages their HoldTlc
+        // puts/deletes in the same write batch.
+        self.store.insert_channel_actor_state(state.clone());
         signing_update.publish();
-        for (payment_hash, tlc_id) in removed_hold_tlcs {
-            self.store
-                .remove_payment_hold_tlc(&payment_hash, &state.id, tlc_id);
+        let removed_hold_tlcs = std::mem::take(&mut state.pending_removed_hold_tlcs);
+        for (payment_hash, _tlc_id) in removed_hold_tlcs {
             let _ = self.network.send_message(FiberActorMessage::new_command(
                 FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash),
             ));
@@ -5700,28 +5688,15 @@ where
             }
         }
 
-        // take the pending settlement tlc set
-        let pending_notify_tlcs = std::mem::take(&mut state.pending_notify_settle_tlcs);
-        let channel_id = state.get_id();
-        let hold_tlcs: Vec<(Hash256, HoldTlc)> = pending_notify_tlcs
-            .iter()
-            .filter(|pending| pending.pending_notify_should_hold())
-            .map(|pending| {
-                (
-                    pending.payment_hash,
-                    HoldTlc {
-                        channel_id,
-                        tlc_id: pending.tlc_id,
-                        hold_expire_at: pending.hold_expire_at.unwrap_or_default(),
-                    },
-                )
-            })
-            .collect();
-
         if state.ephemeral_config.external_funding.enabled {
             state.persist_external_funding_state();
         }
-        self.persist_state_with_hold_tlcs_and_publish_pending_effects(state, &hold_tlcs);
+        // Persist channel state before taking `pending_notify_settle_tlcs` so
+        // `insert_channel_actor_state` atomically writes any pending HoldTlc rows in the same
+        // batch.
+        self.persist_state_and_publish_pending_effects(state);
+        let channel_id = state.get_id();
+        let pending_notify_tlcs = std::mem::take(&mut state.pending_notify_settle_tlcs);
         if matches!(state.state, ChannelState::Closed(_))
             && !state.is_waiting_onchain_settlement()
             && !state.has_pending_tlc_delivery()
@@ -11014,18 +10989,6 @@ pub trait ChannelActorStateStore {
     /// opening path writes it, and test fixtures go through
     /// `Store::insert_channel_actor_state_for_test`).
     fn insert_channel_actor_state(&self, state: ChannelActorState);
-    /// Persist a channel state together with newly indexed hold TLC rows in one atomic batch
-    /// when the backend supports batched writes.
-    fn insert_channel_actor_state_with_hold_tlcs(
-        &self,
-        state: ChannelActorState,
-        hold_tlcs: &[(Hash256, HoldTlc)],
-    ) {
-        self.insert_channel_actor_state(state);
-        for (payment_hash, hold_tlc) in hold_tlcs {
-            self.insert_payment_hold_tlc(*payment_hash, hold_tlc.clone());
-        }
-    }
 
     /// Atomically move a channel state (and any opening records keyed by `old_id`) to `state.id`.
     fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState);

@@ -268,13 +268,38 @@ impl ChannelActorStateStore for MockStore {
         self.channel_state_writes
             .set(self.channel_state_writes.get() + 1);
         let channel_id = state.id;
+        for pending in &state.pending_notify_settle_tlcs {
+            if !pending.pending_notify_should_hold() {
+                continue;
+            }
+            let removed_in_turn = state
+                .pending_removed_hold_tlcs
+                .iter()
+                .any(|(hash, id)| *hash == pending.payment_hash && *id == pending.tlc_id);
+            let already_removed = state
+                .get_received_tlc(TLCId::Received(pending.tlc_id))
+                .is_none_or(|tlc| tlc.removed_reason.is_some());
+            if removed_in_turn || already_removed {
+                continue;
+            }
+            self.insert_payment_hold_tlc(
+                pending.payment_hash,
+                HoldTlc {
+                    channel_id,
+                    tlc_id: pending.tlc_id,
+                    hold_expire_at: pending.hold_expire_at.unwrap_or_default(),
+                },
+            );
+        }
+        for (payment_hash, tlc_id) in &state.pending_removed_hold_tlcs {
+            self.remove_payment_hold_tlc(payment_hash, &channel_id, *tlc_id);
+        }
         self.channel_states.borrow_mut().insert(channel_id, state);
     }
 
     fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState) {
         self.channel_states.borrow_mut().remove(old_id);
-        let channel_id = state.id;
-        self.channel_states.borrow_mut().insert(channel_id, state);
+        self.insert_channel_actor_state(state);
     }
 
     fn delete_channel_actor_state(&self, id: &Hash256) {
@@ -314,11 +339,10 @@ impl ChannelActorStateStore for MockStore {
     }
 
     fn insert_payment_hold_tlc(&self, payment_hash: Hash256, hold_tlc: HoldTlc) {
-        self.hold_tlcs
-            .borrow_mut()
-            .entry(payment_hash)
-            .or_default()
-            .push(hold_tlc);
+        let mut hold_tlcs = self.hold_tlcs.borrow_mut();
+        let entry = hold_tlcs.entry(payment_hash).or_default();
+        entry.retain(|h| h.channel_id != hold_tlc.channel_id || h.tlc_id != hold_tlc.tlc_id);
+        entry.push(hold_tlc);
     }
 
     fn remove_payment_hold_tlc(&self, payment_hash: &Hash256, channel_id: &Hash256, tlc_id: u64) {
@@ -2275,4 +2299,53 @@ fn test_partial_mpp_received_invoice_expires_after_sibling_timeout_and_restart()
         store.get_invoice_status(&restart_full_hash),
         Some(CkbInvoiceStatus::Received)
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_insert_channel_actor_state_atomically_stages_pending_hold_tlcs() {
+    use fiber_types::PendingNotifySettleTlc;
+
+    let dir = crate::TempDir::new("test-atomic-insert-channel-hold-tlcs");
+    let store = crate::store::open_store(&dir).expect("open store");
+
+    let channel_id = gen_rand_sha256_hash();
+    let payment_hash = gen_rand_sha256_hash();
+    let hold_expire_at = now_timestamp_as_millis_u64() + 1_000_000;
+    let mut state =
+        create_test_channel_state_with_tlc(channel_id, 7, 1000, payment_hash, Some(1000));
+    state.sign_test_bootstrap_v2().expect("signed V2 fixture");
+    // Seed fixed + mutable records first, matching an established channel.
+    store.insert_channel_actor_state_for_test(state.clone());
+    assert!(store.get_payment_hold_tlcs(payment_hash).is_empty());
+
+    // Simulate a mid-turn save directly calling `insert_channel_actor_state` while
+    // `pending_notify_settle_tlcs` is still queued (before end-of-turn `handle()` drains it).
+    state
+        .pending_notify_settle_tlcs
+        .push(PendingNotifySettleTlc {
+            payment_hash,
+            tlc_id: 7,
+            hold_expire_at: Some(hold_expire_at),
+        });
+    store.insert_channel_actor_state(state.clone());
+    // Repeated mid-turn save must be idempotent.
+    store.insert_channel_actor_state(state.clone());
+
+    // Simulate crash & reopen before end-of-turn `handle()` ever runs.
+    drop(store);
+    let store = crate::store::open_store(&dir).expect("reopen store after mid-turn save");
+    let holds = store.get_payment_hold_tlcs(payment_hash);
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].channel_id, channel_id);
+    assert_eq!(holds[0].tlc_id, 7);
+    assert_eq!(holds[0].hold_expire_at, hold_expire_at);
+
+    // Same-turn add + remove: delete must win over put in the same write batch.
+    state.pending_removed_hold_tlcs.push((payment_hash, 7));
+    store.insert_channel_actor_state(state.clone());
+
+    drop(store);
+    let store = crate::store::open_store(&dir).expect("reopen store after atomic remove");
+    assert!(store.get_payment_hold_tlcs(payment_hash).is_empty());
 }
