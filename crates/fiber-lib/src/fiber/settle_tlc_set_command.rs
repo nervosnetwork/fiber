@@ -1,13 +1,12 @@
 use std::collections::HashSet;
 
-use ckb_types::core::EpochNumberWithFraction;
 use ckb_types::packed::Script;
 
 use crate::{
     fiber::{
         channel::{
-            is_received_tlc_claimable_offchain, tlc_expiry_delay, ChannelActorState,
-            ChannelActorStateStore, RemoveTlcCommand,
+            is_received_tlc_claimable_offchain, ChannelActorState, ChannelActorStateStore,
+            RemoveTlcCommand,
         },
         onchain_tlc_reconcile::{
             onchain_fulfilled_preimage, resolve_onchain_tlc, OnChainTlcResolution,
@@ -33,32 +32,22 @@ const _: () = assert!(
         == crate::watchtower::DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECONDS
 );
 
-/// Minimum non-zero safety margin (300s = 5x default Watchtower check interval) before an
-/// unresolved force-closed on-chain TLC's expiry. Covers whole-second CKB median-time truncation
+/// Non-zero safety margin (300s = 5x default Watchtower check interval) before an unresolved
+/// force-closed on-chain TLC's expiry. Covers whole-second CKB median-time truncation
 /// (`tlc.expiry / 1000`), a skipped Watchtower tick (`CreatePreimage` does not wake an in-flight
-/// check), tx construction/signing, and CKB block confirmation latency even on already-matured
-/// commitments (`>= 2/3 * delay_epoch`) or 0-delay `SettlementWitness` cells.
-pub(crate) const MIN_ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS: u64 =
+/// check), tx construction/signing, and CKB block confirmation latency without subtracting the
+/// multi-hour `commitment_delay_epoch` on already-confirmed/matured or remote commitments.
+pub(crate) const ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS: u64 =
     DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS * 5 * 1000;
-
-/// Compute the on-chain claimability safety margin in milliseconds for a force-closed channel:
-/// `max(tlc_expiry_delay(commitment_delay_epoch), MIN_ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS)`.
-pub(crate) fn onchain_tlc_claim_safety_margin_ms(commitment_delay_epoch: u64) -> u64 {
-    let delay_epoch = EpochNumberWithFraction::from_full_value(commitment_delay_epoch);
-    tlc_expiry_delay(&delay_epoch).max(MIN_ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS)
-}
 
 /// Single-source-of-truth claimability check for an unresolved received TLC on a force-closed
 /// channel awaiting on-chain settlement. Compares whole seconds (`commitment-lock` truncates
 /// `tlc.expiry` to seconds via `tlc.expiry / 1000`) with a non-zero safety margin before timeout.
-pub(crate) fn is_unresolved_onchain_tlc_claimable(
-    commitment_delay_epoch: u64,
-    tlc_expiry_ms: u64,
-    now_ms: u64,
-) -> bool {
-    let margin_ms = onchain_tlc_claim_safety_margin_ms(commitment_delay_epoch);
+pub(crate) fn is_unresolved_onchain_tlc_claimable(tlc_expiry_ms: u64, now_ms: u64) -> bool {
     let tlc_expiry_secs = tlc_expiry_ms / 1000;
-    let cutoff_secs = now_ms.saturating_add(margin_ms).div_ceil(1000);
+    let cutoff_secs = now_ms
+        .saturating_add(ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS)
+        .div_ceil(1000);
     tlc_expiry_secs > cutoff_secs
 }
 
@@ -407,11 +396,9 @@ where
                         tlc.hash_algorithm,
                     ) {
                         OnChainTlcResolution::Fulfilled(_) => true,
-                        OnChainTlcResolution::Unknown => is_unresolved_onchain_tlc_claimable(
-                            state.commitment_delay_epoch,
-                            tlc.expiry,
-                            now,
-                        ),
+                        OnChainTlcResolution::Unknown => {
+                            is_unresolved_onchain_tlc_claimable(tlc.expiry, now)
+                        }
                         OnChainTlcResolution::SettledWithoutPreimage
                         | OnChainTlcResolution::SettledWithInvalidPreimage => false,
                     }
@@ -790,11 +777,7 @@ where
             ) {
                 OnChainTlcResolution::Fulfilled(_) => return false,
                 OnChainTlcResolution::Unknown
-                    if is_unresolved_onchain_tlc_claimable(
-                        state.commitment_delay_epoch,
-                        tlc.expiry,
-                        now,
-                    ) =>
+                    if is_unresolved_onchain_tlc_claimable(tlc.expiry, now) =>
                 {
                     if seen.insert((channel_id, tlc.tlc_id)) {
                         claimable_tlcs.push((tlc.amount, tlc.total_amount));
@@ -808,33 +791,31 @@ where
     }
 
     let still_fulfillable = if invoice.allow_mpp() {
-        if let Some(required_amount) = invoice.amount() {
-            !claimable_tlcs.is_empty()
-                && claimable_tlcs
-                    .iter()
-                    .fold(0u128, |acc, (amt, _)| acc.saturating_add(*amt))
-                    >= required_amount
+        // Match `SettleTlcSetCommand`'s MPP consistency & non-zero amount checks so
+        // `settle_invoice` never discloses a preimage for a set that `SettleReceivedHoldTlcSet`
+        // will immediately reject.
+        if let Some((first_amt, first_total)) = claimable_tlcs.first().copied() {
+            let consistent_total = claimable_tlcs
+                .iter()
+                .all(|(_, total)| *total == first_total);
+            let declared_total = first_total.unwrap_or(first_amt);
+            let required_total = invoice.amount().unwrap_or(declared_total);
+            let sum = claimable_tlcs
+                .iter()
+                .fold(0u128, |acc, (amt, _)| acc.saturating_add(*amt));
+            consistent_total
+                && required_total > 0
+                && declared_total >= invoice.amount().unwrap_or_default()
+                && sum >= required_total
         } else {
-            // Amountless MPP: check whether any declared total_amount group can still reach its
-            // declared total (matching SettleTlcSetCommand's amount check).
-            let mut totals_by_declared: std::collections::HashMap<u128, u128> =
-                std::collections::HashMap::new();
-            for (amt, declared_total) in &claimable_tlcs {
-                let target = declared_total.unwrap_or(*amt);
-                if target > 0 {
-                    let entry = totals_by_declared.entry(target).or_insert(0);
-                    *entry = entry.saturating_add(*amt);
-                }
-            }
-            totals_by_declared
-                .into_iter()
-                .any(|(target, sum)| sum >= target)
+            false
         }
     } else {
         let required_amount = invoice.amount().unwrap_or(1);
-        claimable_tlcs
-            .iter()
-            .any(|(amt, _)| *amt >= required_amount)
+        required_amount > 0
+            && claimable_tlcs
+                .iter()
+                .any(|(amt, _)| *amt >= required_amount)
     };
     if still_fulfillable {
         return false;
@@ -888,7 +869,16 @@ fn collect_onchain_fulfilled_received_tlcs(
                 .filter(|tlc| {
                     tlc.forwarding_tlc.is_none()
                         && !state.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
-                        && tlc_matches_invoice_asset_and_hash(&state, tlc, invoice)
+                        && if invoice.allow_mpp() {
+                            // MPP fulfillment depends on onion-peeled `total_amount` /
+                            // `payment_secret`, which are only populated once `AppliedFlags::ADD`
+                            // has been applied.
+                            is_tlc_eligible_for_invoice(&state, tlc, invoice)
+                        } else {
+                            // Single-path invoices may reconcile `AnnounceWaitPrevAck` /
+                            // `AnnounceWaitAck` on-chain fulfillments before `AppliedFlags::ADD`.
+                            tlc_matches_invoice_asset_and_hash(&state, tlc, invoice)
+                        }
                 })
                 .cloned()
                 .collect();
