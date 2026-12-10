@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 
-use ckb_types::core::EpochNumberWithFraction;
 use ckb_types::packed::Script;
 
 use crate::{
     fiber::{
-        channel::{tlc_expiry_delay, ChannelActorState, ChannelActorStateStore, RemoveTlcCommand},
+        channel::{
+            is_received_tlc_claimable_offchain, ChannelActorState, ChannelActorStateStore,
+            RemoveTlcCommand,
+        },
         onchain_tlc_reconcile::{
             onchain_fulfilled_preimage, resolve_onchain_tlc, OnChainTlcResolution,
         },
@@ -692,8 +694,7 @@ where
         {
             continue;
         }
-        let delay_epoch = EpochNumberWithFraction::from_full_value(state.commitment_delay_epoch);
-        if tlc.expiry > now.saturating_add(tlc_expiry_delay(&delay_epoch))
+        if is_received_tlc_claimable_offchain(state.commitment_delay_epoch, tlc.expiry, now)
             && seen.insert((hold.channel_id, tlc.tlc_id))
         {
             claimable_tlcs.push((tlc.amount, tlc.total_amount));

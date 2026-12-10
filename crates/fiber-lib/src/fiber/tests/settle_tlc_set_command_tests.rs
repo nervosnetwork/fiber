@@ -2349,3 +2349,212 @@ fn test_insert_channel_actor_state_atomically_stages_pending_hold_tlcs() {
     let store = crate::store::open_store(&dir).expect("reopen store after atomic remove");
     assert!(store.get_payment_hold_tlcs(payment_hash).is_empty());
 }
+
+#[test]
+fn test_expire_received_invoice_matches_channel_check_interval_cutoff() {
+    use crate::fiber::channel::{
+        is_received_tlc_claimable_offchain, received_tlc_expiry_cutoff, tlc_expiry_delay,
+    };
+    use crate::fiber::network::CHECK_CHANNELS_INTERVAL;
+    use crate::fiber::settle_tlc_set_command::expire_received_invoice_if_unfulfillable;
+    use ckb_types::core::EpochNumberWithFraction;
+
+    let store = MockStore::new();
+    let payment_hash = gen_rand_sha256_hash();
+    let invoice = create_test_invoice(payment_hash, Some(1000), false);
+    store.insert_invoice(invoice, None).unwrap();
+    store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+
+    let channel_id = gen_rand_sha256_hash();
+    let mut state = create_test_channel_state_with_tlc(channel_id, 0, 1000, payment_hash, None);
+    let now = now_timestamp_as_millis_u64();
+    let delay = tlc_expiry_delay(&EpochNumberWithFraction::from_full_value(
+        state.commitment_delay_epoch,
+    ));
+    let check_interval_ms = CHECK_CHANNELS_INTERVAL.as_millis() as u64;
+    // Place tlc.expiry strictly inside `(now + delay, now + delay + CHECK_CHANNELS_INTERVAL)`:
+    // ChannelActor::maintain_expiring_received_tlcs would fail this TLC with ExpiryTooSoon, so
+    // expire_received_invoice_if_unfulfillable must also treat it as unclaimable and expire it.
+    let inside_gap_expiry = now + delay + (check_interval_ms / 2);
+    assert!(inside_gap_expiry < received_tlc_expiry_cutoff(state.commitment_delay_epoch, now));
+    assert!(!is_received_tlc_claimable_offchain(
+        state.commitment_delay_epoch,
+        inside_gap_expiry,
+        now
+    ));
+
+    state.tlc_state.received_tlcs.tlcs[0].expiry = inside_gap_expiry;
+    store.insert_channel_actor_state(state.clone());
+    store.insert_payment_hold_tlc(
+        payment_hash,
+        HoldTlc {
+            channel_id,
+            tlc_id: 0,
+            hold_expire_at: inside_gap_expiry,
+        },
+    );
+
+    assert!(expire_received_invoice_if_unfulfillable(
+        &store,
+        payment_hash
+    ));
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Expired)
+    );
+
+    // Control: strictly beyond cutoff (+buffer) remains claimable and stays Received.
+    let safe_hash = gen_rand_sha256_hash();
+    let safe_invoice = create_test_invoice(safe_hash, Some(1000), false);
+    store.insert_invoice(safe_invoice, None).unwrap();
+    store
+        .update_invoice_status(&safe_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+    let safe_ch = gen_rand_sha256_hash();
+    let mut safe_state = create_test_channel_state_with_tlc(safe_ch, 1, 1000, safe_hash, None);
+    let safe_expiry = received_tlc_expiry_cutoff(safe_state.commitment_delay_epoch, now) + 60_000;
+    assert!(is_received_tlc_claimable_offchain(
+        safe_state.commitment_delay_epoch,
+        safe_expiry,
+        now
+    ));
+    safe_state.tlc_state.received_tlcs.tlcs[0].expiry = safe_expiry;
+    store.insert_channel_actor_state(safe_state);
+    store.insert_payment_hold_tlc(
+        safe_hash,
+        HoldTlc {
+            channel_id: safe_ch,
+            tlc_id: 1,
+            hold_expire_at: safe_expiry,
+        },
+    );
+    assert!(!expire_received_invoice_if_unfulfillable(&store, safe_hash));
+    assert_eq!(
+        store.get_invoice_status(&safe_hash),
+        Some(CkbInvoiceStatus::Received)
+    );
+}
+
+#[test]
+fn test_expiring_received_tlc_claim_preimage_toctou_and_negative_controls() {
+    use crate::fiber::channel::expiring_received_tlc_claim_preimage;
+    use ckb_types::packed::Script;
+    use fiber_types::AppliedFlags;
+
+    let store = MockStore::new();
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+    let invoice = create_test_invoice(payment_hash, Some(1000), true);
+    store.insert_invoice(invoice, Some(preimage)).unwrap();
+    store.insert_preimage(payment_hash, preimage);
+    store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+
+    let channel_id = gen_rand_sha256_hash();
+    let base_state =
+        create_test_channel_state_with_tlc(channel_id, 0, 1000, payment_hash, Some(1000));
+    store.insert_payment_hold_tlc(
+        payment_hash,
+        HoldTlc {
+            channel_id,
+            tlc_id: 0,
+            hold_expire_at: now_timestamp_as_millis_u64() + 10_000,
+        },
+    );
+
+    // Positive: Received + eligible + in payment_hold_tlcs + valid preimage -> protected.
+    assert_eq!(
+        expiring_received_tlc_claim_preimage(
+            &store,
+            &base_state,
+            &base_state.tlc_state.received_tlcs.tlcs[0]
+        ),
+        Some(preimage)
+    );
+
+    // Negative 1: Open invoice (e.g., partial regular MPP shard) must NOT force-close/claim.
+    store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Open)
+        .unwrap();
+    assert_eq!(
+        expiring_received_tlc_claim_preimage(
+            &store,
+            &base_state,
+            &base_state.tlc_state.received_tlcs.tlcs[0]
+        ),
+        None
+    );
+
+    // Negative 2: Paid / Cancelled / Expired invoices must NOT force-close/claim.
+    for status in [
+        CkbInvoiceStatus::Paid,
+        CkbInvoiceStatus::Cancelled,
+        CkbInvoiceStatus::Expired,
+    ] {
+        store.update_invoice_status(&payment_hash, status).unwrap();
+        assert_eq!(
+            expiring_received_tlc_claim_preimage(
+                &store,
+                &base_state,
+                &base_state.tlc_state.received_tlcs.tlcs[0]
+            ),
+            None
+        );
+    }
+
+    // Restore Received for remaining negative controls.
+    store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+
+    // Negative 3: Forwarding TLC must never use global store preimage.
+    let mut forwarding_state = base_state.clone();
+    forwarding_state.tlc_state.received_tlcs.tlcs[0].forwarding_tlc =
+        Some((gen_rand_sha256_hash(), 99));
+    assert_eq!(
+        expiring_received_tlc_claim_preimage(
+            &store,
+            &forwarding_state,
+            &forwarding_state.tlc_state.received_tlcs.tlcs[0]
+        ),
+        None
+    );
+
+    // Negative 4: Unapplied (!AppliedFlags::ADD) TLC must NOT force-close.
+    let mut unapplied_state = base_state.clone();
+    unapplied_state.tlc_state.received_tlcs.tlcs[0].applied_flags = AppliedFlags::empty();
+    assert_eq!(
+        expiring_received_tlc_claim_preimage(
+            &store,
+            &unapplied_state,
+            &unapplied_state.tlc_state.received_tlcs.tlcs[0]
+        ),
+        None
+    );
+
+    // Negative 5: Wrong asset (UDT mismatch) must NOT force-close.
+    let mut wrong_asset_state = base_state.clone();
+    wrong_asset_state.funding_udt_type_script = Some(Script::default());
+    assert_eq!(
+        expiring_received_tlc_claim_preimage(
+            &store,
+            &wrong_asset_state,
+            &wrong_asset_state.tlc_state.received_tlcs.tlcs[0]
+        ),
+        None
+    );
+
+    // Negative 6: Competing TLC not in payment_hold_tlcs must NOT force-close.
+    store.remove_payment_hold_tlc(&payment_hash, &channel_id, 0);
+    assert_eq!(
+        expiring_received_tlc_claim_preimage(
+            &store,
+            &base_state,
+            &base_state.tlc_state.received_tlcs.tlcs[0]
+        ),
+        None
+    );
+}

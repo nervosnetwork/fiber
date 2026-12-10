@@ -3490,17 +3490,12 @@ where
         if !can_process_expiry || state.ensure_v2_not_quarantined().is_err() {
             return Ok(false);
         }
-        let delay_epoch = EpochNumberWithFraction::from_full_value(state.commitment_delay_epoch);
-        // Use the existing 2/3 commitment-delay safety window. A received preimage claim
-        // matures after 1/3 of the delay; include a maintenance interval to avoid starting
-        // the close one tick late. This deadline does not depend on peer connectivity.
-        let expect_expiry = now
-            .saturating_add(tlc_expiry_delay(&delay_epoch))
-            .saturating_add(CHECK_CHANNELS_INTERVAL.as_millis() as u64);
+        // Use the single-source-of-truth off-chain expiry cutoff (2/3 commitment delay +
+        // CHECK_CHANNELS_INTERVAL) shared with `expire_received_invoice_if_unfulfillable`.
         let claim = {
             state.tlc_state.received_tlcs.tlcs.iter().find(|tlc| {
-                tlc.expiry < expect_expiry
-                    && state.pending_received_tlc_claim_preimage(tlc).is_some()
+                !is_received_tlc_claimable_offchain(state.commitment_delay_epoch, tlc.expiry, now)
+                    && expiring_received_tlc_claim_preimage(&self.store, state, tlc).is_some()
             })
         };
         if let Some(tlc) = claim {
@@ -3529,7 +3524,12 @@ where
             .filter(|tlc| {
                 tlc.forwarding_tlc.is_none()
                     && !state.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
-                    && tlc.expiry < expect_expiry
+                    && !is_received_tlc_claimable_offchain(
+                        state.commitment_delay_epoch,
+                        tlc.expiry,
+                        now,
+                    )
+                    && expiring_received_tlc_claim_preimage(&self.store, state, tlc).is_none()
             })
             .collect();
         for tlc in expired_tlcs {
@@ -6408,6 +6408,82 @@ pub(crate) fn tlc_expiry_delay(delay_epoch: &EpochNumberWithFraction) -> u64 {
         * MILLI_SECONDS_PER_EPOCH as f64
         * 2.0
         / 3.0) as u64
+}
+
+/// Single-source-of-truth expiry cutoff for open-channel received TLCs:
+/// `now + 2/3 * commitment_delay_epoch + CHECK_CHANNELS_INTERVAL`.
+/// Shared between `ChannelActor::maintain_expiring_received_tlcs` and
+/// `expire_received_invoice_if_unfulfillable` so `settle_invoice` cannot disclose a preimage
+/// inside the maintenance window where `ChannelActor` fails TLCs with `ExpiryTooSoon`.
+pub(crate) fn received_tlc_expiry_cutoff(commitment_delay_epoch: u64, now: u64) -> u64 {
+    let delay_epoch = EpochNumberWithFraction::from_full_value(commitment_delay_epoch);
+    now.saturating_add(tlc_expiry_delay(&delay_epoch))
+        .saturating_add(CHECK_CHANNELS_INTERVAL.as_millis() as u64)
+}
+
+/// Returns `true` when an open-channel received TLC is strictly outside the `ExpiryTooSoon`
+/// maintenance window and safe to count as claimable off-chain.
+pub(crate) fn is_received_tlc_claimable_offchain(
+    commitment_delay_epoch: u64,
+    tlc_expiry: u64,
+    now: u64,
+) -> bool {
+    tlc_expiry >= received_tlc_expiry_cutoff(commitment_delay_epoch, now)
+}
+
+/// Returns the authorized claim preimage for an expiring received TLC, checking both the
+/// channel's own pending fulfill state and—strictly for eligible final-hop TLCs held on a
+/// `Received` invoice—the persisted store preimage to close the `settle_invoice` TOCTOU window.
+pub(crate) fn expiring_received_tlc_claim_preimage<S>(
+    store: &S,
+    state: &ChannelActorState,
+    tlc: &TlcInfo,
+) -> Option<Hash256>
+where
+    S: ChannelActorStateStore + InvoiceStore + PreimageStore,
+{
+    if let Some(preimage) = state.pending_received_tlc_claim_preimage(tlc) {
+        return Some(preimage);
+    }
+    if tlc.forwarding_tlc.is_some()
+        || state.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
+        || tlc.removed_confirmed_at.is_some()
+        || tlc.removed_reason.is_some()
+        || !matches!(
+            tlc.status,
+            TlcStatus::Inbound(InboundTlcStatus::Committed | InboundTlcStatus::LocalRemoved)
+        )
+        || state.retryable_tlc_operations.iter().any(|op| {
+            matches!(
+                op,
+                RetryableTlcOperation::RemoveTlc(id, RemoveTlcReason::RemoveTlcFail(_))
+                    if *id == tlc.tlc_id
+            )
+        })
+    {
+        return None;
+    }
+    // Only `Received` invoices can be in the `settle_invoice` -> `SettleReceivedHoldTlcSet`
+    // TOCTOU window. Never claim on `Open` (partial MPP shard), `Paid` (duplicate/replayed TLC),
+    // `Cancelled`, or `Expired`.
+    if store.get_invoice_status(&tlc.payment_hash) != Some(CkbInvoiceStatus::Received) {
+        return None;
+    }
+    let invoice = store.get_invoice(&tlc.payment_hash)?;
+    if !crate::fiber::settle_tlc_set_command::is_tlc_eligible_for_invoice(state, tlc, &invoice) {
+        return None;
+    }
+    let channel_id = state.get_id();
+    let in_hold_set = store
+        .get_payment_hold_tlcs(tlc.payment_hash)
+        .iter()
+        .any(|hold| hold.channel_id == channel_id && hold.tlc_id == tlc.id());
+    if !in_hold_set {
+        return None;
+    }
+    let preimage = store.get_preimage(&tlc.payment_hash)?;
+    let payment_hash: Hash256 = tlc.hash_algorithm.hash(preimage).into();
+    (payment_hash == tlc.payment_hash).then_some(preimage)
 }
 
 #[derive(Debug, Clone, Copy)]
