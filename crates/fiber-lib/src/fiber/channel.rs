@@ -5605,9 +5605,12 @@ where
                 && state.peer_response_wait_v2().is_some()
             {
                 state.refresh_peer_response_wait_v2();
-                self.store.insert_channel_actor_state((*state).clone());
+                self.persist_state_and_publish_pending_effects(&mut state);
                 self.arm_peer_response_v2(&mut state);
             }
+        }
+        if !state.pending_removed_hold_tlcs.is_empty() {
+            self.persist_state_and_publish_pending_effects(&mut state);
         }
 
         Ok(*state)
@@ -5686,9 +5689,7 @@ where
         // mutate any persistent channel state or enqueue any side effects.
         if rejected_peer_message
             && !state.needs_backup
-            && state.pending_notify_settle_tlcs.is_empty()
-            && state.pending_payment_notifications.is_empty()
-            && state.pending_remove_effects_v2 == 0
+            && !state.has_pending_persist_effects()
             && signature_exchange_was_finished
                 == Self::funding_signature_exchange_finished(state.state)
         {
@@ -6520,6 +6521,14 @@ enum TlcUpdateAction {
 }
 
 impl ChannelActorState {
+    /// Returns `true` if any transient post-turn persistence or notification queue is non-empty.
+    pub(crate) fn has_pending_persist_effects(&self) -> bool {
+        !self.pending_notify_settle_tlcs.is_empty()
+            || !self.pending_removed_hold_tlcs.is_empty()
+            || !self.pending_payment_notifications.is_empty()
+            || self.pending_remove_effects_v2 > 0
+    }
+
     pub(crate) fn tenant_opening_result(
         &self,
         funding_tx: Transaction,
