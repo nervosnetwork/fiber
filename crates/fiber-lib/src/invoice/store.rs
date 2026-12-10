@@ -41,6 +41,35 @@ pub trait InvoiceStore {
     fn list_received_invoice_hashes(&self) -> Vec<Hash256> {
         Vec::new()
     }
+
+    /// Atomically cancel an invoice if it is neither `Paid`, already `Cancelled`, nor `Received`
+    /// with a persisted preimage.
+    fn cancel_invoice_if_cancellable(&self, id: &Hash256) -> Result<(), CancelInvoiceStoreError> {
+        let Some(status) = self.get_invoice_status(id) else {
+            return Err(CancelInvoiceStoreError::InvoiceNotFound);
+        };
+        match status {
+            CkbInvoiceStatus::Paid => Err(CancelInvoiceStoreError::InvoiceAlreadyPaid),
+            CkbInvoiceStatus::Cancelled => Err(CancelInvoiceStoreError::InvoiceAlreadyCancelled),
+            _ => self
+                .update_invoice_status(id, CkbInvoiceStatus::Cancelled)
+                .map_err(|err| CancelInvoiceStoreError::InternalError(err.to_string())),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum CancelInvoiceStoreError {
+    #[error("invoice not found")]
+    InvoiceNotFound,
+    #[error("invoice is already paid")]
+    InvoiceAlreadyPaid,
+    #[error("invoice is already cancelled")]
+    InvoiceAlreadyCancelled,
+    #[error("invoice can not be canceled because payment preimage already exists")]
+    PaymentPreimageAlreadyExists,
+    #[error("internal error: {0}")]
+    InternalError(String),
 }
 
 pub trait PreimageStore {

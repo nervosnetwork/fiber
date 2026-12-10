@@ -6024,31 +6024,24 @@ where
         myself: &FiberActorRef,
         payment_hash: Hash256,
     ) -> Result<(), CancelInvoiceError> {
-        let invoice = self
-            .store
-            .get_invoice(&payment_hash)
-            .ok_or(CancelInvoiceError::InvoiceNotFound)?;
-        let status = match self
-            .store
-            .get_invoice_status(&payment_hash)
-            .ok_or(CancelInvoiceError::InvoiceNotFound)?
-        {
-            CkbInvoiceStatus::Open if invoice.is_expired() => CkbInvoiceStatus::Expired,
-            status => status,
-        };
-
-        match status {
-            CkbInvoiceStatus::Paid => return Err(CancelInvoiceError::InvoiceAlreadyPaid),
-            CkbInvoiceStatus::Cancelled => return Err(CancelInvoiceError::InvoiceAlreadyCancelled),
-            CkbInvoiceStatus::Received if self.store.get_preimage(&payment_hash).is_some() => {
-                return Err(CancelInvoiceError::PaymentPreimageAlreadyExists);
-            }
-            _ => {}
-        }
-
+        use crate::invoice::CancelInvoiceStoreError;
         self.store
-            .update_invoice_status(&payment_hash, CkbInvoiceStatus::Cancelled)
-            .map_err(|err| CancelInvoiceError::InternalError(err.to_string()))?;
+            .cancel_invoice_if_cancellable(&payment_hash)
+            .map_err(|err| match err {
+                CancelInvoiceStoreError::InvoiceNotFound => CancelInvoiceError::InvoiceNotFound,
+                CancelInvoiceStoreError::InvoiceAlreadyPaid => {
+                    CancelInvoiceError::InvoiceAlreadyPaid
+                }
+                CancelInvoiceStoreError::InvoiceAlreadyCancelled => {
+                    CancelInvoiceError::InvoiceAlreadyCancelled
+                }
+                CancelInvoiceStoreError::PaymentPreimageAlreadyExists => {
+                    CancelInvoiceError::PaymentPreimageAlreadyExists
+                }
+                CancelInvoiceStoreError::InternalError(msg) => {
+                    CancelInvoiceError::InternalError(msg)
+                }
+            })?;
 
         let _ = myself.send_message(FiberActorMessage::new_command(
             FiberActorCommand::SettleHoldTlcSet(payment_hash),
