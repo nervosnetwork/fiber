@@ -2421,7 +2421,8 @@ where
 
                 if attempt.is_retrying() {
                     self.register_payment_retry(myself.clone(), state, Some(attempt.id));
-                } else if need_to_retry
+                } else if session.allow_mpp()
+                    && need_to_retry
                     && !session.status.is_final()
                     && session.retry_times() < session.try_limit
                 {
@@ -2562,7 +2563,8 @@ where
                     );
 
                     retry = attempt.is_retrying()
-                        || (need_to_retry
+                        || (session.allow_mpp()
+                            && need_to_retry
                             && !session.status.is_final()
                             && session.retry_times() < session.try_limit);
                 }
