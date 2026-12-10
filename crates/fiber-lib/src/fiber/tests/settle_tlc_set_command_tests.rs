@@ -2148,7 +2148,7 @@ fn test_hold_mpp_counts_closed_awaiting_onchain_part_and_settles_open_part() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn test_partial_mpp_received_invoice_stays_received_after_sibling_timeout_and_restart() {
+fn test_partial_mpp_received_invoice_expires_after_sibling_timeout_and_restart() {
     use crate::fiber::settle_tlc_set_command::{
         expire_received_invoice_if_unfulfillable, reconcile_received_invoices_expiry,
     };
@@ -2158,10 +2158,14 @@ fn test_partial_mpp_received_invoice_stays_received_after_sibling_timeout_and_re
     let past_expiry = now_timestamp_as_millis_u64().saturating_sub(1);
     let future_expiry = now_timestamp_as_millis_u64() + 1_000_000;
 
-    let mut partial_cases = Vec::new();
+    // Case 1: Unexpired MPP invoices (fixed-amount and amountless) that lose a sibling shard
+    // leaving an underfunded Received invoice must expire immediately — new inbound TLCs are
+    // rejected once status != Open, so keeping them Received would let settle_invoice leak the
+    // preimage for an underpaid invoice.
     for amount in [Some(1000u128), None] {
         let payment_hash = gen_rand_sha256_hash();
         let invoice = create_test_invoice(payment_hash, amount, true);
+        assert!(!invoice.is_expired());
         store.insert_invoice(invoice, None).unwrap();
         store
             .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
@@ -2191,7 +2195,7 @@ fn test_partial_mpp_received_invoice_stays_received_after_sibling_timeout_and_re
         live_state
             .sign_test_bootstrap_v2()
             .expect("signed V2 fixture");
-        store.insert_channel_actor_state_for_test(live_state.clone());
+        store.insert_channel_actor_state_for_test(live_state);
         store.insert_payment_hold_tlc(
             payment_hash,
             HoldTlc {
@@ -2201,32 +2205,6 @@ fn test_partial_mpp_received_invoice_stays_received_after_sibling_timeout_and_re
             },
         );
 
-        assert!(!expire_received_invoice_if_unfulfillable(
-            &store,
-            payment_hash
-        ));
-        assert_eq!(
-            store.get_invoice_status(&payment_hash),
-            Some(CkbInvoiceStatus::Received)
-        );
-        partial_cases.push((payment_hash, live_state));
-    }
-
-    // Reopen store to simulate restart reconciliation.
-    drop(store);
-    let store = crate::store::open_store(&dir).expect("reopen store");
-    assert!(reconcile_received_invoices_expiry(&store).is_empty());
-    for (payment_hash, _) in &partial_cases {
-        assert_eq!(
-            store.get_invoice_status(payment_hash),
-            Some(CkbInvoiceStatus::Received)
-        );
-    }
-
-    // Control 1: Once no claimable shards remain, both fixed-amount and amountless invoices expire.
-    for (payment_hash, mut live_state) in partial_cases {
-        live_state.tlc_state.received_tlcs.tlcs[0].expiry = past_expiry;
-        store.insert_channel_actor_state_for_test(live_state);
         assert!(expire_received_invoice_if_unfulfillable(
             &store,
             payment_hash
@@ -2237,41 +2215,64 @@ fn test_partial_mpp_received_invoice_stays_received_after_sibling_timeout_and_re
         );
     }
 
-    // Control 2: Past-deadline MPP invoice expires even if a partial shard is still claimable.
-    let expired_hash = gen_rand_sha256_hash();
-    let mut expired_invoice = InvoiceBuilder::new(Currency::Fibd)
-        .payment_hash(expired_hash)
-        .amount(Some(1000))
-        .allow_mpp(true)
-        .payment_secret(gen_rand_sha256_hash())
-        .expiry_time(std::time::Duration::from_secs(1))
-        .build()
-        .unwrap();
-    expired_invoice.data.timestamp = 0;
-    assert!(expired_invoice.is_expired());
-    store.insert_invoice(expired_invoice, None).unwrap();
+    // Case 2: Restart reconciliation expires underfunded partial MPP invoices while keeping
+    // fully-funded MPP Received invoices intact.
+    let restart_partial_hash = gen_rand_sha256_hash();
+    let restart_partial_invoice = create_test_invoice(restart_partial_hash, Some(1000), true);
+    store.insert_invoice(restart_partial_invoice, None).unwrap();
     store
-        .update_invoice_status(&expired_hash, CkbInvoiceStatus::Received)
+        .update_invoice_status(&restart_partial_hash, CkbInvoiceStatus::Received)
         .unwrap();
-    let ch_expired_inv = gen_rand_sha256_hash();
-    let mut live_state =
-        create_test_channel_state_with_tlc(ch_expired_inv, 2, 600, expired_hash, Some(1000));
-    live_state.tlc_state.received_tlcs.tlcs[0].expiry = future_expiry;
-    store.insert_channel_actor_state_for_test(live_state);
+    let ch_partial = gen_rand_sha256_hash();
+    let mut partial_state =
+        create_test_channel_state_with_tlc(ch_partial, 2, 600, restart_partial_hash, Some(1000));
+    partial_state.tlc_state.received_tlcs.tlcs[0].expiry = future_expiry;
+    partial_state
+        .sign_test_bootstrap_v2()
+        .expect("signed V2 fixture");
+    store.insert_channel_actor_state_for_test(partial_state);
     store.insert_payment_hold_tlc(
-        expired_hash,
+        restart_partial_hash,
         HoldTlc {
-            channel_id: ch_expired_inv,
+            channel_id: ch_partial,
             tlc_id: 2,
             hold_expire_at: future_expiry,
         },
     );
-    assert!(expire_received_invoice_if_unfulfillable(
-        &store,
-        expired_hash
-    ));
+
+    let restart_full_hash = gen_rand_sha256_hash();
+    let restart_full_invoice = create_test_invoice(restart_full_hash, Some(1000), true);
+    store.insert_invoice(restart_full_invoice, None).unwrap();
+    store
+        .update_invoice_status(&restart_full_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+    for (tlc_id, amt) in [(3u64, 400u128), (4u64, 600u128)] {
+        let ch_id = gen_rand_sha256_hash();
+        let mut st =
+            create_test_channel_state_with_tlc(ch_id, tlc_id, amt, restart_full_hash, Some(1000));
+        st.tlc_state.received_tlcs.tlcs[0].expiry = future_expiry;
+        st.sign_test_bootstrap_v2().expect("signed V2 fixture");
+        store.insert_channel_actor_state_for_test(st);
+        store.insert_payment_hold_tlc(
+            restart_full_hash,
+            HoldTlc {
+                channel_id: ch_id,
+                tlc_id,
+                hold_expire_at: future_expiry,
+            },
+        );
+    }
+
+    drop(store);
+    let store = crate::store::open_store(&dir).expect("reopen store");
+    let expired = reconcile_received_invoices_expiry(&store);
+    assert_eq!(expired, vec![restart_partial_hash]);
     assert_eq!(
-        store.get_invoice_status(&expired_hash),
+        store.get_invoice_status(&restart_partial_hash),
         Some(CkbInvoiceStatus::Expired)
+    );
+    assert_eq!(
+        store.get_invoice_status(&restart_full_hash),
+        Some(CkbInvoiceStatus::Received)
     );
 }

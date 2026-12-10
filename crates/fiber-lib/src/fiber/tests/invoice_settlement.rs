@@ -640,6 +640,54 @@ async fn test_settle_invoice_status_checks() {
         .settle_invoice(&payment_hash_success_expired, preimage_success_expired)
         .await;
     assert!(res.is_ok());
+
+    // Underfunded partial MPP invoice in Received status must expire and reject settle_invoice
+    // without storing/revealing the preimage.
+    let preimage_partial_mpp = gen_rand_sha256_hash();
+    let payment_hash_partial_mpp = Hash256::from(ckb_hash::blake2b_256(preimage_partial_mpp));
+    let invoice_partial_mpp = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1000))
+        .payment_hash(payment_hash_partial_mpp)
+        .allow_mpp(true)
+        .payment_secret(gen_rand_sha256_hash())
+        .build()
+        .unwrap();
+    node.store
+        .insert_invoice(invoice_partial_mpp, None)
+        .unwrap();
+    node.store
+        .update_invoice_status(&payment_hash_partial_mpp, CkbInvoiceStatus::Received)
+        .unwrap();
+    let partial_channel_id = gen_rand_sha256_hash();
+    let mut partial_channel_state =
+        crate::fiber::tests::settle_tlc_set_command_tests::create_test_channel_state_with_tlc(
+            partial_channel_id,
+            0,
+            600,
+            payment_hash_partial_mpp,
+            Some(1000),
+        );
+    partial_channel_state.tlc_state.received_tlcs.tlcs[0].expiry = hold_expiry;
+    node.store
+        .insert_channel_actor_state_for_test(partial_channel_state);
+    node.store.insert_payment_hold_tlc(
+        payment_hash_partial_mpp,
+        crate::fiber::types::HoldTlc {
+            channel_id: partial_channel_id,
+            tlc_id: 0,
+            hold_expire_at: hold_expiry,
+        },
+    );
+    let res = node
+        .settle_invoice(&payment_hash_partial_mpp, preimage_partial_mpp)
+        .await;
+    assert!(res.is_err());
+    assert!(res.unwrap_err().to_string().contains("expired"));
+    assert_eq!(
+        node.store.get_invoice_status(&payment_hash_partial_mpp),
+        Some(CkbInvoiceStatus::Expired)
+    );
+    assert!(node.store.get_preimage(&payment_hash_partial_mpp).is_none());
 }
 
 #[tokio::test]
