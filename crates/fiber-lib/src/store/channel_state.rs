@@ -15,10 +15,9 @@ use fiber_types::schema::{
     channel_payment_hashes_key, payment_hash_channel_id_key, CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX,
     CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX, PUBKEY_CHANNEL_ID_PREFIX,
 };
-use fiber_types::{ChannelOpeningStatus, ChannelState, Hash256};
+use fiber_types::{ChannelOpeningStatus, ChannelState, Hash256, TLCId};
 
 use crate::fiber::channel::{ChannelActorState, ChannelOpenRecordStore};
-use crate::fiber::types::HoldTlc;
 
 use super::store_impl::{
     channel_immutable_key, channel_mutable_key, deserialize_channel_state_parts, deserialize_from,
@@ -136,24 +135,44 @@ impl<'a> ChannelStates<'a> {
         }
     }
 
-    /// Write the channel records without touching the cache.
-    fn write(
-        &self,
-        state: ChannelActorState,
-        write_immutable: bool,
-        hold_tlcs: &[(Hash256, HoldTlc)],
-    ) {
-        let _index_guard = CHANNEL_INDEX_LOCKS.lock(&state.id);
-        let mut batch = self.store.batch();
-        self.stage_payment_hash_index(&mut batch, &state.id, &state.pending_payment_hashes());
-        stage_channel_actor_state(self.store, &mut batch, state, write_immutable);
-        for (payment_hash, hold_tlc) in hold_tlcs {
+    /// Stage pending hold-TLC index puts and deletes carried on `state` into the same write batch
+    /// as the channel state itself. Puts run before deletes so a same-turn add+remove leaves the
+    /// hold row removed; both operations are idempotent across multiple mid-turn saves.
+    fn stage_pending_hold_tlcs(batch: &mut impl BatchWriter, state: &ChannelActorState) {
+        let channel_id = state.id;
+        for pending in &state.pending_notify_settle_tlcs {
+            if !pending.pending_notify_should_hold() {
+                continue;
+            }
+            let removed_in_turn = state
+                .pending_removed_hold_tlcs
+                .iter()
+                .any(|(hash, id)| *hash == pending.payment_hash && *id == pending.tlc_id);
+            let already_removed = state
+                .get_received_tlc(TLCId::Received(pending.tlc_id))
+                .is_none_or(|tlc| tlc.removed_reason.is_some());
+            if removed_in_turn || already_removed {
+                continue;
+            }
             let kv = KeyValue::HoldTlc(
-                (*payment_hash, hold_tlc.channel_id, hold_tlc.tlc_id),
-                hold_tlc.hold_expire_at,
+                (pending.payment_hash, channel_id, pending.tlc_id),
+                pending.hold_expire_at.unwrap_or_default(),
             );
             batch.put(kv.key(), kv.value());
         }
+        for (payment_hash, tlc_id) in &state.pending_removed_hold_tlcs {
+            let kv = KeyValue::HoldTlc((*payment_hash, channel_id, *tlc_id), 0);
+            batch.delete(kv.key());
+        }
+    }
+
+    /// Write the channel records without touching the cache.
+    fn write(&self, state: ChannelActorState, write_immutable: bool) {
+        let _index_guard = CHANNEL_INDEX_LOCKS.lock(&state.id);
+        let mut batch = self.store.batch();
+        self.stage_payment_hash_index(&mut batch, &state.id, &state.pending_payment_hashes());
+        Self::stage_pending_hold_tlcs(&mut batch, &state);
+        stage_channel_actor_state(self.store, &mut batch, state, write_immutable);
         batch.commit();
     }
 
@@ -200,35 +219,21 @@ impl<'a> ChannelStates<'a> {
     /// with one already there: a channel whose first write is already established (a fixture, or a
     /// caller that lost the opening write) would leave a record that cannot be read back.
     pub(super) fn insert(&self, state: ChannelActorState) {
-        self.insert_with(state, false, &[])
-    }
-
-    /// Persist a channel state together with newly indexed hold TLC rows in one atomic batch.
-    pub(super) fn insert_with_hold_tlcs(
-        &self,
-        state: ChannelActorState,
-        hold_tlcs: &[(Hash256, HoldTlc)],
-    ) {
-        self.insert_with(state, false, hold_tlcs)
+        self.insert_with(state, false)
     }
 
     /// Test-only write that always refreshes the fixed record, in the same batch as the mutable
     /// one, so a fixture may inject a fixed field of an established channel.
     #[cfg(any(test, feature = "sample", feature = "bench"))]
     pub(super) fn insert_for_test(&self, state: ChannelActorState) {
-        self.insert_with(state, true, &[])
+        self.insert_with(state, true)
     }
 
-    fn insert_with(
-        &self,
-        mut state: ChannelActorState,
-        force_immutable: bool,
-        hold_tlcs: &[(Hash256, HoldTlc)],
-    ) {
+    fn insert_with(&self, mut state: ChannelActorState, force_immutable: bool) {
         state.clear_local_signer_material();
         let write_immutable = force_immutable || !state.state.is_established();
         let Some(cache) = self.cache else {
-            return self.write(state, write_immutable, hold_tlcs);
+            return self.write(state, write_immutable);
         };
         // Only a ready channel is cached: its id is final (a channel id changes once, during the
         // opening handshake) and its record is what the message path reads back.
@@ -246,13 +251,13 @@ impl<'a> ChannelStates<'a> {
                 let cached = cache
                     .has_room(&slot)
                     .then(|| channel_cache_snapshot(&state));
-                self.write(state, write_immutable, hold_tlcs);
+                self.write(state, write_immutable);
                 if let Some(cached) = cached {
                     cache.install(&mut slot, cached);
                 }
             } else {
                 cache.unpublish(&mut slot);
-                self.write(state, write_immutable, hold_tlcs);
+                self.write(state, write_immutable);
             }
         }
         cache.discard_if_empty(&key);
@@ -330,6 +335,7 @@ impl<'a> ChannelStates<'a> {
         }
         // `new_id` did not exist before this batch, so it needs both records whatever the state is.
         let new_id = state.id;
+        Self::stage_pending_hold_tlcs(&mut batch, &state);
         stage_channel_actor_state(self.store, &mut batch, state, true);
         // Atomically re-key any persisted opening records alongside the channel state so a
         // restart between ChannelActor's final-ID write and NetworkActor's event handling
