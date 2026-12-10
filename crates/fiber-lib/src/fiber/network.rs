@@ -8155,9 +8155,14 @@ where
     fn hosted_tenant_activity(&self) -> HostedTenantActivity {
         let all_channels = self.store.get_all_channel_states();
         let active_tlcs = all_channels.iter().map(count_active_hosted_tlcs).sum();
-        let closing_channels = all_channels
+        let in_progress_channels = all_channels
             .iter()
-            .filter(|channel| matches!(channel.state, ChannelState::ShuttingDown(_)))
+            .filter(|channel| {
+                matches!(
+                    channel.state,
+                    ChannelState::AwaitingChannelReady(_) | ChannelState::ShuttingDown(_)
+                )
+            })
             .count();
         HostedTenantActivity {
             inflight_payments: self.inflight_payments.len(),
@@ -8166,7 +8171,7 @@ where
                 + self.to_be_accepted_channels.map.len()
                 + self.pending_external_funding_replies.len()
                 + self.pending_remove_tlcs.len()
-                + closing_channels,
+                + in_progress_channels,
         }
     }
 

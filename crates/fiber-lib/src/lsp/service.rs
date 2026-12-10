@@ -138,10 +138,11 @@ pub enum LspServiceMessage {
         tenant_id: TenantId,
         payment_hash: Hash256,
     },
-    GetPaymentDelivery(
-        Hash256,
-        RpcReplyPort<Result<Option<LspPaymentDelivery>, String>>,
-    ),
+    GetPaymentDelivery {
+        payment_hash: Hash256,
+        tenant_id: Option<TenantId>,
+        reply: RpcReplyPort<Result<Option<LspPaymentDelivery>, String>>,
+    },
     AcceptTrampolineDelivery(
         TrampolineForwardingRequest,
         RpcReplyPort<Result<DeliveryDecision, String>>,
@@ -249,6 +250,38 @@ impl LspServiceState {
             .namespaced(NodeNamespace::hosted_tenant(delivery.tenant_id.as_str()))
             .get_invoice_status(&delivery.payment_hash)
             == Some(CkbInvoiceStatus::Cancelled)
+    }
+
+    async fn ensure_tenant(
+        &mut self,
+        record: &crate::lsp::HostedTenantRecord,
+    ) -> Result<(), String> {
+        let delivery_manager = &self.delivery_manager;
+        // Lazily load pending deliveries at most once per eviction pass instead of rescanning
+        // every pending delivery for each candidate tenant.
+        let pending_tenants: std::sync::OnceLock<Result<HashSet<TenantId>, ()>> =
+            std::sync::OnceLock::new();
+        let outcome = self
+            .supervisor
+            .ensure_evicting_idle(record, |tenant_id| {
+                let pending = pending_tenants.get_or_init(|| {
+                    delivery_manager
+                        .list_pending()
+                        .map(|deliveries| deliveries.into_iter().map(|d| d.tenant_id).collect())
+                        .map_err(|_| ())
+                });
+                match pending {
+                    Ok(tenants) => !tenants.contains(tenant_id),
+                    Err(()) => false,
+                }
+            })
+            .await;
+        for evicted_id in outcome.evicted {
+            self.ready_tenants.remove(&evicted_id);
+            #[cfg(feature = "watchtower")]
+            self.refresh_tenant_pending_unwatched_by_id(&evicted_id);
+        }
+        outcome.result
     }
 
     fn tenant_status(&self, record: crate::lsp::HostedTenantRecord) -> HostedTenantStatus {
@@ -948,8 +981,7 @@ impl Actor for LspService {
             LspServiceMessage::EnsureTenant(tenant_id, reply) => {
                 let result = match state.registry.get(&tenant_id) {
                     Ok(Some(record)) => state
-                        .supervisor
-                        .ensure(&record)
+                        .ensure_tenant(&record)
                         .await
                         .map(|()| state.tenant_status(record)),
                     Ok(None) => Err(format!("tenant {tenant_id} is not registered")),
@@ -987,8 +1019,7 @@ impl Actor for LspService {
             LspServiceMessage::GetTenantRpcContext(tenant_id, reply) => {
                 let result = match state.registry.get(&tenant_id) {
                     Ok(Some(record)) => state
-                        .supervisor
-                        .ensure(&record)
+                        .ensure_tenant(&record)
                         .await
                         .and_then(|()| state.supervisor.rpc_context(&tenant_id)),
                     Ok(None) => Err(format!("tenant {tenant_id} is not registered")),
@@ -1038,18 +1069,35 @@ impl Actor for LspService {
             } => {
                 // The tenant RPC has persisted the cancellation. Wake only its active
                 // delivery; ResumeDelivery fails the upstream TLC if it is still buffered.
-                if let Some(delivery) = state
-                    .delivery_manager
-                    .get_active_by_payment_hash(&payment_hash)?
-                {
-                    if delivery.tenant_id == tenant_id {
+                if let Some(tenant) = state.registry.get(&tenant_id)? {
+                    if let Some(delivery) = state
+                        .delivery_manager
+                        .get_active_by_tenant_and_payment_hash(
+                            &tenant.tenant_pubkey,
+                            &payment_hash,
+                        )?
+                    {
                         let _ =
                             myself.send_message(LspServiceMessage::ResumeDelivery(delivery.key()));
                     }
                 }
             }
-            LspServiceMessage::GetPaymentDelivery(payment_hash, reply) => {
-                let _ = reply.send(state.delivery_manager.get_by_payment_hash(&payment_hash));
+            LspServiceMessage::GetPaymentDelivery {
+                payment_hash,
+                tenant_id,
+                reply,
+            } => {
+                let result = match tenant_id {
+                    Some(tenant_id) => match state.registry.get(&tenant_id) {
+                        Ok(Some(tenant)) => state
+                            .delivery_manager
+                            .get_by_tenant_and_payment_hash(&tenant.tenant_pubkey, &payment_hash),
+                        Ok(None) => Ok(None),
+                        Err(error) => Err(error),
+                    },
+                    None => state.delivery_manager.get_by_payment_hash(&payment_hash),
+                };
+                let _ = reply.send(result);
             }
             LspServiceMessage::AcceptTrampolineDelivery(request, reply) => {
                 if reply.is_closed() {
@@ -1562,7 +1610,7 @@ impl LspService {
             state.schedule_delivery_retry(&myself, key, delivery.buffer_deadline);
             return Ok(());
         }
-        if let Err(error) = state.supervisor.ensure(&tenant).await {
+        if let Err(error) = state.ensure_tenant(&tenant).await {
             tracing::debug!(
                 "Deferred hosted delivery {} while tenant {} starts: {}",
                 payment_hash,

@@ -63,10 +63,10 @@ impl Drop for StoredNonce {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-struct StoredSigningState {
+pub(crate) struct StoredSigningState {
     format_version: u16,
     opening_binding: Option<ChannelBinding>,
-    commitment: Option<crate::commitment::CommitmentState>,
+    pub(crate) commitment: Option<crate::commitment::CommitmentState>,
     revision: u64,
     nonces: Vec<StoredNonce>,
     signed_requests: Vec<StoredSignedRequest>,
@@ -791,6 +791,31 @@ impl<S: SignerStore> ChannelSigner<S> {
         context: crate::CommitmentContext,
         now_ms: u64,
     ) -> Result<PreparedSigning, SignerError> {
+        self.prepare_commitment_inner(content, context, now_ms, false)
+            .await
+    }
+
+    /// Like [`Self::prepare_commitment`], but stages inferred `Resolution::Cancel` updates in
+    /// memory for pending outbound TLCs that `context.settlement` provably refunds back into
+    /// `local_amount`. Those cancellations are only persisted atomically if `sign_commitment`
+    /// executes; dismissing or aborting the prepared signing leaves the signer store untouched.
+    pub(crate) async fn prepare_commitment_allowing_outbound_refunds(
+        &self,
+        content: ChannelSigningContent,
+        context: crate::CommitmentContext,
+        now_ms: u64,
+    ) -> Result<PreparedSigning, SignerError> {
+        self.prepare_commitment_inner(content, context, now_ms, true)
+            .await
+    }
+
+    async fn prepare_commitment_inner(
+        &self,
+        content: ChannelSigningContent,
+        context: crate::CommitmentContext,
+        now_ms: u64,
+        allow_outbound_refunds: bool,
+    ) -> Result<PreparedSigning, SignerError> {
         let prepared = self.prepare_inner(content).await?;
         let (_, state) = self.load_signing_state().await?;
         state.validate_revision_and_nonce(&prepared)?;
@@ -808,6 +833,16 @@ impl<S: SignerStore> ChannelSigner<S> {
             &commitment.parameters,
             &self.key_material,
         )?;
+        let mut inferred_outbound_refunds = Vec::new();
+        if allow_outbound_refunds {
+            let for_remote =
+                context.transition == fiber_types::ChannelSigningTransition::SendCommitmentSigned;
+            inferred_outbound_refunds =
+                commitment.refundable_pending_outbound_tlcs(&context.settlement, for_remote);
+            for payment_hash in &inferred_outbound_refunds {
+                commitment.resolve(*payment_hash, None)?;
+            }
+        }
         let review = commitment.validate(
             &prepared.content,
             &context,
@@ -825,6 +860,7 @@ impl<S: SignerStore> ChannelSigner<S> {
                 review,
                 context,
                 validated_at_ms: now_ms,
+                inferred_outbound_refunds,
             },
         })
     }
@@ -1201,6 +1237,7 @@ impl<S: SignerStore> ChannelSigner<S> {
         let PreparedValidation::Commitment {
             context,
             validated_at_ms,
+            inferred_outbound_refunds,
             ..
         } = &prepared.validation
         else {
@@ -1216,6 +1253,9 @@ impl<S: SignerStore> ChannelSigner<S> {
         let mut commitment = state
             .commitment
             .ok_or_else(|| crate::commitment::invalid("missing approved opening terms"))?;
+        for payment_hash in inferred_outbound_refunds {
+            commitment.resolve(*payment_hash, None)?;
+        }
         let binding = self
             .load_binding()
             .await?
@@ -1385,7 +1425,7 @@ impl<S: SignerStore> ChannelSigner<S> {
         }
     }
 
-    async fn load_signing_state(
+    pub(crate) async fn load_signing_state(
         &self,
     ) -> Result<(Option<zeroize::Zeroizing<Vec<u8>>>, StoredSigningState), SignerError> {
         let encoded = self
