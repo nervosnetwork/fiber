@@ -8747,19 +8747,22 @@ async fn test_local_force_shutdown_reconciles_committed_tx_after_restart() {
     node_b.stop().await;
 
     // Simulate clean shutdown after local force-close was persisted while the commitment
-    // transaction was still pending in the pool, then confirmed on chain while offline.
+    // transaction was still pending in the pool.
     node_b_state.align_force_close_commitment_numbers();
     node_b_state.state =
         ChannelState::ShuttingDown(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION);
     node_b_state.shutdown_transaction_hash = None;
     node_b.store.insert_channel_actor_state(node_b_state);
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    node_b.start().await;
+
+    // Commit the local commitment tx on the restarted node's chain; the restored tracer
+    // must observe confirmation and transition the channel without another shutdown RPC.
     assert!(matches!(
         node_b.submit_tx(local_commitment_tx).await,
         TxStatus::Committed(..)
     ));
-
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    node_b.start().await;
 
     wait_until_timeout(30_000, || {
         channel_closed_with_flags(
@@ -8790,12 +8793,11 @@ async fn test_local_force_shutdown_reconciles_via_shutdown_check_after_restart()
         .expect("local commitment tx");
     let expected_shutdown_tx_hash: H256 = local_commitment_tx.hash().unpack();
 
+    node_b.restart().await;
     assert!(matches!(
         node_b.submit_tx(local_commitment_tx.clone()).await,
         TxStatus::Committed(..)
     ));
-
-    node_b.restart().await;
     node_b
         .network_actor
         .send_message(NetworkActorMessage::new_command(

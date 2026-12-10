@@ -9837,8 +9837,20 @@ where
                     .await
                 {
                     Ok(tx) => {
-                        self.on_closing_transaction_pending(channel_id, pubkey, tx, true)
-                            .await;
+                        if let Err(err) = self
+                            .trace_tx(
+                                tx.hash().into(),
+                                InFlightCkbTxKind::Closing(pubkey, channel_id, true),
+                                Vec::new(),
+                                false,
+                            )
+                            .await
+                        {
+                            warn!(
+                                "Failed to trace local force-close commitment tx for channel {:x} on restore: {:?}",
+                                channel_id, err
+                            );
+                        }
                     }
                     Err(err) => {
                         warn!(
