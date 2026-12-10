@@ -5235,14 +5235,12 @@ where
         }
     }
 
-    fn reconcile_received_invoice_expiry(&self, myself: &FiberActorRef, payment_hash: Hash256) {
-        if expire_received_invoice_if_unfulfillable(&self.store, payment_hash)
-            && !self.store.get_payment_hold_tlcs(payment_hash).is_empty()
-        {
-            let _ = myself.send_message(FiberActorMessage::new_command(
-                FiberActorCommand::SettleHoldTlcSet(payment_hash),
-            ));
-        }
+    fn reconcile_received_invoice_expiry(&self, _myself: &FiberActorRef, payment_hash: Hash256) {
+        // Advance unfulfillable `Received` manual hold invoices to `Expired` immediately so
+        // `settle_invoice` can never disclose a preimage for an underfunded set. Leave any
+        // remaining live shards to normal hold-timeout / periodic maintenance rather than
+        // synchronously failing them mid-turn.
+        expire_received_invoice_if_unfulfillable(&self.store, payment_hash);
     }
 
     fn reconcile_received_invoices_without_holds(&self, myself: &FiberActorRef) {
@@ -5324,10 +5322,12 @@ where
                 }
                 continue;
             }
-            if matches!(
-                invoice_status,
-                Some(CkbInvoiceStatus::Cancelled | CkbInvoiceStatus::Expired)
-            ) {
+            if rearm_timeouts
+                && matches!(
+                    invoice_status,
+                    Some(CkbInvoiceStatus::Cancelled | CkbInvoiceStatus::Expired)
+                )
+            {
                 myself
                     .send_message(FiberActorMessage::new_command(
                         FiberActorCommand::SettleHoldTlcSet(payment_hash),
