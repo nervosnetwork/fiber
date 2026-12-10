@@ -655,10 +655,10 @@ where
 /// received TLCs is removed due to timeout/failure (on-chain or off-chain).
 ///
 /// `CkbInvoiceStatus` is strictly monotonic (`Open -> Received -> Expired | Cancelled | Paid`),
-/// so once no claimable received TLCs remain, the status advances to `Expired` rather than
-/// reverting to `Open`. If at least one claimable received TLC is still held (for example, a
-/// partial MPP shard that CCH/trampoline settlement can still fulfill), keep the invoice
-/// `Received`. Returns `true` if transitioned.
+/// so once the remaining claimable TLCs can no longer fulfill the invoice's full amount, the
+/// status advances to `Expired` rather than reverting to `Open` (new inbound TLCs are rejected
+/// once status != `Open`, so an underfunded partial MPP set cannot be topped up). Returns `true`
+/// if transitioned.
 pub fn expire_received_invoice_if_unfulfillable<S>(store: &S, payment_hash: Hash256) -> bool
 where
     S: InvoiceStore + PreimageStore + ChannelActorStateStore,
@@ -744,10 +744,11 @@ where
 
     let still_fulfillable = if invoice.allow_mpp() {
         if let Some(required_amount) = invoice.amount() {
-            claimable_tlcs
-                .iter()
-                .fold(0u128, |acc, (amt, _)| acc.saturating_add(*amt))
-                >= required_amount
+            !claimable_tlcs.is_empty()
+                && claimable_tlcs
+                    .iter()
+                    .fold(0u128, |acc, (amt, _)| acc.saturating_add(*amt))
+                    >= required_amount
         } else {
             // Amountless MPP: check whether any declared total_amount group can still reach its
             // declared total (matching SettleTlcSetCommand's amount check).
@@ -771,13 +772,6 @@ where
             .any(|(amt, _)| *amt >= required_amount)
     };
     if still_fulfillable {
-        return false;
-    }
-
-    // For an unexpired MPP invoice with remaining claimable shards, keep the invoice in
-    // `Received` while the remaining shards are still held (the payer may retry a failed
-    // shard). Only auto-expire once no claimable shards remain or the invoice has expired.
-    if invoice.allow_mpp() && !claimable_tlcs.is_empty() && !invoice.is_expired() {
         return false;
     }
 
