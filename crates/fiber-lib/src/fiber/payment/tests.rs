@@ -595,3 +595,137 @@ async fn test_retrying_add_respects_live_owner_but_not_closed_failure_queue() {
     mailbox.stop(None);
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn test_retryable_attempt_limit_does_not_fail_mpp_session() {
+    use crate::fiber::PaymentStatus;
+    use crate::gen_rand_sha256_hash;
+    use crate::invoice::{Currency, InvoiceBuilder};
+    use ckb_types::packed::OutPoint;
+    use fiber_types::{
+        Attempt, AttemptStatus, PaymentSession, RemoveTlcReason, SessionRoute, SessionRouteNode,
+        TLCId, TlcErr, TlcErrPacket, TlcErrorCode,
+    };
+
+    let (a, b, channel_id) =
+        create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    let hash = gen_rand_sha256_hash();
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(1000))
+        .payment_hash(hash)
+        .allow_mpp(true)
+        .payment_secret(gen_rand_sha256_hash())
+        .build_with_sign(|hash| secp256k1::SECP256K1.sign_ecdsa_recoverable(hash, &b.private_key.0))
+        .unwrap();
+    let request = super::SendPaymentCommand {
+        target_pubkey: Some(b.pubkey),
+        invoice: Some(invoice.to_string()),
+        max_parts: Some(4),
+        allow_self_payment: false,
+        ..Default::default()
+    }
+    .build_send_payment_data(Currency::Fibd)
+    .unwrap();
+    let mut session = PaymentSession::new_session(&a.store, request, 12);
+    assert!(session.allow_mpp());
+    assert_eq!(session.max_parts(), 4);
+    assert_eq!(session.try_limit, 12);
+    a.store.insert_payment_session(session.clone());
+
+    let shared_secret = [7u8; 32];
+    let mut attempt = Attempt {
+        id: 1,
+        payment_hash: hash,
+        hash,
+        try_limit: 3,
+        tried_times: 4, // Exceeds attempt.try_limit (3), while session.try_limit is 12.
+        status: AttemptStatus::Inflight,
+        route: SessionRoute {
+            nodes: vec![
+                SessionRouteNode {
+                    pubkey: a.pubkey,
+                    amount: 500,
+                    channel_outpoint: OutPoint::default(),
+                },
+                SessionRouteNode {
+                    pubkey: b.pubkey,
+                    amount: 500,
+                    channel_outpoint: OutPoint::default(),
+                },
+            ],
+        },
+        route_hops: vec![],
+        session_key: shared_secret,
+        preimage: None,
+        created_at: 0,
+        last_updated_at: 0,
+        last_error: None,
+        upstream_tlc_key: None,
+    };
+    a.store.insert_attempt(attempt.clone());
+    session.append_attempt(attempt.clone());
+
+    let (network, network_task) = Actor::spawn(None, DropAdmissionReply, ()).await.unwrap();
+    let actor = PaymentActor::new(
+        a.store.clone(),
+        a.network_graph.clone(),
+        FiberActorRef::from_network(&network),
+    );
+    let mut state = PaymentActorState::new(PaymentActorArguments {
+        session_key: hash.into(),
+        init_command: PaymentActorMessage::TlcUpdated,
+    });
+
+    // Retryable on-chain removal completion when a single attempt exhausts attempt.try_limit
+    // must mark the attempt Failed, keep the MPP session non-final, and return retry=true so
+    // the session schedules a new attempt/re-split.
+    let retryable_err = TlcErr::new_channel_fail(
+        TlcErrorCode::TemporaryChannelFailure,
+        a.pubkey,
+        OutPoint::default(),
+        None,
+    );
+    let reason =
+        RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(retryable_err.clone(), &shared_secret));
+    let completion = super::PaymentTlcRemoveContext {
+        channel_id,
+        tlc_id: TLCId::Offered(0),
+        channel_outpoint: OutPoint::default(),
+        tried_times: 4,
+    };
+    let should_retry = actor
+        .handle_remove_tlc_event(
+            &mut state,
+            Some(attempt.id),
+            reason,
+            Some(&retryable_err),
+            Some(&completion),
+        )
+        .await
+        .unwrap();
+    assert!(
+        should_retry,
+        "MPP session with remaining try_limit must still schedule retry/re-split"
+    );
+    assert_eq!(
+        a.store.get_attempt(hash, attempt.id).unwrap().status,
+        AttemptStatus::Failed
+    );
+    assert_eq!(
+        a.store.get_payment_session(hash).unwrap().status,
+        PaymentStatus::Created
+    );
+
+    // Control: a non-retryable failure with no other active attempts MUST terminate the session.
+    actor.set_attempt_fail_with_error(
+        &mut session,
+        &mut attempt,
+        None,
+        "fatal invoice error",
+        false,
+    );
+    assert_eq!(session.status, PaymentStatus::Failed);
+
+    network.stop(None);
+    network_task.await.unwrap();
+}

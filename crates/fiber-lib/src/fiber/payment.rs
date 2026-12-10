@@ -2044,7 +2044,11 @@ where
     ) {
         let should_retry = retryable && session.can_retry();
         attempt.set_failed_status(error, should_retry);
-        let terminal_session = attempt.is_failed()
+        // Only terminate the whole session immediately on a non-retryable failure with no other
+        // active attempts; a single attempt exhausting its own `attempt.try_limit` on a retryable
+        // error must still allow the MPP session (`session.try_limit = max_parts * 3`) to retry or
+        // re-split via new attempts.
+        let terminal_session = !retryable
             && !session.status.is_final()
             && !session.active_attempts().iter().any(|a| a.id != attempt.id);
         // Persist the terminal session decision before updating the attempt so a crash between
@@ -2417,6 +2421,11 @@ where
 
                 if attempt.is_retrying() {
                     self.register_payment_retry(myself.clone(), state, Some(attempt.id));
+                } else if need_to_retry
+                    && !session.status.is_final()
+                    && session.retry_times() < session.try_limit
+                {
+                    self.register_payment_retry(myself.clone(), state, None);
                 }
             }
         }
@@ -2552,7 +2561,10 @@ where
                         need_to_retry,
                     );
 
-                    retry = attempt.is_retrying();
+                    retry = attempt.is_retrying()
+                        || (need_to_retry
+                            && !session.status.is_final()
+                            && session.retry_times() < session.try_limit);
                 }
             }
         }
@@ -2575,6 +2587,7 @@ where
             if let Some(attempt) = attempt_id.and_then(|id| self.store.get_attempt(session_key, id))
             {
                 if attempt.is_failed()
+                    && !retry
                     && !session.status.is_final()
                     && !session.active_attempts().iter().any(|a| a.id != attempt.id)
                 {
