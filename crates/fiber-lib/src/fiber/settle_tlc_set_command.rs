@@ -888,7 +888,7 @@ fn collect_onchain_fulfilled_received_tlcs(
                 .filter(|tlc| {
                     tlc.forwarding_tlc.is_none()
                         && !state.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
-                        && is_tlc_eligible_for_invoice(&state, tlc, invoice)
+                        && tlc_matches_invoice_asset_and_hash(&state, tlc, invoice)
                 })
                 .cloned()
                 .collect();
@@ -907,14 +907,25 @@ fn collect_onchain_fulfilled_received_tlcs(
         .collect()
 }
 
+/// Check that a received TLC matches the invoice's asset (UDT type script) and hash algorithm.
+/// Used by on-chain fulfillment reconciliation (which may reconcile `AnnounceWaitPrevAck` /
+/// `AnnounceWaitAck` TLCs before `AppliedFlags::ADD` is set off-chain).
+pub(crate) fn tlc_matches_invoice_asset_and_hash(
+    state: &ChannelActorState,
+    tlc: &TlcInfo,
+    invoice: &CkbInvoice,
+) -> bool {
+    state.funding_udt_type_script.as_ref() == invoice.udt_type_script()
+        && tlc.hash_algorithm == invoice.hash_algorithm().copied().unwrap_or_default()
+}
+
 pub(crate) fn is_tlc_eligible_for_invoice(
     state: &ChannelActorState,
     tlc: &TlcInfo,
     invoice: &CkbInvoice,
 ) -> bool {
     tlc.applied_flags.contains(AppliedFlags::ADD)
-        && state.funding_udt_type_script.as_ref() == invoice.udt_type_script()
-        && tlc.hash_algorithm == invoice.hash_algorithm().copied().unwrap_or_default()
+        && tlc_matches_invoice_asset_and_hash(state, tlc, invoice)
 }
 
 fn is_tlc_failed_or_queued_fail(state: &ChannelActorState, tlc: &TlcInfo) -> bool {
