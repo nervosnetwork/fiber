@@ -5165,6 +5165,7 @@ where
                 let signing_update = self.signing_events.prepare(actor_state);
                 self.store.insert_channel_actor_state(actor_state.clone());
                 signing_update.publish();
+                let _ = std::mem::take(&mut actor_state.pending_removed_hold_tlcs);
                 for payment_hash in received_hashes {
                     let _ = state.network.send_message(FiberActorMessage::new_command(
                         FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash),
@@ -5235,12 +5236,16 @@ where
         }
     }
 
-    fn reconcile_received_invoice_expiry(&self, _myself: &FiberActorRef, payment_hash: Hash256) {
+    fn reconcile_received_invoice_expiry(
+        &self,
+        _myself: &FiberActorRef,
+        payment_hash: Hash256,
+    ) -> bool {
         // Advance unfulfillable `Received` manual hold invoices to `Expired` immediately so
         // `settle_invoice` can never disclose a preimage for an underfunded set. Leave any
-        // remaining live shards to normal hold-timeout / periodic maintenance rather than
+        // remaining live shards to normal hold-timeout / restart cleanup rather than
         // synchronously failing them mid-turn.
-        expire_received_invoice_if_unfulfillable(&self.store, payment_hash);
+        expire_received_invoice_if_unfulfillable(&self.store, payment_hash)
     }
 
     fn reconcile_received_invoices_without_holds(&self, myself: &FiberActorRef) {
@@ -5306,7 +5311,7 @@ where
             }
 
             let has_preimage = self.store.get_preimage(&payment_hash).is_some();
-            let invoice_status = self.store.get_invoice_status(&payment_hash);
+            let mut invoice_status = self.store.get_invoice_status(&payment_hash);
             if has_preimage {
                 // Give a complete set the chance to enter Received before handling timeouts.
                 // An incomplete MPP set can also have a preimage while its invoice is Open.
@@ -5317,16 +5322,19 @@ where
                     .expect(ASSUME_NETWORK_MYSELF_ALIVE);
             }
             if invoice_status == Some(CkbInvoiceStatus::Received) {
-                if !has_preimage {
-                    self.reconcile_received_invoice_expiry(myself, payment_hash);
+                if !has_preimage && self.reconcile_received_invoice_expiry(myself, payment_hash) {
+                    // Fall through with the updated `Expired` status so restart recovery
+                    // (`rearm_timeouts == true`) immediately dispatches `SettleHoldTlcSet` and
+                    // runtime sweeps still check `hold_expire_at`.
+                    invoice_status = Some(CkbInvoiceStatus::Expired);
+                } else {
+                    continue;
                 }
-                continue;
             }
-            if rearm_timeouts
-                && matches!(
-                    invoice_status,
-                    Some(CkbInvoiceStatus::Cancelled | CkbInvoiceStatus::Expired)
-                )
+            // Always retry `Cancelled` holds (including periodic sweeps after transient channel
+            // errors during `cancel_invoice`), and clean up `Expired` holds on restart recovery.
+            if invoice_status == Some(CkbInvoiceStatus::Cancelled)
+                || (rearm_timeouts && invoice_status == Some(CkbInvoiceStatus::Expired))
             {
                 myself
                     .send_message(FiberActorMessage::new_command(
