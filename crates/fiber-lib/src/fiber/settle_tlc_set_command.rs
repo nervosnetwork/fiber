@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 
+use ckb_types::core::EpochNumberWithFraction;
 use ckb_types::packed::Script;
 
 use crate::{
     fiber::{
         channel::{
-            is_received_tlc_claimable_offchain, ChannelActorState, ChannelActorStateStore,
-            RemoveTlcCommand,
+            is_received_tlc_claimable_offchain, tlc_expiry_delay, ChannelActorState,
+            ChannelActorStateStore, RemoveTlcCommand,
         },
         onchain_tlc_reconcile::{
             onchain_fulfilled_preimage, resolve_onchain_tlc, OnChainTlcResolution,
@@ -21,6 +22,45 @@ use fiber_types::{
     RemoveTlcFulfill, RemoveTlcReason, ShuttingDownFlags, TLCId, TlcErr, TlcErrPacket,
     TlcErrorCode, TlcInfo, TlcStatus,
 };
+
+/// Default Watchtower check interval in seconds (mirrors
+/// `watchtower::actor::DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECONDS`, available on wasm32 too).
+const DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS: u64 = 60;
+
+#[cfg(feature = "watchtower")]
+const _: () = assert!(
+    DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS
+        == crate::watchtower::DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECONDS
+);
+
+/// Minimum non-zero safety margin (300s = 5x default Watchtower check interval) before an
+/// unresolved force-closed on-chain TLC's expiry. Covers whole-second CKB median-time truncation
+/// (`tlc.expiry / 1000`), a skipped Watchtower tick (`CreatePreimage` does not wake an in-flight
+/// check), tx construction/signing, and CKB block confirmation latency even on already-matured
+/// commitments (`>= 2/3 * delay_epoch`) or 0-delay `SettlementWitness` cells.
+pub(crate) const MIN_ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS: u64 =
+    DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS * 5 * 1000;
+
+/// Compute the on-chain claimability safety margin in milliseconds for a force-closed channel:
+/// `max(tlc_expiry_delay(commitment_delay_epoch), MIN_ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS)`.
+pub(crate) fn onchain_tlc_claim_safety_margin_ms(commitment_delay_epoch: u64) -> u64 {
+    let delay_epoch = EpochNumberWithFraction::from_full_value(commitment_delay_epoch);
+    tlc_expiry_delay(&delay_epoch).max(MIN_ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS)
+}
+
+/// Single-source-of-truth claimability check for an unresolved received TLC on a force-closed
+/// channel awaiting on-chain settlement. Compares whole seconds (`commitment-lock` truncates
+/// `tlc.expiry` to seconds via `tlc.expiry / 1000`) with a non-zero safety margin before timeout.
+pub(crate) fn is_unresolved_onchain_tlc_claimable(
+    commitment_delay_epoch: u64,
+    tlc_expiry_ms: u64,
+    now_ms: u64,
+) -> bool {
+    let margin_ms = onchain_tlc_claim_safety_margin_ms(commitment_delay_epoch);
+    let tlc_expiry_secs = tlc_expiry_ms / 1000;
+    let cutoff_secs = now_ms.saturating_add(margin_ms).div_ceil(1000);
+    tlc_expiry_secs > cutoff_secs
+}
 
 pub struct SettleTlcSetCommand<'s, S> {
     payment_hash: Hash256,
@@ -356,7 +396,11 @@ where
                         tlc.hash_algorithm,
                     ) {
                         OnChainTlcResolution::Fulfilled(_) => true,
-                        OnChainTlcResolution::Unknown => tlc.expiry > now,
+                        OnChainTlcResolution::Unknown => is_unresolved_onchain_tlc_claimable(
+                            state.commitment_delay_epoch,
+                            tlc.expiry,
+                            now,
+                        ),
                         OnChainTlcResolution::SettledWithoutPreimage
                         | OnChainTlcResolution::SettledWithInvalidPreimage => false,
                     }
@@ -731,7 +775,13 @@ where
                 tlc.hash_algorithm,
             ) {
                 OnChainTlcResolution::Fulfilled(_) => return false,
-                OnChainTlcResolution::Unknown if tlc.expiry > now => {
+                OnChainTlcResolution::Unknown
+                    if is_unresolved_onchain_tlc_claimable(
+                        state.commitment_delay_epoch,
+                        tlc.expiry,
+                        now,
+                    ) =>
+                {
                     if seen.insert((channel_id, tlc.tlc_id)) {
                         claimable_tlcs.push((tlc.amount, tlc.total_amount));
                     }

@@ -2558,3 +2558,97 @@ fn test_expiring_received_tlc_claim_preimage_toctou_and_negative_controls() {
         None
     );
 }
+
+#[test]
+fn test_onchain_tlc_claimability_enforces_whole_second_safety_margin() {
+    use crate::fiber::settle_tlc_set_command::{
+        expire_received_invoice_if_unfulfillable, is_unresolved_onchain_tlc_claimable,
+        onchain_tlc_claim_safety_margin_ms, MIN_ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS,
+    };
+    use fiber_types::CloseFlags;
+
+    // Exact whole-second truncation & overflow boundaries.
+    let fixed_now = 1_000_500u64;
+    let margin = onchain_tlc_claim_safety_margin_ms(0);
+    assert_eq!(margin, MIN_ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS);
+    let cutoff_secs = fixed_now.saturating_add(margin).div_ceil(1000);
+    assert!(!is_unresolved_onchain_tlc_claimable(
+        0,
+        cutoff_secs * 1000 + 999,
+        fixed_now
+    ));
+    assert!(is_unresolved_onchain_tlc_claimable(
+        0,
+        (cutoff_secs + 1) * 1000,
+        fixed_now
+    ));
+    assert!(!is_unresolved_onchain_tlc_claimable(0, 0, fixed_now));
+    assert!(!is_unresolved_onchain_tlc_claimable(0, u64::MAX, u64::MAX));
+
+    let now = now_timestamp_as_millis_u64();
+    // Sub-second / inside safety margin must never be treated as claimable on-chain.
+    assert!(!is_unresolved_onchain_tlc_claimable(0, now + 500, now));
+    assert!(!is_unresolved_onchain_tlc_claimable(
+        0,
+        now + MIN_ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS,
+        now
+    ));
+
+    // Verify both Open->Received (`onchain_complete`) and `expire_received_invoice_if_unfulfillable`
+    // reject a force-closed awaiting-onchain TLC inside the safety margin.
+    let store = MockStore::new();
+    let payment_hash = gen_rand_sha256_hash();
+    let invoice = create_test_invoice(payment_hash, Some(1000), false);
+    store.insert_invoice(invoice, None).unwrap();
+
+    let ch_closed = gen_rand_sha256_hash();
+    let mut closed_state =
+        create_test_channel_state_with_tlc(ch_closed, 0, 1000, payment_hash, None);
+    closed_state.state = ChannelState::Closed(CloseFlags::WAITING_ONCHAIN_SETTLEMENT);
+    closed_state.tlc_state.received_tlcs.tlcs[0].expiry = now + 500;
+    store.insert_channel_actor_state(closed_state.clone());
+
+    // Open invoice must NOT transition to Received via `onchain_complete` when margin is violated.
+    let cmd = SettleTlcSetCommand::new(payment_hash, vec![], &store);
+    let _ = cmd.run();
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Open)
+    );
+
+    // Already-Received invoice must expire when its only on-chain TLC is inside the margin.
+    store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+    assert!(expire_received_invoice_if_unfulfillable(
+        &store,
+        payment_hash
+    ));
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Expired)
+    );
+
+    // Positive control: an on-chain TLC safely beyond the margin transitions Open -> Received
+    // via `onchain_complete` AND keeps the Received invoice claimable.
+    let safe_hash = gen_rand_sha256_hash();
+    let safe_invoice = create_test_invoice(safe_hash, Some(1000), false);
+    store.insert_invoice(safe_invoice, None).unwrap();
+    let ch_safe = gen_rand_sha256_hash();
+    let mut safe_state = create_test_channel_state_with_tlc(ch_safe, 1, 1000, safe_hash, None);
+    safe_state.state = ChannelState::Closed(CloseFlags::WAITING_ONCHAIN_SETTLEMENT);
+    safe_state.tlc_state.received_tlcs.tlcs[0].expiry =
+        now + MIN_ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS + 60_000;
+    store.insert_channel_actor_state(safe_state);
+    let cmd_safe = SettleTlcSetCommand::new(safe_hash, vec![], &store);
+    let _ = cmd_safe.run();
+    assert_eq!(
+        store.get_invoice_status(&safe_hash),
+        Some(CkbInvoiceStatus::Received)
+    );
+    assert!(!expire_received_invoice_if_unfulfillable(&store, safe_hash));
+    assert_eq!(
+        store.get_invoice_status(&safe_hash),
+        Some(CkbInvoiceStatus::Received)
+    );
+}
