@@ -5025,9 +5025,9 @@ where
         }
         invoice_hashes.extend(self.already_fulfilled_onchain_invoice_hashes(actor_state));
 
-        // Received TLCs that timed out on chain are terminal for the payee side: remove the hold
-        // record and advance any unfulfillable Received manual hold invoice to Expired.
-        let mut timed_out_received_hashes = HashSet::new();
+        // Received TLCs that timed out on chain are terminal for the payee side: stage atomic
+        // hold removal and trigger Received-invoice expiry reconciliation after state persists.
+        let mut timed_out_received_hashes: HashSet<Hash256> = HashSet::new();
         for tlc in collect_onchain_received_timeout_settled_tlcs(actor_state, &self.store) {
             let tlc_id = TLCId::Received(tlc.tlc_id);
             let payment_hash = if actor_state
@@ -5050,8 +5050,9 @@ where
             if let Some(existing) = actor_state.tlc_state.get_mut(&tlc_id) {
                 existing.applied_flags.insert(AppliedFlags::REMOVE);
             }
-            self.store
-                .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc.tlc_id);
+            actor_state
+                .pending_removed_hold_tlcs
+                .push((payment_hash, tlc.tlc_id));
             timed_out_received_hashes.insert(payment_hash);
             actor_state_changed = true;
         }
@@ -5101,6 +5102,11 @@ where
             let signing_update = self.signing_events.prepare(actor_state);
             self.store.insert_channel_actor_state(actor_state.clone());
             signing_update.publish();
+            for (payment_hash, _tlc_id) in
+                std::mem::take(&mut actor_state.pending_removed_hold_tlcs)
+            {
+                timed_out_received_hashes.insert(payment_hash);
+            }
             if let Some(ref store_actor) = state.store_actor {
                 if let Err(err) = store_actor.cast(StoreActorMessage::RequestBackup) {
                     error!(
@@ -5113,7 +5119,11 @@ where
         for payment_hash in invoice_hashes {
             self.settle_onchain_fulfilled_invoice(payment_hash);
         }
-        let _ = timed_out_received_hashes;
+        for payment_hash in timed_out_received_hashes {
+            let _ = state.network.send_message(FiberActorMessage::new_command(
+                FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash),
+            ));
+        }
 
         // Keep waiting while any TLC outcome is still unknown. Once the settlement was confirmed
         // and every TLC is terminal, clear the close flags and drop the funding-script cache entry.
@@ -5128,21 +5138,25 @@ where
             }
         } else if let ChannelState::Closed(mut flags) = actor_state.state {
             if flags.contains(CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED) {
+                let mut received_hashes: HashSet<Hash256> = HashSet::new();
+                let mut removed_holds = Vec::new();
                 for tlc in &mut actor_state.tlc_state.received_tlcs.tlcs {
-                    if tlc.forwarding_tlc.is_none()
-                        && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
-                        && !matches!(
-                            tlc.removed_reason,
-                            Some(RemoveTlcReason::RemoveTlcFulfill(_))
-                        )
-                    {
-                        if let TLCId::Received(id) = tlc.tlc_id {
-                            self.store
-                                .remove_payment_hold_tlc(&tlc.payment_hash, &channel_id, id);
+                    if tlc.forwarding_tlc.is_none() {
+                        received_hashes.insert(tlc.payment_hash);
+                        if !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                            && !matches!(
+                                tlc.removed_reason,
+                                Some(RemoveTlcReason::RemoveTlcFulfill(_))
+                            )
+                        {
+                            if let TLCId::Received(id) = tlc.tlc_id {
+                                removed_holds.push((tlc.payment_hash, id));
+                            }
+                            tlc.applied_flags.insert(AppliedFlags::REMOVE);
                         }
-                        tlc.applied_flags.insert(AppliedFlags::REMOVE);
                     }
                 }
+                actor_state.pending_removed_hold_tlcs.extend(removed_holds);
                 flags.remove(
                     CloseFlags::WAITING_ONCHAIN_SETTLEMENT
                         | CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED,
@@ -5151,6 +5165,11 @@ where
                 let signing_update = self.signing_events.prepare(actor_state);
                 self.store.insert_channel_actor_state(actor_state.clone());
                 signing_update.publish();
+                for payment_hash in received_hashes {
+                    let _ = state.network.send_message(FiberActorMessage::new_command(
+                        FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash),
+                    ));
+                }
                 self.store.delete_shutdown_settlement_record(&channel_id);
                 if let Some(ref store_actor) = state.store_actor {
                     if let Err(err) = store_actor.cast(StoreActorMessage::RequestBackup) {
@@ -5193,18 +5212,25 @@ where
         let Some(channel) = channel else {
             return true;
         };
+        let channel_permanently_closed = matches!(
+            channel.state,
+            ChannelState::Closed(flags)
+                if !flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+        );
+        if channel_permanently_closed {
+            return true;
+        }
         match channel.tlc_state.get(&TLCId::Received(hold_tlc.tlc_id)) {
             None => true,
             Some(tlc) => {
-                let channel_permanently_closed = matches!(
-                    channel.state,
-                    ChannelState::Closed(flags)
-                        if !flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
-                );
-                tlc.forwarding_tlc.is_some()
-                    || (tlc.removed_reason.is_some()
-                        && (tlc.applied_flags.contains(AppliedFlags::REMOVE)
-                            || channel_permanently_closed))
+                let queued_fail = channel.retryable_tlc_operations.iter().any(|op| {
+                    matches!(
+                        op,
+                        RetryableTlcOperation::RemoveTlc(id, RemoveTlcReason::RemoveTlcFail(_))
+                            if *id == tlc.tlc_id
+                    )
+                });
+                tlc.forwarding_tlc.is_some() || tlc.removed_reason.is_some() || queued_fail
             }
         }
     }
@@ -5293,6 +5319,20 @@ where
                     .expect(ASSUME_NETWORK_MYSELF_ALIVE);
             }
             if invoice_status == Some(CkbInvoiceStatus::Received) {
+                if !has_preimage {
+                    self.reconcile_received_invoice_expiry(myself, payment_hash);
+                }
+                continue;
+            }
+            if matches!(
+                invoice_status,
+                Some(CkbInvoiceStatus::Cancelled | CkbInvoiceStatus::Expired)
+            ) {
+                myself
+                    .send_message(FiberActorMessage::new_command(
+                        FiberActorCommand::SettleHoldTlcSet(payment_hash),
+                    ))
+                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
                 continue;
             }
 

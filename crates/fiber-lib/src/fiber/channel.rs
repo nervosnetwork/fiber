@@ -3888,7 +3888,6 @@ where
     }
 
     fn finalize_onchain_timed_out_received_tlcs(&self, state: &mut ChannelActorState) {
-        let channel_id = state.get_id();
         let mut persisted_any = false;
         for tlc in collect_onchain_received_timeout_settled_tlcs(state, &self.store) {
             let tlc_id = TLCId::Received(tlc.tlc_id);
@@ -3910,14 +3909,22 @@ where
             if let Some(existing) = state.tlc_state.get_mut(&tlc_id) {
                 existing.applied_flags.insert(AppliedFlags::REMOVE);
             }
-            self.store
-                .remove_payment_hold_tlc(&payment_hash, &channel_id, tlc.tlc_id);
+            // Stage hold-row deletion on `state` so `insert_channel_actor_state` removes it
+            // atomically in the same batch, then emit `ReconcileReceivedInvoiceExpiry`.
+            state
+                .pending_removed_hold_tlcs
+                .push((payment_hash, tlc.tlc_id));
             persisted_any = true;
         }
         if persisted_any {
             let signing_update = self.signing_events.prepare(state);
             self.store.insert_channel_actor_state(state.clone());
             signing_update.publish();
+            for (payment_hash, _tlc_id) in std::mem::take(&mut state.pending_removed_hold_tlcs) {
+                let _ = self.network.send_message(FiberActorMessage::new_command(
+                    FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash),
+                ));
+            }
         }
     }
 
@@ -4000,28 +4007,41 @@ where
         state.update_state(ChannelState::Closed(flags));
         self.store.insert_channel_actor_state(state.clone());
         let now = now_timestamp_as_millis_u64();
-        if self.reconcile_onchain_tlcs(state, now).await && !state.has_pending_tlc_delivery() {
-            let channel_id = state.get_id();
+        let reconciliation_complete =
+            self.reconcile_onchain_tlcs(state, now).await && !state.has_pending_tlc_delivery();
+        if reconciliation_complete {
+            let mut reconcile_hashes: HashSet<Hash256> = HashSet::new();
+            let mut removed_holds = Vec::new();
             for tlc in &mut state.tlc_state.received_tlcs.tlcs {
-                if tlc.forwarding_tlc.is_none()
-                    && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
-                    && !matches!(
-                        tlc.removed_reason,
-                        Some(RemoveTlcReason::RemoveTlcFulfill(_))
-                    )
-                {
-                    if let TLCId::Received(id) = tlc.tlc_id {
-                        self.store
-                            .remove_payment_hold_tlc(&tlc.payment_hash, &channel_id, id);
+                if tlc.forwarding_tlc.is_none() {
+                    reconcile_hashes.insert(tlc.payment_hash);
+                    if !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                        && !matches!(
+                            tlc.removed_reason,
+                            Some(RemoveTlcReason::RemoveTlcFulfill(_))
+                        )
+                    {
+                        if let TLCId::Received(id) = tlc.tlc_id {
+                            removed_holds.push((tlc.payment_hash, id));
+                        }
+                        tlc.applied_flags.insert(AppliedFlags::REMOVE);
                     }
-                    tlc.applied_flags.insert(AppliedFlags::REMOVE);
                 }
             }
+            state.pending_removed_hold_tlcs.extend(removed_holds);
             flags.remove(
                 CloseFlags::WAITING_ONCHAIN_SETTLEMENT | CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED,
             );
             state.update_state(ChannelState::Closed(flags));
             self.store.insert_channel_actor_state(state.clone());
+            for (payment_hash, _tlc_id) in std::mem::take(&mut state.pending_removed_hold_tlcs) {
+                reconcile_hashes.insert(payment_hash);
+            }
+            for payment_hash in reconcile_hashes {
+                let _ = self.network.send_message(FiberActorMessage::new_command(
+                    FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash),
+                ));
+            }
             // Recovery no longer needs this snapshot. Persist completion first so a crash
             // cannot leave a waiting channel without its snapshot.
             self.store
@@ -4033,6 +4053,11 @@ where
             let signing_update = self.signing_events.prepare(state);
             self.store.insert_channel_actor_state(state.clone());
             signing_update.publish();
+            for (payment_hash, _tlc_id) in std::mem::take(&mut state.pending_removed_hold_tlcs) {
+                let _ = self.network.send_message(FiberActorMessage::new_command(
+                    FiberActorCommand::ReconcileReceivedInvoiceExpiry(payment_hash),
+                ));
+            }
             info!(
                 "Channel {:?} on-chain settlement reconciliation incomplete; keeping ONCHAIN_SETTLEMENT_CONFIRMED",
                 state.get_id()
