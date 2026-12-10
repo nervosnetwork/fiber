@@ -70,7 +70,7 @@ use super::{
 };
 use fiber_types::{
     BroadcastMessage, BroadcastMessageID, ChannelAnnouncement, ChannelUpdate, Cursor, Hash256,
-    NodeAnnouncement, Pubkey,
+    NodeAnnouncement, Pubkey, MAX_NODE_ANNOUNCEMENT_BYTES,
 };
 
 // The maximum duration drift between the broadcast message timestamp and latest cursor in store.
@@ -102,10 +102,6 @@ const MAX_CONCURRENT_CA_VERIFICATION: usize = 5;
 const MAX_CONCURRENT_CA_VERIFICATION: usize = 10;
 const MAX_INCOMPLETE_GOSSIP_MESSAGES_TOTAL: usize = 10_000;
 const MAX_PENDING_GOSSIP_MESSAGES_TOTAL: usize = 20_000;
-// A node announcement needs no funded channel, so limit the encoded broadcast
-// message an untrusted identity can put into the gossip store and relay.
-const MAX_NODE_ANNOUNCEMENT_BYTES: usize = 4 * 1024;
-
 const MAX_NUM_OF_ACTIVE_SYNCING_PEERS: usize = 3;
 const ACTOR_HANDLE_WARN_THRESHOLD_MS: u64 = 15_000;
 const MIN_NUM_OF_PASSIVE_SYNCING_PEERS: usize = 3;
@@ -353,11 +349,6 @@ pub trait GossipMessageStore {
 
     fn delete_broadcast_message(&self, cursor: &Cursor);
 
-    /// Remove announcements accepted by older versions but rejected by the current size policy.
-    /// This runs before the gossip actor accepts peer requests, so a peer cannot repeatedly
-    /// trigger a scan over the same legacy records.
-    fn prune_oversized_node_announcements(&self, max_encoded_len: usize) -> usize;
-
     fn save_channel_announcement(&self, timestamp: u64, channel_announcement: ChannelAnnouncement);
 
     fn save_channel_update(&self, channel_update: ChannelUpdate);
@@ -511,7 +502,7 @@ fn broadcast_message_frame_size(message: &BroadcastMessage) -> Option<usize> {
     Some(encoded_len + std::mem::size_of::<u32>())
 }
 
-pub(crate) fn node_announcement_encoded_len(announcement: &NodeAnnouncement) -> usize {
+fn node_announcement_encoded_len(announcement: &NodeAnnouncement) -> usize {
     let encoded: fiber_types::gen::gossip::BroadcastMessage =
         BroadcastMessage::NodeAnnouncement(announcement.clone()).into();
     encoded.as_slice().len()
@@ -530,7 +521,7 @@ fn bounded_get_broadcast_messages_result<S: GossipMessageStore>(
     })
     .to_molecule_bytes()
     .len();
-    // The startup cleanup removes legacy oversized records before accepting peer requests.
+    // The database migration removes legacy oversized records before the gossip actor starts.
     // One request reads at most one store page, regardless of the peer-supplied count.
     let stored = store.get_broadcast_messages(after_cursor, count);
     let messages = split_broadcast_messages_by_frame(
@@ -4598,10 +4589,6 @@ where
             peer_channel_index,
         ): Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
-        let removed = store.prune_oversized_node_announcements(MAX_NODE_ANNOUNCEMENT_BYTES);
-        if removed > 0 {
-            info!(removed, "Pruned oversized legacy node announcements");
-        }
         let latest_remote_broadcast_timestamp = Arc::new(AtomicU64::new(
             get_latest_startup_broadcast_message_cursor(&store, local_pubkey.as_ref()).timestamp,
         ));
