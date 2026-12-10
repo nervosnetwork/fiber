@@ -68,6 +68,44 @@ async fn get_payment_stored_preimage_respects_status_and_namespace() {
     assert_eq!(response.payment_preimage, Some(preimage));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn waiting_local_force_close_distinguishes_cooperative_close() {
+    use crate::tests::create_nodes_with_established_channel;
+    use ckb_types::packed::Transaction;
+    use fiber_types::{ClosingSessionV2, PackedClosingSignedV2, PackedShutdownV2};
+
+    let (_node_a, node_b, channel_id) =
+        create_nodes_with_established_channel(100000000000, 100000000000, false).await;
+    let mut state = node_b.get_channel_actor_state(channel_id);
+
+    assert!(!is_waiting_local_force_close_confirmation(&state));
+
+    state.state = ChannelState::ShuttingDown(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION);
+    state.session.closing = None;
+    assert!(is_waiting_local_force_close_confirmation(&state));
+
+    state.session.closing = Some(ClosingSessionV2 {
+        peer_wait_started_at: 0,
+        superseded_by_force_close: false,
+        own: state.session.own.clone(),
+        shutdown: PackedShutdownV2::default(),
+        remote_shutdown: None,
+        transaction: Some(Transaction::default()),
+        response: Some(PackedClosingSignedV2::default()),
+        remote_response: Some(PackedClosingSignedV2::default()),
+    });
+    assert!(!is_waiting_local_force_close_confirmation(&state));
+
+    state
+        .session
+        .closing
+        .as_mut()
+        .expect("closing session")
+        .superseded_by_force_close = true;
+    assert!(is_waiting_local_force_close_confirmation(&state));
+}
+
 fn expect_admitted(admission: InboundFiberAdmission) -> FiberIngressPermit {
     match admission {
         InboundFiberAdmission::Admitted(permit) => permit,

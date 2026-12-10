@@ -8732,6 +8732,100 @@ async fn test_remote_force_shutdown_awaiting_channel_ready_after_restart() {
 }
 
 #[tokio::test]
+async fn test_local_force_shutdown_reconciles_committed_tx_after_restart() {
+    init_tracing();
+
+    let (_node_a, mut node_b, channel_id) =
+        create_nodes_with_established_channel(100000000000, 100000000000, false).await;
+    let mut node_b_state = node_b.get_channel_actor_state(channel_id);
+    let local_commitment_tx = node_b_state
+        .get_latest_commitment_transaction()
+        .await
+        .expect("local commitment tx");
+    let expected_shutdown_tx_hash: H256 = local_commitment_tx.hash().unpack();
+
+    node_b.stop().await;
+
+    // Simulate clean shutdown after local force-close was persisted while the commitment
+    // transaction was still pending in the pool, then confirmed on chain while offline.
+    node_b_state.align_force_close_commitment_numbers();
+    node_b_state.state =
+        ChannelState::ShuttingDown(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION);
+    node_b_state.shutdown_transaction_hash = None;
+    node_b.store.insert_channel_actor_state(node_b_state);
+    assert!(matches!(
+        node_b.submit_tx(local_commitment_tx).await,
+        TxStatus::Committed(..)
+    ));
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    node_b.start().await;
+
+    wait_until_timeout(30_000, || {
+        channel_closed_with_flags(
+            &node_b,
+            channel_id,
+            CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+        )
+    })
+    .await;
+
+    let restored = node_b.get_channel_actor_state(channel_id);
+    assert_eq!(
+        restored.shutdown_transaction_hash,
+        Some(expected_shutdown_tx_hash)
+    );
+}
+
+#[tokio::test]
+async fn test_local_force_shutdown_reconciles_via_shutdown_check_after_restart() {
+    init_tracing();
+
+    let (_node_a, mut node_b, channel_id) =
+        create_nodes_with_established_channel(100000000000, 100000000000, false).await;
+    let local_commitment_tx = node_b
+        .get_channel_actor_state(channel_id)
+        .get_latest_commitment_transaction()
+        .await
+        .expect("local commitment tx");
+    let expected_shutdown_tx_hash: H256 = local_commitment_tx.hash().unpack();
+
+    assert!(matches!(
+        node_b.submit_tx(local_commitment_tx.clone()).await,
+        TxStatus::Committed(..)
+    ));
+
+    node_b.restart().await;
+    node_b
+        .network_actor
+        .send_message(NetworkActorMessage::new_command(
+            FiberActorCommand::RemoteForceShutdownChannel(
+                channel_id,
+                Some(GetShutdownTxResponse {
+                    transaction: Some(local_commitment_tx),
+                    tx_status: TxStatus::Committed(0, Default::default(), 0),
+                }),
+            ),
+        ))
+        .expect("node_b network actor alive");
+
+    wait_until_timeout(30_000, || {
+        channel_closed_with_flags(
+            &node_b,
+            channel_id,
+            CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+        )
+    })
+    .await;
+
+    let node_b_state = node_b.get_channel_actor_state(channel_id);
+    assert_eq!(
+        node_b_state.shutdown_transaction_hash,
+        Some(expected_shutdown_tx_hash)
+    );
+}
+
+#[tokio::test]
 async fn test_shutdown_channel_with_large_size_shutdown_script_should_fail() {
     let node_a_funding_amount = 100000000000;
     let node_b_funding_amount = 10000000000;

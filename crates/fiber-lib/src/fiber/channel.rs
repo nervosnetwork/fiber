@@ -10771,7 +10771,7 @@ impl ChannelActorState {
             ChannelState::ChannelReady
             | ChannelState::ShuttingDown(..)
             | ChannelState::AwaitingChannelReady(_)
-                if force && !close_by_us => {}
+                if force => {}
             _ => {
                 return Err(ProcessingChannelError::InvalidState(format!(
                     "Expecting commitment transaction confirmed event in unexpected state {:?} force {force} close_by_us {close_by_us}",
