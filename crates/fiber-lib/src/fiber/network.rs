@@ -65,8 +65,8 @@ use super::channel::{
 };
 use super::channel_signer::{ChannelSigner, SubmitChannelSignatureCommand};
 use super::gossip::{
-    get_latest_startup_broadcast_message_cursor, GossipActorMessage, GossipMessageStore,
-    GossipMessageUpdates,
+    get_latest_startup_broadcast_message_cursor, node_announcement_encoded_len, GossipActorMessage,
+    GossipMessageStore, GossipMessageUpdates,
 };
 use super::graph::{NetworkGraph, NetworkGraphStateStore, OwnedChannelUpdateEvent};
 use super::types::{
@@ -140,7 +140,7 @@ use fiber_types::{
     PersistentNetworkActorState, PrevTlcInfo, Privkey, Pubkey, PublicChannelInfo, RemoveTlcFulfill,
     RemoveTlcReason, RetryableTlcOperation, RevocationData, RouterHop, SettlementData,
     ShutdownSettlementRecord, ShuttingDownFlags, TLCId, TlcErr, TlcErrPacket, TlcErrorCode,
-    UdtCfgInfos, WatchChannelKeys, NO_SHARED_SECRET,
+    UdtCfgInfos, WatchChannelKeys, MAX_NODE_ANNOUNCEMENT_BYTES, NO_SHARED_SECRET,
 };
 
 pub const FIBER_PROTOCOL_ID: ProtocolId = ProtocolId::new(42);
@@ -7657,6 +7657,16 @@ where
                     get_udt_whitelist(),
                     env!("CARGO_PKG_VERSION").to_string(),
                 );
+                let encoded_len = node_announcement_encoded_len(&announcement);
+                if encoded_len > MAX_NODE_ANNOUNCEMENT_BYTES {
+                    error!(
+                        encoded_len,
+                        max_encoded_len = MAX_NODE_ANNOUNCEMENT_BYTES,
+                        "Cannot publish node announcement: configured addresses or UDT list is too large"
+                    );
+                    self.public.last_node_announcement_message = None;
+                    return None;
+                }
                 debug!(
                     "Created new node announcement message: {:?}, previous {:?}",
                     &announcement, self.public.last_node_announcement_message

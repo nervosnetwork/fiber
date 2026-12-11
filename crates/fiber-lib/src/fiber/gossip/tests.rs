@@ -135,13 +135,28 @@ async fn test_oversized_node_announcement_is_rejected_before_pending_queue() {
             .await,
         ActiveSyncSaveMessagesResult::Validated(validated) if validated == cursor
     ));
-    let mut unsigned = announcement;
-    unsigned.signature = None;
+    let mut invalid_signature = announcement;
+    invalid_signature.signature =
+        signed_node_announcement(70_000, invalid_signature.timestamp).signature;
+    assert!(invalid_signature.signature.is_some());
+    assert!(!invalid_signature.verify());
     assert!(matches!(
         state
-            .save_active_sync_messages(&peer, vec![BroadcastMessage::NodeAnnouncement(unsigned)])
+            .save_active_sync_messages(
+                &peer,
+                vec![BroadcastMessage::NodeAnnouncement(invalid_signature)]
+            )
             .await,
         ActiveSyncSaveMessagesResult::Rejected(GossipViolation::InvalidBroadcastMessage)
+    ));
+
+    let future = signed_node_announcement(70_000, crate::now_timestamp_as_millis_u64() + 120_000);
+    assert!(future.verify());
+    assert!(matches!(
+        state
+            .save_active_sync_messages(&peer, vec![BroadcastMessage::NodeAnnouncement(future)])
+            .await,
+        ActiveSyncSaveMessagesResult::Rejected(GossipViolation::PolicyRejectedMessage)
     ));
 }
 
@@ -202,6 +217,20 @@ fn test_filter_packing_respects_custom_burst_but_keeps_single_message() {
             .len()
             <= MAX_SERVICE_PROTOCOAL_DATA_SIZE
     }));
+
+    let large_singleton = signed_node_announcement(3_500, now + 3);
+    let singleton_frame =
+        GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult::new(vec![
+            BroadcastMessage::NodeAnnouncement(large_singleton.clone()),
+        ]));
+    assert!(singleton_frame.to_molecule_bytes().len() > 3_000);
+    assert!(node_announcement_encoded_len(&large_singleton) <= MAX_NODE_ANNOUNCEMENT_BYTES);
+    let results = GossipMessageUpdates::new(vec![BroadcastMessageWithTimestamp::NodeAnnouncement(
+        large_singleton,
+    )])
+    .create_broadcast_messages_filter_results(outbound_batch_frame_limit(&policy));
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].messages.len(), 1);
 }
 
 #[test]
@@ -428,6 +457,43 @@ async fn test_dependency_filter_replays_only_messages_with_returned_dependencies
     assert_eq!(replayed, vec![update_with_dependency]);
 }
 
+#[tokio::test]
+async fn test_partial_dependency_result_keeps_unresolved_channel_update() {
+    let channel_context_1 = ChannelTestContext::gen().await;
+    let channel_context_2 = ChannelTestContext::gen().await;
+    let update_1 =
+        BroadcastMessage::ChannelUpdate(channel_context_1.create_channel_update_of_node1(
+            ChannelUpdateChannelFlags::empty(),
+            42,
+            42,
+            42,
+            Some(1_000),
+        ));
+    let update_2 =
+        BroadcastMessage::ChannelUpdate(channel_context_2.create_channel_update_of_node1(
+            ChannelUpdateChannelFlags::empty(),
+            42,
+            42,
+            42,
+            Some(1_000),
+        ));
+    let pending = [update_1.clone(), update_2.clone()];
+    let unresolved = unresolved_dependency_messages(
+        &[BroadcastMessage::ChannelAnnouncement(
+            channel_context_1.channel_announcement,
+        )],
+        &pending,
+    );
+    assert_eq!(unresolved, vec![update_2.clone()]);
+    assert!(unresolved_dependency_messages(
+        &[BroadcastMessage::ChannelAnnouncement(
+            channel_context_2.channel_announcement,
+        )],
+        &unresolved,
+    )
+    .is_empty());
+}
+
 #[test]
 fn test_delayed_outbound_queue_rejects_peer_byte_budget_overflow() {
     let peer = gen_rand_fiber_public_key();
@@ -460,6 +526,89 @@ fn test_delayed_outbound_queue_rejects_peer_byte_budget_overflow() {
         reserve_or_delay_outbound_message(&mut policy, &mut delayed_messages, &peer, message, 0,)
             .is_err(),
         "queued bytes for one peer must be capped, not only queued item count"
+    );
+}
+
+#[test]
+fn test_passive_frames_can_retry_after_queue_capacity_returns() {
+    let peer = gen_rand_fiber_public_key();
+    let now = crate::now_timestamp_as_millis_u64();
+    let updates = GossipMessageUpdates::new(
+        (0..3)
+            .map(|offset| {
+                BroadcastMessageWithTimestamp::NodeAnnouncement(signed_node_announcement(
+                    2_000,
+                    now + offset,
+                ))
+            })
+            .collect(),
+    );
+    let mut policy = outbound_policy(3_000, 3_000);
+    let frames = updates
+        .create_broadcast_messages_filter_results(outbound_batch_frame_limit(&policy))
+        .into_iter()
+        .map(GossipMessage::BroadcastMessagesFilterResult)
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 3);
+    assert!(frames.iter().all(|frame| {
+        let bytes = outbound_gossip_message_cost(frame).expect("passive frame");
+        (2_000..3_000).contains(&bytes)
+    }));
+    let mut delayed = DelayedGossipMessageQueue::new(16);
+
+    let first =
+        reserve_or_delay_outbound_message(&mut policy, &mut delayed, &peer, frames[0].clone(), 0)
+            .expect("first frame sent immediately")
+            .expect("first frame is not delayed");
+    assert_eq!(
+        first.to_molecule_bytes(),
+        frames[0].clone().to_molecule_bytes()
+    );
+    assert!(reserve_or_delay_outbound_message(
+        &mut policy,
+        &mut delayed,
+        &peer,
+        frames[1].clone(),
+        0
+    )
+    .expect("second frame queued")
+    .is_none());
+    assert!(reserve_or_delay_outbound_message(
+        &mut policy,
+        &mut delayed,
+        &peer,
+        frames[2].clone(),
+        0
+    )
+    .is_err());
+
+    let second_ready = delayed.next_ready_at_ms().expect("queued frame");
+    let sent = delayed.drain_ready(second_ready);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].message.clone().to_molecule_bytes(),
+        frames[1].clone().to_molecule_bytes()
+    );
+    let third_decision = reserve_or_delay_outbound_message(
+        &mut policy,
+        &mut delayed,
+        &peer,
+        frames[2].clone(),
+        second_ready,
+    )
+    .expect("third frame can be retried after the second leaves the queue");
+    let third_sent = match third_decision {
+        Some(message) => message,
+        None => {
+            let third_ready = delayed.next_ready_at_ms().expect("retried frame queued");
+            let sent = delayed.drain_ready(third_ready);
+            assert_eq!(sent.len(), 1);
+            sent[0].message.clone()
+        }
+    };
+    assert_eq!(
+        third_sent.to_molecule_bytes(),
+        frames[2].clone().to_molecule_bytes()
     );
 }
 
