@@ -359,6 +359,33 @@ async fn verify_extra_fee_inputs(
     Ok(verified_extra_capacity)
 }
 
+/// Releases any newly picked sweeper fee cells on drop unless ownership is explicitly
+/// transferred via [`Self::into_inner`], ensuring every error, `Ok(None)`, or cancellation
+/// exit from [`build_cpfp_child_tx`] frees its temporary holds immediately.
+struct NewlyPickedHoldGuard(Vec<OutPoint>);
+
+impl NewlyPickedHoldGuard {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn push(&mut self, out_point: OutPoint) {
+        self.0.push(out_point);
+    }
+
+    fn into_inner(mut self) -> Vec<OutPoint> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for NewlyPickedHoldGuard {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            held_cells::release_for_sweeper(std::mem::take(&mut self.0));
+        }
+    }
+}
+
 /// Build and sign a CPFP child transaction spending `target`'s bumpable output (plus any
 /// reused or newly collected local wallet cells if needed to cover `child_fee` + min change).
 #[allow(clippy::too_many_arguments)]
@@ -390,7 +417,7 @@ pub async fn build_cpfp_child_tx<C: CellCollector>(
 
     let bump_out_point = OutPoint::new(target.parent_tx_hash.into(), target.bump_output_index);
     let mut extra_inputs: Vec<ExtraFeeInput> = reusable_extra_inputs.to_vec();
-    let mut newly_picked_inputs: Vec<OutPoint> = Vec::new();
+    let mut newly_picked_inputs = NewlyPickedHoldGuard::new();
     let mut seen_outpoints: HashSet<OutPoint> = HashSet::from([bump_out_point.clone()]);
     let mut total_input_capacity = target.bump_output_capacity;
     for extra in &extra_inputs {
@@ -465,27 +492,17 @@ pub async fn build_cpfp_child_tx<C: CellCollector>(
                 )
                 .div_ceil(1000);
             if u128::from(parent_fee).saturating_add(u128::from(child_fee)) > max_pkg_fee {
-                held_cells::release_for_sweeper(newly_picked_inputs);
                 return Ok(None);
             }
             if !extra_inputs.is_empty() {
                 if let Some(client) = ckb_client {
                     let verified_extra_cap =
-                        match verify_extra_fee_inputs(client, &extra_inputs, local_lock_script)
-                            .await
-                        {
-                            Ok(cap) => cap,
-                            Err(err) => {
-                                held_cells::release_for_sweeper(newly_picked_inputs);
-                                return Err(err);
-                            }
-                        };
+                        verify_extra_fee_inputs(client, &extra_inputs, local_lock_script).await?;
                     let verified_total_cap = target
                         .bump_output_capacity
                         .checked_add(verified_extra_cap)
                         .ok_or_else(|| anyhow!("verified CPFP input capacity overflow"))?;
                     if verified_total_cap.checked_sub(change_capacity) != Some(child_fee) {
-                        held_cells::release_for_sweeper(newly_picked_inputs);
                         return Err(anyhow!(
                             "verified CPFP fee accounting mismatch: inputs {} - change {} != {}",
                             verified_total_cap,
@@ -501,7 +518,7 @@ pub async fn build_cpfp_child_tx<C: CellCollector>(
                 fee: child_fee,
                 size: final_size,
                 extra_fee_inputs: extra_inputs,
-                newly_picked_inputs,
+                newly_picked_inputs: newly_picked_inputs.into_inner(),
             }));
         }
 
@@ -517,18 +534,22 @@ pub async fn build_cpfp_child_tx<C: CellCollector>(
             .await
             .map_err(|err| anyhow!("failed to collect extra fee cells for CPFP: {err}"))?;
 
-        let mut added_any = false;
+        let mut new_cells = Vec::with_capacity(cells.len());
         for cell in cells {
             if !seen_outpoints.insert(cell.out_point.clone()) {
                 continue;
             }
+            newly_picked_inputs.push(cell.out_point.clone());
+            new_cells.push(cell);
+        }
+        let mut added_any = false;
+        for cell in new_cells {
             let cap: u64 = cell.output.capacity().unpack();
             let tx_hash: Hash256 = cell.out_point.tx_hash().into();
             let index: u32 = cell.out_point.index().unpack();
             total_input_capacity = total_input_capacity
                 .checked_add(cap)
                 .ok_or_else(|| anyhow!("CPFP child input capacity overflow"))?;
-            newly_picked_inputs.push(cell.out_point);
             extra_inputs.push(ExtraFeeInput {
                 tx_hash,
                 index,

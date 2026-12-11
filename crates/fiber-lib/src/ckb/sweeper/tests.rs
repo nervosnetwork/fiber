@@ -520,3 +520,233 @@ fn failed_child_broadcast_rollback_keeps_ambiguous_or_accepted_children() {
     ))));
     assert!(!should_rollback_failed_child_broadcast(Err(())));
 }
+
+#[tokio::test]
+async fn build_cpfp_child_tx_releases_newly_picked_cells_on_insufficient_capacity() {
+    use crate::ckb::held_cells::{self, PoolCheck, Taker, TakingCollector};
+
+    let _guard = held_cells::TEST_SERIAL.lock().await;
+    let (signer, lock) = test_signer_and_lock();
+    let min_change = CellOutput::new_builder()
+        .lock(lock.clone())
+        .build()
+        .occupied_capacity(Capacity::shannons(0))
+        .unwrap()
+        .as_u64();
+
+    let reusable_outpoint = OutPoint::new([0xA1; 32].pack(), 0);
+    let extra_outpoint = OutPoint::new([0xA2; 32].pack(), 0);
+    let now_ms = crate::now_timestamp_as_millis_u64();
+
+    // Pre-hold a reusable input belonging to an existing mempool child.
+    held_cells::hold_for_sweeper([reusable_outpoint.clone()], now_ms);
+
+    let reusable_extra = ExtraFeeInput {
+        tx_hash: Hash256::from([0xA1; 32]),
+        index: 0,
+        capacity: min_change,
+    };
+    let extra_cell = LiveCell {
+        output: CellOutput::new_builder()
+            .lock(lock.clone())
+            .capacity(min_change)
+            .build(),
+        output_data: Bytes::default(),
+        out_point: extra_outpoint.clone(),
+        block_number: 1,
+        tx_index: 0,
+    };
+
+    let target = BumpTarget {
+        parent_tx_hash: Hash256::from([0xA0; 32]),
+        parent_size: 600,
+        parent_fee: Some(600),
+        bump_output_index: 0,
+        bump_output_capacity: min_change,
+        tracked_input: None,
+        is_revocation: false,
+        registered_at_ms: 1_000,
+        bump_count: 1,
+        current_child: Some(ChildBumpState {
+            tx_hash: Hash256::from([0xA3; 32]),
+            fee: 1_000,
+            size: 320,
+            extra_fee_inputs: vec![reusable_extra.clone()],
+            sent_at_ms: 2_000,
+        }),
+    };
+
+    let mut collector = TakingCollector::with_pool(
+        MockCellCollector::new(vec![extra_cell]),
+        Taker::Sweeper,
+        PoolCheck::Spent(HashSet::new()),
+    );
+
+    // Require a replacement fee larger than total available capacity (bump + reusable + extra - min_change)
+    // so round 0 picks `extra_outpoint` and round 1 fails with insufficient local wallet capacity.
+    let err = match build_cpfp_child_tx(
+        &target,
+        600,
+        Some(min_change * 3),
+        1_000,
+        20,
+        10_000_000_000_000,
+        &lock,
+        vec![CellDep::default()],
+        &signer,
+        &mut collector,
+        &[reusable_extra],
+        None,
+    )
+    .await
+    {
+        Err(err) => err,
+        Ok(_) => panic!("insufficient fee cells should fail the build"),
+    };
+    assert!(
+        err.to_string()
+            .contains("insufficient local wallet capacity"),
+        "unexpected error: {err:#}"
+    );
+
+    // The newly picked cell must be immediately available to Funding again,
+    // while the pre-existing reusable input remains held by the sweeper.
+    let holder = held_cells::new_holder();
+    let (taken, refused) = held_cells::take(
+        vec![extra_outpoint.clone(), reusable_outpoint.clone()],
+        &HashSet::new(),
+        Taker::Funding(holder),
+        now_ms,
+    );
+    assert_eq!(taken, vec![extra_outpoint]);
+    assert_eq!(refused, vec![reusable_outpoint.clone()]);
+
+    held_cells::hold_funding(holder, vec![]);
+    held_cells::release_for_sweeper([reusable_outpoint]);
+}
+
+#[tokio::test]
+async fn build_cpfp_child_tx_releases_newly_picked_cells_when_subsequent_round_fails() {
+    use crate::ckb::held_cells::{self, PoolCheck, Taker, TakingCollector};
+
+    #[derive(Clone)]
+    struct FailOnSecondCollect {
+        inner: MockCellCollector,
+    }
+
+    #[async_trait::async_trait]
+    impl CellCollector for FailOnSecondCollect {
+        async fn collect_live_cells_async(
+            &mut self,
+            query: &CellQueryOptions,
+            apply_changes: bool,
+        ) -> Result<(Vec<LiveCell>, u64), CellCollectorError> {
+            if self.inner.collect_calls >= 1 {
+                return Err(CellCollectorError::Other(anyhow::anyhow!(
+                    "injected indexer failure"
+                )));
+            }
+            self.inner
+                .collect_live_cells_async(query, apply_changes)
+                .await
+        }
+
+        fn lock_cell(
+            &mut self,
+            out_point: OutPoint,
+            tip_block_num: u64,
+        ) -> Result<(), CellCollectorError> {
+            self.inner.lock_cell(out_point, tip_block_num)
+        }
+
+        fn apply_tx(
+            &mut self,
+            tx: Transaction,
+            tip_block_num: u64,
+        ) -> Result<(), CellCollectorError> {
+            self.inner.apply_tx(tx, tip_block_num)
+        }
+
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+    }
+
+    let _guard = held_cells::TEST_SERIAL.lock().await;
+    let (signer, lock) = test_signer_and_lock();
+    let min_change = CellOutput::new_builder()
+        .lock(lock.clone())
+        .build()
+        .occupied_capacity(Capacity::shannons(0))
+        .unwrap()
+        .as_u64();
+
+    let extra_outpoint = OutPoint::new([0xB2; 32].pack(), 0);
+    let extra_cell = LiveCell {
+        output: CellOutput::new_builder()
+            .lock(lock.clone())
+            .capacity(min_change)
+            .build(),
+        output_data: Bytes::default(),
+        out_point: extra_outpoint.clone(),
+        block_number: 1,
+        tx_index: 0,
+    };
+
+    let target = BumpTarget {
+        parent_tx_hash: Hash256::from([0xB0; 32]),
+        parent_size: 600,
+        parent_fee: Some(600),
+        bump_output_index: 0,
+        bump_output_capacity: min_change,
+        tracked_input: None,
+        is_revocation: false,
+        registered_at_ms: 1_000,
+        bump_count: 0,
+        current_child: None,
+    };
+
+    let mut collector = TakingCollector::with_pool(
+        FailOnSecondCollect {
+            inner: MockCellCollector::new(vec![extra_cell]),
+        },
+        Taker::Sweeper,
+        PoolCheck::Spent(HashSet::new()),
+    );
+
+    let err = match build_cpfp_child_tx(
+        &target,
+        600,
+        Some(min_change * 2),
+        1_000,
+        20,
+        10_000_000_000_000,
+        &lock,
+        vec![CellDep::default()],
+        &signer,
+        &mut collector,
+        &[],
+        None,
+    )
+    .await
+    {
+        Err(err) => err,
+        Ok(_) => panic!("second collection round failure should fail the build"),
+    };
+    assert!(
+        err.to_string().contains("injected indexer failure"),
+        "unexpected error: {err:#}"
+    );
+
+    let holder = held_cells::new_holder();
+    let now_ms = crate::now_timestamp_as_millis_u64();
+    let (taken, refused) = held_cells::take(
+        vec![extra_outpoint.clone()],
+        &HashSet::new(),
+        Taker::Funding(holder),
+        now_ms,
+    );
+    assert_eq!(taken, vec![extra_outpoint]);
+    assert!(refused.is_empty());
+    held_cells::hold_funding(holder, vec![]);
+}
