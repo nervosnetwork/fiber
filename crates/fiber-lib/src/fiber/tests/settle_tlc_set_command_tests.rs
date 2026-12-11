@@ -2696,9 +2696,9 @@ fn test_onchain_tlc_claimability_respects_configured_watchtower_interval() {
     use crate::fiber::settle_tlc_set_command::{
         expire_received_invoice_if_unfulfillable_with_options,
         is_unresolved_onchain_tlc_claimable_with_interval, onchain_tlc_claim_safety_margin_ms,
+        SettleTlcOptions,
     };
     use fiber_types::CloseFlags;
-    use std::collections::HashSet;
 
     let interval_secs = 600u64; // 10-minute watchtower polling interval
     let seven_minutes_ms = 7 * 60 * 1000u64;
@@ -2744,11 +2744,14 @@ fn test_onchain_tlc_claimability_respects_configured_watchtower_interval() {
     store
         .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
         .unwrap();
+    let options = SettleTlcOptions {
+        watchtower_check_interval_secs: interval_secs,
+        ..Default::default()
+    };
     assert!(expire_received_invoice_if_unfulfillable_with_options(
         &store,
         payment_hash,
-        &HashSet::new(),
-        interval_secs,
+        &options,
     ));
     assert_eq!(
         store.get_invoice_status(&payment_hash),
@@ -2774,10 +2777,7 @@ fn test_onchain_tlc_claimability_respects_configured_watchtower_interval() {
         Some(CkbInvoiceStatus::Received)
     );
     assert!(!expire_received_invoice_if_unfulfillable_with_options(
-        &store,
-        safe_hash,
-        &HashSet::new(),
-        interval_secs,
+        &store, safe_hash, &options,
     ));
     assert_eq!(
         store.get_invoice_status(&safe_hash),

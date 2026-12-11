@@ -2730,9 +2730,7 @@ impl NetworkGraphStateStore for Store {
                             && !crate::fiber::payment::attempt_has_channel_work(&attempt, self)
                             && self.get_payment_session(attempt.session_key()).is_some_and(
                                 |session| {
-                                    session.allow_mpp()
-                                        && !session.status.is_final()
-                                        && session.allow_more_attempts()
+                                    crate::fiber::payment::can_recover_failed_mpp_attempt(&session)
                                 },
                             ) =>
                     {

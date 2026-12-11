@@ -121,7 +121,7 @@ use crate::fiber::{
     settle_tlc_set_command::{
         expire_received_invoice_if_unfulfillable_with_options,
         reconcile_received_invoices_expiry_with_options, SettleOnChainFulfilledInvoiceCommand,
-        TlcSettlement, DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS,
+        SettleTlcOptions, TlcSettlement, DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS,
     },
     SettleTlcSetCommand,
 };
@@ -5257,13 +5257,8 @@ where
         // `settle_invoice` can never disclose a preimage for an underfunded set. Leave any
         // remaining live shards to normal hold-timeout / restart cleanup rather than
         // synchronously failing them mid-turn.
-        let in_flight_fails = state.in_flight_fail_tlcs();
-        expire_received_invoice_if_unfulfillable_with_options(
-            &self.store,
-            payment_hash,
-            &in_flight_fails,
-            state.watchtower_check_interval_secs,
-        )
+        let options = state.settle_tlc_options();
+        expire_received_invoice_if_unfulfillable_with_options(&self.store, payment_hash, &options)
     }
 
     fn reconcile_received_invoices_without_holds(
@@ -5271,12 +5266,8 @@ where
         myself: &FiberActorRef,
         state: &FiberActorState<S, C>,
     ) {
-        let in_flight_fails = state.in_flight_fail_tlcs();
-        for payment_hash in reconcile_received_invoices_expiry_with_options(
-            &self.store,
-            &in_flight_fails,
-            state.watchtower_check_interval_secs,
-        ) {
+        let options = state.settle_tlc_options();
+        for payment_hash in reconcile_received_invoices_expiry_with_options(&self.store, &options) {
             if !self.store.get_payment_hold_tlcs(payment_hash).is_empty() {
                 let _ = myself.send_message(FiberActorMessage::new_command(
                     FiberActorCommand::SettleHoldTlcSet(payment_hash),
@@ -5586,14 +5577,12 @@ where
         payment_hash: Hash256,
     ) {
         self.cleanup_resolved_hold_tlcs(payment_hash, false);
-        let in_flight_fails = state.in_flight_fail_tlcs();
-        let settlements = SettleTlcSetCommand::new_hold_tlc_set_excluding(
+        let settlements = SettleTlcSetCommand::new_hold_tlc_set_with_options(
             payment_hash,
             &self.store,
             false,
-            &in_flight_fails,
+            state.settle_tlc_options(),
         )
-        .with_watchtower_check_interval_secs(state.watchtower_check_interval_secs)
         .run();
         self.apply_tlc_settlements(myself, state, settlements, Some(payment_hash));
     }
@@ -5609,16 +5598,12 @@ where
         // by can_auto_fulfill_received_tlc: recomputing a settlement would replace
         // the already selected outcome. Complete only the ownership handoff.
         self.cleanup_resolved_hold_tlcs(payment_hash, true);
-        let in_flight_fails = state.in_flight_fail_tlcs();
-        let in_flight_fulfills = state.in_flight_fulfill_tlcs();
-        let settlements = SettleTlcSetCommand::new_hold_tlc_set_excluding(
+        let settlements = SettleTlcSetCommand::new_hold_tlc_set_with_options(
             payment_hash,
             &self.store,
             true,
-            &in_flight_fails,
+            state.settle_tlc_options(),
         )
-        .with_in_flight_fulfills(&in_flight_fulfills)
-        .with_watchtower_check_interval_secs(state.watchtower_check_interval_secs)
         .run();
         self.apply_tlc_settlements(myself, state, settlements, Some(payment_hash));
     }
@@ -5634,7 +5619,6 @@ where
             self.settle_hold_tlc_set(myself, state, payment_hash);
             return;
         }
-        let in_flight_fails = state.in_flight_fail_tlcs();
         let channel_tlc_ids: Vec<_> = channel_tlc_ids
             .into_iter()
             .filter(|key| !state.pending_remove_tlcs.contains_key(key))
@@ -5642,10 +5626,12 @@ where
         if channel_tlc_ids.is_empty() {
             return;
         }
-        let settle_command =
-            SettleTlcSetCommand::new_immediate_tlc_set(payment_hash, channel_tlc_ids, &self.store)
-                .with_excluded_tlcs(&in_flight_fails)
-                .with_watchtower_check_interval_secs(state.watchtower_check_interval_secs);
+        let settle_command = SettleTlcSetCommand::new_immediate_tlc_set_with_options(
+            payment_hash,
+            channel_tlc_ids,
+            &self.store,
+            state.settle_tlc_options(),
+        );
 
         self.apply_tlc_settlements(myself, state, settle_command.run(), Some(payment_hash));
     }
@@ -6024,12 +6010,11 @@ where
         // Allow only settling Received invoice
         match self.store.get_invoice_status(&payment_hash) {
             Some(CkbInvoiceStatus::Received) => {
-                let in_flight_fails = state.in_flight_fail_tlcs();
+                let options = state.settle_tlc_options();
                 if expire_received_invoice_if_unfulfillable_with_options(
                     &self.store,
                     payment_hash,
-                    &in_flight_fails,
-                    state.watchtower_check_interval_secs,
+                    &options,
                 ) {
                     return Err(SettleInvoiceError::InvoiceAlreadyExpired);
                 }
@@ -8394,6 +8379,14 @@ where
         + 'static,
     C: CkbChainClient + Clone + Send + Sync + 'static,
 {
+    fn settle_tlc_options(&self) -> SettleTlcOptions {
+        SettleTlcOptions {
+            in_flight_fails: self.in_flight_fail_tlcs(),
+            in_flight_fulfills: self.in_flight_fulfill_tlcs(),
+            watchtower_check_interval_secs: self.watchtower_check_interval_secs,
+        }
+    }
+
     fn in_flight_fail_tlcs(&self) -> HashSet<(Hash256, u64)> {
         self.pending_remove_tlcs
             .iter()
