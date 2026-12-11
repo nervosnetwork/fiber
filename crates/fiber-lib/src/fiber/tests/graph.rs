@@ -98,6 +98,82 @@ fn test_owned_channel_graph_does_not_load_or_accept_public_gossip() {
     assert_eq!(tenant_graph.num_of_nodes(), 0);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_migration_prunes_oversized_announcement_before_graph_load() {
+    use crate::store::open_store_with_migration;
+    use fiber_store::backend::StorageBackend;
+    use fiber_store::migration::MIGRATION_VERSION_KEY;
+    use fiber_types::schema::{BROADCAST_MESSAGE_PREFIX, BROADCAST_MESSAGE_TIMESTAMP_PREFIX};
+    use fiber_types::{BroadcastMessage, BroadcastMessageID};
+
+    let dir = tempfile::tempdir().expect("temporary database");
+    let raw = fiber_store::Store::open_db(dir.path()).expect("open old database");
+    raw.put(MIGRATION_VERSION_KEY, b"20261121000001");
+    let address: fiber_types::Multiaddr = "/dns4/example.com/tcp/8346"
+        .parse()
+        .expect("public node address");
+    let now = now_timestamp_as_millis_u64();
+    let (oversized_key, _) = gen_rand_secp256k1_keypair_tuple();
+    let (valid_key, _) = gen_rand_secp256k1_keypair_tuple();
+    let oversized = NodeAnnouncement::new_signed(
+        "oversized".into(),
+        FeatureVector::from(vec![0; 5_000]),
+        vec![address.clone()],
+        &oversized_key.into(),
+        get_chain_hash(),
+        now,
+        0,
+        Default::default(),
+        env!("CARGO_PKG_VERSION").to_owned(),
+    );
+    let valid = NodeAnnouncement::new_signed(
+        "valid".into(),
+        FeatureVector::default(),
+        vec![address],
+        &valid_key.into(),
+        get_chain_hash(),
+        now + 1,
+        0,
+        Default::default(),
+        env!("CARGO_PKG_VERSION").to_owned(),
+    );
+    for announcement in [&oversized, &valid] {
+        let cursor = announcement.cursor();
+        let key = [&[BROADCAST_MESSAGE_PREFIX], cursor.to_bytes().as_slice()].concat();
+        let index = [
+            &[BROADCAST_MESSAGE_TIMESTAMP_PREFIX],
+            BroadcastMessageID::NodeAnnouncement(announcement.node_id)
+                .to_bytes()
+                .as_slice(),
+        ]
+        .concat();
+        raw.put(
+            key,
+            bincode::serialize(&BroadcastMessage::NodeAnnouncement(announcement.clone()))
+                .expect("serialize announcement"),
+        );
+        raw.put(index, announcement.timestamp.to_be_bytes());
+    }
+    drop(raw);
+
+    let store =
+        open_store_with_migration(dir.path(), false, 0, Box::new(|_| true), Box::new(|_| {}))
+            .expect("migrate before loading graph");
+    assert!(store
+        .get_latest_node_announcement(&oversized.node_id)
+        .is_none());
+    assert!(store.get_latest_node_announcement(&valid.node_id).is_some());
+
+    let (_, source) = gen_rand_secp256k1_keypair_tuple();
+    let graph = NetworkGraph::new(store, source.into(), true);
+    assert!(graph.get_node(&oversized.node_id).is_none());
+    assert!(graph.get_node(&valid.node_id).is_some());
+    let selected = graph.sample_n_peers_to_connect(10);
+    assert!(!selected.contains_key(&oversized.node_id));
+    assert!(selected.contains_key(&valid.node_id));
+}
+
 struct MockNetworkGraph {
     pub keys: Vec<PublicKey>,
     pub secret_keys: Vec<SecretKey>,
