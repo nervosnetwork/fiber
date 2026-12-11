@@ -36,7 +36,10 @@ impl Migration for MigrationObj {
         let mut removed = 0;
         for (key, value) in store.iter_prefix(&[BROADCAST_MESSAGE_PREFIX]) {
             if key.len() != BROADCAST_KEY_SIZE {
-                return Err(format!("Invalid broadcast message key length: {}", key.len()));
+                return Err(format!(
+                    "Invalid broadcast message key length: {}",
+                    key.len()
+                ));
             }
             // The cursor holds an eight-byte timestamp followed by a message ID. Only
             // node announcements need decoding; channel gossip is untouched.

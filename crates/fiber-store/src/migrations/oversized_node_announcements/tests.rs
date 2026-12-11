@@ -70,7 +70,10 @@ fn put_announcement(store: &crate::Store, announcement: &NodeAnnouncement) {
         message_key(announcement),
         bincode::serialize(&BroadcastMessage::NodeAnnouncement(announcement.clone())).unwrap(),
     );
-    store.put(index_key(announcement), announcement.timestamp.to_be_bytes());
+    store.put(
+        index_key(announcement),
+        announcement.timestamp.to_be_bytes(),
+    );
 }
 
 fn migrate(store: &crate::Store) {
@@ -112,7 +115,9 @@ fn test_migration_prunes_oversized_announcements_and_matching_indexes() {
     // Repeating an interrupted migration must not change the remaining gossip records.
     MigrationObj::new().migrate(&store).unwrap();
     assert_eq!(
-        store.prefix_iterator(vec![BROADCAST_MESSAGE_PREFIX]).count(),
+        store
+            .prefix_iterator(vec![BROADCAST_MESSAGE_PREFIX])
+            .count(),
         1
     );
 }

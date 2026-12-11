@@ -58,6 +58,128 @@ fn signed_node_announcement_for_key(
     )
 }
 
+struct MockPassiveSender;
+
+struct MockPassiveSenderState {
+    accepted: Arc<StdMutex<Vec<GossipMessage>>>,
+    retried_third_frame: bool,
+}
+
+#[async_trait::async_trait]
+impl Actor for MockPassiveSender {
+    type Msg = GossipActorMessage;
+    type State = MockPassiveSenderState;
+    type Arguments = Arc<StdMutex<Vec<GossipMessage>>>;
+
+    async fn pre_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        accepted: Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(MockPassiveSenderState {
+            accepted,
+            retried_third_frame: false,
+        })
+    }
+
+    async fn handle(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        if let GossipActorMessage::SendPassiveGossipMessage(frame, reply) = message {
+            let mut accepted = state.accepted.lock().expect("accepted frames lock");
+            let outcome = if accepted.len() == 2 && !state.retried_third_frame {
+                state.retried_third_frame = true;
+                PassiveSendOutcome::Retry
+            } else {
+                accepted.push(frame.message);
+                PassiveSendOutcome::Accepted
+            };
+            let _ = reply.send(outcome);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_peer_filter_retries_third_frame_without_losing_store_history() {
+    let (store, _dir) = crate::test_utils::generate_store();
+    let chain_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let chain_actor = Actor::spawn(None, MockChainActor::new(), (None, chain_state.clone()))
+        .await
+        .expect("start mock chain actor")
+        .0;
+    let root_actor = get_test_root_actor().await;
+    let (service, _) = GossipService::start(
+        GossipConfig::default(),
+        store.clone(),
+        chain_actor,
+        MockCkbChainClient::new(chain_state),
+        None,
+        PeerChannelIndex::default(),
+        root_actor.get_cell(),
+    )
+    .await;
+    let now = crate::now_timestamp_as_millis_u64();
+    let announcements = (0..3)
+        .map(|offset| signed_node_announcement(2_000, now + offset))
+        .collect::<Vec<_>>();
+    for announcement in &announcements {
+        store.save_node_announcement(announcement.clone());
+    }
+    let accepted = Arc::new(StdMutex::new(Vec::new()));
+    let (sender, _) = Actor::spawn(None, MockPassiveSender, accepted.clone())
+        .await
+        .expect("start passive sender");
+    let (filter, _) = Actor::spawn(
+        None,
+        PeerFilterActor {
+            store: service.extended_store.clone(),
+            peer: gen_rand_fiber_public_key(),
+            gossip_actor: sender,
+            frame_limit: 3_000,
+        },
+        Cursor::default(),
+    )
+    .await
+    .expect("start peer filter");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if accepted.lock().expect("accepted frames lock").len() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all three frames must be delivered after the retry");
+    let delivered = accepted.lock().expect("accepted frames lock");
+    let node_ids = delivered
+        .iter()
+        .map(|frame| match frame {
+            GossipMessage::BroadcastMessagesFilterResult(result) => {
+                assert_eq!(result.messages.len(), 1);
+                match &result.messages[0] {
+                    BroadcastMessage::NodeAnnouncement(node) => node.node_id,
+                    other => std::panic!("unexpected broadcast message: {other:?}"),
+                }
+            }
+            other => std::panic!("unexpected gossip message: {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        node_ids,
+        announcements
+            .iter()
+            .map(|node| node.node_id)
+            .collect::<Vec<_>>()
+    );
+    filter.stop(None);
+}
+
 #[test]
 fn test_oversized_node_announcement_is_rejected() {
     let (store, _dir) = crate::test_utils::generate_store();
@@ -492,6 +614,208 @@ async fn test_partial_dependency_result_keeps_unresolved_channel_update() {
         &unresolved,
     )
     .is_empty());
+}
+
+#[tokio::test]
+async fn test_exhausted_dependency_query_allows_channel_update_to_be_readmitted() {
+    let (store, _dir) = crate::test_utils::generate_store();
+    let chain_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let chain_actor = Actor::spawn(None, MockChainActor::new(), (None, chain_state.clone()))
+        .await
+        .expect("start mock chain actor")
+        .0;
+    let chain_client = MockCkbChainClient::new(chain_state);
+    let root_actor = get_test_root_actor().await;
+    let (_, gossip_handle) = GossipService::start(
+        GossipConfig::default(),
+        store.clone(),
+        chain_actor.clone(),
+        chain_client.clone(),
+        None,
+        PeerChannelIndex::default(),
+        root_actor.get_cell(),
+    )
+    .await;
+    let mut state = ExtendedGossipMessageStoreState::new(
+        false,
+        ChannelUpdateRateLimitConfig::default(),
+        store,
+        gossip_handle.actor().clone(),
+        Arc::new(AtomicU64::new(0)),
+        chain_actor,
+        chain_client,
+    );
+    let peer = gen_rand_fiber_public_key();
+    let context = ChannelTestContext::gen().await;
+    let update = BroadcastMessage::ChannelUpdate(context.create_channel_update_of_node1(
+        ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(1_000),
+    ));
+    assert!(matches!(
+        state.insert_message_to_be_saved_list(&peer, &update).await,
+        Ok(InsertMessageStatus::Inserted)
+    ));
+    assert_eq!(state.pending_channel_update_count_for_peer(&peer), 1);
+    state.dependency_query_retries.insert(
+        peer,
+        DependencyQueryRetry {
+            attempts: MAX_DEPENDENCY_QUERY_TASKS_PER_PEER,
+            next_at_ms: u64::MAX,
+        },
+    );
+
+    assert_eq!(state.expire_unresolved_dependency_messages(&peer), 1);
+    assert_eq!(state.pending_channel_update_count_for_peer(&peer), 0);
+    assert!(!state.dependency_query_retries.contains_key(&peer));
+    assert!(matches!(
+        state.insert_message_to_be_saved_list(&peer, &update).await,
+        Ok(InsertMessageStatus::Inserted)
+    ));
+}
+
+struct MockPartialDependencyPeer;
+
+struct MockPartialDependencyPeerState {
+    announcements: [ChannelAnnouncement; 2],
+    query_count: Arc<AtomicU64>,
+}
+
+#[async_trait::async_trait]
+impl Actor for MockPartialDependencyPeer {
+    type Msg = GossipActorMessage;
+    type State = MockPartialDependencyPeerState;
+    type Arguments = ([ChannelAnnouncement; 2], Arc<AtomicU64>);
+
+    async fn pre_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        (announcements, query_count): Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(MockPartialDependencyPeerState {
+            announcements,
+            query_count,
+        })
+    }
+
+    async fn handle(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        if let GossipActorMessage::QueryBroadcastMessages(_, queries, reply) = message {
+            let index = state.query_count.fetch_add(1, Ordering::SeqCst) as usize;
+            let announcement = state.announcements[index.min(1)].clone();
+            let missing_queries = queries
+                .iter()
+                .enumerate()
+                .filter_map(|(index, query)| {
+                    (query.channel_outpoint != announcement.channel_outpoint)
+                        .then_some(index as u16)
+                })
+                .collect();
+            let _ = reply.send(Ok(QueryBroadcastMessagesResult {
+                id: 0,
+                messages: vec![BroadcastMessage::ChannelAnnouncement(announcement)],
+                missing_queries,
+            }));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_partial_dependency_reply_resolves_both_channel_updates() {
+    let (store, _dir) = crate::test_utils::generate_store();
+    let contexts = [
+        ChannelTestContext::gen().await,
+        ChannelTestContext::gen().await,
+    ];
+    let chain_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    {
+        let mut chain = chain_state.write().expect("chain state lock");
+        for context in &contexts {
+            chain.txs.insert(
+                context.funding_tx.hash().into(),
+                crate::ckb::GetTxResponse {
+                    transaction: Some(context.funding_tx.clone()),
+                    tx_status: ckb_types::core::tx_pool::TxStatus::Committed(
+                        1,
+                        crate::fiber::types::Hash256::from([7u8; 32]).into(),
+                        0,
+                    ),
+                },
+            );
+        }
+    }
+    let chain_actor = Actor::spawn(None, MockChainActor::new(), (None, chain_state.clone()))
+        .await
+        .expect("start mock chain actor")
+        .0;
+    let query_count = Arc::new(AtomicU64::new(0));
+    let (peer_actor, _) = Actor::spawn(
+        None,
+        MockPartialDependencyPeer,
+        (
+            [
+                contexts[0].channel_announcement.clone(),
+                contexts[1].channel_announcement.clone(),
+            ],
+            query_count.clone(),
+        ),
+    )
+    .await
+    .expect("start mock dependency peer");
+    let extended_store = ExtendedGossipMessageStore::new(
+        Duration::from_millis(20),
+        false,
+        ChannelUpdateRateLimitConfig::default(),
+        store.clone(),
+        peer_actor.clone(),
+        Arc::new(AtomicU64::new(0)),
+        chain_actor,
+        MockCkbChainClient::new(chain_state),
+        peer_actor.get_cell(),
+    )
+    .await;
+    let peer = gen_rand_fiber_public_key();
+    let updates = contexts
+        .iter()
+        .map(|context| {
+            BroadcastMessage::ChannelUpdate(context.create_channel_update_of_node1(
+                ChannelUpdateChannelFlags::empty(),
+                42,
+                42,
+                42,
+                Some(1_000),
+            ))
+        })
+        .collect();
+    extended_store
+        .actor
+        .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+            peer, updates,
+        ))
+        .expect("store actor alive");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if contexts.iter().all(|context| {
+                store
+                    .get_latest_channel_update(context.channel_outpoint(), true)
+                    .is_some()
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both channel updates must be saved after partial replies");
+    assert!(query_count.load(Ordering::SeqCst) >= 2);
 }
 
 #[test]
