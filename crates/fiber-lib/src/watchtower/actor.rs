@@ -152,6 +152,9 @@ pub struct WatchtowerState {
     signer: LocalSigner,
     /// is periodic check running
     periodic_check_running: Arc<AtomicBool>,
+    /// Obsolete settlement targets cancelled for revocation RBF, retained until revocation
+    /// succeeds or CKB confirms the settlement is no longer in the mempool.
+    cancelled_settlements: Arc<CancelledSettlementCache>,
 }
 
 #[async_trait::async_trait]
@@ -174,6 +177,7 @@ where
             config,
             signer,
             periodic_check_running: Arc::new(AtomicBool::new(false)),
+            cancelled_settlements: Arc::new(CancelledSettlementCache::default()),
         })
     }
 
@@ -278,6 +282,7 @@ where
                 let max_fee_rate = state.config.sweeper_max_fee_rate;
                 let sweeper = self.sweeper.clone();
                 let sweeper_store = self.sweeper_store.clone();
+                let cancelled_settlements = state.cancelled_settlements.clone();
                 let periodic_check_running = state.periodic_check_running.clone();
                 let signer = state.signer.clone();
                 tokio::task::spawn_blocking(move || {
@@ -295,6 +300,7 @@ where
                         max_fee_rate,
                         sweeper,
                         sweeper_store,
+                        &cancelled_settlements,
                     );
                     let elapsed = now_timestamp_as_millis_u64().saturating_sub(start);
                     info!("PeriodicCheck finished elapsed: {}ms", elapsed);
@@ -406,6 +412,49 @@ struct RevocationRbfContext {
     conflicts: Vec<InFlightConflict>,
 }
 
+#[derive(Default)]
+pub(crate) struct CancelledSettlementCache {
+    targets: std::sync::Mutex<HashMap<OutPoint, Vec<crate::ckb::BumpTarget>>>,
+}
+
+impl CancelledSettlementCache {
+    /// Merge newly discovered settlement targets from `sweeper_store` into the cache
+    /// (updating existing entries by `parent_tx_hash`) and return the combined list.
+    fn merge_and_record(
+        &self,
+        commitment_outpoint: &OutPoint,
+        from_store: Vec<crate::ckb::BumpTarget>,
+    ) -> Vec<crate::ckb::BumpTarget> {
+        let mut guard = self.targets.lock().unwrap_or_else(|e| e.into_inner());
+        if from_store.is_empty() {
+            return guard.get(commitment_outpoint).cloned().unwrap_or_default();
+        }
+        let entry = guard.entry(commitment_outpoint.clone()).or_default();
+        for target in from_store {
+            if let Some(existing) = entry
+                .iter_mut()
+                .find(|t| t.parent_tx_hash == target.parent_tx_hash)
+            {
+                *existing = target;
+            } else {
+                entry.push(target);
+            }
+        }
+        entry.clone()
+    }
+
+    fn clear(&self, commitment_outpoint: &OutPoint) {
+        let mut guard = self.targets.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(commitment_outpoint);
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RevocationRbfLookupResult {
+    context: RevocationRbfContext,
+    had_rpc_error: bool,
+}
+
 fn obsolete_settlement_targets(
     store: &(dyn SweeperStore + Send + Sync),
     commitment_outpoint: &OutPoint,
@@ -422,8 +471,9 @@ fn collect_revocation_rbf_context_with_lookup(
     min_pool_fee_rate: u64,
     max_fee_rate: u64,
     mut get_tx: impl FnMut(&Hash256) -> Result<Option<TxPoolEntryInfo>, ()>,
-) -> RevocationRbfContext {
+) -> RevocationRbfLookupResult {
     let mut conflicts = Vec::new();
+    let mut had_rpc_error = false;
     for target in targets {
         let (parent_fee, parent_min_replace_fee, check_children) =
             match get_tx(&target.parent_tx_hash) {
@@ -434,6 +484,7 @@ fn collect_revocation_rbf_context_with_lookup(
                 ),
                 Ok(_) => continue,
                 Err(()) => {
+                    had_rpc_error = true;
                     // Conservative fallback on transient RPC lookup failure: assume the tracked
                     // settlement and its child may still be in the mempool so we do not underpay.
                     (target.parent_fee.unwrap_or(0), None, false)
@@ -468,6 +519,7 @@ fn collect_revocation_rbf_context_with_lookup(
                 }
                 Ok(_) => {}
                 Err(()) => {
+                    had_rpc_error = true;
                     if uncertain_child.is_none_or(|(fee, _)| child.fee > fee) {
                         uncertain_child = Some((child.fee, child.size.max(1)));
                     }
@@ -488,10 +540,13 @@ fn collect_revocation_rbf_context_with_lookup(
         });
     }
 
-    RevocationRbfContext {
-        min_pool_fee_rate,
-        max_fee_rate,
-        conflicts,
+    RevocationRbfLookupResult {
+        context: RevocationRbfContext {
+            min_pool_fee_rate,
+            max_fee_rate,
+            conflicts,
+        },
+        had_rpc_error,
     }
 }
 
@@ -500,7 +555,7 @@ fn collect_revocation_rbf_context(
     ckb_client: &CkbRpcClient,
     min_pool_fee_rate: u64,
     max_fee_rate: u64,
-) -> RevocationRbfContext {
+) -> RevocationRbfLookupResult {
     collect_revocation_rbf_context_with_lookup(
         targets,
         min_pool_fee_rate,
@@ -757,6 +812,7 @@ fn run_periodic_check<S>(
     max_fee_rate: u64,
     sweeper: Option<ActorRef<SweeperMessage>>,
     sweeper_store: Option<Arc<dyn SweeperStore + Send + Sync>>,
+    cancelled_settlements: &CancelledSettlementCache,
 ) where
     S: WatchtowerStore + Send + Sync + 'static,
 {
@@ -796,6 +852,7 @@ fn run_periodic_check<S>(
                 fee_params,
                 sweeper.as_ref(),
                 sweeper_store.as_deref(),
+                cancelled_settlements,
             );
         }));
         if let Err(payload) = result {
@@ -826,6 +883,7 @@ fn check_watch_channel<S: WatchtowerStore>(
     fee_params: WatchtowerFeeParams,
     sweeper: Option<&ActorRef<SweeperMessage>>,
     sweeper_store: Option<&(dyn SweeperStore + Send + Sync)>,
+    cancelled_settlements: &CancelledSettlementCache,
 ) {
     let tx_hash = match crate::ckb::client::find_first_input_tx_hash(
         ckb_client,
@@ -963,7 +1021,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                             .unwrap_or_else(|| {
                                                                 output.capacity().unpack()
                                                             });
-                                                    let obsolete_settlements = sweeper_store
+                                                    let store_settlements = sweeper_store
                                                         .map(|store| {
                                                             obsolete_settlement_targets(
                                                                 store,
@@ -971,6 +1029,14 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                             )
                                                         })
                                                         .unwrap_or_default();
+                                                    // Merge with previously cancelled settlement targets so a failed
+                                                    // Tick-1 revocation attempt still computes RBF fees on Tick 2 even
+                                                    // after CancelTrackedInput has deleted the settlement from sweeper_store.
+                                                    let obsolete_settlements =
+                                                        cancelled_settlements.merge_and_record(
+                                                            &first_commitment_tx_out_point,
+                                                            store_settlements,
+                                                        );
                                                     if let Some(sweeper) = sweeper {
                                                         let _ = sweeper.send_message(
                                                             SweeperMessage::CancelTrackedInput(
@@ -979,17 +1045,28 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                             ),
                                                         );
                                                     }
-                                                    let rbf_context =
-                                                        if obsolete_settlements.is_empty() {
+                                                    let rbf_context = if obsolete_settlements
+                                                        .is_empty()
+                                                    {
+                                                        None
+                                                    } else {
+                                                        let lookup = collect_revocation_rbf_context(
+                                                            &obsolete_settlements,
+                                                            ckb_client,
+                                                            fee_params.min_pool_fee_rate,
+                                                            fee_params.max_fee_rate,
+                                                        );
+                                                        if lookup.context.conflicts.is_empty()
+                                                            && !lookup.had_rpc_error
+                                                        {
+                                                            cancelled_settlements.clear(
+                                                                &first_commitment_tx_out_point,
+                                                            );
                                                             None
                                                         } else {
-                                                            Some(collect_revocation_rbf_context(
-                                                                &obsolete_settlements,
-                                                                ckb_client,
-                                                                fee_params.min_pool_fee_rate,
-                                                                fee_params.max_fee_rate,
-                                                            ))
-                                                        };
+                                                            Some(lookup.context)
+                                                        }
+                                                    };
                                                     warn!("Found an old version commitment tx submitted by remote: {:#x}", tx.calc_tx_hash());
                                                     let stored_commitment_number =
                                                         revocation_data.commitment_number;
@@ -1014,6 +1091,9 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                             ) {
                                                                 Ok(tx_hash) => {
                                                                     info!("Revocation tx: {:?} sent, tx_hash: {:?}", tx, tx_hash);
+                                                                    cancelled_settlements.clear(
+                                                                        &first_commitment_tx_out_point,
+                                                                    );
                                                                     hold_sent(&tx, cell_collector);
                                                                     if let Some(sweeper) = sweeper {
                                                                         let _ = sweeper.send_message(SweeperMessage::RegisterParentTx {
@@ -1025,15 +1105,19 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                                     }
                                                                 }
                                                                 Err(err) => {
-                                                                    if handle_local_send_tx_error(
-                                                                        &tx,
-                                                                        &err,
-                                                                        cell_collector,
-                                                                        ckb_client,
-                                                                        sweeper,
-                                                                        first_commitment_tx_out_point,
-                                                                        true,
-                                                                    ) == LocalSendTxErrorAction::ReleaseHold
+                                                                    let action =
+                                                                        handle_local_send_tx_error(
+                                                                            &tx,
+                                                                            &err,
+                                                                            cell_collector,
+                                                                            ckb_client,
+                                                                            sweeper,
+                                                                            first_commitment_tx_out_point
+                                                                                .clone(),
+                                                                            true,
+                                                                        );
+                                                                    if action
+                                                                        == LocalSendTxErrorAction::ReleaseHold
                                                                     {
                                                                         error!(
                                                                             channel_id = %channel_data.channel_id,
@@ -1043,6 +1127,10 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                                             "Failed to send revocation tx: {:?}, error: {:?}",
                                                                             tx,
                                                                             err
+                                                                        );
+                                                                    } else {
+                                                                        cancelled_settlements.clear(
+                                                                            &first_commitment_tx_out_point,
                                                                         );
                                                                     }
                                                                 }
@@ -1637,48 +1725,67 @@ fn build_revocation_tx(
     query.data_len_range = Some(ValueRangeOption::new_exact(0));
     query.min_total_capacity = min_total_capacity;
     let (cells, _total_capacity) = cell_collector.collect_live_cells(&query, true)?;
-    let mut inputs_capacity = 0u64;
-    for cell in cells {
-        let input_capacity: u64 = cell.output.capacity().unpack();
-        inputs_capacity = checked_add_u64(
-            inputs_capacity,
-            input_capacity,
-            "revocation inputs capacity",
-        )?;
-        tx_builder = tx_builder.input(
-            CellInput::new_builder()
-                .previous_output(cell.out_point)
-                .build(),
-        );
-        let tx_size = u64::try_from(tx_builder.clone().build().data().serialized_size_in_block())
-            .map_err(|_| {
-            ArithmeticError::new("transaction size does not fit into u64".to_string())
-        })?;
-        let fee = compute_revocation_fee(fee_rate, tx_size, rbf)?;
-        let required_capacity = checked_add_u64(
-            change_output_occupied_capacity,
-            fee,
-            "revocation required capacity",
-        )?;
-        if inputs_capacity >= required_capacity {
-            let new_change_output = change_output
-                .as_builder()
-                .capacity(checked_sub_u64(
-                    inputs_capacity,
-                    fee,
-                    "revocation change capacity",
-                )?)
-                .build();
-            let tx = tx_builder
-                .set_outputs(vec![revocation_data.output, new_change_output])
-                .build();
+    let collected_outpoints: Vec<OutPoint> = cells.iter().map(|c| c.out_point.clone()).collect();
+    let build_result = || -> Result<(TransactionView, usize), Box<dyn std::error::Error>> {
+        let mut inputs_capacity = 0u64;
+        for (idx, cell) in cells.into_iter().enumerate() {
+            let input_capacity: u64 = cell.output.capacity().unpack();
+            inputs_capacity = checked_add_u64(
+                inputs_capacity,
+                input_capacity,
+                "revocation inputs capacity",
+            )?;
+            tx_builder = tx_builder.input(
+                CellInput::new_builder()
+                    .previous_output(cell.out_point)
+                    .build(),
+            );
+            let tx_size =
+                u64::try_from(tx_builder.clone().build().data().serialized_size_in_block())
+                    .map_err(|_| {
+                        ArithmeticError::new("transaction size does not fit into u64".to_string())
+                    })?;
+            let fee = compute_revocation_fee(fee_rate, tx_size, rbf)?;
+            let required_capacity = checked_add_u64(
+                change_output_occupied_capacity,
+                fee,
+                "revocation required capacity",
+            )?;
+            if inputs_capacity >= required_capacity {
+                let new_change_output = change_output
+                    .as_builder()
+                    .capacity(checked_sub_u64(
+                        inputs_capacity,
+                        fee,
+                        "revocation change capacity",
+                    )?)
+                    .build();
+                let tx = tx_builder
+                    .set_outputs(vec![revocation_data.output, new_change_output])
+                    .build();
 
-            let tx = sign_tx(tx, signer)?;
-            return Ok(tx);
+                let tx = sign_tx(tx, signer)?;
+                return Ok((tx, idx + 1));
+            }
+        }
+
+        Err(Box::new(RpcError::Other(anyhow!("Not enough capacity"))))
+    };
+
+    match build_result() {
+        Ok((tx, used_count)) => {
+            if used_count < collected_outpoints.len() {
+                crate::ckb::held_cells::release_for_watchtower(
+                    collected_outpoints.into_iter().skip(used_count),
+                );
+            }
+            Ok(tx)
+        }
+        Err(err) => {
+            crate::ckb::held_cells::release_for_watchtower(collected_outpoints);
+            Err(err)
         }
     }
-
-    Err(Box::new(RpcError::Other(anyhow!("Not enough capacity"))))
 }
 
 #[allow(clippy::too_many_arguments)]
