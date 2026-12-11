@@ -896,6 +896,19 @@ fn refresh_target_holds(target: &BumpTarget, now_ms: u64) {
     }
 }
 
+fn refresh_target_holds_if_tracked<S: SweeperStore>(
+    store: &S,
+    target: &BumpTarget,
+    now_ms: u64,
+) -> bool {
+    if store.get_bump_target(&target.parent_tx_hash).is_none() {
+        held_cells::release_all_for_sweeper(target.parent_tx_hash);
+        return false;
+    }
+    refresh_target_holds(target, now_ms);
+    true
+}
+
 fn cancel_non_revocation_targets<S: SweeperStore>(store: &S, out_point: &OutPoint) -> usize {
     let matching = store.find_bump_targets_by_tracked_input(out_point);
     let mut cancelled = 0;
@@ -1061,9 +1074,11 @@ async fn run_sweep_tick<S: SweeperStore>(
     for mut target in targets {
         let now_ms = crate::now_timestamp_as_millis_u64();
 
-        // Refresh active sweeper holds on every tick (even when at max_fee_rate or waiting
-        // on confirmations / RPC) so 30-minute hold TTLs never expire for live children.
-        refresh_target_holds(&target, now_ms);
+        // Verify the target was not concurrently removed (e.g. via CancelTrackedInput while
+        // awaiting RPCs for an earlier target) before refreshing its active sweeper holds.
+        if !refresh_target_holds_if_tracked(store, &target, now_ms) {
+            continue;
+        }
 
         let parent_res = match ckb_client
             .get_transaction(target.parent_tx_hash.into())

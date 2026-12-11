@@ -1062,6 +1062,18 @@ async fn sweeper_holds_are_scoped_by_owner_and_cancel_only_releases_settlement()
     assert!(store.get_bump_target(&settlement_owner).is_none());
     assert!(store.get_bump_target(&revocation_owner).is_some());
 
+    // A stale in-tick snapshot of the cancelled settlement must NOT re-hold its cells.
+    assert!(!super::refresh_target_holds_if_tracked(
+        &store,
+        &settlement_target,
+        t1
+    ));
+    assert!(super::refresh_target_holds_if_tracked(
+        &store,
+        &revocation_target,
+        t1
+    ));
+
     // Settlement's cell is now free for Funding; both revocation cells remain held even past t0 + 30m.
     let t2 = t0 + held_cells::SWEEPER_HOLD_MS + 1;
     let holder = held_cells::new_holder();
