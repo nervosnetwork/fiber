@@ -697,7 +697,7 @@ async fn test_retryable_attempt_limit_does_not_fail_mpp_session() {
         .handle_remove_tlc_event(
             &mut state,
             Some(attempt.id),
-            reason,
+            reason.clone(),
             Some(&retryable_err),
             Some(&completion),
         )
@@ -716,15 +716,78 @@ async fn test_retryable_attempt_limit_does_not_fail_mpp_session() {
         PaymentStatus::Created
     );
 
-    // Control: a non-retryable failure with no other active attempts MUST terminate the session.
+    // Replaying the same completion before a replacement shard starts must be idempotent:
+    // it must not fail the persisted MPP session or schedule a duplicate timer in-process.
+    let replay_should_retry = actor
+        .handle_remove_tlc_event(
+            &mut state,
+            Some(attempt.id),
+            reason.clone(),
+            Some(&retryable_err),
+            Some(&completion),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !replay_should_retry,
+        "in-process replay must not schedule a duplicate retry timer"
+    );
+    assert_eq!(
+        a.store.get_attempt(hash, attempt.id).unwrap().tried_times,
+        4,
+        "replay must not increment tried_times"
+    );
+    assert_eq!(
+        a.store.get_payment_session(hash).unwrap().status,
+        PaymentStatus::Created,
+        "replaying a retryable removal completion must not fail the MPP session"
+    );
+
+    // Replaying the same completion after a restart (fresh PaymentActorState) must keep the
+    // session non-final and re-arm the replacement shard retry.
+    let mut restarted_state = PaymentActorState::new(PaymentActorArguments {
+        session_key: hash.into(),
+        init_command: PaymentActorMessage::TlcUpdated,
+    });
+    let restart_replay_should_retry = actor
+        .handle_remove_tlc_event(
+            &mut restarted_state,
+            Some(attempt.id),
+            reason,
+            Some(&retryable_err),
+            Some(&completion),
+        )
+        .await
+        .unwrap();
+    assert!(
+        restart_replay_should_retry,
+        "post-restart replay must re-arm replacement shard retry"
+    );
+    assert_eq!(
+        a.store.get_payment_session(hash).unwrap().status,
+        PaymentStatus::Created,
+        "post-restart replay must not fail the MPP session"
+    );
+
+    // Control: a non-retryable failure MUST terminate the session even if a sibling shard is
+    // still Inflight, preventing shard resurrection via allow_more_attempts().
+    let mut sibling = attempt.clone();
+    sibling.id = 2;
+    sibling.status = AttemptStatus::Inflight;
+    a.store.insert_attempt(sibling.clone());
+    session.append_attempt(sibling);
     actor.set_attempt_fail_with_error(
         &mut session,
         &mut attempt,
-        None,
+        Some(TlcErrorCode::InvoiceCancelled),
         "fatal invoice error",
         false,
     );
     assert_eq!(session.status, PaymentStatus::Failed);
+    assert!(
+        !session.allow_more_attempts(),
+        "terminally failed MPP session must not allow replacement shards"
+    );
 
     // Control 2: for a non-MPP session, when attempt.try_limit < session.try_limit and the attempt
     // exhausts its own try_limit on a retryable error, the session MUST terminate immediately as
@@ -775,4 +838,139 @@ async fn test_retryable_attempt_limit_does_not_fail_mpp_session() {
 
     network.stop(None);
     network_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_restart_recovers_mpp_replacement_shard_on_open_channel() {
+    use crate::fiber::channel::ProcessingChannelError;
+    use crate::fiber::PaymentStatus;
+    use crate::gen_rand_sha256_hash;
+    use crate::invoice::{Currency, InvoiceBuilder};
+    use ckb_types::packed::OutPoint;
+    use fiber_types::{
+        Attempt, AttemptStatus, HashAlgorithm, PaymentSession, SessionRoute, SessionRouteNode,
+        TlcErr, TlcErrorCode,
+    };
+
+    let (mut payer, mut payee, channel_id) =
+        create_nodes_with_established_channel(100000000000, 11800000000, false).await;
+    let channel_outpoint = payer
+        .get_channel_actor_state(channel_id)
+        .get_funding_transaction_outpoint()
+        .expect("established channel has funding outpoint");
+
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash = HashAlgorithm::CkbHash.hash(preimage).into();
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(1000))
+        .payment_hash(payment_hash)
+        .allow_mpp(true)
+        .payment_secret(gen_rand_sha256_hash())
+        .build_with_sign(|hash| {
+            secp256k1::SECP256K1.sign_ecdsa_recoverable(hash, &payee.private_key.0)
+        })
+        .unwrap();
+    payee.insert_invoice(invoice.clone(), Some(preimage));
+
+    let request = super::SendPaymentCommand {
+        target_pubkey: Some(payee.pubkey),
+        invoice: Some(invoice.to_string()),
+        max_parts: Some(4),
+        allow_self_payment: false,
+        ..Default::default()
+    }
+    .build_send_payment_data(Currency::Fibd)
+    .unwrap();
+    let mut session = PaymentSession::new_session(&payer.store, request, 12);
+    payer.store.insert_payment_session(session.clone());
+
+    let attempt = Attempt {
+        id: 1,
+        payment_hash,
+        hash: payment_hash,
+        try_limit: 3,
+        tried_times: 4, // Exceeds attempt.try_limit (3) while session.try_limit is 12.
+        status: AttemptStatus::Inflight,
+        route: SessionRoute {
+            nodes: vec![
+                SessionRouteNode {
+                    pubkey: payer.pubkey,
+                    amount: 1000,
+                    channel_outpoint,
+                },
+                SessionRouteNode {
+                    pubkey: payee.pubkey,
+                    amount: 1000,
+                    channel_outpoint: OutPoint::default(),
+                },
+            ],
+        },
+        route_hops: vec![],
+        session_key: [9u8; 32],
+        preimage: None,
+        created_at: 0,
+        last_updated_at: 0,
+        last_error: None,
+        upstream_tlc_key: None,
+    };
+    payer.store.insert_attempt(attempt.clone());
+    session.append_attempt(attempt.clone());
+
+    // Drive `handle_add_tlc_result_event` with a retryable failure so attempt 1 becomes Failed
+    // while the MPP session stays Created, then drop the mailbox before its 20ms timer fires
+    // (simulating a crash at that exact boundary).
+    let (mailbox, mailbox_task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
+    let actor = PaymentActor::new(
+        payer.store.clone(),
+        payer.network_graph.clone(),
+        FiberActorRef::from_network(&payer.network_actor),
+    );
+    let mut state = PaymentActorState::new(PaymentActorArguments {
+        session_key: payment_hash.into(),
+        init_command: PaymentActorMessage::TlcUpdated,
+    });
+    let retryable_err = TlcErr::new_node_fail(TlcErrorCode::TemporaryNodeFailure, payer.pubkey);
+    actor
+        .handle_add_tlc_result_event(
+            mailbox.clone(),
+            &mut state,
+            Some(attempt.id),
+            Err((
+                ProcessingChannelError::InvalidState("simulated retryable add failure".to_owned()),
+                retryable_err,
+            )),
+        )
+        .await;
+    mailbox.stop(None);
+    mailbox_task.await.unwrap();
+
+    assert_eq!(
+        payer.store.get_attempt(payment_hash, 1).unwrap().status,
+        AttemptStatus::Failed
+    );
+    assert_eq!(
+        payer
+            .store
+            .get_payment_session(payment_hash)
+            .unwrap()
+            .status,
+        PaymentStatus::Created
+    );
+    assert_eq!(payer.store.get_attempts(payment_hash).len(), 1);
+
+    // Restart payer on the open first-hop channel: startup PaymentTlcUpdated must schedule
+    // and send a replacement shard instead of leaving the session stuck in Created.
+    payer.stop().await;
+    payer.start().await;
+    payer.connect_to(&mut payee).await;
+
+    payer.wait_until_success(payment_hash).await;
+    payer.wait_until_no_inflight_payments().await;
+    let attempts = payer.store.get_attempts(payment_hash);
+    assert!(
+        attempts
+            .iter()
+            .any(|a| a.id > 1 && a.status == AttemptStatus::Success),
+        "expected a replacement shard (id > 1) to be scheduled and succeed after restart, got {attempts:?}"
+    );
 }
