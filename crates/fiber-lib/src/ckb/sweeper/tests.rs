@@ -114,20 +114,21 @@ fn compute_next_child_fee_initial_cpfp_and_rbf_and_cap() {
     assert_eq!(fee1, 480);
 
     // Second bump (RBF): prev child (480, 300B) -> cur_pkg_rate = 1200 sh/KB.
-    // +20% -> 1440 sh/KB -> target_total = ceil(1440 * 900 / 1000) = 1296 -> needed = 696.
-    // Suppose CKB get_transaction returned min_replace_fee = 930 (> 696): must honor 930!
+    // +20% -> 1440 sh/KB -> target_total = ceil(1440 * 900 / 1000) = 1296 -> target_child = 696.
+    // Local RBF floor = max(floor(480*300/300)+1, 480 + ceil(1000*300/1000)) = 780.
+    // Unpinned CKB min_replace_fee = 780 is honored.
     let fee2 = compute_next_child_fee(
         600,
         600,
         300,
         Some((480, 300)),
-        Some(930),
+        Some(780),
         1000,
         20,
         100_000,
     )
-    .expect("RBF fee honoring min_replace_fee");
-    assert_eq!(fee2, 930);
+    .expect("RBF fee honoring unpinned min_replace_fee");
+    assert_eq!(fee2, 780);
 
     // Cap reached: cur_pkg_rate already at max_fee_rate -> None.
     let at_cap =
@@ -146,6 +147,107 @@ fn compute_next_child_fee_initial_cpfp_and_rbf_and_cap() {
         10_000,
     );
     assert_eq!(mrf_over_cap, None);
+}
+
+#[test]
+fn compute_next_child_fee_rejects_pinned_min_replace_fee() {
+    use super::{compute_next_child_fee_decision, ChildFeeDecision};
+
+    // Parent: 600B, fee 600. Prev child: 300B, fee 480. max_fee_rate = 100_000 (max pkg fee 90_000).
+    // Step budget is 781 (local_rbf_floor 780 + 1 shannon rounding slack).
+    // An attacker attaches a cell_dep descendant pushing min_replace_fee to 50_000 (< max cap!):
+    // sweeper must reject it as Pinned rather than jumping straight toward max_fee_rate.
+    let decision = compute_next_child_fee_decision(
+        600,
+        600,
+        300,
+        Some((480, 300)),
+        Some(50_000),
+        1000,
+        20,
+        100_000,
+    );
+    assert!(
+        matches!(
+            decision,
+            ChildFeeDecision::Pinned {
+                adjusted_min_replace_fee: 50_000,
+                step_budget: 781,
+            }
+        ),
+        "expected Pinned decision, got {decision:?}"
+    );
+    assert_eq!(
+        compute_next_child_fee(
+            600,
+            600,
+            300,
+            Some((480, 300)),
+            Some(50_000),
+            1000,
+            20,
+            100_000
+        ),
+        None
+    );
+}
+
+#[test]
+fn compute_next_child_fee_enforces_local_rbf_floor_on_proposed_none_and_size_growth() {
+    // Case 1: Status::Proposed returns min_replace_fee = None.
+    // Parent: 600B, fee 600. Prev child: 300B, fee 480. New child: 300B.
+    // target_child_fee = 696, but local RBF floor requires 480 + 300 = 780.
+    let proposed_fee =
+        compute_next_child_fee(600, 600, 300, Some((480, 300)), None, 1000, 20, 100_000)
+            .expect("Status::Proposed RBF must still satisfy local RBF floor");
+    assert_eq!(proposed_fee, 780);
+    assert!(u128::from(proposed_fee) * 300 > 480u128 * 300);
+
+    // Case 2: Size growth S2 (344B) > S1 (300B) with high prev_fee (50_000) so strict feerate
+    // increase dominates incremental relay fee:
+    // strict_feerate_floor = floor(50_000 * 344 / 300) + 1 = 57_334.
+    // RPC mrf for S1 = 50_300; adjusted_mrf = 50_300 + ceil(1000 * 44 / 1000) = 50_344.
+    // New fee MUST be >= 57_334 so new_fee / 344 > 50_000 / 300.
+    let high_rate_grown = compute_next_child_fee(
+        600,
+        600,
+        344,
+        Some((50_000, 300)),
+        Some(50_300),
+        1000,
+        1,
+        200_000,
+    )
+    .expect("size-grown RBF must satisfy strict feerate increase");
+    assert!(high_rate_grown >= 57_334);
+    assert!(u128::from(high_rate_grown) * 300 > 50_000u128 * 344);
+
+    // Case 3: Size growth S2 (344B) > S1 (300B) where incremental relay fee dominates and
+    // min_pool_fee_rate = 1001 creates a 1-shannon ceil(a) + ceil(b) rounding difference:
+    // RPC mrf for S1 = 480 + ceil(1001 * 300 / 1000) = 480 + 301 = 781.
+    // adjusted_mrf = 781 + ceil(1001 * 44 / 1000) = 781 + 45 = 826.
+    // local_rbf_floor = 480 + ceil(1001 * 344 / 1000) = 480 + 345 = 825.
+    // step_budget = 825 + 1 = 826 -> must succeed and return 826 (>= 825).
+    let grown_fee = compute_next_child_fee(
+        600,
+        600,
+        344,
+        Some((480, 300)),
+        Some(781),
+        1001,
+        20,
+        100_000,
+    )
+    .expect("size-grown RBF with 1-shannon ceil rounding must succeed");
+    assert_eq!(grown_fee, 826);
+    assert!(grown_fee >= 480 + (1001u64 * 344).div_ceil(1000));
+
+    // Case 4: local_rbf_floor exceeds max_fee_rate -> returns None (never underpay or exceed cap).
+    // Parent: 600B, fee 600. Prev child: 300B, fee 480 (cur_pkg_rate = 1200).
+    // max_fee_rate = 1400 -> max_total_fee for 900B = 1260 -> max_child_fee = 660 < local_rbf_floor (780).
+    let over_cap_floor =
+        compute_next_child_fee(600, 600, 300, Some((480, 300)), None, 1000, 20, 1400);
+    assert_eq!(over_cap_floor, None);
 }
 
 #[test]
@@ -232,6 +334,8 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
         registered_at_ms: 1_000,
         bump_count: 0,
         current_child: None,
+        pending_child: None,
+        unknown_since_ms: None,
     };
     let mut collector = MockCellCollector::new(vec![]);
     let built = build_cpfp_child_tx(
@@ -305,10 +409,11 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
         extra_fee_inputs: built1.extra_fee_inputs.clone(),
         sent_at_ms: 2_000,
     });
+    let expected_mrf = built1.fee + built1.size;
     let built2 = build_cpfp_child_tx(
         &tight_target,
         600,
-        Some(built1.fee + 500),
+        Some(expected_mrf),
         1000,
         20,
         100_000,
@@ -326,7 +431,7 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
     assert_eq!(built2.tx.inputs().len(), 2);
     assert!(built2.newly_picked_inputs.is_empty());
     assert_eq!(collector2.collect_calls, 1); // did NOT touch collector again!
-    assert!(built2.fee >= built1.fee + 500);
+    assert!(built2.fee >= expected_mrf);
     assert_ne!(built2.tx.hash(), built1.tx.hash());
 }
 
@@ -358,6 +463,8 @@ fn sweeper_store_persists_and_recovers_bump_targets() {
             }],
             sent_at_ms: 124_000,
         }),
+        pending_child: None,
+        unknown_since_ms: None,
     };
 
     store.insert_bump_target(target.clone());
@@ -395,6 +502,8 @@ fn sweeper_store_skips_unreadable_bump_target_records_on_load() {
         registered_at_ms: 10_000,
         bump_count: 0,
         current_child: None,
+        pending_child: None,
+        unknown_since_ms: None,
     };
     store.insert_bump_target(valid_target.clone());
 
@@ -494,6 +603,11 @@ fn verify_extra_fee_input_cell_rejects_inconsistent_or_non_pure_ckb_cells() {
         Some(&[1, 2, 3]),
     )
     .is_err());
+    // Missing cell data must fail closed (never silently accept data = None).
+    assert!(
+        verify_extra_fee_input_cell(&expected, &local_lock, "live", Some(&valid_output), None,)
+            .is_err()
+    );
 }
 
 #[test]
@@ -534,12 +648,13 @@ async fn build_cpfp_child_tx_releases_newly_picked_cells_on_insufficient_capacit
         .unwrap()
         .as_u64();
 
+    let owner = Hash256::from([0xA0; 32]);
     let reusable_outpoint = OutPoint::new([0xA1; 32].pack(), 0);
     let extra_outpoint = OutPoint::new([0xA2; 32].pack(), 0);
     let now_ms = crate::now_timestamp_as_millis_u64();
 
     // Pre-hold a reusable input belonging to an existing mempool child.
-    held_cells::hold_for_sweeper([reusable_outpoint.clone()], now_ms);
+    held_cells::hold_for_sweeper(owner, [reusable_outpoint.clone()], now_ms);
 
     let reusable_extra = ExtraFeeInput {
         tx_hash: Hash256::from([0xA1; 32]),
@@ -558,7 +673,7 @@ async fn build_cpfp_child_tx_releases_newly_picked_cells_on_insufficient_capacit
     };
 
     let target = BumpTarget {
-        parent_tx_hash: Hash256::from([0xA0; 32]),
+        parent_tx_hash: owner,
         parent_size: 600,
         parent_fee: Some(600),
         bump_output_index: 0,
@@ -574,23 +689,26 @@ async fn build_cpfp_child_tx_releases_newly_picked_cells_on_insufficient_capacit
             extra_fee_inputs: vec![reusable_extra.clone()],
             sent_at_ms: 2_000,
         }),
+        pending_child: None,
+        unknown_since_ms: None,
     };
 
     let mut collector = TakingCollector::with_pool(
         MockCellCollector::new(vec![extra_cell]),
-        Taker::Sweeper,
+        Taker::Sweeper(owner),
         PoolCheck::Spent(HashSet::new()),
     );
 
-    // Require a replacement fee larger than total available capacity (bump + reusable + extra - min_change)
-    // so round 0 picks `extra_outpoint` and round 1 fails with insufficient local wallet capacity.
+    // Require a fee larger than total available capacity (bump + reusable + extra - min_change)
+    // via a high bump_percent so round 0 picks `extra_outpoint` and round 1 fails with
+    // insufficient local wallet capacity.
     let err = match build_cpfp_child_tx(
         &target,
         600,
-        Some(min_change * 3),
+        None,
         1_000,
-        20,
-        10_000_000_000_000,
+        2_000_000_000,
+        100_000_000_000_000,
         &lock,
         vec![CellDep::default()],
         &signer,
@@ -622,7 +740,7 @@ async fn build_cpfp_child_tx_releases_newly_picked_cells_on_insufficient_capacit
     assert_eq!(refused, vec![reusable_outpoint.clone()]);
 
     held_cells::hold_funding(holder, vec![]);
-    held_cells::release_for_sweeper([reusable_outpoint]);
+    held_cells::release_for_sweeper(owner, [reusable_outpoint]);
 }
 
 #[tokio::test]
@@ -693,8 +811,9 @@ async fn build_cpfp_child_tx_releases_newly_picked_cells_when_subsequent_round_f
         tx_index: 0,
     };
 
+    let owner = Hash256::from([0xB0; 32]);
     let target = BumpTarget {
-        parent_tx_hash: Hash256::from([0xB0; 32]),
+        parent_tx_hash: owner,
         parent_size: 600,
         parent_fee: Some(600),
         bump_output_index: 0,
@@ -704,23 +823,25 @@ async fn build_cpfp_child_tx_releases_newly_picked_cells_when_subsequent_round_f
         registered_at_ms: 1_000,
         bump_count: 0,
         current_child: None,
+        pending_child: None,
+        unknown_since_ms: None,
     };
 
     let mut collector = TakingCollector::with_pool(
         FailOnSecondCollect {
             inner: MockCellCollector::new(vec![extra_cell]),
         },
-        Taker::Sweeper,
+        Taker::Sweeper(owner),
         PoolCheck::Spent(HashSet::new()),
     );
 
     let err = match build_cpfp_child_tx(
         &target,
         600,
-        Some(min_change * 2),
+        None,
         1_000,
-        20,
-        10_000_000_000_000,
+        2_000_000_000,
+        100_000_000_000_000,
         &lock,
         vec![CellDep::default()],
         &signer,
@@ -749,4 +870,339 @@ async fn build_cpfp_child_tx_releases_newly_picked_cells_when_subsequent_round_f
     assert_eq!(taken, vec![extra_outpoint]);
     assert!(refused.is_empty());
     held_cells::hold_funding(holder, vec![]);
+}
+
+#[test]
+fn reconcile_pending_child_promotes_discards_and_waits_without_corrupting_current_child() {
+    use super::{reconcile_pending_child, PendingChildResolution};
+    use ckb_jsonrpc_types::Status;
+
+    let shared_extra = ExtraFeeInput {
+        tx_hash: Hash256::from([0xC1; 32]),
+        index: 0,
+        capacity: 61_0000_0000,
+    };
+    let old_only_extra = ExtraFeeInput {
+        tx_hash: Hash256::from([0xC2; 32]),
+        index: 0,
+        capacity: 61_0000_0000,
+    };
+    let pending_only_extra = ExtraFeeInput {
+        tx_hash: Hash256::from([0xC3; 32]),
+        index: 0,
+        capacity: 61_0000_0000,
+    };
+
+    let current = ChildBumpState {
+        tx_hash: Hash256::from([0xD1; 32]),
+        fee: 1_000,
+        size: 300,
+        extra_fee_inputs: vec![shared_extra.clone(), old_only_extra.clone()],
+        sent_at_ms: 1_000,
+    };
+    let pending = ChildBumpState {
+        tx_hash: Hash256::from([0xD2; 32]),
+        fee: 2_000,
+        size: 344,
+        extra_fee_inputs: vec![shared_extra.clone(), pending_only_extra.clone()],
+        sent_at_ms: 2_000,
+    };
+    let base_target = BumpTarget {
+        parent_tx_hash: Hash256::from([0xD0; 32]),
+        parent_size: 600,
+        parent_fee: Some(600),
+        bump_output_index: 0,
+        bump_output_capacity: 61_0000_0000,
+        tracked_input: None,
+        is_revocation: false,
+        registered_at_ms: 500,
+        bump_count: 1,
+        current_child: Some(current.clone()),
+        pending_child: Some(pending.clone()),
+        unknown_since_ms: None,
+    };
+
+    // Ambiguous RPC error keeps both slots intact and does not increment bump_count.
+    let mut wait_target = base_target.clone();
+    assert_eq!(
+        reconcile_pending_child(&mut wait_target, Err(())),
+        PendingChildResolution::Wait
+    );
+    assert_eq!(wait_target.current_child, Some(current.clone()));
+    assert_eq!(wait_target.pending_child, Some(pending.clone()));
+    assert_eq!(wait_target.bump_count, 1);
+
+    // Rejected/Unknown/None discards pending_child, preserves current_child, and releases
+    // ONLY inputs exclusive to pending_child (never shared_extra or old_only_extra).
+    for status in [
+        Ok(None),
+        Ok(Some(Status::Rejected)),
+        Ok(Some(Status::Unknown)),
+    ] {
+        let mut discard_target = base_target.clone();
+        assert_eq!(
+            reconcile_pending_child(&mut discard_target, status),
+            PendingChildResolution::Discard {
+                release_inputs: vec![pending_only_extra.out_point()],
+            }
+        );
+        assert_eq!(discard_target.current_child, Some(current.clone()));
+        assert_eq!(discard_target.pending_child, None);
+        assert_eq!(discard_target.bump_count, 1);
+    }
+
+    // Pending/Proposed/Committed promotes pending_child -> current_child, increments bump_count,
+    // and releases ONLY inputs exclusive to the old current_child.
+    for status in [
+        Ok(Some(Status::Pending)),
+        Ok(Some(Status::Proposed)),
+        Ok(Some(Status::Committed)),
+    ] {
+        let mut promote_target = base_target.clone();
+        assert_eq!(
+            reconcile_pending_child(&mut promote_target, status),
+            PendingChildResolution::Promote {
+                release_inputs: vec![old_only_extra.out_point()],
+            }
+        );
+        assert_eq!(promote_target.current_child, Some(pending.clone()));
+        assert_eq!(promote_target.pending_child, None);
+        assert_eq!(promote_target.bump_count, 2);
+    }
+}
+
+#[tokio::test]
+async fn sweeper_holds_are_scoped_by_owner_and_cancel_only_releases_settlement() {
+    use super::{cancel_non_revocation_targets, refresh_target_holds};
+    use crate::ckb::held_cells::{self, Taker};
+
+    let _guard = held_cells::TEST_SERIAL.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = crate::store::open_store(dir.path()).expect("open store");
+
+    let commitment_op = OutPoint::new([0xE0; 32].pack(), 0);
+    let settlement_owner = Hash256::from([0xE1; 32]);
+    let revocation_owner = Hash256::from([0xE2; 32]);
+    let settlement_extra = ExtraFeeInput {
+        tx_hash: Hash256::from([0xE3; 32]),
+        index: 0,
+        capacity: 61_0000_0000,
+    };
+    let revocation_extra = ExtraFeeInput {
+        tx_hash: Hash256::from([0xE4; 32]),
+        index: 0,
+        capacity: 61_0000_0000,
+    };
+    let revocation_pending_extra = ExtraFeeInput {
+        tx_hash: Hash256::from([0xE5; 32]),
+        index: 0,
+        capacity: 61_0000_0000,
+    };
+
+    let settlement_target = BumpTarget {
+        parent_tx_hash: settlement_owner,
+        parent_size: 500,
+        parent_fee: Some(500),
+        bump_output_index: 0,
+        bump_output_capacity: 61_0000_0000,
+        tracked_input: Some((Hash256::from([0xE0; 32]), 0)),
+        is_revocation: false,
+        registered_at_ms: 1_000,
+        bump_count: 1,
+        current_child: Some(ChildBumpState {
+            tx_hash: Hash256::from([0xE6; 32]),
+            fee: 1_000,
+            size: 300,
+            extra_fee_inputs: vec![settlement_extra.clone()],
+            sent_at_ms: 2_000,
+        }),
+        pending_child: None,
+        unknown_since_ms: None,
+    };
+    let revocation_target = BumpTarget {
+        parent_tx_hash: revocation_owner,
+        parent_size: 500,
+        parent_fee: Some(500),
+        bump_output_index: 0,
+        bump_output_capacity: 61_0000_0000,
+        tracked_input: Some((Hash256::from([0xE0; 32]), 0)),
+        is_revocation: true,
+        registered_at_ms: 1_500,
+        bump_count: 1,
+        current_child: Some(ChildBumpState {
+            tx_hash: Hash256::from([0xE7; 32]),
+            fee: 1_500,
+            size: 300,
+            extra_fee_inputs: vec![revocation_extra.clone()],
+            sent_at_ms: 2_500,
+        }),
+        pending_child: Some(ChildBumpState {
+            tx_hash: Hash256::from([0xE8; 32]),
+            fee: 2_000,
+            size: 344,
+            extra_fee_inputs: vec![revocation_pending_extra.clone()],
+            sent_at_ms: 3_000,
+        }),
+        unknown_since_ms: None,
+    };
+
+    store.insert_bump_target(settlement_target.clone());
+    store.insert_bump_target(revocation_target.clone());
+
+    let t0 = 10_000u64;
+    refresh_target_holds(&settlement_target, t0);
+    refresh_target_holds(&revocation_target, t0);
+
+    // Refresh revocation holds at t0 + 20m so they stay held past t0 + 30m.
+    let t1 = t0 + 20 * 60 * 1000;
+    refresh_target_holds(&revocation_target, t1);
+
+    // Cancelling tracked input removes ONLY the non-revocation settlement target and its holds.
+    assert_eq!(cancel_non_revocation_targets(&store, &commitment_op), 1);
+    assert!(store.get_bump_target(&settlement_owner).is_none());
+    assert!(store.get_bump_target(&revocation_owner).is_some());
+
+    // Settlement's cell is now free for Funding; both revocation cells remain held even past t0 + 30m.
+    let t2 = t0 + held_cells::SWEEPER_HOLD_MS + 1;
+    let holder = held_cells::new_holder();
+    let (taken, refused) = held_cells::take(
+        vec![
+            settlement_extra.out_point(),
+            revocation_extra.out_point(),
+            revocation_pending_extra.out_point(),
+        ],
+        &HashSet::new(),
+        Taker::Funding(holder),
+        t2,
+    );
+    assert_eq!(taken, vec![settlement_extra.out_point()]);
+    assert_eq!(
+        refused,
+        vec![
+            revocation_extra.out_point(),
+            revocation_pending_extra.out_point(),
+        ]
+    );
+
+    // Releasing owner A for a cell also held by owner B must NOT clear owner B's hold.
+    held_cells::hold_for_sweeper(settlement_owner, [revocation_extra.out_point()], t2);
+    held_cells::release_for_sweeper(settlement_owner, [revocation_extra.out_point()]);
+    let (taken2, refused2) = held_cells::take(
+        vec![revocation_extra.out_point()],
+        &HashSet::new(),
+        Taker::Funding(holder),
+        t2,
+    );
+    assert!(taken2.is_empty());
+    assert_eq!(refused2, vec![revocation_extra.out_point()]);
+
+    held_cells::hold_funding(holder, vec![]);
+    held_cells::release_all_for_sweeper(revocation_owner);
+}
+
+#[test]
+fn sweep_tick_guard_resets_flag_on_panic() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use super::SweepTickGuard;
+
+    let running = Arc::new(AtomicBool::new(true));
+    let running_clone = running.clone();
+    let panicked = std::panic::catch_unwind(move || {
+        let _guard = SweepTickGuard(running_clone);
+        panic!("simulated sweep tick panic");
+    });
+    assert!(panicked.is_err());
+    assert!(!running.load(Ordering::SeqCst));
+}
+
+#[test]
+fn confirmation_depth_and_late_unknown_grace_protect_against_shallow_reorgs() {
+    use super::{
+        handle_unknown_parent_status, has_sufficient_confirmations, UnknownParentAction,
+        SWEEPER_CONFIRMATIONS,
+    };
+
+    assert_eq!(SWEEPER_CONFIRMATIONS, 4);
+    assert!(!has_sufficient_confirmations(Some(100), Some(100), 4)); // 1 conf
+    assert!(!has_sufficient_confirmations(Some(100), Some(101), 4)); // 2 confs
+    assert!(!has_sufficient_confirmations(Some(100), Some(102), 4)); // 3 confs
+    assert!(has_sufficient_confirmations(Some(100), Some(103), 4)); // 4 confs
+    assert!(has_sufficient_confirmations(Some(100), Some(110), 4)); // 11 confs
+    assert!(!has_sufficient_confirmations(Some(105), Some(100), 4)); // stale tip
+    assert!(!has_sufficient_confirmations(None, Some(110), 4));
+    assert!(!has_sufficient_confirmations(Some(100), None, 4));
+
+    // Target registered at t = 1_000, experiences a late shallow reorg at t = 500_000
+    // (well past unknown_grace_ms = 60_000). Must get full grace from first Unknown!
+    let mut target = BumpTarget {
+        parent_tx_hash: Hash256::from([0xF1; 32]),
+        parent_size: 500,
+        parent_fee: Some(500),
+        bump_output_index: 0,
+        bump_output_capacity: 61_0000_0000,
+        tracked_input: None,
+        is_revocation: false,
+        registered_at_ms: 1_000,
+        bump_count: 1,
+        current_child: None,
+        pending_child: None,
+        unknown_since_ms: None,
+    };
+    let grace = 60_000;
+    assert_eq!(
+        handle_unknown_parent_status(&mut target, 500_000, grace),
+        UnknownParentAction::RecordFirstUnknown
+    );
+    assert_eq!(target.unknown_since_ms, Some(500_000));
+    assert_eq!(
+        handle_unknown_parent_status(&mut target, 559_999, grace),
+        UnknownParentAction::WaitWithinGrace
+    );
+    assert_eq!(
+        handle_unknown_parent_status(&mut target, 560_000, grace),
+        UnknownParentAction::Cleanup
+    );
+}
+
+#[test]
+fn sort_bump_targets_prioritizes_revocations_first() {
+    use super::sort_bump_targets;
+
+    let make = |byte: u8, is_revocation: bool, registered_at_ms: u64| BumpTarget {
+        parent_tx_hash: Hash256::from([byte; 32]),
+        parent_size: 500,
+        parent_fee: Some(500),
+        bump_output_index: 0,
+        bump_output_capacity: 61_0000_0000,
+        tracked_input: None,
+        is_revocation,
+        registered_at_ms,
+        bump_count: 0,
+        current_child: None,
+        pending_child: None,
+        unknown_since_ms: None,
+    };
+
+    let mut targets = vec![
+        make(0x01, false, 100),
+        make(0x02, true, 500),
+        make(0x03, false, 50),
+        make(0x04, true, 200),
+    ];
+    sort_bump_targets(&mut targets);
+    let order: Vec<(Hash256, bool)> = targets
+        .into_iter()
+        .map(|t| (t.parent_tx_hash, t.is_revocation))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            (Hash256::from([0x04; 32]), true),
+            (Hash256::from([0x02; 32]), true),
+            (Hash256::from([0x03; 32]), false),
+            (Hash256::from([0x01; 32]), false),
+        ]
+    );
 }

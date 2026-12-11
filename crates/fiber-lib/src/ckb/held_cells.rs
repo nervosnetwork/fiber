@@ -16,6 +16,7 @@ use std::sync::{LazyLock, Mutex};
 use ckb_sdk::traits::{CellCollector, CellCollectorError, CellQueryOptions, LiveCell};
 use ckb_types::packed::{OutPoint, Transaction};
 use ckb_types::prelude::*;
+use fiber_types::Hash256;
 
 /// How long the watchtower's cells stay held: a transaction of its not committed by then has left
 /// the pool, and its cells are free again.
@@ -44,8 +45,15 @@ struct Held {
     funding: HashMap<u64, Vec<OutPoint>>,
     /// The watchtower's cells, and when each is free again.
     watchtower: HashMap<OutPoint, u64>,
-    /// The sweeper's extra fee cells, and when each is free again.
-    sweeper: HashMap<OutPoint, u64>,
+    /// The sweeper's extra fee cells, scoped by `parent_tx_hash` owner, and when each is free again.
+    sweeper: HashMap<Hash256, HashMap<OutPoint, u64>>,
+}
+
+fn prune_expired_sweeper(sweeper: &mut HashMap<Hash256, HashMap<OutPoint, u64>>, now_ms: u64) {
+    sweeper.retain(|_, cells| {
+        cells.retain(|_, until| *until > now_ms);
+        !cells.is_empty()
+    });
 }
 
 static HELD: LazyLock<Mutex<Held>> = LazyLock::new(Default::default);
@@ -89,33 +97,55 @@ pub(crate) fn release_for_watchtower(cells: impl IntoIterator<Item = OutPoint>) 
     }
 }
 
-/// The extra fee cells of a child tx the sweeper sent, held until `SWEEPER_HOLD_MS` after `now_ms`.
-pub(crate) fn hold_for_sweeper(cells: impl IntoIterator<Item = OutPoint>, now_ms: u64) {
+/// The extra fee cells of a child tx the sweeper sent for `owner` (`parent_tx_hash`),
+/// held until `SWEEPER_HOLD_MS` after `now_ms`.
+pub(crate) fn hold_for_sweeper(
+    owner: Hash256,
+    cells: impl IntoIterator<Item = OutPoint>,
+    now_ms: u64,
+) {
     if let Ok(mut held) = HELD.lock() {
         let until = now_ms.saturating_add(SWEEPER_HOLD_MS);
+        let entry = held.sweeper.entry(owner).or_default();
         for cell in cells {
-            held.sweeper.insert(cell, until);
+            entry.insert(cell, until);
+        }
+        if entry.is_empty() {
+            held.sweeper.remove(&owner);
         }
     }
 }
 
-/// The extra fee cells of a sweeper child tx that finished or could not be sent, free again.
-pub(crate) fn release_for_sweeper(cells: impl IntoIterator<Item = OutPoint>) {
+/// The extra fee cells of a sweeper child tx for `owner` that finished or could not be sent,
+/// free again (without affecting holds owned by other targets).
+pub(crate) fn release_for_sweeper(owner: Hash256, cells: impl IntoIterator<Item = OutPoint>) {
     if let Ok(mut held) = HELD.lock() {
-        for cell in cells {
-            held.sweeper.remove(&cell);
+        if let Some(entry) = held.sweeper.get_mut(&owner) {
+            for cell in cells {
+                entry.remove(&cell);
+            }
+            if entry.is_empty() {
+                held.sweeper.remove(&owner);
+            }
         }
+    }
+}
+
+/// Release all sweeper holds owned by `owner` (`parent_tx_hash`).
+pub(crate) fn release_all_for_sweeper(owner: Hash256) {
+    if let Ok(mut held) = HELD.lock() {
+        held.sweeper.remove(&owner);
     }
 }
 
 /// Who takes cells: the chain actor that builds an opening's funding, by its holder, the
-/// watchtower, or the sweeper.
+/// watchtower, or the sweeper (scoped by `parent_tx_hash`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Taker {
     Funding(u64),
     #[cfg(feature = "watchtower")]
     Watchtower,
-    Sweeper,
+    Sweeper(Hash256),
 }
 
 /// Takes the cells `picked` for `taker`, in one step under the lock every taker goes through: a
@@ -133,13 +163,13 @@ pub(crate) fn take(
         return (picked, vec![]);
     };
     held.watchtower.retain(|_, until| *until > now_ms);
-    held.sweeper.retain(|_, until| *until > now_ms);
+    prune_expired_sweeper(&mut held.sweeper, now_ms);
     let busy: HashSet<OutPoint> = held
         .funding
         .values()
         .flatten()
         .chain(held.watchtower.keys())
-        .chain(held.sweeper.keys())
+        .chain(held.sweeper.values().flat_map(|cells| cells.keys()))
         .cloned()
         .collect();
     let (mut taken, mut refused) = (Vec::new(), Vec::new());
@@ -155,8 +185,10 @@ pub(crate) fn take(
                 held.watchtower
                     .insert(cell.clone(), now_ms.saturating_add(WATCHTOWER_PICK_HOLD_MS));
             }
-            Taker::Sweeper => {
+            Taker::Sweeper(owner) => {
                 held.sweeper
+                    .entry(owner)
+                    .or_default()
                     .insert(cell.clone(), now_ms.saturating_add(SWEEPER_PICK_HOLD_MS));
             }
         }
@@ -183,7 +215,10 @@ fn unavailable<'a>(
                     .watchtower
                     .get(*cell)
                     .is_some_and(|until| *until > now_ms)
-                || held.sweeper.get(*cell).is_some_and(|until| *until > now_ms)
+                || held
+                    .sweeper
+                    .values()
+                    .any(|cells| cells.get(*cell).is_some_and(|until| *until > now_ms))
         })
         .cloned()
         .collect()
@@ -367,12 +402,12 @@ pub(crate) fn lock_held(
     let cells: Vec<OutPoint> = match HELD.lock() {
         Ok(mut held) => {
             held.watchtower.retain(|_, until| *until > now_ms);
-            held.sweeper.retain(|_, until| *until > now_ms);
+            prune_expired_sweeper(&mut held.sweeper, now_ms);
             held.funding
                 .values()
                 .flatten()
                 .chain(held.watchtower.keys())
-                .chain(held.sweeper.keys())
+                .chain(held.sweeper.values().flat_map(|cells| cells.keys()))
                 .cloned()
                 .collect()
         }

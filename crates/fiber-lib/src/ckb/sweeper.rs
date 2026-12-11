@@ -48,6 +48,9 @@ mod tests;
 const ACTOR_HANDLE_WARN_THRESHOLD_MS: u64 = 15_000;
 const FALLBACK_MIN_FEE_RATE: u64 = 1000;
 const MAX_EXTRA_FEE_COLLECT_ROUNDS: usize = 8;
+/// Require this many on-chain confirmations before deleting a committed bump target
+/// and releasing its sweeper holds, so a shallow reorg cannot orphan an unconfirmed tx.
+const SWEEPER_CONFIRMATIONS: u64 = 4;
 
 /// An extra local wallet cell added to a CPFP child transaction when the parent's
 /// bumpable output alone does not have enough excess capacity to cover the target fee.
@@ -87,11 +90,17 @@ pub struct BumpTarget {
     pub tracked_input: Option<(Hash256, u32)>,
     /// True when the parent tx is a watchtower revocation (penalty) transaction.
     /// Used so an in-flight settlement never suppresses a higher-priority revocation claim.
-    #[serde(default)]
     pub is_revocation: bool,
     pub registered_at_ms: u64,
     pub bump_count: u32,
     pub current_child: Option<ChildBumpState>,
+    /// Candidate replacement child persisted before `send_transaction` so an ambiguous
+    /// RPC timeout or crash never overwrites `current_child` before mempool acceptance.
+    pub pending_child: Option<ChildBumpState>,
+    /// Timestamp (ms) when `Status::Unknown` / `None` was first observed for the parent tx.
+    /// Reset to `None` whenever the parent is seen in the pool or chain, so a late shallow
+    /// reorg always gets the full `unknown_grace_ms` window.
+    pub unknown_since_ms: Option<u64>,
 }
 
 /// Persistence interface for [`SweeperActor`].
@@ -140,12 +149,18 @@ pub fn find_bumpable_output(
         .max_by_key(|&(_, capacity)| capacity)
 }
 
-/// Compute the required fee (in shannons) for the next CPFP child transaction.
-///
-/// Returns `None` if the effective package fee rate has already reached `max_fee_rate`,
-/// or if CKB's `min_replace_fee` cannot be satisfied within `max_fee_rate`.
+#[derive(Debug, PartialEq, Eq)]
+enum ChildFeeDecision {
+    Fee(u64),
+    MaxFeeRateReached,
+    Pinned {
+        adjusted_min_replace_fee: u128,
+        step_budget: u128,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn compute_next_child_fee(
+fn compute_next_child_fee_decision(
     parent_fee: u64,
     parent_size: u64,
     child_size: u64,
@@ -154,9 +169,9 @@ pub fn compute_next_child_fee(
     min_pool_fee_rate: u64,
     bump_percent: u64,
     max_fee_rate: u64,
-) -> Option<u64> {
+) -> ChildFeeDecision {
     if parent_size == 0 || child_size == 0 || max_fee_rate == 0 {
-        return None;
+        return ChildFeeDecision::MaxFeeRateReached;
     }
 
     let parent_fee_128 = u128::from(parent_fee);
@@ -176,7 +191,7 @@ pub fn compute_next_child_fee(
     };
 
     if cur_pkg_rate >= max_rate_128 {
-        return None;
+        return ChildFeeDecision::MaxFeeRateReached;
     }
 
     let effective_bump = bump_percent.max(1);
@@ -189,41 +204,115 @@ pub fn compute_next_child_fee(
     let pkg_size = parent_size_128.saturating_add(child_size_128);
     let target_total_fee = bumped_rate.saturating_mul(pkg_size).div_ceil(1000);
     let max_total_fee = max_rate_128.saturating_mul(pkg_size).div_ceil(1000);
+    if parent_fee_128 >= max_total_fee {
+        return ChildFeeDecision::MaxFeeRateReached;
+    }
+    let max_child_fee = max_total_fee - parent_fee_128;
 
     let min_standalone_child_fee = u128::from(min_pool_fee_rate)
         .saturating_mul(child_size_128)
         .div_ceil(1000);
+    if min_standalone_child_fee > max_child_fee {
+        return ChildFeeDecision::MaxFeeRateReached;
+    }
 
-    let mut needed_child_fee = target_total_fee
+    // Always compute CKB's local RBF floor when replacing an existing child, so:
+    // 1. `Status::Proposed` (where RPC returns `min_replace_fee: None`) still satisfies RBF.
+    // 2. Size growth (S2 > S1, e.g. adding an extra fee input) still satisfies CKB's strict
+    //    feerate increase (`new_fee * S1 > prev_fee * S2`) and incremental relay fee.
+    let local_rbf_floor = match prev_child {
+        Some((prev_fee, prev_size)) if prev_size > 0 => {
+            let prev_fee_128 = u128::from(prev_fee);
+            let prev_size_128 = u128::from(prev_size);
+            let strict_feerate_floor = prev_fee_128
+                .saturating_mul(child_size_128)
+                .saturating_div(prev_size_128)
+                .saturating_add(1);
+            let incremental_relay_floor = prev_fee_128.saturating_add(min_standalone_child_fee);
+            strict_feerate_floor.max(incremental_relay_floor)
+        }
+        Some((prev_fee, _)) => u128::from(prev_fee).saturating_add(min_standalone_child_fee),
+        None => 0,
+    };
+    if local_rbf_floor > max_child_fee {
+        return ChildFeeDecision::MaxFeeRateReached;
+    }
+
+    let target_child_fee = target_total_fee
         .saturating_sub(parent_fee_128)
         .max(min_standalone_child_fee);
+    let base_needed = target_child_fee.max(local_rbf_floor);
 
-    if let Some(mrf) = min_replace_fee {
-        let mrf_128 = u128::from(mrf);
-        if parent_fee_128.saturating_add(mrf_128) > max_total_fee {
-            return None;
-        }
-        needed_child_fee = needed_child_fee.max(mrf_128);
-    }
+    // Bound single-step RBF jumps to the current step's fee budget (+1 shannon rounding slack
+    // for ceil(a) + ceil(b) vs ceil(a + b) when scaling RPC `min_replace_fee` from S1 to S2)
+    // so an external `cell_dep` descendant cannot force a 1-step jump to `max_fee_rate`.
+    let step_budget = if prev_child.is_some() {
+        base_needed.saturating_add(1).min(max_child_fee)
+    } else {
+        base_needed.min(max_child_fee)
+    };
 
-    if parent_fee_128.saturating_add(needed_child_fee) > max_total_fee {
-        let capped = max_total_fee.saturating_sub(parent_fee_128);
-        if capped < min_standalone_child_fee {
-            return None;
-        }
-        if let Some(mrf) = min_replace_fee {
-            if capped < u128::from(mrf) {
-                return None;
+    let needed_child_fee = if let Some(mrf) = min_replace_fee {
+        let adjusted_mrf = match prev_child {
+            Some((_, prev_size)) if prev_size > 0 && child_size > prev_size => {
+                let size_delta = u128::from(child_size - prev_size);
+                let extra_relay = u128::from(min_pool_fee_rate)
+                    .saturating_mul(size_delta)
+                    .div_ceil(1000);
+                u128::from(mrf).saturating_add(extra_relay)
             }
+            _ => u128::from(mrf),
+        };
+        if adjusted_mrf > step_budget {
+            return ChildFeeDecision::Pinned {
+                adjusted_min_replace_fee: adjusted_mrf,
+                step_budget,
+            };
         }
-        needed_child_fee = capped;
-    }
+        base_needed.max(adjusted_mrf)
+    } else {
+        base_needed
+    };
 
     if needed_child_fee == 0 {
-        return None;
+        return ChildFeeDecision::MaxFeeRateReached;
     }
 
-    u64::try_from(needed_child_fee).ok()
+    match u64::try_from(needed_child_fee) {
+        Ok(fee) => ChildFeeDecision::Fee(fee),
+        Err(_) => ChildFeeDecision::MaxFeeRateReached,
+    }
+}
+
+/// Compute the required fee (in shannons) for the next CPFP child transaction.
+///
+/// Returns `None` if the effective package fee rate has already reached `max_fee_rate`,
+/// or if CKB's `min_replace_fee` exceeds the single-step fee budget (e.g. due to pinning)
+/// or cannot be satisfied within `max_fee_rate`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_next_child_fee(
+    parent_fee: u64,
+    parent_size: u64,
+    child_size: u64,
+    prev_child: Option<(u64, u64)>,
+    min_replace_fee: Option<u64>,
+    min_pool_fee_rate: u64,
+    bump_percent: u64,
+    max_fee_rate: u64,
+) -> Option<u64> {
+    match compute_next_child_fee_decision(
+        parent_fee,
+        parent_size,
+        child_size,
+        prev_child,
+        min_replace_fee,
+        min_pool_fee_rate,
+        bump_percent,
+        max_fee_rate,
+    ) {
+        ChildFeeDecision::Fee(fee) => Some(fee),
+        ChildFeeDecision::MaxFeeRateReached | ChildFeeDecision::Pinned { .. } => None,
+    }
 }
 
 /// Sign a CKB transaction whose inputs all belong to the same `secp256k1_blake160_sighash_all`
@@ -300,7 +389,14 @@ fn verify_extra_fee_input_cell(
             expected.index
         ));
     }
-    if data.is_some_and(|bytes| !bytes.is_empty()) {
+    let data = data.ok_or_else(|| {
+        anyhow!(
+            "extra CPFP input {}:{} missing cell data from get_live_cell",
+            expected.tx_hash,
+            expected.index
+        )
+    })?;
+    if !data.is_empty() {
         return Err(anyhow!(
             "extra CPFP input {}:{} unexpectedly has non-empty data",
             expected.tx_hash,
@@ -362,26 +458,32 @@ async fn verify_extra_fee_inputs(
 /// Releases any newly picked sweeper fee cells on drop unless ownership is explicitly
 /// transferred via [`Self::into_inner`], ensuring every error, `Ok(None)`, or cancellation
 /// exit from [`build_cpfp_child_tx`] frees its temporary holds immediately.
-struct NewlyPickedHoldGuard(Vec<OutPoint>);
+struct NewlyPickedHoldGuard {
+    owner: Hash256,
+    out_points: Vec<OutPoint>,
+}
 
 impl NewlyPickedHoldGuard {
-    fn new() -> Self {
-        Self(Vec::new())
+    fn new(owner: Hash256) -> Self {
+        Self {
+            owner,
+            out_points: Vec::new(),
+        }
     }
 
     fn push(&mut self, out_point: OutPoint) {
-        self.0.push(out_point);
+        self.out_points.push(out_point);
     }
 
     fn into_inner(mut self) -> Vec<OutPoint> {
-        std::mem::take(&mut self.0)
+        std::mem::take(&mut self.out_points)
     }
 }
 
 impl Drop for NewlyPickedHoldGuard {
     fn drop(&mut self) {
-        if !self.0.is_empty() {
-            held_cells::release_for_sweeper(std::mem::take(&mut self.0));
+        if !self.out_points.is_empty() {
+            held_cells::release_for_sweeper(self.owner, std::mem::take(&mut self.out_points));
         }
     }
 }
@@ -417,7 +519,7 @@ pub async fn build_cpfp_child_tx<C: CellCollector>(
 
     let bump_out_point = OutPoint::new(target.parent_tx_hash.into(), target.bump_output_index);
     let mut extra_inputs: Vec<ExtraFeeInput> = reusable_extra_inputs.to_vec();
-    let mut newly_picked_inputs = NewlyPickedHoldGuard::new();
+    let mut newly_picked_inputs = NewlyPickedHoldGuard::new(target.parent_tx_hash);
     let mut seen_outpoints: HashSet<OutPoint> = HashSet::from([bump_out_point.clone()]);
     let mut total_input_capacity = target.bump_output_capacity;
     for extra in &extra_inputs {
@@ -464,7 +566,7 @@ pub async fn build_cpfp_child_tx<C: CellCollector>(
         let child_size = u64::try_from(probe_tx.data().serialized_size_in_block())
             .map_err(|_| anyhow!("CPFP child tx size does not fit into u64"))?;
 
-        let Some(child_fee) = compute_next_child_fee(
+        let child_fee = match compute_next_child_fee_decision(
             parent_fee,
             target.parent_size,
             child_size,
@@ -473,8 +575,21 @@ pub async fn build_cpfp_child_tx<C: CellCollector>(
             min_pool_fee_rate,
             bump_percent,
             max_fee_rate,
-        ) else {
-            return Ok(None);
+        ) {
+            ChildFeeDecision::Fee(fee) => fee,
+            ChildFeeDecision::MaxFeeRateReached => return Ok(None),
+            ChildFeeDecision::Pinned {
+                adjusted_min_replace_fee,
+                step_budget,
+            } => {
+                warn!(
+                    parent_tx_hash = %target.parent_tx_hash,
+                    adjusted_min_replace_fee,
+                    step_budget,
+                    "Skipping CPFP RBF bump: CKB min_replace_fee exceeds single-step fee budget (possible cell_dep pinning)"
+                );
+                return Ok(None);
+            }
         };
 
         let required_capacity = min_change_capacity
@@ -582,8 +697,22 @@ pub enum SweeperMessage {
         tracked_input: Option<OutPoint>,
         is_revocation: bool,
     },
+    /// Cancel and remove any non-revocation bump targets tracking `out_point`
+    /// (e.g. an obsolete settlement superseded by a watchtower revocation),
+    /// releasing their scoped sweeper holds.
+    CancelTrackedInput(OutPoint),
     /// Periodic check to inspect all tracked parent transactions and bump stuck ones.
     SweepTick,
+}
+
+/// RAII guard that resets `tick_running` to `false` on drop, ensuring a panic or
+/// task cancellation inside `run_sweep_tick` never permanently wedges future ticks.
+struct SweepTickGuard(Arc<AtomicBool>);
+
+impl Drop for SweepTickGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 pub struct SweeperActor<S> {
@@ -632,12 +761,7 @@ where
                 "Restored persisted CPFP sweeper targets"
             );
             for target in &persisted {
-                if let Some(child) = &target.current_child {
-                    held_cells::hold_for_sweeper(
-                        child.extra_fee_inputs.iter().map(ExtraFeeInput::out_point),
-                        now_ms,
-                    );
-                }
+                refresh_target_holds(target, now_ms);
             }
         }
 
@@ -701,6 +825,8 @@ where
                     registered_at_ms: crate::now_timestamp_as_millis_u64(),
                     bump_count: 0,
                     current_child: None,
+                    pending_child: None,
+                    unknown_since_ms: None,
                 };
                 debug!(
                     %parent_tx_hash,
@@ -711,6 +837,9 @@ where
                     "Registered parent tx with CPFP sweeper"
                 );
                 self.store.insert_bump_target(target);
+            }
+            SweeperMessage::CancelTrackedInput(out_point) => {
+                cancel_non_revocation_targets(&self.store, &out_point);
             }
             SweeperMessage::SweepTick => {
                 if !state.config.sweeper_enabled {
@@ -723,18 +852,172 @@ where
                 {
                     return Ok(());
                 }
-                let running = state.tick_running.clone();
+                let tick_guard = SweepTickGuard(state.tick_running.clone());
                 let store = self.store.clone();
                 let config = state.config.clone();
                 let signer = state.signer.clone();
                 let local_lock_script = state.local_lock_script.clone();
-                ractor::concurrency::spawn(async move {
+                crate::tasks::spawn(async move {
+                    let _tick_guard = tick_guard;
                     run_sweep_tick(&store, &config, &signer, &local_lock_script).await;
-                    running.store(false, Ordering::SeqCst);
                 });
             }
         }
         Ok(())
+    }
+}
+
+fn sort_bump_targets(targets: &mut [BumpTarget]) {
+    // Prioritize revocation (penalty) targets ahead of settlements/funding so
+    // limited local wallet cells and RPC budget serve time-critical revocations first.
+    targets.sort_by(|a, b| {
+        b.is_revocation
+            .cmp(&a.is_revocation)
+            .then_with(|| a.registered_at_ms.cmp(&b.registered_at_ms))
+            .then_with(|| a.parent_tx_hash.cmp(&b.parent_tx_hash))
+    });
+}
+
+fn refresh_target_holds(target: &BumpTarget, now_ms: u64) {
+    let mut outpoints = Vec::new();
+    if let Some(child) = &target.current_child {
+        outpoints.extend(child.extra_fee_inputs.iter().map(ExtraFeeInput::out_point));
+    }
+    if let Some(pending) = &target.pending_child {
+        outpoints.extend(
+            pending
+                .extra_fee_inputs
+                .iter()
+                .map(ExtraFeeInput::out_point),
+        );
+    }
+    if !outpoints.is_empty() {
+        held_cells::hold_for_sweeper(target.parent_tx_hash, outpoints, now_ms);
+    }
+}
+
+fn cancel_non_revocation_targets<S: SweeperStore>(store: &S, out_point: &OutPoint) -> usize {
+    let matching = store.find_bump_targets_by_tracked_input(out_point);
+    let mut cancelled = 0;
+    for target in matching {
+        if !target.is_revocation {
+            info!(
+                parent_tx_hash = %target.parent_tx_hash,
+                tracked_input = %out_point,
+                "Cancelling non-revocation sweeper target for tracked input"
+            );
+            cleanup_target(store, &target);
+            cancelled += 1;
+        }
+    }
+    cancelled
+}
+
+fn exclusive_outpoints(
+    to_release: &[ExtraFeeInput],
+    still_needed: Option<&[ExtraFeeInput]>,
+) -> Vec<OutPoint> {
+    let keep: HashSet<OutPoint> = still_needed
+        .into_iter()
+        .flatten()
+        .map(ExtraFeeInput::out_point)
+        .collect();
+    to_release
+        .iter()
+        .map(ExtraFeeInput::out_point)
+        .filter(|op| !keep.contains(op))
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PendingChildResolution {
+    /// `pending_child` was accepted on-chain / in mempool and promoted to `current_child`.
+    Promote { release_inputs: Vec<OutPoint> },
+    /// `pending_child` was confirmed absent/rejected and cleared while keeping `current_child`.
+    Discard { release_inputs: Vec<OutPoint> },
+    /// Status check was ambiguous (RPC error); keep both slots for next tick recovery.
+    Wait,
+}
+
+fn reconcile_pending_child(
+    target: &mut BumpTarget,
+    status: Result<Option<Status>, ()>,
+) -> PendingChildResolution {
+    let Some(pending) = target.pending_child.as_ref() else {
+        return PendingChildResolution::Wait;
+    };
+    if should_rollback_failed_child_broadcast(status.clone()) {
+        let current_inputs = target
+            .current_child
+            .as_ref()
+            .map(|c| c.extra_fee_inputs.as_slice());
+        let release_inputs = exclusive_outpoints(&pending.extra_fee_inputs, current_inputs);
+        target.pending_child = None;
+        PendingChildResolution::Discard { release_inputs }
+    } else if matches!(
+        status,
+        Ok(Some(Status::Pending | Status::Proposed | Status::Committed))
+    ) {
+        let promoted = target.pending_child.take().expect("checked Some above");
+        let release_inputs = target
+            .current_child
+            .as_ref()
+            .map(|old| exclusive_outpoints(&old.extra_fee_inputs, Some(&promoted.extra_fee_inputs)))
+            .unwrap_or_default();
+        target.current_child = Some(promoted);
+        target.bump_count = target.bump_count.saturating_add(1);
+        PendingChildResolution::Promote { release_inputs }
+    } else {
+        PendingChildResolution::Wait
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum UnknownParentAction {
+    /// First time seeing `Unknown` / `None`; `unknown_since_ms` was set to `Some(now_ms)`.
+    RecordFirstUnknown,
+    /// Still inside `unknown_grace_ms` since `unknown_since_ms`.
+    WaitWithinGrace,
+    /// `unknown_grace_ms` has elapsed since `unknown_since_ms`; safe to remove target.
+    Cleanup,
+}
+
+fn handle_unknown_parent_status(
+    target: &mut BumpTarget,
+    now_ms: u64,
+    unknown_grace_ms: u64,
+) -> UnknownParentAction {
+    if let Some(since_ms) = target.unknown_since_ms {
+        if now_ms >= since_ms.saturating_add(unknown_grace_ms) {
+            UnknownParentAction::Cleanup
+        } else {
+            UnknownParentAction::WaitWithinGrace
+        }
+    } else {
+        target.unknown_since_ms = Some(now_ms);
+        UnknownParentAction::RecordFirstUnknown
+    }
+}
+
+fn has_sufficient_confirmations(
+    commit_block_number: Option<u64>,
+    tip_block_number: Option<u64>,
+    required_confirmations: u64,
+) -> bool {
+    let (Some(commit), Some(tip)) = (commit_block_number, tip_block_number) else {
+        return false;
+    };
+    tip.checked_sub(commit)
+        .is_some_and(|depth| depth.saturating_add(1) >= required_confirmations)
+}
+
+fn persist_if_still_tracked<S: SweeperStore>(store: &S, target: &BumpTarget) -> bool {
+    if store.get_bump_target(&target.parent_tx_hash).is_some() {
+        store.insert_bump_target(target.clone());
+        true
+    } else {
+        held_cells::release_all_for_sweeper(target.parent_tx_hash);
+        false
     }
 }
 
@@ -744,10 +1027,11 @@ async fn run_sweep_tick<S: SweeperStore>(
     signer: &LocalSigner,
     local_lock_script: &Script,
 ) {
-    let targets = store.get_all_bump_targets();
+    let mut targets = store.get_all_bump_targets();
     if targets.is_empty() {
         return;
     }
+    sort_bump_targets(&mut targets);
 
     let ckb_client = config.ckb_rpc_client();
     let min_pool_fee_rate = match ckb_client.tx_pool_info().await {
@@ -772,14 +1056,15 @@ async fn run_sweep_tick<S: SweeperStore>(
         }
     };
 
-    let mut cell_collector = TakingCollector::new(
-        new_default_cell_collector(&config.rpc_url),
-        Taker::Sweeper,
-        config.rpc_url.clone(),
-    );
+    let mut cached_tip_block_number: Option<Option<u64>> = None;
 
     for mut target in targets {
         let now_ms = crate::now_timestamp_as_millis_u64();
+
+        // Refresh active sweeper holds on every tick (even when at max_fee_rate or waiting
+        // on confirmations / RPC) so 30-minute hold TTLs never expire for live children.
+        refresh_target_holds(&target, now_ms);
+
         let parent_res = match ckb_client
             .get_transaction(target.parent_tx_hash.into())
             .await
@@ -795,24 +1080,73 @@ async fn run_sweep_tick<S: SweeperStore>(
         };
 
         let Some(parent_res) = parent_res else {
-            if now_ms >= target.registered_at_ms.saturating_add(unknown_grace_ms) {
-                debug!(
-                    parent_tx_hash = %target.parent_tx_hash,
-                    "Parent tx not found on CKB node after grace period; removing sweeper target"
-                );
-                cleanup_target(store, &target);
+            match handle_unknown_parent_status(&mut target, now_ms, unknown_grace_ms) {
+                UnknownParentAction::RecordFirstUnknown => {
+                    persist_if_still_tracked(store, &target);
+                }
+                UnknownParentAction::WaitWithinGrace => {}
+                UnknownParentAction::Cleanup => {
+                    debug!(
+                        parent_tx_hash = %target.parent_tx_hash,
+                        "Parent tx not found on CKB node after grace period; removing sweeper target"
+                    );
+                    cleanup_target(store, &target);
+                }
             }
             continue;
         };
 
         match parent_res.tx_status.status {
             Status::Committed => {
-                info!(
-                    parent_tx_hash = %target.parent_tx_hash,
-                    bump_count = target.bump_count,
-                    "Tracked parent tx committed; removing sweeper target"
-                );
-                cleanup_target(store, &target);
+                if target.unknown_since_ms.take().is_some()
+                    && !persist_if_still_tracked(store, &target)
+                {
+                    continue;
+                }
+                let commit_block_number = match parent_res.tx_status.block_number {
+                    Some(num) => Some(num.value()),
+                    None => match parent_res.tx_status.block_hash {
+                        Some(block_hash) => match ckb_client.get_header(block_hash).await {
+                            Ok(Some(header)) => Some(header.inner.number.value()),
+                            Ok(None) | Err(_) => None,
+                        },
+                        None => None,
+                    },
+                };
+                let tip_block_number = match cached_tip_block_number {
+                    Some(tip) => tip,
+                    None => {
+                        let tip = ckb_client
+                            .get_tip_block_number()
+                            .await
+                            .ok()
+                            .map(|n| n.value());
+                        cached_tip_block_number = Some(tip);
+                        tip
+                    }
+                };
+                if has_sufficient_confirmations(
+                    commit_block_number,
+                    tip_block_number,
+                    SWEEPER_CONFIRMATIONS,
+                ) {
+                    info!(
+                        parent_tx_hash = %target.parent_tx_hash,
+                        bump_count = target.bump_count,
+                        ?commit_block_number,
+                        ?tip_block_number,
+                        "Tracked parent tx confirmed; removing sweeper target"
+                    );
+                    cleanup_target(store, &target);
+                } else {
+                    debug!(
+                        parent_tx_hash = %target.parent_tx_hash,
+                        ?commit_block_number,
+                        ?tip_block_number,
+                        required_confirmations = SWEEPER_CONFIRMATIONS,
+                        "Tracked parent tx committed but awaiting confirmation depth"
+                    );
+                }
                 continue;
             }
             Status::Rejected => {
@@ -825,23 +1159,69 @@ async fn run_sweep_tick<S: SweeperStore>(
                 continue;
             }
             Status::Unknown => {
-                if now_ms >= target.registered_at_ms.saturating_add(unknown_grace_ms) {
-                    debug!(
-                        parent_tx_hash = %target.parent_tx_hash,
-                        "Tracked parent tx unknown after grace period; removing sweeper target"
-                    );
-                    cleanup_target(store, &target);
+                match handle_unknown_parent_status(&mut target, now_ms, unknown_grace_ms) {
+                    UnknownParentAction::RecordFirstUnknown => {
+                        persist_if_still_tracked(store, &target);
+                    }
+                    UnknownParentAction::WaitWithinGrace => {}
+                    UnknownParentAction::Cleanup => {
+                        debug!(
+                            parent_tx_hash = %target.parent_tx_hash,
+                            "Tracked parent tx unknown after grace period; removing sweeper target"
+                        );
+                        cleanup_target(store, &target);
+                    }
                 }
                 continue;
             }
-            Status::Pending | Status::Proposed => {}
+            Status::Pending | Status::Proposed => {
+                if target.unknown_since_ms.take().is_some()
+                    && !persist_if_still_tracked(store, &target)
+                {
+                    continue;
+                }
+            }
+        }
+
+        // Reconcile any in-flight `pending_child` left behind by an ambiguous broadcast or
+        // crash before inspecting `current_child` or building another replacement.
+        if let Some(pending) = target.pending_child.clone() {
+            let pending_status = ckb_client
+                .get_transaction(pending.tx_hash.into())
+                .await
+                .map(|opt| opt.map(|res| res.tx_status.status))
+                .map_err(|_| ());
+            match reconcile_pending_child(&mut target, pending_status) {
+                PendingChildResolution::Promote { release_inputs } => {
+                    held_cells::release_for_sweeper(target.parent_tx_hash, release_inputs);
+                    if !persist_if_still_tracked(store, &target) {
+                        continue;
+                    }
+                }
+                PendingChildResolution::Discard { release_inputs } => {
+                    held_cells::release_for_sweeper(target.parent_tx_hash, release_inputs);
+                    if !persist_if_still_tracked(store, &target) {
+                        continue;
+                    }
+                }
+                PendingChildResolution::Wait => {
+                    debug!(
+                        parent_tx_hash = %target.parent_tx_hash,
+                        pending_child_tx_hash = %pending.tx_hash,
+                        "Sweeper failed to query pending child tx status; waiting for next tick"
+                    );
+                    continue;
+                }
+            }
         }
 
         // Backfill parent_fee from CKB RPC if not known at registration time.
         if target.parent_fee.is_none() {
             if let Some(fee) = parent_res.fee {
                 target.parent_fee = Some(fee.value());
-                store.insert_bump_target(target.clone());
+                if !persist_if_still_tracked(store, &target) {
+                    continue;
+                }
             }
         }
         let Some(parent_fee) = target.parent_fee else {
@@ -877,18 +1257,24 @@ async fn run_sweep_tick<S: SweeperStore>(
                     Status::Rejected | Status::Unknown => {
                         // Previous child is gone from mempool; release old extra holds and build fresh.
                         held_cells::release_for_sweeper(
+                            target.parent_tx_hash,
                             child.extra_fee_inputs.iter().map(ExtraFeeInput::out_point),
                         );
                         target.current_child = None;
-                        store.insert_bump_target(target.clone());
+                        if !persist_if_still_tracked(store, &target) {
+                            continue;
+                        }
                     }
                 },
                 Ok(None) => {
                     held_cells::release_for_sweeper(
+                        target.parent_tx_hash,
                         child.extra_fee_inputs.iter().map(ExtraFeeInput::out_point),
                     );
                     target.current_child = None;
-                    store.insert_bump_target(target.clone());
+                    if !persist_if_still_tracked(store, &target) {
+                        continue;
+                    }
                 }
                 Err(err) => {
                     debug!(
@@ -899,6 +1285,24 @@ async fn run_sweep_tick<S: SweeperStore>(
                 }
             }
         }
+
+        if store.get_bump_target(&target.parent_tx_hash).is_none() {
+            held_cells::release_all_for_sweeper(target.parent_tx_hash);
+            continue;
+        }
+
+        let mut base_collector = new_default_cell_collector(&config.rpc_url);
+        if let Err(err) = held_cells::lock_held(&mut base_collector, now_ms) {
+            debug!(
+                parent_tx_hash = %target.parent_tx_hash,
+                "Sweeper failed to pre-lock held cells in collector: {err:?}"
+            );
+        }
+        let mut cell_collector = TakingCollector::new(
+            base_collector,
+            Taker::Sweeper(target.parent_tx_hash),
+            config.rpc_url.clone(),
+        );
 
         let built = match build_cpfp_child_tx(
             &target,
@@ -922,7 +1326,7 @@ async fn run_sweep_tick<S: SweeperStore>(
                     parent_tx_hash = %target.parent_tx_hash,
                     bump_count = target.bump_count,
                     max_fee_rate = config.sweeper_max_fee_rate,
-                    "Sweeper reached max_fee_rate cap; no further bump"
+                    "Sweeper skipped CPFP bump (max_fee_rate reached or pinned)"
                 );
                 continue;
             }
@@ -935,29 +1339,42 @@ async fn run_sweep_tick<S: SweeperStore>(
             }
         };
 
-        let child_tx_hash: Hash256 = built.tx.hash().into();
-        let previous_child = target.current_child.clone();
-        let previous_bump_count = target.bump_count;
+        // Re-check store in case `CancelTrackedInput` removed this target while we awaited RPC.
+        if store.get_bump_target(&target.parent_tx_hash).is_none() {
+            held_cells::release_for_sweeper(target.parent_tx_hash, built.newly_picked_inputs);
+            held_cells::release_all_for_sweeper(target.parent_tx_hash);
+            continue;
+        }
 
-        // Persist the child record and hold its extra inputs BEFORE broadcast so an ambiguous
-        // RPC failure (e.g. timeout after mempool acceptance) never leaves an accepted child
-        // untracked across ticks or restarts.
+        let child_tx_hash: Hash256 = built.tx.hash().into();
+
+        // Persist the candidate child in `pending_child` while keeping `current_child` intact,
+        // and hold its extra inputs BEFORE broadcast so an ambiguous RPC timeout or crash
+        // never loses track of either the old or new child.
         held_cells::hold_for_sweeper(
+            target.parent_tx_hash,
             built.extra_fee_inputs.iter().map(ExtraFeeInput::out_point),
             now_ms,
         );
-        target.bump_count = target.bump_count.saturating_add(1);
-        target.current_child = Some(ChildBumpState {
+        target.pending_child = Some(ChildBumpState {
             tx_hash: child_tx_hash,
             fee: built.fee,
             size: built.size,
             extra_fee_inputs: built.extra_fee_inputs,
             sent_at_ms: now_ms,
         });
-        store.insert_bump_target(target.clone());
+        if !persist_if_still_tracked(store, &target) {
+            continue;
+        }
 
         match send_child_tx(&ckb_client, &built.tx).await {
             Ok(()) => {
+                if let PendingChildResolution::Promote { release_inputs } =
+                    reconcile_pending_child(&mut target, Ok(Some(Status::Pending)))
+                {
+                    held_cells::release_for_sweeper(target.parent_tx_hash, release_inputs);
+                }
+                persist_if_still_tracked(store, &target);
                 info!(
                     parent_tx_hash = %target.parent_tx_hash,
                     %child_tx_hash,
@@ -968,29 +1385,40 @@ async fn run_sweep_tick<S: SweeperStore>(
                 );
             }
             Err(err) => {
-                // Only roll back if CKB confirms the child is not in the mempool/chain.
+                // Only discard `pending_child` if CKB confirms it is not in the mempool/chain.
                 let confirmed_status = ckb_client
                     .get_transaction(child_tx_hash.into())
                     .await
                     .map(|opt| opt.map(|res| res.tx_status.status))
                     .map_err(|_| ());
-                if should_rollback_failed_child_broadcast(confirmed_status) {
-                    let parent_tx_hash = target.parent_tx_hash;
-                    target.current_child = previous_child;
-                    target.bump_count = previous_bump_count;
-                    store.insert_bump_target(target);
-                    held_cells::release_for_sweeper(built.newly_picked_inputs);
-                    warn!(
-                        %parent_tx_hash,
-                        %child_tx_hash,
-                        "Failed to broadcast CPFP child tx (confirmed absent); rolled back state: {err:?}"
-                    );
-                } else {
-                    warn!(
-                        parent_tx_hash = %target.parent_tx_hash,
-                        %child_tx_hash,
-                        "Ambiguous CPFP child tx broadcast failure; retaining persisted child for recovery: {err:?}"
-                    );
+                match reconcile_pending_child(&mut target, confirmed_status) {
+                    PendingChildResolution::Promote { release_inputs } => {
+                        held_cells::release_for_sweeper(target.parent_tx_hash, release_inputs);
+                        persist_if_still_tracked(store, &target);
+                        info!(
+                            parent_tx_hash = %target.parent_tx_hash,
+                            %child_tx_hash,
+                            bump_count = target.bump_count,
+                            "CPFP child tx confirmed in mempool after send error; promoted pending child"
+                        );
+                    }
+                    PendingChildResolution::Discard { release_inputs } => {
+                        let parent_tx_hash = target.parent_tx_hash;
+                        held_cells::release_for_sweeper(parent_tx_hash, release_inputs);
+                        persist_if_still_tracked(store, &target);
+                        warn!(
+                            %parent_tx_hash,
+                            %child_tx_hash,
+                            "Failed to broadcast CPFP child tx (confirmed absent); cleared pending child and preserved current child: {err:?}"
+                        );
+                    }
+                    PendingChildResolution::Wait => {
+                        warn!(
+                            parent_tx_hash = %target.parent_tx_hash,
+                            %child_tx_hash,
+                            "Ambiguous CPFP child tx broadcast failure; retaining pending and current child for recovery: {err:?}"
+                        );
+                    }
                 }
             }
         }
@@ -1016,10 +1444,6 @@ async fn send_child_tx(
 }
 
 fn cleanup_target<S: SweeperStore>(store: &S, target: &BumpTarget) {
-    if let Some(child) = &target.current_child {
-        held_cells::release_for_sweeper(
-            child.extra_fee_inputs.iter().map(ExtraFeeInput::out_point),
-        );
-    }
+    held_cells::release_all_for_sweeper(target.parent_tx_hash);
     store.delete_bump_target(&target.parent_tx_hash);
 }
