@@ -1289,3 +1289,673 @@ pub(crate) fn expire_external_signing_requests<S: WatchtowerStore>(
         );
     }
 }
+
+#[test]
+fn test_clamp_watchtower_fee_rate_enforces_ceiling() {
+    assert_eq!(
+        clamp_watchtower_fee_rate(1_000, 5_000, 10_000),
+        (5_000, 10_000)
+    );
+    assert_eq!(
+        clamp_watchtower_fee_rate(1_000, 50_000, 10_000),
+        (10_000, 10_000)
+    );
+    // If configured_fee_rate already exceeds max_fee_rate, keep configured_fee_rate.
+    assert_eq!(
+        clamp_watchtower_fee_rate(20_000, 50_000, 10_000),
+        (20_000, 20_000)
+    );
+}
+
+#[test]
+fn test_pending_settlement_does_not_match_revocation_in_flight_check() {
+    #[derive(Default)]
+    struct MemSweeperStore(std::sync::Mutex<Vec<crate::ckb::BumpTarget>>);
+
+    impl crate::ckb::SweeperStore for MemSweeperStore {
+        fn get_bump_target(&self, parent_tx_hash: &Hash256) -> Option<crate::ckb::BumpTarget> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|t| &t.parent_tx_hash == parent_tx_hash)
+                .cloned()
+        }
+        fn insert_bump_target(&self, target: crate::ckb::BumpTarget) {
+            self.0.lock().unwrap().push(target);
+        }
+        fn delete_bump_target(&self, parent_tx_hash: &Hash256) {
+            self.0
+                .lock()
+                .unwrap()
+                .retain(|t| &t.parent_tx_hash != parent_tx_hash);
+        }
+        fn get_all_bump_targets(&self) -> Vec<crate::ckb::BumpTarget> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    let commitment_outpoint = OutPoint::new([0x11; 32].pack(), 0);
+    let tracked = (Hash256::from([0x11; 32]), 0u32);
+    let store = MemSweeperStore::default();
+    let settlement_target = crate::ckb::BumpTarget {
+        parent_tx_hash: [0x22; 32].into(),
+        parent_size: 500,
+        parent_fee: Some(1_000),
+        bump_output_index: 1,
+        bump_output_capacity: 10_000_000_000,
+        tracked_input: Some(tracked),
+        is_revocation: false,
+        registered_at_ms: 1_000,
+        bump_count: 0,
+        current_child: None,
+        pending_child: None,
+        unknown_since_ms: None,
+    };
+    store.insert_bump_target(settlement_target);
+
+    // Settlement check sees the pending settlement.
+    assert_eq!(
+        matching_in_flight_watchtower_targets(&store, &commitment_outpoint, false).len(),
+        1
+    );
+    // Revocation check must NOT be suppressed by a pending settlement.
+    assert!(matching_in_flight_watchtower_targets(&store, &commitment_outpoint, true).is_empty());
+
+    let revocation_target = crate::ckb::BumpTarget {
+        parent_tx_hash: [0x33; 32].into(),
+        parent_size: 500,
+        parent_fee: Some(1_000),
+        bump_output_index: 1,
+        bump_output_capacity: 10_000_000_000,
+        tracked_input: Some(tracked),
+        is_revocation: true,
+        registered_at_ms: 2_000,
+        bump_count: 0,
+        current_child: None,
+        pending_child: None,
+        unknown_since_ms: None,
+    };
+    store.insert_bump_target(revocation_target);
+
+    // Once a revocation tx itself is in flight, revocation check sees it.
+    let revocation_matches =
+        matching_in_flight_watchtower_targets(&store, &commitment_outpoint, true);
+    assert_eq!(revocation_matches.len(), 1);
+    assert_eq!(revocation_matches[0].parent_tx_hash, [0x33; 32].into());
+}
+
+#[derive(Clone)]
+struct RecordingCellCollector {
+    cell: ckb_sdk::traits::LiveCell,
+    collected_count: Arc<Mutex<usize>>,
+    locked_cells: Arc<Mutex<Vec<OutPoint>>>,
+}
+
+impl RecordingCellCollector {
+    fn new(cell: ckb_sdk::traits::LiveCell) -> Self {
+        Self {
+            cell,
+            collected_count: Arc::new(Mutex::new(0)),
+            locked_cells: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CellCollector for RecordingCellCollector {
+    async fn collect_live_cells_async(
+        &mut self,
+        _query: &CellQueryOptions,
+        _apply_changes: bool,
+    ) -> Result<(Vec<ckb_sdk::traits::LiveCell>, u64), ckb_sdk::traits::CellCollectorError> {
+        *self.collected_count.lock().unwrap() += 1;
+        Ok((
+            vec![self.cell.clone()],
+            self.cell.output.capacity().unpack(),
+        ))
+    }
+    fn lock_cell(
+        &mut self,
+        out_point: OutPoint,
+        _: u64,
+    ) -> Result<(), ckb_sdk::traits::CellCollectorError> {
+        self.locked_cells.lock().unwrap().push(out_point);
+        Ok(())
+    }
+    fn apply_tx(
+        &mut self,
+        _: Transaction,
+        _: u64,
+    ) -> Result<(), ckb_sdk::traits::CellCollectorError> {
+        Ok(())
+    }
+    fn reset(&mut self) {}
+}
+
+fn make_test_fee_cell(
+    signer: &LocalSigner,
+    capacity: u64,
+    tx_byte: u8,
+) -> ckb_sdk::traits::LiveCell {
+    ckb_sdk::traits::LiveCell {
+        output: CellOutput::new_builder()
+            .capacity(capacity)
+            .lock(get_script_by_contract(
+                Contract::Secp256k1Lock,
+                signer.pubkey_hash(),
+            ))
+            .build(),
+        output_data: Default::default(),
+        out_point: OutPoint::new(Byte32::from([tx_byte; 32]), 0),
+        block_number: 1,
+        tx_index: 1,
+    }
+}
+
+fn make_test_revocation_data(output_capacity: u64, signer: &LocalSigner) -> RevocationData {
+    RevocationData {
+        commitment_number: 5,
+        aggregated_signature: musig2::CompactSignature::from_bytes(&[1u8; 64]).unwrap(),
+        output: CellOutput::new_builder()
+            .capacity(output_capacity)
+            .lock(get_script_by_contract(
+                Contract::Secp256k1Lock,
+                signer.pubkey_hash(),
+            ))
+            .build(),
+        output_data: Bytes::default(),
+    }
+}
+
+#[test]
+fn test_build_revocation_tx_rejects_inflated_output_capacity() {
+    let signer = LocalSigner::new(SecretKey::from_slice(&[7u8; 32]).unwrap());
+    let commitment_outpoint = OutPoint::new(Byte32::from([0x11; 32]), 0);
+    let commitment_capacity = 200_000_000_000u64;
+    let mut collector =
+        RecordingCellCollector::new(make_test_fee_cell(&signer, 100_000_000_000, 0x22));
+
+    // Inflated output capacity (even by 1 shannon) must be rejected before collecting hot-wallet cells.
+    let inflated = make_test_revocation_data(commitment_capacity + 1, &signer);
+    let err = build_revocation_tx(
+        commitment_outpoint.clone(),
+        commitment_capacity,
+        inflated,
+        [0x33; 32],
+        &signer,
+        &mut collector,
+        1_000,
+        None,
+    )
+    .expect_err("inflated revocation output capacity must be rejected");
+    assert!(
+        err.to_string().contains("exceeds commitment cell capacity"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        *collector.collected_count.lock().unwrap(),
+        0,
+        "must reject before collecting any hot-wallet cells"
+    );
+
+    // Exact commitment capacity succeeds and change = fee_input_cap - fee.
+    let valid = make_test_revocation_data(commitment_capacity, &signer);
+    let tx = build_revocation_tx(
+        commitment_outpoint,
+        commitment_capacity,
+        valid,
+        [0x33; 32],
+        &signer,
+        &mut collector,
+        1_000,
+        None,
+    )
+    .expect("exact commitment capacity must succeed");
+    assert_eq!(tx.outputs().len(), 2);
+    let rev_cap: u64 = tx.outputs().get(0).unwrap().capacity().unpack();
+    let change_cap: u64 = tx.outputs().get(1).unwrap().capacity().unpack();
+    assert_eq!(rev_cap, commitment_capacity);
+    let expected_fee = FeeCalculator::new(1_000).fee(tx.data().serialized_size_in_block() as u64);
+    assert_eq!(change_cap, 100_000_000_000 - expected_fee);
+}
+
+#[test]
+fn test_compute_revocation_fee_rbf_replaces_settlement_and_child() {
+    let rbf = RevocationRbfContext {
+        min_pool_fee_rate: 1_000,
+        max_fee_rate: 15_000,
+        conflicts: vec![InFlightConflict {
+            parent_fee: 1_000,
+            parent_size: 500,
+            parent_min_replace_fee: Some(6_500),
+            active_children: vec![(5_000, 300)],
+        }],
+    };
+    // Revocation tx is larger than parent (700B vs 500B).
+    // Required fee: max(parent_fee+child_fee+pool_inc = 6700, mrf+extra_size_fee = 6700,
+    // parent_rate_min = 1401, pkg_rate_min = 5251) = 6700 <= max_fee (10500).
+    let fee = compute_revocation_fee(1_000, 700, Some(&rbf)).expect("RBF fee within ceiling");
+    assert_eq!(fee, 6_700);
+
+    // When `parent_min_replace_fee` is None (e.g. Status::Proposed), conflict fees + pool increment
+    // still ensure RBF replacement succeeds.
+    let rbf_proposed = RevocationRbfContext {
+        min_pool_fee_rate: 1_000,
+        max_fee_rate: 15_000,
+        conflicts: vec![InFlightConflict {
+            parent_fee: 1_000,
+            parent_size: 500,
+            parent_min_replace_fee: None,
+            active_children: vec![(5_000, 300)],
+        }],
+    };
+    let fee_proposed =
+        compute_revocation_fee(1_000, 700, Some(&rbf_proposed)).expect("Proposed RBF fee");
+    assert_eq!(fee_proposed, 6_700);
+
+    // If required RBF fee exceeds max_fee_rate ceiling, return an error instead of draining wallet.
+    let rbf_capped = RevocationRbfContext {
+        min_pool_fee_rate: 1_000,
+        max_fee_rate: 5_000, // max_fee for 700B = 3500 < 6700
+        conflicts: rbf.conflicts.clone(),
+    };
+    let err = compute_revocation_fee(1_000, 700, Some(&rbf_capped))
+        .expect_err("RBF fee above ceiling must be rejected");
+    assert!(
+        err.to_string().contains("exceeds max fee"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn test_build_revocation_tx_pays_rbf_fee_for_in_flight_settlement() {
+    let signer = LocalSigner::new(SecretKey::from_slice(&[8u8; 32]).unwrap());
+    let commitment_outpoint = OutPoint::new(Byte32::from([0x12; 32]), 0);
+    let commitment_capacity = 200_000_000_000u64;
+    let fee_input_capacity = 100_000_000_000u64;
+    let mut collector =
+        RecordingCellCollector::new(make_test_fee_cell(&signer, fee_input_capacity, 0x23));
+
+    let rbf = RevocationRbfContext {
+        min_pool_fee_rate: 1_000,
+        max_fee_rate: 100_000,
+        conflicts: vec![InFlightConflict {
+            parent_fee: 2_000,
+            parent_size: 500,
+            parent_min_replace_fee: Some(12_500),
+            active_children: vec![(10_000, 350)],
+        }],
+    };
+    let rev_data = make_test_revocation_data(commitment_capacity, &signer);
+    let tx = build_revocation_tx(
+        commitment_outpoint,
+        commitment_capacity,
+        rev_data,
+        [0x44; 32],
+        &signer,
+        &mut collector,
+        1_000,
+        Some(&rbf),
+    )
+    .expect("RBF revocation tx must build");
+    let tx_size = tx.data().serialized_size_in_block() as u64;
+    let change_cap: u64 = tx.outputs().get(1).unwrap().capacity().unpack();
+    let paid_fee = fee_input_capacity - change_cap;
+    let expected_fee = compute_revocation_fee(1_000, tx_size, Some(&rbf)).unwrap();
+    assert_eq!(paid_fee, expected_fee);
+    assert!(
+        paid_fee >= 12_000 + FeeCalculator::new(1_000).fee(tx_size),
+        "paid fee {paid_fee} must cover settlement + child + min_fee({tx_size})"
+    );
+}
+
+#[test]
+fn test_collect_revocation_rbf_context_filters_non_mempool_and_handles_rpc_err() {
+    let settlement_hash: Hash256 = [0x41; 32].into();
+    let child_hash: Hash256 = [0x42; 32].into();
+    let pending_child_hash: Hash256 = [0x44; 32].into();
+    let dead_settlement_hash: Hash256 = [0x43; 32].into();
+    let tracked = (Hash256::from([0x11; 32]), 0u32);
+
+    let targets = vec![
+        crate::ckb::BumpTarget {
+            parent_tx_hash: settlement_hash,
+            parent_size: 500,
+            parent_fee: Some(1_000),
+            bump_output_index: 1,
+            bump_output_capacity: 10_000_000_000,
+            tracked_input: Some(tracked),
+            is_revocation: false,
+            registered_at_ms: 1_000,
+            bump_count: 1,
+            current_child: Some(crate::ckb::sweeper::ChildBumpState {
+                tx_hash: child_hash,
+                fee: 4_000,
+                size: 300,
+                extra_fee_inputs: vec![],
+                sent_at_ms: 2_000,
+            }),
+            pending_child: Some(crate::ckb::sweeper::ChildBumpState {
+                tx_hash: pending_child_hash,
+                fee: 6_000,
+                size: 320,
+                extra_fee_inputs: vec![],
+                sent_at_ms: 3_000,
+            }),
+            unknown_since_ms: None,
+        },
+        crate::ckb::BumpTarget {
+            parent_tx_hash: dead_settlement_hash,
+            parent_size: 500,
+            parent_fee: Some(1_000),
+            bump_output_index: 1,
+            bump_output_capacity: 10_000_000_000,
+            tracked_input: Some(tracked),
+            is_revocation: false,
+            registered_at_ms: 1_000,
+            bump_count: 0,
+            current_child: None,
+            pending_child: None,
+            unknown_since_ms: None,
+        },
+    ];
+
+    // Case 1: pending_child replaced current_child in mempool -> picks pending_child.
+    let lookup = collect_revocation_rbf_context_with_lookup(&targets, 1_000, 50_000, |hash| {
+        if *hash == settlement_hash {
+            Ok(Some(TxPoolEntryInfo {
+                status: Status::Pending,
+                fee: Some(1_200),
+                min_replace_fee: Some(7_700),
+            }))
+        } else if *hash == pending_child_hash {
+            Ok(Some(TxPoolEntryInfo {
+                status: Status::Pending,
+                fee: Some(6_000),
+                min_replace_fee: Some(6_320),
+            }))
+        } else {
+            Ok(Some(TxPoolEntryInfo {
+                status: Status::Rejected,
+                fee: None,
+                min_replace_fee: None,
+            }))
+        }
+    });
+    assert!(!lookup.had_rpc_error);
+    assert_eq!(lookup.context.conflicts.len(), 1);
+    assert_eq!(lookup.context.conflicts[0].parent_fee, 1_200);
+    assert_eq!(
+        lookup.context.conflicts[0].parent_min_replace_fee,
+        Some(7_700)
+    );
+    assert_eq!(
+        lookup.context.conflicts[0].active_children,
+        vec![(6_000, 320)]
+    );
+
+    // Case 2: Transient RPC error falls back conservatively to the highest-fee tracked child
+    // without double-counting current_child + pending_child.
+    let fallback_lookup =
+        collect_revocation_rbf_context_with_lookup(&targets[..1], 1_000, 50_000, |_| Err(()));
+    assert!(fallback_lookup.had_rpc_error);
+    assert_eq!(fallback_lookup.context.conflicts.len(), 1);
+    assert_eq!(fallback_lookup.context.conflicts[0].parent_fee, 1_000);
+    assert_eq!(
+        fallback_lookup.context.conflicts[0].active_children,
+        vec![(6_000, 320)]
+    );
+}
+
+#[test]
+fn test_cancelled_settlement_cache_preserves_rbf_across_tick_2_after_store_delete() {
+    let commitment_outpoint = OutPoint::new(Byte32::from([0x61; 32]), 0);
+    let settlement_hash: Hash256 = [0x62; 32].into();
+    let tracked = (Hash256::from([0x61; 32]), 0u32);
+    let settlement_target = crate::ckb::BumpTarget {
+        parent_tx_hash: settlement_hash,
+        parent_size: 500,
+        parent_fee: Some(1_000),
+        bump_output_index: 1,
+        bump_output_capacity: 10_000_000_000,
+        tracked_input: Some(tracked),
+        is_revocation: false,
+        registered_at_ms: 1_000,
+        bump_count: 1,
+        current_child: None,
+        pending_child: None,
+        unknown_since_ms: None,
+    };
+    let cache = CancelledSettlementCache::default();
+
+    // Tick 1: settlement is in sweeper_store; CancelTrackedInput will delete it from store.
+    let tick1_targets = cache.merge_and_record(&commitment_outpoint, vec![settlement_target]);
+    assert_eq!(tick1_targets.len(), 1);
+
+    // Tick 2: sweeper_store is now empty (deleted by CancelTrackedInput), but Tick 1 failed
+    // to send revocation. Cache still provides the settlement so RBF fee is computed.
+    let tick2_targets = cache.merge_and_record(&commitment_outpoint, vec![]);
+    assert_eq!(tick2_targets.len(), 1);
+    let tick2_lookup =
+        collect_revocation_rbf_context_with_lookup(&tick2_targets, 1_000, 50_000, |hash| {
+            assert_eq!(*hash, settlement_hash);
+            Ok(Some(TxPoolEntryInfo {
+                status: Status::Pending,
+                fee: Some(1_000),
+                min_replace_fee: Some(9_500),
+            }))
+        });
+    assert_eq!(tick2_lookup.context.conflicts.len(), 1);
+    let tick2_fee =
+        compute_revocation_fee(1_000, 700, Some(&tick2_lookup.context)).expect("RBF fee");
+    assert!(
+        tick2_fee >= 9_700,
+        "Tick 2 must still pay RBF fee, got {tick2_fee}"
+    );
+
+    // Once revocation succeeds (or CKB confirms gone), clear removes the cached entry.
+    cache.clear(&commitment_outpoint);
+    assert!(cache
+        .merge_and_record(&commitment_outpoint, vec![])
+        .is_empty());
+}
+
+#[test]
+fn test_build_revocation_tx_releases_watchtower_holds_on_error() {
+    let signer = LocalSigner::new(SecretKey::from_slice(&[10u8; 32]).unwrap());
+    let commitment_outpoint = OutPoint::new(Byte32::from([0x71; 32]), 0);
+    let commitment_capacity = 200_000_000_000u64;
+    // Fee cell is too small (1 CKB < 61 CKB change min capacity) so build_revocation_tx fails
+    // with "Not enough capacity" AFTER collect_live_cells holds it.
+    let tiny_fee_cell = make_test_fee_cell(&signer, 100_000_000, 0x72);
+    let tiny_outpoint = tiny_fee_cell.out_point.clone();
+
+    #[derive(Clone)]
+    struct HoldingCollector(ckb_sdk::traits::LiveCell);
+    #[async_trait::async_trait]
+    impl CellCollector for HoldingCollector {
+        async fn collect_live_cells_async(
+            &mut self,
+            _query: &CellQueryOptions,
+            _apply_changes: bool,
+        ) -> Result<(Vec<ckb_sdk::traits::LiveCell>, u64), ckb_sdk::traits::CellCollectorError>
+        {
+            crate::ckb::held_cells::hold_for_watchtower(
+                std::iter::once(self.0.out_point.clone()),
+                crate::now_timestamp_as_millis_u64(),
+            );
+            Ok((vec![self.0.clone()], self.0.output.capacity().unpack()))
+        }
+        fn lock_cell(
+            &mut self,
+            _: OutPoint,
+            _: u64,
+        ) -> Result<(), ckb_sdk::traits::CellCollectorError> {
+            Ok(())
+        }
+        fn apply_tx(
+            &mut self,
+            _: Transaction,
+            _: u64,
+        ) -> Result<(), ckb_sdk::traits::CellCollectorError> {
+            Ok(())
+        }
+        fn reset(&mut self) {}
+    }
+
+    let mut collector = HoldingCollector(tiny_fee_cell);
+    let rev_data = make_test_revocation_data(commitment_capacity, &signer);
+    let err = build_revocation_tx(
+        commitment_outpoint,
+        commitment_capacity,
+        rev_data,
+        [0x73; 32],
+        &signer,
+        &mut collector,
+        1_000,
+        None,
+    )
+    .expect_err("tiny fee cell must fail with Not enough capacity");
+    assert!(err.to_string().contains("Not enough capacity"));
+
+    // Verify the held cell was released (lock_held must NOT lock tiny_outpoint).
+    let mut probe = RecordingCellCollector::new(make_test_fee_cell(&signer, 100_000_000_000, 0x74));
+    crate::ckb::held_cells::lock_held(&mut probe, crate::now_timestamp_as_millis_u64()).unwrap();
+    assert!(
+        !probe.locked_cells.lock().unwrap().contains(&tiny_outpoint),
+        "failed build_revocation_tx must release watchtower hold on collected fee cells"
+    );
+}
+
+#[test]
+fn test_classify_local_send_tx_error_handles_1107_and_ambiguous_errors() {
+    let dup_err = ckb_sdk::RpcError::Rpc(jsonrpc_core::Error {
+        code: jsonrpc_core::ErrorCode::ServerError(-1107),
+        message: "PoolRejectedDuplicatedTransaction".to_string(),
+        data: None,
+    });
+    assert_eq!(
+        classify_local_send_tx_error(&dup_err, || panic!("should not query RPC on -1107")),
+        LocalSendTxErrorAction::HoldAndRegisterSweeper
+    );
+
+    let rbf_err = ckb_sdk::RpcError::Rpc(jsonrpc_core::Error {
+        code: jsonrpc_core::ErrorCode::ServerError(-1111),
+        message: "PoolRejectedRBF".to_string(),
+        data: None,
+    });
+    assert_eq!(
+        classify_local_send_tx_error(&rbf_err, || panic!("should not query RPC on -1111")),
+        LocalSendTxErrorAction::ReleaseHold
+    );
+
+    let timeout_err = ckb_sdk::RpcError::Other(anyhow!("request timed out"));
+    assert_eq!(
+        classify_local_send_tx_error(&timeout_err, || Ok(None)),
+        LocalSendTxErrorAction::ReleaseHold
+    );
+    assert_eq!(
+        classify_local_send_tx_error(&timeout_err, || Ok(Some(Status::Rejected))),
+        LocalSendTxErrorAction::ReleaseHold
+    );
+    assert_eq!(
+        classify_local_send_tx_error(&timeout_err, || Ok(Some(Status::Unknown))),
+        LocalSendTxErrorAction::ReleaseHold
+    );
+    assert_eq!(
+        classify_local_send_tx_error(&timeout_err, || Ok(Some(Status::Pending))),
+        LocalSendTxErrorAction::HoldAndRegisterSweeper
+    );
+    assert_eq!(
+        classify_local_send_tx_error(&timeout_err, || Ok(Some(Status::Proposed))),
+        LocalSendTxErrorAction::HoldAndRegisterSweeper
+    );
+    assert_eq!(
+        classify_local_send_tx_error(&timeout_err, || Err(())),
+        LocalSendTxErrorAction::HoldAndRegisterSweeper
+    );
+    assert_eq!(
+        classify_local_send_tx_error(&timeout_err, || Ok(Some(Status::Committed))),
+        LocalSendTxErrorAction::HoldOnly
+    );
+}
+
+#[test]
+fn test_handle_local_send_tx_error_holds_on_1107_and_timeout_and_releases_on_absent() {
+    let signer = LocalSigner::new(SecretKey::from_slice(&[9u8; 32]).unwrap());
+    let commitment_outpoint = OutPoint::new(Byte32::from([0x51; 32]), 0);
+    let fee_cell = make_test_fee_cell(&signer, 100_000_000_000, 0x52);
+    let tx = Transaction::default()
+        .as_advanced_builder()
+        .input(
+            CellInput::new_builder()
+                .previous_output(commitment_outpoint.clone())
+                .build(),
+        )
+        .input(
+            CellInput::new_builder()
+                .previous_output(fee_cell.out_point.clone())
+                .build(),
+        )
+        .build();
+
+    // Case 1: -1107 must call hold_sent (locking inputs in collector).
+    let mut collector = RecordingCellCollector::new(fee_cell.clone());
+    let dup_err = ckb_sdk::RpcError::Rpc(jsonrpc_core::Error {
+        code: jsonrpc_core::ErrorCode::ServerError(-1107),
+        message: "PoolRejectedDuplicatedTransaction".to_string(),
+        data: None,
+    });
+    let action = handle_local_send_tx_error_with_lookup(
+        &tx,
+        &dup_err,
+        &mut collector,
+        None,
+        commitment_outpoint.clone(),
+        true,
+        || panic!("should not query RPC on -1107"),
+    );
+    assert_eq!(action, LocalSendTxErrorAction::HoldAndRegisterSweeper);
+    assert_eq!(
+        collector.locked_cells.lock().unwrap().len(),
+        2,
+        "-1107 must call hold_sent and lock tx inputs"
+    );
+
+    // Case 2: timeout + status check failure must keep hold (call hold_sent).
+    let mut collector2 = RecordingCellCollector::new(fee_cell.clone());
+    let timeout_err = ckb_sdk::RpcError::Other(anyhow!("timed out"));
+    let action2 = handle_local_send_tx_error_with_lookup(
+        &tx,
+        &timeout_err,
+        &mut collector2,
+        None,
+        commitment_outpoint.clone(),
+        false,
+        || Err(()),
+    );
+    assert_eq!(action2, LocalSendTxErrorAction::HoldAndRegisterSweeper);
+    assert_eq!(
+        collector2.locked_cells.lock().unwrap().len(),
+        2,
+        "ambiguous error with failed status check must keep holds"
+    );
+
+    // Case 3: timeout + CKB confirms absent (Ok(None)) releases hold without locking.
+    let mut collector3 = RecordingCellCollector::new(fee_cell);
+    let action3 = handle_local_send_tx_error_with_lookup(
+        &tx,
+        &timeout_err,
+        &mut collector3,
+        None,
+        commitment_outpoint,
+        false,
+        || Ok(None),
+    );
+    assert_eq!(action3, LocalSendTxErrorAction::ReleaseHold);
+    assert!(
+        collector3.locked_cells.lock().unwrap().is_empty(),
+        "confirmed absent tx must release holds and not lock"
+    );
+}

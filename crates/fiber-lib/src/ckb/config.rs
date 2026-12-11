@@ -25,6 +25,11 @@ use {ckb_hash::blake2b_256, secp256k1::SECP256K1};
 use std::path::PathBuf;
 
 pub const DEFAULT_CKB_BASE_DIR_NAME: &str = "ckb";
+pub const DEFAULT_WATCHTOWER_FEE_RATE: u64 = 1000;
+pub const DEFAULT_SWEEPER_ENABLED: bool = true;
+pub const DEFAULT_SWEEPER_FEE_BUMP_PERCENT: u64 = 20;
+pub const DEFAULT_SWEEPER_BUMP_INTERVAL_SECONDS: u64 = 60;
+pub const DEFAULT_SWEEPER_MAX_FEE_RATE: u64 = 20_000;
 const DEFAULT_CKB_NODE_RPC_URL: &str = "http://127.0.0.1:8114";
 #[cfg(not(target_arch = "wasm32"))]
 const ENV_FIBER_SECRET_KEY_PASSWORD: &str = "FIBER_SECRET_KEY_PASSWORD";
@@ -65,6 +70,56 @@ pub struct CkbConfig {
         help = "polling interval for ckb tx tracing actor in milliseconds [default: 4000]"
     )]
     pub tx_tracing_polling_interval_ms: u64,
+
+    /// Fee rate (in shannons/KB) used by the watchtower when building revocation and settlement transactions.
+    #[default(DEFAULT_WATCHTOWER_FEE_RATE)]
+    #[arg(
+        name = "CKB_WATCHTOWER_FEE_RATE",
+        long = "ckb-watchtower-fee-rate",
+        env,
+        help = "fee rate in shannons/KB for watchtower transactions [default: 1000]"
+    )]
+    pub watchtower_fee_rate: u64,
+
+    /// Whether to enable automatic CPFP fee bumping (sweeper) for unconfirmed transactions.
+    #[default(DEFAULT_SWEEPER_ENABLED)]
+    #[arg(
+        name = "CKB_SWEEPER_ENABLED",
+        long = "ckb-sweeper-enabled",
+        env,
+        help = "enable automatic CPFP fee bumping (sweeper) for unconfirmed transactions [default: true]"
+    )]
+    pub sweeper_enabled: bool,
+
+    /// Percentage to increase the effective package fee rate on each CPFP/RBF bump.
+    #[default(DEFAULT_SWEEPER_FEE_BUMP_PERCENT)]
+    #[arg(
+        name = "CKB_SWEEPER_FEE_BUMP_PERCENT",
+        long = "ckb-sweeper-fee-bump-percent",
+        env,
+        help = "percentage increase in effective package fee rate per CPFP bump [default: 20]"
+    )]
+    pub sweeper_fee_bump_percent: u64,
+
+    /// Minimum interval (in seconds) between consecutive CPFP fee bumps for the same transaction.
+    #[default(DEFAULT_SWEEPER_BUMP_INTERVAL_SECONDS)]
+    #[arg(
+        name = "CKB_SWEEPER_BUMP_INTERVAL_SECONDS",
+        long = "ckb-sweeper-bump-interval-seconds",
+        env,
+        help = "interval in seconds between CPFP fee bumps [default: 60]"
+    )]
+    pub sweeper_bump_interval_seconds: u64,
+
+    /// Maximum effective fee rate (in shannons/KB) the sweeper is allowed to pay.
+    #[default(DEFAULT_SWEEPER_MAX_FEE_RATE)]
+    #[arg(
+        name = "CKB_SWEEPER_MAX_FEE_RATE",
+        long = "ckb-sweeper-max-fee-rate",
+        env,
+        help = "maximum effective fee rate in shannons/KB for sweeper CPFP bumps [default: 20000]"
+    )]
+    pub sweeper_max_fee_rate: u64,
 
     /// Use an external shell command to build funding tx.
     ///

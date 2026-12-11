@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cch::{CchOrderStore, CchStoreError};
+use crate::ckb::sweeper::{BumpTarget, SweeperStore};
 use crate::fiber::gossip::GossipMessageStore;
 use crate::fiber::onchain_tlc_reconcile::OnChainTlcSettlement;
 use crate::fiber::types::HoldTlc;
@@ -944,6 +945,13 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
             {
                 errors.insert(
                     "CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX: deserialization failed".to_string(),
+                );
+            }
+            SWEEPER_BUMP_TARGET_PREFIX => {
+                check_deserialization::<BumpTarget>(
+                    &value,
+                    "SWEEPER_BUMP_TARGET_PREFIX",
+                    &mut errors,
                 );
             }
             _ => {}
@@ -3769,6 +3777,74 @@ impl CchOrderStore for Store {
         let mut batch = self.batch();
         batch.delete(key);
         batch.commit();
+    }
+}
+
+static WARNED_CORRUPT_BUMP_TARGETS: std::sync::LazyLock<std::sync::Mutex<HashSet<Vec<u8>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn warn_corrupt_bump_target_once(key: &[u8], err: &bincode::Error) {
+    let should_log = WARNED_CORRUPT_BUMP_TARGETS
+        .lock()
+        .map(|mut warned| warned.insert(key.to_vec()))
+        .unwrap_or(true);
+    if should_log {
+        tracing::error!(
+            key = hex::encode(key),
+            "Skipping unreadable sweeper BumpTarget record (suppressing repeat logs): {err}"
+        );
+    }
+}
+
+impl SweeperStore for Store {
+    fn get_bump_target(&self, parent_tx_hash: &Hash256) -> Option<BumpTarget> {
+        let key = [&[SWEEPER_BUMP_TARGET_PREFIX], parent_tx_hash.as_ref()].concat();
+        self.get(&key).and_then(|v| match bincode::deserialize(&v) {
+            Ok(target) => Some(target),
+            Err(err) => {
+                warn_corrupt_bump_target_once(&key, &err);
+                None
+            }
+        })
+    }
+
+    fn insert_bump_target(&self, target: BumpTarget) {
+        let key = [
+            &[SWEEPER_BUMP_TARGET_PREFIX],
+            target.parent_tx_hash.as_ref(),
+        ]
+        .concat();
+        if let Ok(mut warned) = WARNED_CORRUPT_BUMP_TARGETS.lock() {
+            warned.remove(&key);
+        }
+        let val = bincode::serialize(&target).expect("serialize BumpTarget should be ok");
+        let mut batch = self.batch();
+        batch.put(key, val);
+        batch.commit();
+    }
+
+    fn delete_bump_target(&self, parent_tx_hash: &Hash256) {
+        let key = [&[SWEEPER_BUMP_TARGET_PREFIX], parent_tx_hash.as_ref()].concat();
+        if let Ok(mut warned) = WARNED_CORRUPT_BUMP_TARGETS.lock() {
+            warned.remove(&key);
+        }
+        let mut batch = self.batch();
+        batch.delete(key);
+        batch.commit();
+    }
+
+    fn get_all_bump_targets(&self) -> Vec<BumpTarget> {
+        const PREFIX: [u8; 1] = [SWEEPER_BUMP_TARGET_PREFIX];
+        self.collect_by_prefix(&PREFIX)
+            .into_iter()
+            .filter_map(|kv| match bincode::deserialize(&kv.value) {
+                Ok(target) => Some(target),
+                Err(err) => {
+                    warn_corrupt_bump_target_once(&kv.key, &err);
+                    None
+                }
+            })
+            .collect()
     }
 }
 
