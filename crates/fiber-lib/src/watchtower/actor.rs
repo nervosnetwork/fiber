@@ -324,13 +324,33 @@ fn clamp_watchtower_fee_rate(
     (base.max(pool_min_fee_rate).min(ceiling), ceiling)
 }
 
+const FALLBACK_MIN_POOL_FEE_RATE: u64 = 1_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WatchtowerFeeParams {
+    pub(crate) fee_rate: u64,
+    pub(crate) min_pool_fee_rate: u64,
+    pub(crate) max_fee_rate: u64,
+}
+
+impl WatchtowerFeeParams {
+    #[cfg(test)]
+    pub(crate) fn from_fee_rate(fee_rate: u64) -> Self {
+        Self {
+            fee_rate,
+            min_pool_fee_rate: FALLBACK_MIN_POOL_FEE_RATE,
+            max_fee_rate: fee_rate,
+        }
+    }
+}
+
 /// Resolve the initial fee rate (shannons/KB) for watchtower transactions by taking
 /// `max(configured_fee_rate, tx_pool_info.min_fee_rate)` clamped to `max(configured_fee_rate, max_fee_rate)`.
-fn resolve_watchtower_fee_rate(
+fn resolve_watchtower_fee_params(
     ckb_client: &CkbRpcClient,
     configured_fee_rate: u64,
     max_fee_rate: u64,
-) -> u64 {
+) -> WatchtowerFeeParams {
     let base = configured_fee_rate.max(1);
     match ckb_client.tx_pool_info() {
         Ok(info) => {
@@ -344,15 +364,349 @@ fn resolve_watchtower_fee_rate(
                     "CKB tx_pool_info min_fee_rate exceeds watchtower fee ceiling; clamping"
                 );
             }
-            resolved
+            WatchtowerFeeParams {
+                fee_rate: resolved,
+                min_pool_fee_rate: pool_min,
+                max_fee_rate: ceiling,
+            }
         }
         Err(err) => {
+            let ceiling = max_fee_rate.max(base);
             tracing::debug!(
                 "Failed to query CKB tx_pool_info for watchtower fee rate; using configured {base}: {err:?}"
             );
-            base
+            WatchtowerFeeParams {
+                fee_rate: base,
+                min_pool_fee_rate: FALLBACK_MIN_POOL_FEE_RATE,
+                max_fee_rate: ceiling,
+            }
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TxPoolEntryInfo {
+    status: Status,
+    fee: Option<u64>,
+    min_replace_fee: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InFlightConflict {
+    parent_fee: u64,
+    parent_size: u64,
+    parent_min_replace_fee: Option<u64>,
+    active_children: Vec<(u64, u64)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RevocationRbfContext {
+    min_pool_fee_rate: u64,
+    max_fee_rate: u64,
+    conflicts: Vec<InFlightConflict>,
+}
+
+fn obsolete_settlement_targets(
+    store: &(dyn SweeperStore + Send + Sync),
+    commitment_outpoint: &OutPoint,
+) -> Vec<crate::ckb::BumpTarget> {
+    store
+        .find_bump_targets_by_tracked_input(commitment_outpoint)
+        .into_iter()
+        .filter(|target| !target.is_revocation)
+        .collect()
+}
+
+fn collect_revocation_rbf_context_with_lookup(
+    targets: &[crate::ckb::BumpTarget],
+    min_pool_fee_rate: u64,
+    max_fee_rate: u64,
+    mut get_tx: impl FnMut(&Hash256) -> Result<Option<TxPoolEntryInfo>, ()>,
+) -> RevocationRbfContext {
+    let mut conflicts = Vec::new();
+    for target in targets {
+        let (parent_fee, parent_min_replace_fee, check_children) =
+            match get_tx(&target.parent_tx_hash) {
+                Ok(Some(info)) if matches!(info.status, Status::Pending | Status::Proposed) => (
+                    info.fee.or(target.parent_fee).unwrap_or(0),
+                    info.min_replace_fee,
+                    true,
+                ),
+                Ok(_) => continue,
+                Err(()) => {
+                    // Conservative fallback on transient RPC lookup failure: assume the tracked
+                    // settlement and its child may still be in the mempool so we do not underpay.
+                    (target.parent_fee.unwrap_or(0), None, false)
+                }
+            };
+
+        let mut active_children = Vec::new();
+        let mut seen_children = HashSet::new();
+        let mut uncertain_child: Option<(u64, u64)> = None;
+        for child in target
+            .current_child
+            .iter()
+            .chain(target.pending_child.iter())
+        {
+            if !seen_children.insert(child.tx_hash) {
+                continue;
+            }
+            if !check_children {
+                // Only one child can spend the settlement's bump output in the mempool at once;
+                // take the highest-fee tracked child on fallback rather than double-counting both slots.
+                if uncertain_child.is_none_or(|(fee, _)| child.fee > fee) {
+                    uncertain_child = Some((child.fee, child.size.max(1)));
+                }
+                continue;
+            }
+            match get_tx(&child.tx_hash) {
+                Ok(Some(child_info))
+                    if matches!(child_info.status, Status::Pending | Status::Proposed) =>
+                {
+                    let child_fee = child_info.fee.unwrap_or(child.fee);
+                    active_children.push((child_fee, child.size.max(1)));
+                }
+                Ok(_) => {}
+                Err(()) => {
+                    if uncertain_child.is_none_or(|(fee, _)| child.fee > fee) {
+                        uncertain_child = Some((child.fee, child.size.max(1)));
+                    }
+                }
+            }
+        }
+        if active_children.is_empty() {
+            if let Some(child) = uncertain_child {
+                active_children.push(child);
+            }
+        }
+
+        conflicts.push(InFlightConflict {
+            parent_fee,
+            parent_size: target.parent_size.max(1),
+            parent_min_replace_fee,
+            active_children,
+        });
+    }
+
+    RevocationRbfContext {
+        min_pool_fee_rate,
+        max_fee_rate,
+        conflicts,
+    }
+}
+
+fn collect_revocation_rbf_context(
+    targets: &[crate::ckb::BumpTarget],
+    ckb_client: &CkbRpcClient,
+    min_pool_fee_rate: u64,
+    max_fee_rate: u64,
+) -> RevocationRbfContext {
+    collect_revocation_rbf_context_with_lookup(
+        targets,
+        min_pool_fee_rate,
+        max_fee_rate,
+        |tx_hash| {
+            ckb_client
+                .get_transaction((*tx_hash).into())
+                .map(|opt| {
+                    opt.map(|resp| TxPoolEntryInfo {
+                        status: resp.tx_status.status,
+                        fee: resp.fee.map(|f| f.value()),
+                        min_replace_fee: resp.min_replace_fee.map(|f| f.value()),
+                    })
+                })
+                .map_err(|_| ())
+        },
+    )
+}
+
+fn compute_revocation_fee(
+    base_fee_rate: u64,
+    tx_size: u64,
+    rbf: Option<&RevocationRbfContext>,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let base_fee = FeeCalculator::new(base_fee_rate).fee(tx_size);
+    let Some(rbf) = rbf else {
+        return Ok(base_fee);
+    };
+    if rbf.conflicts.is_empty() {
+        return Ok(base_fee);
+    }
+
+    let fee_ceiling_rate = rbf.max_fee_rate.max(base_fee_rate);
+    let max_fee = FeeCalculator::new(fee_ceiling_rate).fee(tx_size);
+    let pool_increment = FeeCalculator::new(rbf.min_pool_fee_rate).fee(tx_size);
+    let tx_size_128 = u128::from(tx_size);
+    let mut required_fee = u128::from(base_fee);
+
+    for conflict in &rbf.conflicts {
+        let parent_fee = u128::from(conflict.parent_fee);
+        let parent_size = u128::from(conflict.parent_size.max(1));
+
+        // CKB RBF rule 1 (fee rate against direct conflict):
+        // new_fee * parent_size > parent_fee * tx_size
+        let parent_rate_min = parent_fee
+            .saturating_mul(tx_size_128)
+            .checked_div(parent_size)
+            .unwrap_or(0)
+            .saturating_add(1);
+        required_fee = required_fee.max(parent_rate_min);
+
+        let mut conflict_total_fee = parent_fee;
+        let mut conflict_total_size = parent_size;
+        for &(child_fee, child_size) in &conflict.active_children {
+            conflict_total_fee = conflict_total_fee.saturating_add(u128::from(child_fee));
+            conflict_total_size = conflict_total_size.saturating_add(u128::from(child_size.max(1)));
+        }
+
+        // CKB RBF rule 2 (absolute fee increment over all evicted txs):
+        // new_fee >= sum(conflict_fees) + ceil(min_pool_fee_rate * tx_size / 1000)
+        let pkg_increment_min = conflict_total_fee.saturating_add(u128::from(pool_increment));
+        required_fee = required_fee.max(pkg_increment_min);
+
+        // Strictly beat the combined package fee rate as well.
+        let pkg_rate_min = conflict_total_fee
+            .saturating_mul(tx_size_128)
+            .checked_div(conflict_total_size)
+            .unwrap_or(0)
+            .saturating_add(1);
+        required_fee = required_fee.max(pkg_rate_min);
+
+        // Honor CKB's reported `min_replace_fee` on the conflicting parent tx (which includes
+        // all in-mempool descendants), adjusting when the revocation tx is larger than parent.
+        if let Some(mrf) = conflict.parent_min_replace_fee {
+            let extra_size = tx_size.saturating_sub(conflict.parent_size);
+            let extra_fee = u128::from(FeeCalculator::new(rbf.min_pool_fee_rate).fee(extra_size));
+            let mrf_adjusted = u128::from(mrf).saturating_add(extra_fee);
+            required_fee = required_fee.max(mrf_adjusted);
+        }
+    }
+
+    if required_fee > u128::from(max_fee) {
+        return Err(anyhow!(
+            "required revocation RBF fee {} exceeds max fee {} at ceiling rate {}",
+            required_fee,
+            max_fee,
+            fee_ceiling_rate
+        )
+        .into());
+    }
+
+    u64::try_from(required_fee).map_err(|_| {
+        Box::new(ArithmeticError::new(
+            "revocation fee does not fit into u64".to_string(),
+        )) as Box<dyn std::error::Error>
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalSendTxErrorAction {
+    /// Transaction is in mempool or status is uncertain; keep cell holds and register with sweeper.
+    HoldAndRegisterSweeper,
+    /// Transaction is already committed on-chain; keep cell holds for this round without sweeper.
+    HoldOnly,
+    /// Transaction was definitively rejected or confirmed absent from CKB; release cell holds.
+    ReleaseHold,
+}
+
+fn classify_local_send_tx_error(
+    err: &ckb_sdk::RpcError,
+    get_tx_status: impl FnOnce() -> Result<Option<Status>, ()>,
+) -> LocalSendTxErrorAction {
+    if matches!(err, ckb_sdk::RpcError::Rpc(e) if e.code.code() == -1107) {
+        return LocalSendTxErrorAction::HoldAndRegisterSweeper;
+    }
+    if is_definitive_send_tx_rpc_rejection(err) {
+        return LocalSendTxErrorAction::ReleaseHold;
+    }
+    match get_tx_status() {
+        Ok(None) | Ok(Some(Status::Rejected | Status::Unknown)) => {
+            LocalSendTxErrorAction::ReleaseHold
+        }
+        Ok(Some(Status::Committed)) => LocalSendTxErrorAction::HoldOnly,
+        Ok(Some(Status::Pending | Status::Proposed)) | Err(()) => {
+            LocalSendTxErrorAction::HoldAndRegisterSweeper
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_local_send_tx_error_with_lookup(
+    tx: &TransactionView,
+    err: &ckb_sdk::RpcError,
+    cell_collector: &mut dyn CellCollector,
+    sweeper: Option<&ActorRef<SweeperMessage>>,
+    commitment_outpoint: OutPoint,
+    is_revocation: bool,
+    get_tx_status: impl FnOnce() -> Result<Option<Status>, ()>,
+) -> LocalSendTxErrorAction {
+    let tx_hash: ckb_types::H256 = tx.hash().unpack();
+    let action = classify_local_send_tx_error(err, get_tx_status);
+    let tx_kind = if is_revocation {
+        "Revocation"
+    } else {
+        "Settlement"
+    };
+    match action {
+        LocalSendTxErrorAction::HoldAndRegisterSweeper => {
+            if matches!(err, ckb_sdk::RpcError::Rpc(e) if e.code.code() == -1107) {
+                tracing::debug!("{tx_kind} tx {tx_hash:#x} already in mempool");
+            } else {
+                warn!(
+                    tx_hash = %tx_hash,
+                    error = ?err,
+                    "{tx_kind} tx broadcast returned ambiguous error and tx may be in mempool; keeping cell holds and registering with sweeper"
+                );
+            }
+            hold_sent(tx, cell_collector);
+            if let Some(sweeper) = sweeper {
+                let _ = sweeper.send_message(SweeperMessage::RegisterParentTx {
+                    tx: tx.clone(),
+                    parent_fee: None,
+                    tracked_input: Some(commitment_outpoint),
+                    is_revocation,
+                });
+            }
+        }
+        LocalSendTxErrorAction::HoldOnly => {
+            info!(
+                tx_hash = %tx_hash,
+                "{tx_kind} tx already committed on-chain after send error; keeping cell holds for this round"
+            );
+            hold_sent(tx, cell_collector);
+        }
+        LocalSendTxErrorAction::ReleaseHold => {
+            crate::ckb::held_cells::release_for_watchtower(tx.input_pts_iter());
+        }
+    }
+    action
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_local_send_tx_error(
+    tx: &TransactionView,
+    err: &ckb_sdk::RpcError,
+    cell_collector: &mut dyn CellCollector,
+    ckb_client: &CkbRpcClient,
+    sweeper: Option<&ActorRef<SweeperMessage>>,
+    commitment_outpoint: OutPoint,
+    is_revocation: bool,
+) -> LocalSendTxErrorAction {
+    let tx_hash: ckb_types::H256 = tx.hash().unpack();
+    handle_local_send_tx_error_with_lookup(
+        tx,
+        err,
+        cell_collector,
+        sweeper,
+        commitment_outpoint,
+        is_revocation,
+        || {
+            ckb_client
+                .get_transaction(tx_hash)
+                .map(|opt| opt.map(|resp| resp.tx_status.status))
+                .map_err(|_| ())
+        },
+    )
 }
 
 fn matching_in_flight_watchtower_targets(
@@ -426,7 +780,7 @@ fn run_periodic_check<S>(
         builder.timeout(CKB_RPC_TIMEOUT).no_proxy()
     })
     .expect("create ckb rpc client should not fail");
-    let fee_rate = resolve_watchtower_fee_rate(&ckb_client, configured_fee_rate, max_fee_rate);
+    let fee_params = resolve_watchtower_fee_params(&ckb_client, configured_fee_rate, max_fee_rate);
     for (channel_node_id, channel_data) in channels {
         let channel_id = channel_data.channel_id;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -439,7 +793,7 @@ fn run_periodic_check<S>(
                 channel_node_id,
                 channel_data,
                 now_ms,
-                fee_rate,
+                fee_params,
                 sweeper.as_ref(),
                 sweeper_store.as_deref(),
             );
@@ -469,7 +823,7 @@ fn check_watch_channel<S: WatchtowerStore>(
     channel_node_id: NodeId,
     channel_data: ChannelData,
     now_ms: u64,
-    fee_rate: u64,
+    fee_params: WatchtowerFeeParams,
     sweeper: Option<&ActorRef<SweeperMessage>>,
     sweeper_store: Option<&(dyn SweeperStore + Send + Sync)>,
 ) {
@@ -599,6 +953,43 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                         );
                                                         return;
                                                     }
+                                                    let commitment_cell_capacity: u64 =
+                                                        cell_with_status
+                                                            .cell
+                                                            .as_ref()
+                                                            .map(|cell| {
+                                                                cell.output.capacity.value()
+                                                            })
+                                                            .unwrap_or_else(|| {
+                                                                output.capacity().unpack()
+                                                            });
+                                                    let obsolete_settlements = sweeper_store
+                                                        .map(|store| {
+                                                            obsolete_settlement_targets(
+                                                                store,
+                                                                &first_commitment_tx_out_point,
+                                                            )
+                                                        })
+                                                        .unwrap_or_default();
+                                                    if let Some(sweeper) = sweeper {
+                                                        let _ = sweeper.send_message(
+                                                            SweeperMessage::CancelTrackedInput(
+                                                                first_commitment_tx_out_point
+                                                                    .clone(),
+                                                            ),
+                                                        );
+                                                    }
+                                                    let rbf_context =
+                                                        if obsolete_settlements.is_empty() {
+                                                            None
+                                                        } else {
+                                                            Some(collect_revocation_rbf_context(
+                                                                &obsolete_settlements,
+                                                                ckb_client,
+                                                                fee_params.min_pool_fee_rate,
+                                                                fee_params.max_fee_rate,
+                                                            ))
+                                                        };
                                                     warn!("Found an old version commitment tx submitted by remote: {:#x}", tx.calc_tx_hash());
                                                     let stored_commitment_number =
                                                         revocation_data.commitment_number;
@@ -608,11 +999,13 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                         .len();
                                                     match build_revocation_tx(
                                                         first_commitment_tx_out_point.clone(),
+                                                        commitment_cell_capacity,
                                                         revocation_data,
                                                         x_only_aggregated_pubkey,
                                                         signer,
                                                         cell_collector,
-                                                        fee_rate,
+                                                        fee_params.fee_rate,
+                                                        rbf_context.as_ref(),
                                                     ) {
                                                         Ok(tx) => {
                                                             match ckb_client.send_transaction(
@@ -632,26 +1025,16 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                                     }
                                                                 }
                                                                 Err(err) => {
-                                                                    if matches!(
+                                                                    if handle_local_send_tx_error(
+                                                                        &tx,
                                                                         &err,
-                                                                        ckb_sdk::RpcError::Rpc(e) if e.code.code() == -1107
-                                                                    ) {
-                                                                        tracing::debug!(
-                                                                            "Revocation tx {:#x} already in mempool",
-                                                                            tx.hash()
-                                                                        );
-                                                                        if let Some(sweeper) =
-                                                                            sweeper
-                                                                        {
-                                                                            let _ = sweeper.send_message(SweeperMessage::RegisterParentTx {
-                                                                                tx: tx.clone(),
-                                                                                parent_fee: None,
-                                                                                tracked_input: Some(first_commitment_tx_out_point),
-                                                                                is_revocation: true,
-                                                                            });
-                                                                        }
-                                                                    } else {
-                                                                        crate::ckb::held_cells::release_for_watchtower(tx.input_pts_iter());
+                                                                        cell_collector,
+                                                                        ckb_client,
+                                                                        sweeper,
+                                                                        first_commitment_tx_out_point,
+                                                                        true,
+                                                                    ) == LocalSendTxErrorAction::ReleaseHold
+                                                                    {
                                                                         error!(
                                                                             channel_id = %channel_data.channel_id,
                                                                             stored_commitment_number,
@@ -696,7 +1079,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                             store,
                                             channel_node_id.clone(),
                                             first_commitment_block_number,
-                                            fee_rate,
+                                            fee_params.fee_rate,
                                             sweeper,
                                             sweeper_store,
                                         );
@@ -715,7 +1098,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                     store,
                                     channel_node_id.clone(),
                                     first_commitment_block_number,
-                                    fee_rate,
+                                    fee_params.fee_rate,
                                     sweeper,
                                     sweeper_store,
                                 );
@@ -1179,14 +1562,27 @@ fn hold_sent(tx: &TransactionView, cell_collector: &mut dyn CellCollector) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_revocation_tx(
     commitment_tx_out_point: OutPoint,
+    commitment_cell_capacity: u64,
     revocation_data: RevocationData,
     x_only_aggregated_pubkey: [u8; 32],
     signer: &LocalSigner,
     cell_collector: &mut impl CellCollector,
     fee_rate: u64,
+    rbf: Option<&RevocationRbfContext>,
 ) -> Result<TransactionView, Box<dyn std::error::Error>> {
+    let revocation_output_capacity: u64 = revocation_data.output.capacity().unpack();
+    if revocation_output_capacity > commitment_cell_capacity {
+        return Err(anyhow!(
+            "revocation output capacity {} exceeds commitment cell capacity {}",
+            revocation_output_capacity,
+            commitment_cell_capacity
+        )
+        .into());
+    }
+
     let witness = [
         XUDT_COMPATIBLE_WITNESS.to_vec(),
         vec![0x00], // unlock_count = 0x00 for revocation
@@ -1228,9 +1624,8 @@ fn build_revocation_tx(
         .output_data(Bytes::default())
         .witness(placeholder_witness.as_bytes().pack());
 
-    let fee_calculator = FeeCalculator::new(fee_rate);
     // use two inputs as the maximum fee provider cell inputs
-    let fee = fee_calculator.fee(tx_size_with_extra_inputs(&tx_builder, 2)?);
+    let fee = compute_revocation_fee(fee_rate, tx_size_with_extra_inputs(&tx_builder, 2)?, rbf)?;
     let min_total_capacity = checked_add_u64(
         change_output_occupied_capacity,
         fee,
@@ -1259,7 +1654,7 @@ fn build_revocation_tx(
             .map_err(|_| {
             ArithmeticError::new("transaction size does not fit into u64".to_string())
         })?;
-        let fee = fee_calculator.fee(tx_size);
+        let fee = compute_revocation_fee(fee_rate, tx_size, rbf)?;
         let required_capacity = checked_add_u64(
             change_output_occupied_capacity,
             fee,
@@ -1589,28 +1984,16 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                                 Err(err) => {
                                     // Never touch operator held_cells for externally funded inputs.
                                     if is_local_signer {
-                                        if matches!(
+                                        if handle_local_send_tx_error(
+                                            &tx,
                                             &err,
-                                            ckb_sdk::RpcError::Rpc(e) if e.code.code() == -1107
-                                        ) {
-                                            tracing::debug!(
-                                                "Settlement tx {:#x} already in mempool",
-                                                tx.hash()
-                                            );
-                                            if let Some(sweeper) = sweeper {
-                                                let _ = sweeper.send_message(
-                                                    SweeperMessage::RegisterParentTx {
-                                                        tx: tx.clone(),
-                                                        parent_fee: None,
-                                                        tracked_input: Some(commitment_outpoint),
-                                                        is_revocation: false,
-                                                    },
-                                                );
-                                            }
-                                        } else {
-                                            crate::ckb::held_cells::release_for_watchtower(
-                                                tx.input_pts_iter(),
-                                            );
+                                            cell_collector,
+                                            ckb_client,
+                                            sweeper,
+                                            commitment_outpoint,
+                                            false,
+                                        ) == LocalSendTxErrorAction::ReleaseHold
+                                        {
                                             error!(
                                                 "Failed to send settlement tx: {:?}, error: {:?}",
                                                 tx, err
