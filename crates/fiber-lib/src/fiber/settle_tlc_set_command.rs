@@ -88,6 +88,33 @@ pub(crate) fn is_unresolved_onchain_tlc_claimable(tlc_expiry_ms: u64, now_ms: u6
     )
 }
 
+/// Runtime settlement context shared across invoice expiry reconciliation and
+/// [`SettleTlcSetCommand`] so production callers cannot omit in-flight removals or the
+/// configured Watchtower check interval.
+#[derive(Debug, Clone)]
+pub struct SettleTlcOptions {
+    /// Received `(channel_id, tlc_id)` pairs with an in-flight `RemoveTlcFail` awaiting channel
+    /// acknowledgement. Excluded from both live and external TLC accounting.
+    pub in_flight_fails: HashSet<(Hash256, u64)>,
+    /// Received `(channel_id, tlc_id)` pairs with an in-flight `RemoveTlcFulfill` awaiting channel
+    /// acknowledgement. Omitted from candidate `self.tlcs` and counted as already fulfilling in
+    /// external received TLC accounting so concurrent retries cannot over-fulfill an MPP invoice.
+    pub in_flight_fulfills: HashSet<(Hash256, u64)>,
+    /// Watchtower check interval in seconds used to compute on-chain TLC claimability margins.
+    pub watchtower_check_interval_secs: u64,
+}
+
+#[cfg(test)]
+impl Default for SettleTlcOptions {
+    fn default() -> Self {
+        Self {
+            in_flight_fails: HashSet::new(),
+            in_flight_fulfills: HashSet::new(),
+            watchtower_check_interval_secs: DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS,
+        }
+    }
+}
+
 pub struct SettleTlcSetCommand<'s, S> {
     payment_hash: Hash256,
     is_hold_tlc_set: bool,
@@ -175,21 +202,19 @@ impl<'s, S> SettleTlcSetCommand<'s, S>
 where
     S: PreimageStore + InvoiceStore + ChannelActorStateStore,
 {
-    pub fn new(payment_hash: Hash256, channel_tlc_ids: Vec<(Hash256, u64)>, store: &'s S) -> Self {
-        if channel_tlc_ids.is_empty() {
-            Self::new_hold_tlc_set(payment_hash, store)
-        } else {
-            Self::new_immediate_tlc_set(payment_hash, channel_tlc_ids, store)
-        }
-    }
-
-    pub fn new_immediate_tlc_set(
+    /// Construct an immediate (non-hold) settlement command with explicit runtime settlement
+    /// options (in-flight removals and configured Watchtower check interval).
+    pub fn new_immediate_tlc_set_with_options(
         payment_hash: Hash256,
         channel_tlc_ids: Vec<(Hash256, u64)>,
         store: &'s S,
+        options: SettleTlcOptions,
     ) -> Self {
         let tlcs: Vec<_> = channel_tlc_ids
             .into_iter()
+            .filter(|key| {
+                !options.in_flight_fails.contains(key) && !options.in_flight_fulfills.contains(key)
+            })
             .filter_map(|(channel_id, tlc_id)| make_sttlement_context(channel_id, tlc_id, store))
             .collect();
         Self {
@@ -198,26 +223,28 @@ where
             store,
             is_hold_tlc_set: false,
             allow_received_invoice: false,
-            excluded_tlcs: HashSet::new(),
-            in_flight_fulfills: HashSet::new(),
-            watchtower_check_interval_secs: DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS,
+            excluded_tlcs: options.in_flight_fails,
+            in_flight_fulfills: options.in_flight_fulfills,
+            watchtower_check_interval_secs: options.watchtower_check_interval_secs,
         }
     }
 
-    pub fn new_hold_tlc_set(payment_hash: Hash256, store: &'s S) -> Self {
-        Self::new_hold_tlc_set_excluding(payment_hash, store, false, &HashSet::new())
-    }
-
-    pub fn new_hold_tlc_set_excluding(
+    /// Construct a hold-TLC settlement command with explicit runtime settlement options
+    /// (in-flight removals and configured Watchtower check interval).
+    pub fn new_hold_tlc_set_with_options(
         payment_hash: Hash256,
         store: &'s S,
         allow_received_invoice: bool,
-        excluded_tlcs: &HashSet<(Hash256, u64)>,
+        options: SettleTlcOptions,
     ) -> Self {
         let tlcs = store
             .get_payment_hold_tlcs(payment_hash)
             .iter()
-            .filter(|hold_tlc| !excluded_tlcs.contains(&(hold_tlc.channel_id, hold_tlc.tlc_id)))
+            .filter(|hold_tlc| {
+                let key = (hold_tlc.channel_id, hold_tlc.tlc_id);
+                !options.in_flight_fails.contains(&key)
+                    && !options.in_flight_fulfills.contains(&key)
+            })
             .filter_map(|hold_tlc| {
                 make_sttlement_context(hold_tlc.channel_id, hold_tlc.tlc_id, store)
             })
@@ -229,17 +256,65 @@ where
             store,
             is_hold_tlc_set: true,
             allow_received_invoice,
-            excluded_tlcs: excluded_tlcs.clone(),
-            in_flight_fulfills: HashSet::new(),
-            watchtower_check_interval_secs: DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS,
+            excluded_tlcs: options.in_flight_fails,
+            in_flight_fulfills: options.in_flight_fulfills,
+            watchtower_check_interval_secs: options.watchtower_check_interval_secs,
         }
     }
 
+    #[cfg(test)]
+    pub fn new(payment_hash: Hash256, channel_tlc_ids: Vec<(Hash256, u64)>, store: &'s S) -> Self {
+        if channel_tlc_ids.is_empty() {
+            Self::new_hold_tlc_set(payment_hash, store)
+        } else {
+            Self::new_immediate_tlc_set(payment_hash, channel_tlc_ids, store)
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new_immediate_tlc_set(
+        payment_hash: Hash256,
+        channel_tlc_ids: Vec<(Hash256, u64)>,
+        store: &'s S,
+    ) -> Self {
+        Self::new_immediate_tlc_set_with_options(
+            payment_hash,
+            channel_tlc_ids,
+            store,
+            SettleTlcOptions::default(),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn new_hold_tlc_set(payment_hash: Hash256, store: &'s S) -> Self {
+        Self::new_hold_tlc_set_with_options(payment_hash, store, false, SettleTlcOptions::default())
+    }
+
+    #[cfg(test)]
+    pub fn new_hold_tlc_set_excluding(
+        payment_hash: Hash256,
+        store: &'s S,
+        allow_received_invoice: bool,
+        excluded_tlcs: &HashSet<(Hash256, u64)>,
+    ) -> Self {
+        Self::new_hold_tlc_set_with_options(
+            payment_hash,
+            store,
+            allow_received_invoice,
+            SettleTlcOptions {
+                in_flight_fails: excluded_tlcs.clone(),
+                ..SettleTlcOptions::default()
+            },
+        )
+    }
+
+    #[cfg(test)]
     pub fn new_received_hold_tlc_set(payment_hash: Hash256, store: &'s S) -> Self {
-        Self::new_hold_tlc_set_excluding(payment_hash, store, true, &HashSet::new())
+        Self::new_hold_tlc_set_with_options(payment_hash, store, true, SettleTlcOptions::default())
     }
 
     /// Override the Watchtower check interval used to compute on-chain TLC claimability margins.
+    #[cfg(test)]
     pub fn with_watchtower_check_interval_secs(
         mut self,
         watchtower_check_interval_secs: u64,
@@ -248,21 +323,9 @@ where
         self
     }
 
-    /// Exclude additional `(channel_id, tlc_id)` pairs (such as in-flight `RemoveTlcFail` commands)
-    /// from both live and external TLC accounting.
-    pub fn with_excluded_tlcs(mut self, excluded_tlcs: &HashSet<(Hash256, u64)>) -> Self {
-        if !excluded_tlcs.is_empty() {
-            self.tlcs
-                .retain(|tlc| !excluded_tlcs.contains(&(tlc.channel_id, tlc.id)));
-            self.excluded_tlcs.extend(excluded_tlcs.iter().copied());
-        }
-        self
-    }
-
     /// Account for `(channel_id, tlc_id)` pairs that already have an in-flight `RemoveTlcFulfill`
-    /// awaiting channel acknowledgement: omit them from candidate `self.tlcs` and count them as
-    /// already fulfilling in external received TLC accounting so concurrent retries cannot
-    /// over-fulfill an MPP invoice.
+    /// awaiting channel acknowledgement.
+    #[cfg(test)]
     pub fn with_in_flight_fulfills(mut self, in_flight_fulfills: &HashSet<(Hash256, u64)>) -> Self {
         if !in_flight_fulfills.is_empty() {
             self.tlcs
@@ -797,19 +860,17 @@ where
     expire_received_invoice_if_unfulfillable_with_options(
         store,
         payment_hash,
-        &HashSet::new(),
-        DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS,
+        &SettleTlcOptions::default(),
     )
 }
 
-/// Variant of [`expire_received_invoice_if_unfulfillable`] that also excludes in-flight failed
-/// TLCs (awaiting channel acknowledgement) and honors a configured Watchtower check interval for
-/// force-closed on-chain TLC claimability.
+/// Variant of [`expire_received_invoice_if_unfulfillable`] that accepts explicit runtime
+/// [`SettleTlcOptions`] (excluding in-flight failed TLCs awaiting channel acknowledgement and
+/// honoring the configured Watchtower check interval for force-closed on-chain TLC claimability).
 pub fn expire_received_invoice_if_unfulfillable_with_options<S>(
     store: &S,
     payment_hash: Hash256,
-    excluded_tlcs: &HashSet<(Hash256, u64)>,
-    watchtower_check_interval_secs: u64,
+    options: &SettleTlcOptions,
 ) -> bool
 where
     S: InvoiceStore + PreimageStore + ChannelActorStateStore,
@@ -826,29 +887,25 @@ where
     let mut seen = HashSet::new();
     let mut claimable_tlcs: Vec<(u128, Option<u128>)> = Vec::new();
     // Track total_amount consistency across ALL non-excluded live holds (including ones inside
-    // the off-chain expiry window) so this check matches `SettleTlcSetCommand::verify`, which
-    // loads all non-excluded live holds via `make_sttlement_context`.
+    // the off-chain expiry window) using the same live-TLC eligibility filter as
+    // `SettleTlcSetCommand::verify` (`make_sttlement_context`).
     let mut first_live_total: Option<Option<u128>> = None;
     let mut has_inconsistent_live_total = false;
 
     for hold in store.get_payment_hold_tlcs(payment_hash) {
-        if excluded_tlcs.contains(&(hold.channel_id, hold.tlc_id)) {
+        if options
+            .in_flight_fails
+            .contains(&(hold.channel_id, hold.tlc_id))
+        {
             continue;
         }
         let Some(state) = store.get_channel_actor_state(&hold.channel_id) else {
             continue;
         };
-        if state.is_closed() || state.ensure_v2_not_quarantined().is_err() {
-            continue;
-        }
-        let Some(tlc) = state.get_received_tlc(TLCId::Received(hold.tlc_id)) else {
+        let Some(tlc) = get_live_received_tlc_for_settlement(&state, hold.tlc_id) else {
             continue;
         };
-        if tlc.forwarding_tlc.is_some()
-            || state.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
-            || is_tlc_failed_or_queued_fail(&state, tlc)
-            || !is_tlc_eligible_for_invoice(&state, tlc, &invoice)
-        {
+        if !tlc_matches_invoice_asset_and_hash(&state, tlc, &invoice) {
             continue;
         }
         match first_live_total {
@@ -874,7 +931,7 @@ where
             if tlc.payment_hash != payment_hash
                 || tlc.forwarding_tlc.is_some()
                 || state.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
-                || excluded_tlcs.contains(&(channel_id, tlc.id()))
+                || options.in_flight_fails.contains(&(channel_id, tlc.id()))
                 || is_tlc_failed_or_queued_fail(&state, tlc)
                 || !is_tlc_eligible_for_invoice(&state, tlc, &invoice)
                 || !matches!(
@@ -898,7 +955,7 @@ where
                     if is_unresolved_onchain_tlc_claimable_with_interval(
                         tlc.expiry,
                         now,
-                        watchtower_check_interval_secs,
+                        options.watchtower_check_interval_secs,
                     ) =>
                 {
                     if seen.insert((channel_id, tlc.tlc_id)) {
@@ -962,19 +1019,14 @@ pub fn reconcile_received_invoices_expiry<S>(store: &S) -> Vec<Hash256>
 where
     S: InvoiceStore + PreimageStore + ChannelActorStateStore,
 {
-    reconcile_received_invoices_expiry_with_options(
-        store,
-        &HashSet::new(),
-        DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS,
-    )
+    reconcile_received_invoices_expiry_with_options(store, &SettleTlcOptions::default())
 }
 
-/// Variant of [`reconcile_received_invoices_expiry`] that also excludes in-flight failed TLCs
-/// and honors a configured Watchtower check interval.
+/// Variant of [`reconcile_received_invoices_expiry`] that accepts explicit runtime
+/// [`SettleTlcOptions`].
 pub fn reconcile_received_invoices_expiry_with_options<S>(
     store: &S,
-    excluded_tlcs: &HashSet<(Hash256, u64)>,
-    watchtower_check_interval_secs: u64,
+    options: &SettleTlcOptions,
 ) -> Vec<Hash256>
 where
     S: InvoiceStore + PreimageStore + ChannelActorStateStore,
@@ -982,12 +1034,7 @@ where
     let mut expired = Vec::new();
     for payment_hash in store.list_received_invoice_hashes() {
         if store.get_preimage(&payment_hash).is_none()
-            && expire_received_invoice_if_unfulfillable_with_options(
-                store,
-                payment_hash,
-                excluded_tlcs,
-                watchtower_check_interval_secs,
-            )
+            && expire_received_invoice_if_unfulfillable_with_options(store, payment_hash, options)
         {
             expired.push(payment_hash);
         }
@@ -1102,18 +1149,17 @@ fn is_closed_awaiting_onchain_settlement(state: &ChannelActorState) -> bool {
     }
 }
 
-fn make_sttlement_context<S: ChannelActorStateStore>(
-    channel_id: Hash256,
+/// Single-source-of-truth filter for a live received TLC eligible to participate in invoice
+/// settlement or expiry reconciliation.
+fn get_live_received_tlc_for_settlement(
+    state: &ChannelActorState,
     tlc_id: u64,
-    store: &S,
-) -> Option<TlcSettlementContext> {
-    let state = store.get_channel_actor_state(&channel_id)?;
+) -> Option<&TlcInfo> {
     if state.is_closed() || state.ensure_v2_not_quarantined().is_err() {
         return None;
     }
-    let tlc_id = TLCId::Received(tlc_id);
     state
-        .get_received_tlc(tlc_id)
+        .get_received_tlc(TLCId::Received(tlc_id))
         // Hold settlement retries must still see TLCs already handed to the durable
         // fulfill queue; omitting one part makes a fulfilled MPP set look incomplete.
         // Unapplied or failed TLCs (removed or queued with RemoveTlcFail) must never count
@@ -1122,11 +1168,19 @@ fn make_sttlement_context<S: ChannelActorStateStore>(
             tlc_info.applied_flags.contains(AppliedFlags::ADD)
                 && tlc_info.forwarding_tlc.is_none()
                 && !state.is_waiting_forward_result_for_received_tlc(tlc_info.tlc_id)
-                && !is_tlc_failed_or_queued_fail(&state, tlc_info)
+                && !is_tlc_failed_or_queued_fail(state, tlc_info)
         })
-        .map(|tlc_info| {
-            TlcSettlementContext::new(tlc_info, channel_id, state.funding_udt_type_script.clone())
-        })
+}
+
+fn make_sttlement_context<S: ChannelActorStateStore>(
+    channel_id: Hash256,
+    tlc_id: u64,
+    store: &S,
+) -> Option<TlcSettlementContext> {
+    let state = store.get_channel_actor_state(&channel_id)?;
+    get_live_received_tlc_for_settlement(&state, tlc_id).map(|tlc_info| {
+        TlcSettlementContext::new(tlc_info, channel_id, state.funding_udt_type_script.clone())
+    })
 }
 
 pub struct TlcSettlement {

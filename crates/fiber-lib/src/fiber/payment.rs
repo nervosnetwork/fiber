@@ -666,6 +666,15 @@ pub(crate) fn attempt_has_channel_work(
         })
 }
 
+/// Whether a non-final MPP session with an already-`Failed` attempt still needs a replacement
+/// shard scheduled during recovery (startup channel-ready or closed-channel completion).
+pub(crate) fn can_recover_failed_mpp_attempt(session: &PaymentSession) -> bool {
+    session.allow_mpp()
+        && !session.is_payment_with_router()
+        && !session.status.is_final()
+        && session.allow_more_attempts()
+}
+
 impl PaymentSessionExt for PaymentSession {
     fn has_pending_payment_work(&self, store: &impl ChannelActorStateStore) -> bool {
         self.has_outstanding_channel_work(store)
@@ -2399,10 +2408,7 @@ where
                     self.update_graph_with_tlc_fail(&self.network, &failure)
                         .await;
                     self.register_payment_retry(myself, state, Some(attempt_id));
-                } else if attempt.is_failed()
-                    && !session.is_payment_with_router()
-                    && Self::can_resplit_mpp_after_failure(&session, true)
-                {
+                } else if attempt.is_failed() && can_recover_failed_mpp_attempt(&session) {
                     // Failed MPP shard is already durable; mark the closed channel failed on the
                     // fresh graph and re-arm replacement without counting failure twice.
                     self.update_graph_with_tlc_fail(&self.network, &failure)
