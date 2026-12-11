@@ -6,7 +6,7 @@ use std::{
     marker::PhantomData,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex as StdMutex,
     },
     time::Duration,
 };
@@ -17,6 +17,7 @@ use ckb_types::{
     packed::OutPoint,
     prelude::Unpack,
 };
+use molecule::prelude::Entity;
 use ractor::{
     call, call_t, concurrency::JoinHandle, Actor, ActorCell, ActorProcessingErr, ActorRef,
     ActorRuntime, MessagingErr, OutputPort, RpcReplyPort, SupervisionEvent,
@@ -69,7 +70,7 @@ use super::{
 };
 use fiber_types::{
     BroadcastMessage, BroadcastMessageID, ChannelAnnouncement, ChannelUpdate, Cursor, Hash256,
-    NodeAnnouncement, Pubkey,
+    NodeAnnouncement, Pubkey, MAX_NODE_ANNOUNCEMENT_BYTES,
 };
 
 // The maximum duration drift between the broadcast message timestamp and latest cursor in store.
@@ -101,12 +102,14 @@ const MAX_CONCURRENT_CA_VERIFICATION: usize = 5;
 const MAX_CONCURRENT_CA_VERIFICATION: usize = 10;
 const MAX_INCOMPLETE_GOSSIP_MESSAGES_TOTAL: usize = 10_000;
 const MAX_PENDING_GOSSIP_MESSAGES_TOTAL: usize = 20_000;
-
 const MAX_NUM_OF_ACTIVE_SYNCING_PEERS: usize = 3;
 const ACTOR_HANDLE_WARN_THRESHOLD_MS: u64 = 15_000;
 const MIN_NUM_OF_PASSIVE_SYNCING_PEERS: usize = 3;
 
 const NUM_SIMULTANEOUS_GET_REQUESTS: usize = 1;
+const MAX_DEPENDENCY_QUERY_ROUNDS: usize = 8;
+const MAX_DEPENDENCY_QUERY_TASKS_PER_PEER: u8 = 3;
+const DEPENDENCY_QUERY_RETRY_DELAY: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const GET_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(not(test))]
@@ -206,6 +209,21 @@ fn filter_messages_with_returned_dependencies(
             }
             _ => true,
         })
+        .cloned()
+        .collect()
+}
+
+fn unresolved_dependency_messages(
+    dependency_results: &[BroadcastMessage],
+    incomplete_messages: &[BroadcastMessage],
+) -> Vec<BroadcastMessage> {
+    let resolved: HashSet<_> =
+        filter_messages_with_returned_dependencies(dependency_results, incomplete_messages)
+            .into_iter()
+            .collect();
+    incomplete_messages
+        .iter()
+        .filter(|message| !resolved.contains(*message))
         .cloned()
         .collect()
 }
@@ -416,15 +434,181 @@ impl GossipMessageUpdates {
         Self { messages }
     }
 
-    fn is_empty(&self) -> bool {
-        self.messages.is_empty()
+    /// Split store updates into gossip frames bounded by both byte size and message count.
+    pub fn create_broadcast_messages_filter_results(
+        &self,
+        frame_limit: usize,
+    ) -> Vec<BroadcastMessagesFilterResult> {
+        let empty_size = GossipMessage::BroadcastMessagesFilterResult(
+            BroadcastMessagesFilterResult::new(Vec::new()),
+        )
+        .to_molecule_bytes()
+        .len();
+        split_broadcast_messages_by_frame(
+            self.messages.iter().cloned().map(Into::into),
+            empty_size,
+            frame_limit,
+            usize::MAX,
+        )
+        .into_iter()
+        .map(BroadcastMessagesFilterResult::new)
+        .collect()
+    }
+}
+
+fn split_broadcast_messages_by_frame(
+    messages: impl IntoIterator<Item = BroadcastMessage>,
+    empty_result_size: usize,
+    frame_limit: usize,
+    max_batches: usize,
+) -> Vec<Vec<BroadcastMessage>> {
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    let mut batch_size = empty_result_size;
+    for message in messages {
+        let Some(message_size) = broadcast_message_frame_size(&message) else {
+            continue;
+        };
+        if empty_result_size + message_size > MAX_SERVICE_PROTOCOAL_DATA_SIZE {
+            warn!(
+                message_size,
+                "Skipping broadcast message larger than a gossip frame"
+            );
+            continue;
+        }
+        if !batch.is_empty()
+            && (batch.len() == MAX_NUM_OF_BROADCAST_MESSAGES as usize
+                || batch_size + message_size > frame_limit)
+        {
+            batches.push(std::mem::take(&mut batch));
+            if batches.len() == max_batches {
+                return batches;
+            }
+            batch_size = empty_result_size;
+        }
+        batch.push(message);
+        batch_size += message_size;
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
+fn outbound_batch_frame_limit(policy: &GossipPolicyState) -> usize {
+    [
+        policy.outbound_peer_delayed_byte_capacity(),
+        policy.outbound_global_delayed_byte_capacity(),
+    ]
+    .into_iter()
+    .flatten()
+    .fold(MAX_SERVICE_PROTOCOAL_DATA_SIZE as u64, u64::min) as usize
+}
+
+fn broadcast_message_frame_size(message: &BroadcastMessage) -> Option<usize> {
+    let encoded: fiber_types::gen::gossip::BroadcastMessage = message.clone().into();
+    let encoded_len = encoded.as_slice().len();
+    if matches!(message, BroadcastMessage::NodeAnnouncement(_))
+        && encoded_len > MAX_NODE_ANNOUNCEMENT_BYTES
+    {
+        // Existing stores may already contain announcements accepted by older releases.
+        // Never relay them to peers that would reject them under the new size limit.
+        debug!(encoded_len, "Skipping oversized stored node announcement");
+        return None;
+    }
+    // Molecule's dynamic vector adds one four-byte offset per element.
+    Some(encoded_len + std::mem::size_of::<u32>())
+}
+
+pub(crate) fn node_announcement_encoded_len(announcement: &NodeAnnouncement) -> usize {
+    let encoded: fiber_types::gen::gossip::BroadcastMessage =
+        BroadcastMessage::NodeAnnouncement(announcement.clone()).into();
+    encoded.as_slice().len()
+}
+
+fn bounded_get_broadcast_messages_result<S: GossipMessageStore>(
+    id: u64,
+    store: &S,
+    after_cursor: &Cursor,
+    count: usize,
+    frame_limit: usize,
+) -> GetBroadcastMessagesResult {
+    let empty_size = GossipMessage::GetBroadcastMessagesResult(GetBroadcastMessagesResult {
+        id,
+        messages: Vec::new(),
+    })
+    .to_molecule_bytes()
+    .len();
+    // The database migration removes legacy oversized records before the gossip actor starts.
+    // One request reads at most one store page, regardless of the peer-supplied count.
+    let stored = store.get_broadcast_messages(after_cursor, count);
+    let messages = split_broadcast_messages_by_frame(
+        stored.into_iter().map(Into::into),
+        empty_size,
+        frame_limit,
+        1,
+    )
+    .into_iter()
+    .next()
+    .unwrap_or_default();
+    GetBroadcastMessagesResult { id, messages }
+}
+
+fn bounded_query_broadcast_messages_result<S: GossipMessageStore>(
+    id: u64,
+    store: &S,
+    queries: Vec<BroadcastMessageQuery>,
+    frame_limit: usize,
+) -> QueryBroadcastMessagesResult {
+    // Reserve space for every index before adding results. Replacing one missing
+    // index with a message then has a predictable effect on the encoded frame size.
+    let all_missing: Vec<u16> = (0..queries.len()).map(|index| index as u16).collect();
+    let mut frame_size =
+        GossipMessage::QueryBroadcastMessagesResult(QueryBroadcastMessagesResult {
+            id,
+            messages: Vec::new(),
+            missing_queries: all_missing,
+        })
+        .to_molecule_bytes()
+        .len();
+    let mut messages = Vec::new();
+    let mut missing_queries = Vec::new();
+
+    for (index, query) in queries.into_iter().enumerate() {
+        let Some(message) = store.query_broadcast_message(query).map(Into::into) else {
+            missing_queries.push(index as u16);
+            continue;
+        };
+        let Some(message_size) = broadcast_message_frame_size(&message) else {
+            missing_queries.push(index as u16);
+            continue;
+        };
+        let additional_size = message_size - std::mem::size_of::<u16>();
+        let next_size = frame_size + additional_size;
+        if next_size > MAX_SERVICE_PROTOCOAL_DATA_SIZE
+            || (next_size > frame_limit && !messages.is_empty())
+        {
+            // The wire format has one response per request and no continuation marker.
+            // Report an unsent result as missing so the requester can try another peer.
+            missing_queries.push(index as u16);
+            continue;
+        }
+        frame_size += additional_size;
+        messages.push(message);
     }
 
-    pub fn create_broadcast_messages_filter_result(&self) -> Option<BroadcastMessagesFilterResult> {
-        (!self.is_empty()).then_some(BroadcastMessagesFilterResult {
-            messages: self.messages.iter().map(|m| m.clone().into()).collect(),
-        })
-    }
+    let result = QueryBroadcastMessagesResult {
+        id,
+        messages,
+        missing_queries,
+    };
+    debug_assert_eq!(
+        GossipMessage::QueryBroadcastMessagesResult(result.clone())
+            .to_molecule_bytes()
+            .len(),
+        frame_size
+    );
+    result
 }
 
 /// New messages will be added to the store every now and then.
@@ -534,6 +718,8 @@ pub(crate) enum GossipActorMessage {
     TryBroadcastMessages(Vec<BroadcastMessageWithTimestamp>),
     // Send gossip message to a peer.
     SendGossipMessage(GossipMessageWithTarget),
+    // A passive-sync sender needs to know whether a frame entered the outbound queue.
+    SendPassiveGossipMessage(GossipMessageWithTarget, RpcReplyPort<PassiveSendOutcome>),
     // Flush reserved outbound gossip payloads whose rate-limit delay has elapsed.
     FlushDelayedOutbound,
     // Update peer filter
@@ -710,6 +896,7 @@ where
                     *pubkey,
                     after_cursor.clone(),
                     myself.clone(),
+                    outbound_batch_frame_limit(&state.policy),
                 )
                 .await
                 {
@@ -1215,14 +1402,14 @@ struct PeerFilterProcessor {
 
 impl PeerFilterProcessor {
     async fn new<S>(
-        store: S,
+        store: ExtendedGossipMessageStore<S>,
         peer: Pubkey,
         filter: Cursor,
         gossip_actor: ActorRef<GossipActorMessage>,
+        frame_limit: usize,
     ) -> Result<Self, ActorProcessingErr>
     where
-        S: SubscribableGossipMessageStore + Clone + Send + Sync + 'static,
-        S::Subscription: Send,
+        S: GossipMessageStore + Clone + Send + Sync + 'static,
     {
         let supervisor = gossip_actor.get_cell();
         let (actor, _) = Actor::spawn_linked(
@@ -1235,6 +1422,7 @@ impl PeerFilterProcessor {
                 store,
                 peer,
                 gossip_actor,
+                frame_limit,
             },
             filter.clone(),
             supervisor,
@@ -1269,24 +1457,85 @@ impl Drop for PeerFilterProcessor {
 }
 
 struct PeerFilterActor<S> {
-    store: S,
+    store: ExtendedGossipMessageStore<S>,
     peer: Pubkey,
     gossip_actor: ActorRef<GossipActorMessage>,
+    frame_limit: usize,
+}
+
+pub(crate) enum PassiveSendOutcome {
+    Accepted,
+    Retry,
+    Disconnected,
 }
 
 enum PeerFilterProcessorMessage {
-    NewStoreUpdates(GossipMessageUpdates),
+    StoreChanged,
+    Pump,
     UpdateFilter(Cursor),
+}
+
+#[derive(Default)]
+struct PeerFilterNotification {
+    queued: bool,
+    earliest_cursor: Option<Cursor>,
+}
+
+struct PeerFilterActorState {
+    subscription: u64,
+    filter: Cursor,
+    cursor: Cursor,
+    pending: Option<(GossipMessage, Cursor)>,
+    notification: Arc<StdMutex<PeerFilterNotification>>,
+}
+
+fn first_passive_frame(
+    messages: &[BroadcastMessageWithTimestamp],
+    frame_limit: usize,
+) -> (Option<GossipMessage>, Option<Cursor>) {
+    let empty_size = GossipMessage::BroadcastMessagesFilterResult(
+        BroadcastMessagesFilterResult::new(Vec::new()),
+    )
+    .to_molecule_bytes()
+    .len();
+    let mut frame_size = empty_size;
+    let mut frame_messages = Vec::new();
+    let mut cursor = None;
+    for stored in messages {
+        let message: BroadcastMessage = stored.clone().into();
+        let Some(message_size) = broadcast_message_frame_size(&message) else {
+            cursor = Some(stored.cursor());
+            continue;
+        };
+        if empty_size + message_size > MAX_SERVICE_PROTOCOAL_DATA_SIZE {
+            cursor = Some(stored.cursor());
+            continue;
+        }
+        if !frame_messages.is_empty()
+            && (frame_messages.len() == MAX_NUM_OF_BROADCAST_MESSAGES as usize
+                || frame_size + message_size > frame_limit)
+        {
+            break;
+        }
+        frame_messages.push(message);
+        cursor = Some(stored.cursor());
+        frame_size += message_size;
+    }
+    let frame = (!frame_messages.is_empty()).then(|| {
+        GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult::new(
+            frame_messages,
+        ))
+    });
+    (frame, cursor)
 }
 
 #[async_trait::async_trait]
 impl<S> Actor for PeerFilterActor<S>
 where
-    S: SubscribableGossipMessageStore + Clone + Send + Sync + 'static,
-    S::Subscription: Send,
+    S: GossipMessageStore + Clone + Send + Sync + 'static,
 {
     type Msg = PeerFilterProcessorMessage;
-    type State = S::Subscription;
+    type State = PeerFilterActorState;
     type Arguments = Cursor;
 
     async fn pre_start(
@@ -1294,40 +1543,113 @@ where
         myself: ActorRef<Self::Msg>,
         filter_cursor: Cursor,
     ) -> Result<Self::State, ActorProcessingErr> {
-        let subscription = self
-            .store
-            .subscribe(filter_cursor, myself, |m| {
-                Some(PeerFilterProcessorMessage::NewStoreUpdates(m))
-            })
-            .await
-            .expect("subscribe store updates");
-        Ok(subscription)
+        let (subscription, ready, output_port) = call!(
+            &self.store.actor,
+            ExtendedGossipMessageStoreMessage::NewSubscription,
+            filter_cursor.clone(),
+            false
+        )?;
+        let notification = Arc::new(StdMutex::new(PeerFilterNotification::default()));
+        let notification_for_updates = notification.clone();
+        output_port.subscribe(myself.clone(), move |updates| {
+            let mut state = notification_for_updates.lock().expect("notification lock");
+            for message in updates.messages {
+                let cursor = message.cursor();
+                if state
+                    .earliest_cursor
+                    .as_ref()
+                    .is_none_or(|old| cursor < *old)
+                {
+                    state.earliest_cursor = Some(cursor);
+                }
+            }
+            if state.queued {
+                None
+            } else {
+                state.queued = true;
+                Some(PeerFilterProcessorMessage::StoreChanged)
+            }
+        });
+        ready.send(()).expect("notify store subscription ready");
+        myself.send_message(PeerFilterProcessorMessage::Pump)?;
+        Ok(PeerFilterActorState {
+            subscription,
+            filter: filter_cursor.clone(),
+            cursor: filter_cursor,
+            pending: None,
+            notification,
+        })
     }
 
     async fn handle(
         &self,
-        _myself: ActorRef<Self::Msg>,
+        myself: ActorRef<Self::Msg>,
         message: Self::Msg,
-        subscription: &mut Self::State,
+        state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         match message {
-            PeerFilterProcessorMessage::NewStoreUpdates(updates) => {
-                if let Some(result) = updates.create_broadcast_messages_filter_result() {
-                    self.gossip_actor
-                        .send_message(GossipActorMessage::SendGossipMessage(
-                            GossipMessageWithTarget {
-                                target: self.peer,
-                                message: GossipMessage::BroadcastMessagesFilterResult(result),
-                            },
-                        ))
-                        .expect("gossip actor alive");
+            PeerFilterProcessorMessage::StoreChanged | PeerFilterProcessorMessage::Pump => {
+                let earliest = {
+                    let mut notification = state.notification.lock().expect("notification lock");
+                    notification.queued = false;
+                    notification.earliest_cursor.take()
+                };
+                if earliest.is_some_and(|earliest| earliest <= state.cursor) {
+                    // A delayed announcement may be older than our current catch-up cursor.
+                    // Replay from the peer's filter rather than miss that late store write.
+                    state.cursor = state.filter.clone();
+                    state.pending = None;
+                }
+                if state.pending.is_none() {
+                    let messages = self.store.store.get_broadcast_messages(
+                        &state.cursor,
+                        DEFAULT_NUM_OF_BROADCAST_MESSAGE as usize,
+                    );
+                    let (frame, cursor) = first_passive_frame(&messages, self.frame_limit);
+                    let Some(cursor) = cursor else {
+                        return Ok(());
+                    };
+                    if let Some(frame) = frame {
+                        state.pending = Some((frame, cursor));
+                    } else {
+                        state.cursor = cursor;
+                        myself.send_message(PeerFilterProcessorMessage::Pump)?;
+                        return Ok(());
+                    }
+                }
+                let (frame, cursor) = state.pending.as_ref().expect("pending frame");
+                match call!(
+                    self.gossip_actor,
+                    GossipActorMessage::SendPassiveGossipMessage,
+                    GossipMessageWithTarget {
+                        target: self.peer,
+                        message: frame.clone(),
+                    }
+                )? {
+                    PassiveSendOutcome::Accepted => {
+                        state.cursor = cursor.clone();
+                        state.pending = None;
+                        myself.send_message(PeerFilterProcessorMessage::Pump)?;
+                    }
+                    PassiveSendOutcome::Retry => {
+                        myself.send_after(Duration::from_millis(100), || {
+                            PeerFilterProcessorMessage::Pump
+                        });
+                    }
+                    PassiveSendOutcome::Disconnected => {
+                        myself.stop(Some("passive gossip peer disconnected".to_string()));
+                    }
                 }
             }
             PeerFilterProcessorMessage::UpdateFilter(cursor) => {
+                state.filter = cursor.clone();
+                state.cursor = cursor.clone();
+                state.pending = None;
                 self.store
-                    .update_subscription(subscription, cursor)
+                    .update_subscription(&state.subscription, cursor)
                     .await
                     .expect("update subscription");
+                myself.send_message(PeerFilterProcessorMessage::Pump)?;
             }
         }
         Ok(())
@@ -1336,9 +1658,9 @@ where
     async fn post_stop(
         &self,
         _myself: ActorRef<Self::Msg>,
-        subscription: &mut Self::State,
+        state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        let _ = self.store.unsubscribe(subscription).await;
+        let _ = self.store.unsubscribe(&state.subscription).await;
         Ok(())
     }
 }
@@ -1544,7 +1866,8 @@ impl<S: GossipMessageStore + Sync> SubscribableGossipMessageStore
         match call!(
             &self.actor,
             ExtendedGossipMessageStoreMessage::NewSubscription,
-            cursor
+            cursor,
+            true
         ) {
             Ok((subscription, tx, output_port)) => {
                 output_port.subscribe(receiver, converter);
@@ -1627,6 +1950,9 @@ pub enum GossipMessageProcessingError {
     MessageTooNew(u64, u64),
     #[error("Failed to process the message: {0}")]
     ProcessingError(String),
+    /// The Molecule-encoded broadcast message exceeds the local size limit; the value is bytes.
+    #[error("Node announcement exceeds the local size limit: {0} bytes")]
+    OversizedNodeAnnouncement(usize),
     #[error("Incomplete gossip message backlog is full")]
     IncompleteBacklogFull,
     #[error("Global gossip message backlog is full")]
@@ -1643,7 +1969,8 @@ impl GossipMessageProcessingError {
             | GossipMessageProcessingError::IncompleteBacklogFull => {
                 Some(GossipViolation::PolicyRejectedMessage)
             }
-            GossipMessageProcessingError::GlobalBacklogFull
+            GossipMessageProcessingError::OversizedNodeAnnouncement(_)
+            | GossipMessageProcessingError::GlobalBacklogFull
             | GossipMessageProcessingError::NewerMessageSaved(_) => None,
         }
     }
@@ -1652,6 +1979,9 @@ impl GossipMessageProcessingError {
         match self {
             GossipMessageProcessingError::MessageTooNew(_, _) => "message_too_new",
             GossipMessageProcessingError::ProcessingError(_) => "processing_error",
+            GossipMessageProcessingError::OversizedNodeAnnouncement(_) => {
+                "oversized_node_announcement"
+            }
             GossipMessageProcessingError::IncompleteBacklogFull => "incomplete_backlog_full",
             GossipMessageProcessingError::GlobalBacklogFull => "global_backlog_full",
             GossipMessageProcessingError::NewerMessageSaved(_) => "newer_message_saved",
@@ -1777,6 +2107,14 @@ pub struct ExtendedGossipMessageStoreState<S, C> {
     // as stale and advance active-sync cursors without penalizing the peer.
     verified_spent_channel_outpoints: VerifiedSpentOutpoints,
     num_query_tasks_running: usize,
+    querying_peers: HashSet<Pubkey>,
+    dependency_query_retries: HashMap<Pubkey, DependencyQueryRetry>,
+}
+
+#[derive(Default)]
+struct DependencyQueryRetry {
+    attempts: u8,
+    next_at_ms: u64,
 }
 
 impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
@@ -1804,6 +2142,8 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             messages_to_be_saved: Default::default(),
             verified_spent_channel_outpoints: Default::default(),
             num_query_tasks_running: 0,
+            querying_peers: HashSet::new(),
+            dependency_query_retries: HashMap::new(),
         }
     }
 
@@ -2119,13 +2459,28 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         if MAX_NUM_CONCURRENT_QUERY_TASKS == self.num_query_tasks_running {
             return;
         }
+        let now_ms = now_timestamp_as_millis_u64();
         let peers_to_query = self
             .messages_to_be_saved
             .keys()
             .filter(|peer| {
-                self.messages_to_be_saved
-                    .get(peer)
-                    .is_some_and(|messages| messages.iter().any(Self::message_requires_query))
+                if self.querying_peers.contains(*peer)
+                    || self
+                        .dependency_query_retries
+                        .get(*peer)
+                        .is_some_and(|retry| {
+                            retry.attempts >= MAX_DEPENDENCY_QUERY_TASKS_PER_PEER
+                                || now_ms < retry.next_at_ms
+                        })
+                {
+                    return false;
+                }
+                self.messages_to_be_saved.get(peer).is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        Self::message_requires_query(message)
+                            && !self.has_dependencies_available(message)
+                    })
+                })
             })
             .take(MAX_NUM_CONCURRENT_QUERY_TASKS - self.num_query_tasks_running)
             .cloned()
@@ -2133,75 +2488,89 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         self.num_query_tasks_running += peers_to_query.len();
 
         for peer in peers_to_query {
-            // The assumption is that when a peer sends us a message, it should have all the dependencies.
-            // So here we will send queries to the peer for the missing messages.
+            self.querying_peers.insert(peer);
+            // Keep unresolved updates pending while querying. A partial response must not
+            // discard updates whose channel announcements were omitted by frame packing.
             let incomplete_messages = self
                 .messages_to_be_saved
-                .remove(&peer)
-                .expect("peer is a key of hashmap");
-            let (messages_requiring_query, retained_messages): (Vec<_>, Vec<_>) =
-                incomplete_messages
-                    .into_iter()
-                    .partition(Self::message_requires_query);
-            if !retained_messages.is_empty() {
-                self.messages_to_be_saved
-                    .insert(peer, retained_messages.into_iter().collect());
-            }
+                .get(&peer)
+                .expect("peer is a key of hashmap")
+                .iter()
+                .filter(|message| {
+                    Self::message_requires_query(message)
+                        && !self.has_dependencies_available(message)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
             let gossip_actor = self.gossip_actor.clone();
             let myself = myself.clone();
-            let incomplete_messages = messages_requiring_query;
 
             ractor::concurrency::spawn(async move {
                 let mut is_success = true;
                 let n_queries = incomplete_messages.len();
-                for messages in
-                    incomplete_messages.chunks(DEFAULT_NUM_OF_BROADCAST_MESSAGE as usize)
-                {
-                    let queries = messages
-                        .iter()
-                        .filter_map(|m| match m {
-                            BroadcastMessage::ChannelUpdate(channel_update) => {
-                                Some(BroadcastMessageQuery {
-                                    flags: BroadcastMessageQueryFlags::ChannelAnnouncement,
-                                    channel_outpoint: channel_update.channel_outpoint.clone(),
-                                })
-                            }
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    if queries.is_empty() {
-                        continue;
+                let mut unresolved = incomplete_messages;
+                let mut batch_size = DEFAULT_NUM_OF_BROADCAST_MESSAGE as usize;
+                'query_rounds: for _ in 0..MAX_DEPENDENCY_QUERY_ROUNDS {
+                    if unresolved.is_empty() {
+                        break;
                     }
-                    observe_dependency_query_request(queries.len());
-                    match call!(
-                        gossip_actor,
-                        GossipActorMessage::QueryBroadcastMessages,
-                        peer,
-                        queries.to_vec()
-                    ) {
-                        Ok(Ok(result)) => {
-                            let mut all_messages = result.messages;
-                            let messages_with_dependencies =
-                                filter_messages_with_returned_dependencies(&all_messages, messages);
-                            all_messages.extend(messages_with_dependencies);
-                            if !all_messages.is_empty() {
-                                myself
-                                    .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
-                                        peer,
-                                        all_messages,
-                                    ))
-                                    .expect("actor alive");
+                    let mut next_unresolved = Vec::new();
+                    for messages in unresolved.chunks(batch_size) {
+                        let queries = messages
+                            .iter()
+                            .filter_map(|message| match message {
+                                BroadcastMessage::ChannelUpdate(update) => {
+                                    Some(BroadcastMessageQuery {
+                                        flags: BroadcastMessageQueryFlags::ChannelAnnouncement,
+                                        channel_outpoint: update.channel_outpoint.clone(),
+                                    })
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        observe_dependency_query_request(queries.len());
+                        match call!(
+                            gossip_actor,
+                            GossipActorMessage::QueryBroadcastMessages,
+                            peer,
+                            queries
+                        ) {
+                            Ok(Ok(result)) => {
+                                next_unresolved.extend(unresolved_dependency_messages(
+                                    &result.messages,
+                                    messages,
+                                ));
+                                if !result.messages.is_empty() {
+                                    myself
+                                        .send_message(
+                                            ExtendedGossipMessageStoreMessage::SaveMessages(
+                                                peer,
+                                                result.messages,
+                                            ),
+                                        )
+                                        .expect("actor alive");
+                                }
+                            }
+                            Ok(Err(error)) => {
+                                error!(
+                                    "Failed to query messages from peer {:?}: {:?}",
+                                    peer, error
+                                );
+                                is_success = false;
+                                break 'query_rounds;
+                            }
+                            Err(error) => {
+                                error!("Failed to send query to peer {:?}: {:?}", peer, error);
+                                is_success = false;
+                                break 'query_rounds;
                             }
                         }
-                        Ok(Err(e)) => {
-                            error!("Failed to query messages from peer {:?}: {:?}", peer, e);
-                            is_success = false;
-                        }
-                        Err(e) => {
-                            error!("Failed to send query to peer {:?}: {:?}", peer, e);
-                            is_success = false;
-                        }
-                    };
+                    }
+                    unresolved = next_unresolved;
+                    if batch_size == 1 {
+                        break;
+                    }
+                    batch_size = (batch_size / 2).max(1);
                 }
                 myself
                     .send_message(ExtendedGossipMessageStoreMessage::QueryTaskDone(
@@ -2258,6 +2627,26 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             .flatten()
             .filter(|message| Self::message_requires_query(message))
             .count()
+    }
+
+    fn expire_unresolved_dependency_messages(&mut self, peer: &Pubkey) -> usize {
+        let unresolved = self
+            .messages_to_be_saved
+            .get(peer)
+            .into_iter()
+            .flatten()
+            .filter(|message| {
+                Self::message_requires_query(message) && !self.has_dependencies_available(message)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for message in &unresolved {
+            self.remove_pending_message(message, &[*peer]);
+        }
+        self.messages_to_be_saved
+            .retain(|_, messages| !messages.is_empty());
+        self.dependency_query_retries.remove(peer);
+        unresolved.len()
     }
 
     fn ensure_incomplete_backlog_capacity(
@@ -2339,6 +2728,17 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                 get_chain_hash(),
                 msg_chain_hash
             )));
+        }
+
+        // Reject before adding to the pending queue, not only when the queue is
+        // later verified. The backlog caps count messages rather than bytes.
+        if let BroadcastMessage::NodeAnnouncement(announcement) = message {
+            let encoded_len = node_announcement_encoded_len(announcement);
+            if encoded_len > MAX_NODE_ANNOUNCEMENT_BYTES {
+                return Err(GossipMessageProcessingError::OversizedNodeAnnouncement(
+                    encoded_len,
+                ));
+            }
         }
 
         if let Some(existing_messages) = self.messages_to_be_saved.get(pubkey) {
@@ -2574,6 +2974,35 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         advance_cursor(&mut latest_validated_cursor, cursor);
                     }
                     continue;
+                }
+                Err(error @ GossipMessageProcessingError::OversizedNodeAnnouncement(_)) => {
+                    observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
+                    // Older relays may carry valid announcements larger than our new local
+                    // policy. Verify the signature before advancing the sync cursor, but do
+                    // not penalize the relay for forwarding a formerly accepted message.
+                    let violation = if let BroadcastMessage::NodeAnnouncement(announcement) =
+                        &message
+                    {
+                        if announcement.verify() {
+                            if announcement.timestamp <= max_acceptable_gossip_message_timestamp() {
+                                advance_cursor(&mut latest_validated_cursor, announcement.cursor());
+                                continue;
+                            }
+                            GossipViolation::PolicyRejectedMessage
+                        } else {
+                            GossipViolation::InvalidBroadcastMessage
+                        }
+                    } else {
+                        GossipViolation::InvalidBroadcastMessage
+                    };
+                    self.gossip_actor
+                        .send_message(GossipActorMessage::MaliciousPeerFound {
+                            peer: *peer,
+                            violation,
+                        })
+                        .expect("gossip actor alive");
+                    result = Some(ActiveSyncSaveMessagesResult::Rejected(violation));
+                    break;
                 }
                 Err(error) => {
                     observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
@@ -2919,7 +3348,7 @@ impl<
             ACTOR_HANDLE_WARN_THRESHOLD_MS,
         );
         match message {
-            ExtendedGossipMessageStoreMessage::NewSubscription(cursor, reply) => {
+            ExtendedGossipMessageStoreMessage::NewSubscription(cursor, load_history, reply) => {
                 trace!(
                     "Creating subscription to the store updates with cursor {:?}",
                     cursor
@@ -2947,12 +3376,14 @@ impl<
                 // Tick and later we will send the corresponding ChannelAnnouncement.
                 // So the downstream consumer need to either cache some of the messages and wait for the
                 // dependent messages to arrive or read the messages from the store directly.
-                myself
-                    .send_message(ExtendedGossipMessageStoreMessage::LoadMessagesFromStore(
-                        id,
-                        cursor.clone(),
-                    ))
-                    .expect("myself alive");
+                if load_history {
+                    myself
+                        .send_message(ExtendedGossipMessageStoreMessage::LoadMessagesFromStore(
+                            id,
+                            cursor.clone(),
+                        ))
+                        .expect("myself alive");
+                }
                 state.output_ports.insert(
                     id,
                     BroadcastMessageOutput::new(cursor, Arc::clone(&output_port)),
@@ -3054,6 +3485,7 @@ impl<
                     match state.insert_message_to_be_saved_list(&peer, &message).await {
                         Ok(InsertMessageStatus::Inserted) => {
                             if !state.has_dependencies_available(&message) {
+                                state.dependency_query_retries.remove(&peer);
                                 observe_missing_dependency_message(broadcast_message_type(
                                     &message,
                                 ));
@@ -3105,6 +3537,34 @@ impl<
                     "Querying task done"
                 );
                 state.num_query_tasks_running -= 1;
+                state.querying_peers.remove(&peer);
+                let has_unresolved =
+                    state
+                        .messages_to_be_saved
+                        .get(&peer)
+                        .is_some_and(|messages| {
+                            messages.iter().any(|message| {
+                                ExtendedGossipMessageStoreState::<S, C>::message_requires_query(
+                                    message,
+                                ) && !state.has_dependencies_available(message)
+                            })
+                        });
+                if has_unresolved {
+                    let retry = state.dependency_query_retries.entry(peer).or_default();
+                    retry.attempts = retry.attempts.saturating_add(1);
+                    retry.next_at_ms = now_timestamp_as_millis_u64()
+                        .saturating_add(DEPENDENCY_QUERY_RETRY_DELAY.as_millis() as u64);
+                    if retry.attempts >= MAX_DEPENDENCY_QUERY_TASKS_PER_PEER {
+                        let expired = state.expire_unresolved_dependency_messages(&peer);
+                        debug!(
+                            peer = format!("{peer:?}"),
+                            expired,
+                            "Expired channel updates after dependency queries were exhausted"
+                        );
+                    }
+                } else {
+                    state.dependency_query_retries.remove(&peer);
+                }
             }
 
             ExtendedGossipMessageStoreMessage::Tick => {
@@ -3136,6 +3596,7 @@ pub(crate) enum ExtendedGossipMessageStoreMessage {
     // via the returned output port.
     NewSubscription(
         Cursor,
+        bool,
         RpcReplyPort<(
             u64,
             oneshot::Sender<()>, // A channel to notify the subscriber that the subscription is ready.
@@ -3422,7 +3883,7 @@ where
         &mut self,
         pubkey: &Pubkey,
         message: GossipMessage,
-    ) -> crate::Result<Option<GossipMessage>> {
+    ) -> Result<Option<GossipMessage>, OutboundQueueFull> {
         let now_ms = now_timestamp_as_millis_u64();
         let decision = reserve_or_delay_outbound_message(
             &mut self.policy,
@@ -3453,7 +3914,10 @@ where
         pubkey: &Pubkey,
         message: GossipMessage,
     ) -> crate::Result<()> {
-        let Some(message) = self.maybe_reserve_or_delay_outbound_message(pubkey, message)? else {
+        let Some(message) = self
+            .maybe_reserve_or_delay_outbound_message(pubkey, message)
+            .map_err(|error| Error::InternalError(error.into()))?
+        else {
             return Ok(());
         };
         self.send_message_to_peer_without_budget(pubkey, message)
@@ -3595,13 +4059,23 @@ fn reserve_immediate_outbound_message_budget(
     Some(policy.reserve_outbound_message(pubkey, bytes, now_ms))
 }
 
+#[derive(Debug, thiserror::Error)]
+enum OutboundQueueFull {
+    #[error("delayed outbound gossip queue is full for peer")]
+    PerPeerCount,
+    #[error("delayed outbound gossip queue peer byte budget is full")]
+    PerPeerBytes,
+    #[error("delayed outbound gossip queue global byte budget is full")]
+    GlobalBytes,
+}
+
 fn reserve_or_delay_outbound_message(
     policy: &mut GossipPolicyState,
     delayed_outbound_messages: &mut DelayedGossipMessageQueue,
     pubkey: &Pubkey,
     message: GossipMessage,
     now_ms: u64,
-) -> crate::Result<Option<GossipMessage>> {
+) -> Result<Option<GossipMessage>, OutboundQueueFull> {
     let Some(bytes) = outbound_gossip_message_cost(&message) else {
         return Ok(Some(message));
     };
@@ -3635,9 +4109,7 @@ fn reserve_or_delay_outbound_message(
             delay_ms,
             "Rejecting delayed outbound gossip payload due to full per-peer queue"
         );
-        return Err(Error::InternalError(anyhow::anyhow!(
-            "delayed outbound gossip queue is full for peer"
-        )));
+        return Err(OutboundQueueFull::PerPeerCount);
     }
 
     if delayed_outbound_messages.exceeds_peer_byte_capacity(
@@ -3651,9 +4123,7 @@ fn reserve_or_delay_outbound_message(
             delay_ms,
             "Rejecting delayed outbound gossip payload due to full per-peer byte budget"
         );
-        return Err(Error::InternalError(anyhow::anyhow!(
-            "delayed outbound gossip queue peer byte budget is full"
-        )));
+        return Err(OutboundQueueFull::PerPeerBytes);
     }
 
     if delayed_outbound_messages
@@ -3665,9 +4135,7 @@ fn reserve_or_delay_outbound_message(
             delay_ms,
             "Rejecting delayed outbound gossip payload due to full global byte budget"
         );
-        return Err(Error::InternalError(anyhow::anyhow!(
-            "delayed outbound gossip queue global byte budget is full"
-        )));
+        return Err(OutboundQueueFull::GlobalBytes);
     }
 
     let reserved_delay_ms = policy.reserve_outbound_message(pubkey, bytes, now_ms);
@@ -3707,12 +4175,25 @@ fn classify_verify_and_save_broadcast_message_error(
     }
 }
 
+fn encode_gossip_message_for_frame(
+    message: GossipMessage,
+) -> crate::Result<molecule::bytes::Bytes> {
+    let payload = message.to_molecule_bytes();
+    let payload_len = payload.len();
+    if payload_len > MAX_SERVICE_PROTOCOAL_DATA_SIZE {
+        return Err(Error::InvalidParameter(format!(
+            "Gossip message exceeds frame limit: {payload_len} bytes (max {MAX_SERVICE_PROTOCOAL_DATA_SIZE})"
+        )));
+    }
+    Ok(payload)
+}
+
 async fn send_message_to_session(
     control: &ServiceAsyncControl,
     session_id: SessionId,
     message: GossipMessage,
 ) -> crate::Result<()> {
-    let payload = message.to_molecule_bytes();
+    let payload = encode_gossip_message_for_frame(message)?;
     let payload_len = payload.len();
     control
         .send_message_to(session_id, GOSSIP_PROTOCOL_ID, payload)
@@ -4258,6 +4739,12 @@ fn verify_node_announcement<S: GossipMessageStore>(
     node_announcement: &NodeAnnouncement,
     store: &S,
 ) -> Result<bool, VerifyBroadcastMessageError> {
+    let encoded_len = node_announcement_encoded_len(node_announcement);
+    if encoded_len > MAX_NODE_ANNOUNCEMENT_BYTES {
+        return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
+            "Node announcement is too large: {encoded_len} bytes (max {MAX_NODE_ANNOUNCEMENT_BYTES})"
+        )));
+    }
     if let Some(BroadcastMessageWithTimestamp::NodeAnnouncement(announcement)) =
         store.get_broadcast_message_with_cursor(&node_announcement.cursor())
     {
@@ -4582,6 +5069,18 @@ where
                                 }
                             }
                         }
+                        BroadcastMessageWithTimestamp::NodeAnnouncement(announcement) => {
+                            let encoded_len = node_announcement_encoded_len(announcement);
+                            if encoded_len > MAX_NODE_ANNOUNCEMENT_BYTES {
+                                warn!(
+                                    encoded_len,
+                                    "Rejected oversized locally published node announcement"
+                                );
+                                false
+                            } else {
+                                true
+                            }
+                        }
                         _ => true,
                     })
                     .collect();
@@ -4725,6 +5224,34 @@ where
                 }
             }
 
+            GossipActorMessage::SendPassiveGossipMessage(
+                GossipMessageWithTarget { target, message },
+                reply,
+            ) => {
+                let outcome = if state.get_peer_session(&target).is_none() {
+                    PassiveSendOutcome::Disconnected
+                } else {
+                    match state.maybe_reserve_or_delay_outbound_message(&target, message) {
+                        Ok(Some(message)) => {
+                            match state
+                                .send_message_to_peer_without_budget(&target, message)
+                                .await
+                            {
+                                Ok(()) => PassiveSendOutcome::Accepted,
+                                Err(Error::PeerNotFound(_)) => PassiveSendOutcome::Disconnected,
+                                Err(error) => {
+                                    warn!(peer = format!("{target:?}"), %error, "Failed to send passive gossip frame; retrying");
+                                    PassiveSendOutcome::Retry
+                                }
+                            }
+                        }
+                        Ok(None) => PassiveSendOutcome::Accepted,
+                        Err(_) => PassiveSendOutcome::Retry,
+                    }
+                };
+                let _ = reply.send(outcome);
+            }
+
             GossipActorMessage::GossipMessageReceived(GossipMessageWithTarget {
                 target: pubkey,
                 message,
@@ -4810,15 +5337,15 @@ where
                             return Ok(());
                         }
                         let id = get_broadcast_messages.id;
-                        let messages = state.get_store().get_broadcast_messages(
-                            &get_broadcast_messages.after_cursor,
-                            get_broadcast_messages.count as usize,
-                        );
-                        let result =
-                            GossipMessage::GetBroadcastMessagesResult(GetBroadcastMessagesResult {
+                        let result = GossipMessage::GetBroadcastMessagesResult(
+                            bounded_get_broadcast_messages_result(
                                 id,
-                                messages: messages.into_iter().map(|m| m.into()).collect(),
-                            });
+                                state.get_store(),
+                                &get_broadcast_messages.after_cursor,
+                                get_broadcast_messages.count as usize,
+                                outbound_batch_frame_limit(&state.policy),
+                            ),
+                        );
                         if let Err(error) = state.send_message_to_peer(&pubkey, result).await {
                             error!(
                                 "Failed to send GetBroadcastMessagesResult to peer {:?}: {:?}",
@@ -4881,14 +5408,13 @@ where
                             );
                             return Ok(());
                         }
-                        let (results, missing_queries) =
-                            state.get_store().query_broadcast_messages(queries);
                         let result = GossipMessage::QueryBroadcastMessagesResult(
-                            QueryBroadcastMessagesResult {
+                            bounded_query_broadcast_messages_result(
                                 id,
-                                messages: results.into_iter().map(|m| m.into()).collect(),
-                                missing_queries,
-                            },
+                                state.get_store(),
+                                queries,
+                                outbound_batch_frame_limit(&state.policy),
+                            ),
                         );
                         if let Err(error) = state.send_message_to_peer(&pubkey, result).await {
                             error!(

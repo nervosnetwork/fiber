@@ -22,6 +22,10 @@ use std::time::Duration;
 
 /// The size of a serialized cursor in bytes.
 pub const CURSOR_SIZE: usize = 45;
+/// Maximum Molecule-encoded `BroadcastMessage::NodeAnnouncement` size accepted by gossip.
+/// An untrusted node can announce without funding a channel, so the stored and
+/// relayed message must remain small.
+pub const MAX_NODE_ANNOUNCEMENT_BYTES: usize = 4 * 1024;
 pub use feature_bits::*;
 
 type Secp256k1Signature = secp256k1::ecdsa::Signature;

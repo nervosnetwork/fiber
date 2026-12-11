@@ -14,7 +14,10 @@ pub(crate) const DEFAULT_GOSSIP_BAN_MAX_TRACKED_PEERS: usize = 50_000;
 pub(crate) const DEFAULT_GOSSIP_GLOBAL_MSG_RATE_BYTES: u64 = 1_024_000;
 pub(crate) const DEFAULT_GOSSIP_GLOBAL_MSG_BURST_BYTES: u64 = 2_048_000;
 pub(crate) const DEFAULT_GOSSIP_PEER_MSG_RATE_BYTES: u64 = 51_200;
-pub(crate) const DEFAULT_GOSSIP_PEER_MSG_BURST_BYTES: u64 = 102_400;
+// A valid gossip response may fill one protocol frame. The default burst must hold it so
+// the next response can enter the delayed queue rather than being dropped immediately.
+pub(crate) const DEFAULT_GOSSIP_PEER_MSG_BURST_BYTES: u64 =
+    super::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE as u64;
 pub(crate) const DEFAULT_GOSSIP_OUTBOUND_DELAY_QUEUE_CAPACITY: usize = 1_024;
 pub(crate) const DEFAULT_GOSSIP_CHANNEL_UPDATE_INTERVAL_MS: u64 = 60_000;
 pub(crate) const DEFAULT_GOSSIP_CHANNEL_UPDATE_BURST: u32 = 10;

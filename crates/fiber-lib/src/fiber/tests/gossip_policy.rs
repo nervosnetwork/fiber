@@ -112,7 +112,7 @@ fn test_gossip_policy_config_default_contains_recommended_values() {
     assert_eq!(config.outbound_global.rate_bytes_per_sec, 1_024_000);
     assert_eq!(config.outbound_global.burst_bytes, 2_048_000);
     assert_eq!(config.outbound_peer.rate_bytes_per_sec, 51_200);
-    assert_eq!(config.outbound_peer.burst_bytes, 102_400);
+    assert_eq!(config.outbound_peer.burst_bytes, 133_120);
     assert_eq!(config.outbound_delay_queue_capacity, 1_024);
     assert_eq!(config.inbound_channel_update.interval_ms, 60_000);
     assert_eq!(config.inbound_channel_update.burst, 10);
