@@ -13,6 +13,7 @@ use crate::fiber::gossip::GossipMessageStore;
 use crate::fiber::graph::{
     GraphChannelStat, NetworkGraph, NetworkGraphStateStore, PathFindError, SendPaymentState,
 };
+use crate::fiber::history::InternalResult;
 use crate::fiber::network::{
     NetworkActorStateStore, OnChainTlcRemoveCompletion, DEFAULT_PAYMENT_TRY_LIMIT,
 };
@@ -665,6 +666,15 @@ pub(crate) fn attempt_has_channel_work(
         })
 }
 
+/// Whether a non-final MPP session with an already-`Failed` attempt still needs a replacement
+/// shard scheduled during recovery (startup channel-ready or closed-channel completion).
+pub(crate) fn can_recover_failed_mpp_attempt(session: &PaymentSession) -> bool {
+    session.allow_mpp()
+        && !session.is_payment_with_router()
+        && !session.status.is_final()
+        && session.allow_more_attempts()
+}
+
 impl PaymentSessionExt for PaymentSession {
     fn has_pending_payment_work(&self, store: &impl ChannelActorStateStore) -> bool {
         self.has_outstanding_channel_work(store)
@@ -1042,6 +1052,9 @@ pub struct PaymentActorState {
     // result arrives, the channel's persisted state may not own the attempt yet.
     // On restart those mailboxes disappear and durable channel ownership wins.
     pending_add_results: HashSet<u64>,
+    // Avoid scheduling duplicate MPP resplit timers in the same actor lifetime
+    // when PaymentTlcUpdated arrives before the replacement timer fires.
+    pending_resplit_retry: bool,
 }
 
 impl PaymentActorState {
@@ -1059,6 +1072,7 @@ impl PaymentActorState {
             processed_closed_adds: HashSet::new(),
             attempts_with_retry_work: HashSet::new(),
             pending_add_results: HashSet::new(),
+            pending_resplit_retry: false,
         }
     }
 }
@@ -1432,8 +1446,9 @@ where
                     session.last_error
                 );
 
-                // Durable admissions still await AddTlcResult or closed-Add completion.
-                if !state.pending_add_results.is_empty() {
+                // Durable admissions still await AddTlcResult or closed-Add completion,
+                // or an MPP resplit retry timer is already armed.
+                if !state.pending_add_results.is_empty() || state.pending_resplit_retry {
                     return;
                 }
                 // The tlc may stuck due to the channel is down
@@ -1864,11 +1879,7 @@ where
             return Err(Error::SendPaymentError(error));
         }
 
-        for attempt in &result {
-            session.append_attempt(attempt.clone());
-        }
-
-        return Ok(result);
+        Ok(result)
     }
 
     async fn apply_trampoline_forwarding_fee(
@@ -2038,6 +2049,56 @@ where
         code
     }
 
+    fn can_resplit_mpp_after_failure(session: &PaymentSession, need_to_retry: bool) -> bool {
+        session.allow_mpp()
+            && need_to_retry
+            && !session.status.is_final()
+            && session.retry_times() < session.try_limit
+    }
+
+    fn decode_remove_tlc_fail(
+        &self,
+        attempt: &Attempt,
+        reason: &TlcErrPacket,
+        local_error: Option<&TlcErr>,
+        emit_debug_event: bool,
+    ) -> (TlcErr, Option<usize>) {
+        if let Some(local_error) = local_error {
+            (local_error.clone(), None)
+        } else {
+            match reason.decode(&attempt.session_key, attempt.hops_public_keys()) {
+                Some(decoded)
+                    if decoded.hop_index.saturating_add(1) < attempt.route.nodes.len() =>
+                {
+                    (decoded.error, Some(decoded.hop_index + 1))
+                }
+                _ => {
+                    if emit_debug_event {
+                        debug_event!(self.network, "InvalidOnionError");
+                    }
+                    (TlcErr::new(TlcErrorCode::InvalidOnionError), None)
+                }
+            }
+        }
+    }
+
+    fn is_remove_tlc_fail_retryable(
+        session: &PaymentSession,
+        attempt: &Attempt,
+        tlc_error: TlcErr,
+        route_index: Option<usize>,
+    ) -> bool {
+        if session.is_payment_with_router() {
+            return false;
+        }
+        let mut internal_result = InternalResult::default();
+        if let Some(route_index) = route_index {
+            internal_result.record_payment_fail_at_hop(&attempt.route.nodes, route_index, tlc_error)
+        } else {
+            internal_result.record_payment_fail(&attempt.route.nodes, tlc_error)
+        }
+    }
+
     fn set_attempt_fail_with_error(
         &self,
         session: &mut PaymentSession,
@@ -2046,11 +2107,23 @@ where
         error: &str,
         retryable: bool,
     ) {
-        if !retryable && !session.active_attempts().iter().any(|a| a.id != attempt.id) {
+        let should_retry = retryable && session.can_retry();
+        attempt.set_failed_status(error, should_retry);
+        // Only an MPP session with remaining `session.try_limit` budget can spawn/re-split new
+        // attempts after a single attempt exhausts `attempt.try_limit` on a retryable failure.
+        // Keep this condition strictly symmetric with `handle_add_tlc_result_event` and
+        // `handle_remove_tlc_event` so non-MPP, non-retryable, or exhausted sessions always
+        // persist `Failed` with `last_error` / `last_error_code` before updating the attempt.
+        // `effective_status()` still reports `Inflight` while sibling channel work is live, and
+        // `calc_payment_status()` still resolves to `Success` if a sibling fulfills.
+        let can_resplit_mpp = Self::can_resplit_mpp_after_failure(session, retryable);
+        let terminal_session =
+            (!retryable || (attempt.is_failed() && !can_resplit_mpp)) && !session.status.is_final();
+        // Persist the terminal session decision before updating the attempt so a crash between
+        // writes cannot restore a terminal failure as `Created` with 0 active attempts.
+        if terminal_session {
             self.set_payment_fail_with_error(session, error, error_code);
         }
-
-        attempt.set_failed_status(error, retryable && session.can_retry());
         if !session.is_dry_run() {
             self.store.insert_attempt(attempt.clone());
         }
@@ -2124,6 +2197,7 @@ where
         state: &mut PaymentActorState,
         attempt_id: Option<u64>,
     ) -> Result<(), Error> {
+        state.pending_resplit_retry = false;
         let session_key = state.session_key;
 
         self.update_graph().await;
@@ -2155,6 +2229,9 @@ where
             })?;
 
         for attempt in attempts.iter_mut() {
+            // A dispatch error can end this loop. Later planned shards must not
+            // count as active work when deciding how to handle that error.
+            session.append_attempt(attempt.clone());
             self.send_attempt(myself.clone(), state, &mut session, attempt)
                 .await?;
         }
@@ -2284,7 +2361,10 @@ where
         }
         if matches!(
             attempt.status,
-            AttemptStatus::Created | AttemptStatus::Retrying | AttemptStatus::Inflight
+            AttemptStatus::Created
+                | AttemptStatus::Retrying
+                | AttemptStatus::Inflight
+                | AttemptStatus::Failed
         ) {
             let packet = command
                 .onion_packet
@@ -2323,11 +2403,17 @@ where
                         )),
                     )
                     .await;
-                } else if session.can_retry() {
+                } else if attempt.is_retrying() && session.can_retry() {
                     // Retrying is already a durable failed outcome; re-arm it without counting failure twice.
                     self.update_graph_with_tlc_fail(&self.network, &failure)
                         .await;
                     self.register_payment_retry(myself, state, Some(attempt_id));
+                } else if attempt.is_failed() && can_recover_failed_mpp_attempt(&session) {
+                    // Failed MPP shard is already durable; mark the closed channel failed on the
+                    // fresh graph and re-arm replacement without counting failure twice.
+                    self.update_graph_with_tlc_fail(&self.network, &failure)
+                        .await;
+                    self.register_payment_retry(myself, state, None);
                 }
             }
         }
@@ -2413,6 +2499,8 @@ where
 
                 if attempt.is_retrying() {
                     self.register_payment_retry(myself.clone(), state, Some(attempt.id));
+                } else if Self::can_resplit_mpp_after_failure(&session, need_to_retry) {
+                    self.register_payment_retry(myself.clone(), state, None);
                 }
             }
         }
@@ -2480,7 +2568,32 @@ where
             }
             already_processed = attempt.is_success();
         }
-        let mut retry = already_processed && attempt.is_retrying();
+        let mut failed_error_code = local_error.map(|error| error.error_code);
+        let mut retry = if already_processed {
+            if attempt.is_retrying() {
+                true
+            } else if attempt.is_failed() {
+                match &reason {
+                    RemoveTlcReason::RemoveTlcFail(err_packet) => {
+                        let (tlc_error, route_index) =
+                            self.decode_remove_tlc_fail(&attempt, err_packet, local_error, false);
+                        failed_error_code = Some(tlc_error.error_code);
+                        let need_to_retry = Self::is_remove_tlc_fail_retryable(
+                            &session,
+                            &attempt,
+                            tlc_error,
+                            route_index,
+                        );
+                        Self::can_resplit_mpp_after_failure(&session, need_to_retry)
+                    }
+                    RemoveTlcReason::RemoveTlcFulfill(_) => false,
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         if !already_processed {
             match reason {
                 RemoveTlcReason::RemoveTlcFulfill(fulfill) => {
@@ -2503,22 +2616,9 @@ where
                     }
                 }
                 RemoveTlcReason::RemoveTlcFail(reason) => {
-                    let (tlc_error, route_index) = if let Some(local_error) = local_error {
-                        (local_error.clone(), None)
-                    } else {
-                        match reason.decode(&attempt.session_key, attempt.hops_public_keys()) {
-                            Some(decoded)
-                                if decoded.hop_index.saturating_add(1)
-                                    < attempt.route.nodes.len() =>
-                            {
-                                (decoded.error, Some(decoded.hop_index + 1))
-                            }
-                            _ => {
-                                debug_event!(self.network, "InvalidOnionError");
-                                (TlcErr::new(TlcErrorCode::InvalidOnionError), None)
-                            }
-                        }
-                    };
+                    let (tlc_error, route_index) =
+                        self.decode_remove_tlc_fail(&attempt, &reason, local_error, true);
+                    failed_error_code = Some(tlc_error.error_code);
                     let need_to_retry = if let Some(route_index) = route_index {
                         self.network_graph.write().await.record_attempt_fail_at_hop(
                             &attempt,
@@ -2548,7 +2648,8 @@ where
                         need_to_retry,
                     );
 
-                    retry = attempt.is_retrying();
+                    retry = attempt.is_retrying()
+                        || Self::can_resplit_mpp_after_failure(&session, need_to_retry);
                 }
             }
         }
@@ -2570,14 +2671,11 @@ where
             // Reuse the existing session API without applying another attempt failure.
             if let Some(attempt) = attempt_id.and_then(|id| self.store.get_attempt(session_key, id))
             {
-                if attempt.is_failed()
-                    && !session.status.is_final()
-                    && !session.active_attempts().iter().any(|a| a.id != attempt.id)
-                {
+                if attempt.is_failed() && !retry && !session.status.is_final() {
                     self.set_payment_fail_with_error(
                         &mut session,
                         attempt.last_error.as_deref().unwrap_or_default(),
-                        local_error.map(|error| error.error_code),
+                        failed_error_code,
                     );
                 }
             }
@@ -2696,6 +2794,13 @@ where
         if let Some(id) = attempt_id {
             state.attempts_with_retry_work.insert(id);
         }
+        if attempt_id.is_none()
+            || attempt_id
+                .and_then(|id| self.store.get_attempt(state.session_key, id))
+                .is_some_and(|attempt| attempt.is_failed())
+        {
+            state.pending_resplit_retry = true;
+        }
         myself.send_after(Duration::from_millis(delay), move || {
             PaymentActorMessage::RetrySendPayment(attempt_id)
         });
@@ -2785,7 +2890,10 @@ where
         // will not store the payment session and send the onion packet
         if payment_data.dry_run {
             let mut payment_session = PaymentSession::new_session(&self.store, payment_data, 0);
-            self.build_payment_routes(&mut payment_session).await?;
+            let routes = self.build_payment_routes(&mut payment_session).await?;
+            for attempt in routes {
+                payment_session.append_attempt(attempt);
+            }
             return Ok(SendPaymentResponse::from_session(
                 payment_session,
                 &self.store,

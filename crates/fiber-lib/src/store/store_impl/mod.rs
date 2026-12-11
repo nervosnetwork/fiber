@@ -75,6 +75,7 @@ pub struct Store {
     watchtower_quota_counts: Arc<parking_lot::Mutex<WatchtowerQuotaCounts>>,
     #[cfg(feature = "watchtower")]
     onchain_tlc_settlement_write_lock: Arc<parking_lot::Mutex<()>>,
+    invoice_status_write_lock: Arc<parking_lot::Mutex<()>>,
 }
 
 #[cfg(feature = "watchtower")]
@@ -191,6 +192,7 @@ impl Store {
             watchtower_quota_counts: self.watchtower_quota_counts.clone(),
             #[cfg(feature = "watchtower")]
             onchain_tlc_settlement_write_lock: self.onchain_tlc_settlement_write_lock.clone(),
+            invoice_status_write_lock: self.invoice_status_write_lock.clone(),
         }
     }
 
@@ -752,6 +754,7 @@ pub(crate) fn open_store_with_migrations<P: AsRef<Path>>(
         ),
         #[cfg(feature = "watchtower")]
         onchain_tlc_settlement_write_lock: Arc::new(parking_lot::Mutex::new(())),
+        invoice_status_write_lock: Arc::new(parking_lot::Mutex::new(())),
     })
 }
 
@@ -804,6 +807,7 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
         ),
         #[cfg(feature = "watchtower")]
         onchain_tlc_settlement_write_lock: Arc::new(parking_lot::Mutex::new(())),
+        invoice_status_write_lock: Arc::new(parking_lot::Mutex::new(())),
     };
     let mut errors = HashSet::new();
 
@@ -1542,6 +1546,9 @@ impl Store {
         target: WatchtowerPreimageCleanupTarget<'_>,
         before_commit: impl FnOnce(),
     ) {
+        // Maintain global lock order: `invoice_status_write_lock` -> `watchtower_write_lock`.
+        let _invoice_guard =
+            (*node_id == NodeId::local()).then(|| self.invoice_status_write_lock.lock());
         let lock = self.watchtower_write_lock(node_id);
         let _guard = lock.lock();
         self.cleanup_unused_watch_preimages_locked(node_id, target, before_commit);
@@ -1777,6 +1784,23 @@ impl ChannelActorStateStore for Store {
                 (pubkey, channel_id.into(), state)
             })
             .collect()
+    }
+
+    fn get_channel_ids_by_payment_hash(&self, payment_hash: &Hash256) -> Vec<Hash256> {
+        let prefix = [&[PAYMENT_HASH_CHANNEL_ID_PREFIX][..], payment_hash.as_ref()].concat();
+        let take_prefix = prefix.clone();
+        self.collect_iterator(
+            prefix,
+            IteratorDirection::Forward,
+            Box::new(move |key| key.starts_with(&take_prefix)),
+            0,
+        )
+        .into_iter()
+        .filter_map(|kv| {
+            let channel_id: [u8; 32] = kv.key.get(33..)?.try_into().ok()?;
+            Some(channel_id.into())
+        })
+        .collect()
     }
 
     fn other_channel_has_pending_payment_hash(
@@ -2100,24 +2124,27 @@ impl InvoiceStore for Store {
         preimage: Option<Hash256>,
     ) -> Result<(), InvoiceError> {
         let payment_hash = *invoice.payment_hash();
-        if self.get_invoice(&payment_hash).is_some() {
-            return Err(InvoiceError::DuplicatedInvoice(payment_hash.to_string()));
-        }
+        {
+            let _guard = self.invoice_status_write_lock.lock();
+            if self.get_invoice(&payment_hash).is_some() {
+                return Err(InvoiceError::DuplicatedInvoice(payment_hash.to_string()));
+            }
 
-        let mut batch = self.batch();
-        let kv = KeyValue::CkbInvoice(payment_hash, invoice);
-        batch.put(kv.key(), kv.value());
-        let kv = KeyValue::CkbInvoiceStatus(payment_hash, CkbInvoiceStatus::Open);
-        batch.put(kv.key(), kv.value());
-        if let Some(preimage) = preimage {
-            let kv = KeyValue::Preimage(payment_hash, preimage);
+            let mut batch = self.batch();
+            let kv = KeyValue::CkbInvoice(payment_hash, invoice);
             batch.put(kv.key(), kv.value());
-            batch.put(
-                [&[INVOICE_PREIMAGE_PREFIX], payment_hash.as_ref()].concat(),
-                serialize_to_vec(&(), "invoice preimage marker"),
-            );
+            let kv = KeyValue::CkbInvoiceStatus(payment_hash, CkbInvoiceStatus::Open);
+            batch.put(kv.key(), kv.value());
+            if let Some(preimage) = preimage {
+                let kv = KeyValue::Preimage(payment_hash, preimage);
+                batch.put(kv.key(), kv.value());
+                batch.put(
+                    [&[INVOICE_PREIMAGE_PREFIX], payment_hash.as_ref()].concat(),
+                    serialize_to_vec(&(), "invoice preimage marker"),
+                );
+            }
+            batch.commit();
         }
-        batch.commit();
         self.notify(StoreChange::PutCkbInvoiceStatus {
             payment_hash,
             invoice_status: CkbInvoiceStatus::Open,
@@ -2128,7 +2155,7 @@ impl InvoiceStore for Store {
                 payment_preimage: preimage,
             });
         }
-        return Ok(());
+        Ok(())
     }
 
     fn update_invoice_status(
@@ -2136,11 +2163,14 @@ impl InvoiceStore for Store {
         id: &Hash256,
         status: crate::invoice::CkbInvoiceStatus,
     ) -> Result<(), InvoiceError> {
-        self.get_invoice(id).ok_or(InvoiceError::InvoiceNotFound)?;
-        let mut batch = self.batch();
-        let kv = KeyValue::CkbInvoiceStatus(*id, status);
-        batch.put(kv.key(), kv.value());
-        batch.commit();
+        {
+            let _guard = self.invoice_status_write_lock.lock();
+            self.get_invoice(id).ok_or(InvoiceError::InvoiceNotFound)?;
+            let mut batch = self.batch();
+            let kv = KeyValue::CkbInvoiceStatus(*id, status);
+            batch.put(kv.key(), kv.value());
+            batch.commit();
+        }
         self.notify(StoreChange::PutCkbInvoiceStatus {
             payment_hash: *id,
             invoice_status: status,
@@ -2158,34 +2188,135 @@ impl InvoiceStore for Store {
         let key = [&[INVOICE_PREIMAGE_PREFIX], id.as_ref()].concat();
         self.get(key).is_some()
     }
+
+    fn expire_received_invoice_if_unsettled(&self, id: &Hash256) -> Result<bool, InvoiceError> {
+        {
+            let _guard = self.invoice_status_write_lock.lock();
+            self.get_invoice(id).ok_or(InvoiceError::InvoiceNotFound)?;
+            if self.get_invoice_status(id) != Some(CkbInvoiceStatus::Received)
+                || self.get_preimage(id).is_some()
+            {
+                return Ok(false);
+            }
+            let mut batch = self.batch();
+            let kv = KeyValue::CkbInvoiceStatus(*id, CkbInvoiceStatus::Expired);
+            batch.put(kv.key(), kv.value());
+            batch.commit();
+        }
+        self.notify(StoreChange::PutCkbInvoiceStatus {
+            payment_hash: *id,
+            invoice_status: CkbInvoiceStatus::Expired,
+        });
+        Ok(true)
+    }
+
+    fn list_received_invoice_hashes(&self) -> Vec<Hash256> {
+        const PAGE_SIZE: usize = 256;
+        let prefix = [CKB_INVOICE_STATUS_PREFIX];
+        let mut hashes = Vec::new();
+        let mut last_key: Option<Vec<u8>> = None;
+        loop {
+            let options = match last_key.as_deref() {
+                Some(key) => PrefixIterOptions::new()
+                    .start_key(key)
+                    .start_key_exclusive()
+                    .limit(PAGE_SIZE),
+                None => PrefixIterOptions::new().limit(PAGE_SIZE),
+            };
+            let page = self.collect_by_prefix_with(&prefix, options);
+            let page_len = page.len();
+            if let Some(last) = page.last() {
+                last_key = Some(last.key.clone());
+            }
+            for kv in page {
+                if let Some(raw) = kv
+                    .key
+                    .get(1..)
+                    .and_then(|slice| <[u8; 32]>::try_from(slice).ok())
+                {
+                    let status: CkbInvoiceStatus = deserialize_from(&kv.value, "CkbInvoiceStatus");
+                    if status == CkbInvoiceStatus::Received {
+                        hashes.push(Hash256::from(raw));
+                    }
+                }
+            }
+            if page_len < PAGE_SIZE {
+                break;
+            }
+        }
+        hashes.sort_unstable();
+        hashes
+    }
+    fn cancel_invoice_if_cancellable(
+        &self,
+        id: &Hash256,
+    ) -> Result<(), crate::invoice::CancelInvoiceStoreError> {
+        use crate::invoice::CancelInvoiceStoreError;
+        {
+            let _guard = self.invoice_status_write_lock.lock();
+            let invoice = self
+                .get_invoice(id)
+                .ok_or(CancelInvoiceStoreError::InvoiceNotFound)?;
+            let status = match self
+                .get_invoice_status(id)
+                .ok_or(CancelInvoiceStoreError::InvoiceNotFound)?
+            {
+                CkbInvoiceStatus::Open if invoice.is_expired() => CkbInvoiceStatus::Expired,
+                status => status,
+            };
+            match status {
+                CkbInvoiceStatus::Paid => return Err(CancelInvoiceStoreError::InvoiceAlreadyPaid),
+                CkbInvoiceStatus::Cancelled => {
+                    return Err(CancelInvoiceStoreError::InvoiceAlreadyCancelled);
+                }
+                CkbInvoiceStatus::Received if self.get_preimage(id).is_some() => {
+                    return Err(CancelInvoiceStoreError::PaymentPreimageAlreadyExists);
+                }
+                _ => {}
+            }
+            let mut batch = self.batch();
+            let kv = KeyValue::CkbInvoiceStatus(*id, CkbInvoiceStatus::Cancelled);
+            batch.put(kv.key(), kv.value());
+            batch.commit();
+        }
+        self.notify(StoreChange::PutCkbInvoiceStatus {
+            payment_hash: *id,
+            invoice_status: CkbInvoiceStatus::Cancelled,
+        });
+        Ok(())
+    }
 }
 
 impl PreimageStore for Store {
     fn insert_preimage(&self, payment_hash: Hash256, preimage: Hash256) {
         let kv = KeyValue::Preimage(payment_hash, preimage);
         let key = kv.key();
-        if let Some(existing) = self
-            .get(&key)
-            .map(|v| deserialize_from::<Hash256>(v.as_ref(), "Preimage"))
         {
-            if existing == preimage {
-                // Watchers are in-memory. Replaying the same persisted preimage after restart must
-                // still emit PutPreimage so CCH/payment tracking can recover success events.
-                self.notify(StoreChange::PutPreimage {
-                    payment_hash,
-                    payment_preimage: preimage,
-                });
-                return;
+            let _guard = self.invoice_status_write_lock.lock();
+            if let Some(existing) = self
+                .get(&key)
+                .map(|v| deserialize_from::<Hash256>(v.as_ref(), "Preimage"))
+            {
+                if existing == preimage {
+                    drop(_guard);
+                    // Watchers are in-memory. Replaying the same persisted preimage after restart must
+                    // still emit PutPreimage so CCH/payment tracking can recover success events.
+                    self.notify(StoreChange::PutPreimage {
+                        payment_hash,
+                        payment_preimage: preimage,
+                    });
+                    return;
+                }
+                tracing::warn!(
+                    "Overwriting preimage for payment hash {:?}: existing value differs",
+                    payment_hash
+                );
             }
-            tracing::warn!(
-                "Overwriting preimage for payment hash {:?}: existing value differs",
-                payment_hash
-            );
-        }
 
-        let mut batch = self.batch();
-        batch.put(key, kv.value());
-        batch.commit();
+            let mut batch = self.batch();
+            batch.put(key, kv.value());
+            batch.commit();
+        }
         self.notify(StoreChange::PutPreimage {
             payment_hash,
             payment_preimage: preimage,
@@ -2193,6 +2324,7 @@ impl PreimageStore for Store {
     }
 
     fn remove_preimage(&self, payment_hash: &Hash256) {
+        let _guard = self.invoice_status_write_lock.lock();
         let mut batch = self.batch();
         batch.delete([&[PREIMAGE_PREFIX], payment_hash.as_ref()].concat());
         batch.delete([&[INVOICE_PREIMAGE_PREFIX], payment_hash.as_ref()].concat());
@@ -2593,6 +2725,17 @@ impl NetworkGraphStateStore for Store {
                     {
                         Some(attempt)
                     }
+                    AttemptStatus::Failed
+                        if !self.channel_owns_attempt(channel_outpoint, &attempt)
+                            && !crate::fiber::payment::attempt_has_channel_work(&attempt, self)
+                            && self.get_payment_session(attempt.session_key()).is_some_and(
+                                |session| {
+                                    crate::fiber::payment::can_recover_failed_mpp_attempt(&session)
+                                },
+                            ) =>
+                    {
+                        Some(attempt)
+                    }
                     _ => None,
                 }
             })
@@ -2706,6 +2849,9 @@ impl Store {
         channel_features: ChannelFeatures,
         quotas: Option<&crate::lsp_config::WatchtowerQuotas>,
     ) -> Result<bool, String> {
+        // Maintain global lock order: `invoice_status_write_lock` -> `watchtower_write_lock`.
+        let _invoice_guard =
+            (node_id == NodeId::local()).then(|| self.invoice_status_write_lock.lock());
         let lock = self.watchtower_write_lock(&node_id);
         let _guard = lock.lock();
         let key = [
@@ -2778,6 +2924,11 @@ impl Store {
         preimage: Hash256,
         quotas: Option<&crate::lsp_config::WatchtowerQuotas>,
     ) -> Result<(), String> {
+        // `get_preimage` falls back to local watchtower preimages, so serialize local watchtower
+        // preimage writes with `invoice_status_write_lock` (outermost) to prevent races with
+        // `expire_received_invoice_if_unsettled`.
+        let _invoice_guard =
+            (node_id == NodeId::local()).then(|| self.invoice_status_write_lock.lock());
         let lock = self.watchtower_write_lock(&node_id);
         let _guard = lock.lock();
         let already_exists = self
@@ -2924,6 +3075,9 @@ impl WatchtowerStore for Store {
             channel_id.as_ref(),
         ]
         .concat();
+        // Maintain global lock order: `invoice_status_write_lock` -> `watchtower_write_lock`.
+        let _invoice_guard =
+            (node_id == NodeId::local()).then(|| self.invoice_status_write_lock.lock());
         let lock = self.watchtower_write_lock(&node_id);
         let _guard = lock.lock();
         let superseded = self.get_superseded_remote_settlements(&node_id, &channel_id);
@@ -2991,6 +3145,9 @@ impl WatchtowerStore for Store {
         revocation_data: RevocationData,
         remote_settlement_data: SettlementData,
     ) {
+        // Maintain global lock order: `invoice_status_write_lock` -> `watchtower_write_lock`.
+        let _invoice_guard =
+            (node_id == NodeId::local()).then(|| self.invoice_status_write_lock.lock());
         let lock = self.watchtower_write_lock(&node_id);
         let _guard = lock.lock();
         let key = [
@@ -3045,6 +3202,9 @@ impl WatchtowerStore for Store {
         number: u64,
         settlement: SettlementData,
     ) -> Result<(), String> {
+        // Maintain global lock order: `invoice_status_write_lock` -> `watchtower_write_lock`.
+        let _invoice_guard =
+            (node_id == NodeId::local()).then(|| self.invoice_status_write_lock.lock());
         let lock = self.watchtower_write_lock(&node_id);
         let _guard = lock.lock();
         let mut channel = self
@@ -3100,6 +3260,9 @@ impl WatchtowerStore for Store {
         channel_id: Hash256,
         local_settlement_data: SettlementData,
     ) {
+        // Maintain global lock order: `invoice_status_write_lock` -> `watchtower_write_lock`.
+        let _invoice_guard =
+            (node_id == NodeId::local()).then(|| self.invoice_status_write_lock.lock());
         let lock = self.watchtower_write_lock(&node_id);
         let _guard = lock.lock();
         let key = [
@@ -3256,6 +3419,10 @@ impl WatchtowerStore for Store {
         tlc_id: TLCId,
         settlement: OnChainTlcSettlement,
     ) {
+        // Serialize local on-chain settlement writes with `invoice_status_write_lock` (outermost)
+        // before releasing both locks ahead of watchtower preimage cleanup.
+        let _invoice_guard =
+            (*node_id == NodeId::local()).then(|| self.invoice_status_write_lock.lock());
         let _guard = self.onchain_tlc_settlement_write_lock.lock();
         let key = Self::tlc_on_chain_settled_key(node_id, channel_id, tlc_id);
         if settlement.preimage.is_none() {
@@ -3272,6 +3439,7 @@ impl WatchtowerStore for Store {
         batch.put(key, serialize_to_vec(&settlement, "OnChainTlcSettlement"));
         batch.commit();
         drop(_guard);
+        drop(_invoice_guard);
         if settlement.preimage.is_none() {
             // A timeout cannot prune another node's pre-registered preimage for this hash.
             self.cleanup_unused_watch_preimages(

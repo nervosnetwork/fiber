@@ -23,6 +23,61 @@ pub trait InvoiceStore {
         let _ = id;
         false
     }
+
+    /// Atomically transition a `Received` invoice without a preimage to `Expired`.
+    ///
+    /// Returns `Ok(true)` if the invoice was in `Received` status (with no preimage) and was
+    /// transitioned to `Expired`, or `Ok(false)` if it was already in another status or had a
+    /// preimage.
+    fn expire_received_invoice_if_unsettled(&self, id: &Hash256) -> Result<bool, InvoiceError> {
+        if self.get_invoice_status(id) != Some(CkbInvoiceStatus::Received) {
+            return Ok(false);
+        }
+        self.update_invoice_status(id, CkbInvoiceStatus::Expired)?;
+        Ok(true)
+    }
+
+    /// Return payment hashes of all invoices currently in `Received` status.
+    fn list_received_invoice_hashes(&self) -> Vec<Hash256> {
+        Vec::new()
+    }
+
+    /// Atomically cancel an invoice if it is neither `Paid`, already `Cancelled`, nor `Received`
+    /// with a persisted preimage.
+    fn cancel_invoice_if_cancellable(&self, id: &Hash256) -> Result<(), CancelInvoiceStoreError> {
+        let Some(status) = self.get_invoice_status(id) else {
+            return Err(CancelInvoiceStoreError::InvoiceNotFound);
+        };
+        match status {
+            CkbInvoiceStatus::Paid => Err(CancelInvoiceStoreError::InvoiceAlreadyPaid),
+            CkbInvoiceStatus::Cancelled => Err(CancelInvoiceStoreError::InvoiceAlreadyCancelled),
+            _ => self
+                .update_invoice_status(id, CkbInvoiceStatus::Cancelled)
+                .map_err(|err| CancelInvoiceStoreError::InternalError(err.to_string())),
+        }
+    }
+}
+
+/// Errors returned by [`InvoiceStore::cancel_invoice_if_cancellable`].
+#[derive(Debug, Error)]
+pub enum CancelInvoiceStoreError {
+    /// No invoice exists for the requested payment hash.
+    #[error("invoice not found")]
+    InvoiceNotFound,
+    /// The invoice has already reached `Paid` status and can no longer be cancelled.
+    #[error("invoice is already paid")]
+    InvoiceAlreadyPaid,
+    /// The invoice is already in `Cancelled` status.
+    #[error("invoice is already cancelled")]
+    InvoiceAlreadyCancelled,
+    /// A payment preimage has already been persisted for this `Received` invoice
+    /// (for example after `settle_invoice` or preimage creation), so cancelling
+    /// would race with or contradict settlement and is rejected.
+    #[error("invoice can not be canceled because payment preimage already exists")]
+    PaymentPreimageAlreadyExists,
+    /// An underlying storage error prevented reading or updating the invoice.
+    #[error("internal error: {0}")]
+    InternalError(String),
 }
 
 pub trait PreimageStore {
