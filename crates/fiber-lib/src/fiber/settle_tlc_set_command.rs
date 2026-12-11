@@ -24,7 +24,7 @@ use fiber_types::{
 
 /// Default Watchtower check interval in seconds (mirrors
 /// `watchtower::actor::DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECONDS`, available on wasm32 too).
-const DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS: u64 = 60;
+pub(crate) const DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS: u64 = 60;
 
 #[cfg(feature = "watchtower")]
 const _: () = assert!(
@@ -32,23 +32,60 @@ const _: () = assert!(
         == crate::watchtower::DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECONDS
 );
 
-/// Non-zero safety margin (300s = 5x default Watchtower check interval) before an unresolved
-/// force-closed on-chain TLC's expiry. Covers whole-second CKB median-time truncation
-/// (`tlc.expiry / 1000`), a skipped Watchtower tick (`CreatePreimage` does not wake an in-flight
-/// check), tx construction/signing, and CKB block confirmation latency without subtracting the
-/// multi-hour `commitment_delay_epoch` on already-confirmed/matured or remote commitments.
+/// Base confirmation buffer (180s) for whole-second CKB median-time truncation (`tlc.expiry / 1000`),
+/// tx construction/signing, and CKB block confirmation latency.
+const ONCHAIN_TLC_BASE_CONFIRMATION_MARGIN_MS: u64 = 180_000;
+
+/// Default safety margin (300s = 2x default Watchtower check interval + 180s base buffer) before
+/// an unresolved force-closed on-chain TLC's expiry. Covers whole-second CKB median-time
+/// truncation (`tlc.expiry / 1000`), a skipped Watchtower tick (`CreatePreimage` does not wake an
+/// in-flight check), tx construction/signing, and CKB block confirmation latency without
+/// subtracting the multi-hour `commitment_delay_epoch` on already-confirmed/matured or remote
+/// commitments.
+#[cfg(test)]
 pub(crate) const ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS: u64 =
-    DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS * 5 * 1000;
+    DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS * 2 * 1000 + ONCHAIN_TLC_BASE_CONFIRMATION_MARGIN_MS;
+
+/// Compute the safety margin in milliseconds before an unresolved force-closed on-chain TLC's
+/// expiry for a configured Watchtower check interval. Covers up to two polling intervals (in case
+/// a check is already in-flight when `CreatePreimage` arrives) plus whole-second truncation, tx
+/// construction/signing, and CKB block confirmation latency.
+///
+/// An interval of `0` disables periodic Watchtower checks, so it returns `u64::MAX` to treat
+/// unresolved on-chain TLCs as unclaimable.
+pub(crate) fn onchain_tlc_claim_safety_margin_ms(watchtower_check_interval_secs: u64) -> u64 {
+    if watchtower_check_interval_secs == 0 {
+        return u64::MAX;
+    }
+    watchtower_check_interval_secs
+        .saturating_mul(2)
+        .saturating_mul(1000)
+        .saturating_add(ONCHAIN_TLC_BASE_CONFIRMATION_MARGIN_MS)
+}
 
 /// Single-source-of-truth claimability check for an unresolved received TLC on a force-closed
 /// channel awaiting on-chain settlement. Compares whole seconds (`commitment-lock` truncates
-/// `tlc.expiry` to seconds via `tlc.expiry / 1000`) with a non-zero safety margin before timeout.
-pub(crate) fn is_unresolved_onchain_tlc_claimable(tlc_expiry_ms: u64, now_ms: u64) -> bool {
+/// `tlc.expiry` to seconds via `tlc.expiry / 1000`) with a non-zero safety margin derived from
+/// `watchtower_check_interval_secs` before timeout.
+pub(crate) fn is_unresolved_onchain_tlc_claimable_with_interval(
+    tlc_expiry_ms: u64,
+    now_ms: u64,
+    watchtower_check_interval_secs: u64,
+) -> bool {
+    let safety_margin_ms = onchain_tlc_claim_safety_margin_ms(watchtower_check_interval_secs);
     let tlc_expiry_secs = tlc_expiry_ms / 1000;
-    let cutoff_secs = now_ms
-        .saturating_add(ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS)
-        .div_ceil(1000);
+    let cutoff_secs = now_ms.saturating_add(safety_margin_ms).div_ceil(1000);
     tlc_expiry_secs > cutoff_secs
+}
+
+/// Convenience wrapper using [`DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS`].
+#[cfg(test)]
+pub(crate) fn is_unresolved_onchain_tlc_claimable(tlc_expiry_ms: u64, now_ms: u64) -> bool {
+    is_unresolved_onchain_tlc_claimable_with_interval(
+        tlc_expiry_ms,
+        now_ms,
+        DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS,
+    )
 }
 
 pub struct SettleTlcSetCommand<'s, S> {
@@ -56,6 +93,8 @@ pub struct SettleTlcSetCommand<'s, S> {
     is_hold_tlc_set: bool,
     allow_received_invoice: bool,
     excluded_tlcs: HashSet<(Hash256, u64)>,
+    in_flight_fulfills: HashSet<(Hash256, u64)>,
+    watchtower_check_interval_secs: u64,
     tlcs: Vec<TlcSettlementContext>,
     store: &'s S,
 }
@@ -160,6 +199,8 @@ where
             is_hold_tlc_set: false,
             allow_received_invoice: false,
             excluded_tlcs: HashSet::new(),
+            in_flight_fulfills: HashSet::new(),
+            watchtower_check_interval_secs: DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS,
         }
     }
 
@@ -189,11 +230,47 @@ where
             is_hold_tlc_set: true,
             allow_received_invoice,
             excluded_tlcs: excluded_tlcs.clone(),
+            in_flight_fulfills: HashSet::new(),
+            watchtower_check_interval_secs: DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS,
         }
     }
 
     pub fn new_received_hold_tlc_set(payment_hash: Hash256, store: &'s S) -> Self {
         Self::new_hold_tlc_set_excluding(payment_hash, store, true, &HashSet::new())
+    }
+
+    /// Override the Watchtower check interval used to compute on-chain TLC claimability margins.
+    pub fn with_watchtower_check_interval_secs(
+        mut self,
+        watchtower_check_interval_secs: u64,
+    ) -> Self {
+        self.watchtower_check_interval_secs = watchtower_check_interval_secs;
+        self
+    }
+
+    /// Exclude additional `(channel_id, tlc_id)` pairs (such as in-flight `RemoveTlcFail` commands)
+    /// from both live and external TLC accounting.
+    pub fn with_excluded_tlcs(mut self, excluded_tlcs: &HashSet<(Hash256, u64)>) -> Self {
+        if !excluded_tlcs.is_empty() {
+            self.tlcs
+                .retain(|tlc| !excluded_tlcs.contains(&(tlc.channel_id, tlc.id)));
+            self.excluded_tlcs.extend(excluded_tlcs.iter().copied());
+        }
+        self
+    }
+
+    /// Account for `(channel_id, tlc_id)` pairs that already have an in-flight `RemoveTlcFulfill`
+    /// awaiting channel acknowledgement: omit them from candidate `self.tlcs` and count them as
+    /// already fulfilling in external received TLC accounting so concurrent retries cannot
+    /// over-fulfill an MPP invoice.
+    pub fn with_in_flight_fulfills(mut self, in_flight_fulfills: &HashSet<(Hash256, u64)>) -> Self {
+        if !in_flight_fulfills.is_empty() {
+            self.tlcs
+                .retain(|tlc| !in_flight_fulfills.contains(&(tlc.channel_id, tlc.id)));
+            self.in_flight_fulfills
+                .extend(in_flight_fulfills.iter().copied());
+        }
+        self
     }
 
     pub fn run(mut self) -> Vec<TlcSettlement> {
@@ -378,7 +455,9 @@ where
                 {
                     continue;
                 }
-                let is_fulfilling = include_already_fulfilled && is_tlc_fulfilling(&state, tlc);
+                let is_fulfilling = include_already_fulfilled
+                    && (is_tlc_fulfilling(&state, tlc)
+                        || self.in_flight_fulfills.contains(&(channel_id, tlc.id())));
                 let is_closed_claimable = if awaiting_onchain
                     && matches!(
                         tlc.status,
@@ -397,7 +476,11 @@ where
                     ) {
                         OnChainTlcResolution::Fulfilled(_) => true,
                         OnChainTlcResolution::Unknown => {
-                            is_unresolved_onchain_tlc_claimable(tlc.expiry, now)
+                            is_unresolved_onchain_tlc_claimable_with_interval(
+                                tlc.expiry,
+                                now,
+                                self.watchtower_check_interval_secs,
+                            )
                         }
                         OnChainTlcResolution::SettledWithoutPreimage
                         | OnChainTlcResolution::SettledWithInvalidPreimage => false,
@@ -706,7 +789,28 @@ where
 /// status advances to `Expired` rather than reverting to `Open` (new inbound TLCs are rejected
 /// once status != `Open`, so an underfunded partial MPP set cannot be topped up). Returns `true`
 /// if transitioned.
+#[cfg(test)]
 pub fn expire_received_invoice_if_unfulfillable<S>(store: &S, payment_hash: Hash256) -> bool
+where
+    S: InvoiceStore + PreimageStore + ChannelActorStateStore,
+{
+    expire_received_invoice_if_unfulfillable_with_options(
+        store,
+        payment_hash,
+        &HashSet::new(),
+        DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS,
+    )
+}
+
+/// Variant of [`expire_received_invoice_if_unfulfillable`] that also excludes in-flight failed
+/// TLCs (awaiting channel acknowledgement) and honors a configured Watchtower check interval for
+/// force-closed on-chain TLC claimability.
+pub fn expire_received_invoice_if_unfulfillable_with_options<S>(
+    store: &S,
+    payment_hash: Hash256,
+    excluded_tlcs: &HashSet<(Hash256, u64)>,
+    watchtower_check_interval_secs: u64,
+) -> bool
 where
     S: InvoiceStore + PreimageStore + ChannelActorStateStore,
 {
@@ -721,8 +825,16 @@ where
     let now = crate::now_timestamp_as_millis_u64();
     let mut seen = HashSet::new();
     let mut claimable_tlcs: Vec<(u128, Option<u128>)> = Vec::new();
+    // Track total_amount consistency across ALL non-excluded live holds (including ones inside
+    // the off-chain expiry window) so this check matches `SettleTlcSetCommand::verify`, which
+    // loads all non-excluded live holds via `make_sttlement_context`.
+    let mut first_live_total: Option<Option<u128>> = None;
+    let mut has_inconsistent_live_total = false;
 
     for hold in store.get_payment_hold_tlcs(payment_hash) {
+        if excluded_tlcs.contains(&(hold.channel_id, hold.tlc_id)) {
+            continue;
+        }
         let Some(state) = store.get_channel_actor_state(&hold.channel_id) else {
             continue;
         };
@@ -738,6 +850,11 @@ where
             || !is_tlc_eligible_for_invoice(&state, tlc, &invoice)
         {
             continue;
+        }
+        match first_live_total {
+            None => first_live_total = Some(tlc.total_amount),
+            Some(first) if first != tlc.total_amount => has_inconsistent_live_total = true,
+            Some(_) => {}
         }
         if is_received_tlc_claimable_offchain(state.commitment_delay_epoch, tlc.expiry, now)
             && seen.insert((hold.channel_id, tlc.tlc_id))
@@ -757,6 +874,7 @@ where
             if tlc.payment_hash != payment_hash
                 || tlc.forwarding_tlc.is_some()
                 || state.is_waiting_forward_result_for_received_tlc(tlc.tlc_id)
+                || excluded_tlcs.contains(&(channel_id, tlc.id()))
                 || is_tlc_failed_or_queued_fail(&state, tlc)
                 || !is_tlc_eligible_for_invoice(&state, tlc, &invoice)
                 || !matches!(
@@ -777,7 +895,11 @@ where
             ) {
                 OnChainTlcResolution::Fulfilled(_) => return false,
                 OnChainTlcResolution::Unknown
-                    if is_unresolved_onchain_tlc_claimable(tlc.expiry, now) =>
+                    if is_unresolved_onchain_tlc_claimable_with_interval(
+                        tlc.expiry,
+                        now,
+                        watchtower_check_interval_secs,
+                    ) =>
                 {
                     if seen.insert((channel_id, tlc.tlc_id)) {
                         claimable_tlcs.push((tlc.amount, tlc.total_amount));
@@ -795,9 +917,10 @@ where
         // `settle_invoice` never discloses a preimage for a set that `SettleReceivedHoldTlcSet`
         // will immediately reject.
         if let Some((first_amt, first_total)) = claimable_tlcs.first().copied() {
-            let consistent_total = claimable_tlcs
-                .iter()
-                .all(|(_, total)| *total == first_total);
+            let consistent_total = !has_inconsistent_live_total
+                && claimable_tlcs
+                    .iter()
+                    .all(|(_, total)| *total == first_total);
             let declared_total = first_total.unwrap_or(first_amt);
             let required_total = invoice.amount().unwrap_or(declared_total);
             let sum = claimable_tlcs
@@ -834,14 +957,37 @@ where
 
 /// Reconcile all `Received` invoices without a preimage by expiring any that no longer have
 /// claimable received TLCs. Returns the payment hashes that transitioned to `Expired`.
+#[cfg(test)]
 pub fn reconcile_received_invoices_expiry<S>(store: &S) -> Vec<Hash256>
+where
+    S: InvoiceStore + PreimageStore + ChannelActorStateStore,
+{
+    reconcile_received_invoices_expiry_with_options(
+        store,
+        &HashSet::new(),
+        DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS,
+    )
+}
+
+/// Variant of [`reconcile_received_invoices_expiry`] that also excludes in-flight failed TLCs
+/// and honors a configured Watchtower check interval.
+pub fn reconcile_received_invoices_expiry_with_options<S>(
+    store: &S,
+    excluded_tlcs: &HashSet<(Hash256, u64)>,
+    watchtower_check_interval_secs: u64,
+) -> Vec<Hash256>
 where
     S: InvoiceStore + PreimageStore + ChannelActorStateStore,
 {
     let mut expired = Vec::new();
     for payment_hash in store.list_received_invoice_hashes() {
         if store.get_preimage(&payment_hash).is_none()
-            && expire_received_invoice_if_unfulfillable(store, payment_hash)
+            && expire_received_invoice_if_unfulfillable_with_options(
+                store,
+                payment_hash,
+                excluded_tlcs,
+                watchtower_check_interval_secs,
+            )
         {
             expired.push(payment_hash);
         }
