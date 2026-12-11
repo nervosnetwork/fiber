@@ -2302,6 +2302,30 @@ fn test_partial_mpp_received_invoice_expires_after_sibling_timeout_and_restart()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn test_network_startup_expires_received_invoice_without_holds() {
+    let mut node = crate::tests::NetworkNode::new_with_node_name("startup-expire-received").await;
+    node.stop().await;
+
+    let payment_hash = gen_rand_sha256_hash();
+    let invoice = create_test_invoice(payment_hash, Some(1000), false);
+    node.store.insert_invoice(invoice, None).unwrap();
+    node.store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+    assert!(
+        node.store.get_node_hold_tlcs().is_empty(),
+        "test requires empty hold_tlcs so startup takes the no-holds recovery path"
+    );
+
+    node.start().await;
+    assert_eq!(
+        node.store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Expired)
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn test_insert_channel_actor_state_atomically_stages_pending_hold_tlcs() {
     use fiber_types::PendingNotifySettleTlc;
@@ -2352,12 +2376,31 @@ fn test_insert_channel_actor_state_atomically_stages_pending_hold_tlcs() {
 
 #[test]
 fn test_expire_received_invoice_matches_channel_check_interval_cutoff() {
-    use crate::fiber::channel::{
-        is_received_tlc_claimable_offchain, received_tlc_expiry_cutoff, tlc_expiry_delay,
-    };
+    use crate::fiber::channel::is_received_tlc_claimable_offchain;
+    use crate::fiber::config::MILLI_SECONDS_PER_EPOCH;
     use crate::fiber::network::CHECK_CHANNELS_INTERVAL;
     use crate::fiber::settle_tlc_set_command::expire_received_invoice_if_unfulfillable;
     use ckb_types::core::EpochNumberWithFraction;
+
+    // Use a nonzero commitment_delay_epoch (30.5 epochs) and compute the expected off-chain cutoff
+    // independently: `now + (2/3 * 30.5 * MILLI_SECONDS_PER_EPOCH) + CHECK_CHANNELS_INTERVAL`.
+    // Omitting the commitment_delay_epoch term would shift the cutoff down by > 40s (in test mode)
+    // and make `just_before_cutoff` appear claimable, failing this test.
+    let commitment_delay_epoch = EpochNumberWithFraction::new(30, 1, 2).full_value();
+    let expected_delay_ms = ((30.0 + 0.5) * MILLI_SECONDS_PER_EPOCH as f64 * 2.0 / 3.0) as u64;
+    assert!(expected_delay_ms > 10_000);
+    let check_interval_ms = CHECK_CHANNELS_INTERVAL.as_millis() as u64;
+
+    let fixed_now = 1_700_000_000_000u64;
+    let fixed_cutoff = fixed_now + expected_delay_ms + check_interval_ms;
+    assert!(
+        !is_received_tlc_claimable_offchain(commitment_delay_epoch, fixed_cutoff - 1, fixed_now),
+        "1ms before independently calculated cutoff must be unclaimable"
+    );
+    assert!(
+        is_received_tlc_claimable_offchain(commitment_delay_epoch, fixed_cutoff, fixed_now),
+        "exactly at independently calculated cutoff must be claimable"
+    );
 
     let store = MockStore::new();
     let payment_hash = gen_rand_sha256_hash();
@@ -2369,30 +2412,27 @@ fn test_expire_received_invoice_matches_channel_check_interval_cutoff() {
 
     let channel_id = gen_rand_sha256_hash();
     let mut state = create_test_channel_state_with_tlc(channel_id, 0, 1000, payment_hash, None);
+    state.commitment_delay_epoch = commitment_delay_epoch;
     let now = now_timestamp_as_millis_u64();
-    let delay = tlc_expiry_delay(&EpochNumberWithFraction::from_full_value(
-        state.commitment_delay_epoch,
-    ));
-    let check_interval_ms = CHECK_CHANNELS_INTERVAL.as_millis() as u64;
-    // Place tlc.expiry strictly inside `(now + delay, now + delay + CHECK_CHANNELS_INTERVAL)`:
+    let expected_cutoff = now + expected_delay_ms + check_interval_ms;
+    // Place tlc.expiry just before the cutoff (still well inside `(now + delay, expected_cutoff)`):
     // ChannelActor::maintain_expiring_received_tlcs would fail this TLC with ExpiryTooSoon, so
     // expire_received_invoice_if_unfulfillable must also treat it as unclaimable and expire it.
-    let inside_gap_expiry = now + delay + (check_interval_ms / 2);
-    assert!(inside_gap_expiry < received_tlc_expiry_cutoff(state.commitment_delay_epoch, now));
+    let just_before_cutoff = expected_cutoff - 1_000;
     assert!(!is_received_tlc_claimable_offchain(
-        state.commitment_delay_epoch,
-        inside_gap_expiry,
+        commitment_delay_epoch,
+        just_before_cutoff,
         now
     ));
 
-    state.tlc_state.received_tlcs.tlcs[0].expiry = inside_gap_expiry;
+    state.tlc_state.received_tlcs.tlcs[0].expiry = just_before_cutoff;
     store.insert_channel_actor_state(state.clone());
     store.insert_payment_hold_tlc(
         payment_hash,
         HoldTlc {
             channel_id,
             tlc_id: 0,
-            hold_expire_at: inside_gap_expiry,
+            hold_expire_at: just_before_cutoff,
         },
     );
 
@@ -2405,7 +2445,8 @@ fn test_expire_received_invoice_matches_channel_check_interval_cutoff() {
         Some(CkbInvoiceStatus::Expired)
     );
 
-    // Control: strictly beyond cutoff (+buffer) remains claimable and stays Received.
+    // Control: at/after the cutoff (+small buffer for wall-clock execution) remains claimable
+    // and stays Received.
     let safe_hash = gen_rand_sha256_hash();
     let safe_invoice = create_test_invoice(safe_hash, Some(1000), false);
     store.insert_invoice(safe_invoice, None).unwrap();
@@ -2414,9 +2455,10 @@ fn test_expire_received_invoice_matches_channel_check_interval_cutoff() {
         .unwrap();
     let safe_ch = gen_rand_sha256_hash();
     let mut safe_state = create_test_channel_state_with_tlc(safe_ch, 1, 1000, safe_hash, None);
-    let safe_expiry = received_tlc_expiry_cutoff(safe_state.commitment_delay_epoch, now) + 60_000;
+    safe_state.commitment_delay_epoch = commitment_delay_epoch;
+    let safe_expiry = expected_cutoff + 5_000;
     assert!(is_received_tlc_claimable_offchain(
-        safe_state.commitment_delay_epoch,
+        commitment_delay_epoch,
         safe_expiry,
         now
     ));
@@ -2643,6 +2685,100 @@ fn test_onchain_tlc_claimability_enforces_whole_second_safety_margin() {
         Some(CkbInvoiceStatus::Received)
     );
     assert!(!expire_received_invoice_if_unfulfillable(&store, safe_hash));
+    assert_eq!(
+        store.get_invoice_status(&safe_hash),
+        Some(CkbInvoiceStatus::Received)
+    );
+}
+
+#[test]
+fn test_onchain_tlc_claimability_respects_configured_watchtower_interval() {
+    use crate::fiber::settle_tlc_set_command::{
+        expire_received_invoice_if_unfulfillable_with_options,
+        is_unresolved_onchain_tlc_claimable_with_interval, onchain_tlc_claim_safety_margin_ms,
+    };
+    use fiber_types::CloseFlags;
+    use std::collections::HashSet;
+
+    let interval_secs = 600u64; // 10-minute watchtower polling interval
+    let seven_minutes_ms = 7 * 60 * 1000u64;
+    let now = now_timestamp_as_millis_u64();
+    let seven_min_expiry = now + seven_minutes_ms;
+
+    // With a 600s watchtower interval, an already-mature TLC with 7 minutes left is unclaimable
+    // (even though the default 60s interval's 5-minute margin would have accepted it).
+    assert!(!is_unresolved_onchain_tlc_claimable_with_interval(
+        seven_min_expiry,
+        now,
+        interval_secs
+    ));
+    // A 0s watchtower interval (never check) always treats unresolved on-chain TLCs as unclaimable.
+    assert!(!is_unresolved_onchain_tlc_claimable_with_interval(
+        now + 24 * 3600 * 1000,
+        now,
+        0
+    ));
+
+    let store = MockStore::new();
+    let payment_hash = gen_rand_sha256_hash();
+    let invoice = create_test_invoice(payment_hash, Some(1000), false);
+    store.insert_invoice(invoice, None).unwrap();
+
+    let ch_closed = gen_rand_sha256_hash();
+    let mut closed_state =
+        create_test_channel_state_with_tlc(ch_closed, 0, 1000, payment_hash, None);
+    closed_state.state = ChannelState::Closed(CloseFlags::WAITING_ONCHAIN_SETTLEMENT);
+    closed_state.tlc_state.received_tlcs.tlcs[0].expiry = seven_min_expiry;
+    store.insert_channel_actor_state(closed_state);
+
+    // Open invoice must NOT transition to Received via `onchain_complete`.
+    let cmd = SettleTlcSetCommand::new(payment_hash, vec![], &store)
+        .with_watchtower_check_interval_secs(interval_secs);
+    let _ = cmd.run();
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Open)
+    );
+
+    // Already-Received invoice must expire under the 600s watchtower interval.
+    store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+    assert!(expire_received_invoice_if_unfulfillable_with_options(
+        &store,
+        payment_hash,
+        &HashSet::new(),
+        interval_secs,
+    ));
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Expired)
+    );
+
+    // Positive control: an on-chain TLC beyond the 600s interval's safety margin remains claimable.
+    let safe_hash = gen_rand_sha256_hash();
+    let safe_invoice = create_test_invoice(safe_hash, Some(1000), false);
+    store.insert_invoice(safe_invoice, None).unwrap();
+    let ch_safe = gen_rand_sha256_hash();
+    let mut safe_state = create_test_channel_state_with_tlc(ch_safe, 1, 1000, safe_hash, None);
+    safe_state.state = ChannelState::Closed(CloseFlags::WAITING_ONCHAIN_SETTLEMENT);
+    safe_state.tlc_state.received_tlcs.tlcs[0].expiry =
+        now + onchain_tlc_claim_safety_margin_ms(interval_secs) + 60_000;
+    store.insert_channel_actor_state(safe_state);
+
+    let cmd_safe = SettleTlcSetCommand::new(safe_hash, vec![], &store)
+        .with_watchtower_check_interval_secs(interval_secs);
+    let _ = cmd_safe.run();
+    assert_eq!(
+        store.get_invoice_status(&safe_hash),
+        Some(CkbInvoiceStatus::Received)
+    );
+    assert!(!expire_received_invoice_if_unfulfillable_with_options(
+        &store,
+        safe_hash,
+        &HashSet::new(),
+        interval_secs,
+    ));
     assert_eq!(
         store.get_invoice_status(&safe_hash),
         Some(CkbInvoiceStatus::Received)
@@ -2917,5 +3053,102 @@ fn test_onchain_fulfilled_mpp_invoice_rejects_unapplied_announce_wait_ack_tlc() 
     assert_eq!(
         store.get_invoice_status(&payment_hash),
         Some(CkbInvoiceStatus::Received)
+    );
+}
+
+#[test]
+fn test_inflight_fulfills_prevent_mpp_over_fulfillment() {
+    use fiber_types::{RemoveTlcFulfill, RemoveTlcReason};
+    use std::collections::HashSet;
+
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+    let invoice = create_test_invoice(payment_hash, Some(100), true);
+
+    let ch1 = gen_rand_sha256_hash();
+    let ch2 = gen_rand_sha256_hash();
+    let ch3 = gen_rand_sha256_hash();
+
+    let mut st1 = create_test_channel_state_with_tlc(ch1, 1, 60, payment_hash, Some(100));
+    st1.tlc_state.received_tlcs.tlcs[0].removed_reason =
+        Some(RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+            payment_preimage: preimage,
+        }));
+    let st2 = create_test_channel_state_with_tlc(ch2, 2, 40, payment_hash, Some(100));
+    let st3 = create_test_channel_state_with_tlc(ch3, 3, 60, payment_hash, Some(100));
+
+    // Order ch3 before ch2 in payment_hold_tlcs to reproduce the Hash256 ordering where S3
+    // would otherwise be picked ahead of S2 and over-fulfill the 100-unit invoice to 160.
+    let store = MockStore::new()
+        .with_invoice(invoice, CkbInvoiceStatus::Received)
+        .with_preimage(payment_hash, preimage)
+        .with_channel_state(st1)
+        .with_channel_state(st2)
+        .with_channel_state(st3)
+        .with_hold_tlc(payment_hash, ch3, 3)
+        .with_hold_tlc(payment_hash, ch2, 2);
+
+    let in_flight_fulfills = HashSet::from([(ch2, 2)]);
+    let settlements = SettleTlcSetCommand::new_hold_tlc_set_excluding(
+        payment_hash,
+        &store,
+        true,
+        &HashSet::new(),
+    )
+    .with_in_flight_fulfills(&in_flight_fulfills)
+    .run();
+
+    assert_eq!(settlements.len(), 1);
+    assert_eq!(settlements[0].channel_id(), ch3);
+    assert_eq!(settlements[0].tlc_id(), 3);
+    assert!(matches!(
+        settlements[0].remove_tlc_command().reason,
+        RemoveTlcReason::RemoveTlcFail(_)
+    ));
+}
+
+#[test]
+fn test_expire_received_invoice_rejects_expiring_inconsistent_mpp_shard() {
+    use crate::fiber::settle_tlc_set_command::expire_received_invoice_if_unfulfillable;
+
+    let now = now_timestamp_as_millis_u64();
+    let future_expiry = now + 10_000_000;
+    let expiring_soon = now + 1_000;
+
+    let payment_hash = gen_rand_sha256_hash();
+    let invoice = create_test_invoice(payment_hash, None, true);
+
+    let ch1 = gen_rand_sha256_hash();
+    let ch2 = gen_rand_sha256_hash();
+    let ch3 = gen_rand_sha256_hash();
+
+    let mut st1 = create_test_channel_state_with_tlc(ch1, 1, 60, payment_hash, Some(100));
+    st1.tlc_state.received_tlcs.tlcs[0].expiry = future_expiry;
+    let mut st2 = create_test_channel_state_with_tlc(ch2, 2, 40, payment_hash, Some(100));
+    st2.tlc_state.received_tlcs.tlcs[0].expiry = future_expiry;
+    // S3 declares inconsistent total_amount=200 and is already inside the off-chain expiry window.
+    // Because SettleTlcSetCommand loads all non-excluded live holds and rejects inconsistent
+    // total_amount, expire_received_invoice_if_unfulfillable must also treat this set as
+    // unfulfillable so settle_invoice does not reveal a preimage before SettleReceivedHoldTlcSet
+    // rejects all shards.
+    let mut st3 = create_test_channel_state_with_tlc(ch3, 3, 10, payment_hash, Some(200));
+    st3.tlc_state.received_tlcs.tlcs[0].expiry = expiring_soon;
+
+    let store = MockStore::new()
+        .with_invoice(invoice, CkbInvoiceStatus::Received)
+        .with_channel_state(st1)
+        .with_channel_state(st2)
+        .with_channel_state(st3)
+        .with_hold_tlc(payment_hash, ch1, 1)
+        .with_hold_tlc(payment_hash, ch2, 2)
+        .with_hold_tlc(payment_hash, ch3, 3);
+
+    assert!(expire_received_invoice_if_unfulfillable(
+        &store,
+        payment_hash
+    ));
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Expired)
     );
 }

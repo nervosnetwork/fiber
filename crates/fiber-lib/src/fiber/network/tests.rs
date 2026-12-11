@@ -359,3 +359,273 @@ pub(crate) fn hold_fiber_message<S, C>(
     state.test_state.held_messages.push_back(message.clone());
     true
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn settle_invoice_excludes_inflight_fail_before_releasing_preimage() {
+    use crate::{
+        fiber::types::HoldTlc,
+        gen_rand_sha256_hash,
+        invoice::InvoiceBuilder,
+        tests::{create_nodes_with_established_channel, NetworkNode},
+    };
+    use fiber_types::{
+        AppliedFlags, CommitmentNumbers, HashAlgorithm, InboundTlcStatus, TlcInfo, TlcStatus,
+    };
+
+    let (_node_a, node_b, ch1) =
+        create_nodes_with_established_channel(100_000_000_000, 100_000_000_000, false).await;
+    let (_node_c, node_d, ch2) =
+        create_nodes_with_established_channel(100_000_000_000, 100_000_000_000, false).await;
+
+    let node = NetworkNode::new_with_node_name("settle-invoice-inflight-fail").await;
+    let store = node.store.clone();
+    let core = FiberActorCore::new(
+        mpsc::channel(1).0,
+        node.chain_actor.clone(),
+        store.clone(),
+        None,
+        node.network_graph.clone(),
+        node.chain_client.clone(),
+    );
+    let myself = FiberActorRef::from_network(&node.network_actor);
+    let config = FiberConfig::default();
+    let mut actor_state = core.build_actor_state(
+        &config,
+        FiberActorStateArgs {
+            private_key: Privkey::from_slice(&[7u8; 32]),
+            entropy: [9u8; 32],
+            default_shutdown_script: Script::default(),
+            network: myself.clone(),
+            peer_channel_index: PeerChannelIndex::default(),
+            features: FeatureVector::default(),
+        },
+    );
+
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1000))
+        .payment_hash(payment_hash)
+        .hash_algorithm(HashAlgorithm::CkbHash)
+        .allow_mpp(true)
+        .payment_secret(gen_rand_sha256_hash())
+        .build_with_sign(|hash| {
+            let sk = secp256k1::SecretKey::from_slice(&[1u8; 32]).unwrap();
+            secp256k1::Secp256k1::new().sign_ecdsa_recoverable(hash, &sk)
+        })
+        .unwrap();
+    store.insert_invoice(invoice, None).unwrap();
+    store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+
+    let future_expiry = now_timestamp_as_millis_u64() + 10_000_000_000;
+    for (ch_id, mut ch_state, tlc_id, amount) in [
+        (ch1, node_b.get_channel_actor_state(ch1), 1u64, 400u128),
+        (ch2, node_d.get_channel_actor_state(ch2), 2u64, 600u128),
+    ] {
+        ch_state.tlc_state.received_tlcs.tlcs.push(TlcInfo {
+            status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+            tlc_id: TLCId::Received(tlc_id),
+            amount,
+            payment_hash,
+            expiry: future_expiry,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            onion_packet: None,
+            shared_secret: [42u8; 32],
+            created_at: CommitmentNumbers::default(),
+            removed_reason: None,
+            forwarding_tlc: None,
+            removed_confirmed_at: None,
+            applied_flags: AppliedFlags::ADD,
+            total_amount: Some(1000),
+            payment_secret: None,
+            attempt_id: None,
+            is_trampoline_hop: false,
+            upstream_tlc_key: None,
+        });
+        store.insert_channel_actor_state_for_test(ch_state);
+        store.insert_payment_hold_tlc(
+            payment_hash,
+            HoldTlc {
+                channel_id: ch_id,
+                tlc_id,
+                hold_expire_at: future_expiry,
+            },
+        );
+    }
+
+    // Mark the 600-unit shard as having an in-flight fail awaiting channel acknowledgement.
+    // Persisted store state still shows both shards live, so without pending_remove_tlcs
+    // exclusion `settle_invoice` would falsely release the preimage for only 400 remaining.
+    actor_state
+        .pending_remove_tlcs
+        .insert((ch2, 2), PendingRemoveTlcKind::Fail);
+
+    let err = core
+        .settle_invoice(&myself, &actor_state, payment_hash, preimage)
+        .expect_err("in-flight fail leaving insufficient value must reject settle_invoice");
+    assert!(matches!(err, SettleInvoiceError::InvoiceAlreadyExpired));
+    assert_eq!(
+        store.get_preimage(&payment_hash),
+        None,
+        "preimage must remain absent when remaining value is insufficient"
+    );
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Expired)
+    );
+
+    // Control: when the in-flight operation is a Fulfill (not Fail), settle_invoice succeeds.
+    let ok_preimage = gen_rand_sha256_hash();
+    let ok_hash: Hash256 = HashAlgorithm::CkbHash.hash(ok_preimage).into();
+    let ok_invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1000))
+        .payment_hash(ok_hash)
+        .hash_algorithm(HashAlgorithm::CkbHash)
+        .allow_mpp(false)
+        .build_with_sign(|hash| {
+            let sk = secp256k1::SecretKey::from_slice(&[1u8; 32]).unwrap();
+            secp256k1::Secp256k1::new().sign_ecdsa_recoverable(hash, &sk)
+        })
+        .unwrap();
+    store.insert_invoice(ok_invoice, None).unwrap();
+    store
+        .update_invoice_status(&ok_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+    let mut ok_ch_state = store.get_channel_actor_state(&ch1).unwrap();
+    ok_ch_state.tlc_state.received_tlcs.tlcs.push(TlcInfo {
+        status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+        tlc_id: TLCId::Received(3),
+        amount: 1000,
+        payment_hash: ok_hash,
+        expiry: future_expiry,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: [42u8; 32],
+        created_at: CommitmentNumbers::default(),
+        removed_reason: None,
+        forwarding_tlc: None,
+        removed_confirmed_at: None,
+        applied_flags: AppliedFlags::ADD,
+        total_amount: None,
+        payment_secret: None,
+        attempt_id: None,
+        is_trampoline_hop: false,
+        upstream_tlc_key: None,
+    });
+    store.insert_channel_actor_state_for_test(ok_ch_state);
+    store.insert_payment_hold_tlc(
+        ok_hash,
+        HoldTlc {
+            channel_id: ch1,
+            tlc_id: 3,
+            hold_expire_at: future_expiry,
+        },
+    );
+    actor_state
+        .pending_remove_tlcs
+        .insert((ch1, 3), PendingRemoveTlcKind::Fulfill);
+
+    core.settle_invoice(&myself, &actor_state, ok_hash, ok_preimage)
+        .expect("in-flight fulfill must not be excluded as a failure");
+    assert_eq!(store.get_preimage(&ok_hash), Some(ok_preimage));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn settle_invoice_respects_configured_watchtower_check_interval_seconds() {
+    use crate::{
+        gen_rand_sha256_hash,
+        invoice::InvoiceBuilder,
+        tests::{create_nodes_with_established_channel, NetworkNode},
+    };
+    use fiber_types::{
+        AppliedFlags, CloseFlags, CommitmentNumbers, HashAlgorithm, InboundTlcStatus, TlcInfo,
+        TlcStatus,
+    };
+
+    let (_node_a, node_b, ch1) =
+        create_nodes_with_established_channel(100_000_000_000, 100_000_000_000, false).await;
+
+    let node = NetworkNode::new_with_node_name("settle-watchtower-interval").await;
+    let store = node.store.clone();
+    let core = FiberActorCore::new(
+        mpsc::channel(1).0,
+        node.chain_actor.clone(),
+        store.clone(),
+        None,
+        node.network_graph.clone(),
+        node.chain_client.clone(),
+    );
+    let myself = FiberActorRef::from_network(&node.network_actor);
+    let config = FiberConfig {
+        watchtower_check_interval_seconds: Some(600),
+        ..Default::default()
+    };
+    let actor_state = core.build_actor_state(
+        &config,
+        FiberActorStateArgs {
+            private_key: Privkey::from_slice(&[7u8; 32]),
+            entropy: [9u8; 32],
+            default_shutdown_script: Script::default(),
+            network: myself.clone(),
+            peer_channel_index: PeerChannelIndex::default(),
+            features: FeatureVector::default(),
+        },
+    );
+
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1000))
+        .payment_hash(payment_hash)
+        .hash_algorithm(HashAlgorithm::CkbHash)
+        .allow_mpp(false)
+        .build_with_sign(|hash| {
+            let sk = secp256k1::SecretKey::from_slice(&[1u8; 32]).unwrap();
+            secp256k1::Secp256k1::new().sign_ecdsa_recoverable(hash, &sk)
+        })
+        .unwrap();
+    store.insert_invoice(invoice, None).unwrap();
+    store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+
+    // Force-closed channel with an already-mature TLC expiring in 7 minutes:
+    // claimable under the default 60s interval, but unclaimable under a 600s interval.
+    let mut ch_state = node_b.get_channel_actor_state(ch1);
+    ch_state.state = ChannelState::Closed(CloseFlags::WAITING_ONCHAIN_SETTLEMENT);
+    ch_state.tlc_state.received_tlcs.tlcs.push(TlcInfo {
+        status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+        tlc_id: TLCId::Received(1),
+        amount: 1000,
+        payment_hash,
+        expiry: now_timestamp_as_millis_u64() + 7 * 60 * 1000,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: [42u8; 32],
+        created_at: CommitmentNumbers::default(),
+        removed_reason: None,
+        forwarding_tlc: None,
+        removed_confirmed_at: None,
+        applied_flags: AppliedFlags::ADD,
+        total_amount: None,
+        payment_secret: None,
+        attempt_id: None,
+        is_trampoline_hop: false,
+        upstream_tlc_key: None,
+    });
+    store.insert_channel_actor_state_for_test(ch_state);
+
+    let err = core
+        .settle_invoice(&myself, &actor_state, payment_hash, preimage)
+        .expect_err("7m left must be rejected when watchtower_check_interval_seconds=600");
+    assert!(matches!(err, SettleInvoiceError::InvoiceAlreadyExpired));
+    assert_eq!(store.get_preimage(&payment_hash), None);
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Expired)
+    );
+}

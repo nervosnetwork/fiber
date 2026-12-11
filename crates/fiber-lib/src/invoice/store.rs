@@ -58,16 +58,24 @@ pub trait InvoiceStore {
     }
 }
 
+/// Errors returned by [`InvoiceStore::cancel_invoice_if_cancellable`].
 #[derive(Debug, Error)]
 pub enum CancelInvoiceStoreError {
+    /// No invoice exists for the requested payment hash.
     #[error("invoice not found")]
     InvoiceNotFound,
+    /// The invoice has already reached `Paid` status and can no longer be cancelled.
     #[error("invoice is already paid")]
     InvoiceAlreadyPaid,
+    /// The invoice is already in `Cancelled` status.
     #[error("invoice is already cancelled")]
     InvoiceAlreadyCancelled,
+    /// A payment preimage has already been persisted for this `Received` invoice
+    /// (for example after `settle_invoice` or preimage creation), so cancelling
+    /// would race with or contradict settlement and is rejected.
     #[error("invoice can not be canceled because payment preimage already exists")]
     PaymentPreimageAlreadyExists,
+    /// An underlying storage error prevented reading or updating the invoice.
     #[error("internal error: {0}")]
     InternalError(String),
 }
