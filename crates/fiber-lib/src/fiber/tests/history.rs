@@ -1534,3 +1534,43 @@ fn record_payment_fail_with_index_does_not_panic_on_single_node_route() {
     let need_retry = result.record_payment_fail(&nodes, tlc_err);
     assert!(!need_retry);
 }
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_zero_amount_failure_cooldown_and_recovery() {
+    let mock = MockHistory::new();
+    let mut history = mock.history;
+    let from = gen_rand_fiber_public_key();
+    let target = gen_rand_fiber_public_key();
+    let channel_outpoint = gen_rand_channel_outpoint();
+    let (direction, _) = output_direction(from, target);
+
+    let base_time = 1_700_000_000_000_u64;
+    let capacity = 10_000_000_u128;
+    let small_amount = 1_u128;
+
+    crate::set_mocked_time(base_time);
+    history.apply_pair_result(channel_outpoint.clone(), direction, 0, false, base_time);
+
+    // During min_fail_relax_interval cooldown, routing probability must remain 0.0.
+    assert_eq!(
+        history.eval_probability(from, target, &channel_outpoint, small_amount, capacity),
+        0.0
+    );
+    crate::set_mocked_time(base_time + history.min_fail_relax_interval - 1);
+    assert_eq!(
+        history.eval_probability(from, target, &channel_outpoint, small_amount, capacity),
+        0.0
+    );
+
+    // After advancing past cooldown and decay time, routing probability must recover above 0.0.
+    crate::set_mocked_time(
+        base_time + history.min_fail_relax_interval + DEFAULT_BIMODAL_DECAY_TIME,
+    );
+    let recovered_prob =
+        history.eval_probability(from, target, &channel_outpoint, small_amount, capacity);
+    assert!(
+        recovered_prob > 0.0,
+        "expected positive probability after cooldown and decay, got {recovered_prob}"
+    );
+}

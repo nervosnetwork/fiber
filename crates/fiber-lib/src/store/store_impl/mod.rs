@@ -2725,6 +2725,19 @@ impl NetworkGraphStateStore for Store {
                     {
                         Some(attempt)
                     }
+                    AttemptStatus::Failed
+                        if !self.channel_owns_attempt(channel_outpoint, &attempt)
+                            && !crate::fiber::payment::attempt_has_channel_work(&attempt, self)
+                            && self.get_payment_session(attempt.session_key()).is_some_and(
+                                |session| {
+                                    session.allow_mpp()
+                                        && !session.status.is_final()
+                                        && session.allow_more_attempts()
+                                },
+                            ) =>
+                    {
+                        Some(attempt)
+                    }
                     _ => None,
                 }
             })
