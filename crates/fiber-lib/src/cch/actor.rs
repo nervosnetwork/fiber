@@ -2515,13 +2515,19 @@ async fn subscribe_store_changes_ws(
     actor: ActorRef<CchMessage>,
     token: CancellationToken,
 ) {
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => {
+            tracing::info!("Cancellation received, stopping WebSocket subscription");
+        }
+        _ = run_store_change_subscription(ws_url, actor) => {}
+    }
+}
+
+async fn run_store_change_subscription(ws_url: String, actor: ActorRef<CchMessage>) {
     use jsonrpsee::ws_client::WsClientBuilder;
 
     loop {
-        if token.is_cancelled() {
-            return;
-        }
-
         tracing::info!(
             "Connecting to Fiber node WebSocket for store changes at {}",
             ws_url
@@ -2535,10 +2541,8 @@ async fn subscribe_store_changes_ws(
                     ws_url,
                     err
                 );
-                tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => continue,
-                    _ = token.cancelled() => return,
-                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                continue;
             }
         };
 
@@ -2557,10 +2561,8 @@ async fn subscribe_store_changes_ws(
                     "Failed to subscribe to store changes: {}. Retrying in 5s.",
                     err
                 );
-                tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => continue,
-                    _ = token.cancelled() => return,
-                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                continue;
             }
         };
 
@@ -2571,35 +2573,27 @@ async fn subscribe_store_changes_ws(
         }
 
         loop {
-            tokio::select! {
-                item = subscription.next() => {
-                    match item {
-                        Some(Ok(change)) => {
-                            let summary = redacted_store_change_summary(&change);
-                            tracing::debug!(
-                                "received store change via websocket kind={} payment_hash={:x} has_payment_preimage={}",
-                                summary.kind,
-                                summary.payment_hash,
-                                summary.has_payment_preimage
-                            );
-                            if let Err(err) = actor.send_message(CchMessage::StoreChangeEvent(change)) {
-                                tracing::error!("Failed to forward store change to CCH actor: {}", err);
-                                return;
-                            }
-                        }
-                        Some(Err(err)) => {
-                            tracing::error!("WebSocket subscription error: {}. Reconnecting...", err);
-                            break;
-                        }
-                        None => {
-                            tracing::warn!("WebSocket subscription ended. Reconnecting...");
-                            break;
-                        }
+            match subscription.next().await {
+                Some(Ok(change)) => {
+                    let summary = redacted_store_change_summary(&change);
+                    tracing::debug!(
+                        "received store change via websocket kind={} payment_hash={:x} has_payment_preimage={}",
+                        summary.kind,
+                        summary.payment_hash,
+                        summary.has_payment_preimage
+                    );
+                    if let Err(err) = actor.send_message(CchMessage::StoreChangeEvent(change)) {
+                        tracing::error!("Failed to forward store change to CCH actor: {}", err);
+                        return;
                     }
                 }
-                _ = token.cancelled() => {
-                    tracing::info!("Cancellation received, stopping WebSocket subscription");
-                    return;
+                Some(Err(err)) => {
+                    tracing::error!("WebSocket subscription error: {}. Reconnecting...", err);
+                    break;
+                }
+                None => {
+                    tracing::warn!("WebSocket subscription ended. Reconnecting...");
+                    break;
                 }
             }
         }

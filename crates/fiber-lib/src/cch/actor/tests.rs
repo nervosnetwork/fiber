@@ -4,6 +4,59 @@ use crate::tests::TestMessage;
 use super::{is_lnd_invoice_not_found, DeferredInvoiceStatus, LND_NO_INVOICES_CREATED_ERROR};
 use crate::invoice::CkbInvoiceStatus;
 
+struct TestSubscriptionSink;
+
+#[async_trait::async_trait]
+impl Actor for TestSubscriptionSink {
+    type Msg = CchMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        (): Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        _message: Self::Msg,
+        _state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn cancelled_subscription_exits_during_websocket_handshake() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stalled WebSocket server");
+    let (actor, _handle) = Actor::spawn(None, TestSubscriptionSink, ())
+        .await
+        .expect("spawn subscription sink");
+    let token = CancellationToken::new();
+    let worker = tokio::spawn(subscribe_store_changes_ws(
+        format!("ws://{}", listener.local_addr().expect("listener address")),
+        actor.clone(),
+        token.clone(),
+    ));
+    let (_connection, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+            .await
+            .expect("WebSocket connection started")
+            .expect("accept WebSocket connection");
+    token.cancel();
+    tokio::time::timeout(std::time::Duration::from_millis(500), worker)
+        .await
+        .expect("subscription stops when cancelled")
+        .expect("subscription task completed");
+    actor.stop(None);
+}
+
 #[test]
 fn test_deferred_invoice_status_merge_does_not_regress() {
     let mut deferred = DeferredInvoiceStatus {

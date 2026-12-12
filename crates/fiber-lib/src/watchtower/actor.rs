@@ -25,6 +25,7 @@ use ckb_types::{
 use molecule::prelude::Entity;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use strum::AsRefStr;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, error, info, warn};
 
 use crate::{
@@ -40,6 +41,7 @@ use crate::{
         OnChainTlcSettlement, TrackedSettlementTlc,
     },
     now_timestamp_as_millis_u64,
+    tasks::{new_tokio_cancellation_token, new_tokio_task_tracker},
     utils::{
         actor::ActorHandleLogGuard,
         arithmetic::{
@@ -64,8 +66,8 @@ pub const DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECONDS: u64 = 60;
 pub struct WatchtowerActor<S> {
     signing_events: crate::signing::SigningEvents,
     store: S,
-    // a node_id represent the watchtower itself
-    node_id: NodeId,
+    tracker: TaskTracker,
+    cancellation: CancellationToken,
 }
 
 const ACTOR_HANDLE_WARN_THRESHOLD_MS: u64 = 15_000;
@@ -97,11 +99,11 @@ pub(crate) fn build_settlement_transaction(
 
 impl<S: WatchtowerStore> WatchtowerActor<S> {
     pub fn new(store: S) -> Self {
-        let node_id = NodeId::local();
         Self {
             store,
-            node_id,
             signing_events: Default::default(),
+            tracker: new_tokio_task_tracker(),
+            cancellation: new_tokio_cancellation_token(),
         }
     }
 
@@ -255,23 +257,54 @@ where
                 // Spawn the periodic check task
                 let events = self.signing_events.clone();
                 let store = self.store.clone();
-                let node_id = self.node_id.clone();
                 let rpc_url = state.config.rpc_url.clone();
                 let periodic_check_running = state.periodic_check_running.clone();
                 let signer = state.signer.clone();
-                tokio::task::spawn_blocking(move || {
-                    // Use RAII guard to ensure flag is reset even on panic
-                    let _guard = PeriodicCheckGuard(periodic_check_running);
-                    info!("PeriodicCheck started");
-                    let start = now_timestamp_as_millis_u64();
-                    run_periodic_check(&events, store, node_id, signer, rpc_url);
-                    let elapsed = now_timestamp_as_millis_u64().saturating_sub(start);
-                    info!("PeriodicCheck finished elapsed: {}ms", elapsed);
-                });
+                spawn_periodic_check(
+                    events,
+                    store,
+                    signer,
+                    rpc_url,
+                    periodic_check_running,
+                    self.tracker.clone(),
+                    self.cancellation.clone(),
+                );
             }
         }
         Ok(())
     }
+}
+
+fn spawn_periodic_check<S>(
+    events: crate::signing::SigningEvents,
+    store: S,
+    signer: LocalSigner,
+    rpc_url: String,
+    periodic_check_running: Arc<AtomicBool>,
+    tracker: TaskTracker,
+    cancellation: CancellationToken,
+) -> tokio::task::JoinHandle<()>
+where
+    S: WatchtowerStore + Send + Sync + 'static,
+{
+    // The synchronous CKB client uses this runtime for its RPCs. Keep it alive until the
+    // blocking check exits, including when shutdown starts during a request.
+    tokio::task::spawn_blocking(move || {
+        // Queued workers need not delay shutdown. Once a worker starts, register it
+        // before checking cancellation so every worker that may issue an RPC is drained.
+        let _tracked = tracker.token();
+        // Drop the guard before the token so shutdown cannot finish while the
+        // periodic-check flag still says a check is running.
+        let _guard = PeriodicCheckGuard(periodic_check_running);
+        if cancellation.is_cancelled() {
+            return;
+        }
+        info!("PeriodicCheck started");
+        let start = now_timestamp_as_millis_u64();
+        run_periodic_check(&events, store, signer, rpc_url, &cancellation);
+        let elapsed = now_timestamp_as_millis_u64().saturating_sub(start);
+        info!("PeriodicCheck finished elapsed: {}ms", elapsed);
+    })
 }
 
 /// RAII guard to ensure `periodic_check_running` is reset even if the task panics
@@ -286,12 +319,15 @@ impl Drop for PeriodicCheckGuard {
 fn run_periodic_check<S>(
     events: &crate::signing::SigningEvents,
     store: S,
-    _node_id: NodeId,
     signer: LocalSigner,
     rpc_url: String,
+    cancellation: &CancellationToken,
 ) where
     S: WatchtowerStore + Send + Sync + 'static,
 {
+    if cancellation.is_cancelled() {
+        return;
+    }
     // Each cell it picks is held at once, so an opening cannot pick it meanwhile (`held_cells`).
     let mut cell_collector = crate::ckb::held_cells::TakingCollector::new(
         new_default_cell_collector(&rpc_url),
@@ -299,11 +335,17 @@ fn run_periodic_check<S>(
         rpc_url.clone(),
     );
     let channels = store.get_watch_channels_with_nodes();
+    if cancellation.is_cancelled() {
+        return;
+    }
     let now_ms = crate::now_timestamp_as_millis_u64();
     // Not the cells an opening put in its funding, nor those of this watchtower's own
     // transactions still in the pool (`held_cells`).
     if let Err(err) = crate::ckb::held_cells::lock_held(&mut cell_collector, now_ms) {
         error!("Failed to lock held cells: {:?}", err);
+    }
+    if cancellation.is_cancelled() {
+        return;
     }
 
     // One client for the round: building one loads the TLS root store, about 6 ms of CPU, and it
@@ -313,6 +355,9 @@ fn run_periodic_check<S>(
     })
     .expect("create ckb rpc client should not fail");
     for (channel_node_id, channel_data) in channels {
+        if cancellation.is_cancelled() {
+            break;
+        }
         let channel_id = channel_data.channel_id;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             check_watch_channel(
@@ -324,6 +369,7 @@ fn run_periodic_check<S>(
                 channel_node_id,
                 channel_data,
                 now_ms,
+                cancellation,
             );
         }));
         if let Err(payload) = result {
@@ -351,13 +397,18 @@ fn check_watch_channel<S: WatchtowerStore>(
     channel_node_id: NodeId,
     channel_data: ChannelData,
     now_ms: u64,
+    cancellation: &CancellationToken,
 ) {
     let tx_hash = match crate::ckb::client::find_first_input_tx_hash(
         ckb_client,
         &channel_data_funding_tx_lock(&channel_data),
+        cancellation,
     ) {
         Ok(Some(tx_hash)) => tx_hash,
         Ok(None) => {
+            if cancellation.is_cancelled() {
+                return;
+            }
             // Channel funding tx is not yet indexed as spent; reconcile any confirmed signed
             // receipts before expiring stale external requests (e.g. if indexer is rebuilding
             // after a restart past TTL). Zero RPCs when no requests are active.
@@ -369,10 +420,14 @@ fn check_watch_channel<S: WatchtowerStore>(
                 &channel_data.channel_id,
                 &HashSet::new(),
                 now_ms,
+                cancellation,
             );
             return;
         }
         Err(err) => {
+            if cancellation.is_cancelled() {
+                return;
+            }
             error!("Failed to get transactions: {:?}", err);
             expire_channel_pending_external_signing_requests(
                 events,
@@ -384,7 +439,14 @@ fn check_watch_channel<S: WatchtowerStore>(
             return;
         }
     };
-    match ckb_client.get_transaction(tx_hash.clone()) {
+    if cancellation.is_cancelled() {
+        return;
+    }
+    let transaction = ckb_client.get_transaction(tx_hash.clone());
+    if cancellation.is_cancelled() {
+        return;
+    }
+    match transaction {
         Ok(Some(tx_with_status)) => {
             if tx_with_status.tx_status.status != Status::Committed {
                 error!(
@@ -465,6 +527,9 @@ fn check_watch_channel<S: WatchtowerStore>(
                                             false,
                                         ) {
                                             Ok(cell_with_status) => {
+                                                if cancellation.is_cancelled() {
+                                                    return;
+                                                }
                                                 if cell_with_status.status == "live" {
                                                     warn!("Found an old version commitment tx submitted by remote: {:#x}", tx.calc_tx_hash());
                                                     let stored_commitment_number =
@@ -481,6 +546,12 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                         cell_collector,
                                                     ) {
                                                         Ok(tx) => {
+                                                            if cancellation.is_cancelled() {
+                                                                crate::ckb::held_cells::release_for_watchtower(
+                                                                    tx.input_pts_iter(),
+                                                                );
+                                                                return;
+                                                            }
                                                             match ckb_client.send_transaction(
                                                                 tx.data().into(),
                                                                 None,
@@ -534,6 +605,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                             store,
                                             channel_node_id.clone(),
                                             first_commitment_block_number,
+                                            cancellation,
                                         );
                                     }
                                 }
@@ -550,6 +622,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                     store,
                                     channel_node_id.clone(),
                                     first_commitment_block_number,
+                                    cancellation,
                                 );
                             }
                         } else {
@@ -563,6 +636,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                 &channel_data.channel_id,
                                 &HashSet::new(),
                                 now_ms,
+                                cancellation,
                             );
                         }
                     }
@@ -1131,6 +1205,7 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
     store: &S,
     self_node_id: NodeId,
     first_commitment_block_number: u64,
+    cancellation: &CancellationToken,
 ) {
     // Keep the snapshot verified against the original commitment lock throughout
     // settlement. Successor cells have different witness hashes after each unlock.
@@ -1154,6 +1229,9 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
         );
         return;
     }
+    if cancellation.is_cancelled() {
+        return;
+    }
     let lock_args = commitment_lock.args().raw_data();
     let initial_tlcs =
         tracked_settlement_tlcs(settlement_data, for_remote, channel_data.channel_features);
@@ -1164,6 +1242,9 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
     let (current_epoch, current_time, tip_block_number) = match ckb_client.get_tip_header() {
         Ok(tip_header) => {
             let tip_block_number = tip_header.inner.number.value();
+            if cancellation.is_cancelled() {
+                return;
+            }
             match ckb_client.get_block_median_time(tip_header.hash.clone()) {
                 Ok(Some(median_time)) => {
                     let tip_header: HeaderView = tip_header.into();
@@ -1225,7 +1306,7 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
         group_by_transaction: Some(true),
     };
 
-    let settlement_scan = scan_watched_settlement_txs(
+    let Some(settlement_scan) = scan_watched_settlement_txs(
         search_key.clone(),
         ckb_client,
         &script,
@@ -1234,7 +1315,13 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
         &channel_data.channel_id,
         store,
         &self_node_id,
-    );
+        cancellation,
+    ) else {
+        return;
+    };
+    if cancellation.is_cancelled() {
+        return;
+    }
     // Reconcile confirmed settlements FIRST so an offline restart past the TTL preserves
     // `last_applied` (and avoids arming backoff) for already-confirmed settlements, then
     // evict dead fee inputs and expire any genuinely unconfirmed stale requests before building
@@ -1247,12 +1334,16 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
         &channel_data.channel_id,
         &settlement_scan.spent_inputs,
         crate::now_timestamp_as_millis_u64(),
+        cancellation,
     );
 
     // the live cells number should be 1 or 0 for normal case.
     // however, an attacker may create a lot of cells to implement a tx pinning attack, we have to use loop to get all cells
     let mut after = None;
     loop {
+        if cancellation.is_cancelled() {
+            return;
+        }
         match ckb_client.get_cells(
             search_key.clone(),
             Order::Desc,
@@ -1265,6 +1356,9 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                 }
                 after = Some(cells.last_cursor.clone());
                 for cell in cells.objects {
+                    if cancellation.is_cancelled() {
+                        return;
+                    }
                     let commitment_tx_hash = cell.out_point.tx_hash.clone();
                     let commitment_tx_out_point =
                         OutPoint::new(commitment_tx_hash.pack(), cell.out_point.index.value());
@@ -1293,6 +1387,10 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                             }
                         };
                     let cell_header_epoch = cell_header.epoch();
+
+                    if cancellation.is_cancelled() {
+                        return;
+                    }
 
                     let settlement_witness = if is_first {
                         None
@@ -1357,6 +1455,9 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                             }
                         }
                     };
+                    if cancellation.is_cancelled() {
+                        return;
+                    }
                     match build_settlement_tx(
                         events,
                         cell,
@@ -1375,6 +1476,14 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                     ) {
                         Ok(Some(tx)) => {
                             let is_local_signer = channel_data.local_settlement_key.is_some();
+                            if cancellation.is_cancelled() {
+                                if is_local_signer {
+                                    crate::ckb::held_cells::release_for_watchtower(
+                                        tx.input_pts_iter(),
+                                    );
+                                }
+                                return;
+                            }
                             match ckb_client.send_transaction(tx.data().into(), None) {
                                 Ok(tx_hash) => {
                                     info!("Settlement tx: {:?} sent, tx_hash: {:#x}", tx, tx_hash);
@@ -1530,13 +1639,17 @@ fn scan_watched_settlement_txs<S: WatchtowerStore>(
     channel_id: &Hash256,
     store: &S,
     self_node_id: &NodeId,
-) -> WatchedSettlementScan {
+    cancellation: &CancellationToken,
+) -> Option<WatchedSettlementScan> {
     let mut watched_outpoints = HashMap::from([(first_commitment_tx_out_point, initial_tlcs)]);
     let mut settlement_witness_input_indices = HashMap::new();
 
     let mut candidates: Vec<Transaction> = Vec::new();
     let mut after = None;
     loop {
+        if cancellation.is_cancelled() {
+            return None;
+        }
         match ckb_client.get_transactions(
             search_key.clone(),
             Order::Asc,
@@ -1549,6 +1662,9 @@ fn scan_watched_settlement_txs<S: WatchtowerStore>(
                 }
                 after = Some(txs.last_cursor.clone());
                 for indexed_tx in txs.objects {
+                    if cancellation.is_cancelled() {
+                        return None;
+                    }
                     match ckb_client.get_transaction(indexed_tx.tx_hash()) {
                         Ok(Some(tx_with_status)) => {
                             if tx_with_status.tx_status.status != Status::Committed {
@@ -1600,8 +1716,14 @@ fn scan_watched_settlement_txs<S: WatchtowerStore>(
         .collect();
     let mut processed_tx_hashes = HashSet::new();
     loop {
+        if cancellation.is_cancelled() {
+            return None;
+        }
         let mut progress = false;
         for tx in &candidates {
+            if cancellation.is_cancelled() {
+                return None;
+            }
             let tx_hash = tx.calc_tx_hash();
             if processed_tx_hashes.contains(&tx_hash) {
                 continue;
@@ -1623,11 +1745,11 @@ fn scan_watched_settlement_txs<S: WatchtowerStore>(
             break;
         }
     }
-    WatchedSettlementScan {
+    Some(WatchedSettlementScan {
         witness_input_indices: settlement_witness_input_indices,
         tracked_tlcs_by_outpoint: watched_outpoints,
         spent_inputs,
-    }
+    })
 }
 
 fn valid_v2_commitment_args(args: &[u8]) -> bool {
@@ -2147,7 +2269,11 @@ fn prune_dead_fee_signing_requests_with_lookups<S: WatchtowerStore>(
     channel_id: &Hash256,
     get_live_cell: impl FnMut(&OutPoint) -> Result<String, ()>,
     get_tx_status: impl FnMut(&ckb_types::H256) -> Result<Option<Status>, ()>,
+    cancellation: &CancellationToken,
 ) {
+    if cancellation.is_cancelled() {
+        return;
+    }
     let fiber_types::WatchtowerSignerState::External(external) =
         store.get_watchtower_signer(node_id, channel_id)
     else {
@@ -2163,6 +2289,10 @@ fn prune_dead_fee_signing_requests_with_lookups<S: WatchtowerStore>(
     // parent tx is not yet visible on this node (`Unknown` -> retain without eviction).
     let (confirmed_spent_inputs, dead_fee_only) =
         classify_dead_fee_signing_requests(&external, get_live_cell, get_tx_status);
+    // A cancelled lookup is inconclusive. Do not publish a partial classification.
+    if cancellation.is_cancelled() {
+        return;
+    }
     prune_spent_signing_requests(events, store, node_id, channel_id, &confirmed_spent_inputs);
     evict_dead_fee_signing_requests(events, store, node_id, channel_id, &dead_fee_only);
 }
@@ -2177,7 +2307,11 @@ fn reconcile_and_expire_external_signing_requests_with_lookups<S: WatchtowerStor
     now_ms: u64,
     get_live_cell: impl FnMut(&OutPoint) -> Result<String, ()>,
     get_tx_status: impl FnMut(&ckb_types::H256) -> Result<Option<Status>, ()>,
+    cancellation: &CancellationToken,
 ) {
+    if cancellation.is_cancelled() {
+        return;
+    }
     prune_spent_signing_requests(events, store, node_id, channel_id, spent_inputs);
     prune_dead_fee_signing_requests_with_lookups(
         events,
@@ -2186,7 +2320,11 @@ fn reconcile_and_expire_external_signing_requests_with_lookups<S: WatchtowerStor
         channel_id,
         get_live_cell,
         get_tx_status,
+        cancellation,
     );
+    if cancellation.is_cancelled() {
+        return;
+    }
     expire_channel_external_signing_requests(events, store, node_id, channel_id, now_ms);
 }
 
@@ -2199,6 +2337,7 @@ fn reconcile_and_expire_external_signing_requests<S: WatchtowerStore>(
     channel_id: &Hash256,
     spent_inputs: &HashSet<OutPoint>,
     now_ms: u64,
+    cancellation: &CancellationToken,
 ) {
     reconcile_and_expire_external_signing_requests_with_lookups(
         events,
@@ -2208,17 +2347,24 @@ fn reconcile_and_expire_external_signing_requests<S: WatchtowerStore>(
         spent_inputs,
         now_ms,
         |outpoint| {
+            if cancellation.is_cancelled() {
+                return Err(());
+            }
             client
                 .get_live_cell(outpoint.clone().into(), false)
                 .map(|cell| cell.status)
                 .map_err(|_| ())
         },
         |tx_hash| {
+            if cancellation.is_cancelled() {
+                return Err(());
+            }
             client
                 .get_transaction(tx_hash.clone())
                 .map(|opt| opt.map(|resp| resp.tx_status.status))
                 .map_err(|_| ())
         },
+        cancellation,
     );
 }
 

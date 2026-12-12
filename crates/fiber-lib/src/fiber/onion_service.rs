@@ -138,10 +138,12 @@ impl OnionService {
         let mut initial_retries = 0u32;
         loop {
             let (tor_alive_tx, mut tor_alive_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-            match self
-                .launch_onion_service(cancel_token.clone(), tor_alive_tx)
-                .await
-            {
+            let startup = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Ok(()),
+                result = self.launch_onion_service(cancel_token.clone(), tor_alive_tx) => result,
+            };
+            match startup {
                 Ok(_) => {
                     info!("Onion service started successfully");
                     if let Some(tx) = ready_tx.take() {
@@ -490,3 +492,6 @@ fn load_tor_secret_key(path: &str) -> Result<TorSecretKeyV3, String> {
     buf.copy_from_slice(&raw);
     Ok(TorSecretKeyV3::from(buf))
 }
+
+#[cfg(test)]
+mod tests;

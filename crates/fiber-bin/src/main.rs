@@ -247,6 +247,18 @@ async fn run_node(
     store_change_port: Option<Arc<fnn::store::store_impl::StoreChangePort>>,
     config: Config,
 ) -> Result<(), ExitMessage> {
+    let result = run_node_inner(store, store_change_port, config).await;
+    // Startup may fail after actors have already spawned tracked tasks. Drain them on
+    // both the normal and error paths before the Tokio runtime is dropped.
+    cancel_tasks_and_wait_for_completion().await;
+    result
+}
+
+async fn run_node_inner(
+    store: fnn::store::Store,
+    store_change_port: Option<Arc<fnn::store::store_impl::StoreChangePort>>,
+    config: Config,
+) -> Result<(), ExitMessage> {
     let tracker = new_tokio_task_tracker();
     let token = new_tokio_cancellation_token();
     let root_actor = RootActor::start(tracker, token).await;
@@ -424,7 +436,8 @@ async fn run_node(
                 network_graph.clone(),
                 default_shutdown_script.clone(),
             )
-            .await;
+            .await
+            .map_err(ExitMessage)?;
 
             #[cfg(feature = "lsp")]
             if let Some(lsp_config) = config.lsp.clone() {
@@ -751,8 +764,6 @@ async fn run_node(
             .map_err(|err| ExitMessage(format!("failed to stop rpc server: {}", err)))?;
         server.handle.stopped().await;
     }
-    cancel_tasks_and_wait_for_completion().await;
-
     Ok(())
 }
 
