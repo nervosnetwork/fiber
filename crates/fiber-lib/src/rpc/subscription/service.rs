@@ -213,6 +213,14 @@ impl<S: RpcServerStore> Source<S> {
         topic: SubscriptionTopic,
         options: &SubscriptionOptions,
     ) -> Result<HashMap<Hash256, SubscriptionEvent>> {
+        // Node backoff requires a signer-table scan. Share it across this snapshot only.
+        #[cfg(feature = "watchtower")]
+        let node_retry_after_ms = std::cell::LazyCell::new(|| {
+            let (_, _, retry_after_ms) = self
+                .watchtower
+                .watchtower_external_signing_stats(&self.node);
+            retry_after_ms
+        });
         let ids: Vec<Hash256> = match &options.channel_ids {
             Some(ids) => ids.iter().map(|id| (*id).into()).collect(),
             None => match topic {
@@ -231,7 +239,7 @@ impl<S: RpcServerStore> Source<S> {
                             .into_iter()
                             .map(|channel| {
                                 let id = channel.channel_id;
-                                Ok((id, self.watchtower_event(id)))
+                                Ok((id, self.watchtower_event(id, *node_retry_after_ms)))
                             })
                             .collect();
                     }
@@ -263,7 +271,7 @@ impl<S: RpcServerStore> Source<S> {
                         if self.watchtower.get_watch_channel(&self.node, &id).is_none() {
                             bail!("channel not found");
                         }
-                        self.watchtower_event(id)
+                        self.watchtower_event(id, *node_retry_after_ms)
                     }
                     #[cfg(not(feature = "watchtower"))]
                     {
@@ -277,10 +285,7 @@ impl<S: RpcServerStore> Source<S> {
     }
 
     #[cfg(feature = "watchtower")]
-    fn watchtower_event(&self, id: Hash256) -> SubscriptionEvent {
-        let (_, _, node_retry_after_ms) = self
-            .watchtower
-            .watchtower_external_signing_stats(&self.node);
+    fn watchtower_event(&self, id: Hash256, node_retry_after_ms: u64) -> SubscriptionEvent {
         SubscriptionEvent::WatchtowerSigning(Box::new(
             fiber_json_types::GetWatchtowerSigningStatusResult {
                 channel_id: id.into(),

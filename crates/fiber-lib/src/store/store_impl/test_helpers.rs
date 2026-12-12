@@ -1,5 +1,10 @@
 use super::*;
 
+#[cfg(feature = "watchtower")]
+thread_local! {
+    pub(crate) static WATCHTOWER_STATS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Cache and subscriber probes used by other modules' tests. They live here
 // instead of `tests.rs` because they must exist in every test build: `tests.rs`
 // is gated on `watchtower` and `not(wasm32)`, these helpers are not.
