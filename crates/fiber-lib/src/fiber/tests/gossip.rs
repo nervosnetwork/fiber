@@ -1084,6 +1084,88 @@ async fn test_gossip_store_updates_repeated_saving() {
 }
 
 #[tokio::test]
+async fn test_stale_local_announcement_does_not_notify_subscribers() {
+    let context = GossipTestingContext::new().await;
+    let (key, older) = gen_rand_node_announcement();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let newer = gen_node_announcement_from_privkey(&key);
+    assert!(older.timestamp < newer.timestamp);
+    for announcement in [&older, &newer] {
+        context
+            .get_extended_actor()
+            .send_message(ExtendedGossipMessageStoreMessage::SaveAndBroadcastMessages(
+                vec![BroadcastMessageWithTimestamp::NodeAnnouncement(
+                    announcement.clone(),
+                )],
+            ))
+            .expect("save local announcement");
+    }
+    let messages = context.subscribe(Default::default()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(messages.read().await.len(), 1);
+    assert_eq!(
+        context
+            .get_store()
+            .get_latest_node_announcement(&newer.node_id),
+        Some(newer.clone())
+    );
+
+    context
+        .get_extended_actor()
+        .send_message(ExtendedGossipMessageStoreMessage::SaveAndBroadcastMessages(
+            vec![BroadcastMessageWithTimestamp::NodeAnnouncement(older)],
+        ))
+        .expect("repeat stale local announcement");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(messages.read().await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_stale_local_channel_update_does_not_notify_subscribers() {
+    let context = GossipTestingContext::new().await;
+    let channel = ChannelTestContext::gen().await;
+    let update = |timestamp| {
+        channel.create_channel_update_of_node1(
+            ChannelUpdateChannelFlags::empty(),
+            42,
+            42,
+            42,
+            Some(timestamp),
+        )
+    };
+    let older = update(1_000);
+    let newer = update(2_000);
+    for channel_update in [&older, &newer] {
+        context
+            .get_extended_actor()
+            .send_message(ExtendedGossipMessageStoreMessage::SaveAndBroadcastMessages(
+                vec![BroadcastMessageWithTimestamp::ChannelUpdate(
+                    channel_update.clone(),
+                )],
+            ))
+            .expect("save local channel update");
+    }
+    let messages = context.subscribe(Default::default()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(messages.read().await.len(), 1);
+    assert_eq!(
+        context
+            .get_store()
+            .get_latest_channel_update(channel.channel_outpoint(), true),
+        Some(newer)
+    );
+
+    context
+        .get_extended_actor()
+        .send_message(ExtendedGossipMessageStoreMessage::SaveAndBroadcastMessages(
+            vec![BroadcastMessageWithTimestamp::ChannelUpdate(older)],
+        ))
+        .expect("repeat stale local channel update");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(messages.read().await.len(), 1);
+}
+
+#[tokio::test]
 async fn test_gossip_store_updates_saving_multiple_messages() {
     let context = GossipTestingContext::new().await;
     let messages = context.subscribe(Default::default()).await;

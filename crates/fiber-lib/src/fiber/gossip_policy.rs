@@ -18,6 +18,10 @@ pub(crate) const DEFAULT_GOSSIP_PEER_MSG_RATE_BYTES: u64 = 51_200;
 // the next response can enter the delayed queue rather than being dropped immediately.
 pub(crate) const DEFAULT_GOSSIP_PEER_MSG_BURST_BYTES: u64 =
     super::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE as u64;
+// Leave half of the 20-second GET timeout for queueing and network delivery in
+// the ordinary one-reply-at-a-time sync path. Congestion can still delay replies.
+const MIN_GOSSIP_OUTBOUND_RATE_BYTES_PER_SEC: u64 =
+    (super::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE as u64).div_ceil(10);
 pub(crate) const DEFAULT_GOSSIP_OUTBOUND_DELAY_QUEUE_CAPACITY: usize = 1_024;
 pub(crate) const DEFAULT_GOSSIP_CHANNEL_UPDATE_INTERVAL_MS: u64 = 60_000;
 pub(crate) const DEFAULT_GOSSIP_CHANNEL_UPDATE_BURST: u32 = 10;
@@ -88,7 +92,7 @@ impl<'de> Deserialize<'de> for GossipPolicyConfig {
         let partial = PartialGossipPolicyConfig::deserialize(deserializer)?;
         let defaults = Self::default();
 
-        let config = Self {
+        let mut config = Self {
             ban: GossipBanConfig {
                 threshold: partial.ban.threshold.unwrap_or(defaults.ban.threshold),
                 duration_ms: partial.ban.duration_ms.unwrap_or(defaults.ban.duration_ms),
@@ -128,16 +132,30 @@ impl<'de> Deserialize<'de> for GossipPolicyConfig {
             },
         };
         for (name, limit) in [
-            ("outbound_peer", &config.outbound_peer),
-            ("outbound_global", &config.outbound_global),
+            ("outbound_peer", &mut config.outbound_peer),
+            ("outbound_global", &mut config.outbound_global),
         ] {
             if !limit.is_disabled()
                 && limit.burst_bytes < super::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE as u64
             {
-                return Err(serde::de::Error::custom(format!(
-                    "{name}.burst_bytes must hold one gossip frame (at least {} bytes)",
-                    super::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE
-                )));
+                warn!(
+                    field = name,
+                    configured_burst_bytes = limit.burst_bytes,
+                    minimum_burst_bytes = super::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE,
+                    "Raising gossip outbound burst to hold one protocol frame"
+                );
+                limit.burst_bytes = super::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE as u64;
+            }
+            if !limit.is_disabled()
+                && limit.rate_bytes_per_sec < MIN_GOSSIP_OUTBOUND_RATE_BYTES_PER_SEC
+            {
+                warn!(
+                    field = name,
+                    configured_rate_bytes_per_sec = limit.rate_bytes_per_sec,
+                    minimum_rate_bytes_per_sec = MIN_GOSSIP_OUTBOUND_RATE_BYTES_PER_SEC,
+                    "Raising gossip outbound rate to reduce sync reply timeout risk"
+                );
+                limit.rate_bytes_per_sec = MIN_GOSSIP_OUTBOUND_RATE_BYTES_PER_SEC;
             }
         }
         Ok(config)

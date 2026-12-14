@@ -1,16 +1,40 @@
 use super::*;
 
 #[test]
-fn test_config_rejects_outbound_burst_smaller_than_one_frame() {
-    let too_small = super::super::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE - 1;
+fn test_config_accepts_legacy_outbound_burst_with_safe_effective_capacity() {
+    let minimum = super::super::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE as u64;
     for field in ["outbound_peer", "outbound_global"] {
-        let json = format!(r#"{{"{field}":{{"burst_bytes":{too_small}}}}}"#);
-        let error = serde_json::from_str::<GossipPolicyConfig>(&json).unwrap_err();
-        assert!(error.to_string().contains("must hold one gossip frame"));
+        let json = format!(r#"{{"{field}":{{"burst_bytes":102400}}}}"#);
+        let config = serde_json::from_str::<GossipPolicyConfig>(&json)
+            .expect("old explicit burst must not prevent startup");
+        let effective_burst = if field == "outbound_peer" {
+            config.outbound_peer.burst_bytes
+        } else {
+            config.outbound_global.burst_bytes
+        };
+        assert_eq!(effective_burst, minimum);
     }
-    let minimum = super::super::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE;
-    let json = format!(r#"{{"outbound_peer":{{"burst_bytes":{minimum}}}}}"#);
-    assert!(serde_json::from_str::<GossipPolicyConfig>(&json).is_ok());
+    let config = serde_json::from_str::<GossipPolicyConfig>(
+        r#"{"outbound_peer":{"burst_bytes":0,"rate_bytes_per_sec":0}}"#,
+    )
+    .expect("disabled limit is unchanged");
+    assert_eq!(config.outbound_peer.burst_bytes, 0);
+}
+
+#[test]
+fn test_config_raises_outbound_rate_for_get_response_deadline() {
+    let config = serde_json::from_str::<GossipPolicyConfig>(
+        r#"{"outbound_peer":{"rate_bytes_per_sec":2000},"outbound_global":{"rate_bytes_per_sec":2000}}"#,
+    )
+    .expect("low rate remains a valid operator config");
+    let min_rate = (super::super::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE as u64).div_ceil(10);
+    assert!(config.outbound_peer.rate_bytes_per_sec >= min_rate);
+    assert!(config.outbound_global.rate_bytes_per_sec >= min_rate);
+
+    let mut policy = GossipPolicyState::new(config);
+    let peer = crate::tests::gen_utils::gen_rand_fiber_public_key();
+    assert_eq!(policy.reserve_outbound_message(&peer, 120_000, 0), 0);
+    assert!(policy.reserve_outbound_message(&peer, 120_000, 0) < 10_000);
 }
 
 impl ChannelUpdateLimiter {
