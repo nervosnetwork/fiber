@@ -2564,6 +2564,46 @@ async fn timeout_then_descendant_settlement_rechecks_time_lineage_and_residual()
             chain.chain.mature = true;
             chain.valid_lineage = true;
         }
+        let mut premature_next = body.clone();
+        let body_len = premature_next.len();
+        premature_next[body_len - 72..body_len - 36].fill(0);
+        let premature_balance_tx = TransactionBuilder::default()
+            .input(CellInput::new(
+                chain.chain.outpoint.clone(),
+                u64::from_le_bytes(f.parameters.delay_epoch),
+            ))
+            .output(residual(&premature_next, 640 * CKB_SHANNON))
+            .output_data(ckb_types::packed::Bytes::default())
+            .output(
+                CellOutput::new_builder()
+                    .capacity(345u64 * CKB_SHANNON)
+                    .lock(destination.clone())
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .witness(witness_for(&body, 0xfe).pack())
+            .build()
+            .data();
+        let mut premature_terms = terms.clone();
+        premature_terms.additional_inputs.clear();
+        let premature_err = f
+            .signer
+            .prepare_onchain(
+                OnchainSigningContent {
+                    key_purpose: OnchainKeyPurpose::Settlement,
+                    transaction: premature_balance_tx,
+                },
+                premature_terms,
+                &chain,
+            )
+            .await
+            .expect_err("must reject 0xFE while signer-refundable TLC remains");
+        assert!(
+            premature_err
+                .to_string()
+                .contains("signer-refundable TLCs while counterparty balance is unsettled"),
+            "unexpected error: {premature_err}"
+        );
         let prepared = f
             .signer
             .prepare_onchain(content, terms.clone(), &chain)

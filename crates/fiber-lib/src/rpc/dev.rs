@@ -277,11 +277,13 @@ impl DevRpcServerImpl {
             .await
             .get(&(channel_id, params.commitment_number))
         {
+            let checked_tx = crate::ckb::CheckedTx::verify_commitment(tx.clone())
+                .map_err(|err| rpc_error(err.to_string()))?;
             if let Err(err) = call_t!(
                 &self.ckb_chain_actor,
                 CkbChainMessage::SendTx,
                 DEFAULT_CHAIN_ACTOR_TIMEOUT,
-                tx.clone()
+                checked_tx
             )
             .unwrap()
             {

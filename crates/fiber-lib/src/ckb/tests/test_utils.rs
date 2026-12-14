@@ -614,7 +614,8 @@ impl Actor for MockChainActor {
                     );
                 }
             }
-            SendTx(tx, reply_port) => {
+            SendTx(checked_tx, reply_port) => {
+                let tx = checked_tx.into_tx();
                 const MAX_CYCLES: u64 = 100_000_000;
                 let f = || {
                     // Mark the inputs as consumed
@@ -911,7 +912,14 @@ impl Actor for MockChainActor {
 pub async fn submit_tx(mock_actor: ActorRef<CkbChainMessage>, tx: TransactionView) -> TxStatus {
     pub const TIMEOUT: u64 = 1000;
     debug!("Calling chain actor to submit tx: {:?}", &tx);
-    if let Err(error) = call_t!(mock_actor, CkbChainMessage::SendTx, TIMEOUT, tx.clone())
+    let checked_tx = match crate::ckb::CheckedTx::verify_for_test(tx.clone()) {
+        Ok(checked) => checked,
+        Err(error) => {
+            error!("submit tx failed invariant check: {}", error);
+            return TxStatus::Rejected(error.to_string());
+        }
+    };
+    if let Err(error) = call_t!(mock_actor, CkbChainMessage::SendTx, TIMEOUT, checked_tx)
         .expect("chain actor alive")
     {
         error!("submit tx failed: {:?}", error);

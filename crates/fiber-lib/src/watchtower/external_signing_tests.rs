@@ -276,6 +276,7 @@ impl Fixture {
             collector,
             &self.store,
         )
+        .map(|opt| opt.map(CheckedTx::into_tx))
     }
 
     fn pending(&self) -> (Hash256, OnchainSigningContent) {
@@ -3855,7 +3856,7 @@ fn external_revocation_path_expires_obsolete_unsigned_requests_without_backoff()
 }
 
 #[test]
-fn external_mature_ckb_balance_reachable_despite_expired_timeout_tlc() {
+fn external_timeout_tlc_not_bypassed_by_mature_ckb_balance() {
     for for_remote in [true, false] {
         let base_key = Privkey::from([42; 32]);
         let tlc_key =
@@ -3868,7 +3869,7 @@ fn external_mature_ckb_balance_reachable_despite_expired_timeout_tlc() {
             } else {
                 TLCId::Received(1)
             },
-            payment_amount: 5_000_000_000, // 50 CKB timeout TLC (requires spare timestamped wallet input)
+            payment_amount: 100_000_000_000, // 1,000 CKB expired timeout TLC owned by local party
             payment_hash,
             hash_algorithm: HashAlgorithm::Sha256,
             expiry: 100_000,
@@ -3880,8 +3881,8 @@ fn external_mature_ckb_balance_reachable_despite_expired_timeout_tlc() {
         let fixture = build_custom_ckb_fixture(
             for_remote,
             false,
-            20_000_000_000, // 200 CKB mature balance (self-fundable with 0 spare cells)
-            10_000_000_000,
+            20_000_000_000, // 200 CKB mature balance
+            10_000_000_000, // 100 CKB unsettled counterparty balance
             tlcs,
             vec![],
             false,
@@ -3894,8 +3895,6 @@ fn external_mature_ckb_balance_reachable_despite_expired_timeout_tlc() {
         let signer =
             LocalSigner::new(secp256k1::SecretKey::from_slice(&[21; 32]).expect("fee key"));
 
-        // At epoch 12 (2/3 of delay_epoch=3 after cell_header_epoch=10), only the expired timeout
-        // TLC is eligible; balance delay (epoch 13) has not matured yet.
         assert!(build_settlement_tx(
             &fixture.events,
             fixture.cell.clone(),
@@ -3923,153 +3922,29 @@ fn external_mature_ckb_balance_reachable_despite_expired_timeout_tlc() {
             }
         );
 
-        // At epoch 14 (full balance delay matured, all TLCs expired), the watchtower must offer the
-        // self-fundable 200-CKB balance as a separate pending request, AND `first_pending()` must
-        // expose it ahead of the stuck timeout TLC regardless of random request_id ordering.
-        assert!(fixture.build_at(150_000).expect("queue balance").is_none());
+        assert!(fixture
+            .build_at(150_000)
+            .expect("recheck at epoch 14")
+            .is_none());
         let (exposed_id, exposed_req) = fixture.pending_request();
-        assert_ne!(exposed_id, timeout_id);
+        assert_eq!(exposed_id, timeout_id);
         assert_eq!(
             exposed_req.content.key_purpose,
-            OnchainKeyPurpose::Settlement
-        );
-        assert_eq!(exposed_req.required_expiry_since, None);
-
-        // Self-fund and sign the balance withdrawal with 0 extra wallet cells (even though the
-        // expired timeout TLC remains in `pending_htlcs` of witness[0]).
-        let template = &exposed_req.content.transaction;
-        let payout = template.raw().outputs().get(1).unwrap();
-        let payout_cap: u64 = payout.capacity().unpack();
-        assert_eq!(payout_cap, 20_000_000_000);
-        let funded_tx = template
-            .clone()
-            .into_view()
-            .as_advanced_builder()
-            .set_outputs(vec![
-                template.raw().outputs().get(0).unwrap(),
-                payout
-                    .as_builder()
-                    .lock(test_custom_payout_lock())
-                    .capacity(payout_cap - 1_000)
-                    .build(),
-            ])
-            .build()
-            .data();
-        sign_and_submit_funded(
-            &fixture,
-            exposed_id,
-            &base_key,
-            OnchainKeyPurpose::Settlement,
-            &funded_tx,
-        );
-        let built = fixture
-            .build_at(150_000)
-            .expect("broadcast balance")
-            .expect("signed balance tx");
-        assert_eq!(built.data().raw().as_slice(), funded_tx.raw().as_slice());
-
-        // Simulate confirming the 200-CKB balance tx on-chain: prune spent requests for the
-        // initial commitment cell and construct the successor commitment cell + SettlementWitness
-        // carrying unlock_type 0xFF (for_remote) or 0xFE (!for_remote), which zeroes our local
-        // settlement pubkey hash while leaving the 50-CKB expired timeout TLC in `pending_htlcs`.
-        prune_spent_signing_requests(
-            &fixture.events,
-            &fixture.store,
-            &fixture.node_id,
-            &fixture.channel.channel_id,
-            &HashSet::from([OutPoint::from(fixture.cell.out_point.clone())]),
-        );
-        let successor_witness_raw = built.witnesses().get(0).unwrap().raw_data();
-        let successor_witness = SettlementWitness::build_from_witness(&successor_witness_raw[16..])
-            .expect("decode balance unlock witness");
-        let mut check_sw = successor_witness.clone();
-        assert!(check_sw.update());
-        if for_remote {
-            assert_eq!(check_sw.settlement_local_pubkey_hash, [0u8; 20]);
-        } else {
-            assert_eq!(check_sw.settlement_remote_pubkey_hash, [0u8; 20]);
-        }
-        assert_eq!(check_sw.pending_htlcs.len(), 1);
-
-        let successor_cell = Cell {
-            output: built.outputs().get(0).unwrap().into(),
-            output_data: Some(ckb_jsonrpc_types::JsonBytes::default()),
-            out_point: OutPoint::new(built.hash(), 0).into(),
-            block_number: 1u64.into(),
-            tx_index: 0u32.into(),
-        };
-
-        // The successor scan must NOT return Ok(None) just because our balance slot is zeroed:
-        // it must offer and settle the remaining 50-CKB timeout TLC!
-        assert!(build_settlement_tx(
-            &fixture.events,
-            successor_cell.clone(),
-            EpochNumberWithFraction::new(14, 0, 1),
-            EpochNumberWithFraction::new(14, 0, 1),
-            150_000,
-            &fixture.node_id,
-            fixture.for_remote,
-            fixture.channel.clone(),
-            settlement_data,
-            Some(successor_witness.clone()),
-            &fixture.tracked,
-            &signer,
-            &mut FeeCells,
-            &fixture.store,
-        )
-        .expect("queue remaining timeout TLC on successor")
-        .is_none());
-        let (tlc_req_id, tlc_req) = fixture.pending_request();
-        assert_eq!(
-            tlc_req.content.key_purpose,
             OnchainKeyPurpose::Tlc {
                 commitment_number: 1
             }
         );
-        assert!(tlc_req.required_expiry_since.is_some());
-        let tlc_payout_cap: u64 = tlc_req
-            .content
-            .transaction
-            .raw()
-            .outputs()
-            .get(1)
-            .unwrap()
-            .capacity()
-            .unpack();
-        assert_eq!(tlc_payout_cap, 5_000_000_000);
-
-        // Wallet funds the remaining 50-CKB timeout TLC with a spare cell (e.g. from its freshly
-        // withdrawn 200-CKB balance), signs, and watchtower broadcasts it.
-        let funded_tlc = fund_pending(&tlc_req);
-        sign_and_submit_funded(
-            &fixture,
-            tlc_req_id,
-            &tlc_key,
-            tlc_req.content.key_purpose,
-            &funded_tlc.transaction,
-        );
-        let settled_tlc_tx = build_settlement_tx(
-            &fixture.events,
-            successor_cell,
-            EpochNumberWithFraction::new(14, 0, 1),
-            EpochNumberWithFraction::new(14, 0, 1),
-            150_000,
-            &fixture.node_id,
-            fixture.for_remote,
-            fixture.channel.clone(),
-            settlement_data,
-            Some(successor_witness),
-            &fixture.tracked,
-            &signer,
-            &mut FeeCells,
-            &fixture.store,
-        )
-        .expect("broadcast remaining timeout TLC")
-        .expect("signed timeout TLC tx");
-        assert_eq!(
-            settled_tlc_tx.data().raw().as_slice(),
-            funded_tlc.transaction.raw().as_slice()
-        );
+        let WatchtowerSignerState::External(ext) = fixture
+            .store
+            .get_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id)
+        else {
+            panic!("external signer");
+        };
+        assert_eq!(ext.pending_requests.len(), 1);
+        assert!(ext
+            .pending_requests
+            .values()
+            .all(|req| req.content.key_purpose != OnchainKeyPurpose::Settlement));
     }
 }
 
@@ -4237,7 +4112,7 @@ fn external_broadcasts_already_signed_superseded_snapshot_tlc_even_if_higher_pri
     .expect("broadcast superseded signed TLC")
     .expect("already-signed superseded TLC tx must be broadcast");
     assert_eq!(
-        built.data().raw().as_slice(),
+        built.as_tx().data().raw().as_slice(),
         funded.transaction.raw().as_slice()
     );
 }
@@ -4525,18 +4400,16 @@ fn external_cap_reached_displaces_lowest_priority_unsigned_pending_preserving_si
 }
 
 #[test]
-fn external_barely_above_61_ckb_preimage_does_not_hide_mature_balance_and_larger_lock_fallback() {
+fn external_small_preimage_tlc_not_bypassed_by_mature_ckb_balance() {
     let base_key = Privkey::from([42; 32]);
     let tlc_key =
         fiber_types::channel::derive_private_key(&base_key, &Privkey::from([7; 32]).pubkey());
     let preimage = Hash256::from([0x44; 32]);
     let payment_hash: Hash256 = HashAlgorithm::Sha256.hash(preimage.as_ref()).into();
 
-    // Case A: 61 CKB + 1 shannon preimage TLC lacks the fee buffer (< EXTERNAL_SELF_FUNDABLE_CKB_MIN_CAPACITY),
-    // so it must NOT hide a mature 200-CKB balance on the very first scan.
     let barely_above_61_tlcs = vec![SettlementTlc {
         tlc_id: TLCId::Received(1),
-        payment_amount: 6_100_000_001, // 61 CKB + 1 shannon (< 6_100_010_000)
+        payment_amount: 6_100_000_001,
         payment_hash,
         hash_algorithm: HashAlgorithm::Sha256,
         expiry: 100_000,
@@ -4548,7 +4421,7 @@ fn external_barely_above_61_ckb_preimage_does_not_hide_mature_balance_and_larger
     let fixture_a = build_custom_ckb_fixture(
         true,
         false,
-        20_000_000_000, // 200 CKB mature balance
+        20_000_000_000,
         10_000_000_000,
         barely_above_61_tlcs,
         vec![(payment_hash, preimage)],
@@ -4558,27 +4431,14 @@ fn external_barely_above_61_ckb_preimage_does_not_hide_mature_balance_and_larger
     let (_, exposed_a) = fixture_a.pending_request();
     assert_eq!(
         exposed_a.content.key_purpose,
-        OnchainKeyPurpose::Settlement,
-        "61 CKB + 1 shannon preimage TLC must not hide a mature 200-CKB balance"
+        OnchainKeyPurpose::Tlc {
+            commitment_number: 1
+        }
     );
-    let payout_cap_a: u64 = exposed_a
-        .content
-        .transaction
-        .raw()
-        .outputs()
-        .get(1)
-        .unwrap()
-        .capacity()
-        .unpack();
-    assert_eq!(payout_cap_a, 20_000_000_000);
 
-    // Case B: 70-CKB preimage TLC (>= EXTERNAL_SELF_FUNDABLE_CKB_MIN_CAPACITY for secp256k1,
-    // but potentially too small for a larger lock like Omnilock/JoyID) + mature 200-CKB balance.
-    // Scan 1 offers the 70-CKB TLC; if the wallet leaves it unsigned, Scan 2 offers the larger
-    // mature 200-CKB balance as an alternative claim and `first_pending()` exposes the 200-CKB balance.
     let larger_lock_tlcs = vec![SettlementTlc {
         tlc_id: TLCId::Received(1),
-        payment_amount: 7_000_000_000, // 70 CKB
+        payment_amount: 7_000_000_000,
         payment_hash,
         hash_algorithm: HashAlgorithm::Sha256,
         expiry: 100_000,
@@ -4590,7 +4450,7 @@ fn external_barely_above_61_ckb_preimage_does_not_hide_mature_balance_and_larger
     let fixture_b = build_custom_ckb_fixture(
         true,
         false,
-        20_000_000_000, // 200 CKB mature balance
+        20_000_000_000,
         10_000_000_000,
         larger_lock_tlcs,
         vec![(payment_hash, preimage)],
@@ -4605,23 +4465,95 @@ fn external_barely_above_61_ckb_preimage_does_not_hide_mature_balance_and_larger
         }
     );
     assert!(fixture_b.build_at(150_000).expect("scan 2").is_none());
-    let (id_200, req_200) = fixture_b.pending_request();
-    assert_ne!(id_200, id_70);
+    let (id_after, req_after) = fixture_b.pending_request();
+    assert_eq!(id_after, id_70);
     assert_eq!(
-        req_200.content.key_purpose,
-        OnchainKeyPurpose::Settlement,
-        "larger mature CKB balance must be offered when smaller TLC sits unsigned"
+        req_after.content.key_purpose,
+        OnchainKeyPurpose::Tlc {
+            commitment_number: 1
+        }
     );
-    // Scan 3 reuses the existing 200-CKB balance request without creating duplicates.
-    assert!(fixture_b.build_at(150_000).expect("scan 3").is_none());
     let WatchtowerSignerState::External(ext_b) = fixture_b
         .store
         .get_watchtower_signer(&fixture_b.node_id, &fixture_b.channel.channel_id)
     else {
         panic!("external signer");
     };
-    assert_eq!(ext_b.pending_requests.len(), 2);
-    assert_eq!(fixture_b.pending_request().0, id_200);
+    assert_eq!(ext_b.pending_requests.len(), 1);
+}
+
+#[test]
+fn external_signed_party_settlement_skipped_when_preimage_arrives_before_broadcast() {
+    let base_key = Privkey::from([42; 32]);
+    let tlc_key =
+        fiber_types::channel::derive_private_key(&base_key, &Privkey::from([7; 32]).pubkey());
+    let preimage = Hash256::from([0x66; 32]);
+    let payment_hash: Hash256 = HashAlgorithm::Sha256.hash(preimage.as_ref()).into();
+    let tlcs = vec![SettlementTlc {
+        tlc_id: TLCId::Received(1),
+        payment_amount: 5_000_000_000,
+        payment_hash,
+        hash_algorithm: HashAlgorithm::Sha256,
+        expiry: 100_000,
+        local_key: None,
+        local_key_pubkey: Some(tlc_key.pubkey()),
+        local_key_commitment_number: Some(1),
+        remote_key: Privkey::from([15; 32]).pubkey(),
+    }];
+    let fixture = build_custom_ckb_fixture(
+        true,
+        false,
+        20_000_000_000,
+        10_000_000_000,
+        tlcs,
+        vec![],
+        false,
+    );
+    assert!(fixture.build_at(150_000).expect("queue balance").is_none());
+    let (settlement_id, settlement_req) = fixture.pending_request();
+    assert_eq!(
+        settlement_req.content.key_purpose,
+        OnchainKeyPurpose::Settlement
+    );
+    let template = &settlement_req.content.transaction;
+    let payout = template.raw().outputs().get(1).unwrap();
+    let payout_cap: u64 = payout.capacity().unpack();
+    let funded_tx = template
+        .clone()
+        .into_view()
+        .as_advanced_builder()
+        .set_outputs(vec![
+            template.raw().outputs().get(0).unwrap(),
+            payout
+                .as_builder()
+                .lock(test_custom_payout_lock())
+                .capacity(payout_cap - 1_000)
+                .build(),
+        ])
+        .build()
+        .data();
+    sign_and_submit_funded(
+        &fixture,
+        settlement_id,
+        &base_key,
+        OnchainKeyPurpose::Settlement,
+        &funded_tx,
+    );
+
+    fixture
+        .store
+        .insert_watch_preimage(fixture.node_id.clone(), payment_hash, preimage);
+    assert!(fixture
+        .build_at(150_000)
+        .expect("skip unsafe signed balance tx")
+        .is_none());
+    let (_, next_req) = fixture.pending_request();
+    assert_eq!(
+        next_req.content.key_purpose,
+        OnchainKeyPurpose::Tlc {
+            commitment_number: 1
+        }
+    );
 }
 
 #[test]

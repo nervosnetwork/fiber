@@ -7,6 +7,7 @@ use ckb_jsonrpc_types::JsonBytes;
 use ckb_sdk::rpc::ckb_indexer::{Cell, Order, Pagination, SearchKey};
 use ckb_sdk::RpcError;
 use ckb_types::core::{tx_pool::TxStatus, TransactionView};
+use ckb_types::prelude::*;
 use ckb_types::H256;
 use fiber_types::Hash256;
 use ractor::{concurrency::Duration, Actor, ActorProcessingErr, ActorRef};
@@ -239,7 +240,26 @@ async fn spawn_test_actors_with(
         .await
         .expect("spawn network actor");
 
-    let tx = TransactionView::new_advanced_builder().build();
+    let mut output_lock_args = vec![0u8; 58];
+    output_lock_args[56] = 0x00;
+    let tx = TransactionView::new_advanced_builder()
+        .input(
+            ckb_types::packed::CellInput::new_builder()
+                .previous_output(ckb_types::packed::OutPoint::default())
+                .build(),
+        )
+        .output(
+            ckb_types::packed::CellOutput::new_builder()
+                .capacity(200_000_000_000u64)
+                .lock(
+                    ckb_types::packed::Script::new_builder()
+                        .args(output_lock_args.pack())
+                        .build(),
+                )
+                .build(),
+        )
+        .output_data(ckb_types::packed::Bytes::default())
+        .build();
     let tx_hash: Hash256 = tx.hash().into();
     let (in_flight_actor, _) = Actor::spawn(
         None,
