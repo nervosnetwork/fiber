@@ -194,6 +194,9 @@ pub trait LspPaymentDeliveryStore: Clone + Send + Sync + 'static {
         &self,
         payment_hash: &Hash256,
     ) -> Result<Vec<LspPaymentDelivery>, String>;
+    /// Lists all payment delivery records (both pending and final) scoped to a single hosted
+    /// tenant identified by its Fiber protocol identity key (`tenant_pubkey`, not `TenantId`)
+    /// and `payment_hash`.
     fn list_lsp_payment_deliveries_by_tenant_and_payment_hash(
         &self,
         tenant_pubkey: &Pubkey,

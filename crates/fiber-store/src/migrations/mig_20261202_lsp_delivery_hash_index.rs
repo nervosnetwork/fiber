@@ -110,3 +110,7 @@ fn rebuild_namespace(store: &dyn MigrationStore, namespace_prefix: &[u8]) -> Res
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "mig_20261202_lsp_delivery_hash_index/tests.rs"]
+mod tests;
