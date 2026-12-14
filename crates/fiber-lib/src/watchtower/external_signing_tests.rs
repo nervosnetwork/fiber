@@ -4554,6 +4554,19 @@ fn external_signed_party_settlement_skipped_when_preimage_arrives_before_broadca
             commitment_number: 1
         }
     );
+    // The unsafe signed 0xFF entry must be retired so it does not consume external signing
+    // quota or arm retry backoff on expiry.
+    let WatchtowerSignerState::External(ext_after) = fixture
+        .store
+        .get_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id)
+    else {
+        panic!("external signer");
+    };
+    assert!(
+        !ext_after.signed_signatures.contains_key(&settlement_id),
+        "unsafe signed 0xFF settlement must be retired from signed_signatures"
+    );
+    assert_eq!(ext_after.retry_after_ms, 0);
 }
 
 #[test]

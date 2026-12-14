@@ -2615,6 +2615,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
         // Broadcast any already-accepted signed settlement for this live commitment cell before
         // ranking new claims, so an offline wallet's valid signature is not stranded if a higher-
         // priority claim (e.g. a larger preimage) becomes eligible between submit and broadcast.
+        let mut unsafe_signed_ids = HashSet::new();
         for (&signed_id, signed) in &external.signed_signatures {
             if !signed
                 .content
@@ -2653,8 +2654,9 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         warn!(
                             channel_id = %channel_data.channel_id,
                             request_id = %signed_id,
-                            "skipping unsafe signed watchtower settlement tx: {err}"
+                            "retiring unsafe signed watchtower settlement tx: {err}"
                         );
+                        unsafe_signed_ids.insert(signed_id);
                         continue;
                     }
                     let candidate_tx = match apply_external_settlement_signature(
@@ -2667,8 +2669,9 @@ fn build_settlement_tx<S: WatchtowerStore>(
                             warn!(
                                 channel_id = %channel_data.channel_id,
                                 request_id = %signed_id,
-                                "skipping inapplicable signed watchtower settlement tx: {err}"
+                                "retiring inapplicable signed watchtower settlement tx: {err}"
                             );
+                            unsafe_signed_ids.insert(signed_id);
                             continue;
                         }
                     };
@@ -2678,8 +2681,9 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         warn!(
                             channel_id = %channel_data.channel_id,
                             request_id = %signed_id,
-                            "skipping invalid finalized signed watchtower settlement tx: {err}"
+                            "retiring invalid finalized signed watchtower settlement tx: {err}"
                         );
+                        unsafe_signed_ids.insert(signed_id);
                         continue;
                     }
                     if let Some(tx) = apply_existing_signed_settlement_tx(
@@ -2692,13 +2696,25 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         with_preimage,
                     )? {
                         match CheckedTx::verify_settlement(tx, make_settlement_ctx()) {
-                            Ok(checked) => return Ok(Some(checked)),
+                            Ok(checked) => {
+                                if !unsafe_signed_ids.is_empty() {
+                                    evict_dead_fee_signing_requests(
+                                        events,
+                                        store,
+                                        self_node_id,
+                                        &channel_data.channel_id,
+                                        &unsafe_signed_ids,
+                                    );
+                                }
+                                return Ok(Some(checked));
+                            }
                             Err(err) => {
                                 warn!(
                                     channel_id = %channel_data.channel_id,
                                     request_id = %signed_id,
-                                    "skipping invalid signed watchtower settlement tx after apply: {err}"
+                                    "retiring invalid signed watchtower settlement tx after apply: {err}"
                                 );
+                                unsafe_signed_ids.insert(signed_id);
                                 continue;
                             }
                         }
@@ -2712,6 +2728,15 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     );
                 }
             }
+        }
+        if !unsafe_signed_ids.is_empty() {
+            evict_dead_fee_signing_requests(
+                events,
+                store,
+                self_node_id,
+                &channel_data.channel_id,
+                &unsafe_signed_ids,
+            );
         }
     }
     let is_udt_channel = channel_data.funding_udt_type_script.is_some();
