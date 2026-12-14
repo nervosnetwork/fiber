@@ -928,6 +928,23 @@ impl FundingTx {
         // TxUpdate cannot amplify into an unbounded number of CKB RPC requests.
         validate_peer_funding_tx_complexity(&local_tx, &remote_tx)?;
 
+        // A duplicate outpoint is not a second contribution. Reject it before
+        // querying live cells so the same cell cannot be counted twice.
+        if remote_tx.input_pts_iter().collect::<HashSet<_>>().len() != remote_tx.inputs().len() {
+            debug!("invalid remote funding tx: duplicate input outpoint");
+            return Err(FundingError::InvalidPeerFundingTx);
+        }
+        if remote_tx.cell_deps_iter().collect::<HashSet<_>>().len() != remote_tx.cell_deps().len() {
+            debug!("invalid remote funding tx: duplicate cell dependency");
+            return Err(FundingError::InvalidPeerFundingTx);
+        }
+        if remote_tx.header_deps_iter().collect::<HashSet<_>>().len()
+            != remote_tx.header_deps().len()
+        {
+            debug!("invalid remote funding tx: duplicate header dependency");
+            return Err(FundingError::InvalidPeerFundingTx);
+        }
+
         // Version MUST be the same
         if remote_tx.version() != local_tx.version() {
             debug!(
