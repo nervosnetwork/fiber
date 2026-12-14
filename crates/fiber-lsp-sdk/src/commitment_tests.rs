@@ -4359,3 +4359,248 @@ async fn external_funding_status_result_handler_timeout_tlc_and_single_output_se
         tlc_funded.as_slice()
     );
 }
+
+#[tokio::test]
+async fn onchain_alignment_udt_trailing_data_final_party_and_preimage_since() {
+    // #8: CommitmentParameters::safety_margin_ms must reject relative epoch with length == 0.
+    let f_udt = Fixture::new_ckb(true).await;
+    let mut zero_len_params = f_udt.parameters.clone();
+    zero_len_params.delay_epoch = 0xa000_0000_0000_0001u64.to_le_bytes();
+    assert!(zero_len_params.safety_margin_ms().is_err());
+
+    // Set up a UDT channel with an inbound TLC (expiry > now) for testing #4, #5, and #6.
+    f_udt
+        .signer
+        .authorize_invoice(f_udt.terms(true), [9; 32].into())
+        .await
+        .unwrap();
+    f_udt.sign(false, 0, f_udt.opening()).await;
+    f_udt.sign(false, 1, f_udt.incoming(false)).await;
+    f_udt.sign(true, 0, f_udt.opening()).await;
+    f_udt.sign(true, 1, f_udt.incoming(true)).await;
+    let (rev_content, rev_ctx) = f_udt.revocation(true, 1).await;
+    let prepared_rev = f_udt
+        .signer
+        .prepare_revocation(rev_content, rev_ctx, 100)
+        .await
+        .unwrap();
+    f_udt
+        .signer
+        .sign_revocation(prepared_rev, 100)
+        .await
+        .unwrap();
+    let record = f_udt
+        .signer
+        .recovery_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| !r.reference.for_remote && r.reference.version == 2)
+        .unwrap();
+    let source = record.transaction.raw().outputs().get(0).unwrap();
+    let outpoint = OutPoint::new(record.transaction.calc_tx_hash(), 0);
+    let destination = Script::new_builder().args([42u8].pack()).build();
+    let auxiliary = OutPoint::new([88u8; 32].pack(), 0);
+
+    // #4: Source UDT cell with >16 bytes of data (trailing extension bytes) must be accepted.
+    let mut extended_udt_data = record
+        .transaction
+        .raw()
+        .outputs_data()
+        .get(0)
+        .unwrap()
+        .raw_data()
+        .to_vec();
+    extended_udt_data.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    let chain = TestChain {
+        outpoint: outpoint.clone(),
+        cell: VerifiedCell {
+            output: source.clone(),
+            data: extended_udt_data,
+        },
+        now: 100,
+        mature: true,
+        extras: vec![(
+            auxiliary.clone(),
+            VerifiedCell {
+                output: CellOutput::new_builder()
+                    .capacity(100u64 * CKB_SHANNON)
+                    .lock(destination.clone())
+                    .build(),
+                data: vec![],
+            },
+        )],
+    };
+
+    let body = fiber_types::settlement_data_to_witness(
+        &record.settlement.data,
+        false,
+        record.settlement.local_settlement_key,
+        record.settlement.remote_settlement_key,
+    );
+    let mut next = body.clone();
+    next.drain(1..98);
+    next[0] = 0;
+    let mut next_args = source.lock().args().raw_data()[..36].to_vec();
+    next_args.extend_from_slice(&fiber_types::blake2b_hash_with_salt(&next, &[])[..20]);
+    next_args.push(1);
+    next_args.push(fiber_types::ChannelFeatures::V2.bits());
+    let remainder = source
+        .clone()
+        .as_builder()
+        .capacity(990u64 * CKB_SHANNON)
+        .lock(source.lock().as_builder().args(next_args.pack()).build())
+        .build();
+
+    let mut witness = vec![16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 1];
+    witness.extend_from_slice(&body);
+    witness.extend_from_slice(&[0, 1]);
+    witness.extend_from_slice(&[0; 65]);
+    witness.extend_from_slice(&[9; 32]);
+
+    let valid_preimage_tx = TransactionBuilder::default()
+        .input(CellInput::new(
+            outpoint.clone(),
+            u64::from_le_bytes(f_udt.parameters.delay_epoch),
+        ))
+        .input(CellInput::new(auxiliary.clone(), 0))
+        .output(remainder.clone())
+        .output_data(950u128.to_le_bytes().to_vec().pack())
+        .output(
+            CellOutput::new_builder()
+                .capacity(95u64 * CKB_SHANNON)
+                .type_(source.type_())
+                .lock(destination.clone())
+                .build(),
+        )
+        .output_data(50u128.to_le_bytes().to_vec().pack())
+        .witness(witness.clone().pack())
+        .build()
+        .data();
+    let preimage_terms = OnchainSpendAuthorization {
+        source: record.reference.clone(),
+        destination: destination.clone(),
+        fee_sponsor_lock: None,
+        fee: 5 * CKB_SHANNON,
+        additional_inputs: vec![auxiliary.clone()],
+        cell_deps: vec![],
+    };
+    let prepared_udt = f_udt
+        .signer
+        .prepare_onchain(
+            OnchainSigningContent {
+                key_purpose: OnchainKeyPurpose::Tlc {
+                    commitment_number: 1,
+                },
+                transaction: valid_preimage_tx.clone(),
+            },
+            preimage_terms.clone(),
+            &chain,
+        )
+        .await
+        .expect("#4: >16B UDT source cell data must be accepted");
+    f_udt
+        .signer
+        .sign_onchain(prepared_udt, &chain)
+        .await
+        .expect("sign valid preimage tx");
+
+    // #6: Inbound preimage unlock carrying an absolute-timestamp input since must be rejected.
+    let bad_preimage_since_tx = valid_preimage_tx
+        .into_view()
+        .as_advanced_builder()
+        .set_inputs(vec![
+            CellInput::new(
+                outpoint.clone(),
+                u64::from_le_bytes(f_udt.parameters.delay_epoch),
+            ),
+            CellInput::new(auxiliary.clone(), (0x40u64 << 56) | 200),
+        ])
+        .build()
+        .data();
+    assert!(
+        f_udt
+            .signer
+            .prepare_onchain(
+                OnchainSigningContent {
+                    key_purpose: OnchainKeyPurpose::Tlc {
+                        commitment_number: 1,
+                    },
+                    transaction: bad_preimage_since_tx,
+                },
+                preimage_terms,
+                &chain,
+            )
+            .await
+            .is_err(),
+        "#6: inbound preimage unlock with absolute-timestamp input since must be rejected"
+    );
+
+    // #5: Final party settlement (counterparty already settled -> final_party == true) must be
+    // allowed even when unexpired TLCs remain (aligned with commitment-lock two_parties_all_settled).
+    let mut body_cp_settled = body.clone();
+    // For `for_remote == false`, local_offset == 0 (0xFE) and remote_offset == 36 (local slot).
+    let balances_start = 1 + 97;
+    body_cp_settled[balances_start + 36..balances_start + 72].fill(0);
+    let mut derived_args = source.lock().args().raw_data()[..36].to_vec();
+    derived_args
+        .extend_from_slice(&fiber_types::blake2b_hash_with_salt(&body_cp_settled, &[])[..20]);
+    derived_args.push(1);
+    derived_args.push(fiber_types::ChannelFeatures::V2.bits());
+    let derived_source = source
+        .clone()
+        .as_builder()
+        .lock(source.lock().as_builder().args(derived_args.pack()).build())
+        .build();
+    let final_chain = TestChain {
+        outpoint: outpoint.clone(),
+        cell: VerifiedCell {
+            output: derived_source.clone(),
+            data: 400u128.to_le_bytes().to_vec(),
+        },
+        now: 100, // strictly before TLC expiry
+        mature: true,
+        extras: vec![],
+    };
+    let mut final_witness = vec![16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 1];
+    final_witness.extend_from_slice(&body_cp_settled);
+    final_witness.extend_from_slice(&[0xfe, 0]);
+    final_witness.extend_from_slice(&[0; 65]);
+    let final_party_tx = TransactionBuilder::default()
+        .input(CellInput::new(outpoint, 0))
+        .output(
+            CellOutput::new_builder()
+                .capacity(985u64 * CKB_SHANNON)
+                .type_(derived_source.type_())
+                .lock(destination.clone())
+                .build(),
+        )
+        .output_data(400u128.to_le_bytes().to_vec().pack())
+        .witness(final_witness.pack())
+        .build()
+        .data();
+    let final_prepared = f_udt
+        .signer
+        .prepare_onchain(
+            OnchainSigningContent {
+                key_purpose: OnchainKeyPurpose::Settlement,
+                transaction: final_party_tx,
+            },
+            OnchainSpendAuthorization {
+                source: record.reference,
+                destination,
+                fee_sponsor_lock: None,
+                fee: 5 * CKB_SHANNON,
+                additional_inputs: vec![],
+                cell_deps: vec![],
+            },
+            &final_chain,
+        )
+        .await
+        .expect("#5: final_party settlement must succeed even with unexpired remaining TLCs");
+    f_udt
+        .signer
+        .sign_onchain(final_prepared, &final_chain)
+        .await
+        .expect("sign final party settlement");
+}

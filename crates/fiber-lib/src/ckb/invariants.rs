@@ -8,15 +8,19 @@
 
 use std::collections::HashSet;
 
+use ckb_hash::blake2b_256;
 use ckb_sdk::{Since, SinceType};
 use ckb_types::{
     core::{Capacity, EpochNumberWithFraction, TransactionView},
     packed::{Byte32, CellOutput},
     prelude::*,
 };
-use fiber_types::{channel_v2_validation::XUDT_COMPATIBLE_WITNESS, ChannelFeatures};
+use fiber_types::{channel_v2_validation::XUDT_COMPATIBLE_WITNESS, ChannelFeatures, HashAlgorithm};
+use secp256k1::{schnorr::Signature as SchnorrSignature, XOnlyPublicKey, SECP256K1};
 use thiserror::Error;
 use tracing::error;
+
+use crate::utils::tx::compute_tx_message;
 
 #[cfg(test)]
 mod tests;
@@ -362,6 +366,7 @@ struct ParsedUnlock<'a> {
     unlock_type: u8,
     with_preimage: u8,
     signature: &'a [u8],
+    preimage: Option<&'a [u8]>,
 }
 
 fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
@@ -414,6 +419,39 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
     let remote_slot = &body[htlcs_end..htlcs_end + 36];
     let local_slot = &body[htlcs_end + 36..balances_end];
 
+    // Verify input commitment cell lock args V2 format, derived flag, delay_epoch, and witness hash.
+    let input_args = ctx.input_output.lock().args().raw_data();
+    if input_args.len() != 58 || ChannelFeatures::from_lock_args(&input_args).is_err() {
+        return Err(fail(
+            tx,
+            CheckedTxKind::Settlement,
+            format!(
+                "settlement input cell lock args invalid for V2 commitment (len={})",
+                input_args.len()
+            ),
+        ));
+    }
+    if input_args[56] != 0x00 && input_args[56] != 0x01 {
+        return Err(fail(
+            tx,
+            CheckedTxKind::Settlement,
+            format!(
+                "settlement input cell lock args[56] expected 0x00 or 0x01, got 0x{:02x}",
+                input_args[56]
+            ),
+        ));
+    }
+    let witness_hash = blake2b_256(&body[1..balances_end]);
+    if witness_hash[0..20] != input_args[36..56] {
+        return Err(fail(
+            tx,
+            CheckedTxKind::Settlement,
+            "settlement tx witness[0] state hash does not match input cell lock args[36..56]",
+        ));
+    }
+    let raw_delay = u64::from_le_bytes(input_args[20..28].try_into().unwrap());
+    let delay_epoch = verify_valid_delay_epoch(tx, CheckedTxKind::Settlement, raw_delay)?;
+
     let mut unlocks = Vec::new();
     let mut cursor = balances_end;
     while cursor < body.len() {
@@ -454,10 +492,12 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
                 ),
             ));
         }
+        let preimage = (with_preimage == 1).then(|| &body[cursor + 67..cursor + 99]);
         unlocks.push(ParsedUnlock {
             unlock_type,
             with_preimage,
             signature,
+            preimage,
         });
         cursor += entry_len;
     }
@@ -530,7 +570,7 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
     // Validate HTLC unlock bounds, strict ascending order, direction, and mode consistency (C-P0-4, C-P1-3).
     let mut prev_htlc_idx: Option<usize> = None;
     let mut htlc_unlock_mode: Option<u8> = None;
-    let mut max_unlocked_expiry_raw: Option<u64> = None;
+    let mut max_unlocked_expiry_secs: Option<u64> = None;
     let mut total_unlocked: u128 = 0;
 
     for u in unlocks.iter().filter(|u| u.unlock_type < 0xFE) {
@@ -584,11 +624,18 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
                     format!("locally refundable HTLC #{idx} must use expiry unlock (with_preimage == 0)"),
                 ));
             }
-            let Some(expiry_ms) = absolute_expiry_ms(raw_expiry) else {
+            let Some(expiry_secs) = absolute_expiry_secs(raw_expiry) else {
                 return Err(fail(
                     tx,
                     CheckedTxKind::Settlement,
-                    format!("unlocked timeout HTLC #{idx} has non-timestamp expiry"),
+                    format!("unlocked timeout HTLC #{idx} has non-timestamp or invalid expiry"),
+                ));
+            };
+            let Some(expiry_ms) = expiry_secs.checked_mul(1000) else {
+                return Err(fail(
+                    tx,
+                    CheckedTxKind::Settlement,
+                    format!("unlocked timeout HTLC #{idx} expiry overflow"),
                 ));
             };
             if ctx.current_time <= expiry_ms {
@@ -601,8 +648,8 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
                     ),
                 ));
             }
-            max_unlocked_expiry_raw =
-                Some(max_unlocked_expiry_raw.map_or(raw_expiry, |cur| cur.max(raw_expiry)));
+            max_unlocked_expiry_secs =
+                Some(max_unlocked_expiry_secs.map_or(expiry_secs, |cur| cur.max(expiry_secs)));
         } else {
             // Preimage-claimable TLC.
             if u.with_preimage != 1 {
@@ -612,38 +659,125 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
                     format!("preimage-claimable HTLC #{idx} must use preimage unlock (with_preimage == 1)"),
                 ));
             }
+            let preimage = u
+                .preimage
+                .expect("with_preimage == 1 includes 32-byte preimage");
+            let hash_algo = if ((htlc_bytes[0] >> 1) & 1) == 0 {
+                HashAlgorithm::CkbHash
+            } else {
+                HashAlgorithm::Sha256
+            };
+            let digest = hash_algo.hash(preimage);
+            let expected_hash = &htlc_bytes[17..17 + ChannelFeatures::PAYMENT_HASH_LEN];
+            if &digest[..ChannelFeatures::PAYMENT_HASH_LEN] != expected_hash {
+                return Err(fail(
+                    tx,
+                    CheckedTxKind::Settlement,
+                    format!("preimage hash mismatch for HTLC #{idx}"),
+                ));
+            }
         }
     }
 
+    // Reject reserved since flags on all inputs.
+    for (i, input) in tx.inputs().into_iter().enumerate() {
+        let raw: u64 = input.since().unpack();
+        if !Since::from_raw_value(raw).flags_is_valid() {
+            return Err(fail(
+                tx,
+                CheckedTxKind::Settlement,
+                format!("settlement tx input[{i}] has invalid reserved since flags (0x{raw:016x})"),
+            ));
+        }
+    }
+
+    // Enforce inputs[0].since relative delay_epoch on first settlement and 0 on derived settlement.
+    let input0_since: u64 = tx
+        .inputs()
+        .get(0)
+        .expect("inputs non-empty")
+        .since()
+        .unpack();
+    if input_args[56] == 0x00 {
+        let actual_delay = parse_relative_delay_epoch(input0_since).map_err(|reason| {
+            fail(
+                tx,
+                CheckedTxKind::Settlement,
+                format!("first settlement tx input[0].since invalid: {reason}"),
+            )
+        })?;
+        let required_delay = if has_party_unlock {
+            delay_epoch
+        } else {
+            match htlc_unlock_mode {
+                Some(0) => mul_epoch_fraction(delay_epoch, 2, 3).ok_or_else(|| {
+                    fail(
+                        tx,
+                        CheckedTxKind::Settlement,
+                        "delay_epoch * 2/3 arithmetic overflow",
+                    )
+                })?,
+                Some(1) => mul_epoch_fraction(delay_epoch, 1, 3).ok_or_else(|| {
+                    fail(
+                        tx,
+                        CheckedTxKind::Settlement,
+                        "delay_epoch * 1/3 arithmetic overflow",
+                    )
+                })?,
+                _ => delay_epoch,
+            }
+        };
+        if actual_delay.to_rational() < required_delay.to_rational() {
+            return Err(fail(
+                tx,
+                CheckedTxKind::Settlement,
+                format!(
+                    "first settlement tx input[0].since ({actual_delay}) < required delay ({required_delay})"
+                ),
+            ));
+        }
+    } else if input0_since != 0 {
+        return Err(fail(
+            tx,
+            CheckedTxKind::Settlement,
+            format!("derived settlement tx input[0].since must be 0, got 0x{input0_since:016x}"),
+        ));
+    }
+
     // Check global `load_expiry_raw_since_value()` mode-switch safety (C-P0-4).
-    let first_abs_ts_since = tx.inputs().into_iter().find_map(|input| {
+    let first_abs_ts_secs = tx.inputs().into_iter().find_map(|input| {
         let raw: u64 = input.since().unpack();
         let since = Since::from_raw_value(raw);
-        (since.is_absolute() && matches!(since.extract_metric(), Some((SinceType::Timestamp, _))))
-            .then_some(raw)
+        if !since.flags_is_valid() || !since.is_absolute() {
+            return None;
+        }
+        match since.extract_metric() {
+            Some((SinceType::Timestamp, secs)) => Some(secs),
+            _ => None,
+        }
     });
     match htlc_unlock_mode {
         Some(1) => {
-            if let Some(raw_since) = first_abs_ts_since {
+            if let Some(ts_secs) = first_abs_ts_secs {
                 return Err(fail(
                     tx,
                     CheckedTxKind::Settlement,
                     format!(
-                        "preimage HTLC unlock must not carry an absolute-timestamp input since (0x{raw_since:016x})"
+                        "preimage HTLC unlock must not carry an absolute-timestamp input since ({ts_secs}s)"
                     ),
                 ));
             }
         }
         Some(0) if finalized => {
-            let required_expiry = max_unlocked_expiry_raw.expect("expiry unlock sets max expiry");
-            match first_abs_ts_since {
-                Some(raw_since) if raw_since >= required_expiry => {}
-                Some(raw_since) => {
+            let required_secs = max_unlocked_expiry_secs.expect("expiry unlock sets max expiry");
+            match first_abs_ts_secs {
+                Some(actual_secs) if actual_secs >= required_secs => {}
+                Some(actual_secs) => {
                     return Err(fail(
                         tx,
                         CheckedTxKind::Settlement,
                         format!(
-                            "first absolute-timestamp input since (0x{raw_since:016x}) < required HTLC expiry (0x{required_expiry:016x})"
+                            "first absolute-timestamp input since ({actual_secs}s) < required HTLC expiry ({required_secs}s)"
                         ),
                     ));
                 }
@@ -672,6 +806,11 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
 
     let counterparty_unsettled = counterparty_slot != [0u8; 36];
     let two_parties_all_settled = has_party_unlock && !counterparty_unsettled;
+    let unlocked_indices: HashSet<usize> = unlocks
+        .iter()
+        .filter(|u| u.unlock_type < 0xFE)
+        .map(|u| usize::from(u.unlock_type))
+        .collect();
 
     // Enforce `two_parties_all_settled` pending-TLC safety invariant.
     if has_party_unlock && counterparty_unsettled {
@@ -685,12 +824,6 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
                 ),
             ));
         }
-
-        let unlocked_indices: HashSet<usize> = unlocks
-            .iter()
-            .filter(|u| u.unlock_type < 0xFE)
-            .map(|u| usize::from(u.unlock_type))
-            .collect();
 
         for (i, htlc_bytes) in htlcs_bytes.chunks_exact(htlc_len).enumerate() {
             if unlocked_indices.contains(&i) {
@@ -785,12 +918,41 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
                 "successor commitment output[0] lock script code_hash/hash_type differs from input",
             ));
         }
+        let remaining_htlc_count = pending_htlc_count - unlocked_indices.len();
+        let mut new_settlement_script =
+            Vec::with_capacity(1 + remaining_htlc_count * htlc_len + 72);
+        new_settlement_script.push(remaining_htlc_count as u8);
+        for (i, htlc_bytes) in htlcs_bytes.chunks_exact(htlc_len).enumerate() {
+            if !unlocked_indices.contains(&i) {
+                new_settlement_script.extend_from_slice(htlc_bytes);
+            }
+        }
+        let party_unlock_type = party_unlock_positions
+            .first()
+            .map(|&pos| unlocks[pos].unlock_type);
+        if party_unlock_type == Some(0xFE) {
+            new_settlement_script.extend_from_slice(&[0u8; 36]);
+        } else {
+            new_settlement_script.extend_from_slice(remote_slot);
+        }
+        if party_unlock_type == Some(0xFF) {
+            new_settlement_script.extend_from_slice(&[0u8; 36]);
+        } else {
+            new_settlement_script.extend_from_slice(local_slot);
+        }
+        let expected_new_hash = blake2b_256(&new_settlement_script);
+
         let output0_args = output0.lock().args().raw_data();
-        if output0_args.len() < 57 || output0_args[56] != 0x01 {
+        if output0_args.len() != input_args.len()
+            || output0_args[0..36] != input_args[0..36]
+            || output0_args[36..56] != expected_new_hash[0..20]
+            || output0_args[56] != 0x01
+            || output0_args[57..] != input_args[57..]
+        {
             return Err(fail(
                 tx,
                 CheckedTxKind::Settlement,
-                "successor commitment output[0] lock args missing 0x01 derived marker",
+                "successor commitment output[0] lock args do not match expected updated settlement script",
             ));
         }
         if is_udt {
@@ -1069,6 +1231,39 @@ fn verify_funding_spend_witness(
             ),
         ));
     }
+    let pubkey_bytes = &raw[16..48];
+    let sig_bytes = &raw[48..112];
+    if pubkey_bytes == [0u8; 32] || sig_bytes == [0u8; 64] {
+        return Err(fail(
+            tx,
+            kind,
+            "funding-lock witness[0] contains zeroed pubkey or signature",
+        ));
+    }
+    let xonly = XOnlyPublicKey::from_slice(pubkey_bytes).map_err(|err| {
+        fail(
+            tx,
+            kind,
+            format!("funding-lock witness[0] invalid x-only pubkey: {err}"),
+        )
+    })?;
+    let sig = SchnorrSignature::from_slice(sig_bytes).map_err(|err| {
+        fail(
+            tx,
+            kind,
+            format!("funding-lock witness[0] invalid Schnorr signature: {err}"),
+        )
+    })?;
+    let msg = compute_tx_message(tx);
+    SECP256K1
+        .verify_schnorr(&sig, &msg, &xonly)
+        .map_err(|err| {
+            fail(
+                tx,
+                kind,
+                format!("funding-lock witness[0] Schnorr signature verification failed: {err}"),
+            )
+        })?;
     Ok(())
 }
 
@@ -1103,52 +1298,84 @@ fn verify_asset_data_layout(
     Ok(())
 }
 
-fn verify_valid_delay_epoch(
-    tx: &TransactionView,
-    kind: CheckedTxKind,
-    raw_delay: u64,
-) -> Result<(), TxInvariantViolation> {
+fn parse_relative_delay_epoch(raw_delay: u64) -> Result<EpochNumberWithFraction, String> {
     let since = Since::from_raw_value(raw_delay);
-    if !since.is_relative() {
-        return Err(fail(
-            tx,
-            kind,
-            format!("commitment delay_epoch (0x{raw_delay:016x}) must be relative"),
+    if !since.flags_is_valid() {
+        return Err(format!(
+            "delay_epoch (0x{raw_delay:016x}) has invalid reserved since flags"
         ));
+    }
+    if !since.is_relative() {
+        return Err(format!("delay_epoch (0x{raw_delay:016x}) must be relative"));
     }
     match since.extract_metric() {
         Some((SinceType::EpochNumberWithFraction, full_value)) => {
-            let epoch = EpochNumberWithFraction::from_full_value(full_value);
+            let epoch = EpochNumberWithFraction::from_full_value_unchecked(full_value);
             if epoch.length() == 0 || epoch.index() >= epoch.length() {
-                return Err(fail(
-                    tx,
-                    kind,
-                    format!(
-                        "commitment delay_epoch has invalid fraction {}/{}",
-                        epoch.index(),
-                        epoch.length()
-                    ),
+                return Err(format!(
+                    "delay_epoch has invalid fraction {}/{}",
+                    epoch.index(),
+                    epoch.length()
                 ));
             }
-            Ok(())
+            Ok(epoch)
         }
-        _ => Err(fail(
-            tx,
-            kind,
-            format!("commitment delay_epoch (0x{raw_delay:016x}) must use EpochNumberWithFraction"),
+        _ => Err(format!(
+            "delay_epoch (0x{raw_delay:016x}) must use EpochNumberWithFraction"
         )),
     }
 }
 
-fn absolute_expiry_ms(raw_since: u64) -> Option<u64> {
+fn verify_valid_delay_epoch(
+    tx: &TransactionView,
+    kind: CheckedTxKind,
+    raw_delay: u64,
+) -> Result<EpochNumberWithFraction, TxInvariantViolation> {
+    parse_relative_delay_epoch(raw_delay)
+        .map_err(|reason| fail(tx, kind, format!("commitment {reason}")))
+}
+
+fn mul_epoch_fraction(
+    delay: EpochNumberWithFraction,
+    numerator: u64,
+    denominator: u64,
+) -> Option<EpochNumberWithFraction> {
+    let delay_units = delay
+        .number()
+        .checked_mul(delay.length())?
+        .checked_add(delay.index())?;
+    let full_numerator = numerator.checked_mul(delay_units)?;
+    let new_denominator = denominator.checked_mul(delay.length())?;
+    if new_denominator == 0 {
+        return None;
+    }
+    let new_integer = full_numerator / new_denominator;
+    let new_numerator = full_numerator % new_denominator;
+    let scale_factor = if new_denominator > 1800 {
+        (new_denominator / 1800).checked_add(1)?
+    } else {
+        1
+    };
+    Some(EpochNumberWithFraction::new(
+        new_integer,
+        new_numerator / scale_factor,
+        new_denominator / scale_factor,
+    ))
+}
+
+fn absolute_expiry_secs(raw_since: u64) -> Option<u64> {
     let since = Since::from_raw_value(raw_since);
-    if !since.is_absolute() {
+    if !since.flags_is_valid() || !since.is_absolute() {
         return None;
     }
     match since.extract_metric() {
-        Some((SinceType::Timestamp, expiry_secs)) => expiry_secs.checked_mul(1000),
+        Some((SinceType::Timestamp, expiry_secs)) => Some(expiry_secs),
         _ => None,
     }
+}
+
+fn absolute_expiry_ms(raw_since: u64) -> Option<u64> {
+    absolute_expiry_secs(raw_since)?.checked_mul(1000)
 }
 
 fn fail(

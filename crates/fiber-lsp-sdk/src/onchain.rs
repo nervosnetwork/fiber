@@ -183,14 +183,14 @@ pub(crate) async fn validate<C: ChainVerifier>(
         {
             return Err(invalid("settlement unlock does not belong to signer"));
         }
-        if remaining.iter().any(|t| {
-            let expiry = u64::from_le_bytes(t[tlc_len - 8..tlc_len].try_into().unwrap())
-                & 0x00ff_ffff_ffff_ffff;
-            now / 1000 <= expiry
-        }) {
-            return Err(invalid("settlement attempted with unexpired TLCs"));
-        }
         if balances[remote_offset..remote_offset + 36] != [0; 36] {
+            if remaining.iter().any(|t| {
+                let expiry = u64::from_le_bytes(t[tlc_len - 8..tlc_len].try_into().unwrap())
+                    & 0x00ff_ffff_ffff_ffff;
+                now / 1000 <= expiry
+            }) {
+                return Err(invalid("settlement attempted with unexpired TLCs"));
+            }
             for entry in &remaining {
                 let original_index = original_tlcs
                     .iter()
@@ -238,6 +238,15 @@ pub(crate) async fn validate<C: ChainVerifier>(
                 || tlc.hash_algorithm.hash(&unlock[67..99]) != *tlc.payment_hash.as_ref()
             {
                 return Err(invalid("invalid TLC fulfillment preimage"));
+            }
+            if inputs
+                .iter()
+                .map(|input| Unpack::<u64>::unpack(&input.since()))
+                .any(|since| since >> 56 == 0x40)
+            {
+                return Err(invalid(
+                    "TLC preimage fulfillment must not carry an absolute timestamp input",
+                ));
             }
         } else if unlock[1] != 0 || now / 1000 <= tlc.expiry / 1000 {
             return Err(invalid("TLC timeout has not matured"));
@@ -300,10 +309,11 @@ pub(crate) async fn validate<C: ChainVerifier>(
     let source_capacity: u64 = source.output.capacity().unpack();
     let final_party = unlock[0] >= 0xfe && balances[remote_offset..remote_offset + 36] == [0; 36];
     let source_tokens = if udt {
+        if source.data.len() < 16 {
+            return Err(invalid("invalid token data"));
+        }
         u128::from_le_bytes(
-            source
-                .data
-                .as_slice()
+            source.data[0..16]
                 .try_into()
                 .map_err(|_| invalid("invalid token data"))?,
         )

@@ -879,7 +879,7 @@ fn external_final_settlement_uses_base_key_through_transaction_builder() {
             let output: CellOutput = fixture.cell.output.clone().into();
             let mut args = output.lock().args().raw_data()[..36].to_vec();
             args.extend_from_slice(blake160(&witness_bytes).as_ref());
-            args.extend_from_slice(&[0, ChannelFeatures::V2.bits()]);
+            args.extend_from_slice(&[u8::from(subsequent), ChannelFeatures::V2.bits()]);
             let lock = output.lock().as_builder().args(args.pack()).build();
             fixture.tracked =
                 crate::tests::verified_tracked_settlement_tlcs(&lock, &fixture.channel, for_remote)
@@ -6175,4 +6175,130 @@ fn external_websocket_sibling_channel_receives_tenant_backoff_arm_and_early_clea
         } if retry_after_ms > now_ms
     ));
     assert_eq!(b_event_evict, rpc_status_b());
+}
+
+#[test]
+fn signed_signature_failing_finalized_verification_is_skipped_without_dos() {
+    let fixture = Fixture::new(true, false, true, false);
+    assert!(fixture.build_at(50_000).expect("queue template").is_none());
+    let (_req_id, req) = fixture.pending_request();
+
+    // Craft a signed entry that passes `verify_settlement_template` (which permits sub-occupied
+    // payout outputs on unsigned templates) but fails finalized `CheckedTx::verify_settlement`.
+    let template = req.content.transaction.clone().into_view();
+    let mut outputs: Vec<_> = template.outputs().into_iter().collect();
+    let payout_idx = outputs.len() - 1;
+    outputs[payout_idx] = outputs[payout_idx]
+        .clone()
+        .as_builder()
+        .capacity(1_000u64)
+        .build();
+    let bad_tx = template
+        .as_advanced_builder()
+        .set_outputs(outputs)
+        .build()
+        .data();
+    let bad_content = OnchainSigningContent {
+        key_purpose: req.content.key_purpose.clone(),
+        transaction: bad_tx,
+    };
+    let bad_sig = sign_onchain_request(&fixture.tlc_key, &bad_content).expect("sign bad tx");
+    let bad_id = Hash256::from([0x01; 32]);
+
+    fixture
+        .store
+        .update_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id, |state| {
+            if let WatchtowerSignerState::External(ext) = state {
+                ext.signed_signatures.insert(
+                    bad_id,
+                    fiber_types::SignedWatchtowerRequest {
+                        content: bad_content.clone(),
+                        signature: bad_sig,
+                        created_at_ms: 50_000,
+                    },
+                );
+            }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+
+    // Must skip the bad signed entry gracefully (returning Ok(None) instead of Err) and must not
+    // persist `last_applied`.
+    assert!(
+        fixture
+            .build_at(50_000)
+            .expect("must skip invalid finalized signed entry instead of returning Err")
+            .is_none(),
+        "no valid signed tx yet, should fall through to pending template"
+    );
+    let WatchtowerSignerState::External(ext_after_bad) = fixture
+        .store
+        .get_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id)
+    else {
+        panic!("expected external state");
+    };
+    assert!(
+        ext_after_bad.last_applied.is_none(),
+        "last_applied must not be mutated for a signed entry rejected by verify_settlement"
+    );
+
+    // Also test with `pending_requests` cleared (mirroring `submit_watchtower_signature`), so
+    // execution reaches `build_signed_settlement_tx`'s concurrent signed lookup: must still skip
+    // `bad_id` without returning Err or mutating `last_applied`.
+    fixture
+        .store
+        .update_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id, |state| {
+            if let WatchtowerSignerState::External(ext) = state {
+                ext.pending_requests.clear();
+            }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+    assert!(
+        fixture
+            .build_at(50_000)
+            .expect("must skip invalid finalized signed entry even when pending_requests is empty")
+            .is_none(),
+        "should queue fresh template instead of applying bad signed entry"
+    );
+    let WatchtowerSignerState::External(ext_after_cleared) = fixture
+        .store
+        .get_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id)
+    else {
+        panic!("expected external state");
+    };
+    assert!(
+        ext_after_cleared.last_applied.is_none(),
+        "last_applied must remain None when bad signed entry is skipped in build_signed_settlement_tx"
+    );
+
+    // Adding a valid funded signed entry alongside the bad one must still succeed and broadcast.
+    let good_content = fund_pending(&req);
+    let good_sig = sign_onchain_request(&fixture.tlc_key, &good_content).expect("sign good tx");
+    let good_id = Hash256::from([0x02; 32]);
+    fixture
+        .store
+        .update_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id, |state| {
+            if let WatchtowerSignerState::External(ext) = state {
+                ext.signed_signatures.insert(
+                    good_id,
+                    fiber_types::SignedWatchtowerRequest {
+                        content: good_content.clone(),
+                        signature: good_sig,
+                        created_at_ms: 50_000,
+                    },
+                );
+            }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+
+    let built = fixture
+        .build_at(50_000)
+        .expect("must skip bad entry and return valid signed tx")
+        .expect("valid signed tx must be returned");
+    assert_eq!(
+        built.outputs().len(),
+        good_content.transaction.raw().outputs().len()
+    );
 }
