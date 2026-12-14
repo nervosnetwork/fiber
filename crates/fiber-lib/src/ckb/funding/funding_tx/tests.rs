@@ -17,13 +17,20 @@ fn builder(peer_tx: Option<TransactionView>) -> FundingTxBuilder {
         funding_tx: FundingTx { tx: peer_tx },
         request: FundingRequest::default(),
         context: FundingContext {
-            rpc_url: "http://127.0.0.1:9".to_string(),
+            rpc_url: String::new(),
             funding_source_lock_script: script.clone(),
             funding_source_lock_script_cell_deps: vec![],
             funding_cell_lock_script: script,
             funding_udt_type_script: None,
         },
     }
+}
+
+fn context_with_unreachable_rpc() -> FundingContext {
+    let mut context = builder(None).context;
+    // Keep the URL parseable if duplicate validation regresses and reaches RPC setup.
+    context.rpc_url = "http://127.0.0.1:9".to_string();
+    context
 }
 
 fn output(capacity: u64) -> packed::CellOutput {
@@ -49,7 +56,7 @@ async fn test_peer_funding_rejects_duplicate_inputs_before_chain_lookup() {
         .build();
     let mut funding_tx = FundingTx::default();
     let result = funding_tx
-        .update_for_peer(remote_tx, builder(None).context, 0)
+        .update_for_peer(remote_tx, context_with_unreachable_rpc(), 0)
         .await;
 
     assert!(matches!(result, Err(FundingError::InvalidPeerFundingTx)));
@@ -73,7 +80,7 @@ async fn test_peer_funding_rejects_reuse_of_local_input() {
     };
 
     let result = funding_tx
-        .update_for_peer(remote_tx, builder(None).context, 0)
+        .update_for_peer(remote_tx, context_with_unreachable_rpc(), 0)
         .await;
 
     assert!(matches!(result, Err(FundingError::InvalidPeerFundingTx)));
@@ -94,7 +101,7 @@ async fn test_peer_funding_rejects_duplicate_cell_deps() {
     let mut funding_tx = FundingTx::default();
 
     let result = funding_tx
-        .update_for_peer(remote_tx, builder(None).context, 0)
+        .update_for_peer(remote_tx, context_with_unreachable_rpc(), 0)
         .await;
 
     assert!(matches!(result, Err(FundingError::InvalidPeerFundingTx)));
@@ -113,7 +120,7 @@ async fn test_peer_funding_rejects_duplicate_header_deps() {
     let mut funding_tx = FundingTx::default();
 
     let result = funding_tx
-        .update_for_peer(remote_tx, builder(None).context, 0)
+        .update_for_peer(remote_tx, context_with_unreachable_rpc(), 0)
         .await;
 
     assert!(matches!(result, Err(FundingError::InvalidPeerFundingTx)));
