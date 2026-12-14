@@ -26,6 +26,13 @@ fn builder(peer_tx: Option<TransactionView>) -> FundingTxBuilder {
     }
 }
 
+fn context_with_unreachable_rpc() -> FundingContext {
+    let mut context = builder(None).context;
+    // Keep the URL parseable if duplicate validation regresses and reaches RPC setup.
+    context.rpc_url = "http://127.0.0.1:9".to_string();
+    context
+}
+
 fn output(capacity: u64) -> packed::CellOutput {
     packed::CellOutput::new_builder()
         .capacity(Capacity::shannons(capacity).pack())
@@ -37,6 +44,87 @@ fn input(seed: u8) -> CellInput {
         packed::OutPoint::new(packed::Byte32::from_slice(&[seed; 32]).unwrap(), 0),
         0,
     )
+}
+
+#[tokio::test]
+async fn test_peer_funding_rejects_duplicate_inputs_before_chain_lookup() {
+    let remote_tx = packed::Transaction::default()
+        .as_advanced_builder()
+        .set_inputs(vec![input(1), input(1)])
+        .set_outputs(vec![output(0)])
+        .set_outputs_data(vec![packed::Bytes::default()])
+        .build();
+    let mut funding_tx = FundingTx::default();
+    let result = funding_tx
+        .update_for_peer(remote_tx, context_with_unreachable_rpc(), 0)
+        .await;
+
+    assert!(matches!(result, Err(FundingError::InvalidPeerFundingTx)));
+    assert!(funding_tx.tx.is_none());
+}
+
+#[tokio::test]
+async fn test_peer_funding_rejects_reuse_of_local_input() {
+    let local_tx = packed::Transaction::default()
+        .as_advanced_builder()
+        .set_inputs(vec![input(1)])
+        .set_outputs(vec![output(0)])
+        .set_outputs_data(vec![packed::Bytes::default()])
+        .build();
+    let remote_tx = local_tx
+        .as_advanced_builder()
+        .set_inputs(vec![input(1), input(1)])
+        .build();
+    let mut funding_tx = FundingTx {
+        tx: Some(local_tx.clone()),
+    };
+
+    let result = funding_tx
+        .update_for_peer(remote_tx, context_with_unreachable_rpc(), 0)
+        .await;
+
+    assert!(matches!(result, Err(FundingError::InvalidPeerFundingTx)));
+    assert_eq!(funding_tx.tx, Some(local_tx));
+}
+
+#[tokio::test]
+async fn test_peer_funding_rejects_duplicate_cell_deps() {
+    let dep = packed::CellDep::new_builder()
+        .out_point(input(1).previous_output())
+        .build();
+    let remote_tx = packed::Transaction::default()
+        .as_advanced_builder()
+        .set_cell_deps(vec![dep.clone(), dep])
+        .set_outputs(vec![output(0)])
+        .set_outputs_data(vec![packed::Bytes::default()])
+        .build();
+    let mut funding_tx = FundingTx::default();
+
+    let result = funding_tx
+        .update_for_peer(remote_tx, context_with_unreachable_rpc(), 0)
+        .await;
+
+    assert!(matches!(result, Err(FundingError::InvalidPeerFundingTx)));
+    assert!(funding_tx.tx.is_none());
+}
+
+#[tokio::test]
+async fn test_peer_funding_rejects_duplicate_header_deps() {
+    let header = packed::Byte32::from_slice(&[1; 32]).expect("header hash");
+    let remote_tx = packed::Transaction::default()
+        .as_advanced_builder()
+        .set_header_deps(vec![header.clone(), header])
+        .set_outputs(vec![output(0)])
+        .set_outputs_data(vec![packed::Bytes::default()])
+        .build();
+    let mut funding_tx = FundingTx::default();
+
+    let result = funding_tx
+        .update_for_peer(remote_tx, context_with_unreachable_rpc(), 0)
+        .await;
+
+    assert!(matches!(result, Err(FundingError::InvalidPeerFundingTx)));
+    assert!(funding_tx.tx.is_none());
 }
 
 #[test]
