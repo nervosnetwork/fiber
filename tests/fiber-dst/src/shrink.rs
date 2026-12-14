@@ -1,5 +1,6 @@
 //! Deterministic random-seed shrinker and regression corpus loader for `fiber-dst`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -73,6 +74,14 @@ pub fn error_signature(err: &str) -> String {
     out
 }
 
+fn fault_policy_tag(policy: RandomFaultPolicy) -> u8 {
+    match policy {
+        RandomFaultPolicy::Windows => 0,
+        RandomFaultPolicy::Payments => 1,
+        RandomFaultPolicy::Continuous => 2,
+    }
+}
+
 /// Binary-search smaller `(payments, phases, fault_policy, lsp)` parameters for a failing random
 /// seed using `predicate` (which returns `Err(msg)` on failure and `Ok(())` on pass).
 /// Only accepts smaller candidates whose failure matches the original failure signature.
@@ -102,10 +111,34 @@ where
         Err(err) => err.root_cause().to_string(),
     };
     let initial_sig = error_signature(&initial_err);
-    let matches_initial = |err: &anyhow::Error| -> Option<String> {
-        let text = err.root_cause().to_string();
-        (error_signature(&text) == initial_sig).then_some(text)
-    };
+    let mut cache: HashMap<(usize, usize, u8, bool), Option<String>> = HashMap::new();
+    cache.insert(
+        (
+            initial_payments,
+            initial_phases,
+            fault_policy_tag(initial_policy),
+            initial_lsp,
+        ),
+        Some(initial_err.clone()),
+    );
+
+    let mut eval_matching =
+        |payments: usize, phases: usize, policy: RandomFaultPolicy, lsp: bool| -> Option<String> {
+            let key = (payments, phases, fault_policy_tag(policy), lsp);
+            if let Some(cached) = cache.get(&key) {
+                return cached.clone();
+            }
+            attempts += 1;
+            let matched = match predicate(payments, phases, policy, lsp) {
+                Err(err) => {
+                    let text = err.root_cause().to_string();
+                    (error_signature(&text) == initial_sig).then_some(text)
+                }
+                Ok(()) => None,
+            };
+            cache.insert(key, matched.clone());
+            matched
+        };
 
     let mut best_payments = initial_payments;
     let mut best_phases = initial_phases;
@@ -115,12 +148,9 @@ where
 
     // 1. Try disabling LSP if currently enabled.
     if best_lsp {
-        attempts += 1;
-        if let Err(err) = predicate(best_payments, best_phases, best_policy, false) {
-            if let Some(text) = matches_initial(&err) {
-                best_lsp = false;
-                best_err = text;
-            }
+        if let Some(text) = eval_matching(best_payments, best_phases, best_policy, false) {
+            best_lsp = false;
+            best_err = text;
         }
     }
 
@@ -131,49 +161,68 @@ where
         RandomFaultPolicy::Windows => &[],
     };
     for &candidate_policy in simpler_policies {
-        attempts += 1;
-        if let Err(err) = predicate(best_payments, best_phases, candidate_policy, best_lsp) {
-            if let Some(text) = matches_initial(&err) {
-                best_policy = candidate_policy;
-                best_err = text;
-                break;
-            }
+        if let Some(text) = eval_matching(best_payments, best_phases, candidate_policy, best_lsp) {
+            best_policy = candidate_policy;
+            best_err = text;
+            break;
         }
     }
 
-    // 3. Binary-search minimum `payments` in `[1, best_payments]`.
-    let mut lo = 1usize;
-    let mut hi = best_payments;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let cand_phases = best_phases.min(mid);
-        attempts += 1;
-        match predicate(mid, cand_phases, best_policy, best_lsp) {
-            Err(err) if matches_initial(&err).is_some() => {
+    // 3. Galloping (exponential) + binary search for minimum `payments` in `[1, best_payments]`.
+    //    Probing `1, 2, 4, ... < best_payments` first avoids expensive large-parameter runs
+    //    when the failure reproduces at small payment counts.
+    if best_payments > 1 {
+        let mut lo = 1usize;
+        let mut hi = best_payments;
+        let mut probe = 1usize;
+        while probe < hi {
+            let cand_phases = best_phases.min(probe);
+            if let Some(text) = eval_matching(probe, cand_phases, best_policy, best_lsp) {
+                best_payments = probe;
+                best_phases = cand_phases;
+                best_err = text;
+                hi = probe;
+                break;
+            }
+            lo = probe + 1;
+            probe = probe.saturating_mul(2);
+        }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let cand_phases = best_phases.min(mid);
+            if let Some(text) = eval_matching(mid, cand_phases, best_policy, best_lsp) {
                 best_payments = mid;
                 best_phases = cand_phases;
-                best_err = err.root_cause().to_string();
+                best_err = text;
                 hi = mid;
-            }
-            _ => {
+            } else {
                 lo = mid + 1;
             }
         }
     }
 
-    // 4. Binary-search minimum `phases` in `[1, best_phases]`.
-    let mut p_lo = 1usize;
-    let mut p_hi = best_phases;
-    while p_lo < p_hi {
-        let mid = p_lo + (p_hi - p_lo) / 2;
-        attempts += 1;
-        match predicate(best_payments, mid, best_policy, best_lsp) {
-            Err(err) if matches_initial(&err).is_some() => {
-                best_phases = mid;
-                best_err = err.root_cause().to_string();
-                p_hi = mid;
+    // 4. Galloping + binary search for minimum `phases` in `[1, best_phases]`.
+    if best_phases > 1 {
+        let mut p_lo = 1usize;
+        let mut p_hi = best_phases;
+        let mut probe = 1usize;
+        while probe < p_hi {
+            if let Some(text) = eval_matching(best_payments, probe, best_policy, best_lsp) {
+                best_phases = probe;
+                best_err = text;
+                p_hi = probe;
+                break;
             }
-            _ => {
+            p_lo = probe + 1;
+            probe = probe.saturating_mul(2);
+        }
+        while p_lo < p_hi {
+            let mid = p_lo + (p_hi - p_lo) / 2;
+            if let Some(text) = eval_matching(best_payments, mid, best_policy, best_lsp) {
+                best_phases = mid;
+                best_err = text;
+                p_hi = mid;
+            } else {
                 p_lo = mid + 1;
             }
         }
@@ -217,17 +266,19 @@ where
     let initial_sig = error_signature(&initial_err);
     let mut current: Vec<usize> = (0..items.len()).collect();
     let mut best_err = initial_err;
-    let mut tested: std::collections::BTreeSet<Vec<usize>> = std::collections::BTreeSet::new();
+    let mut tested: HashSet<Vec<usize>> = HashSet::new();
     tested.insert(current.clone());
     let mut n = 2usize;
+    let mut complement_offset = 0usize;
 
     let mut try_candidate = |candidate: &[usize],
                              attempts: &mut usize,
-                             tested: &mut std::collections::BTreeSet<Vec<usize>>|
+                             tested: &mut HashSet<Vec<usize>>|
      -> Option<String> {
-        if !tested.insert(candidate.to_vec()) {
+        if tested.contains(candidate) {
             return None;
         }
+        tested.insert(candidate.to_vec());
         *attempts += 1;
         let materialized: Vec<T> = candidate.iter().map(|&i| items[i].clone()).collect();
         match predicate(&materialized) {
@@ -241,17 +292,19 @@ where
 
     while current.len() >= 2 {
         let len = current.len();
+        let parts = n.min(len);
+        let base_chunk = len / parts;
+        let remainder = len % parts;
+        let chunk_bounds = |idx: usize| -> (usize, usize) {
+            let start = idx * base_chunk + idx.min(remainder);
+            let size = base_chunk + usize::from(idx < remainder);
+            (start, start + size)
+        };
         let mut reduced = false;
-        let chunk_size = len.div_ceil(n);
 
         // 1. Try each individual chunk (reduce to subset).
-        let parts = n;
         for idx in 0..parts {
-            let start = idx * chunk_size;
-            if start >= len {
-                break;
-            }
-            let end = (start + chunk_size).min(len);
+            let (start, end) = chunk_bounds(idx);
             let candidate = &current[start..end];
             if candidate.len() == len {
                 continue;
@@ -260,6 +313,7 @@ where
                 current = candidate.to_vec();
                 best_err = text;
                 n = 2;
+                complement_offset = 0;
                 reduced = true;
                 break;
             }
@@ -268,15 +322,13 @@ where
             continue;
         }
 
-        // 2. Try each complement (remove one chunk at a time). Skip when `n == 2` since
+        // 2. Try each complement (remove one chunk at a time). Skip when `parts == 2` since
         //    the two complements are identical to the two chunks tested above.
         if parts > 2 {
-            for idx in 0..parts {
-                let start = idx * chunk_size;
-                if start >= len {
-                    break;
-                }
-                let end = (start + chunk_size).min(len);
+            let start_offset = complement_offset % parts;
+            for step in 0..parts {
+                let idx = (start_offset + step) % parts;
+                let (start, end) = chunk_bounds(idx);
                 if start == 0 && end == len {
                     continue;
                 }
@@ -287,16 +339,18 @@ where
                     current = complement;
                     best_err = text;
                     n = (parts - 1).max(2);
+                    complement_offset = idx;
                     reduced = true;
                     break;
                 }
             }
         }
         if !reduced {
-            if n >= len {
+            if parts >= len {
                 break;
             }
-            n = (n * 2).min(len);
+            n = (parts * 2).min(len);
+            complement_offset = 0;
         }
     }
 
@@ -335,6 +389,9 @@ pub fn shrink_random_seed(
         seed,
     );
     let shrink_coverage_only = matches!(&initial, Ok(out) if out.report.assert_coverage().is_err());
+    // Reuse the initial full-size run inside `shrink_with_predicate` instead of executing the
+    // most expensive simulation twice.
+    let mut cached_initial = Some(initial);
     shrink_with_predicate(
         seed,
         payments,
@@ -342,15 +399,31 @@ pub fn shrink_random_seed(
         fault_policy,
         lsp,
         |p, ph, pol, has_lsp| {
-            let out = run_with_report(
-                Scenario::Random {
-                    payments: p,
-                    phases: ph,
-                    fault_policy: pol,
-                    lsp: has_lsp,
-                },
-                seed,
-            )?;
+            let out = if (p, ph, pol, has_lsp) == (payments, phases, fault_policy, lsp) {
+                if let Some(res) = cached_initial.take() {
+                    res?
+                } else {
+                    run_with_report(
+                        Scenario::Random {
+                            payments: p,
+                            phases: ph,
+                            fault_policy: pol,
+                            lsp: has_lsp,
+                        },
+                        seed,
+                    )?
+                }
+            } else {
+                run_with_report(
+                    Scenario::Random {
+                        payments: p,
+                        phases: ph,
+                        fault_policy: pol,
+                        lsp: has_lsp,
+                    },
+                    seed,
+                )?
+            };
             if shrink_coverage_only {
                 out.report.assert_coverage()
             } else {
@@ -755,5 +828,30 @@ mod tests {
         assert!(entries.len() >= 10, "expected >= 10 regression corpus rows");
         assert!(entries.iter().any(|e| e.is_fixture));
         assert!(entries.iter().any(|e| !e.is_fixture));
+    }
+
+    #[test]
+    fn shrink_galloping_search_avoids_large_probes_for_small_minimal_reproducer() {
+        let mut simulated_payments = Vec::new();
+        let shrunk = shrink_with_predicate(
+            7,
+            128,
+            8,
+            RandomFaultPolicy::Windows,
+            false,
+            |payments, _phases, _policy, _lsp| {
+                simulated_payments.push(payments);
+                if payments >= 1 {
+                    bail!("bug triggers on first payment");
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(shrunk.payments, 1);
+        assert_eq!(shrunk.phases, 1);
+        // Only the initial 128-payment run plus the single 1-payment probe (no 64/32/16/8/4/2).
+        assert_eq!(simulated_payments, vec![128, 1]);
+        assert_eq!(shrunk.attempts, 2);
     }
 }

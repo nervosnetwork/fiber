@@ -1291,6 +1291,36 @@ impl LivenessOracle {
             }
         }
         OnChainConservationOracle::audit(harness)?;
+        AnnouncementReplayOracle::audit(harness)?;
+        Ok(())
+    }
+}
+
+/// Universal oracle enforcing the `bug-270c850d` (#1795) / `bug-7a61b748` (#1797) invariant:
+/// once a peer has completed opening (`ChannelReady` or beyond) and received the initial
+/// `AnnouncementSignatures`, subsequent disconnects/restarts MUST NOT replay
+/// `AnnouncementSignatures` to that peer. Legitimate opening-phase replays while the peer is
+/// still in `AwaitingChannelReady` are permitted.
+pub(crate) struct AnnouncementReplayOracle;
+
+impl AnnouncementReplayOracle {
+    pub(crate) fn audit(harness: &Harness) -> Result<()> {
+        let nodes = harness.nodes.borrow();
+        for (sender, slot) in nodes.iter().enumerate().take(harness.peers.len()) {
+            for ev in &slot.sent_announcement_signatures {
+                if ev.peer_already_ready && ev.peer_had_received_announcement {
+                    bail!(
+                        "AnnouncementReplayOracle: node {} replayed AnnouncementSignatures (#{}) to already-ready peer {} for channel {} at +{}ms (peer_had_received_announcement={})",
+                        NAMES[sender],
+                        ev.send_count_for_channel,
+                        NAMES[ev.peer],
+                        ev.channel_id,
+                        ev.elapsed_ms,
+                        ev.peer_had_received_announcement,
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -2557,7 +2587,7 @@ impl HoldDeadlinePreservationOracle {
     }
 }
 
-fn check_sqlite_integrity(db_path: &std::path::Path, label: &str) -> Result<()> {
+fn check_sqlite_integrity(db_path: &std::path::Path, label: &str, full_check: bool) -> Result<()> {
     if !db_path.exists() {
         return Ok(());
     }
@@ -2570,12 +2600,17 @@ fn check_sqlite_integrity(db_path: &std::path::Path, label: &str) -> Result<()> 
                     db_path.display()
                 )
             })?;
+    let pragma = if full_check {
+        "PRAGMA integrity_check"
+    } else {
+        "PRAGMA quick_check"
+    };
     let integrity: String = conn
-        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-        .with_context(|| format!("StorageIntegrityOracle: PRAGMA integrity_check on {label}"))?;
+        .query_row(pragma, [], |row| row.get(0))
+        .with_context(|| format!("StorageIntegrityOracle: {pragma} on {label}"))?;
     ensure!(
         integrity == "ok",
-        "StorageIntegrityOracle: PRAGMA integrity_check failed on {label}: {integrity}"
+        "StorageIntegrityOracle: {pragma} failed on {label}: {integrity}"
     );
     let mut fk_stmt = conn
         .prepare("PRAGMA foreign_key_check")
@@ -2589,9 +2624,10 @@ fn check_sqlite_integrity(db_path: &std::path::Path, label: &str) -> Result<()> 
 }
 
 /// Universal storage-integrity oracle executed at the end of every DST run:
-/// checks SQLite `PRAGMA quick_check` / `foreign_key_check` on every node and external watchtower
-/// database, audits cache-vs-disk & secondary index parity across public/tenant/LSP namespaces,
-/// and verifies failed-payment preimage hygiene.
+/// runs full SQLite `PRAGMA integrity_check` on any DB whose `SimulatedDisk` experienced a disk
+/// fault, and `PRAGMA quick_check` + `PRAGMA foreign_key_check` on fault-free DBs, audits
+/// cache-vs-disk & secondary index parity across public/tenant/LSP namespaces, and verifies
+/// failed-payment preimage hygiene.
 pub(crate) struct StorageIntegrityOracle;
 
 impl StorageIntegrityOracle {
@@ -2600,16 +2636,31 @@ impl StorageIntegrityOracle {
 
         for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
             let db_path = harness.storage_root.join(name).join("data.sqlite");
-            check_sqlite_integrity(&db_path, &format!("node {name}"))?;
+            let full_check = harness
+                .disks
+                .get(node)
+                .is_some_and(|disk| disk.total_fault_hits() > 0);
+            check_sqlite_integrity(&db_path, &format!("node {name}"), full_check)?;
             if harness.node_available(node) {
                 let store = harness.store(node)?;
                 audit_store_scope(&store, &format!("node {name}"))?;
             }
         }
         if let Some(towers) = &harness.watchtowers {
-            for tower in towers.iter().take(harness.peers.len()) {
+            for (idx, tower) in towers.iter().enumerate().take(harness.peers.len()) {
                 let db_path = harness.storage_root.join(tower.name()).join("data.sqlite");
-                check_sqlite_integrity(&db_path, &format!("watchtower {}", tower.name()))?;
+                let full_check = harness
+                    .watchtower_disks
+                    .get(idx)
+                    .or_else(|| {
+                        (harness.watchtower_disks.len() == 1).then(|| &harness.watchtower_disks[0])
+                    })
+                    .is_some_and(|disk| disk.total_fault_hits() > 0);
+                check_sqlite_integrity(
+                    &db_path,
+                    &format!("watchtower {}", tower.name()),
+                    full_check,
+                )?;
             }
         }
         if let Some(lsp_node) = harness.lsp_node {

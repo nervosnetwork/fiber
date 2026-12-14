@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -60,9 +60,53 @@ pub(crate) struct Harness {
     pub(crate) wallet_dirs: Vec<PathBuf>,
     pub(crate) secrets: Vec<(String, String)>,
     pub(crate) step_count: u64,
-    gossip_history: Vec<BroadcastMessageWithTimestamp>,
+    gossip_history: Vec<(usize, BroadcastMessageWithTimestamp)>,
+    gossip_cursors: Vec<GossipDeliveryCursor>,
+    gossip_in_flight: Vec<Vec<usize>>,
+    partitioned_links: BTreeSet<(usize, usize)>,
+    gossip_catchup_pending: bool,
     // A fixture can take ownership of peer advertisement delivery.
     pub(crate) captured_gossip: Option<Vec<(usize, BroadcastMessageWithTimestamp)>>,
+}
+
+#[derive(Default)]
+struct GossipDeliveryCursor {
+    /// All `gossip_history` indices in `0..prefix` have been delivered to this node.
+    prefix: usize,
+    /// Indices `>= prefix` already delivered while earlier broadcasts from partitioned
+    /// peers were still unseen.
+    ahead: BTreeSet<usize>,
+}
+
+impl GossipDeliveryCursor {
+    fn contains(&self, idx: usize) -> bool {
+        idx < self.prefix || self.ahead.contains(&idx)
+    }
+
+    fn mark_delivered(&mut self, idx: usize) {
+        if idx < self.prefix {
+            return;
+        }
+        if idx == self.prefix {
+            self.prefix += 1;
+            while self.ahead.remove(&self.prefix) {
+                self.prefix += 1;
+            }
+        } else {
+            self.ahead.insert(idx);
+        }
+    }
+
+    fn unmark_delivered(&mut self, idx: usize) {
+        if idx < self.prefix {
+            for keep in (idx + 1)..self.prefix {
+                self.ahead.insert(keep);
+            }
+            self.prefix = idx;
+        } else {
+            self.ahead.remove(&idx);
+        }
+    }
 }
 
 struct ChannelSnapshot {
@@ -318,6 +362,12 @@ impl Harness {
             secrets,
             step_count: 0,
             gossip_history: Vec::new(),
+            gossip_cursors: (0..count)
+                .map(|_| GossipDeliveryCursor::default())
+                .collect(),
+            gossip_in_flight: vec![Vec::new(); count],
+            partitioned_links: BTreeSet::new(),
+            gossip_catchup_pending: false,
             captured_gossip: None,
         })
     }
@@ -360,56 +410,168 @@ impl Harness {
                 }
             }
         }
-        // Deliver real signed advertisements as a stable batch to each graph.
-        let mut nodes = self.nodes.borrow_mut();
-        if let Some(captured) = &mut self.captured_gossip {
-            captured.extend(nodes.iter_mut().enumerate().flat_map(|(node, slot)| {
-                std::mem::take(&mut slot.broadcasts)
-                    .into_iter()
-                    .map(move |message| (node, message))
-            }));
+        // Deliver real signed advertisements as a stable batch to reachable online graphs.
+        let new_start = self.gossip_history.len();
+        {
+            let mut nodes = self.nodes.borrow_mut();
+            for (idx, slot) in nodes.iter().enumerate() {
+                if slot.node.is_some() && !slot.storage_failed {
+                    self.gossip_in_flight[idx].clear();
+                }
+            }
+            if let Some(captured) = &mut self.captured_gossip {
+                captured.extend(nodes.iter_mut().enumerate().flat_map(|(node, slot)| {
+                    std::mem::take(&mut slot.broadcasts)
+                        .into_iter()
+                        .map(move |message| (node, message))
+                }));
+                return Ok(());
+            }
+            for (src, slot) in nodes.iter_mut().enumerate() {
+                for message in std::mem::take(&mut slot.broadcasts) {
+                    self.gossip_history.push((src, message));
+                }
+            }
+        }
+        if self.gossip_catchup_pending {
+            self.gossip_catchup_pending = false;
+            self.deliver_gossip_deltas(0)?;
+        } else if self.gossip_history.len() > new_start {
+            self.deliver_gossip_deltas(new_start)?;
+        }
+        Ok(())
+    }
+
+    fn reachable_online_mask(&self, nodes: &[Slot], origin: usize) -> u64 {
+        let count = nodes.len();
+        debug_assert!(count <= 64);
+        if origin >= count || nodes[origin].node.is_none() || nodes[origin].storage_failed {
+            return 0;
+        }
+        let mut visited = 1u64 << origin;
+        let mut queue = VecDeque::with_capacity(count);
+        queue.push_back(origin);
+        while let Some(u) = queue.pop_front() {
+            for (&(from, to), _) in self.links.range((u, 0)..(u + 1, 0)) {
+                debug_assert_eq!(from, u);
+                if to < count
+                    && (visited & (1u64 << to)) == 0
+                    && !self.partitioned_links.contains(&(from, to))
+                    && nodes[to].node.is_some()
+                    && !nodes[to].storage_failed
+                {
+                    visited |= 1u64 << to;
+                    queue.push_back(to);
+                }
+            }
+        }
+        visited
+    }
+
+    /// Deliver unseen `gossip_history` deltas starting at `min_index` to each online node
+    /// that is currently reachable in the unpartitioned peer graph from either the broadcast's
+    /// origin or another online node that already holds that broadcast.
+    fn deliver_gossip_deltas(&mut self, min_index: usize) -> Result<()> {
+        let history_len = self.gossip_history.len();
+        if history_len <= min_index {
             return Ok(());
         }
-        let broadcasts: Vec<_> = nodes
-            .iter_mut()
-            .flat_map(|slot| std::mem::take(&mut slot.broadcasts))
+        let nodes_rc = self.nodes.clone();
+        let nodes = nodes_rc.borrow();
+        let count = nodes.len();
+        let any_behind = (0..count).any(|dst| {
+            nodes[dst].node.is_some()
+                && !nodes[dst].storage_failed
+                && self.gossip_cursors[dst].prefix < history_len
+        });
+        if !any_behind {
+            return Ok(());
+        }
+
+        let reachable: Vec<u64> = (0..count)
+            .map(|src| self.reachable_online_mask(&nodes, src))
             .collect();
-        if !broadcasts.is_empty() {
-            self.gossip_history.extend(broadcasts.iter().cloned());
-            for slot in nodes.iter().filter(|slot| !slot.storage_failed) {
-                if let Some(node) = &slot.node {
-                    send(
-                        &node.actor,
-                        NetworkActorMessage::new_event(PublicNetworkEvent::GossipMessageUpdates(
-                            GossipMessageUpdates::new(broadcasts.clone()),
-                        )),
-                    )?;
+        let mut can_reach_dst = vec![0u64; count];
+        for (src, &mask) in reachable.iter().enumerate() {
+            let mut m = mask;
+            while m != 0 {
+                let dst = m.trailing_zeros() as usize;
+                can_reach_dst[dst] |= 1u64 << src;
+                m &= m - 1;
+            }
+        }
+
+        let mut newly_delivered: Vec<(usize, Vec<usize>)> = Vec::new();
+        for dst in 0..count {
+            let slot = &nodes[dst];
+            if slot.storage_failed {
+                continue;
+            }
+            let Some(node) = &slot.node else {
+                continue;
+            };
+            let start = self.gossip_cursors[dst].prefix.max(min_index);
+            if start >= history_len {
+                continue;
+            }
+            let sources_mask = can_reach_dst[dst];
+            let mut delta = Vec::new();
+            let mut indices = Vec::new();
+            for idx in start..history_len {
+                if self.gossip_cursors[dst].contains(idx) {
+                    continue;
                 }
+                let (origin, ref message) = self.gossip_history[idx];
+                let origin_reaches = (sources_mask & (1u64 << origin)) != 0;
+                let holder_reaches = if origin_reaches {
+                    true
+                } else {
+                    let mut m = sources_mask;
+                    let mut found = false;
+                    while m != 0 {
+                        let holder = m.trailing_zeros() as usize;
+                        if self.gossip_cursors[holder].contains(idx) {
+                            found = true;
+                            break;
+                        }
+                        m &= m - 1;
+                    }
+                    found
+                };
+                if holder_reaches {
+                    delta.push(message.clone());
+                    indices.push(idx);
+                }
+            }
+            if !delta.is_empty() {
+                send(
+                    &node.actor,
+                    NetworkActorMessage::new_event(PublicNetworkEvent::GossipMessageUpdates(
+                        GossipMessageUpdates::new(delta),
+                    )),
+                )?;
+                newly_delivered.push((dst, indices));
+            }
+        }
+
+        for (dst, indices) in newly_delivered {
+            for idx in indices {
+                self.gossip_cursors[dst].mark_delivered(idx);
+                self.gossip_in_flight[dst].push(idx);
             }
         }
         Ok(())
     }
 
-    /// Replay recorded signed gossip announcements to all online nodes so nodes that were
-    /// crashed during channel funding catch up before healthy recovery probes (matching
-    /// production `GossipActor` active sync on reconnect).
+    /// Replay unseen recorded signed gossip announcements to reachable online nodes so nodes
+    /// that were crashed or partitioned during channel funding catch up before healthy recovery
+    /// probes (matching production `GossipActor` active sync on reconnect).
     pub(crate) fn sync_gossip(&mut self) -> Result<()> {
         if self.gossip_history.is_empty() {
             return Ok(());
         }
-        {
-            let nodes = self.nodes.borrow();
-            for slot in nodes.iter().filter(|slot| !slot.storage_failed) {
-                if let Some(node) = &slot.node {
-                    send(
-                        &node.actor,
-                        NetworkActorMessage::new_event(PublicNetworkEvent::GossipMessageUpdates(
-                            GossipMessageUpdates::new(self.gossip_history.clone()),
-                        )),
-                    )?;
-                }
-            }
-        }
+        self.gossip_catchup_pending = false;
+        self.deliver_gossip_deltas(0)?;
         self.step()?;
         Ok(())
     }
@@ -627,6 +789,9 @@ impl Harness {
         self.snapshots
             .get_mut()
             .retain(|(owner, _), _| *owner != node);
+        for idx in self.gossip_in_flight[node].drain(..) {
+            self.gossip_cursors[node].unmark_delivered(idx);
+        }
         let connected = {
             let mut nodes = self.nodes.borrow_mut();
             let slot = &mut nodes[node];
@@ -720,18 +885,25 @@ impl Harness {
     }
 
     pub(crate) fn partition(&mut self, from: usize, to: usize, one_way: bool) {
+        self.partitioned_links.insert((from, to));
         if one_way {
             self.world.partition_oneway(NAMES[from], NAMES[to]);
         } else {
+            self.partitioned_links.insert((to, from));
             self.world.partition(NAMES[from], NAMES[to]);
         }
     }
 
     pub(crate) fn repair(&mut self, from: usize, to: usize, one_way: bool) {
+        let mut repaired = self.partitioned_links.remove(&(from, to));
         if one_way {
             self.world.repair_oneway(NAMES[from], NAMES[to]);
         } else {
+            repaired |= self.partitioned_links.remove(&(to, from));
             self.world.repair(NAMES[from], NAMES[to]);
+        }
+        if repaired {
+            self.gossip_catchup_pending = true;
         }
     }
 
@@ -1024,6 +1196,154 @@ mod tests {
                     }
                 }
                 assert!(harness.link(0, 1));
+            },
+        );
+    }
+
+    #[test]
+    fn gossip_respects_turmoil_partitions_and_syncs_unseen_deltas_after_heal() {
+        use fnn::fiber::gossip::GossipMessageStore;
+        use fnn::fiber::network::get_chain_hash;
+        use fnn::fiber::types::BroadcastMessageWithTimestamp;
+        use fnn::fiber::Privkey;
+        use fnn::fiber_types::{AnnouncedNodeName, FeatureVector, NodeAnnouncement, UdtCfgInfos};
+
+        simulation::run(
+            42,
+            || turmoil::since_epoch().map(|time| time.as_millis() as u64),
+            || {
+                let directory = tempfile::tempdir().unwrap();
+                let mut harness = Harness::new(
+                    42,
+                    directory.path(),
+                    Trace::default(),
+                    &[(0, 1)],
+                    HarnessOptions {
+                        duration: Duration::from_secs(10),
+                        tcp_capacity: None,
+                        tower_mode: None,
+                        funding_timeout_seconds: None,
+                        lsp: None,
+                        store_channel_cache_capacity: None,
+                    },
+                )
+                .unwrap();
+                for _ in 0..40 {
+                    harness.step().unwrap();
+                    if harness.link(0, 1) {
+                        break;
+                    }
+                }
+                assert!(harness.link(0, 1));
+
+                let baseline_len = harness.gossip_history.len();
+                let chain_hash = get_chain_hash();
+                let now_ms = super::EPOCH.as_millis() as u64 + 10_000;
+                let key_a = Privkey::from([0xA1; 32]);
+                let key_b = Privkey::from([0xB2; 32]);
+                let ann_a = NodeAnnouncement::new_signed(
+                    AnnouncedNodeName([b'A'; 32]),
+                    FeatureVector::default(),
+                    Vec::new(),
+                    &key_a,
+                    chain_hash,
+                    now_ms + 1,
+                    0,
+                    UdtCfgInfos(Vec::new()),
+                    "0.0.0-test".to_owned(),
+                );
+                let ann_b = NodeAnnouncement::new_signed(
+                    AnnouncedNodeName([b'B'; 32]),
+                    FeatureVector::default(),
+                    Vec::new(),
+                    &key_b,
+                    chain_hash,
+                    now_ms + 2,
+                    0,
+                    UdtCfgInfos(Vec::new()),
+                    "0.0.0-test".to_owned(),
+                );
+
+                // Partition A <-> B before A broadcasts `ann_a`.
+                harness.partition(0, 1, false);
+                harness.nodes.borrow_mut()[0].broadcasts.push(
+                    BroadcastMessageWithTimestamp::NodeAnnouncement(ann_a.clone()),
+                );
+                harness.step().unwrap();
+                harness.step().unwrap();
+
+                let idx_a = baseline_len;
+                assert!(harness.gossip_cursors[0].contains(idx_a));
+                assert!(
+                    !harness.gossip_cursors[1].contains(idx_a),
+                    "partitioned node B must not receive A's broadcast"
+                );
+                assert!(harness
+                    .store(0)
+                    .unwrap()
+                    .get_latest_node_announcement(&key_a.pubkey())
+                    .is_some());
+                assert!(
+                    harness
+                        .store(1)
+                        .unwrap()
+                        .get_latest_node_announcement(&key_a.pubkey())
+                        .is_none(),
+                    "partitioned node B's store must not contain A's announcement"
+                );
+
+                // Calling `sync_gossip()` while still partitioned must not cross the partition.
+                harness.sync_gossip().unwrap();
+                assert!(!harness.gossip_cursors[1].contains(idx_a));
+                assert!(harness
+                    .store(1)
+                    .unwrap()
+                    .get_latest_node_announcement(&key_a.pubkey())
+                    .is_none());
+
+                // B broadcasts `ann_b` while still partitioned from A.
+                harness.nodes.borrow_mut()[1].broadcasts.push(
+                    BroadcastMessageWithTimestamp::NodeAnnouncement(ann_b.clone()),
+                );
+                harness.step().unwrap();
+                harness.step().unwrap();
+
+                let idx_b = baseline_len + 1;
+                assert!(harness.gossip_cursors[1].contains(idx_b));
+                assert!(!harness.gossip_cursors[0].contains(idx_b));
+                assert!(harness
+                    .store(0)
+                    .unwrap()
+                    .get_latest_node_announcement(&key_b.pubkey())
+                    .is_none());
+
+                // Heal partition: each node must receive ONLY its unseen delta.
+                harness.repair(0, 1, false);
+                harness.step().unwrap();
+                assert_eq!(harness.gossip_in_flight[0], vec![idx_b]);
+                assert_eq!(harness.gossip_in_flight[1], vec![idx_a]);
+                assert_eq!(harness.gossip_cursors[0].prefix, baseline_len + 2);
+                assert!(harness.gossip_cursors[0].ahead.is_empty());
+                assert_eq!(harness.gossip_cursors[1].prefix, baseline_len + 2);
+                assert!(harness.gossip_cursors[1].ahead.is_empty());
+
+                // Step once more so actors apply the delivered delta into their stores.
+                harness.step().unwrap();
+                assert!(harness
+                    .store(0)
+                    .unwrap()
+                    .get_latest_node_announcement(&key_b.pubkey())
+                    .is_some());
+                assert!(harness
+                    .store(1)
+                    .unwrap()
+                    .get_latest_node_announcement(&key_a.pubkey())
+                    .is_some());
+
+                // Subsequent `sync_gossip()` must deliver nothing (zero redundant replays).
+                harness.sync_gossip().unwrap();
+                assert!(harness.gossip_in_flight[0].is_empty());
+                assert!(harness.gossip_in_flight[1].is_empty());
             },
         );
     }

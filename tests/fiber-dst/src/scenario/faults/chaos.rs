@@ -147,10 +147,12 @@ pub(in crate::scenario) struct Chaos {
     relays: BTreeSet<usize>,
     launched: usize,
     funding_cuts: usize,
+    funding_abort_cuts: usize,
     gentle_funding: bool,
     payment_wave: Option<PaymentWave>,
     long_delay_rng: Option<StdRng>,
     adversarial_rng: Option<StdRng>,
+    eclipse_rng: Option<StdRng>,
     storage_chaos_rng: Option<StdRng>,
     profile: FaultProfile,
 }
@@ -170,10 +172,12 @@ impl Chaos {
             relays: BTreeSet::new(),
             launched: 0,
             funding_cuts: 0,
+            funding_abort_cuts: 0,
             gentle_funding: false,
             payment_wave: None,
             long_delay_rng: super::long_delay_rng(seed),
             adversarial_rng: None,
+            eclipse_rng: None,
             storage_chaos_rng: None,
             profile: FaultProfile::from_seed(seed),
         }
@@ -181,6 +185,7 @@ impl Chaos {
 
     pub(in crate::scenario) fn with_adversarial(mut self, seed: u64) -> Self {
         self.adversarial_rng = Some(StdRng::seed_from_u64(seed ^ 0x6164_7663_6861_6f73));
+        self.eclipse_rng = Some(domain_rng(seed, b"eclipsen"));
         self
     }
 
@@ -290,8 +295,10 @@ impl Chaos {
         b: usize,
         channel: Hash256,
     ) -> Result<()> {
+        let now = harness.elapsed();
         self.protected_open = None;
-        self.opening_deadline = Some(harness.elapsed() + Duration::from_millis(250));
+        self.opening_deadline = Some(now + Duration::from_millis(250));
+        let mut armed_abort_cut = false;
         if !self.gentle_funding
             && self.cuts.is_empty()
             && (self.funding_cuts == 0 || self.rng.random_ratio(1, 4))
@@ -302,18 +309,115 @@ impl Chaos {
             } else {
                 self.rng.random_range(0..2)
             };
-            self.arm_cut(
-                harness,
-                coverage,
-                node,
-                channel,
-                channel,
-                ProtocolPoint::FundingPersisted,
-                preceding_hits,
-                harness.elapsed() + Duration::from_secs(10),
-                false,
-            )?;
-            self.funding_cuts += 1;
+            let temp_channel = find_negotiating_temp_channel(harness, a, b, channel);
+            let can_abort_cut = self.funding_abort_cuts == 0
+                && self.funding_cuts > 0
+                && self.node_can_fault(harness, a)
+                && self.node_can_fault(harness, b)
+                && !self
+                    .active
+                    .iter()
+                    .any(|w| w.label == "opening-chain-timeout");
+            let ext_choice = (harness.lsp_node.is_some() && self.funding_cuts > 0)
+                .then(|| self.eclipse_rng.as_mut().map(|rng| rng.random_range(0..6)))
+                .flatten();
+            if ext_choice == Some(0) && can_abort_cut {
+                // Pair a short opener CKB timeout with the acceptor abort pause so
+                // `FundingAbortDeletedBeforeWatchtowerNotify` is genuinely reachable.
+                let timeout_injection = Fault::Chain {
+                    node: a,
+                    request: None,
+                    fault: ChainFault::Timeout(Duration::from_millis(20)),
+                }
+                .inject(harness)?;
+                self.active.push(Active {
+                    target: Target::Node(a),
+                    ends: now + Duration::from_millis(400),
+                    fault: timeout_injection,
+                    label: "opening-chain-timeout",
+                });
+                self.arm_cut(
+                    harness,
+                    coverage,
+                    b,
+                    channel,
+                    channel,
+                    ProtocolPoint::FundingAbortDeletedBeforeWatchtowerNotify,
+                    0,
+                    now + Duration::from_secs(10),
+                    false,
+                )?;
+                self.funding_abort_cuts += 1;
+                self.funding_cuts += 1;
+                armed_abort_cut = true;
+            } else if matches!(ext_choice, Some(1 | 2)) && temp_channel.is_some() {
+                let temp_id = temp_channel.expect("checked Some");
+                self.arm_cut(
+                    harness,
+                    coverage,
+                    a,
+                    channel,
+                    temp_id,
+                    ProtocolPoint::ChannelIdRewritten,
+                    0,
+                    now + Duration::from_secs(10),
+                    false,
+                )?;
+                self.funding_cuts += 1;
+            } else {
+                self.arm_cut(
+                    harness,
+                    coverage,
+                    node,
+                    channel,
+                    channel,
+                    ProtocolPoint::FundingPersisted,
+                    preceding_hits,
+                    now + Duration::from_secs(10),
+                    false,
+                )?;
+                self.funding_cuts += 1;
+            }
+        }
+        // Optional opening-phase `AnnouncementSignatures` drop + reconnect fault on public
+        // channels to stress one-sided opening recovery (#1797) under `AnnouncementReplayOracle`.
+        let link = (a.min(b), a.max(b));
+        if harness.lsp_node.is_some()
+            && !armed_abort_cut
+            && !self.gentle_funding
+            && channel_is_public(harness, a, b, channel)
+            && harness.link(link.0, link.1)
+            && !self
+                .active
+                .iter()
+                .any(|w| w.target == Target::Link(link.0, link.1))
+        {
+            if let Some(rng) = self.eclipse_rng.as_mut() {
+                if rng.random_ratio(1, 3) {
+                    let (from, to) = if rng.random() { (a, b) } else { (b, a) };
+                    let length = rng.random_range(140..=220);
+                    harness.note(format_args!(
+                        "chaos opening-drop-announcement {}->{} channel={channel} duration={length}ms",
+                        NAMES[from], NAMES[to]
+                    ));
+                    coverage.arm("chaos:opening-drop-announcement");
+                    let injection = Fault::BlackholePeer {
+                        from,
+                        to,
+                        matcher: FrameMatcher::channel(
+                            FrameKindFilter::AnnouncementSignatures,
+                            channel,
+                        ),
+                    }
+                    .inject(harness)?;
+                    self.active.push(Active {
+                        target: Target::Link(link.0, link.1),
+                        ends: now + Duration::from_millis(length),
+                        fault: injection,
+                        label: "opening-drop-announcement",
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -331,13 +435,18 @@ impl Chaos {
         self.opening_deadline = None;
         let mut idx = 0;
         while idx < self.cuts.len() {
-            if matches!(self.cuts[idx].point, ProtocolPoint::FundingPersisted) {
+            if matches!(
+                self.cuts[idx].point,
+                ProtocolPoint::FundingPersisted
+                    | ProtocolPoint::ChannelIdRewritten
+                    | ProtocolPoint::FundingAbortDeletedBeforeWatchtowerNotify
+            ) {
                 let cut = self.cuts.remove(idx);
-                // Note: `coverage.arm("pause:FundingPersisted")` was already recorded at arm time,
+                // Note: `coverage.arm("pause:...")` was already recorded at arm time,
                 // so a missed boundary remains visible to `--assert-coverage` rather than hidden.
                 harness.note(format_args!(
-                    "chaos missed persisted boundary node={} channel={}",
-                    NAMES[cut.node], cut.channel
+                    "chaos missed opening boundary {:?} node={} channel={}",
+                    cut.point, NAMES[cut.node], cut.channel
                 ));
             } else {
                 idx += 1;
@@ -644,11 +753,18 @@ impl Chaos {
                     if active.label.starts_with("tower-rpc-") {
                         coverage.record_fired("chaos:tower-rpc", 1);
                         coverage.hit(format!("chaos:{}", active.label));
-                    } else {
+                    } else if !matches!(
+                        active.label,
+                        "eclipse-partition-link" | "opening-chain-timeout"
+                    ) {
                         coverage.record_fired(format!("chaos:{}", active.label), 1);
                     }
                 }
-                if (active.label == "blackhole" || active.label == "adv-delay-ooo") && hit {
+                if matches!(
+                    active.label,
+                    "blackhole" | "adv-delay-ooo" | "opening-drop-announcement"
+                ) && hit
+                {
                     if let Target::Link(a, b) = active.target {
                         harness.reset_link(a, b);
                     }
@@ -868,6 +984,24 @@ impl Chaos {
                 .as_mut()
                 .is_some_and(|rng| rng.random_ratio(storage_ratio.0, storage_ratio.1))
             && self.launch_storage_fault(harness, coverage, now)?
+        {
+            self.launched += 1;
+            return Ok(());
+        }
+
+        let eclipse_ratio = if self.profile == FaultProfile::RelayCrashStorm {
+            (1, 2)
+        } else {
+            (1, 3)
+        };
+        if harness.lsp_node.is_some()
+            && self.launched >= 2
+            && self.payment_wave.is_some()
+            && self
+                .eclipse_rng
+                .as_mut()
+                .is_some_and(|rng| rng.random_ratio(eclipse_ratio.0, eclipse_ratio.1))
+            && self.launch_eclipse_partition(harness, coverage, now)?
         {
             self.launched += 1;
             return Ok(());
@@ -1341,6 +1475,89 @@ impl Chaos {
         Ok(true)
     }
 
+    fn launch_eclipse_partition(
+        &mut self,
+        harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
+        now: Duration,
+    ) -> Result<bool> {
+        if self
+            .active
+            .iter()
+            .any(|active| active.label == "eclipse-partition")
+        {
+            return Ok(false);
+        }
+        let collect_candidates = |nodes: Vec<usize>| -> Vec<(usize, Vec<(usize, usize)>)> {
+            nodes
+                .into_iter()
+                .filter_map(|hub| {
+                    if !self.node_can_fault(harness, hub) {
+                        return None;
+                    }
+                    let incident: Vec<(usize, usize)> = harness
+                        .links
+                        .keys()
+                        .copied()
+                        .filter(|&(a, b)| a < b && (a == hub || b == hub))
+                        .collect();
+                    if incident.len() < 2 {
+                        return None;
+                    }
+                    let all_eligible = incident.iter().all(|&(a, b)| {
+                        harness.link(a, b)
+                            && self.protected_open != Some((a, b))
+                            && !self
+                                .active
+                                .iter()
+                                .any(|window| window.target == Target::Link(a, b))
+                    });
+                    all_eligible.then_some((hub, incident))
+                })
+                .collect()
+        };
+        let relay_nodes: Vec<usize> = self.relays.iter().copied().collect();
+        let mut candidates = collect_candidates(relay_nodes);
+        if candidates.is_empty() {
+            candidates = collect_candidates((0..harness.peers.len()).collect());
+        }
+        let Some(rng) = self.eclipse_rng.as_mut() else {
+            return Ok(false);
+        };
+        let Some((hub, incident)) = candidates.into_iter().choose(rng) else {
+            return Ok(false);
+        };
+        let length = rng.random_range(50..=150);
+        let ends = now + Duration::from_millis(length);
+        harness.note(format_args!(
+            "chaos eclipse-partition {} links={} duration={length}ms",
+            NAMES[hub],
+            incident.len()
+        ));
+        coverage.arm("chaos:eclipse-partition");
+        for (idx, (a, b)) in incident.into_iter().enumerate() {
+            let peer = if a == hub { b } else { a };
+            let injection = Fault::Partition {
+                from: hub,
+                to: peer,
+                one_way: false,
+            }
+            .inject(harness)?;
+            let label = if idx == 0 {
+                "eclipse-partition"
+            } else {
+                "eclipse-partition-link"
+            };
+            self.active.push(Active {
+                target: Target::Link(a, b),
+                ends,
+                fault: injection,
+                label,
+            });
+        }
+        Ok(true)
+    }
+
     fn launch_adversarial(
         &mut self,
         harness: &mut Harness,
@@ -1512,6 +1729,31 @@ impl Chaos {
         });
         Ok(true)
     }
+}
+
+fn channel_is_public(harness: &Harness, a: usize, b: usize, channel: Hash256) -> bool {
+    harness
+        .channel(a, &channel)
+        .or_else(|| harness.channel(b, &channel))
+        .is_some_and(|st| st.is_public())
+}
+
+fn find_negotiating_temp_channel(
+    harness: &Harness,
+    opener: usize,
+    acceptor: usize,
+    new_channel_id: Hash256,
+) -> Option<Hash256> {
+    let store = harness.store(opener).ok()?;
+    let peer_key = harness.peers[acceptor];
+    let mut ids = store.get_channel_ids_by_pubkey(&peer_key);
+    ids.sort();
+    ids.into_iter().find(|&id| {
+        id != new_channel_id
+            && harness
+                .channel(opener, &id)
+                .is_some_and(|st| matches!(st.state, ChannelState::NegotiatingFunding(_)))
+    })
 }
 
 fn find_live_channel<T>(

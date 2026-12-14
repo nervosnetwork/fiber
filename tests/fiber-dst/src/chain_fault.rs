@@ -45,11 +45,14 @@ pub struct ChainFaultHit {
     pub fault: ChainFault,
 }
 
+type ExternalFundingInput = (ckb_types::packed::OutPoint, ckb_types::packed::CellDepVec);
+
 /// Per-node fault control for a chain shared by multiple nodes.
 #[derive(Clone, Debug)]
 pub struct SimulatedChainAccess {
     fault: watch::Sender<ChainRule>,
     hits: Arc<Mutex<Vec<ChainFaultHit>>>,
+    external_funding_input: Arc<Mutex<Option<ExternalFundingInput>>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -76,6 +79,7 @@ impl Default for SimulatedChainAccess {
         Self {
             fault: watch::Sender::new(ChainRule::default()),
             hits: Arc::default(),
+            external_funding_input: Arc::default(),
         }
     }
 }
@@ -101,6 +105,18 @@ impl SimulatedChainAccess {
     pub fn has_targeted_fault(&self, endpoint: ChainEndpoint, request: &'static str) -> bool {
         let rule = *self.fault.borrow();
         rule.fault != ChainFault::Healthy && rule.target == Some((endpoint, request))
+    }
+
+    /// Configure an optional live input and cell deps to inject into `BuildUnsignedFundingTx`
+    /// so external-funding simulations exercise real UTXO input tracking and double-spend aborts.
+    pub fn set_external_funding_input(
+        &self,
+        input: Option<(ckb_types::packed::OutPoint, ckb_types::packed::CellDepVec)>,
+    ) {
+        *self
+            .external_funding_input
+            .lock()
+            .expect("external funding input lock") = input;
     }
 
     /// Drain observed faults for the deterministic trace.
@@ -177,11 +193,44 @@ impl MockChainActorMiddleware for SimulatedChainAccess {
             _ => return Ok(Some(message)),
         };
         // A timed-out actor command drops its RPC reply port or tracing callback.
-        Ok(self
-            .before(ChainEndpoint::Actor, request)
-            .await
-            .is_ok()
-            .then_some(message))
+        if self.before(ChainEndpoint::Actor, request).await.is_err() {
+            return Ok(None);
+        }
+        let message = match message {
+            CkbChainMessage::BuildUnsignedFundingTx {
+                mut funding_tx,
+                request,
+                funding_source_lock_script,
+                funding_source_lock_script_cell_deps,
+                funding_cell_lock_script,
+                reply,
+            } => {
+                let injected = self
+                    .external_funding_input
+                    .lock()
+                    .expect("external funding input lock")
+                    .clone();
+                if let Some((outpoint, cell_deps)) = injected {
+                    let tx_builder = funding_tx
+                        .take()
+                        .map(|tx| tx.as_advanced_builder())
+                        .unwrap_or_default()
+                        .cell_deps(cell_deps)
+                        .input(ckb_types::packed::CellInput::new(outpoint, 0));
+                    funding_tx.update_for_self(tx_builder.build());
+                }
+                CkbChainMessage::BuildUnsignedFundingTx {
+                    funding_tx,
+                    request,
+                    funding_source_lock_script,
+                    funding_source_lock_script_cell_deps,
+                    funding_cell_lock_script,
+                    reply,
+                }
+            }
+            other => other,
+        };
+        Ok(Some(message))
     }
 
     fn clone_box(&self) -> Box<dyn MockChainActorMiddleware> {

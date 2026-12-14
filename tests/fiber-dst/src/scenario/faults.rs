@@ -1198,6 +1198,258 @@ impl Driver {
         Ok(())
     }
 
+    /// Seeded external-funding input double-spend probe for `random --chaos` (commit `f9cfacaf97`
+    /// #1747): opens an externally-funded channel (`OpenChannelWithExternalFunding` +
+    /// `SubmitSignedFundingTx`) consuming a live `Secp256k1Lock` UTXO, holds confirmation via
+    /// `ChainFault`, verifies `AbandonChannel` is rejected while the funding input is unspent,
+    /// spends the funding input in a conflicting transaction via
+    /// `SimulatedChain::spend_outpoint_conflict`, and asserts clean dual-endpoint teardown via
+    /// `OpeningRecordOracle`, `WatchtowerWatchSetOracle`, and `ConsistencyOracle`.
+    pub(super) fn run_seeded_external_funding_input_spent_probe(
+        &mut self,
+        seed: u64,
+    ) -> Result<()> {
+        use std::collections::BTreeSet;
+
+        use ckb_types::core::{Capacity, TransactionBuilder};
+        use ckb_types::packed::{Bytes, CellOutput, OutPoint, WitnessArgs};
+        use ckb_types::prelude::{
+            AsTransactionBuilder, Builder, Entity, IntoTransactionView, Pack,
+        };
+        use fnn::ckb::contracts::{get_cell_deps_sync, Contract};
+        use fnn::fiber::network::OpenChannelWithExternalFundingCommand;
+        use fnn::fiber::Privkey;
+        use rand::seq::IndexedRandom;
+
+        struct ExternalFundingProbeGuard {
+            a_access: crate::chain_fault::SimulatedChainAccess,
+            b_access: crate::chain_fault::SimulatedChainAccess,
+        }
+        impl Drop for ExternalFundingProbeGuard {
+            fn drop(&mut self) {
+                self.a_access.set_external_funding_input(None);
+                self.a_access
+                    .set_for(ChainEndpoint::Actor, "SendTx", ChainFault::Healthy);
+                self.b_access
+                    .set_for(ChainEndpoint::Actor, "SendTx", ChainFault::Healthy);
+            }
+        }
+
+        let mut rng = super::domain_rng(seed, b"extfndsp");
+        let n_peers = self.runtime.peers.len();
+        let mut pairs = Vec::new();
+        for u in 0..n_peers {
+            if self.runtime.lsp_node == Some(u) || !self.runtime.node_available(u) {
+                continue;
+            }
+            for v in 0..n_peers {
+                if u != v
+                    && self.runtime.lsp_node != Some(v)
+                    && self.runtime.node_available(v)
+                    && self.runtime.link(u, v)
+                {
+                    pairs.push((u, v));
+                }
+            }
+        }
+        if pairs.is_empty() {
+            for u in 0..n_peers {
+                if !self.runtime.node_available(u) {
+                    continue;
+                }
+                for v in 0..n_peers {
+                    if u != v && self.runtime.node_available(v) && self.runtime.link(u, v) {
+                        pairs.push((u, v));
+                    }
+                }
+            }
+        }
+        let &(a, b) = pairs
+            .choose(&mut rng)
+            .context("external funding input-spent probe requires a connected peer pair")?;
+
+        let mut ext_key_bytes = [0u8; 32];
+        rng.fill(&mut ext_key_bytes);
+        if ext_key_bytes.iter().all(|&byte| byte == 0) {
+            ext_key_bytes[0] = 0x42;
+        }
+        let ext_key = Privkey::from(ext_key_bytes);
+        let wallet_lock = crate::chain::SimulatedChain::wallet_lock_script(ext_key.clone());
+        let secp_deps = get_cell_deps_sync(vec![Contract::Secp256k1Lock], &None)
+            .context("external funding probe secp256k1 cell deps")?;
+
+        let funding_amount = FUNDING_AMOUNT / 10;
+        let seed_capacity =
+            u64::try_from(funding_amount * 2).context("external funding seed capacity overflow")?;
+        let seed_tx = TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(Capacity::shannons(seed_capacity).pack())
+                    .lock(wallet_lock.clone())
+                    .build(),
+            )
+            .output_data(Bytes::default())
+            .build();
+        let seed_tx_hash = self.runtime.chain.submit_raw_transaction(seed_tx)?;
+        let wallet_outpoint = OutPoint::new(seed_tx_hash.into(), 0);
+        ensure!(
+            self.runtime.chain.live_cell(&wallet_outpoint).is_some(),
+            "external funding seed cell {wallet_outpoint} must be live on chain"
+        );
+
+        let guard = ExternalFundingProbeGuard {
+            a_access: self.runtime.chain_access[a].clone(),
+            b_access: self.runtime.chain_access[b].clone(),
+        };
+        self.runtime.chain_access[a]
+            .set_external_funding_input(Some((wallet_outpoint.clone(), secp_deps.clone())));
+
+        let existing_pending: BTreeSet<Hash256> = self.runtime.nodes.borrow()[b]
+            .pending_channels
+            .iter()
+            .copied()
+            .collect();
+        let open_reply = self.runtime.request(a, |reply| {
+            FiberActorCommand::OpenChannelWithExternalFunding(
+                OpenChannelWithExternalFundingCommand {
+                    pubkey: self.runtime.peers[b],
+                    funding_amount,
+                    public: false,
+                    shutdown_script: wallet_lock.clone(),
+                    funding_lock_script: wallet_lock.clone(),
+                    funding_lock_script_cell_deps: secp_deps.into_iter().collect(),
+                    funding_udt_type_script: None,
+                    commitment_fee_rate: None,
+                    commitment_delay_epoch: None,
+                    funding_fee_rate: None,
+                    tlc_expiry_delta: None,
+                    tlc_min_value: None,
+                    tlc_fee_proportional_millionths: None,
+                    max_tlc_value_in_flight: None,
+                    max_tlc_number_in_flight: None,
+                    external_channel_signer: None,
+                },
+                reply,
+            )
+        })?;
+
+        let temp_id = self.until("external funding probe pending offer on acceptor", |s| {
+            Ok(s.runtime.nodes.borrow()[b]
+                .pending_channels
+                .iter()
+                .copied()
+                .find(|id| !existing_pending.contains(id)))
+        })?;
+        let accept_reply = self.accept_open(b, temp_id, funding_amount)?;
+        let accept_resp = self.reply("external funding probe accept channel", accept_reply)?;
+        let channel = accept_resp.new_channel_id;
+        ensure!(accept_resp.old_channel_id == temp_id && temp_id != channel);
+
+        let open_resp = self.reply("external funding probe open channel", open_reply)?;
+        let unsigned_tx = open_resp.unsigned_funding_tx;
+        ensure!(
+            unsigned_tx.clone().into_view().input_pts_iter().next()
+                == Some(wallet_outpoint.clone()),
+            "unsigned external funding tx did not consume injected input {wallet_outpoint}"
+        );
+
+        let non_placeholder_witness = WitnessArgs::new_builder()
+            .lock(Some(ckb_types::bytes::Bytes::from(vec![0x77u8; 65])).pack())
+            .build();
+        let signed_tx = unsigned_tx
+            .as_advanced_builder()
+            .set_witnesses(vec![non_placeholder_witness.as_bytes().pack()])
+            .build()
+            .data();
+
+        // Hold funding transaction broadcast offline on both endpoints so the signed external
+        // funding tx remains unconfirmed on chain.
+        self.runtime.chain_access[a].set_for(ChainEndpoint::Actor, "SendTx", ChainFault::Offline);
+        self.runtime.chain_access[b].set_for(ChainEndpoint::Actor, "SendTx", ChainFault::Offline);
+
+        let submit_reply =
+            self.runtime
+                .request(a, |reply| FiberActorCommand::SubmitSignedFundingTx {
+                    channel_id: open_resp.channel_id,
+                    signed_tx: signed_tx.clone(),
+                    reply,
+                })?;
+        let funding_tx_hash = self.reply("external funding submit signed tx", submit_reply)?;
+        ensure!(
+            self.runtime.chain.tx_status(funding_tx_hash).is_none(),
+            "external funding tx {funding_tx_hash} unexpectedly confirmed while SendTx was offline"
+        );
+        ensure!(
+            self.runtime
+                .channel(a, &channel)
+                .is_some_and(|st| st.ephemeral_config.external_funding.signed_submitted),
+            "opener channel {channel} did not persist signed_submitted=true"
+        );
+
+        // While the funding input is still live, manual AbandonChannel must be rejected.
+        let mut abandon_reply = self
+            .runtime
+            .request(a, |reply| FiberActorCommand::AbandonChannel(channel, reply))?;
+        let abandon_res = self.until(
+            "external funding abandon rejected while input unspent",
+            |_| receive(&mut abandon_reply),
+        )?;
+        ensure!(
+            abandon_res.is_err(),
+            "AbandonChannel must be rejected after submit_signed_funding_tx while funding input is unspent"
+        );
+        ensure!(
+            self.runtime.channel(a, &channel).is_some(),
+            "rejected AbandonChannel unexpectedly deleted external funding channel {channel}"
+        );
+
+        // Spend the watched funding input in a conflicting confirmed transaction.
+        let mut payout_key_bytes = [0x99u8; 32];
+        payout_key_bytes[0] = (a + 1) as u8;
+        let payout_lock =
+            crate::chain::SimulatedChain::wallet_lock_script(Privkey::from(payout_key_bytes));
+        let conflict_tx_hash = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("helper runtime for spend_outpoint_conflict")?
+            .block_on(self.runtime.chain.spend_outpoint_conflict(
+                wallet_outpoint.clone(),
+                ext_key,
+                payout_lock,
+            ))?;
+        ensure!(
+            self.runtime.chain.confirmed_spend(&wallet_outpoint) == Some(conflict_tx_hash),
+            "conflicting tx {conflict_tx_hash} did not consume watched input {wallet_outpoint}"
+        );
+
+        // Verify both endpoints automatically tear down the stuck unconfirmed channel.
+        self.until(
+            "external funding channel aborted cleanly on both endpoints after input spend",
+            |s| {
+                let aborted = s.runtime.funding_record_absent(a, temp_id)?
+                    && s.runtime.funding_record_absent(a, channel)?
+                    && s.runtime.funding_record_absent(b, channel)?;
+                Ok(aborted.then_some(()))
+            },
+        )?;
+        drop(guard);
+        ensure!(
+            self.runtime.chain.tx_status(funding_tx_hash).is_none(),
+            "aborted external funding tx {funding_tx_hash} must not be confirmed"
+        );
+
+        self.drain_external_watchtowers()?;
+        crate::oracle::OpeningRecordOracle::audit(&self.runtime)?;
+        crate::oracle::WatchtowerWatchSetOracle::audit(&self.runtime)?;
+        crate::oracle::ConsistencyOracle::audit(&self.runtime, &[], &[])?;
+        self.coverage.hit("chaos_external_funding_input_spent");
+        self.runtime.note(format_args!(
+            "external-funding-input-spent probe passed {}->{} channel={channel} funding_tx={funding_tx_hash} conflict_tx={conflict_tx_hash}",
+            NAMES[a], NAMES[b]
+        ));
+        Ok(())
+    }
+
     /// Seeded mutual concurrent cooperative shutdown race probe with an active hold TLC:
     /// runs on ~50% of seeds.
     ///

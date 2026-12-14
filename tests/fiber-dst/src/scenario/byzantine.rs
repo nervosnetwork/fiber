@@ -639,6 +639,9 @@ impl Driver {
 
         self.start_watchtowers([cheater, victim])?;
         self.drain_external_watchtowers()?;
+        let shared_tower = self.is_shared_external_watchtower();
+        let victim_tower_idx = self.tower_server_index(victim);
+        let victim_owner_id = self.tower_owner_node_id(victim);
 
         // Snapshot cheater's current signed local commitment before advancing state.
         let stale_tx = self.runtime.snapshot_commitment_tx(cheater, &ch)?;
@@ -722,12 +725,12 @@ impl Driver {
                     .watchtowers
                     .as_ref()
                     .context("watchtower controls missing")?;
-                let store = towers[victim].store.borrow();
+                let store = towers[victim_tower_idx].store.borrow();
                 let has_revocation = store.as_ref().is_some_and(|store| {
                     store
                         .get_watch_channels_with_nodes()
                         .into_iter()
-                        .find(|(owner, item)| *owner == NodeId::local() && item.channel_id == ch)
+                        .find(|(owner, item)| *owner == victim_owner_id && item.channel_id == ch)
                         .and_then(|(_, item)| item.revocation_data)
                         .is_some_and(|rev| rev.commitment_number >= stale_commit_num)
                 });
@@ -784,7 +787,11 @@ impl Driver {
         }
 
         let cheater_key = Privkey::from([(cheater + 1) as u8; 32]);
-        let victim_key = Privkey::from([(victim + 1) as u8; 32]);
+        let victim_fee_key = if shared_tower {
+            Privkey::from([0x57; 32])
+        } else {
+            Privkey::from([(victim + 1) as u8; 32])
+        };
         let cheater_shutdown_lock = self
             .runtime
             .channel(cheater, &ch)
@@ -803,11 +810,11 @@ impl Driver {
         let victim_wt_before = self
             .runtime
             .chain
-            .watchtower_wallet_capacity(victim_key.clone());
+            .watchtower_wallet_capacity(victim_fee_key.clone());
 
         let stale_hash = self.runtime.chain.submit_raw_transaction(stale_tx)?;
         self.runtime.note(format_args!(
-            "swarm revoked-commitment breach {}->{} channel={ch} num={stale_commit_num} bounced={bounced} tx={stale_hash}",
+            "swarm revoked-commitment breach {}->{} channel={ch} num={stale_commit_num} bounced={bounced} shared={shared_tower} tx={stale_hash}",
             NAMES[cheater], NAMES[victim]
         ));
 
@@ -875,7 +882,10 @@ impl Driver {
             );
         }
         let cheater_wt_after = self.runtime.chain.watchtower_wallet_capacity(cheater_key);
-        let victim_wt_after = self.runtime.chain.watchtower_wallet_capacity(victim_key);
+        let victim_wt_after = self
+            .runtime
+            .chain
+            .watchtower_wallet_capacity(victim_fee_key);
         ensure!(
             victim_wt_after < victim_wt_before,
             "honest victim watchtower did not fund the revocation tx: before={victim_wt_before} after={victim_wt_after}"

@@ -410,6 +410,56 @@ impl Driver {
                         });
                     }
                 }
+                // Guarantee every default unified continuous chaos workload schedules manual hold
+                // Settle, Cancel, and Expire across multiple `Kind::Direct` orders so random
+                // sampling and transient in-wave partitions/crashes cannot leave zero-hit probes,
+                // while preserving legacy `--no-lsp` replay seed schedules.
+                if self.lsp_node().is_ok() {
+                    let min_direct_per_action = if orders.len() >= 16 { 3 } else { 1 };
+                    for action in [HoldAction::Settle, HoldAction::Cancel, HoldAction::Expire] {
+                        let mut direct_count = orders
+                            .iter()
+                            .filter(|o| {
+                                o.kind == Kind::Direct && o.hold.is_some_and(|h| h.action == action)
+                            })
+                            .count();
+                        if direct_count >= min_direct_per_action {
+                            continue;
+                        }
+                        let mut direct_candidates: Vec<usize> = orders
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, o)| {
+                                (o.kind == Kind::Direct && o.hold.is_none()).then_some(idx)
+                            })
+                            .collect();
+                        direct_candidates.shuffle(&mut hold_rng);
+                        for idx in direct_candidates {
+                            if direct_count >= min_direct_per_action {
+                                break;
+                            }
+                            orders[idx].hold = Some(HoldPlan {
+                                action,
+                                delay_ticks: hold_rng.random_range(2..=10),
+                            });
+                            direct_count += 1;
+                        }
+                        if direct_count == 0 {
+                            let mut fallback: Vec<usize> = orders
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, o)| o.hold.is_none().then_some(idx))
+                                .collect();
+                            fallback.shuffle(&mut hold_rng);
+                            if let Some(&idx) = fallback.first() {
+                                orders[idx].hold = Some(HoldPlan {
+                                    action,
+                                    delay_ticks: hold_rng.random_range(2..=10),
+                                });
+                            }
+                        }
+                    }
+                }
             }
             let mut batch = self.prepare_payments(orders, &mut invoices, &mut ledger)?;
             let mut chaos = self.chaos.take().unwrap_or_else(|| {
@@ -658,7 +708,7 @@ impl Driver {
             self.run_seeded_cch_chaos_probe(seed)?;
             self.run_seeded_gossip_stale_spent_chaos_probe(seed)?;
             self.run_random_stale_channel_hold_recovery_probe(&edges, seed)?;
-            if !self.is_shared_external_watchtower() {
+            {
                 let breach_edge;
                 let breach_edges = if edges.iter().any(|edge| {
                     !excluded.contains(&edge.channel)
@@ -698,6 +748,7 @@ impl Driver {
             self.run_seeded_cch_force_close_reorg_probe(seed)?;
             self.run_seeded_cch_send_btc_force_close_reorg_probe(seed)?;
             self.run_seeded_funding_reorg_probe(seed)?;
+            self.run_seeded_external_funding_input_spent_probe(seed)?;
             self.run_seeded_mutual_shutdown_race_probe(seed)?;
         }
         // Pillar 4 Global Oracles: Failed-Op Atomicity + Resource & Lifecycle invariants.

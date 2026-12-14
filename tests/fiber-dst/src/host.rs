@@ -142,6 +142,16 @@ const QUEUE_FRAMES: usize = 1;
 pub(crate) type Trace = Rc<RefCell<Vec<String>>>;
 pub(crate) type Nodes = Rc<RefCell<Vec<Slot>>>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AnnouncementSignatureEvent {
+    pub peer: usize,
+    pub channel_id: Hash256,
+    pub peer_already_ready: bool,
+    pub peer_had_received_announcement: bool,
+    pub send_count_for_channel: usize,
+    pub elapsed_ms: u128,
+}
+
 #[derive(Default)]
 pub(crate) struct Slot {
     pub generation: u64,
@@ -154,6 +164,9 @@ pub(crate) struct Slot {
     pub closed_events: Vec<(Hash256, Hash256)>,
     pub storage_failed: bool,
     pub broadcasts: Vec<BroadcastMessageWithTimestamp>,
+    pub ready_channels: BTreeSet<Hash256>,
+    pub received_announcement_signatures: BTreeSet<(usize, Hash256)>,
+    pub sent_announcement_signatures: Vec<AnnouncementSignatureEvent>,
 }
 
 pub(crate) struct Node {
@@ -943,6 +956,11 @@ impl Host {
                                 format_args!("{} funding aborted {id}", NAMES[self.index]),
                             );
                         }
+                        NetworkServiceEvent::ChannelReady(_, id, _) => {
+                            self.nodes.borrow_mut()[self.index]
+                                .ready_channels
+                                .insert(id);
+                        }
                         NetworkServiceEvent::ChannelClosed(_, id, tx_hash) => {
                             let tx: Hash256 = tx_hash.into();
                             self.nodes.borrow_mut()[self.index]
@@ -1215,8 +1233,17 @@ impl Host {
                     let actor = actor.clone();
                     let peer_key = peer.key;
                     let trace = self.trace.clone();
+                    let nodes = self.nodes.clone();
+                    let local_index = self.index;
+                    let remote_index = peer.index;
                     let local_name = NAMES[self.index];
                     let remote_name = NAMES[peer.index];
+                    let received_ann_channel = match &message {
+                        FiberMessage::ChannelNormalOperation(
+                            FiberChannelMessage::AnnouncementSignatures(ann),
+                        ) => Some(ann.channel_id),
+                        _ => None,
+                    };
                     deferred.spawn_local(async move {
                         tokio::time::sleep(delay).await;
                         record(
@@ -1225,6 +1252,11 @@ impl Host {
                                 "{local_name} delivering deferred peer frame from {remote_name} {kind} {digest:016x}"
                             ),
                         );
+                        if let Some(channel_id) = received_ann_channel {
+                            nodes.borrow_mut()[local_index]
+                                .received_announcement_signatures
+                                .insert((remote_index, channel_id));
+                        }
                         send(
                             &actor,
                             NetworkActorMessage::new_event(PublicNetworkEvent::FiberMessage(
@@ -1237,6 +1269,12 @@ impl Host {
                     continue;
                 }
                 let is_init = matches!(message, FiberMessage::Init(_));
+                let received_ann_channel = match &message {
+                    FiberMessage::ChannelNormalOperation(
+                        FiberChannelMessage::AnnouncementSignatures(ann),
+                    ) => Some(ann.channel_id),
+                    _ => None,
+                };
                 record(
                     &self.trace,
                     format_args!(
@@ -1244,6 +1282,11 @@ impl Host {
                         NAMES[self.index], NAMES[peer.index]
                     ),
                 );
+                if let Some(channel_id) = received_ann_channel {
+                    self.nodes.borrow_mut()[self.index]
+                        .received_announcement_signatures
+                        .insert((peer.index, channel_id));
+                }
                 send(
                     actor,
                     NetworkActorMessage::new_event(PublicNetworkEvent::FiberMessage(
@@ -1330,15 +1373,48 @@ impl Host {
                 };
                 let control = &peer.control;
                 let frame_delay = control.next_frame_delay();
+                let decoded = FiberMessage::from_molecule_slice(&bytes)
+                    .map_err(|err| anyhow!("decode outbound FiberMessage: {err}"))?;
+                if let FiberMessage::ChannelNormalOperation(
+                    FiberChannelMessage::AnnouncementSignatures(ann),
+                ) = &decoded
+                {
+                    let channel_id = ann.channel_id;
+                    let (peer_already_ready, peer_had_received_announcement) = {
+                        let borrowed = self.nodes.borrow();
+                        let peer_slot = &borrowed[peer.index];
+                        (
+                            peer_slot.ready_channels.contains(&channel_id),
+                            peer_slot
+                                .received_announcement_signatures
+                                .contains(&(self.index, channel_id)),
+                        )
+                    };
+                    let mut nodes = self.nodes.borrow_mut();
+                    let slot = &mut nodes[self.index];
+                    let send_count_for_channel = slot
+                        .sent_announcement_signatures
+                        .iter()
+                        .filter(|ev| ev.peer == peer.index && ev.channel_id == channel_id)
+                        .count()
+                        + 1;
+                    slot.sent_announcement_signatures
+                        .push(AnnouncementSignatureEvent {
+                            peer: peer.index,
+                            channel_id,
+                            peer_already_ready,
+                            peer_had_received_announcement,
+                            send_count_for_channel,
+                            elapsed_ms: turmoil::sim_elapsed().unwrap_or_default().as_millis(),
+                        });
+                }
                 let message = (frame_delay.is_some()
                     || control
                         .adv_delay
                         .get()
                         .is_some_and(|rule| !rule.out_of_order)
                     || control.duplicate.get().is_some())
-                .then(|| FiberMessage::from_molecule_slice(&bytes))
-                .transpose()
-                .map_err(|err| anyhow!("decode outbound FiberMessage: {err}"))?;
+                .then_some(decoded);
                 if let Some((message, delay)) = message.as_ref().and_then(|message| {
                     frame_delay
                         .or_else(|| control.next_adv_delay(message, false))
