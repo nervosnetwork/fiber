@@ -88,7 +88,7 @@ impl<'de> Deserialize<'de> for GossipPolicyConfig {
         let partial = PartialGossipPolicyConfig::deserialize(deserializer)?;
         let defaults = Self::default();
 
-        Ok(Self {
+        let config = Self {
             ban: GossipBanConfig {
                 threshold: partial.ban.threshold.unwrap_or(defaults.ban.threshold),
                 duration_ms: partial.ban.duration_ms.unwrap_or(defaults.ban.duration_ms),
@@ -126,7 +126,21 @@ impl<'de> Deserialize<'de> for GossipPolicyConfig {
                     .burst
                     .unwrap_or(defaults.inbound_channel_update.burst),
             },
-        })
+        };
+        for (name, limit) in [
+            ("outbound_peer", &config.outbound_peer),
+            ("outbound_global", &config.outbound_global),
+        ] {
+            if !limit.is_disabled()
+                && limit.burst_bytes < super::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE as u64
+            {
+                return Err(serde::de::Error::custom(format!(
+                    "{name}.burst_bytes must hold one gossip frame (at least {} bytes)",
+                    super::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE
+                )));
+            }
+        }
+        Ok(config)
     }
 }
 

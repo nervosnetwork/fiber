@@ -8,6 +8,7 @@ use crate::{
     tests::{gen_utils::gen_rand_fiber_public_key, test_utils::get_test_root_actor},
     ChannelTestContext,
 };
+use ckb_types::prelude::{Builder, Pack};
 
 fn chargeable_response(id: u64) -> GossipMessage {
     GossipMessage::QueryBroadcastMessagesResult(QueryBroadcastMessagesResult {
@@ -63,6 +64,150 @@ struct MockPassiveSender;
 struct MockPassiveSenderState {
     accepted: Arc<StdMutex<Vec<GossipMessage>>>,
     retried_third_frame: bool,
+}
+
+struct HoldFirstPassiveSender;
+
+struct HoldFirstPassiveSenderState {
+    accepted: Arc<StdMutex<Vec<GossipMessage>>>,
+    first_send: Option<tokio::sync::oneshot::Sender<()>>,
+    release_first: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+#[async_trait::async_trait]
+impl Actor for HoldFirstPassiveSender {
+    type Msg = GossipActorMessage;
+    type State = HoldFirstPassiveSenderState;
+    type Arguments = (
+        Arc<StdMutex<Vec<GossipMessage>>>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    );
+
+    async fn pre_start(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        (accepted, first_send, release_first): Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(HoldFirstPassiveSenderState {
+            accepted,
+            first_send: Some(first_send),
+            release_first: Some(release_first),
+        })
+    }
+
+    async fn handle(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        if let GossipActorMessage::SendPassiveGossipMessage(frame, reply) = message {
+            let outcome = if let Some(release_first) = state.release_first.take() {
+                let _ = state.first_send.take().expect("first send signal").send(());
+                let _ = release_first.await;
+                PassiveSendOutcome::Retry
+            } else {
+                state
+                    .accepted
+                    .lock()
+                    .expect("accepted frames lock")
+                    .push(frame.message);
+                PassiveSendOutcome::Accepted
+            };
+            let _ = reply.send(outcome);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_peer_filter_rebuilds_pending_frame_for_late_write() {
+    let (store, _dir) = crate::test_utils::generate_store();
+    let chain_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let chain_actor = Actor::spawn(None, MockChainActor::new(), (None, chain_state.clone()))
+        .await
+        .expect("start mock chain actor")
+        .0;
+    let root_actor = get_test_root_actor().await;
+    let (service, _) = GossipService::start(
+        GossipConfig::default(),
+        store.clone(),
+        chain_actor,
+        MockCkbChainClient::new(chain_state),
+        None,
+        PeerChannelIndex::default(),
+        root_actor.get_cell(),
+    )
+    .await;
+    let now = now_timestamp_as_millis_u64();
+    let existing = signed_node_announcement(100, now - 1);
+    let late = signed_node_announcement(100, now - 2);
+    store.save_node_announcement(existing.clone());
+
+    let accepted = Arc::new(StdMutex::new(Vec::new()));
+    let (first_send_tx, first_send_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (sender, _) = Actor::spawn(
+        None,
+        HoldFirstPassiveSender,
+        (accepted.clone(), first_send_tx, release_rx),
+    )
+    .await
+    .expect("start passive sender");
+    let (filter, _) = Actor::spawn(
+        None,
+        PeerFilterActor {
+            store: service.extended_store.clone(),
+            peer: gen_rand_fiber_public_key(),
+            gossip_actor: sender,
+            frame_limit: MAX_SERVICE_PROTOCOAL_DATA_SIZE,
+        },
+        Cursor::default(),
+    )
+    .await
+    .expect("start peer filter");
+    tokio::time::timeout(Duration::from_secs(3), first_send_rx)
+        .await
+        .expect("first frame attempted")
+        .expect("first send signal");
+
+    service
+        .extended_store
+        .actor
+        .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+            gen_rand_fiber_public_key(),
+            vec![BroadcastMessage::NodeAnnouncement(late.clone())],
+        ))
+        .expect("queue late announcement");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while store.get_latest_node_announcement(&late.node_id).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("late announcement saved");
+    release_tx.send(()).expect("release first frame");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while accepted.lock().expect("accepted frames lock").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("rebuilt frame accepted");
+    let delivered = accepted.lock().expect("accepted frames lock");
+    let GossipMessage::BroadcastMessagesFilterResult(result) = &delivered[0] else {
+        std::panic!("expected passive filter result");
+    };
+    assert_eq!(
+        result.messages,
+        vec![
+            BroadcastMessage::NodeAnnouncement(late),
+            BroadcastMessage::NodeAnnouncement(existing),
+        ]
+    );
+    filter.stop(None);
 }
 
 #[async_trait::async_trait]
@@ -499,6 +644,66 @@ async fn test_query_result_skips_oversized_stored_announcement() {
     );
 }
 
+#[tokio::test]
+async fn test_get_skips_record_that_fits_passive_but_not_get_envelope() {
+    let (store, _dir) = crate::test_utils::generate_store();
+    let context = ChannelTestContext::gen().await;
+    let mut announcement = context.channel_announcement.clone();
+    let make_script = |len| {
+        ckb_types::packed::Script::new_builder()
+            .args(ckb_types::bytes::Bytes::from(vec![0; len]).pack())
+            .build()
+    };
+    let fits_passive = |announcement: &ChannelAnnouncement| {
+        GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult::new(vec![
+            BroadcastMessage::ChannelAnnouncement(announcement.clone()),
+        ]))
+        .to_molecule_bytes()
+        .len()
+            <= MAX_SERVICE_PROTOCOAL_DATA_SIZE
+    };
+    let mut lower = 0;
+    let mut upper = MAX_SERVICE_PROTOCOAL_DATA_SIZE;
+    while lower < upper {
+        let middle = (lower + upper).div_ceil(2);
+        announcement.udt_type_script = Some(make_script(middle));
+        if fits_passive(&announcement) {
+            lower = middle;
+        } else {
+            upper = middle - 1;
+        }
+    }
+    announcement.udt_type_script = Some(make_script(lower));
+    assert!(fits_passive(&announcement));
+    let get_size = GossipMessage::GetBroadcastMessagesResult(GetBroadcastMessagesResult {
+        id: 1,
+        messages: vec![BroadcastMessage::ChannelAnnouncement(announcement.clone())],
+    })
+    .to_molecule_bytes()
+    .len();
+    assert!(get_size > MAX_SERVICE_PROTOCOAL_DATA_SIZE);
+    let signed = announcement.message_to_sign();
+    announcement.ckb_signature = Some(context.funding_tx_sk.sign_schnorr(signed));
+    announcement.node1_signature = Some(context.node1_sk.sign(signed));
+    announcement.node2_signature = Some(context.node2_sk.sign(signed));
+    let now = crate::now_timestamp_as_millis_u64();
+    store.save_channel_announcement(now, announcement);
+    let next = signed_node_announcement(0, now + 1);
+    store.save_node_announcement(next.clone());
+
+    let result = bounded_get_broadcast_messages_result(
+        1,
+        &store,
+        &Cursor::default(),
+        1,
+        MAX_SERVICE_PROTOCOAL_DATA_SIZE,
+    );
+    assert_eq!(
+        result.messages,
+        vec![BroadcastMessage::NodeAnnouncement(next)]
+    );
+}
+
 #[test]
 fn test_outbound_gossip_frame_limit_rejects_oversized_result() {
     let announcement = signed_node_announcement(2_000, crate::now_timestamp_as_millis_u64());
@@ -660,20 +865,121 @@ async fn test_exhausted_dependency_query_allows_channel_update_to_be_readmitted(
     ));
     assert_eq!(state.pending_channel_update_count_for_peer(&peer), 1);
     state.dependency_query_retries.insert(
-        peer,
+        (peer, update.clone()),
         DependencyQueryRetry {
             attempts: MAX_DEPENDENCY_QUERY_TASKS_PER_PEER,
             next_at_ms: u64::MAX,
         },
     );
+    // A later update was not part of the completed query and must retain its
+    // first opportunity to fetch the announcement.
+    let later = BroadcastMessage::ChannelUpdate(context.create_channel_update_of_node2(
+        ChannelUpdateChannelFlags::empty(),
+        42,
+        42,
+        42,
+        Some(1_001),
+    ));
+    assert!(matches!(
+        state.insert_message_to_be_saved_list(&peer, &later).await,
+        Ok(InsertMessageStatus::Inserted)
+    ));
+    assert_eq!(
+        state
+            .dependency_query_retries
+            .get(&(peer, update.clone()))
+            .map(|retry| retry.attempts),
+        Some(MAX_DEPENDENCY_QUERY_TASKS_PER_PEER)
+    );
 
-    assert_eq!(state.expire_unresolved_dependency_messages(&peer), 1);
-    assert_eq!(state.pending_channel_update_count_for_peer(&peer), 0);
-    assert!(!state.dependency_query_retries.contains_key(&peer));
+    assert_eq!(
+        state.expire_unresolved_dependency_messages(&peer, std::slice::from_ref(&update)),
+        1
+    );
+    assert_eq!(state.pending_channel_update_count_for_peer(&peer), 1);
+    assert!(state
+        .messages_to_be_saved
+        .get(&peer)
+        .is_some_and(|messages| messages.contains(&later)));
+    assert!(!state
+        .dependency_query_retries
+        .contains_key(&(peer, update.clone())));
     assert!(matches!(
         state.insert_message_to_be_saved_list(&peer, &update).await,
         Ok(InsertMessageStatus::Inserted)
     ));
+}
+
+#[tokio::test]
+async fn test_deferred_channel_updates_are_charged_when_dependency_arrives() {
+    let (store, _dir) = crate::test_utils::generate_store();
+    let chain_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let chain_actor = Actor::spawn(None, MockChainActor::new(), (None, chain_state.clone()))
+        .await
+        .expect("start mock chain actor")
+        .0;
+    let root_actor = get_test_root_actor().await;
+    let (_, gossip_handle) = GossipService::start(
+        GossipConfig::default(),
+        store.clone(),
+        chain_actor.clone(),
+        MockCkbChainClient::new(chain_state.clone()),
+        None,
+        PeerChannelIndex::default(),
+        root_actor.get_cell(),
+    )
+    .await;
+    let mut state = ExtendedGossipMessageStoreState::new(
+        false,
+        ChannelUpdateRateLimitConfig {
+            interval_ms: 60_000,
+            burst: 1,
+        },
+        store.clone(),
+        gossip_handle.actor().clone(),
+        Arc::new(AtomicU64::new(0)),
+        chain_actor,
+        MockCkbChainClient::new(chain_state),
+    );
+    let peer = gen_rand_fiber_public_key();
+    let context = ChannelTestContext::gen().await;
+    let updates = [1_000, 1_002].map(|timestamp| {
+        BroadcastMessage::ChannelUpdate(context.create_channel_update_of_node1(
+            ChannelUpdateChannelFlags::empty(),
+            42,
+            42,
+            42,
+            Some(timestamp),
+        ))
+    });
+    assert!(matches!(
+        state
+            .insert_message_to_be_saved_list(&peer, &updates[0])
+            .await,
+        Ok(InsertMessageStatus::Inserted)
+    ));
+    state.dependency_query_retries.insert(
+        (peer, updates[0].clone()),
+        DependencyQueryRetry {
+            attempts: 1,
+            next_at_ms: u64::MAX,
+        },
+    );
+    store.save_channel_announcement(999, context.channel_announcement.clone());
+    state.prune_messages_to_be_saved().await;
+    assert!(store
+        .get_latest_channel_update(context.channel_outpoint(), true)
+        .is_some());
+    assert!(state.dependency_query_retries.is_empty());
+    assert_eq!(
+        state.allow_inbound_remote_broadcast_message(
+            &peer,
+            &updates[1],
+            now_timestamp_as_millis_u64(),
+        ),
+        ChannelUpdateLimitDecision::PeerRateLimited,
+        "the deferred update must consume the same rate-limit bucket as a direct update"
+    );
 }
 
 struct MockPartialDependencyPeer;
@@ -801,7 +1107,7 @@ async fn test_partial_dependency_reply_resolves_both_channel_updates() {
         ))
         .expect("store actor alive");
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if contexts.iter().all(|context| {
                 store

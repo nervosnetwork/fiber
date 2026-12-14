@@ -379,23 +379,24 @@ async fn test_saving_channel_update_after_saving_channel_announcement() {
 async fn test_saving_channel_update_before_saving_channel_announcement() {
     let context = GossipTestingContext::new().await;
     let channel_context = ChannelTestContext::gen().await;
-
-    for channel_update in [
+    let timestamp = crate::now_timestamp_as_millis_u64();
+    let updates = [
         channel_context.create_channel_update_of_node1(
             ChannelUpdateChannelFlags::empty(),
             42,
             42,
             42,
-            None,
+            Some(timestamp),
         ),
         channel_context.create_channel_update_of_node2(
             ChannelUpdateChannelFlags::empty(),
             42,
             42,
             42,
-            None,
+            Some(timestamp + 1),
         ),
-    ] {
+    ];
+    for channel_update in &updates {
         context.save_message(BroadcastMessage::ChannelUpdate(channel_update.clone()));
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -416,13 +417,13 @@ async fn test_saving_channel_update_before_saving_channel_announcement() {
         .get_store()
         .get_latest_channel_announcement(channel_context.channel_outpoint());
     assert_ne!(new_announcement, None);
-    for b in [true, false] {
+    for (b, expected) in [(true, &updates[0]), (false, &updates[1])] {
         let channel_update = context
             .get_store()
             .get_latest_channel_update(channel_context.channel_outpoint(), b);
         // Updates received before their announcement remain pending and become valid
         // once the announcement is verified.
-        assert!(channel_update.is_some());
+        assert_eq!(channel_update.as_ref(), Some(expected));
     }
 }
 
@@ -1058,6 +1059,21 @@ async fn test_gossip_store_updates_repeated_saving() {
     for _ in 0..10 {
         context.save_message(BroadcastMessage::NodeAnnouncement(announcement.clone()));
     }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(context
+        .get_store()
+        .get_latest_node_announcement(&announcement.node_id)
+        .is_some());
+    // Auto-announcement uses this direct path. A no-op write must not notify
+    // subscribers after the original announcement has already been stored.
+    context
+        .get_extended_actor()
+        .send_message(ExtendedGossipMessageStoreMessage::SaveAndBroadcastMessages(
+            vec![BroadcastMessageWithTimestamp::NodeAnnouncement(
+                announcement.clone(),
+            )],
+        ))
+        .expect("repeat local announcement");
     tokio::time::sleep(Duration::from_millis(200)).await;
     let messages = messages.read().await;
     assert_eq!(messages.len(), 1, "{messages:?}");

@@ -161,16 +161,18 @@ fn test_zero_values_disable_corresponding_limiters() {
 
 #[test]
 fn test_gossip_policy_config_deserializes_partial_defaults() {
-    let config: GossipPolicyConfig =
-        serde_json::from_str(r#"{"ban":{"threshold":0},"outbound_peer":{"burst_bytes":2048}}"#)
-            .expect("deserialize gossip policy config");
+    let burst = crate::fiber::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE;
+    let config: GossipPolicyConfig = serde_json::from_str(&format!(
+        r#"{{"ban":{{"threshold":0}},"outbound_peer":{{"burst_bytes":{burst}}}}}"#
+    ))
+    .expect("deserialize gossip policy config");
 
     assert_eq!(config.ban.threshold, 0);
     assert_eq!(config.ban.duration_ms, 600_000);
     assert_eq!(config.outbound_global.rate_bytes_per_sec, 1_024_000);
     assert_eq!(config.outbound_global.burst_bytes, 2_048_000);
     assert_eq!(config.outbound_peer.rate_bytes_per_sec, 51_200);
-    assert_eq!(config.outbound_peer.burst_bytes, 2_048);
+    assert_eq!(config.outbound_peer.burst_bytes, burst as u64);
     assert_eq!(config.outbound_delay_queue_capacity, 1_024);
     assert_eq!(config.inbound_channel_update.interval_ms, 60_000);
     assert_eq!(config.inbound_channel_update.burst, 10);

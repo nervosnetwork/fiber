@@ -14,6 +14,8 @@ use crate::migration::{Migration, MigrationStore};
 
 const MIGRATION_DB_VERSION: &str = "20261210000001";
 const BATCH_SIZE: usize = 256;
+// Keep the encoded BatchWrite request below an 8 KiB browser IPC buffer.
+const BATCH_KEY_BYTES: usize = 4 * 1024;
 const NODE_ANNOUNCEMENT_TAG: u8 = 2;
 const BROADCAST_KEY_SIZE: usize = 1 + fiber_types::CURSOR_SIZE;
 
@@ -33,6 +35,7 @@ impl Migration for MigrationObj {
 
     fn migrate(&self, store: &dyn MigrationStore) -> Result<(), String> {
         let mut deletes = Vec::new();
+        let mut batch_key_bytes = 0;
         let mut removed = 0;
         for (key, value) in store.iter_prefix(&[BROADCAST_MESSAGE_PREFIX]) {
             if key.len() != BROADCAST_KEY_SIZE {
@@ -66,15 +69,22 @@ impl Migration for MigrationObj {
                 &key[9..BROADCAST_KEY_SIZE],
             ]
             .concat();
-            if store.get(&index_key).as_deref() == Some(&key[1..9]) {
+            let delete_index = store.get(&index_key).as_deref() == Some(&key[1..9]);
+            let record_bytes = key.len() + if delete_index { index_key.len() } else { 0 };
+            if !deletes.is_empty()
+                && (deletes.len() + 1 + usize::from(delete_index) > BATCH_SIZE
+                    || batch_key_bytes + record_bytes > BATCH_KEY_BYTES)
+            {
+                store.write_batch(&[], &deletes);
+                deletes.clear();
+                batch_key_bytes = 0;
+            }
+            if delete_index {
                 deletes.push(index_key);
             }
             deletes.push(key);
+            batch_key_bytes += record_bytes;
             removed += 1;
-            if deletes.len() >= BATCH_SIZE {
-                store.write_batch(&[], &deletes);
-                deletes.clear();
-            }
         }
         if !deletes.is_empty() {
             store.write_batch(&[], &deletes);

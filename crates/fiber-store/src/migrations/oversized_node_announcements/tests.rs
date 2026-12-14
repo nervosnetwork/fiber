@@ -15,6 +15,37 @@ use crate::backend::StorageBackend;
 use crate::db_migrate::DbMigrate;
 use crate::migration::{Migration, MIGRATION_VERSION_KEY};
 
+struct BoundedBatchStore<'a>(&'a crate::Store);
+
+impl crate::migration::MigrationStore for BoundedBatchStore<'_> {
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        crate::migration::MigrationStore::get(self.0, key)
+    }
+
+    fn put(&self, key: &[u8], value: &[u8]) {
+        crate::migration::MigrationStore::put(self.0, key, value)
+    }
+
+    fn write_batch(&self, puts: &[(Vec<u8>, Vec<u8>)], deletes: &[Vec<u8>]) {
+        let key_bytes = puts.iter().map(|(key, _)| key.len()).sum::<usize>()
+            + deletes.iter().map(Vec::len).sum::<usize>();
+        assert!(key_bytes <= super::BATCH_KEY_BYTES);
+        crate::migration::MigrationStore::write_batch(self.0, puts, deletes)
+    }
+
+    fn collect_prefix(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        crate::migration::MigrationStore::collect_prefix(self.0, prefix)
+    }
+
+    fn sync_writes(&self) -> bool {
+        crate::migration::MigrationStore::sync_writes(self.0)
+    }
+
+    fn iter_prefix(&self, prefix: &[u8]) -> Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + '_> {
+        crate::migration::MigrationStore::iter_prefix(self.0, prefix)
+    }
+}
+
 fn database() -> (tempfile::TempDir, crate::Store) {
     let dir = tempfile::tempdir().unwrap();
     let store = crate::Store::open_db(dir.path()).unwrap();
@@ -120,6 +151,17 @@ fn test_migration_prunes_oversized_announcements_and_matching_indexes() {
             .count(),
         1
     );
+}
+
+#[test]
+fn test_migration_limits_delete_batch_bytes() {
+    let (_dir, store) = database();
+    for seed in 0..300 {
+        put_announcement(&store, &announcement(seed, seed + 1, 5_000));
+    }
+    MigrationObj::new()
+        .migrate(&BoundedBatchStore(&store))
+        .expect("bounded migration completes");
 }
 
 #[test]
