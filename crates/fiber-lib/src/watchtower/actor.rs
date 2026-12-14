@@ -2667,7 +2667,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                             warn!(
                                 channel_id = %channel_data.channel_id,
                                 request_id = %signed_id,
-                                "skipping unapplicable signed watchtower settlement tx: {err}"
+                                "skipping inapplicable signed watchtower settlement tx: {err}"
                             );
                             continue;
                         }
