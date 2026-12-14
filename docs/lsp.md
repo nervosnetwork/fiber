@@ -56,8 +56,13 @@ share one Fiber database. `NodeNamespace::lsp_metadata()` and
 runtime files, including the LSP-held protocol key, live under
 `$BASE_DIR/lsp/tenants/<tenant-id>`. `TenantRegistry` persists identities and
 channel bindings; `TenantSupervisor` tracks only active actors. The active
-runtime count is bounded, and eviction is explicit and denied while relevant
-payments, TLCs, channel operations, or deliveries are still live. A cold tenant
+runtime count is bounded: in addition to explicit eviction, activating a cold
+tenant at capacity automatically evicts least-recently-used idle runtimes.
+Eviction (both automatic and explicit) is denied for any tenant with busy
+runtime activity (live payments, active TLCs, or pending/in-progress channel
+operations), outstanding RPC leases, or pending payment deliveries; if no active
+tenant is eligible at capacity, activation fails with an active-tenant-limit
+error. A cold tenant
 can be activated again without losing its stored state. A tenant can bind
 multiple private channels, including channels for different assets.
 The host keeps watchtower rows for admitted private channels even when their

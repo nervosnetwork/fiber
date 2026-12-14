@@ -8160,7 +8160,9 @@ where
             .filter(|channel| {
                 matches!(
                     channel.state,
-                    ChannelState::AwaitingChannelReady(_) | ChannelState::ShuttingDown(_)
+                    ChannelState::AwaitingTxSignatures(_)
+                        | ChannelState::AwaitingChannelReady(_)
+                        | ChannelState::ShuttingDown(_)
                 )
             })
             .count();

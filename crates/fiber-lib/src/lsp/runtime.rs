@@ -10,6 +10,7 @@ use std::{
 
 use async_trait::async_trait;
 use ckb_types::packed::Script;
+use futures::stream::{FuturesUnordered, StreamExt};
 use ractor::{ActorCell, ActorRef, ActorStatus};
 use tokio::sync::{mpsc, RwLock};
 
@@ -46,34 +47,32 @@ pub struct HostedTenantRuntime {
     rpc_context: Option<HostedTenantRpcContext>,
 }
 
+async fn is_actor_idle_within(runtime_actor: FiberActorRef, timeout_ms: u64) -> Result<(), String> {
+    let activity = ractor::call_t!(
+        runtime_actor,
+        |reply| FiberActorMessage::new_command(FiberActorCommand::GetHostedTenantActivity(reply)),
+        timeout_ms
+    )
+    .map_err(|error| format!("failed to inspect hosted tenant activity: {error}"))?;
+    if activity.is_idle() {
+        Ok(())
+    } else {
+        Err(format!(
+            "hosted tenant runtime is busy: {} in-flight payments, {} active TLCs, {} pending channel operations",
+            activity.inflight_payments,
+            activity.active_tlcs,
+            activity.pending_channel_operations
+        ))
+    }
+}
+
 impl HostedTenantRuntime {
     fn is_running(&self) -> bool {
         self.runtime_actor.get_status() < ActorStatus::Stopping
     }
 
     async fn ensure_idle(&self) -> Result<(), String> {
-        self.ensure_idle_within(IDLE_CHECK_TIMEOUT_MS).await
-    }
-
-    async fn ensure_idle_within(&self, timeout_ms: u64) -> Result<(), String> {
-        let activity = ractor::call_t!(
-            self.runtime_actor,
-            |reply| FiberActorMessage::new_command(FiberActorCommand::GetHostedTenantActivity(
-                reply
-            )),
-            timeout_ms
-        )
-        .map_err(|error| format!("failed to inspect hosted tenant activity: {error}"))?;
-        if activity.is_idle() {
-            Ok(())
-        } else {
-            Err(format!(
-                "hosted tenant runtime is busy: {} in-flight payments, {} active TLCs, {} pending channel operations",
-                activity.inflight_payments,
-                activity.active_tlcs,
-                activity.pending_channel_operations
-            ))
-        }
+        is_actor_idle_within(self.runtime_actor.clone(), IDLE_CHECK_TIMEOUT_MS).await
     }
 
     fn rpc_context(&self) -> Result<HostedTenantRpcContext, String> {
@@ -375,7 +374,6 @@ impl ManagedTenantRuntime {
 pub struct TenantSupervisor {
     factory: Arc<dyn TenantRuntimeFactory>,
     max_active_tenants: usize,
-    eviction_pass_budget: std::time::Duration,
     runtimes: HashMap<TenantId, ManagedTenantRuntime>,
     activity_seq: u64,
 }
@@ -385,16 +383,9 @@ impl TenantSupervisor {
         Self {
             factory,
             max_active_tenants,
-            eviction_pass_budget: DEFAULT_EVICTION_PASS_BUDGET,
             runtimes: HashMap::new(),
             activity_seq: 0,
         }
-    }
-
-    #[cfg(test)]
-    pub fn with_eviction_pass_budget(mut self, budget: std::time::Duration) -> Self {
-        self.eviction_pass_budget = budget;
-        self
     }
 
     fn next_activity_seq(&mut self) -> u64 {
@@ -448,13 +439,15 @@ impl TenantSupervisor {
             };
         }
         if self.runtimes.len() >= self.max_active_tenants {
-            let deadline = tokio::time::Instant::now() + self.eviction_pass_budget;
+            let deadline = tokio::time::Instant::now() + DEFAULT_EVICTION_PASS_BUDGET;
             let mut candidates: Vec<(u64, TenantId)> = self
                 .runtimes
                 .iter()
                 .map(|(tenant_id, entry)| (entry.last_active_seq, tenant_id.clone()))
                 .collect();
             candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+            let mut probe_candidates: Vec<(TenantId, FiberActorRef)> = Vec::new();
             for (_, candidate_id) in candidates {
                 if self.runtimes.len() < self.max_active_tenants {
                     break;
@@ -462,30 +455,87 @@ impl TenantSupervisor {
                 if !can_evict(&candidate_id) {
                     continue;
                 }
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
+                match self.runtimes.get(&candidate_id) {
+                    Some(entry) if !entry.runtime.is_running() => {
+                        if let Some(entry) = self.runtimes.remove(&candidate_id) {
+                            entry.runtime.stop();
+                            evicted.push(candidate_id);
+                        }
+                    }
+                    Some(entry) if entry.active_lease_count() > 0 => continue,
+                    Some(entry) => {
+                        probe_candidates.push((candidate_id, entry.runtime.runtime_actor.clone()));
+                    }
+                    None => continue,
                 }
-                let timeout_ms = remaining
+            }
+
+            if self.runtimes.len() >= self.max_active_tenants && !probe_candidates.is_empty() {
+                let timeout_ms = DEFAULT_EVICTION_PASS_BUDGET
                     .as_millis()
                     .clamp(1, IDLE_CHECK_TIMEOUT_MS as u128)
                     as u64;
-                let is_idle = match self.runtimes.get(&candidate_id) {
-                    Some(entry) if !entry.runtime.is_running() => true,
-                    Some(entry) if entry.active_lease_count() > 0 => false,
-                    Some(entry) => {
-                        entry.runtime.ensure_idle_within(timeout_ms).await.is_ok()
+                let mut probes = FuturesUnordered::new();
+                for (idx, (_, actor)) in probe_candidates.iter().enumerate() {
+                    let actor = actor.clone();
+                    probes.push(async move {
+                        let idle = is_actor_idle_within(actor, timeout_ms).await.is_ok();
+                        (idx, idle)
+                    });
+                }
+
+                let mut resolved = vec![None; probe_candidates.len()];
+                let mut next_lru_idx = 0usize;
+                let _ = tokio::time::timeout_at(deadline, async {
+                    while let Some((idx, is_idle)) = probes.next().await {
+                        resolved[idx] = Some(is_idle);
+                        while next_lru_idx < resolved.len() {
+                            match resolved[next_lru_idx] {
+                                Some(false) => next_lru_idx += 1,
+                                Some(true) => {
+                                    let candidate_id = &probe_candidates[next_lru_idx].0;
+                                    if self
+                                        .runtimes
+                                        .get(candidate_id)
+                                        .is_some_and(|entry| entry.active_lease_count() == 0)
+                                    {
+                                        if let Some(entry) = self.runtimes.remove(candidate_id) {
+                                            entry.runtime.stop();
+                                            evicted.push(candidate_id.clone());
+                                        }
+                                    }
+                                    next_lru_idx += 1;
+                                    if self.runtimes.len() < self.max_active_tenants {
+                                        return;
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                })
+                .await;
+
+                // If an older candidate timed out before replying, fall back to any later
+                // candidate that already reported idle within the shared pass deadline.
+                if self.runtimes.len() >= self.max_active_tenants {
+                    for (idx, (candidate_id, _)) in
+                        probe_candidates.iter().enumerate().skip(next_lru_idx)
+                    {
+                        if self.runtimes.len() < self.max_active_tenants {
+                            break;
+                        }
+                        if resolved[idx] == Some(true)
                             && self
                                 .runtimes
-                                .get(&candidate_id)
+                                .get(candidate_id)
                                 .is_some_and(|entry| entry.active_lease_count() == 0)
-                    }
-                    None => continue,
-                };
-                if is_idle {
-                    if let Some(entry) = self.runtimes.remove(&candidate_id) {
-                        entry.runtime.stop();
-                        evicted.push(candidate_id);
+                        {
+                            if let Some(entry) = self.runtimes.remove(candidate_id) {
+                                entry.runtime.stop();
+                                evicted.push(candidate_id.clone());
+                            }
+                        }
                     }
                 }
             }
