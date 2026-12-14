@@ -2594,10 +2594,17 @@ fn build_settlement_tx<S: WatchtowerStore>(
     } else {
         None
     };
+    let commitment_input_data = commitment_cell
+        .output_data
+        .as_ref()
+        .map(|data| data.as_bytes())
+        .unwrap_or(&[]);
     let make_settlement_ctx = || SettlementTxInvariantContext {
         for_remote,
         current_time,
         expected_pending_tlc_count: tracked_tlcs.len(),
+        input_output: &cell_output,
+        input_data: commitment_input_data,
         has_verified_preimage: |i: usize| {
             tracked_tlcs
                 .get(i)
@@ -2641,7 +2648,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
             match with_preimage {
                 Ok(with_preimage) => {
                     let signed_tx = signed.content.transaction.clone().into_view();
-                    if let Err(err) = CheckedTx::verify_settlement(signed_tx, make_settlement_ctx())
+                    if let Err(err) = verify_settlement_template(&signed_tx, &make_settlement_ctx())
                     {
                         warn!(
                             channel_id = %channel_data.channel_id,
@@ -3055,8 +3062,8 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 });
             if let Some((previous_id, content, from_signed)) = previous {
                 let reused_tx = content.transaction.clone().into_view();
+                verify_settlement_template(&reused_tx, &make_settlement_ctx())?;
                 if from_signed {
-                    CheckedTx::verify_settlement(reused_tx, make_settlement_ctx())?;
                     return Ok(apply_existing_signed_settlement_tx(
                         events,
                         store,
@@ -3069,7 +3076,6 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     .map(|tx| CheckedTx::verify_settlement(tx, make_settlement_ctx()))
                     .transpose()?);
                 }
-                verify_settlement_template(&reused_tx, &make_settlement_ctx())?;
                 return Ok(build_signed_settlement_tx(
                     events,
                     store,

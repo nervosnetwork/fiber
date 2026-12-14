@@ -240,26 +240,85 @@ async fn spawn_test_actors_with(
         .await
         .expect("spawn network actor");
 
-    let mut output_lock_args = vec![0u8; 58];
-    output_lock_args[56] = 0x00;
-    let tx = TransactionView::new_advanced_builder()
-        .input(
-            ckb_types::packed::CellInput::new_builder()
-                .previous_output(ckb_types::packed::OutPoint::default())
-                .build(),
-        )
-        .output(
-            ckb_types::packed::CellOutput::new_builder()
-                .capacity(200_000_000_000u64)
-                .lock(
-                    ckb_types::packed::Script::new_builder()
-                        .args(output_lock_args.pack())
+    let tx = match &tx_kind {
+        InFlightCkbTxKind::Funding(_) => TransactionView::new_advanced_builder()
+            .input(
+                ckb_types::packed::CellInput::new_builder()
+                    .previous_output(ckb_types::packed::OutPoint::default())
+                    .build(),
+            )
+            .output(
+                ckb_types::packed::CellOutput::new_builder()
+                    .capacity(200_000_000_000u64)
+                    .lock(
+                        ckb_types::packed::Script::new_builder()
+                            .args(vec![0u8; 20].pack())
+                            .build(),
+                    )
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .build(),
+        InFlightCkbTxKind::Closing(_, _, true) => {
+            let mut output_lock_args = vec![0u8; 58];
+            let delay_since = ckb_sdk::Since::new(
+                ckb_sdk::SinceType::EpochNumberWithFraction,
+                ckb_types::core::EpochNumberWithFraction::new(1, 0, 1).full_value(),
+                true,
+            )
+            .value();
+            output_lock_args[20..28].copy_from_slice(&delay_since.to_le_bytes());
+            output_lock_args[56] = 0x00;
+            output_lock_args[57] = fiber_types::ChannelFeatures::V2.bits();
+            TransactionView::new_advanced_builder()
+                .input(
+                    ckb_types::packed::CellInput::new_builder()
+                        .previous_output(ckb_types::packed::OutPoint::default())
                         .build(),
                 )
-                .build(),
-        )
-        .output_data(ckb_types::packed::Bytes::default())
-        .build();
+                .output(
+                    ckb_types::packed::CellOutput::new_builder()
+                        .capacity(200_000_000_000u64)
+                        .lock(
+                            ckb_types::packed::Script::new_builder()
+                                .args(output_lock_args.pack())
+                                .build(),
+                        )
+                        .build(),
+                )
+                .output_data(ckb_types::packed::Bytes::default())
+                .build()
+        }
+        InFlightCkbTxKind::Closing(_, _, false) => TransactionView::new_advanced_builder()
+            .input(
+                ckb_types::packed::CellInput::new_builder()
+                    .previous_output(ckb_types::packed::OutPoint::default())
+                    .build(),
+            )
+            .output(
+                ckb_types::packed::CellOutput::new_builder()
+                    .capacity(100_000_000_000u64)
+                    .lock(
+                        ckb_types::packed::Script::new_builder()
+                            .args(vec![1u8; 20].pack())
+                            .build(),
+                    )
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .output(
+                ckb_types::packed::CellOutput::new_builder()
+                    .capacity(100_000_000_000u64)
+                    .lock(
+                        ckb_types::packed::Script::new_builder()
+                            .args(vec![2u8; 20].pack())
+                            .build(),
+                    )
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .build(),
+    };
     let tx_hash: Hash256 = tx.hash().into();
     let (in_flight_actor, _) = Actor::spawn(
         None,
