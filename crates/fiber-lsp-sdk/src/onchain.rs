@@ -179,7 +179,7 @@ pub(crate) async fn validate<C: ChainVerifier>(
         if content.key_purpose != OnchainKeyPurpose::Settlement
             || unlock[0] != expected
             || unlock[1] != 0
-            || balances[local_offset..local_offset + 20] == [0; 20]
+            || balances[local_offset..local_offset + 36] == [0; 36]
         {
             return Err(invalid("settlement unlock does not belong to signer"));
         }

@@ -2707,6 +2707,7 @@ fn external_funding_scan_race_with_submit_preserves_accepted_funded_tx() {
             &fee_signer,
             existing_id,
             Some(required_expiry),
+            Ok,
         )
         .unwrap()
         .expect("racing scan must apply accepted funded tx");
@@ -3807,6 +3808,7 @@ fn external_removed_request_id_is_never_resurrected_after_channel_reregistration
         &signer,
         Some(retired_id),
         pending.required_expiry_since,
+        Ok,
     )
     .expect("build_signed_settlement_tx");
     assert!(res.is_none());
@@ -4315,6 +4317,7 @@ fn external_cap_reached_displaces_lowest_priority_unsigned_pending_preserving_si
         &signer,
         None,
         None,
+        Ok,
     )
     .expect("displace last unsigned entry")
     .is_none());
@@ -4386,6 +4389,7 @@ fn external_cap_reached_displaces_lowest_priority_unsigned_pending_preserving_si
         &signer,
         None,
         None,
+        Ok,
     )
     .expect("must not evict signed_signatures")
     .is_none());
@@ -5346,6 +5350,7 @@ fn external_unchanged_rebroadcast_and_unobserved_updates_skip_stats_scan_and_eve
         &signer,
         Some(request_id),
         pending.required_expiry_since,
+        Ok,
     )
     .expect("build_signed_settlement_tx existing")
     .expect("signed tx");
@@ -5376,6 +5381,7 @@ fn external_unchanged_rebroadcast_and_unobserved_updates_skip_stats_scan_and_eve
         &signer,
         None,
         pending.required_expiry_since,
+        Ok,
     )
     .expect("build_signed_settlement_tx concurrent signed hit")
     .expect("signed tx");
@@ -6314,4 +6320,51 @@ fn signed_signature_failing_finalized_verification_is_skipped_without_dos() {
         built.outputs().len(),
         good_content.transaction.raw().outputs().len()
     );
+}
+
+#[test]
+fn signed_timeout_tx_preserved_across_transient_tip_lag_and_broadcasts_when_mature() {
+    // Remote commitment with timeout TLC (expiry = 100_000 ms), external signer.
+    let fixture = Fixture::new(true, false, false, false);
+    assert!(fixture
+        .build_at(150_000)
+        .expect("queue timeout template")
+        .is_none());
+    let (req_id, req) = fixture.pending_request();
+    let funded = fund_pending(&req);
+    let sig = sign_onchain_request(&fixture.tlc_key, &funded).expect("sign timeout tx");
+    assert_eq!(
+        fixture
+            .submit_with_tx(req_id, sig, funded.transaction.clone())
+            .expect("submit timeout tx"),
+        SubmitWatchtowerSignatureResult::Applied
+    );
+
+    // Simulate a brief tip lag / reorg where current_time <= expiry_ms (90_000 <= 100_000):
+    // must defer without evicting the valid offline wallet signature from `signed_signatures`.
+    assert!(
+        fixture
+            .build_at(90_000)
+            .expect("transient tip lag must not return Err")
+            .is_none(),
+        "immature timeout tx must be deferred while current_time <= expiry_ms"
+    );
+    let WatchtowerSignerState::External(ext_during_lag) = fixture
+        .store
+        .get_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id)
+    else {
+        panic!("expected external state");
+    };
+    assert!(
+        ext_during_lag.signed_signatures.contains_key(&req_id),
+        "valid signed timeout tx must NOT be evicted on transient tip lag / reorg"
+    );
+
+    // Once chain median time advances past expiry_ms (150_000 > 100_000), the preserved signed tx
+    // must broadcast immediately.
+    let built = fixture
+        .build_at(150_000)
+        .expect("mature timeout tx must succeed")
+        .expect("preserved signed timeout tx must broadcast once mature");
+    assert_applied_signature(&built, &funded, &fixture.tlc_key);
 }

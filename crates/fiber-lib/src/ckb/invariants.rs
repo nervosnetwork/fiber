@@ -32,6 +32,14 @@ const REVOCATION_WITNESS_LEN: usize = XUDT_COMPATIBLE_WITNESS.len() + 1 + 8 + 32
 /// Length of a `funding-lock` witness: 16B xUDT prefix + 32B x-only pubkey + 64B Schnorr sig.
 const FUNDING_LOCK_WITNESS_LEN: usize = XUDT_COMPATIBLE_WITNESS.len() + 32 + 64;
 
+macro_rules! ensure_inv {
+    ($cond:expr, $tx:expr, $kind:expr, $($arg:tt)+) => {
+        if !$cond {
+            return Err(fail($tx, $kind, format!($($arg)+)));
+        }
+    };
+}
+
 /// Kind of on-chain transaction validated into a [`CheckedTx`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckedTxKind {
@@ -45,9 +53,6 @@ pub enum CheckedTxKind {
     Revocation,
     /// Watchtower commitment settlement (TLC or party balance) transaction.
     Settlement,
-    /// Generic transaction constructed in unit tests.
-    #[cfg(test)]
-    TestGeneric,
 }
 
 /// Error returned when a transaction violates a pre-broadcast invariant.
@@ -60,6 +65,16 @@ pub struct TxInvariantViolation {
     pub tx_hash: Byte32,
     /// Human-readable invariant failure reason.
     pub reason: String,
+    /// Whether this violation is time-transient (e.g., chain median time lag/reorg).
+    pub transient: bool,
+}
+
+impl TxInvariantViolation {
+    /// Returns `true` when this violation is caused by a time-transient condition (such as
+    /// `current_time <= expiry_ms` during a brief tip lag or reorg) and may clear on retry.
+    pub fn is_transient(&self) -> bool {
+        self.transient
+    }
 }
 
 /// Context required to verify watchtower settlement transaction invariants.
@@ -112,193 +127,152 @@ impl CheckedTx {
 
     /// Verifies invariants for a channel funding transaction.
     pub fn verify_funding(tx: TransactionView) -> Result<Self, TxInvariantViolation> {
-        verify_common_structure(&tx, CheckedTxKind::Funding)?;
+        let kind = CheckedTxKind::Funding;
+        verify_common_structure(&tx, kind)?;
         let Some(output0) = tx.outputs().get(0) else {
-            return Err(fail(
-                &tx,
-                CheckedTxKind::Funding,
-                "funding tx missing output[0]",
-            ));
+            return Err(fail(&tx, kind, "funding tx missing output[0]"));
         };
         let args = output0.lock().args().raw_data();
-        if args.len() != 20 {
-            return Err(fail(
-                &tx,
-                CheckedTxKind::Funding,
-                format!(
-                    "funding output[0] lock args length {} != 20 (funding-lock panics on < 20B)",
-                    args.len()
-                ),
-            ));
-        }
+        ensure_inv!(
+            args.len() == 20,
+            &tx,
+            kind,
+            "funding output[0] lock args length {} != 20 (funding-lock panics on < 20B)",
+            args.len()
+        );
         let data0 = tx
             .outputs_data()
             .get(0)
             .expect("outputs_data length verified")
             .raw_data();
-        verify_asset_data_layout(&tx, CheckedTxKind::Funding, 0, &output0, &data0)?;
-        Ok(Self {
-            tx,
-            kind: CheckedTxKind::Funding,
-        })
+        verify_asset_data_layout(&tx, kind, 0, &output0, &data0)?;
+        Ok(Self { tx, kind })
     }
 
     /// Verifies invariants for a force-close commitment transaction.
     pub fn verify_commitment(tx: TransactionView) -> Result<Self, TxInvariantViolation> {
-        verify_common_structure(&tx, CheckedTxKind::Commitment)?;
-        verify_funding_spend_inputs(&tx, CheckedTxKind::Commitment)?;
-        if tx.outputs().len() != 1 {
-            return Err(fail(
-                &tx,
-                CheckedTxKind::Commitment,
-                format!(
-                    "commitment tx must have exactly 1 output, got {}",
-                    tx.outputs().len()
-                ),
-            ));
-        }
+        let kind = CheckedTxKind::Commitment;
+        verify_common_structure(&tx, kind)?;
+        verify_funding_spend_inputs(&tx, kind)?;
+        ensure_inv!(
+            tx.outputs().len() == 1,
+            &tx,
+            kind,
+            "commitment tx must have exactly 1 output, got {}",
+            tx.outputs().len()
+        );
         let output0 = tx.outputs().get(0).expect("output length == 1");
         let args = output0.lock().args().raw_data();
-        if args.len() != 57 && args.len() != 58 {
-            return Err(fail(
-                &tx,
-                CheckedTxKind::Commitment,
-                format!(
-                    "commitment output[0] lock args length {} is neither 57 nor 58",
-                    args.len()
-                ),
-            ));
-        }
-        if args[56] != 0x00 {
-            return Err(fail(
-                &tx,
-                CheckedTxKind::Commitment,
-                format!(
-                    "initial commitment output[0] expected args[56] == 0x00, got 0x{:02x}",
-                    args[56]
-                ),
-            ));
-        }
-        if args.len() == 58 && ChannelFeatures::from_bits(args[57]).is_err() {
-            return Err(fail(
-                &tx,
-                CheckedTxKind::Commitment,
-                format!(
-                    "commitment output[0] invalid feature byte 0x{:02x}",
-                    args[57]
-                ),
-            ));
-        }
+        ensure_inv!(
+            args.len() == 57 || args.len() == 58,
+            &tx,
+            kind,
+            "commitment output[0] lock args length {} is neither 57 nor 58",
+            args.len()
+        );
+        ensure_inv!(
+            args[56] == 0x00,
+            &tx,
+            kind,
+            "initial commitment output[0] expected args[56] == 0x00, got 0x{:02x}",
+            args[56]
+        );
+        ensure_inv!(
+            args.len() != 58 || ChannelFeatures::from_bits(args[57]).is_ok(),
+            &tx,
+            kind,
+            "commitment output[0] invalid feature byte 0x{:02x}",
+            args[57]
+        );
         let raw_delay = u64::from_le_bytes(args[20..28].try_into().unwrap());
-        verify_valid_delay_epoch(&tx, CheckedTxKind::Commitment, raw_delay)?;
+        parse_relative_delay_epoch(raw_delay)
+            .map_err(|reason| fail(&tx, kind, format!("commitment {reason}")))?;
 
         let data0 = tx
             .outputs_data()
             .get(0)
             .expect("outputs_data length verified")
             .raw_data();
-        verify_asset_data_layout(&tx, CheckedTxKind::Commitment, 0, &output0, &data0)?;
-        verify_funding_spend_witness(&tx, CheckedTxKind::Commitment)?;
-        Ok(Self {
-            tx,
-            kind: CheckedTxKind::Commitment,
-        })
+        verify_asset_data_layout(&tx, kind, 0, &output0, &data0)?;
+        verify_funding_spend_witness(&tx, kind)?;
+        Ok(Self { tx, kind })
     }
 
     /// Verifies invariants for a cooperative shutdown transaction.
     pub fn verify_cooperative_close(tx: TransactionView) -> Result<Self, TxInvariantViolation> {
-        verify_common_structure(&tx, CheckedTxKind::CooperativeClose)?;
-        verify_funding_spend_inputs(&tx, CheckedTxKind::CooperativeClose)?;
-        if tx.outputs().len() != 2 {
-            return Err(fail(
-                &tx,
-                CheckedTxKind::CooperativeClose,
-                format!(
-                    "cooperative close tx must have exactly 2 outputs, got {}",
-                    tx.outputs().len()
-                ),
-            ));
-        }
+        let kind = CheckedTxKind::CooperativeClose;
+        verify_common_structure(&tx, kind)?;
+        verify_funding_spend_inputs(&tx, kind)?;
+        ensure_inv!(
+            tx.outputs().len() == 2,
+            &tx,
+            kind,
+            "cooperative close tx must have exactly 2 outputs, got {}",
+            tx.outputs().len()
+        );
         let output0 = tx.outputs().get(0).expect("output length == 2");
         let output1 = tx.outputs().get(1).expect("output length == 2");
-        if output0.type_() != output1.type_() {
-            return Err(fail(
-                &tx,
-                CheckedTxKind::CooperativeClose,
-                "cooperative close outputs have mismatched type scripts",
-            ));
-        }
+        ensure_inv!(
+            output0.type_() == output1.type_(),
+            &tx,
+            kind,
+            "cooperative close outputs have mismatched type scripts"
+        );
         for (i, output) in [output0, output1].into_iter().enumerate() {
             let data = tx
                 .outputs_data()
                 .get(i)
                 .expect("outputs_data length verified")
                 .raw_data();
-            verify_asset_data_layout(&tx, CheckedTxKind::CooperativeClose, i, &output, &data)?;
+            verify_asset_data_layout(&tx, kind, i, &output, &data)?;
         }
-        verify_funding_spend_witness(&tx, CheckedTxKind::CooperativeClose)?;
-        Ok(Self {
-            tx,
-            kind: CheckedTxKind::CooperativeClose,
-        })
+        verify_funding_spend_witness(&tx, kind)?;
+        Ok(Self { tx, kind })
     }
 
     /// Verifies invariants for a watchtower revocation transaction.
     pub fn verify_revocation(tx: TransactionView) -> Result<Self, TxInvariantViolation> {
-        verify_common_structure(&tx, CheckedTxKind::Revocation)?;
+        let kind = CheckedTxKind::Revocation;
+        verify_common_structure(&tx, kind)?;
         let input0_since: u64 = tx
             .inputs()
             .get(0)
             .expect("inputs non-empty")
             .since()
             .unpack();
-        if input0_since != 0 {
-            return Err(fail(
-                &tx,
-                CheckedTxKind::Revocation,
-                format!("revocation tx input[0] must not be timelocked (since={input0_since})"),
-            ));
-        }
+        ensure_inv!(
+            input0_since == 0,
+            &tx,
+            kind,
+            "revocation tx input[0] must not be timelocked (since={input0_since})"
+        );
         let Some(witness0) = tx.witnesses().get(0) else {
-            return Err(fail(
-                &tx,
-                CheckedTxKind::Revocation,
-                "revocation tx missing witness[0]",
-            ));
+            return Err(fail(&tx, kind, "revocation tx missing witness[0]"));
         };
         let raw = witness0.raw_data();
-        if !raw.starts_with(&XUDT_COMPATIBLE_WITNESS) {
-            return Err(fail(
-                &tx,
-                CheckedTxKind::Revocation,
-                "revocation tx witness[0] missing XUDT_COMPATIBLE_WITNESS prefix",
-            ));
-        }
-        if raw.len() != REVOCATION_WITNESS_LEN || raw[XUDT_COMPATIBLE_WITNESS.len()] != 0x00 {
-            return Err(fail(
-                &tx,
-                CheckedTxKind::Revocation,
-                format!(
-                    "revocation tx witness[0] invalid length ({}) or unlock marker",
-                    raw.len()
-                ),
-            ));
-        }
+        ensure_inv!(
+            raw.starts_with(&XUDT_COMPATIBLE_WITNESS),
+            &tx,
+            kind,
+            "revocation tx witness[0] missing XUDT_COMPATIBLE_WITNESS prefix"
+        );
+        ensure_inv!(
+            raw.len() == REVOCATION_WITNESS_LEN && raw[XUDT_COMPATIBLE_WITNESS.len()] == 0x00,
+            &tx,
+            kind,
+            "revocation tx witness[0] invalid length ({}) or unlock marker",
+            raw.len()
+        );
         let pubkey_start = XUDT_COMPATIBLE_WITNESS.len() + 1 + 8;
         let sig_start = pubkey_start + 32;
-        if raw[pubkey_start..sig_start] == [0u8; 32]
-            || raw[sig_start..REVOCATION_WITNESS_LEN] == [0u8; 64]
-        {
-            return Err(fail(
-                &tx,
-                CheckedTxKind::Revocation,
-                "revocation tx witness[0] contains zeroed pubkey or signature",
-            ));
-        }
-        Ok(Self {
-            tx,
-            kind: CheckedTxKind::Revocation,
-        })
+        ensure_inv!(
+            raw[pubkey_start..sig_start] != [0u8; 32]
+                && raw[sig_start..REVOCATION_WITNESS_LEN] != [0u8; 64],
+            &tx,
+            kind,
+            "revocation tx witness[0] contains zeroed pubkey or signature"
+        );
+        Ok(Self { tx, kind })
     }
 
     /// Verifies invariants for a finalized watchtower settlement transaction (TLC or party balance
@@ -309,7 +283,10 @@ impl CheckedTx {
     ///   counterparty slot is non-zero and any unexpired, locally refundable, or preimage-claimable
     ///   TLC remains);
     /// - Party unlock direction, uniqueness, ordering, and non-zero own balance slot;
-    /// - HTLC unlock bounds, ascending order, direction, and global expiry-`since` mode safety;
+    /// - HTLC unlock bounds, ascending order, direction, preimage hash, and global expiry-`since`
+    ///   mode safety;
+    /// - Relative `delay_epoch` on first settlement (`args[56] == 0x00`) and `0` on derived
+    ///   settlement (`args[56] == 0x01`);
     /// - No `saturating_sub` underflow, exact successor `output[0]` amount/capacity/lock script,
     ///   UDT conservation (no silent burn), and non-zero unlock signatures.
     pub fn verify_settlement<F: Fn(usize) -> bool>(
@@ -327,11 +304,9 @@ impl CheckedTx {
     /// Verifies basic structural invariants for generic unit-test transactions.
     #[cfg(test)]
     pub fn verify_for_test(tx: TransactionView) -> Result<Self, TxInvariantViolation> {
-        verify_common_structure(&tx, CheckedTxKind::TestGeneric)?;
-        Ok(Self {
-            tx,
-            kind: CheckedTxKind::TestGeneric,
-        })
+        let kind = CheckedTxKind::Funding;
+        verify_common_structure(&tx, kind)?;
+        Ok(Self { tx, kind })
     }
 }
 
@@ -341,32 +316,50 @@ impl CheckedTx {
 /// Unlike [`CheckedTx::verify_settlement`], this allows sub-occupied payout capacities, zero
 /// placeholder signatures, and omitted auxiliary expiry-`since` inputs on unsigned templates
 /// (waiting for the external wallet to fund and sign).
-pub fn verify_settlement_template<F: Fn(usize) -> bool>(
+#[cfg(any(feature = "watchtower", test))]
+pub(crate) fn verify_settlement_template<F: Fn(usize) -> bool>(
     tx: &TransactionView,
     ctx: &SettlementTxInvariantContext<'_, F>,
 ) -> Result<(), TxInvariantViolation> {
-    if tx.inputs().is_empty() {
-        return Err(fail(
-            tx,
-            CheckedTxKind::Settlement,
-            "transaction has no inputs",
-        ));
-    }
-    if tx.outputs().is_empty() || tx.outputs().len() != tx.outputs_data().len() {
-        return Err(fail(
-            tx,
-            CheckedTxKind::Settlement,
-            "settlement template has invalid outputs or outputs_data",
-        ));
-    }
+    let kind = CheckedTxKind::Settlement;
+    ensure_inv!(
+        !tx.inputs().is_empty(),
+        tx,
+        kind,
+        "transaction has no inputs"
+    );
+    ensure_inv!(
+        !tx.outputs().is_empty() && tx.outputs().len() == tx.outputs_data().len(),
+        tx,
+        kind,
+        "settlement template has invalid outputs or outputs_data"
+    );
     verify_settlement_witness_invariants(tx, ctx, false)
 }
 
 struct ParsedUnlock<'a> {
     unlock_type: u8,
     with_preimage: u8,
-    signature: &'a [u8],
     preimage: Option<&'a [u8]>,
+}
+
+struct ParsedSettlement<'a> {
+    input_args: ckb_types::bytes::Bytes,
+    delay_epoch: EpochNumberWithFraction,
+    pending_htlc_count: usize,
+    htlc_len: usize,
+    htlcs_bytes: &'a [u8],
+    remote_slot: &'a [u8],
+    local_slot: &'a [u8],
+    unlocks: Vec<ParsedUnlock<'a>>,
+}
+
+struct UnlockedSummary {
+    party_unlock_type: Option<u8>,
+    counterparty_unsettled: bool,
+    two_parties_all_settled: bool,
+    unlocked_indices: HashSet<usize>,
+    total_unlocked: u128,
 }
 
 fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
@@ -382,86 +375,85 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
         ));
     };
     let raw = witness0.raw_data();
-    if raw.len() <= XUDT_COMPATIBLE_WITNESS.len() + 2 || !raw.starts_with(&XUDT_COMPATIBLE_WITNESS)
-    {
-        return Err(fail(
-            tx,
-            CheckedTxKind::Settlement,
-            "settlement tx witness[0] missing XUDT_COMPATIBLE_WITNESS prefix",
-        ));
-    }
+    let parsed = parse_settlement_witness(tx, ctx, &raw, finalized)?;
+    let summary = verify_settlement_unlocks_and_since(tx, ctx, &parsed, finalized)?;
+    verify_settlement_party_safety(tx, ctx, &parsed, &summary)?;
+    verify_settlement_outputs(tx, ctx, &parsed, &summary)
+}
+
+fn parse_settlement_witness<'a, F: Fn(usize) -> bool>(
+    tx: &TransactionView,
+    ctx: &SettlementTxInvariantContext<'_, F>,
+    raw: &'a [u8],
+    finalized: bool,
+) -> Result<ParsedSettlement<'a>, TxInvariantViolation> {
+    let kind = CheckedTxKind::Settlement;
+    ensure_inv!(
+        raw.len() > XUDT_COMPATIBLE_WITNESS.len() + 2 && raw.starts_with(&XUDT_COMPATIBLE_WITNESS),
+        tx,
+        kind,
+        "settlement tx witness[0] missing XUDT_COMPATIBLE_WITNESS prefix"
+    );
     let body = &raw[XUDT_COMPATIBLE_WITNESS.len()..];
-    if body[0] != 0x01 {
-        return Err(fail(
-            tx,
-            CheckedTxKind::Settlement,
-            format!(
-                "settlement tx witness[0] expected settlement marker 0x01, got 0x{:02x}",
-                body[0]
-            ),
-        ));
-    }
+    ensure_inv!(
+        body[0] == 0x01,
+        tx,
+        kind,
+        "settlement tx witness[0] expected settlement marker 0x01, got 0x{:02x}",
+        body[0]
+    );
 
     let pending_htlc_count = usize::from(body[1]);
     let htlc_len = 65 + ChannelFeatures::PAYMENT_HASH_LEN;
     let htlcs_start = 2;
     let htlcs_end = htlcs_start + pending_htlc_count * htlc_len;
     let balances_end = htlcs_end + 72;
-    if body.len() < balances_end {
-        return Err(fail(
-            tx,
-            CheckedTxKind::Settlement,
-            "settlement tx witness[0] truncated before balance slots",
-        ));
-    }
+    ensure_inv!(
+        body.len() >= balances_end,
+        tx,
+        kind,
+        "settlement tx witness[0] truncated before balance slots"
+    );
 
     let htlcs_bytes = &body[htlcs_start..htlcs_end];
     let remote_slot = &body[htlcs_end..htlcs_end + 36];
     let local_slot = &body[htlcs_end + 36..balances_end];
 
-    // Verify input commitment cell lock args V2 format, derived flag, delay_epoch, and witness hash.
     let input_args = ctx.input_output.lock().args().raw_data();
-    if input_args.len() != 58 || ChannelFeatures::from_lock_args(&input_args).is_err() {
-        return Err(fail(
-            tx,
-            CheckedTxKind::Settlement,
-            format!(
-                "settlement input cell lock args invalid for V2 commitment (len={})",
-                input_args.len()
-            ),
-        ));
-    }
-    if input_args[56] != 0x00 && input_args[56] != 0x01 {
-        return Err(fail(
-            tx,
-            CheckedTxKind::Settlement,
-            format!(
-                "settlement input cell lock args[56] expected 0x00 or 0x01, got 0x{:02x}",
-                input_args[56]
-            ),
-        ));
-    }
+    ensure_inv!(
+        input_args.len() == 58 && ChannelFeatures::from_lock_args(&input_args).is_ok(),
+        tx,
+        kind,
+        "settlement input cell lock args invalid for V2 commitment (len={})",
+        input_args.len()
+    );
+    ensure_inv!(
+        input_args[56] == 0x00 || input_args[56] == 0x01,
+        tx,
+        kind,
+        "settlement input cell lock args[56] expected 0x00 or 0x01, got 0x{:02x}",
+        input_args[56]
+    );
     let witness_hash = blake2b_256(&body[1..balances_end]);
-    if witness_hash[0..20] != input_args[36..56] {
-        return Err(fail(
-            tx,
-            CheckedTxKind::Settlement,
-            "settlement tx witness[0] state hash does not match input cell lock args[36..56]",
-        ));
-    }
+    ensure_inv!(
+        witness_hash[0..20] == input_args[36..56],
+        tx,
+        kind,
+        "settlement tx witness[0] state hash does not match input cell lock args[36..56]"
+    );
     let raw_delay = u64::from_le_bytes(input_args[20..28].try_into().unwrap());
-    let delay_epoch = verify_valid_delay_epoch(tx, CheckedTxKind::Settlement, raw_delay)?;
+    let delay_epoch = parse_relative_delay_epoch(raw_delay)
+        .map_err(|reason| fail(tx, kind, format!("commitment {reason}")))?;
 
     let mut unlocks = Vec::new();
     let mut cursor = balances_end;
     while cursor < body.len() {
-        if cursor + 2 > body.len() {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                "settlement tx witness[0] truncated unlock header",
-            ));
-        }
+        ensure_inv!(
+            cursor + 2 <= body.len(),
+            tx,
+            kind,
+            "settlement tx witness[0] truncated unlock header"
+        );
         let unlock_type = body[cursor];
         let with_preimage = body[cursor + 1];
         let entry_len = match with_preimage {
@@ -470,178 +462,181 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
             _ => {
                 return Err(fail(
                     tx,
-                    CheckedTxKind::Settlement,
+                    kind,
                     format!("settlement tx witness[0] invalid with_preimage flag {with_preimage}"),
                 ));
             }
         };
-        if cursor + entry_len > body.len() {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                "settlement tx witness[0] truncated unlock payload",
-            ));
-        }
+        ensure_inv!(
+            cursor + entry_len <= body.len(),
+            tx,
+            kind,
+            "settlement tx witness[0] truncated unlock payload"
+        );
         let signature = &body[cursor + 2..cursor + 67];
-        if finalized && signature == [0u8; 65] {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                format!(
-                    "finalized settlement tx has zero signature for unlock 0x{unlock_type:02x}"
-                ),
-            ));
-        }
+        ensure_inv!(
+            !finalized || signature != [0u8; 65],
+            tx,
+            kind,
+            "finalized settlement tx has zero signature for unlock 0x{unlock_type:02x}"
+        );
         let preimage = (with_preimage == 1).then(|| &body[cursor + 67..cursor + 99]);
         unlocks.push(ParsedUnlock {
             unlock_type,
             with_preimage,
-            signature,
             preimage,
         });
         cursor += entry_len;
     }
+    ensure_inv!(
+        !unlocks.is_empty(),
+        tx,
+        kind,
+        "settlement tx witness[0] contains no unlocks"
+    );
 
-    if unlocks.is_empty() {
-        return Err(fail(
-            tx,
-            CheckedTxKind::Settlement,
-            "settlement tx witness[0] contains no unlocks",
-        ));
-    }
+    Ok(ParsedSettlement {
+        input_args,
+        delay_epoch,
+        pending_htlc_count,
+        htlc_len,
+        htlcs_bytes,
+        remote_slot,
+        local_slot,
+        unlocks,
+    })
+}
 
-    // Validate party unlock uniqueness, position, direction, and non-zero own slot (C-P0-6).
+fn verify_settlement_unlocks_and_since<F: Fn(usize) -> bool>(
+    tx: &TransactionView,
+    ctx: &SettlementTxInvariantContext<'_, F>,
+    parsed: &ParsedSettlement<'_>,
+    finalized: bool,
+) -> Result<UnlockedSummary, TxInvariantViolation> {
+    let kind = CheckedTxKind::Settlement;
     let expected_party_unlock = if ctx.for_remote { 0xFFu8 } else { 0xFEu8 };
     let (our_slot, counterparty_slot) = if ctx.for_remote {
-        (local_slot, remote_slot)
+        (parsed.local_slot, parsed.remote_slot)
     } else {
-        (remote_slot, local_slot)
+        (parsed.remote_slot, parsed.local_slot)
     };
-    let party_unlock_positions: Vec<usize> = unlocks
+    let party_unlock_positions: Vec<usize> = parsed
+        .unlocks
         .iter()
         .enumerate()
         .filter_map(|(idx, u)| (u.unlock_type >= 0xFE).then_some(idx))
         .collect();
-    if party_unlock_positions.len() > 1 {
-        return Err(fail(
+    ensure_inv!(
+        party_unlock_positions.len() <= 1,
+        tx,
+        kind,
+        "settlement tx contains multiple party balance unlocks"
+    );
+    let party_unlock_type = if let Some(&pos) = party_unlock_positions.first() {
+        ensure_inv!(
+            pos + 1 == parsed.unlocks.len(),
             tx,
-            CheckedTxKind::Settlement,
-            "settlement tx contains multiple party balance unlocks",
-        ));
-    }
-    let has_party_unlock = if let Some(&pos) = party_unlock_positions.first() {
-        if pos + 1 != unlocks.len() {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                "party balance unlock must be the last unlock entry",
-            ));
-        }
-        let party_unlock = &unlocks[pos];
-        if party_unlock.unlock_type != expected_party_unlock {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                format!(
-                    "party unlock 0x{:02x} does not match expected local slot 0x{:02x}",
-                    party_unlock.unlock_type, expected_party_unlock
-                ),
-            ));
-        }
-        if party_unlock.with_preimage != 0 {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                "party balance unlock must have with_preimage == 0",
-            ));
-        }
-        if our_slot == [0u8; 36] {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                "party balance unlock attempted against already-zeroed own balance slot",
-            ));
-        }
-        true
+            kind,
+            "party balance unlock must be the last unlock entry"
+        );
+        let party_unlock = &parsed.unlocks[pos];
+        ensure_inv!(
+            party_unlock.unlock_type == expected_party_unlock,
+            tx,
+            kind,
+            "party unlock 0x{:02x} does not match expected local slot 0x{:02x}",
+            party_unlock.unlock_type,
+            expected_party_unlock
+        );
+        ensure_inv!(
+            party_unlock.with_preimage == 0,
+            tx,
+            kind,
+            "party balance unlock must have with_preimage == 0"
+        );
+        ensure_inv!(
+            our_slot != [0u8; 36],
+            tx,
+            kind,
+            "party balance unlock attempted against already-zeroed own balance slot"
+        );
+        Some(party_unlock.unlock_type)
     } else {
-        false
+        None
     };
 
-    // Validate HTLC unlock bounds, strict ascending order, direction, and mode consistency (C-P0-4, C-P1-3).
     let mut prev_htlc_idx: Option<usize> = None;
     let mut htlc_unlock_mode: Option<u8> = None;
     let mut max_unlocked_expiry_secs: Option<u64> = None;
     let mut total_unlocked: u128 = 0;
+    let mut unlocked_indices = HashSet::new();
 
-    for u in unlocks.iter().filter(|u| u.unlock_type < 0xFE) {
+    for u in parsed.unlocks.iter().filter(|u| u.unlock_type < 0xFE) {
         let idx = usize::from(u.unlock_type);
-        if idx >= pending_htlc_count {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                format!("HTLC unlock index {idx} out of bounds (pending={pending_htlc_count})"),
-            ));
-        }
-        if prev_htlc_idx.is_some_and(|prev| idx <= prev) {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                format!("HTLC unlock indices must be strictly ascending (got {idx})"),
-            ));
-        }
+        ensure_inv!(
+            idx < parsed.pending_htlc_count,
+            tx,
+            kind,
+            "HTLC unlock index {idx} out of bounds (pending={})",
+            parsed.pending_htlc_count
+        );
+        ensure_inv!(
+            !prev_htlc_idx.is_some_and(|prev| idx <= prev),
+            tx,
+            kind,
+            "HTLC unlock indices must be strictly ascending (got {idx})"
+        );
         prev_htlc_idx = Some(idx);
+        unlocked_indices.insert(idx);
 
         if let Some(mode) = htlc_unlock_mode {
-            if mode != u.with_preimage {
-                return Err(fail(
-                    tx,
-                    CheckedTxKind::Settlement,
-                    "cannot mix preimage and expiry HTLC unlocks in one settlement tx",
-                ));
-            }
+            ensure_inv!(
+                mode == u.with_preimage,
+                tx,
+                kind,
+                "cannot mix preimage and expiry HTLC unlocks in one settlement tx"
+            );
         } else {
             htlc_unlock_mode = Some(u.with_preimage);
         }
 
-        let htlc_bytes = &htlcs_bytes[idx * htlc_len..(idx + 1) * htlc_len];
+        let htlc_bytes = &parsed.htlcs_bytes[idx * parsed.htlc_len..(idx + 1) * parsed.htlc_len];
         let is_offered = (htlc_bytes[0] & 0b0000_0001) == 0;
         let payment_amount = u128::from_le_bytes(htlc_bytes[1..17].try_into().unwrap());
-        let raw_expiry = u64::from_le_bytes(htlc_bytes[htlc_len - 8..htlc_len].try_into().unwrap());
-        total_unlocked = total_unlocked.checked_add(payment_amount).ok_or_else(|| {
-            fail(
-                tx,
-                CheckedTxKind::Settlement,
-                "unlocked HTLC amount sum overflow",
-            )
-        })?;
+        let raw_expiry = u64::from_le_bytes(
+            htlc_bytes[parsed.htlc_len - 8..parsed.htlc_len]
+                .try_into()
+                .unwrap(),
+        );
+        total_unlocked = total_unlocked
+            .checked_add(payment_amount)
+            .ok_or_else(|| fail(tx, kind, "unlocked HTLC amount sum overflow"))?;
 
         if is_offered == ctx.for_remote {
-            // Locally refundable timeout TLC.
-            if u.with_preimage != 0 {
-                return Err(fail(
-                    tx,
-                    CheckedTxKind::Settlement,
-                    format!("locally refundable HTLC #{idx} must use expiry unlock (with_preimage == 0)"),
-                ));
-            }
+            ensure_inv!(
+                u.with_preimage == 0,
+                tx,
+                kind,
+                "locally refundable HTLC #{idx} must use expiry unlock (with_preimage == 0)"
+            );
             let Some(expiry_secs) = absolute_expiry_secs(raw_expiry) else {
                 return Err(fail(
                     tx,
-                    CheckedTxKind::Settlement,
+                    kind,
                     format!("unlocked timeout HTLC #{idx} has non-timestamp or invalid expiry"),
                 ));
             };
             let Some(expiry_ms) = expiry_secs.checked_mul(1000) else {
                 return Err(fail(
                     tx,
-                    CheckedTxKind::Settlement,
+                    kind,
                     format!("unlocked timeout HTLC #{idx} expiry overflow"),
                 ));
             };
             if ctx.current_time <= expiry_ms {
-                return Err(fail(
+                return Err(fail_transient(
                     tx,
-                    CheckedTxKind::Settlement,
+                    kind,
                     format!(
                         "unlocked timeout HTLC #{idx} has not expired ({} <= {expiry_ms})",
                         ctx.current_time
@@ -651,14 +646,12 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
             max_unlocked_expiry_secs =
                 Some(max_unlocked_expiry_secs.map_or(expiry_secs, |cur| cur.max(expiry_secs)));
         } else {
-            // Preimage-claimable TLC.
-            if u.with_preimage != 1 {
-                return Err(fail(
-                    tx,
-                    CheckedTxKind::Settlement,
-                    format!("preimage-claimable HTLC #{idx} must use preimage unlock (with_preimage == 1)"),
-                ));
-            }
+            ensure_inv!(
+                u.with_preimage == 1,
+                tx,
+                kind,
+                "preimage-claimable HTLC #{idx} must use preimage unlock (with_preimage == 1)"
+            );
             let preimage = u
                 .preimage
                 .expect("with_preimage == 1 includes 32-byte preimage");
@@ -669,99 +662,76 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
             };
             let digest = hash_algo.hash(preimage);
             let expected_hash = &htlc_bytes[17..17 + ChannelFeatures::PAYMENT_HASH_LEN];
-            if &digest[..ChannelFeatures::PAYMENT_HASH_LEN] != expected_hash {
-                return Err(fail(
-                    tx,
-                    CheckedTxKind::Settlement,
-                    format!("preimage hash mismatch for HTLC #{idx}"),
-                ));
-            }
+            ensure_inv!(
+                &digest[..ChannelFeatures::PAYMENT_HASH_LEN] == expected_hash,
+                tx,
+                kind,
+                "preimage hash mismatch for HTLC #{idx}"
+            );
         }
     }
 
-    // Reject reserved since flags on all inputs.
     for (i, input) in tx.inputs().into_iter().enumerate() {
         let raw: u64 = input.since().unpack();
-        if !Since::from_raw_value(raw).flags_is_valid() {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                format!("settlement tx input[{i}] has invalid reserved since flags (0x{raw:016x})"),
-            ));
-        }
+        ensure_inv!(
+            Since::from_raw_value(raw).flags_is_valid(),
+            tx,
+            kind,
+            "settlement tx input[{i}] has invalid reserved since flags (0x{raw:016x})"
+        );
     }
 
-    // Enforce inputs[0].since relative delay_epoch on first settlement and 0 on derived settlement.
+    let has_party_unlock = party_unlock_type.is_some();
     let input0_since: u64 = tx
         .inputs()
         .get(0)
         .expect("inputs non-empty")
         .since()
         .unpack();
-    if input_args[56] == 0x00 {
+    if parsed.input_args[56] == 0x00 {
         let actual_delay = parse_relative_delay_epoch(input0_since).map_err(|reason| {
             fail(
                 tx,
-                CheckedTxKind::Settlement,
+                kind,
                 format!("first settlement tx input[0].since invalid: {reason}"),
             )
         })?;
         let required_delay = if has_party_unlock {
-            delay_epoch
+            parsed.delay_epoch
         } else {
             match htlc_unlock_mode {
-                Some(0) => mul_epoch_fraction(delay_epoch, 2, 3).ok_or_else(|| {
-                    fail(
-                        tx,
-                        CheckedTxKind::Settlement,
-                        "delay_epoch * 2/3 arithmetic overflow",
-                    )
-                })?,
-                Some(1) => mul_epoch_fraction(delay_epoch, 1, 3).ok_or_else(|| {
-                    fail(
-                        tx,
-                        CheckedTxKind::Settlement,
-                        "delay_epoch * 1/3 arithmetic overflow",
-                    )
-                })?,
-                _ => delay_epoch,
+                Some(0) => mul_epoch_fraction(parsed.delay_epoch, 2, 3)
+                    .ok_or_else(|| fail(tx, kind, "delay_epoch * 2/3 arithmetic overflow"))?,
+                Some(1) => mul_epoch_fraction(parsed.delay_epoch, 1, 3)
+                    .ok_or_else(|| fail(tx, kind, "delay_epoch * 1/3 arithmetic overflow"))?,
+                _ => parsed.delay_epoch,
             }
         };
-        if actual_delay.to_rational() < required_delay.to_rational() {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                format!(
-                    "first settlement tx input[0].since ({actual_delay}) < required delay ({required_delay})"
-                ),
-            ));
-        }
-    } else if input0_since != 0 {
-        return Err(fail(
+        ensure_inv!(
+            actual_delay.to_rational() >= required_delay.to_rational(),
             tx,
-            CheckedTxKind::Settlement,
-            format!("derived settlement tx input[0].since must be 0, got 0x{input0_since:016x}"),
-        ));
+            kind,
+            "first settlement tx input[0].since ({actual_delay}) < required delay ({required_delay})"
+        );
+    } else {
+        ensure_inv!(
+            input0_since == 0,
+            tx,
+            kind,
+            "derived settlement tx input[0].since must be 0, got 0x{input0_since:016x}"
+        );
     }
 
-    // Check global `load_expiry_raw_since_value()` mode-switch safety (C-P0-4).
-    let first_abs_ts_secs = tx.inputs().into_iter().find_map(|input| {
-        let raw: u64 = input.since().unpack();
-        let since = Since::from_raw_value(raw);
-        if !since.flags_is_valid() || !since.is_absolute() {
-            return None;
-        }
-        match since.extract_metric() {
-            Some((SinceType::Timestamp, secs)) => Some(secs),
-            _ => None,
-        }
-    });
+    let first_abs_ts_secs = tx
+        .inputs()
+        .into_iter()
+        .find_map(|input| absolute_expiry_secs(input.since().unpack()));
     match htlc_unlock_mode {
         Some(1) => {
             if let Some(ts_secs) = first_abs_ts_secs {
                 return Err(fail(
                     tx,
-                    CheckedTxKind::Settlement,
+                    kind,
                     format!(
                         "preimage HTLC unlock must not carry an absolute-timestamp input since ({ts_secs}s)"
                     ),
@@ -775,7 +745,7 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
                 Some(actual_secs) => {
                     return Err(fail(
                         tx,
-                        CheckedTxKind::Settlement,
+                        kind,
                         format!(
                             "first absolute-timestamp input since ({actual_secs}s) < required HTLC expiry ({required_secs}s)"
                         ),
@@ -784,7 +754,7 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
                 None => {
                     return Err(fail(
                         tx,
-                        CheckedTxKind::Settlement,
+                        kind,
                         "finalized expiry HTLC unlock missing an absolute-timestamp input since",
                     ));
                 }
@@ -795,244 +765,225 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
 
     if has_party_unlock {
         let party_amount = u128::from_le_bytes(our_slot[20..36].try_into().unwrap());
-        total_unlocked = total_unlocked.checked_add(party_amount).ok_or_else(|| {
-            fail(
-                tx,
-                CheckedTxKind::Settlement,
-                "unlocked total amount overflow",
-            )
-        })?;
+        total_unlocked = total_unlocked
+            .checked_add(party_amount)
+            .ok_or_else(|| fail(tx, kind, "unlocked total amount overflow"))?;
     }
 
     let counterparty_unsettled = counterparty_slot != [0u8; 36];
     let two_parties_all_settled = has_party_unlock && !counterparty_unsettled;
-    let unlocked_indices: HashSet<usize> = unlocks
-        .iter()
-        .filter(|u| u.unlock_type < 0xFE)
-        .map(|u| usize::from(u.unlock_type))
-        .collect();
+    Ok(UnlockedSummary {
+        party_unlock_type,
+        counterparty_unsettled,
+        two_parties_all_settled,
+        unlocked_indices,
+        total_unlocked,
+    })
+}
 
-    // Enforce `two_parties_all_settled` pending-TLC safety invariant.
-    if has_party_unlock && counterparty_unsettled {
-        if pending_htlc_count != ctx.expected_pending_tlc_count {
+fn verify_settlement_party_safety<F: Fn(usize) -> bool>(
+    tx: &TransactionView,
+    ctx: &SettlementTxInvariantContext<'_, F>,
+    parsed: &ParsedSettlement<'_>,
+    summary: &UnlockedSummary,
+) -> Result<(), TxInvariantViolation> {
+    let kind = CheckedTxKind::Settlement;
+    if summary.party_unlock_type.is_none() || !summary.counterparty_unsettled {
+        return Ok(());
+    }
+    ensure_inv!(
+        parsed.pending_htlc_count == ctx.expected_pending_tlc_count,
+        tx,
+        kind,
+        "settlement tx pending HTLC count ({}) does not match tracked TLCs ({})",
+        parsed.pending_htlc_count,
+        ctx.expected_pending_tlc_count
+    );
+    for (i, htlc_bytes) in parsed.htlcs_bytes.chunks_exact(parsed.htlc_len).enumerate() {
+        if summary.unlocked_indices.contains(&i) {
+            continue;
+        }
+        let is_offered = (htlc_bytes[0] & 0b0000_0001) == 0;
+        let raw_expiry = u64::from_le_bytes(
+            htlc_bytes[parsed.htlc_len - 8..parsed.htlc_len]
+                .try_into()
+                .unwrap(),
+        );
+        let Some(expiry_ms) = absolute_expiry_secs(raw_expiry).and_then(|s| s.checked_mul(1000))
+        else {
             return Err(fail(
                 tx,
-                CheckedTxKind::Settlement,
+                kind,
+                format!("unsafe party settlement tx: remaining pending TLC #{i} has non-timestamp expiry"),
+            ));
+        };
+        ensure_inv!(
+            is_offered != ctx.for_remote,
+            tx,
+            kind,
+            "unsafe party settlement tx: locally refundable Offered TLC #{i} remains unsettled while counterparty balance slot is non-zero"
+        );
+        ensure_inv!(
+            !(ctx.has_verified_preimage)(i),
+            tx,
+            kind,
+            "unsafe party settlement tx: Received TLC #{i} with verified preimage remains unsettled while counterparty balance slot is non-zero"
+        );
+        if ctx.current_time <= expiry_ms {
+            return Err(fail_transient(
+                tx,
+                kind,
                 format!(
-                    "settlement tx pending HTLC count ({pending_htlc_count}) does not match tracked TLCs ({})",
-                    ctx.expected_pending_tlc_count
+                    "unsafe party settlement tx: remaining pending TLC #{i} is unexpired ({} <= {expiry_ms}) while counterparty balance slot is non-zero",
+                    ctx.current_time
                 ),
             ));
         }
-
-        for (i, htlc_bytes) in htlcs_bytes.chunks_exact(htlc_len).enumerate() {
-            if unlocked_indices.contains(&i) {
-                continue;
-            }
-            let htlc_type = htlc_bytes[0];
-            let is_offered = (htlc_type & 0b0000_0001) == 0;
-            let raw_expiry =
-                u64::from_le_bytes(htlc_bytes[htlc_len - 8..htlc_len].try_into().unwrap());
-            let Some(expiry_ms) = absolute_expiry_ms(raw_expiry) else {
-                return Err(fail(
-                    tx,
-                    CheckedTxKind::Settlement,
-                    format!(
-                        "unsafe party settlement tx: remaining pending TLC #{i} has non-timestamp expiry"
-                    ),
-                ));
-            };
-            if ctx.current_time <= expiry_ms {
-                return Err(fail(
-                    tx,
-                    CheckedTxKind::Settlement,
-                    format!(
-                        "unsafe party settlement tx: remaining pending TLC #{i} is unexpired ({} <= {expiry_ms}) while counterparty balance slot is non-zero",
-                        ctx.current_time
-                    ),
-                ));
-            }
-            if is_offered == ctx.for_remote {
-                return Err(fail(
-                    tx,
-                    CheckedTxKind::Settlement,
-                    format!(
-                        "unsafe party settlement tx: locally refundable Offered TLC #{i} remains unsettled while counterparty balance slot is non-zero"
-                    ),
-                ));
-            }
-            if (ctx.has_verified_preimage)(i) {
-                return Err(fail(
-                    tx,
-                    CheckedTxKind::Settlement,
-                    format!(
-                        "unsafe party settlement tx: Received TLC #{i} with verified preimage remains unsettled while counterparty balance slot is non-zero"
-                    ),
-                ));
-            }
-        }
     }
+    Ok(())
+}
 
-    // Enforce UDT/CKB conservation, no `saturating_sub` underflow, and successor output[0]
-    // lock/capacity/UDT invariants (C-P0-1, C-P0-2, C-P0-3, C-P1-1).
+fn verify_settlement_outputs<F: Fn(usize) -> bool>(
+    tx: &TransactionView,
+    ctx: &SettlementTxInvariantContext<'_, F>,
+    parsed: &ParsedSettlement<'_>,
+    summary: &UnlockedSummary,
+) -> Result<(), TxInvariantViolation> {
+    let kind = CheckedTxKind::Settlement;
     let is_udt = ctx.input_output.type_().to_opt().is_some();
     let input_amount: u128 = if is_udt {
-        if ctx.input_data.len() < 16 {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                "UDT commitment input cell data shorter than 16 bytes",
-            ));
-        }
+        ensure_inv!(
+            ctx.input_data.len() >= 16,
+            tx,
+            kind,
+            "UDT commitment input cell data shorter than 16 bytes"
+        );
         u128::from_le_bytes(ctx.input_data[0..16].try_into().unwrap())
     } else {
         u128::from(Unpack::<u64>::unpack(&ctx.input_output.capacity()))
     };
 
-    if !two_parties_all_settled && total_unlocked > input_amount {
-        return Err(fail(
-            tx,
-            CheckedTxKind::Settlement,
-            format!(
-                "unlocked amount ({total_unlocked}) exceeds commitment input amount ({input_amount}), which would underflow saturating_sub"
-            ),
-        ));
-    }
+    ensure_inv!(
+        summary.two_parties_all_settled || summary.total_unlocked <= input_amount,
+        tx,
+        kind,
+        "unlocked amount ({}) exceeds commitment input amount ({input_amount}), which would underflow saturating_sub",
+        summary.total_unlocked
+    );
 
-    let new_amount = input_amount.saturating_sub(total_unlocked);
-    if !two_parties_all_settled && new_amount > 0 {
-        if tx.outputs().len() < 2 {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                "non-terminal settlement tx must include both successor commitment cell and payout output",
-            ));
-        }
+    let new_amount = input_amount.saturating_sub(summary.total_unlocked);
+    if !summary.two_parties_all_settled {
+        ensure_inv!(
+            tx.outputs().len() >= 2,
+            tx,
+            kind,
+            "non-terminal settlement tx must include both successor commitment cell and payout output"
+        );
         let output0 = tx.outputs().get(0).expect("outputs.len() >= 2");
-        if output0.lock().code_hash() != ctx.input_output.lock().code_hash()
-            || output0.lock().hash_type() != ctx.input_output.lock().hash_type()
-        {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                "successor commitment output[0] lock script code_hash/hash_type differs from input",
-            ));
-        }
-        let remaining_htlc_count = pending_htlc_count - unlocked_indices.len();
+        ensure_inv!(
+            output0.lock().code_hash() == ctx.input_output.lock().code_hash()
+                && output0.lock().hash_type() == ctx.input_output.lock().hash_type(),
+            tx,
+            kind,
+            "successor commitment output[0] lock script code_hash/hash_type differs from input"
+        );
+
+        let remaining_htlc_count = parsed.pending_htlc_count - summary.unlocked_indices.len();
         let mut new_settlement_script =
-            Vec::with_capacity(1 + remaining_htlc_count * htlc_len + 72);
+            Vec::with_capacity(1 + remaining_htlc_count * parsed.htlc_len + 72);
         new_settlement_script.push(remaining_htlc_count as u8);
-        for (i, htlc_bytes) in htlcs_bytes.chunks_exact(htlc_len).enumerate() {
-            if !unlocked_indices.contains(&i) {
+        for (i, htlc_bytes) in parsed.htlcs_bytes.chunks_exact(parsed.htlc_len).enumerate() {
+            if !summary.unlocked_indices.contains(&i) {
                 new_settlement_script.extend_from_slice(htlc_bytes);
             }
         }
-        let party_unlock_type = party_unlock_positions
-            .first()
-            .map(|&pos| unlocks[pos].unlock_type);
-        if party_unlock_type == Some(0xFE) {
+        if summary.party_unlock_type == Some(0xFE) {
             new_settlement_script.extend_from_slice(&[0u8; 36]);
         } else {
-            new_settlement_script.extend_from_slice(remote_slot);
+            new_settlement_script.extend_from_slice(parsed.remote_slot);
         }
-        if party_unlock_type == Some(0xFF) {
+        if summary.party_unlock_type == Some(0xFF) {
             new_settlement_script.extend_from_slice(&[0u8; 36]);
         } else {
-            new_settlement_script.extend_from_slice(local_slot);
+            new_settlement_script.extend_from_slice(parsed.local_slot);
         }
         let expected_new_hash = blake2b_256(&new_settlement_script);
 
         let output0_args = output0.lock().args().raw_data();
-        if output0_args.len() != input_args.len()
-            || output0_args[0..36] != input_args[0..36]
-            || output0_args[36..56] != expected_new_hash[0..20]
-            || output0_args[56] != 0x01
-            || output0_args[57..] != input_args[57..]
-        {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                "successor commitment output[0] lock args do not match expected updated settlement script",
-            ));
-        }
+        ensure_inv!(
+            output0_args.len() == parsed.input_args.len()
+                && output0_args[0..36] == parsed.input_args[0..36]
+                && output0_args[36..56] == expected_new_hash[0..20]
+                && output0_args[56] == 0x01
+                && output0_args[57..] == parsed.input_args[57..],
+            tx,
+            kind,
+            "successor commitment output[0] lock args do not match expected updated settlement script"
+        );
+
         if is_udt {
-            if output0.type_() != ctx.input_output.type_() {
-                return Err(fail(
-                    tx,
-                    CheckedTxKind::Settlement,
-                    "UDT successor commitment output[0] type script differs from input",
-                ));
-            }
+            ensure_inv!(
+                output0.type_() == ctx.input_output.type_(),
+                tx,
+                kind,
+                "UDT successor commitment output[0] type script differs from input"
+            );
             let out0_data = tx
                 .outputs_data()
                 .get(0)
                 .expect("outputs_data matches")
                 .raw_data();
-            if out0_data.len() < 16 {
-                return Err(fail(
-                    tx,
-                    CheckedTxKind::Settlement,
-                    "UDT successor commitment output[0] data shorter than 16 bytes",
-                ));
-            }
+            ensure_inv!(
+                out0_data.len() >= 16,
+                tx,
+                kind,
+                "UDT successor commitment output[0] data shorter than 16 bytes"
+            );
             let out0_amount = u128::from_le_bytes(out0_data[0..16].try_into().unwrap());
-            if out0_amount != new_amount {
-                return Err(fail(
-                    tx,
-                    CheckedTxKind::Settlement,
-                    format!(
-                        "UDT successor output[0] amount ({out0_amount}) != expected remaining ({new_amount})"
-                    ),
-                ));
-            }
+            ensure_inv!(
+                out0_amount == new_amount,
+                tx,
+                kind,
+                "UDT successor output[0] amount ({out0_amount}) != expected remaining ({new_amount})"
+            );
             let out0_cap: u64 = output0.capacity().unpack();
             let in_cap: u64 = ctx.input_output.capacity().unpack();
-            if !has_party_unlock {
-                if out0_cap != in_cap {
-                    return Err(fail(
-                        tx,
-                        CheckedTxKind::Settlement,
-                        format!(
-                            "UDT TLC-only settlement successor capacity ({out0_cap}) != input capacity ({in_cap})"
-                        ),
-                    ));
-                }
+            if summary.party_unlock_type.is_none() {
+                ensure_inv!(
+                    out0_cap == in_cap,
+                    tx,
+                    kind,
+                    "UDT TLC-only settlement successor capacity ({out0_cap}) != input capacity ({in_cap})"
+                );
             } else {
                 let min_cap = output0
                     .occupied_capacity(Capacity::bytes(16).expect("16 bytes"))
                     .map_err(|err| {
                         fail(
                             tx,
-                            CheckedTxKind::Settlement,
+                            kind,
                             format!("UDT successor occupied capacity overflow: {err}"),
                         )
                     })?
                     .as_u64();
-                if out0_cap != min_cap {
-                    return Err(fail(
-                        tx,
-                        CheckedTxKind::Settlement,
-                        format!(
-                            "UDT party settlement successor capacity ({out0_cap}) != min occupied capacity ({min_cap})"
-                        ),
-                    ));
-                }
+                ensure_inv!(
+                    out0_cap == min_cap,
+                    tx,
+                    kind,
+                    "UDT party settlement successor capacity ({out0_cap}) != min occupied capacity ({min_cap})"
+                );
             }
         } else {
             let out0_cap = u128::from(Unpack::<u64>::unpack(&output0.capacity()));
-            if out0_cap != new_amount {
-                return Err(fail(
-                    tx,
-                    CheckedTxKind::Settlement,
-                    format!(
-                        "CKB successor output[0] capacity ({out0_cap}) != expected remaining ({new_amount})"
-                    ),
-                ));
-            }
+            ensure_inv!(
+                out0_cap == new_amount,
+                tx,
+                kind,
+                "CKB successor output[0] capacity ({out0_cap}) != expected remaining ({new_amount})"
+            );
         }
     }
 
-    // UDT conservation across all outputs: prevent silent UDT burn (C-P0-1).
     if is_udt {
         let mut total_out_udt: u128 = 0;
         for (i, (output, data)) in tx
@@ -1043,36 +994,25 @@ fn verify_settlement_witness_invariants<F: Fn(usize) -> bool>(
         {
             if output.type_() == ctx.input_output.type_() {
                 let raw_data = data.raw_data();
-                if raw_data.len() < 16 {
-                    return Err(fail(
-                        tx,
-                        CheckedTxKind::Settlement,
-                        format!("UDT settlement output[{i}] data shorter than 16 bytes"),
-                    ));
-                }
+                ensure_inv!(
+                    raw_data.len() >= 16,
+                    tx,
+                    kind,
+                    "UDT settlement output[{i}] data shorter than 16 bytes"
+                );
                 let amt = u128::from_le_bytes(raw_data[0..16].try_into().unwrap());
-                total_out_udt = total_out_udt.checked_add(amt).ok_or_else(|| {
-                    fail(
-                        tx,
-                        CheckedTxKind::Settlement,
-                        "UDT settlement output amount sum overflow",
-                    )
-                })?;
+                total_out_udt = total_out_udt
+                    .checked_add(amt)
+                    .ok_or_else(|| fail(tx, kind, "UDT settlement output amount sum overflow"))?;
             }
         }
-        if total_out_udt != input_amount {
-            return Err(fail(
-                tx,
-                CheckedTxKind::Settlement,
-                format!(
-                    "UDT settlement outputs sum ({total_out_udt}) != input amount ({input_amount})"
-                ),
-            ));
-        }
+        ensure_inv!(
+            total_out_udt == input_amount,
+            tx,
+            kind,
+            "UDT settlement outputs sum ({total_out_udt}) != input amount ({input_amount})"
+        );
     }
-
-    // Silence unused field warning on signature slice when finalized == false.
-    let _ = unlocks.first().map(|u| u.signature.len());
 
     Ok(())
 }
@@ -1084,51 +1024,57 @@ fn verify_common_structure(
     // Unit-test `MockChainActor::Fund` synthesizes coinbase-style 0-input funding txs;
     // all production funding txs and all non-funding txs must have at least one input.
     #[cfg(test)]
-    let allow_empty_inputs = matches!(kind, CheckedTxKind::Funding | CheckedTxKind::TestGeneric);
+    let allow_empty_inputs = matches!(kind, CheckedTxKind::Funding);
     #[cfg(not(test))]
     let allow_empty_inputs = false;
-    if !allow_empty_inputs && tx.inputs().is_empty() {
-        return Err(fail(tx, kind, "transaction has no inputs"));
-    }
+    ensure_inv!(
+        allow_empty_inputs || !tx.inputs().is_empty(),
+        tx,
+        kind,
+        "transaction has no inputs"
+    );
 
-    // Check for duplicate input OutPoints (C-P1-5 / F-P1-3).
     let mut seen_inputs = HashSet::with_capacity(tx.inputs().len());
     for input in tx.inputs() {
-        if !seen_inputs.insert(input.previous_output()) {
-            return Err(fail(
-                tx,
-                kind,
-                "transaction contains duplicate input outpoint",
-            ));
-        }
-    }
-
-    // Check for duplicate CellDeps (F-P0-4); in production also require non-empty cell_deps.
-    #[cfg(not(test))]
-    if tx.cell_deps().is_empty() {
-        return Err(fail(tx, kind, "transaction has empty cell_deps"));
-    }
-    let mut seen_deps = HashSet::with_capacity(tx.cell_deps().len());
-    for dep in tx.cell_deps() {
-        if !seen_deps.insert(dep) {
-            return Err(fail(tx, kind, "transaction contains duplicate cell_dep"));
-        }
-    }
-
-    if tx.outputs().is_empty() {
-        return Err(fail(tx, kind, "transaction has no outputs"));
-    }
-    if tx.outputs().len() != tx.outputs_data().len() {
-        return Err(fail(
+        ensure_inv!(
+            seen_inputs.insert(input.previous_output()),
             tx,
             kind,
-            format!(
-                "outputs length ({}) != outputs_data length ({})",
-                tx.outputs().len(),
-                tx.outputs_data().len()
-            ),
-        ));
+            "transaction contains duplicate input outpoint"
+        );
     }
+
+    #[cfg(not(test))]
+    ensure_inv!(
+        !tx.cell_deps().is_empty(),
+        tx,
+        kind,
+        "transaction has empty cell_deps"
+    );
+    let mut seen_deps = HashSet::with_capacity(tx.cell_deps().len());
+    for dep in tx.cell_deps() {
+        ensure_inv!(
+            seen_deps.insert(dep),
+            tx,
+            kind,
+            "transaction contains duplicate cell_dep"
+        );
+    }
+
+    ensure_inv!(
+        !tx.outputs().is_empty(),
+        tx,
+        kind,
+        "transaction has no outputs"
+    );
+    ensure_inv!(
+        tx.outputs().len() == tx.outputs_data().len(),
+        tx,
+        kind,
+        "outputs length ({}) != outputs_data length ({})",
+        tx.outputs().len(),
+        tx.outputs_data().len()
+    );
     for (i, (output, data)) in tx
         .outputs()
         .into_iter()
@@ -1153,13 +1099,12 @@ fn verify_common_structure(
                 )
             })?
             .as_u64();
-        if cap < occupied {
-            return Err(fail(
-                tx,
-                kind,
-                format!("output[{i}] capacity ({cap}) < occupied capacity ({occupied})"),
-            ));
-        }
+        ensure_inv!(
+            cap >= occupied,
+            tx,
+            kind,
+            "output[{i}] capacity ({cap}) < occupied capacity ({occupied})"
+        );
     }
     Ok(())
 }
@@ -1168,33 +1113,28 @@ fn verify_funding_spend_inputs(
     tx: &TransactionView,
     kind: CheckedTxKind,
 ) -> Result<(), TxInvariantViolation> {
-    if tx.inputs().len() != 1 {
-        return Err(fail(
-            tx,
-            kind,
-            format!(
-                "funding-lock spend must have exactly 1 input, got {}",
-                tx.inputs().len()
-            ),
-        ));
-    }
+    ensure_inv!(
+        tx.inputs().len() == 1,
+        tx,
+        kind,
+        "funding-lock spend must have exactly 1 input, got {}",
+        tx.inputs().len()
+    );
     let input0 = tx.inputs().get(0).expect("inputs.len() == 1");
     let out_index: u32 = input0.previous_output().index().unpack();
-    if out_index != 0 {
-        return Err(fail(
-            tx,
-            kind,
-            format!("funding-lock input[0] previous_output index must be 0, got {out_index}"),
-        ));
-    }
+    ensure_inv!(
+        out_index == 0,
+        tx,
+        kind,
+        "funding-lock input[0] previous_output index must be 0, got {out_index}"
+    );
     let since: u64 = input0.since().unpack();
-    if since != 0 {
-        return Err(fail(
-            tx,
-            kind,
-            format!("funding-lock spend input[0] must not be timelocked (since={since})"),
-        ));
-    }
+    ensure_inv!(
+        since == 0,
+        tx,
+        kind,
+        "funding-lock spend input[0] must not be timelocked (since={since})"
+    );
     Ok(())
 }
 
@@ -1206,40 +1146,33 @@ fn verify_funding_spend_witness(
     if tx.witnesses().is_empty() {
         return Ok(());
     }
-    if tx.witnesses().len() != 1 {
-        return Err(fail(
-            tx,
-            kind,
-            format!(
-                "funding-lock spend must have exactly 1 witness, got {}",
-                tx.witnesses().len()
-            ),
-        ));
-    }
+    ensure_inv!(
+        tx.witnesses().len() == 1,
+        tx,
+        kind,
+        "funding-lock spend must have exactly 1 witness, got {}",
+        tx.witnesses().len()
+    );
     let raw = tx
         .witnesses()
         .get(0)
         .expect("witnesses.len() == 1")
         .raw_data();
-    if raw.len() != FUNDING_LOCK_WITNESS_LEN || !raw.starts_with(&XUDT_COMPATIBLE_WITNESS) {
-        return Err(fail(
-            tx,
-            kind,
-            format!(
-                "funding-lock witness[0] invalid length ({}) or missing XUDT_COMPATIBLE_WITNESS prefix",
-                raw.len()
-            ),
-        ));
-    }
+    ensure_inv!(
+        raw.len() == FUNDING_LOCK_WITNESS_LEN && raw.starts_with(&XUDT_COMPATIBLE_WITNESS),
+        tx,
+        kind,
+        "funding-lock witness[0] invalid length ({}) or missing XUDT_COMPATIBLE_WITNESS prefix",
+        raw.len()
+    );
     let pubkey_bytes = &raw[16..48];
     let sig_bytes = &raw[48..112];
-    if pubkey_bytes == [0u8; 32] || sig_bytes == [0u8; 64] {
-        return Err(fail(
-            tx,
-            kind,
-            "funding-lock witness[0] contains zeroed pubkey or signature",
-        ));
-    }
+    ensure_inv!(
+        pubkey_bytes != [0u8; 32] && sig_bytes != [0u8; 64],
+        tx,
+        kind,
+        "funding-lock witness[0] contains zeroed pubkey or signature"
+    );
     let xonly = XOnlyPublicKey::from_slice(pubkey_bytes).map_err(|err| {
         fail(
             tx,
@@ -1255,16 +1188,13 @@ fn verify_funding_spend_witness(
         )
     })?;
     let msg = compute_tx_message(tx);
-    SECP256K1
-        .verify_schnorr(&sig, &msg, &xonly)
-        .map_err(|err| {
-            fail(
-                tx,
-                kind,
-                format!("funding-lock witness[0] Schnorr signature verification failed: {err}"),
-            )
-        })?;
-    Ok(())
+    SECP256K1.verify_schnorr(&sig, &msg, &xonly).map_err(|err| {
+        fail(
+            tx,
+            kind,
+            format!("funding-lock witness[0] Schnorr signature verification failed: {err}"),
+        )
+    })
 }
 
 fn verify_asset_data_layout(
@@ -1275,25 +1205,21 @@ fn verify_asset_data_layout(
     data: &[u8],
 ) -> Result<(), TxInvariantViolation> {
     if output.type_().to_opt().is_some() {
-        if data.len() < 16 {
-            return Err(fail(
-                tx,
-                kind,
-                format!(
-                    "UDT output[{output_index}] data length ({}) < 16 bytes",
-                    data.len()
-                ),
-            ));
-        }
-    } else if !data.is_empty() {
-        return Err(fail(
+        ensure_inv!(
+            data.len() >= 16,
             tx,
             kind,
-            format!(
-                "plain CKB output[{output_index}] unexpectedly has {} bytes of data",
-                data.len()
-            ),
-        ));
+            "UDT output[{output_index}] data length ({}) < 16 bytes",
+            data.len()
+        );
+    } else {
+        ensure_inv!(
+            data.is_empty(),
+            tx,
+            kind,
+            "plain CKB output[{output_index}] unexpectedly has {} bytes of data",
+            data.len()
+        );
     }
     Ok(())
 }
@@ -1326,16 +1252,9 @@ fn parse_relative_delay_epoch(raw_delay: u64) -> Result<EpochNumberWithFraction,
     }
 }
 
-fn verify_valid_delay_epoch(
-    tx: &TransactionView,
-    kind: CheckedTxKind,
-    raw_delay: u64,
-) -> Result<EpochNumberWithFraction, TxInvariantViolation> {
-    parse_relative_delay_epoch(raw_delay)
-        .map_err(|reason| fail(tx, kind, format!("commitment {reason}")))
-}
-
-fn mul_epoch_fraction(
+/// Multiplies a commitment `delay_epoch` by `numerator / denominator`, matching `commitment-lock`'s
+/// epoch normalization and bounds checks.
+pub(crate) fn mul_epoch_fraction(
     delay: EpochNumberWithFraction,
     numerator: u64,
     denominator: u64,
@@ -1356,10 +1275,19 @@ fn mul_epoch_fraction(
     } else {
         1
     };
+    let scaled_index = new_numerator / scale_factor;
+    let scaled_length = new_denominator / scale_factor;
+    if new_integer >= EpochNumberWithFraction::NUMBER_MAXIMUM_VALUE
+        || scaled_index >= EpochNumberWithFraction::INDEX_MAXIMUM_VALUE
+        || scaled_length == 0
+        || scaled_length >= EpochNumberWithFraction::LENGTH_MAXIMUM_VALUE
+    {
+        return None;
+    }
     Some(EpochNumberWithFraction::new(
         new_integer,
-        new_numerator / scale_factor,
-        new_denominator / scale_factor,
+        scaled_index,
+        scaled_length,
     ))
 }
 
@@ -1374,10 +1302,6 @@ fn absolute_expiry_secs(raw_since: u64) -> Option<u64> {
     }
 }
 
-fn absolute_expiry_ms(raw_since: u64) -> Option<u64> {
-    absolute_expiry_secs(raw_since)?.checked_mul(1000)
-}
-
 fn fail(
     tx: &TransactionView,
     kind: CheckedTxKind,
@@ -1387,14 +1311,23 @@ fn fail(
         kind,
         tx_hash: tx.hash(),
         reason: reason.into(),
+        transient: false,
     };
     error!("{violation}");
-    #[cfg(not(target_arch = "wasm32"))]
-    if matches!(
-        std::env::var("FIBER_STRICT_TX_INVARIANTS").as_deref(),
-        Ok("1" | "true" | "TRUE")
-    ) {
-        panic!("{violation}");
-    }
+    violation
+}
+
+fn fail_transient(
+    tx: &TransactionView,
+    kind: CheckedTxKind,
+    reason: impl Into<String>,
+) -> TxInvariantViolation {
+    let violation = TxInvariantViolation {
+        kind,
+        tx_hash: tx.hash(),
+        reason: reason.into(),
+        transient: true,
+    };
+    error!("{violation}");
     violation
 }
