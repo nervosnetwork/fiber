@@ -2661,7 +2661,7 @@ where
                     self.network,
                     format!(
                         "after on_remove_tlc_event session_status: {:?}",
-                        payment_session.status
+                        payment_session.effective_status(&self.store)
                     )
                 );
             }
