@@ -7392,8 +7392,10 @@ impl ChannelActorState {
     }
 
     fn try_create_channel_update_message(&mut self) -> Option<ChannelUpdate> {
-        if !self.is_public() {
-            debug!("Ignoring non-public channel update");
+        // The payer republishes an update attached to a TLC error on its own.
+        // Do not attach one if peers cannot query its channel announcement.
+        if !self.can_broadcast_public_channel_gossip() {
+            debug!("Ignoring channel update without a queryable announcement");
             return None;
         }
 

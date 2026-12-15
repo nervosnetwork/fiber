@@ -161,7 +161,8 @@ fn test_zero_values_disable_corresponding_limiters() {
 
 #[test]
 fn test_gossip_policy_config_deserializes_partial_defaults() {
-    let burst = crate::fiber::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE;
+    // An explicit positive override must not be replaced with the default.
+    let burst = 2 * crate::fiber::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE;
     let config: GossipPolicyConfig = serde_json::from_str(&format!(
         r#"{{"ban":{{"threshold":0}},"outbound_peer":{{"burst_bytes":{burst}}}}}"#
     ))

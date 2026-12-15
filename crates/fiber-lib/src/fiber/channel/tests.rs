@@ -116,6 +116,37 @@ async fn test_oversized_public_channel_ready_does_not_broadcast_standalone_updat
     // not publish an orphan standalone CU for an unqueryable CA.
     state.broadcast_channel_update(&myself);
     assert!(state.scheduled_channel_update_handle.is_none());
+
+    // An update-bearing AddTlc failure is forwarded by the payer as a
+    // standalone CU. It must not advertise a channel whose CA is unqueryable.
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let (network, network_task) = Actor::spawn(None, PaymentNoticeCounter, ())
+        .await
+        .expect("start network mailbox");
+    let actor = ChannelActor::new(
+        state.local_pubkey,
+        state.remote_pubkey,
+        network.clone(),
+        store,
+        None,
+    );
+    let failure = actor.get_tlc_error(&mut state, &ProcessingChannelError::TlcAmountExceedLimit);
+    assert!(failure.error_code.is_update());
+    assert!(matches!(
+        failure.extra_data,
+        Some(fiber_types::TlcErrData::ChannelFailed {
+            channel_update: None,
+            ..
+        })
+    ));
+    assert!(state
+        .public_channel_info
+        .as_ref()
+        .expect("public channel")
+        .channel_update
+        .is_none());
+    network.stop(None);
+    network_task.await.expect("network mailbox stopped");
     myself.stop(None);
     task.await.expect("channel mailbox stopped");
 }

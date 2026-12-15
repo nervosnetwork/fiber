@@ -1,4 +1,8 @@
-use ckb_types::{bytes::Bytes, packed::Script, prelude::{Builder, Entity, Pack}};
+use ckb_types::{
+    bytes::Bytes,
+    packed::Script,
+    prelude::{Builder, Entity, Pack},
+};
 use fiber_types::sample::{deterministic_privkey, StoreSample};
 use fiber_types::schema::{BROADCAST_MESSAGE_PREFIX, BROADCAST_MESSAGE_TIMESTAMP_PREFIX};
 use fiber_types::{
@@ -108,7 +112,10 @@ fn put_announcement(store: &crate::Store, announcement: &NodeAnnouncement) {
     );
 }
 
-fn channel_messages(seed: u64, args_len: usize) -> (ChannelAnnouncement, ChannelUpdate, ChannelUpdate) {
+fn channel_messages(
+    seed: u64,
+    args_len: usize,
+) -> (ChannelAnnouncement, ChannelUpdate, ChannelUpdate) {
     let samples = BroadcastMessage::samples(seed);
     let BroadcastMessage::ChannelAnnouncement(mut announcement) = samples[0].clone() else {
         unreachable!("first sample is a channel announcement")
@@ -194,25 +201,45 @@ fn test_migration_prunes_unqueryable_channel_and_both_dependent_updates() {
 
     migrate(&store);
 
-    assert!(store.get(channel_message_key(11, BroadcastMessageID::ChannelAnnouncement(
-        oversized.channel_outpoint.clone()
-    ))).is_none());
+    assert!(store
+        .get(channel_message_key(
+            11,
+            BroadcastMessageID::ChannelAnnouncement(oversized.channel_outpoint.clone())
+        ))
+        .is_none());
     for update in [&old_node1, &old_node2] {
-        assert!(store.get(channel_message_key(update.timestamp, BroadcastMessageID::ChannelUpdate(
-            oversized.channel_outpoint.clone()
-        ))).is_none(), "a fresh peer must not receive an orphan signed update");
+        assert!(
+            store
+                .get(channel_message_key(
+                    update.timestamp,
+                    BroadcastMessageID::ChannelUpdate(oversized.channel_outpoint.clone())
+                ))
+                .is_none(),
+            "a fresh peer must not receive an orphan signed update"
+        );
     }
     assert!(store.get(channel_index_key(&oversized)).is_none());
-    assert!(store.get(channel_message_key(12, BroadcastMessageID::ChannelAnnouncement(
-        valid.channel_outpoint.clone()
-    ))).is_some());
+    assert!(store
+        .get(channel_message_key(
+            12,
+            BroadcastMessageID::ChannelAnnouncement(valid.channel_outpoint.clone())
+        ))
+        .is_some());
     for update in [&valid_node1, &valid_node2] {
-        assert!(store.get(channel_message_key(update.timestamp, BroadcastMessageID::ChannelUpdate(
-            valid.channel_outpoint.clone()
-        ))).is_some());
+        assert!(store
+            .get(channel_message_key(
+                update.timestamp,
+                BroadcastMessageID::ChannelUpdate(valid.channel_outpoint.clone())
+            ))
+            .is_some());
     }
     assert!(store.get(channel_index_key(&valid)).is_some());
-    assert_eq!(store.prefix_iterator(vec![BROADCAST_MESSAGE_PREFIX]).count(), 3);
+    assert_eq!(
+        store
+            .prefix_iterator(vec![BROADCAST_MESSAGE_PREFIX])
+            .count(),
+        3
+    );
 }
 
 #[test]
@@ -305,13 +332,7 @@ fn test_migration_limits_delete_batch_bytes() {
     }
     for seed in 300..330 {
         let (channel, node1_update, node2_update) = channel_messages(seed, 132_650);
-        put_channel_messages(
-            &store,
-            &channel,
-            seed,
-            &node1_update,
-            &node2_update,
-        );
+        put_channel_messages(&store, &channel, seed, &node1_update, &node2_update);
     }
     MigrationObj::new()
         .migrate(&BoundedBatchStore(&store))

@@ -7,9 +7,7 @@
 use bincode::Options;
 use ckb_types::prelude::Entity;
 use fiber_types::schema::{BROADCAST_MESSAGE_PREFIX, BROADCAST_MESSAGE_TIMESTAMP_PREFIX};
-use fiber_types::{
-    BroadcastMessage, MAX_CHANNEL_ANNOUNCEMENT_BYTES, MAX_NODE_ANNOUNCEMENT_BYTES,
-};
+use fiber_types::{BroadcastMessage, MAX_CHANNEL_ANNOUNCEMENT_BYTES, MAX_NODE_ANNOUNCEMENT_BYTES};
 use tracing::info;
 
 use crate::migration::{Migration, MigrationStore};
@@ -67,7 +65,11 @@ impl Migration for MigrationObj {
                 (BroadcastMessage::ChannelAnnouncement(_), CHANNEL_ANNOUNCEMENT_TAG) => {
                     MAX_CHANNEL_ANNOUNCEMENT_BYTES
                 }
-                _ => return Err("Gossip announcement cursor contains another message type".to_owned()),
+                _ => {
+                    return Err(
+                        "Gossip announcement cursor contains another message type".to_owned()
+                    )
+                }
             };
             let encoded: fiber_types::gen::gossip::BroadcastMessage = message.into();
             if encoded.as_slice().len() <= max_len {
@@ -85,7 +87,10 @@ impl Migration for MigrationObj {
                     index.as_slice() == &record_deletes[0][1..9]
                 } else {
                     if index.len() != 24 {
-                        return Err(format!("Invalid channel timestamp index length: {}", index.len()));
+                        return Err(format!(
+                            "Invalid channel timestamp index length: {}",
+                            index.len()
+                        ));
                     }
                     index[..8] == record_deletes[0][1..9]
                 };
@@ -127,7 +132,10 @@ impl Migration for MigrationObj {
         if !deletes.is_empty() {
             store.write_batch(&[], &deletes);
         }
-        info!(removed_nodes, removed_channels, "Pruned oversized legacy gossip announcements");
+        info!(
+            removed_nodes,
+            removed_channels, "Pruned oversized legacy gossip announcements"
+        );
         Ok(())
     }
 }
