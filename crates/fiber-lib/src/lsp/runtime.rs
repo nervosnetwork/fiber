@@ -36,12 +36,14 @@ use super::{HostedTenantRecord, LspConfig, TenantId};
 
 const IDLE_CHECK_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_EVICTION_PASS_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+const STOP_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A running tenant-scoped Fiber runtime. It reuses the channel/payment
 /// coordinator but has no listening P2P endpoint or gossip service.
 pub struct HostedTenantRuntime {
     /// Local Fiber protocol identity. The runtime is not a public network node.
     pub tenant_pubkey: Pubkey,
+    generation: u64,
     runtime_actor: FiberActorRef,
     pub public_network_actor: Option<ActorRef<NetworkActorMessage>>,
     rpc_context: Option<HostedTenantRpcContext>,
@@ -66,13 +68,38 @@ async fn is_actor_idle_within(runtime_actor: FiberActorRef, timeout_ms: u64) -> 
     }
 }
 
+async fn try_stop_actor_if_idle_within(
+    runtime_actor: FiberActorRef,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    ractor::call_t!(
+        runtime_actor,
+        |reply| FiberActorMessage::new_command(FiberActorCommand::TryStopHostedTenantIfIdle(reply)),
+        timeout_ms
+    )
+    .map_err(|error| format!("failed to confirm hosted tenant idle before stop: {error}"))?
+}
+
+async fn wait_for_actor_stopped(actor: &FiberActorRef, timeout: std::time::Duration) -> bool {
+    if actor.get_status() == ActorStatus::Stopped {
+        return true;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if actor.get_status() == ActorStatus::Stopped {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        tokio::time::sleep(remaining.min(std::time::Duration::from_millis(5))).await;
+    }
+}
+
 impl HostedTenantRuntime {
     fn is_running(&self) -> bool {
         self.runtime_actor.get_status() < ActorStatus::Stopping
-    }
-
-    async fn ensure_idle(&self) -> Result<(), String> {
-        is_actor_idle_within(self.runtime_actor.clone(), IDLE_CHECK_TIMEOUT_MS).await
     }
 
     fn rpc_context(&self) -> Result<HostedTenantRpcContext, String> {
@@ -84,11 +111,34 @@ impl HostedTenantRuntime {
     pub fn stop(self) {
         if let Some(public_network_actor) = self.public_network_actor {
             let _ = public_network_actor.send_message(NetworkActorMessage::new_command(
-                FiberActorCommand::UnregisterInProcessPeer(self.tenant_pubkey),
+                FiberActorCommand::UnregisterInProcessPeer {
+                    pubkey: self.tenant_pubkey,
+                    generation: Some(self.generation),
+                },
             ));
         }
         self.runtime_actor
             .stop(Some("hosted tenant runtime evicted".to_string()));
+    }
+
+    async fn stop_and_wait_bounded(self, timeout: std::time::Duration) -> Option<FiberActorRef> {
+        if let Some(public_network_actor) = self.public_network_actor {
+            let _ = public_network_actor.send_message(NetworkActorMessage::new_command(
+                FiberActorCommand::UnregisterInProcessPeer {
+                    pubkey: self.tenant_pubkey,
+                    generation: Some(self.generation),
+                },
+            ));
+        }
+        let actor = self.runtime_actor;
+        if actor.get_status() < ActorStatus::Stopping {
+            actor.stop(Some("hosted tenant runtime evicted".to_string()));
+        }
+        if wait_for_actor_stopped(&actor, timeout).await {
+            None
+        } else {
+            Some(actor)
+        }
     }
 }
 
@@ -96,7 +146,11 @@ impl HostedTenantRuntime {
 #[async_trait]
 pub trait TenantRuntimeFactory: Send + Sync {
     fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String>;
-    async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String>;
+    async fn start(
+        &self,
+        record: &HostedTenantRecord,
+        generation: u64,
+    ) -> Result<HostedTenantRuntime, String>;
     /// Optional hook allowing `LspService` to attach its actor reference once started
     /// so tenant runtime lifecycle events can trigger incremental per-tenant refreshes.
     fn set_lsp_service(&self, _lsp_service: ActorRef<super::LspServiceMessage>) {}
@@ -177,7 +231,11 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
         })
     }
 
-    async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
+    async fn start(
+        &self,
+        record: &HostedTenantRecord,
+        generation: u64,
+    ) -> Result<HostedTenantRuntime, String> {
         let config = self.tenant_config(&record.tenant_id);
         let tenant_pubkey = pubkey_from_tentacle(config.try_public_key().map_err(|error| {
             format!(
@@ -267,20 +325,28 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
 
         let mut runtime = HostedTenantRuntime {
             tenant_pubkey,
+            generation,
             runtime_actor: actor.clone(),
             public_network_actor: None,
             rpc_context: None,
         };
 
         let activation_result = async {
+            // Strict ordering:
+            // 1. Register Public T on tenant so tenant can reply to Public T's ReestablishChannelV2.
+            // 2. Register tenant (with generation) on Public T.
+            // 3. Activate tenant on Public T so Public T's ChannelActors enqueue
+            //    PeerReconnected(Some(generation)) before tenant activates.
+            // 4. Activate Public T on tenant.
             ractor::call_t!(
                 actor,
                 |reply| FiberActorMessage::new_command(FiberActorCommand::RegisterInProcessPeer {
                     pubkey: public_node_id,
                     actor: FiberActorRef::from_network(&self.public_network_actor),
                     features: public_features,
+                    generation: None,
                     reply,
-                },),
+                }),
                 10_000
             )
             .map_err(|error| format!("failed to register Public T with tenant: {error}"))??;
@@ -292,22 +358,13 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
                         pubkey: tenant_pubkey,
                         actor: actor.clone(),
                         features: tenant_features,
+                        generation: Some(generation),
                         reply,
                     },
                 ),
                 10_000
             )
             .map_err(|error| format!("failed to register tenant with Public T: {error}"))??;
-
-            ractor::call_t!(
-                actor,
-                |reply| FiberActorMessage::new_command(FiberActorCommand::ActivateInProcessPeer(
-                    public_node_id,
-                    reply,
-                )),
-                10_000
-            )
-            .map_err(|error| format!("failed to activate Public T with tenant: {error}"))??;
 
             ractor::call_t!(
                 self.public_network_actor,
@@ -318,6 +375,16 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
                 10_000
             )
             .map_err(|error| format!("failed to activate tenant with Public T: {error}"))??;
+
+            ractor::call_t!(
+                actor,
+                |reply| FiberActorMessage::new_command(FiberActorCommand::ActivateInProcessPeer(
+                    public_node_id,
+                    reply,
+                )),
+                10_000
+            )
+            .map_err(|error| format!("failed to activate Public T with tenant: {error}"))??;
             Ok::<(), String>(())
         }
         .await;
@@ -325,9 +392,12 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
             let _ = self
                 .public_network_actor
                 .send_message(NetworkActorMessage::new_command(
-                    FiberActorCommand::UnregisterInProcessPeer(tenant_pubkey),
+                    FiberActorCommand::UnregisterInProcessPeer {
+                        pubkey: tenant_pubkey,
+                        generation: Some(generation),
+                    },
                 ));
-            runtime.stop();
+            let _ = runtime.stop_and_wait_bounded(STOP_WAIT_TIMEOUT).await;
             return Err(error);
         }
 
@@ -348,12 +418,17 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
 /// tenant IDs even when starting the requested tenant fails.
 #[derive(Debug)]
 pub struct EnsureTenantOutcome {
+    /// Tenant IDs whose runtimes were evicted during this activation attempt.
+    /// Callers must clean up evicted state (such as `ready_tenants` and watchtower
+    /// caches) even when `result` is `Err`.
     pub evicted: Vec<TenantId>,
+    /// Result of ensuring the requested tenant runtime is running.
     pub result: Result<(), String>,
 }
 
 struct ManagedTenantRuntime {
     runtime: HostedTenantRuntime,
+    generation: u64,
     last_active_seq: u64,
     active_leases: Arc<AtomicUsize>,
 }
@@ -375,7 +450,9 @@ pub struct TenantSupervisor {
     factory: Arc<dyn TenantRuntimeFactory>,
     max_active_tenants: usize,
     runtimes: HashMap<TenantId, ManagedTenantRuntime>,
+    stopping: HashMap<TenantId, FiberActorRef>,
     activity_seq: u64,
+    next_generation: u64,
 }
 
 impl TenantSupervisor {
@@ -384,7 +461,66 @@ impl TenantSupervisor {
             factory,
             max_active_tenants,
             runtimes: HashMap::new(),
+            stopping: HashMap::new(),
             activity_seq: 0,
+            next_generation: 1,
+        }
+    }
+
+    fn alloc_generation(&mut self) -> u64 {
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        generation
+    }
+
+    fn reap_stopped(&mut self) {
+        self.stopping
+            .retain(|_, actor| actor.get_status() != ActorStatus::Stopped);
+    }
+
+    async fn wait_for_prior_teardown(&mut self, tenant_id: &TenantId) -> Result<(), String> {
+        self.reap_stopped();
+        let Some(actor) = self.stopping.remove(tenant_id) else {
+            return Ok(());
+        };
+        if wait_for_actor_stopped(&actor, STOP_WAIT_TIMEOUT).await {
+            Ok(())
+        } else {
+            self.stopping.insert(tenant_id.clone(), actor);
+            Err(format!("hosted tenant {tenant_id} is still stopping"))
+        }
+    }
+
+    async fn try_evict_candidate(&mut self, candidate_id: &TenantId, timeout_ms: u64) -> bool {
+        let Some(entry) = self.runtimes.get(candidate_id) else {
+            return false;
+        };
+        if !entry.runtime.is_running() {
+            if let Some(entry) = self.runtimes.remove(candidate_id) {
+                if let Some(actor) = entry.runtime.stop_and_wait_bounded(STOP_WAIT_TIMEOUT).await {
+                    self.stopping.insert(candidate_id.clone(), actor);
+                }
+                return true;
+            }
+            return false;
+        }
+        if entry.active_lease_count() > 0 {
+            return false;
+        }
+        let actor = entry.runtime.runtime_actor.clone();
+        if try_stop_actor_if_idle_within(actor, timeout_ms)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        if let Some(entry) = self.runtimes.remove(candidate_id) {
+            if let Some(actor) = entry.runtime.stop_and_wait_bounded(STOP_WAIT_TIMEOUT).await {
+                self.stopping.insert(candidate_id.clone(), actor);
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -458,7 +594,11 @@ impl TenantSupervisor {
                 match self.runtimes.get(&candidate_id) {
                     Some(entry) if !entry.runtime.is_running() => {
                         if let Some(entry) = self.runtimes.remove(&candidate_id) {
+                            let actor = entry.runtime.runtime_actor.clone();
                             entry.runtime.stop();
+                            if actor.get_status() != ActorStatus::Stopped {
+                                self.stopping.insert(candidate_id.clone(), actor);
+                            }
                             evicted.push(candidate_id);
                         }
                     }
@@ -484,31 +624,23 @@ impl TenantSupervisor {
                     });
                 }
 
+                let needed = self.runtimes.len() - self.max_active_tenants + 1;
                 let mut resolved = vec![None; probe_candidates.len()];
-                let mut next_lru_idx = 0usize;
                 let _ = tokio::time::timeout_at(deadline, async {
                     while let Some((idx, is_idle)) = probes.next().await {
                         resolved[idx] = Some(is_idle);
-                        while next_lru_idx < resolved.len() {
-                            match resolved[next_lru_idx] {
-                                Some(false) => next_lru_idx += 1,
+                        // Stop probing early once we have `needed` confirmed-idle candidates
+                        // with no unresolved older candidates ahead of them in LRU order.
+                        let mut idle_prefix = 0usize;
+                        for status in &resolved {
+                            match status {
                                 Some(true) => {
-                                    let candidate_id = &probe_candidates[next_lru_idx].0;
-                                    if self
-                                        .runtimes
-                                        .get(candidate_id)
-                                        .is_some_and(|entry| entry.active_lease_count() == 0)
-                                    {
-                                        if let Some(entry) = self.runtimes.remove(candidate_id) {
-                                            entry.runtime.stop();
-                                            evicted.push(candidate_id.clone());
-                                        }
-                                    }
-                                    next_lru_idx += 1;
-                                    if self.runtimes.len() < self.max_active_tenants {
+                                    idle_prefix += 1;
+                                    if idle_prefix >= needed {
                                         return;
                                     }
                                 }
+                                Some(false) => {}
                                 None => break,
                             }
                         }
@@ -516,26 +648,22 @@ impl TenantSupervisor {
                 })
                 .await;
 
-                // If an older candidate timed out before replying, fall back to any later
-                // candidate that already reported idle within the shared pass deadline.
-                if self.runtimes.len() >= self.max_active_tenants {
-                    for (idx, (candidate_id, _)) in
-                        probe_candidates.iter().enumerate().skip(next_lru_idx)
+                // Perform atomic check-and-stop OUTSIDE `timeout_at` so eviction confirmation
+                // is never cancelled mid-await by the probe deadline, and candidates that became
+                // busy during the wait are refused cleanly.
+                for (idx, (candidate_id, _)) in probe_candidates.iter().enumerate() {
+                    if self.runtimes.len() < self.max_active_tenants {
+                        break;
+                    }
+                    if resolved[idx] == Some(true)
+                        && self
+                            .try_evict_candidate(
+                                candidate_id,
+                                DEFAULT_EVICTION_PASS_BUDGET.as_millis() as u64,
+                            )
+                            .await
                     {
-                        if self.runtimes.len() < self.max_active_tenants {
-                            break;
-                        }
-                        if resolved[idx] == Some(true)
-                            && self
-                                .runtimes
-                                .get(candidate_id)
-                                .is_some_and(|entry| entry.active_lease_count() == 0)
-                        {
-                            if let Some(entry) = self.runtimes.remove(candidate_id) {
-                                entry.runtime.stop();
-                                evicted.push(candidate_id.clone());
-                            }
-                        }
+                        evicted.push(candidate_id.clone());
                     }
                 }
             }
@@ -549,7 +677,14 @@ impl TenantSupervisor {
                 )),
             };
         }
-        let runtime = match self.factory.start(record).await {
+        if let Err(error) = self.wait_for_prior_teardown(&record.tenant_id).await {
+            return EnsureTenantOutcome {
+                evicted,
+                result: Err(error),
+            };
+        }
+        let generation = self.alloc_generation();
+        let mut runtime = match self.factory.start(record, generation).await {
             Ok(runtime) => runtime,
             Err(error) => {
                 return EnsureTenantOutcome {
@@ -558,11 +693,13 @@ impl TenantSupervisor {
                 };
             }
         };
+        runtime.generation = generation;
         let seq = self.next_activity_seq();
         self.runtimes.insert(
             record.tenant_id.clone(),
             ManagedTenantRuntime {
                 runtime,
+                generation,
                 last_active_seq: seq,
                 active_leases: Arc::new(AtomicUsize::new(0)),
             },
@@ -584,18 +721,13 @@ impl TenantSupervisor {
                     "hosted tenant runtime is busy: {active_leases} active RPC lease(s)"
                 ));
             }
-            entry.runtime.ensure_idle().await?;
-            if let Some(entry) = self.runtimes.get(tenant_id) {
-                let active_leases = entry.active_lease_count();
-                if active_leases > 0 {
-                    return Err(format!(
-                        "hosted tenant runtime is busy: {active_leases} active RPC lease(s)"
-                    ));
-                }
-            }
+            let actor = entry.runtime.runtime_actor.clone();
+            try_stop_actor_if_idle_within(actor, IDLE_CHECK_TIMEOUT_MS).await?;
         }
         if let Some(entry) = self.runtimes.remove(tenant_id) {
-            entry.runtime.stop();
+            if let Some(actor) = entry.runtime.stop_and_wait_bounded(STOP_WAIT_TIMEOUT).await {
+                self.stopping.insert(tenant_id.clone(), actor);
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -603,9 +735,15 @@ impl TenantSupervisor {
     }
 
     pub fn is_active(&self, tenant_id: &TenantId) -> bool {
+        self.active_generation(tenant_id).is_some()
+    }
+
+    /// Returns the monotonic runtime generation of `tenant_id` if its runtime is currently active.
+    pub fn active_generation(&self, tenant_id: &TenantId) -> Option<u64> {
         self.runtimes
             .get(tenant_id)
-            .is_some_and(|entry| entry.runtime.is_running())
+            .filter(|entry| entry.runtime.is_running())
+            .map(|entry| entry.generation)
     }
 
     pub fn active_count(&self) -> usize {
@@ -634,7 +772,11 @@ impl TenantSupervisor {
             .collect::<Vec<_>>();
         for tenant_id in &stopped {
             if let Some(entry) = self.runtimes.remove(tenant_id) {
+                let actor = entry.runtime.runtime_actor.clone();
                 entry.runtime.stop();
+                if actor.get_status() != ActorStatus::Stopped {
+                    self.stopping.insert(tenant_id.clone(), actor);
+                }
             }
         }
         stopped

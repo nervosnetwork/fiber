@@ -25,7 +25,21 @@ pub fn ensure_hosted_watch_channel(
     }
 
     let tenant_store = store.namespaced(NodeNamespace::hosted_tenant(tenant.tenant_id.as_str()));
-    if let Some(state) = tenant_store.get_channel_actor_state(&channel_id) {
+    let tenant_state = tenant_store.get_channel_actor_state(&channel_id);
+    let host_state = store.get_channel_actor_state(&channel_id);
+    // Do not resurrect a watchtower row for a permanently closed channel.
+    // Check `ChannelState::Closed(_)` explicitly rather than `is_closed()` so
+    // `ShuttingDown(WAITING_COMMITMENT_CONFIRMATION)` retains watchtower protection.
+    if tenant_state
+        .as_ref()
+        .is_some_and(|state| matches!(state.state, crate::fiber_types::ChannelState::Closed(_)))
+        || host_state
+            .as_ref()
+            .is_some_and(|state| matches!(state.state, crate::fiber_types::ChannelState::Closed(_)))
+    {
+        return Ok(());
+    }
+    if let Some(state) = tenant_state {
         let snapshot = state.hosted_watch_channel_snapshot()?;
         let signing_scope = events.watchtower(&node_id);
         let signing_update = signing_scope.prepare_created(channel_id);
@@ -43,7 +57,7 @@ pub fn ensure_hosted_watch_channel(
         return Ok(());
     }
 
-    let Some(state) = store.get_channel_actor_state(&channel_id) else {
+    let Some(state) = host_state else {
         warn!(
             tenant_id = %tenant.tenant_id,
             %channel_id,

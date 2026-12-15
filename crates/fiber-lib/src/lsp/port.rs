@@ -110,11 +110,17 @@ impl HostedDeliveryPort for LspDeliveryPort {
             .send_message(LspServiceMessage::PaymentOutcomeSettled(outcome));
     }
 
-    fn report_tenant_channel(&self, tenant_pubkey: Pubkey, channel_id: Hash256, online: bool) {
+    fn report_tenant_channel(
+        &self,
+        tenant_pubkey: Pubkey,
+        channel_id: Hash256,
+        online: bool,
+        generation: u64,
+    ) {
         let message = if online {
-            LspServiceMessage::TenantChannelOnline(tenant_pubkey, channel_id)
+            LspServiceMessage::TenantChannelOnline(tenant_pubkey, channel_id, generation)
         } else {
-            LspServiceMessage::TenantChannelOffline(tenant_pubkey, channel_id)
+            LspServiceMessage::TenantChannelOffline(tenant_pubkey, channel_id, generation)
         };
         let _ = self.actor.send_message(message);
     }

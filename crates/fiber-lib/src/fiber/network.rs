@@ -1057,13 +1057,17 @@ pub enum FiberActorCommand {
         pubkey: Pubkey,
         actor: FiberActorRef,
         features: FeatureVector,
+        generation: Option<u64>,
         reply: RpcReplyPort<Result<(), String>>,
     },
     /// Start channel reestablishment after both directions of an in-process
     /// route have been registered.
     ActivateInProcessPeer(Pubkey, RpcReplyPort<Result<(), String>>),
     /// Remove a previously registered co-located Fiber endpoint.
-    UnregisterInProcessPeer(Pubkey),
+    UnregisterInProcessPeer {
+        pubkey: Pubkey,
+        generation: Option<u64>,
+    },
     /// Disconnect the peer of a local channel whose external-signing buffer overflowed.
     DisconnectPeerForChannelOverflow(Hash256),
     // Check hold tlcs that have expired and need to be removed.
@@ -1178,6 +1182,8 @@ pub enum FiberActorCommand {
     ),
     #[cfg(not(target_arch = "wasm32"))]
     GetHostedTenantActivity(RpcReplyPort<HostedTenantActivity>),
+    #[cfg(not(target_arch = "wasm32"))]
+    TryStopHostedTenantIfIdle(RpcReplyPort<Result<(), String>>),
     InspectBufferedTrampolineUpstream {
         request: TrampolineForwardingRequest,
         reply: RpcReplyPort<BufferedTrampolineUpstreamStatus>,
@@ -1589,6 +1595,10 @@ pub enum FiberActorMessage {
     Command(FiberActorCommand),
     Event(FiberActorEvent),
     Notification(NetworkServiceEvent),
+    ChannelConnectivity {
+        event: NetworkServiceEvent,
+        peer_generation: Option<u64>,
+    },
 }
 
 impl FiberActorMessage {
@@ -1611,6 +1621,9 @@ impl Display for FiberActorMessage {
             Self::Command(command) => write!(f, "Command.{}", command.as_ref()),
             Self::Event(event) => write!(f, "Event.{}", event.as_ref()),
             Self::Notification(event) => write!(f, "Notification.{}", event.as_ref()),
+            Self::ChannelConnectivity { event, .. } => {
+                write!(f, "ChannelConnectivity.{}", event.as_ref())
+            }
         }
     }
 }
@@ -2013,6 +2026,7 @@ where
                 is_internal_channel: false,
                 paused_ack_peer_response_wait_ms: 0,
                 paused_close_peer_response_wait_ms: 0,
+                peer_generation: None,
             },
             inflight_payments: Default::default(),
             pending_trampoline_settlements: Default::default(),
@@ -3203,6 +3217,7 @@ where
                 pubkey,
                 actor,
                 features,
+                generation,
                 reply,
             } => {
                 let result = if pubkey == state.get_public_key() {
@@ -3218,15 +3233,20 @@ where
                         "in-process peer {pubkey:?} is already owned by another actor"
                     ))
                 } else {
-                    state
-                        .in_process_peers
-                        .insert(pubkey, InProcessPeer { actor, features });
+                    state.in_process_peers.insert(
+                        pubkey,
+                        InProcessPeer {
+                            actor,
+                            features,
+                            generation,
+                        },
+                    );
                     Ok(())
                 };
                 let _ = reply.send(result);
             }
-            FiberActorCommand::UnregisterInProcessPeer(pubkey) => {
-                state.disconnect_in_process_peer(pubkey);
+            FiberActorCommand::UnregisterInProcessPeer { pubkey, generation } => {
+                state.disconnect_in_process_peer(pubkey, generation);
             }
             FiberActorCommand::CheckChannelsShutdown => {
                 let mut waiting_settlement_channels = HashSet::new();
@@ -3452,6 +3472,21 @@ where
             FiberActorCommand::GetHostedTenantActivity(reply) => {
                 let _ = reply.send(state.hosted_tenant_activity());
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            FiberActorCommand::TryStopHostedTenantIfIdle(reply) => {
+                let activity = state.hosted_tenant_activity();
+                if activity.is_idle() {
+                    myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                    let _ = reply.send(Ok(()));
+                } else {
+                    let _ = reply.send(Err(format!(
+                        "hosted tenant runtime is busy: {} in-flight payments, {} active TLCs, {} pending channel operations",
+                        activity.inflight_payments,
+                        activity.active_tlcs,
+                        activity.pending_channel_operations
+                    )));
+                }
+            }
             FiberActorCommand::InspectBufferedTrampolineUpstream { request, reply } => {
                 let _ = reply.send(buffered_trampoline_request_status(&state.store, &request));
             }
@@ -3626,9 +3661,12 @@ where
                 }
                 if let Some(peer) = state.in_process_peers.get(&pubkey) {
                     let _ = peer.actor.send_message(FiberActorMessage::new_command(
-                        FiberActorCommand::UnregisterInProcessPeer(state.get_public_key()),
+                        FiberActorCommand::UnregisterInProcessPeer {
+                            pubkey: state.get_public_key(),
+                            generation: None,
+                        },
                     ));
-                    state.disconnect_in_process_peer(pubkey);
+                    state.disconnect_in_process_peer(pubkey, None);
                 }
                 if let Some(peer) = state.p2p_peers.get(&pubkey) {
                     Box::pin(peer.control.disconnect(peer.session_id)).await?;
@@ -7737,6 +7775,7 @@ pub struct ConnectedPeer {
 struct InProcessPeer {
     actor: FiberActorRef,
     features: FeatureVector,
+    generation: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -8324,12 +8363,9 @@ where
         let in_progress_channels = all_channels
             .iter()
             .filter(|channel| {
-                matches!(
-                    channel.state,
-                    ChannelState::AwaitingTxSignatures(_)
-                        | ChannelState::AwaitingChannelReady(_)
-                        | ChannelState::ShuttingDown(_)
-                )
+                (is_pending_channel_state(&channel.state)
+                    && channel.signing_context.awaiting_signature().is_none())
+                    || matches!(channel.state, ChannelState::ShuttingDown(_))
             })
             .count();
         HostedTenantActivity {
@@ -8808,7 +8844,12 @@ where
                 store,
                 self.store_actor.clone(),
             )
-            .with_signing_events(self.signing_events.clone()),
+            .with_signing_events(self.signing_events.clone())
+            .with_peer_generation(
+                self.in_process_peers
+                    .get(&remote_pubkey)
+                    .and_then(|peer| peer.generation),
+            ),
             ChannelInitializationParameter {
                 operation: ChannelInitializationOperation::OpenChannel(OpenChannelParameter {
                     funding_amount,
@@ -8959,7 +9000,12 @@ where
                 store,
                 self.store_actor.clone(),
             )
-            .with_signing_events(self.signing_events.clone()),
+            .with_signing_events(self.signing_events.clone())
+            .with_peer_generation(
+                self.in_process_peers
+                    .get(&remote_pubkey)
+                    .and_then(|peer| peer.generation),
+            ),
             ChannelInitializationParameter {
                 operation: ChannelInitializationOperation::OpenChannelWithExternalFunding(
                     OpenChannelWithExternalFundingParameter {
@@ -9080,7 +9126,12 @@ where
                 store,
                 self.store_actor.clone(),
             )
-            .with_signing_events(self.signing_events.clone()),
+            .with_signing_events(self.signing_events.clone())
+            .with_peer_generation(
+                self.in_process_peers
+                    .get(&remote_pubkey)
+                    .and_then(|peer| peer.generation),
+            ),
             ChannelInitializationParameter {
                 operation: ChannelInitializationOperation::AcceptChannel(AcceptChannelParameter {
                     funding_amount,
@@ -9820,9 +9871,14 @@ where
                 "Channel {:x} already exists, reusing live actor for reestablishment",
                 &channel_id
             );
-            if let Err(err) =
-                actor.send_message(ChannelActorMessage::Event(ChannelEvent::PeerReconnected))
-            {
+            let peer_generation = self
+                .peer_channel_index
+                .get_peer_by_channel_id(&channel_id)
+                .and_then(|pubkey| self.in_process_peers.get(&pubkey))
+                .and_then(|peer| peer.generation);
+            if let Err(err) = actor.send_message(ChannelActorMessage::Event(
+                ChannelEvent::PeerReconnected(peer_generation),
+            )) {
                 error!("Failed to send PeerReconnected error: {err:?}");
             }
             Ok(actor)
@@ -9865,7 +9921,12 @@ where
                 self.store.clone(),
                 self.store_actor.clone(),
             )
-            .with_signing_events(self.signing_events.clone()),
+            .with_signing_events(self.signing_events.clone())
+            .with_peer_generation(
+                self.in_process_peers
+                    .get(&remote_pubkey)
+                    .and_then(|peer| peer.generation),
+            ),
             ChannelInitializationParameter {
                 operation: ChannelInitializationOperation::RestoreOfflineChannel(channel_id),
                 ephemeral_config: self.channel_ephemeral_config.clone(),
@@ -10169,7 +10230,16 @@ where
         payment_hashes
     }
 
-    fn disconnect_in_process_peer(&mut self, pubkey: Pubkey) {
+    fn disconnect_in_process_peer(&mut self, pubkey: Pubkey, expected_generation: Option<u64>) {
+        if let Some(expected_generation) = expected_generation {
+            if self
+                .in_process_peers
+                .get(&pubkey)
+                .is_none_or(|peer| peer.generation != Some(expected_generation))
+            {
+                return;
+            }
+        }
         if self.in_process_peers.remove(&pubkey).is_none() {
             return;
         }
@@ -11157,7 +11227,8 @@ where
                     error!("Failed to handle hosted tenant command: {error}");
                 }
             }
-            FiberActorMessage::Notification(event) => {
+            FiberActorMessage::Notification(event)
+            | FiberActorMessage::ChannelConnectivity { event, .. } => {
                 if let Err(error) = self.core.event_sender.send(event).await {
                     error!("Failed to notify hosted tenant observer: {error}");
                 }
@@ -11652,20 +11723,31 @@ where
                     error!("Failed to handle Fiber core event: {}", err);
                 }
             }
-            NetworkActorMessage::Fiber(FiberActorMessage::Notification(event)) => {
+            NetworkActorMessage::Fiber(FiberActorMessage::ChannelConnectivity {
+                event,
+                peer_generation,
+            }) => {
+                #[cfg(target_arch = "wasm32")]
+                let _ = peer_generation;
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(port) = state.fiber.delivery_port.as_ref() {
+                if let (Some(port), Some(generation)) =
+                    (state.fiber.delivery_port.as_ref(), peer_generation)
+                {
                     match &event {
-                        NetworkServiceEvent::ChannelReady(pubkey, channel_id, ..)
-                        | NetworkServiceEvent::ChannelOnline(pubkey, channel_id, ..) => {
-                            port.report_tenant_channel(*pubkey, *channel_id, true);
+                        NetworkServiceEvent::ChannelOnline(pubkey, channel_id, ..) => {
+                            port.report_tenant_channel(*pubkey, *channel_id, true, generation);
                         }
                         NetworkServiceEvent::ChannelOffline(pubkey, channel_id, ..) => {
-                            port.report_tenant_channel(*pubkey, *channel_id, false);
+                            port.report_tenant_channel(*pubkey, *channel_id, false, generation);
                         }
                         _ => {}
                     }
                 }
+                if let Err(err) = self.core.event_sender.send(event).await {
+                    error!("Failed to notify outside observers: {}", err);
+                }
+            }
+            NetworkActorMessage::Fiber(FiberActorMessage::Notification(event)) => {
                 if let Err(err) = self.core.event_sender.send(event).await {
                     error!("Failed to notify outside observers: {}", err);
                 }
