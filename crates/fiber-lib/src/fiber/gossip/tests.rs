@@ -490,6 +490,48 @@ fn test_filter_result_with_many_valid_announcements_fits_gossip_frame() {
 }
 
 #[test]
+fn test_first_passive_frame_counts_envelope_at_two_message_boundary() {
+    let (store, _dir) = crate::test_utils::generate_store();
+    let now = crate::now_timestamp_as_millis_u64();
+    let announcements = [
+        signed_node_announcement(2_000, now),
+        signed_node_announcement(2_000, now + 1),
+    ];
+    for announcement in &announcements {
+        assert!(verify_node_announcement(announcement, &store).is_ok());
+    }
+    let messages = announcements
+        .into_iter()
+        .map(BroadcastMessageWithTimestamp::NodeAnnouncement)
+        .collect::<Vec<_>>();
+    let two_message_frame = GossipMessage::BroadcastMessagesFilterResult(
+        BroadcastMessagesFilterResult::new(messages.iter().cloned().map(Into::into).collect()),
+    );
+    let frame_limit = two_message_frame.to_molecule_bytes().len() - 1;
+
+    // An off-by-one boundary exposes a packer that counts messages but omits
+    // the BroadcastMessagesFilterResult envelope.
+    let (first, first_cursor) = first_passive_frame(&messages, frame_limit);
+    let first = first.expect("first frame");
+    assert_eq!(first_cursor, Some(messages[0].cursor()));
+    assert!(matches!(
+        &first,
+        GossipMessage::BroadcastMessagesFilterResult(result) if result.messages.len() == 1
+    ));
+    assert!(first.to_molecule_bytes().len() <= frame_limit);
+
+    let (second, second_cursor) = first_passive_frame(&messages[1..], frame_limit);
+    let second = second.expect("second frame");
+    assert_eq!(second_cursor, Some(messages[1].cursor()));
+    assert!(first_cursor < second_cursor);
+    assert!(matches!(
+        &second,
+        GossipMessage::BroadcastMessagesFilterResult(result) if result.messages.len() == 1
+    ));
+    assert!(second.to_molecule_bytes().len() <= frame_limit);
+}
+
+#[test]
 fn test_filter_packing_respects_custom_burst_but_keeps_single_message() {
     let now = crate::now_timestamp_as_millis_u64();
     let updates = GossipMessageUpdates::new(
@@ -1081,6 +1123,15 @@ async fn test_active_retry_charges_previously_deferred_channel_update() {
 
 #[tokio::test]
 async fn test_deferred_channel_update_charge_uses_arrival_order() {
+    assert_deferred_channel_update_charge_uses_arrival_order(false).await;
+}
+
+#[tokio::test]
+async fn test_deferred_channel_update_charge_preserves_order_with_equal_receipt_millis() {
+    assert_deferred_channel_update_charge_uses_arrival_order(true).await;
+}
+
+async fn assert_deferred_channel_update_charge_uses_arrival_order(equal_receipt_millis: bool) {
     let (store, _dir) = crate::test_utils::generate_store();
     let chain_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
     let chain_actor = Actor::spawn(None, MockChainActor::new(), (None, chain_state.clone()))
@@ -1127,13 +1178,26 @@ async fn test_deferred_channel_update_charge_uses_arrival_order() {
             .await,
         Ok(InsertMessageStatus::Inserted)
     ));
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    if !equal_receipt_millis {
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+    }
     assert!(matches!(
         state
             .insert_message_to_be_saved_list(&peer, &updates[0])
             .await,
         Ok(InsertMessageStatus::Inserted)
     ));
+    if equal_receipt_millis {
+        // The wall clock may tick between the two inserts. Force the boundary
+        // that used to sort by the signed update timestamp instead of arrival.
+        let second_receipt_ms =
+            state.uncharged_channel_updates[&(peer, updates[0].clone())].received_at_ms;
+        state
+            .uncharged_channel_updates
+            .get_mut(&(peer, updates[1].clone()))
+            .expect("first arrival is awaiting its announcement")
+            .received_at_ms = second_receipt_ms;
+    }
     store.save_channel_announcement(999, context.channel_announcement.clone());
     state.prune_messages_to_be_saved().await;
     let saved = store
@@ -1195,10 +1259,11 @@ async fn test_older_deferred_update_is_charged_before_later_update() {
             Ok(InsertMessageStatus::Inserted)
         ));
         let earlier = now_timestamp_as_millis_u64() - 2_000;
-        *state
+        state
             .uncharged_channel_updates
             .get_mut(&(peer, updates[0].clone()))
-            .expect("first update is awaiting its announcement") = earlier;
+            .expect("first update is awaiting its announcement")
+            .received_at_ms = earlier;
 
         if announcement_persisted {
             store.save_channel_announcement(999, context.channel_announcement.clone());

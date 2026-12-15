@@ -2181,8 +2181,17 @@ pub struct ExtendedGossipMessageStoreState<S, C> {
     num_query_tasks_running: usize,
     querying_peers: HashSet<Pubkey>,
     dependency_query_retries: HashMap<(Pubkey, BroadcastMessage), DependencyQueryRetry>,
-    // Preserve receive-time spacing until a missing announcement allows verification.
-    uncharged_channel_updates: HashMap<(Pubkey, BroadcastMessage), u64>,
+    // Preserve receive-time spacing and arrival order until a missing
+    // announcement allows verification.
+    uncharged_channel_updates: HashMap<(Pubkey, BroadcastMessage), DeferredUpdateReceipt>,
+    next_deferred_update_sequence: u64,
+}
+
+#[derive(Clone, Copy)]
+struct DeferredUpdateReceipt {
+    received_at_ms: u64,
+    // Break millisecond ties by arrival, not by the update's signed timestamp.
+    sequence: u64,
 }
 
 #[derive(Default)]
@@ -2219,6 +2228,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             querying_peers: HashSet::new(),
             dependency_query_retries: HashMap::new(),
             uncharged_channel_updates: HashMap::new(),
+            next_deferred_update_sequence: 0,
         }
     }
 
@@ -2522,7 +2532,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         peers
             .into_iter()
             .filter(|peer| {
-                let Some(received_at_ms) = self
+                let Some(receipt) = self
                     .uncharged_channel_updates
                     .remove(&(*peer, message.clone()))
                 else {
@@ -2534,7 +2544,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         update.channel_outpoint.clone(),
                         update.is_update_of_node_1(),
                     ),
-                    received_at_ms,
+                    receipt.received_at_ms,
                 );
                 if decision != ChannelUpdateLimitDecision::Allowed {
                     self.remove_pending_message(message, &[*peer]);
@@ -2574,13 +2584,13 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                     }
                     self.uncharged_channel_updates
                         .get(&(key.peer, message.clone()))
-                        .map(|received_at_ms| (*received_at_ms, key.peer, message.clone()))
+                        .map(|receipt| (*receipt, key.peer, message.clone()))
                 })
                 .collect::<Vec<_>>()
         } else {
             self.uncharged_channel_updates
                 .iter()
-                .map(|((peer, message), received_at_ms)| (*received_at_ms, *peer, message.clone()))
+                .map(|((peer, message), receipt)| (*receipt, *peer, message.clone()))
                 .collect::<Vec<_>>()
         };
         let mut ready = candidates
@@ -2593,7 +2603,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                     && !self.should_defer_message_verification(message)
             })
             .collect::<Vec<_>>();
-        ready.sort_unstable_by(|lhs, rhs| lhs.0.cmp(&rhs.0).then(lhs.2.cmp(&rhs.2)));
+        ready.sort_unstable_by_key(|(receipt, _, _)| (receipt.received_at_ms, receipt.sequence));
         for (_, peer, message) in ready {
             self.charge_deferred_channel_update(&message, vec![peer]);
         }
@@ -3060,8 +3070,13 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             && (!self.has_dependencies_available(message)
                 || self.should_defer_message_verification(message))
         {
+            let receipt = DeferredUpdateReceipt {
+                received_at_ms: now_timestamp_as_millis_u64(),
+                sequence: self.next_deferred_update_sequence,
+            };
+            self.next_deferred_update_sequence += 1;
             self.uncharged_channel_updates
-                .insert((*pubkey, message.clone()), now_timestamp_as_millis_u64());
+                .insert((*pubkey, message.clone()), receipt);
         }
         self.messages_to_be_saved
             .entry(*pubkey)

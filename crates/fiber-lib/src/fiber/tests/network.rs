@@ -3,6 +3,7 @@ use crate::fiber::channel::{
     DEFAULT_FEE_RATE, MAX_TLC_NUMBER_IN_FLIGHT, MIN_COMMITMENT_DELAY_EPOCHS,
 };
 use crate::fiber::fee::MAX_FUNDING_FEE_RATE;
+use crate::fiber::gossip::node_announcement_encoded_len;
 use crate::fiber::network::get_chain_hash;
 use crate::fiber::network::onchain_upstream_removed_reason_matches;
 use crate::fiber::tests::settle_tlc_set_command_tests::create_test_channel_state_with_tlc;
@@ -49,6 +50,7 @@ use ckb_types::{
 };
 use fiber_types::{
     ChannelFlags, HashAlgorithm, RemoveTlcFulfill, RemoveTlcReason, ShutdownInfo, TLCId,
+    MAX_NODE_ANNOUNCEMENT_BYTES,
 };
 use musig2::{PartialSignature, SecNonce};
 use ractor::{call, Actor, ActorProcessingErr, ActorRef};
@@ -768,6 +770,42 @@ async fn test_save_our_own_node_announcement_to_graph() {
     let nodes = node.get_network_graph_nodes().await;
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].node_id, node.get_public_key());
+}
+
+#[tokio::test]
+async fn test_oversized_local_node_announcement_is_not_inserted_in_startup_graph() {
+    let addresses: Vec<String> = (10_000..10_128)
+        .map(|port| format!("/ip4/1.1.1.1/tcp/{port}"))
+        .collect();
+    let tentacle_pubkey = crate::fiber::types::pubkey_to_tentacle(get_test_pub_key());
+    let peer_id = PeerId::from_public_key(&tentacle_pubkey);
+    let signed_addresses = addresses
+        .iter()
+        .map(|addr| Multiaddr::from_str(&format!("{addr}/p2p/{peer_id}")).unwrap())
+        .collect();
+    let announcement = NodeAnnouncement::new_signed(
+        Default::default(),
+        FeatureVector::default(),
+        signed_addresses,
+        &get_test_priv_key(),
+        get_chain_hash(),
+        now_timestamp_as_millis_u64(),
+        0,
+        Default::default(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
+    assert!(node_announcement_encoded_len(&announcement) > MAX_NODE_ANNOUNCEMENT_BYTES);
+
+    let mut node = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .fiber_config_updater(move |config| {
+                config.announced_addrs = addresses;
+            })
+            .build(),
+    )
+    .await;
+    node.stop().await;
+    assert!(node.get_network_graph_nodes().await.is_empty());
 }
 
 #[tokio::test]
