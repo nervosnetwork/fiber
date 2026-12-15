@@ -5,7 +5,8 @@ use super::config::{
 };
 use super::types::{new_channel_update_unsigned, UpdateTlcInfo};
 use super::{
-    gossip::SOFT_BROADCAST_MESSAGES_CONSIDERED_STALE_DURATION, graph::ChannelUpdateInfo,
+    gossip::{channel_announcement_encoded_len, SOFT_BROADCAST_MESSAGES_CONSIDERED_STALE_DURATION},
+    graph::ChannelUpdateInfo,
     types::ForwardTlcResult,
 };
 use crate::fiber::config::{CKB_SHANNONS, MILLI_SECONDS_PER_EPOCH};
@@ -96,7 +97,8 @@ use fiber_types::{
     RetryableTlcOperation, RevocationData, SettlementData, SettlementKey, SettlementTlc,
     ShutdownSettlementRecord, ShuttingDownFlags, SignatureRequestId, SigningCommitmentFlags,
     SigningNonceV2, SubmitSignatureOutcome, TLCId, TlcErr, TlcErrPacket, TlcErrorCode, TlcInfo,
-    TlcStatus, V2NonceBinding, WatchChannelKeys, INITIAL_COMMITMENT_NUMBER, NO_SHARED_SECRET,
+    TlcStatus, V2NonceBinding, WatchChannelKeys, INITIAL_COMMITMENT_NUMBER,
+    MAX_CHANNEL_ANNOUNCEMENT_BYTES, NO_SHARED_SECRET,
 };
 use molecule::prelude::{Builder, Entity};
 use musig2::{
@@ -7031,6 +7033,16 @@ impl ChannelActorState {
         })
     }
 
+    fn can_broadcast_public_channel_gossip(&self) -> bool {
+        self.public_channel_info.as_ref().is_some_and(|info| {
+            info.channel_announcement
+                .as_ref()
+                .is_none_or(|announcement| {
+                    channel_announcement_encoded_len(announcement) <= MAX_CHANNEL_ANNOUNCEMENT_BYTES
+                })
+        })
+    }
+
     // Notify the network, network graph and channel counterparty about the channel update,
     // and update the handle for scheduled channel update broadcasting.
     // We do this on channel ready, channel reestablishment, user channel parameters updates.
@@ -7057,7 +7069,7 @@ impl ChannelActorState {
     }
 
     fn broadcast_channel_update(&mut self, myself: &ActorRef<ChannelActorMessage>) {
-        if self.is_public() {
+        if self.can_broadcast_public_channel_gossip() {
             let channel_update = self.generate_channel_update();
             self.network()
                 .send_public_command(PublicNetworkCommand::BroadcastMessages(vec![
@@ -9793,6 +9805,14 @@ impl ChannelActorState {
             );
             self.on_new_channel_ready(myself);
 
+            if !self.can_broadcast_public_channel_gossip() {
+                warn!(
+                    channel_id = ?self.get_id(),
+                    "Public channel announcement cannot fit a dependency query reply; not broadcasting channel gossip"
+                );
+                return;
+            }
+
             let mut messages = vec![BroadcastMessageWithTimestamp::ChannelAnnouncement(
                 // Funding proves the channel exists even if this connection is still recovering.
                 self.must_get_funding_transaction_timestamp(),
@@ -10804,7 +10824,7 @@ impl ChannelActorState {
         // Recover the immutable snapshot from the confirmed transaction. Current TLC
         // state may have advanced since the local commitment was signed.
         // Broadcast the channel update message which disables the channel.
-        if self.is_public() {
+        if self.can_broadcast_public_channel_gossip() {
             let update = self.generate_disabled_channel_update();
 
             self.network()

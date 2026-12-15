@@ -35,7 +35,7 @@ use thiserror::Error;
 #[path = "types_wire_tests.rs"]
 mod wire_tests;
 
-pub(crate) const MAX_NUM_OF_BROADCAST_MESSAGES: u16 = 1000;
+pub(crate) const MAX_NUM_OF_BROADCAST_MESSAGES: u16 = fiber_types::MAX_GOSSIP_QUERY_MESSAGES as u16;
 /// Convert a `tentacle::secio::PublicKey` to a `Pubkey`.
 pub fn pubkey_from_tentacle(pk: tentacle::secio::PublicKey) -> Pubkey {
     secp256k1::PublicKey::from_slice(pk.inner_ref())

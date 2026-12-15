@@ -55,6 +55,80 @@ impl Actor for NoticeChannelMailbox {
 }
 
 #[tokio::test]
+async fn test_oversized_public_channel_ready_does_not_broadcast_standalone_update() {
+    use ckb_types::prelude::{Builder, Entity};
+
+    let mut context = crate::ChannelTestContext::gen().await;
+    let udt_script = get_script_by_contract(Contract::Secp256k1Lock, &vec![0; 131_000]);
+    let amount = 100u128;
+    let output = context
+        .funding_tx
+        .output(0)
+        .expect("funding output")
+        .as_builder()
+        .capacity(20_000_000_000_000u64)
+        .type_(Some(udt_script.clone()).pack())
+        .build();
+    context.funding_tx = context
+        .funding_tx
+        .as_advanced_builder()
+        .set_outputs(vec![output])
+        .set_outputs_data(vec![amount.to_le_bytes().to_vec().pack()])
+        .build();
+    let outpoint = context
+        .funding_tx
+        .output_pts_iter()
+        .next()
+        .expect("funding outpoint");
+    let mut announcement = ChannelAnnouncement::new_unsigned(
+        &context.node1_sk.pubkey(),
+        &context.node2_sk.pubkey(),
+        outpoint,
+        get_chain_hash(),
+        &context.funding_tx_sk.x_only_pub_key(),
+        amount,
+        Some(udt_script.clone()),
+    );
+    let hash = announcement.message_to_sign();
+    announcement.ckb_signature = Some(context.funding_tx_sk.sign_schnorr(hash));
+    announcement.node1_signature = Some(context.node1_sk.sign(hash));
+    announcement.node2_signature = Some(context.node2_sk.sign(hash));
+    let encoded: fiber_types::gen::gossip::BroadcastMessage =
+        fiber_types::BroadcastMessage::ChannelAnnouncement(announcement.clone()).into();
+    assert!(encoded.as_slice().len() > fiber_types::MAX_CHANNEL_ANNOUNCEMENT_BYTES);
+
+    let (myself, task) = Actor::spawn(None, NoticeChannelMailbox, ())
+        .await
+        .expect("start channel mailbox");
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state.public_channel_info = Some(PublicChannelInfo {
+        channel_announcement: Some(announcement),
+        ..Default::default()
+    });
+    state.funding_tx = Some(context.funding_tx.data());
+    state.funding_udt_type_script = Some(udt_script);
+    state.local_pubkey = context.node1_sk.pubkey();
+    state.remote_pubkey = context.node2_sk.pubkey();
+    state.private_key = Some(context.node1_sk);
+
+    // on_new_channel_ready calls this before it sends the CA+CU batch. It must
+    // not publish an orphan standalone CU for an unqueryable CA.
+    state.broadcast_channel_update(&myself);
+    assert!(state.scheduled_channel_update_handle.is_none());
+    myself.stop(None);
+    task.await.expect("channel mailbox stopped");
+}
+
+#[test]
+fn test_public_channel_without_signed_announcement_preserves_update_publication() {
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state.public_channel_info = Some(PublicChannelInfo::default());
+    assert!(state.can_broadcast_public_channel_gossip());
+}
+
+#[tokio::test]
 async fn test_review_queued_add_owner_release_notifies_once() {
     for closed in [false, true] {
         let (store, _dir) = crate::tests::test_utils::generate_store();

@@ -70,7 +70,7 @@ use super::{
 };
 use fiber_types::{
     BroadcastMessage, BroadcastMessageID, ChannelAnnouncement, ChannelUpdate, Cursor, Hash256,
-    NodeAnnouncement, Pubkey, MAX_NODE_ANNOUNCEMENT_BYTES,
+    NodeAnnouncement, Pubkey, MAX_CHANNEL_ANNOUNCEMENT_BYTES, MAX_NODE_ANNOUNCEMENT_BYTES,
 };
 
 // The maximum duration drift between the broadcast message timestamp and latest cursor in store.
@@ -516,6 +516,15 @@ fn broadcast_message_frame_size(message: &BroadcastMessage) -> Option<usize> {
         debug!(encoded_len, "Skipping oversized stored node announcement");
         return None;
     }
+    if matches!(message, BroadcastMessage::ChannelAnnouncement(_))
+        && encoded_len > MAX_CHANNEL_ANNOUNCEMENT_BYTES
+    {
+        debug!(
+            encoded_len,
+            "Skipping unqueryable stored channel announcement"
+        );
+        return None;
+    }
     // Molecule's dynamic vector adds one four-byte offset per element.
     Some(encoded_len + std::mem::size_of::<u32>())
 }
@@ -523,6 +532,12 @@ fn broadcast_message_frame_size(message: &BroadcastMessage) -> Option<usize> {
 pub(crate) fn node_announcement_encoded_len(announcement: &NodeAnnouncement) -> usize {
     let encoded: fiber_types::gen::gossip::BroadcastMessage =
         BroadcastMessage::NodeAnnouncement(announcement.clone()).into();
+    encoded.as_slice().len()
+}
+
+pub(crate) fn channel_announcement_encoded_len(announcement: &ChannelAnnouncement) -> usize {
+    let encoded: fiber_types::gen::gossip::BroadcastMessage =
+        BroadcastMessage::ChannelAnnouncement(announcement.clone()).into();
     encoded.as_slice().len()
 }
 
@@ -2025,6 +2040,8 @@ pub enum GossipMessageProcessingError {
     /// The Molecule-encoded broadcast message exceeds the local size limit; the value is bytes.
     #[error("Node announcement exceeds the local size limit: {0} bytes")]
     OversizedNodeAnnouncement(usize),
+    #[error("Channel announcement cannot fit a dependency query reply: {0} bytes")]
+    OversizedChannelAnnouncement(usize),
     #[error("Incomplete gossip message backlog is full")]
     IncompleteBacklogFull,
     #[error("Global gossip message backlog is full")]
@@ -2041,6 +2058,7 @@ impl GossipMessageProcessingError {
                 Some(GossipViolation::PolicyRejectedMessage)
             }
             GossipMessageProcessingError::OversizedNodeAnnouncement(_)
+            | GossipMessageProcessingError::OversizedChannelAnnouncement(_)
             | GossipMessageProcessingError::IncompleteBacklogFull
             | GossipMessageProcessingError::GlobalBacklogFull
             | GossipMessageProcessingError::NewerMessageSaved(_) => None,
@@ -2053,6 +2071,9 @@ impl GossipMessageProcessingError {
             GossipMessageProcessingError::ProcessingError(_) => "processing_error",
             GossipMessageProcessingError::OversizedNodeAnnouncement(_) => {
                 "oversized_node_announcement"
+            }
+            GossipMessageProcessingError::OversizedChannelAnnouncement(_) => {
+                "oversized_channel_announcement"
             }
             GossipMessageProcessingError::IncompleteBacklogFull => "incomplete_backlog_full",
             GossipMessageProcessingError::GlobalBacklogFull => "global_backlog_full",
@@ -2286,6 +2307,25 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         });
     }
 
+    fn remove_pending_channel_updates_for_peer_outpoint(
+        &mut self,
+        peer: &Pubkey,
+        outpoint: &OutPoint,
+    ) {
+        let Some(messages) = self.messages_to_be_saved.get_mut(peer) else {
+            return;
+        };
+        messages.retain(|message| {
+            !matches!(
+                message,
+                BroadcastMessage::ChannelUpdate(update) if &update.channel_outpoint == outpoint
+            )
+        });
+        if messages.is_empty() {
+            self.messages_to_be_saved.remove(peer);
+        }
+    }
+
     // Obtaining all the messages whose transitive dependencies are already available,
     // check their validity and then save valid messages to store and
     // return the list of saved messages that can be sent to the subscribers.
@@ -2499,21 +2539,40 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
     }
 
     fn retain_active_dependency_retries(&mut self) {
-        let active = self
-            .messages_to_be_saved
-            .iter()
-            .flat_map(|(peer, messages)| {
-                messages
-                    .iter()
-                    .filter(|message| {
-                        Self::message_requires_query(message)
-                            && !self.has_dependencies_available(message)
+        if !self.dependency_query_retries.is_empty() {
+            let pending_announcements = self
+                .messages_to_be_saved
+                .values()
+                .flatten()
+                .filter_map(|message| match message {
+                    BroadcastMessage::ChannelAnnouncement(announcement) => {
+                        Some(announcement.channel_outpoint.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<HashSet<_>>();
+            let pending_messages = self
+                .messages_to_be_saved
+                .iter()
+                .flat_map(|(peer, messages)| {
+                    messages.iter().filter_map(move |message| {
+                        matches!(message, BroadcastMessage::ChannelUpdate(_))
+                            .then_some((peer, message))
                     })
-                    .map(|message| (*peer, message.clone()))
-            })
-            .collect::<HashSet<_>>();
-        self.dependency_query_retries
-            .retain(|key, _| active.contains(key));
+                })
+                .collect::<HashSet<_>>();
+            let store = &self.store;
+            self.dependency_query_retries.retain(|(peer, message), _| {
+                let BroadcastMessage::ChannelUpdate(update) = message else {
+                    return false;
+                };
+                pending_messages.contains(&(peer, message))
+                    && !pending_announcements.contains(&update.channel_outpoint)
+                    && store
+                        .get_latest_channel_announcement(&update.channel_outpoint)
+                        .is_none()
+            });
+        }
         self.uncharged_channel_updates.retain(|(peer, message), _| {
             self.messages_to_be_saved
                 .get(peer)
@@ -2661,7 +2720,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         }
     }
 
-    fn store_and_broadcast_messages(&self, messages: &[BroadcastMessageWithTimestamp]) {
+    fn store_and_broadcast_messages(&mut self, messages: &[BroadcastMessageWithTimestamp]) {
         let new_messages = messages
             .iter()
             .filter(|message| {
@@ -2670,7 +2729,18 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             })
             .cloned()
             .collect::<Vec<_>>();
+        let has_channel_announcement = new_messages.iter().any(|message| {
+            matches!(
+                message,
+                BroadcastMessageWithTimestamp::ChannelAnnouncement(_, _)
+            )
+        });
         self.store_messages(messages);
+        if has_channel_announcement {
+            // Local publication can make older remote updates ready without an
+            // active-sync channel page. Charge them before newer updates arrive.
+            self.charge_ready_deferred_channel_updates(None);
+        }
         self.broadcast_messages(&new_messages);
     }
 
@@ -2738,10 +2808,13 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                     }
                     let mut next_unresolved = Vec::new();
                     for messages in unresolved.chunks(batch_size) {
+                        let mut queried_outpoints = HashSet::new();
                         let queries = messages
                             .iter()
                             .filter_map(|message| match message {
-                                BroadcastMessage::ChannelUpdate(update) => {
+                                BroadcastMessage::ChannelUpdate(update)
+                                    if queried_outpoints.insert(&update.channel_outpoint) =>
+                                {
                                     Some(BroadcastMessageQuery {
                                         flags: BroadcastMessageQueryFlags::ChannelAnnouncement,
                                         channel_outpoint: update.channel_outpoint.clone(),
@@ -3023,6 +3096,14 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                 ));
             }
         }
+        if let BroadcastMessage::ChannelAnnouncement(announcement) = message {
+            let encoded_len = channel_announcement_encoded_len(announcement);
+            if encoded_len > MAX_CHANNEL_ANNOUNCEMENT_BYTES {
+                return Err(GossipMessageProcessingError::OversizedChannelAnnouncement(
+                    encoded_len,
+                ));
+            }
+        }
 
         if let Some(existing_messages) = self.messages_to_be_saved.get(pubkey) {
             if existing_messages.contains(message) {
@@ -3148,7 +3229,14 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         peer: &Pubkey,
         messages: Vec<BroadcastMessage>,
     ) -> ActiveSyncSaveMessagesResult {
-        self.charge_ready_deferred_channel_updates(None);
+        // Only channel announcements can make a deferred update ready. Direct
+        // admission charges older updates of the same key before a new update.
+        if messages
+            .iter()
+            .any(|message| matches!(message, BroadcastMessage::ChannelAnnouncement(_)))
+        {
+            self.charge_ready_deferred_channel_updates(None);
+        }
         let mut verified_messages = Vec::new();
         let mut result = None;
         let mut latest_validated_cursor = None;
@@ -3164,6 +3252,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         let mut deferred_channel_updates: Vec<ChannelUpdate> = Vec::new();
         let mut no_deps_channel_updates: Vec<ChannelUpdate> = Vec::new();
         let mut newly_confirmed_spent_outpoints: HashSet<OutPoint> = HashSet::new();
+        let mut stored_channel_announcement = false;
         let mut live_cell_cache: HashMap<OutPoint, Option<bool>> = HashMap::new();
 
         for message in messages {
@@ -3307,6 +3396,23 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                     result = Some(ActiveSyncSaveMessagesResult::Rejected(violation));
                     break;
                 }
+                Err(error @ GossipMessageProcessingError::OversizedChannelAnnouncement(_)) => {
+                    observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
+                    if let BroadcastMessage::ChannelAnnouncement(announcement) = &message {
+                        self.remove_pending_channel_updates_for_peer_outpoint(
+                            peer,
+                            &announcement.channel_outpoint,
+                        );
+                    }
+                    // An older peer may have accepted this funded CA, but it cannot be
+                    // queried under our reply size limit. Abort this peer's sync rather
+                    // than advancing past the CA and retrying its orphan updates.
+                    // This is a compatibility mismatch, not a malicious-peer strike.
+                    result = Some(ActiveSyncSaveMessagesResult::Rejected(
+                        GossipViolation::PolicyRejectedMessage,
+                    ));
+                    break;
+                }
                 Err(error) => {
                     observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
                     trace!("Failed to save message: {:?}, error: {:?}", message, error);
@@ -3366,6 +3472,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                     Ok((verified_message, is_newly_applied)) => {
                         self.remove_pending_message(&message, &[*peer]);
                         if let BroadcastMessage::ChannelAnnouncement(ca) = &message {
+                            stored_channel_announcement |= is_newly_applied;
                             self.verified_spent_channel_outpoints
                                 .remove(&ca.channel_outpoint);
                         }
@@ -3451,6 +3558,12 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                     }
                 }
             }
+        }
+
+        if stored_channel_announcement {
+            // Active sync verifies and stores CAs without a maintenance tick.
+            // Preserve receipt order before a later page or peer update arrives.
+            self.charge_ready_deferred_channel_updates(None);
         }
 
         for channel_update in deferred_channel_updates {
@@ -4023,12 +4136,17 @@ where
     }
 
     fn peers_to_start_passive_syncing(&self) -> Vec<Pubkey> {
-        [
-            self.peers_to_start_mutual_passive_syncing().as_slice(),
-            self.new_outbound_peers_to_start_passive_syncing()
-                .as_slice(),
-        ]
-        .concat()
+        let mut peers = self.peers_to_start_mutual_passive_syncing();
+        let mut selected = peers.iter().copied().collect::<HashSet<_>>();
+        // A finished outbound peer that subscribed to us qualifies for both
+        // lists. Sending two filters can reset its delivery cursor and replay
+        // an already accepted frame.
+        for peer in self.new_outbound_peers_to_start_passive_syncing() {
+            if selected.insert(peer) {
+                peers.push(peer);
+            }
+        }
+        peers
     }
 
     fn peers_to_start_mutual_passive_syncing(&self) -> Vec<Pubkey> {
@@ -4560,6 +4678,12 @@ async fn verify_and_save_broadcast_message<S: GossipMessageStore>(
 
     let (timestamp, is_newly_applied) = match message {
         BroadcastMessage::ChannelAnnouncement(channel_announcement) => {
+            let encoded_len = channel_announcement_encoded_len(channel_announcement);
+            if encoded_len > MAX_CHANNEL_ANNOUNCEMENT_BYTES {
+                return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
+                    "Channel announcement cannot fit a dependency query reply: {encoded_len} bytes (max {MAX_CHANNEL_ANNOUNCEMENT_BYTES})"
+                )));
+            }
             // Check store cache first to skip expensive CKB RPC calls for
             // already-known announcements.
             let already_saved = store
@@ -5324,6 +5448,22 @@ where
             }
             GossipActorMessage::TryBroadcastMessages(messages) => {
                 trace!("Trying to broadcast message: {:?}", &messages);
+                // A ready public channel publishes its CA and initial CU in one
+                // batch. If the CA cannot be relayed, do not leave a CU whose
+                // dependency no fresh peer can obtain. Standalone CUs still use
+                // the existing deferred path when no CA was supplied here.
+                let rejected_channel_announcements = messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        BroadcastMessageWithTimestamp::ChannelAnnouncement(_, announcement)
+                            if channel_announcement_encoded_len(announcement)
+                                > MAX_CHANNEL_ANNOUNCEMENT_BYTES =>
+                        {
+                            Some(announcement.channel_outpoint.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<HashSet<_>>();
                 let validated_messages: Vec<BroadcastMessageWithTimestamp> = messages
                     .into_iter()
                     .filter(|msg| match msg {
@@ -5341,6 +5481,15 @@ where
                                 )
                                 .is_none()
                             {
+                                if rejected_channel_announcements
+                                    .contains(&channel_update.channel_outpoint)
+                                {
+                                    warn!(
+                                        outpoint = ?channel_update.channel_outpoint,
+                                        "Rejected local channel update with unqueryable announcement"
+                                    );
+                                    return false;
+                                }
                                 debug!(
                                     "Allowing ChannelUpdate from TryBroadcastMessages without announcement (deferred verification): {:?}",
                                     channel_update.channel_outpoint
@@ -5370,7 +5519,18 @@ where
                                 true
                             }
                         }
-                        _ => true,
+                        BroadcastMessageWithTimestamp::ChannelAnnouncement(_, announcement) => {
+                            let encoded_len = channel_announcement_encoded_len(announcement);
+                            if encoded_len > MAX_CHANNEL_ANNOUNCEMENT_BYTES {
+                                warn!(
+                                    encoded_len,
+                                    "Rejected unqueryable locally published channel announcement"
+                                );
+                                false
+                            } else {
+                                true
+                            }
+                        }
                     })
                     .collect();
                 if !validated_messages.is_empty() {

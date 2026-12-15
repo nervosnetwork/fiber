@@ -26,6 +26,16 @@ pub const CURSOR_SIZE: usize = 45;
 /// An untrusted node can announce without funding a channel, so the stored and
 /// relayed message must remain small.
 pub const MAX_NODE_ANNOUNCEMENT_BYTES: usize = 4 * 1024;
+/// Maximum gossip payload accepted by the network protocol.
+pub const MAX_GOSSIP_FRAME_BYTES: usize = 130 * 1024;
+/// Maximum number of entries in one gossip QueryBroadcastMessages request.
+pub const MAX_GOSSIP_QUERY_MESSAGES: usize = 1000;
+/// A ChannelAnnouncement must fit a Query reply even when every other query is
+/// missing. Otherwise a fully funded announcement can be passively received but
+/// never fetched as the dependency of a ChannelUpdate. The Molecule reply uses
+/// 40 fixed bytes for one message and 2 bytes per missing query index.
+pub const MAX_CHANNEL_ANNOUNCEMENT_BYTES: usize =
+    MAX_GOSSIP_FRAME_BYTES - 40 - 2 * (MAX_GOSSIP_QUERY_MESSAGES - 1);
 pub use feature_bits::*;
 
 type Secp256k1Signature = secp256k1::ecdsa::Signature;

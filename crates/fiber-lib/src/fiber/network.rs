@@ -258,7 +258,7 @@ fn trampoline_upstream_tlc_needs_settlement(
 }
 
 // (128 + 2) KB, 2 KB for custom records
-pub const MAX_SERVICE_PROTOCOAL_DATA_SIZE: usize = 1024 * (128 + 2);
+pub const MAX_SERVICE_PROTOCOAL_DATA_SIZE: usize = fiber_types::MAX_GOSSIP_FRAME_BYTES;
 pub const MAX_CUSTOM_RECORDS_SIZE: usize = 2 * 1024; // 2 KB
 
 // This is a temporary way to document that we assume the chain actor is always alive.
