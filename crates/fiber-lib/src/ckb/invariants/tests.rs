@@ -42,7 +42,7 @@ fn commitment_args(derived: bool, witness_hash: Option<&[u8; 32]>) -> Vec<u8> {
 fn udt_type_script() -> Script {
     Script::new_builder()
         .code_hash(Byte32::from([0x77; 32]))
-        .args(vec![0x55u8; 32].pack())
+        .args([0x55u8; 32])
         .build()
 }
 
@@ -215,7 +215,8 @@ impl SettlementCase {
             .htlcs
             .iter()
             .enumerate()
-            .filter_map(|(i, h)| (!unlocked.contains(&i)).then(|| h.clone()))
+            .filter(|&(i, _)| !unlocked.contains(&i))
+            .map(|(_, h)| h.clone())
             .collect();
         let next_remote = (!self.unlocks.iter().any(|&(t, _, _)| t == 0xFE))
             .then_some(self.remote_amount)
@@ -425,7 +426,7 @@ fn verify_commitment_checks_args_delay_epoch_since_and_single_output() {
         )],
         None,
     );
-    let mut zero_pk = vec![0x11; FUNDING_LOCK_WITNESS_LEN];
+    let mut zero_pk = [0x11; FUNDING_LOCK_WITNESS_LEN];
     zero_pk[..16].copy_from_slice(&XUDT_COMPATIBLE_WITNESS);
     zero_pk[16..48].fill(0);
     assert!(CheckedTx::verify_commitment(

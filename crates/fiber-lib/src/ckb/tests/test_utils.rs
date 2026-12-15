@@ -912,13 +912,7 @@ impl Actor for MockChainActor {
 pub async fn submit_tx(mock_actor: ActorRef<CkbChainMessage>, tx: TransactionView) -> TxStatus {
     pub const TIMEOUT: u64 = 1000;
     debug!("Calling chain actor to submit tx: {:?}", &tx);
-    let checked_tx = match crate::ckb::CheckedTx::verify_for_test(tx.clone()) {
-        Ok(checked) => checked,
-        Err(error) => {
-            error!("submit tx failed invariant check: {}", error);
-            return TxStatus::Rejected(error.to_string());
-        }
-    };
+    let checked_tx = crate::ckb::CheckedTx::unchecked_for_test(tx.clone());
     if let Err(error) = call_t!(mock_actor, CkbChainMessage::SendTx, TIMEOUT, checked_tx)
         .expect("chain actor alive")
     {

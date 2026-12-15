@@ -252,7 +252,7 @@ async fn spawn_test_actors_with(
                     .capacity(200_000_000_000u64)
                     .lock(
                         ckb_types::packed::Script::new_builder()
-                            .args(vec![0u8; 20].pack())
+                            .args([0u8; 20].pack())
                             .build(),
                     )
                     .build(),
@@ -260,7 +260,7 @@ async fn spawn_test_actors_with(
             .output_data(ckb_types::packed::Bytes::default())
             .build(),
         InFlightCkbTxKind::Closing(_, _, true) => {
-            let mut output_lock_args = vec![0u8; 58];
+            let mut output_lock_args = [0u8; 58];
             let delay_since = ckb_sdk::Since::new(
                 ckb_sdk::SinceType::EpochNumberWithFraction,
                 ckb_types::core::EpochNumberWithFraction::new(1, 0, 1).full_value(),
@@ -300,7 +300,7 @@ async fn spawn_test_actors_with(
                     .capacity(100_000_000_000u64)
                     .lock(
                         ckb_types::packed::Script::new_builder()
-                            .args(vec![1u8; 20].pack())
+                            .args([1u8; 20].pack())
                             .build(),
                     )
                     .build(),
@@ -311,7 +311,7 @@ async fn spawn_test_actors_with(
                     .capacity(100_000_000_000u64)
                     .lock(
                         ckb_types::packed::Script::new_builder()
-                            .args(vec![2u8; 20].pack())
+                            .args([2u8; 20].pack())
                             .build(),
                     )
                     .build(),

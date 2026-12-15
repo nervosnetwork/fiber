@@ -487,7 +487,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                         Ok(checked_tx) => {
                                                             let tx = checked_tx.as_tx();
                                                             match send_checked_transaction(
-                                                                &ckb_client,
+                                                                ckb_client,
                                                                 &checked_tx,
                                                             ) {
                                                                 Ok(tx_hash) => {
@@ -1388,7 +1388,7 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                         Ok(Some(checked_tx)) => {
                             let tx = checked_tx.as_tx();
                             let is_local_signer = channel_data.local_settlement_key.is_some();
-                            match send_checked_transaction(&ckb_client, &checked_tx) {
+                            match send_checked_transaction(ckb_client, &checked_tx) {
                                 Ok(tx_hash) => {
                                     info!("Settlement tx: {:?} sent, tx_hash: {:#x}", tx, tx_hash);
                                     if is_local_signer {
@@ -1429,7 +1429,7 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                                             store,
                                             &self_node_id,
                                             &channel_data.channel_id,
-                                            &tx,
+                                            tx,
                                             &err,
                                             now_ms,
                                             |outpoint| {
@@ -2621,13 +2621,13 @@ fn build_settlement_tx<S: WatchtowerStore>(
         // priority claim (e.g. a larger preimage) becomes eligible between submit and broadcast.
         let mut unsafe_signed_ids = HashSet::new();
         for (&signed_id, signed) in &external.signed_signatures {
-            if !signed
+            if signed
                 .content
                 .transaction
                 .raw()
                 .inputs()
                 .get(0)
-                .is_some_and(|input| input.previous_output() == commitment_outpoint)
+                .is_none_or(|input| input.previous_output() != commitment_outpoint)
                 || !channel_data
                     .expected_onchain_pubkey_with_settlements(
                         &signed.content.key_purpose,
@@ -3167,7 +3167,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     signer,
                     Some(previous_id),
                     required_expiry_since,
-                    &verify_finalized,
+                    verify_finalized,
                 );
             }
             let now_ms = crate::now_timestamp_as_millis_u64();
@@ -3303,7 +3303,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 signer,
                 None,
                 required_expiry_since,
-                &verify_finalized,
+                verify_finalized,
             );
         }
 
@@ -3412,7 +3412,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     signer,
                     None,
                     None,
-                    &verify_finalized,
+                    verify_finalized,
                 );
             }
         }
@@ -3592,7 +3592,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 signer,
                 None,
                 required_expiry_since,
-                &verify_finalized,
+                verify_finalized,
             );
         }
 
@@ -3733,7 +3733,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         signer,
                         None,
                         None,
-                        &verify_finalized,
+                        verify_finalized,
                     );
                 }
             }

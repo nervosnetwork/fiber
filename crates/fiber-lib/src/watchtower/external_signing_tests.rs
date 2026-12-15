@@ -6218,7 +6218,7 @@ fn signed_signature_failing_finalized_verification_is_skipped_without_dos() {
         .build()
         .data();
     let bad_content = OnchainSigningContent {
-        key_purpose: req.content.key_purpose.clone(),
+        key_purpose: req.content.key_purpose,
         transaction: bad_tx,
     };
     let bad_sig = sign_onchain_request(&fixture.tlc_key, &bad_content).expect("sign bad tx");

@@ -301,12 +301,16 @@ impl CheckedTx {
         })
     }
 
-    /// Verifies basic structural invariants for generic unit-test transactions.
-    #[cfg(test)]
-    pub fn verify_for_test(tx: TransactionView) -> Result<Self, TxInvariantViolation> {
-        let kind = CheckedTxKind::Funding;
-        verify_common_structure(&tx, kind)?;
-        Ok(Self { tx, kind })
+    /// Wraps a synthetic unit-test or benchmark transaction without running invariants.
+    ///
+    /// Only used by `MockChainActor` test injection (`submit_tx`) where tests intentionally
+    /// construct dummy or malformed transactions (e.g. empty tx, 0-capacity outputs).
+    #[cfg(any(test, feature = "bench"))]
+    pub(crate) fn unchecked_for_test(tx: TransactionView) -> Self {
+        Self {
+            tx,
+            kind: CheckedTxKind::Funding,
+        }
     }
 }
 
@@ -581,7 +585,7 @@ fn verify_settlement_unlocks_and_since<F: Fn(usize) -> bool>(
             parsed.pending_htlc_count
         );
         ensure_inv!(
-            !prev_htlc_idx.is_some_and(|prev| idx <= prev),
+            prev_htlc_idx.is_none_or(|prev| idx > prev),
             tx,
             kind,
             "HTLC unlock indices must be strictly ascending (got {idx})"
@@ -986,12 +990,7 @@ fn verify_settlement_outputs<F: Fn(usize) -> bool>(
 
     if is_udt {
         let mut total_out_udt: u128 = 0;
-        for (i, (output, data)) in tx
-            .outputs()
-            .into_iter()
-            .zip(tx.outputs_data().into_iter())
-            .enumerate()
-        {
+        for (i, (output, data)) in tx.outputs().into_iter().zip(tx.outputs_data()).enumerate() {
             if output.type_() == ctx.input_output.type_() {
                 let raw_data = data.raw_data();
                 ensure_inv!(
@@ -1075,12 +1074,7 @@ fn verify_common_structure(
         tx.outputs().len(),
         tx.outputs_data().len()
     );
-    for (i, (output, data)) in tx
-        .outputs()
-        .into_iter()
-        .zip(tx.outputs_data().into_iter())
-        .enumerate()
-    {
+    for (i, (output, data)) in tx.outputs().into_iter().zip(tx.outputs_data()).enumerate() {
         let cap: u64 = output.capacity().unpack();
         let data_cap = Capacity::bytes(data.raw_data().len()).map_err(|err| {
             fail(
