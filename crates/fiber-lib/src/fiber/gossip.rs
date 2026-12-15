@@ -462,6 +462,8 @@ fn split_broadcast_messages_by_frame(
     frame_limit: usize,
     max_batches: usize,
 ) -> Vec<Vec<BroadcastMessage>> {
+    // Callers may choose a smaller budget, but no result may exceed the wire limit.
+    let frame_limit = frame_limit.min(MAX_SERVICE_PROTOCOAL_DATA_SIZE);
     let mut batches = Vec::new();
     let mut batch = Vec::new();
     let mut batch_size = empty_result_size;

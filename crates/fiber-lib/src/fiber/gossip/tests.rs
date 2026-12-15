@@ -660,6 +660,22 @@ fn test_filter_result_with_many_valid_announcements_fits_gossip_frame() {
         let message = GossipMessage::BroadcastMessagesFilterResult(result);
         assert!(message.clone().to_molecule_bytes().len() <= limit);
     }
+
+    // The public batching API must enforce the protocol limit even if its
+    // caller supplies an arbitrarily large budget.
+    let results = updates.create_broadcast_messages_filter_results(usize::MAX);
+    assert!(results.len() > 1);
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result.messages.len())
+            .sum::<usize>(),
+        100
+    );
+    for result in results {
+        let message = GossipMessage::BroadcastMessagesFilterResult(result);
+        assert!(message.to_molecule_bytes().len() <= MAX_SERVICE_PROTOCOAL_DATA_SIZE);
+    }
 }
 
 #[test]
