@@ -8283,9 +8283,11 @@ async fn public_network_actor_channel_ready_notification_does_not_report_online(
     use crate::fiber_types::Pubkey;
     use crate::tests::NetworkNode;
 
+    type ChannelReport = (Pubkey, Hash256, bool, u64);
+
     #[derive(Debug)]
     struct RecordingDeliveryPort {
-        reports: Arc<std::sync::Mutex<Vec<(Pubkey, Hash256, bool, u64)>>>,
+        reports: Arc<std::sync::Mutex<Vec<ChannelReport>>>,
     }
 
     #[async_trait]
