@@ -21,9 +21,7 @@ impl MigrationStore for InMemoryMigrationStore {
     }
 
     fn put(&self, key: &[u8], value: &[u8]) {
-        self.rows
-            .borrow_mut()
-            .insert(key.to_vec(), value.to_vec());
+        self.rows.borrow_mut().insert(key.to_vec(), value.to_vec());
     }
 
     fn write_batch(&self, puts: &[(Vec<u8>, Vec<u8>)], deletes: &[Vec<u8>]) {
@@ -157,7 +155,9 @@ fn migrate_rebuilds_lsp_metadata_delivery_hash_index_for_shared_hash_and_is_idem
     store.put(&legacy_index_b_key, &[]);
 
     let migration = MigrationObj::new();
-    migration.migrate(&store).expect("initial migration succeeds");
+    migration
+        .migrate(&store)
+        .expect("initial migration succeeds");
     migration
         .migrate(&store)
         .expect("rerunning migration is idempotent");

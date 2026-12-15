@@ -2786,7 +2786,14 @@ impl HostedDeliveryPort for ReentrantHostedDeliveryPort {
 
     fn report_settled_payment(&self, _outcome: SettledPaymentOutcome) {}
 
-    fn report_tenant_channel(&self, _tenant_pubkey: Pubkey, _channel_id: Hash256, _online: bool) {}
+    fn report_tenant_channel(
+        &self,
+        _tenant_pubkey: Pubkey,
+        _channel_id: Hash256,
+        _online: bool,
+        _generation: u64,
+    ) {
+    }
 }
 
 #[tokio::test]

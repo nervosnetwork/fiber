@@ -292,14 +292,21 @@ LSP reconciles non-final records with the **exact** upstream channel and TLC,
 the payment session, and the persisted settlement state before resuming.
 
 The delivery key is `(incoming_channel_id, incoming_tlc_id)`, not merely the
-payment hash. A separate hash index finds the invoice/delivery. Hosted
-downstream payment sessions use the real payment hash plus an optional
-`UpstreamTlcKey` so another same-hash payment cannot donate its outcome to
-this delivery. Ordinary payment sessions retain their hash-only identity.
-Only one active incoming hosted execution for a payment hash is accepted; a
-second incoming part is not aggregated. One accepted upstream TLC can,
-however, be split into multiple **downstream** parts using existing MPP sender
-logic. These are different directions of MPP support.
+payment hash. A separate tenant-scoped hash index
+`(payment_hash, tenant_pubkey, incoming_channel_id, incoming_tlc_id)` finds the
+invoice/delivery. Hosted downstream payment sessions use the real payment hash
+plus an optional `UpstreamTlcKey` so another same-hash payment cannot donate
+its outcome to this delivery. Ordinary payment sessions retain their hash-only
+identity. Only one active incoming hosted execution per tenant and payment hash
+is accepted; a second incoming part for the same tenant is not aggregated, while
+different tenants may independently have active deliveries for the same payment
+hash. One accepted upstream TLC can, however, be split into multiple
+**downstream** parts using existing MPP sender logic. These are different
+directions of MPP support. When querying `lsp_get_payment_delivery`, operators
+can pass an optional `tenant_id` to scope the lookup to a specific tenant; if
+`tenant_id` is omitted and multiple tenants have active deliveries for the same
+payment hash, the RPC returns an ambiguity error asking the caller to specify
+`tenant_id`.
 
 ## Configuration and operating boundaries
 

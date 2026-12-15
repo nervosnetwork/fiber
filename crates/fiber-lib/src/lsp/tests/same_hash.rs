@@ -848,6 +848,7 @@ async fn same_hash_delivery_survives_public_node_and_service_restart() {
                 ExistingRuntime {
                     record: registry.get(&tenant.tenant_id).unwrap().unwrap(),
                     network_actor: tenant.node.network_actor.clone(),
+                    public_network_actor: Some(public.network_actor.clone()),
                     rpc_context: None,
                 },
             )
@@ -950,6 +951,7 @@ async fn cancelling_the_sellers_hold_must_not_fail_the_buyers_deferred_delivery(
         .send_message(LspServiceMessage::TenantChannelOffline(
             buyer.node.pubkey,
             buyer.private_channel_id,
+            2,
         ))
         .unwrap();
     desk_pays_the_buyer(&network, &buyer_invoice).await;
@@ -991,6 +993,7 @@ async fn unrelated_success_does_not_complete_same_hash_deferred_delivery() {
         .send_message(LspServiceMessage::TenantChannelOffline(
             buyer.node.pubkey,
             buyer.private_channel_id,
+            2,
         ))
         .unwrap();
     desk_pays_the_buyer(&network, &invoice).await;

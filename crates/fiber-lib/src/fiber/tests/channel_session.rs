@@ -4629,6 +4629,10 @@ async fn assert_v2_actual_backup_rollback_quarantines_matching_malicious_peer() 
             | FiberActorMessage::Notification(
                 NetworkServiceEvent::ChannelOnline(..) | NetworkServiceEvent::ChannelReady(..)
             )
+            | FiberActorMessage::ChannelConnectivity {
+                event: NetworkServiceEvent::ChannelOnline(..),
+                ..
+            }
     )));
 }
 
