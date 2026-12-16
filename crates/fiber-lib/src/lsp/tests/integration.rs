@@ -820,7 +820,7 @@ pub(super) async fn submit_opening_funding_if_safe(
     }
     let signed_tx = unsigned_tx
         .as_advanced_builder()
-        .set_witnesses(vec![Bytes::default()])
+        .set_witnesses(vec![Bytes::from([9u8; 65])])
         .build()
         .data();
     let _: SubmitSignedFundingTxResult = client

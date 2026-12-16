@@ -756,9 +756,16 @@ impl Actor for MockChainActor {
 
                     // The inputs will always not empty for production environment, but it may empty for test environment,
                     // `MockChainActor` only used in testing, so we skip VM verification for these synthetic transactions
+                    // or for transactions using the whitelisted placeholder `"Mock UDT"` (zero code_hash, no deployed binary).
                     let has_inputs = !tx.inputs().is_empty();
+                    let uses_placeholder_mock_udt = tx.outputs().into_iter().any(|output| {
+                        output
+                            .type_()
+                            .to_opt()
+                            .is_some_and(|script| script.code_hash() == packed::Byte32::zero())
+                    });
                     let context = &mut MOCK_CONTEXT.write().unwrap().context;
-                    let verify_result = if has_inputs {
+                    let verify_result = if has_inputs && !uses_placeholder_mock_udt {
                         context.verify_tx(&tx, MAX_CYCLES).map(Some)
                     } else {
                         Ok(None)
