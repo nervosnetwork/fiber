@@ -633,4 +633,4 @@ pub(crate) async fn has_live_settlement_cell<C: CkbChainClient>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

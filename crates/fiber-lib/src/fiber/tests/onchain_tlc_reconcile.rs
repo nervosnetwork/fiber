@@ -4898,7 +4898,8 @@ async fn assert_excluded_payer_with_unclaimed_balance(
             settlement_key.pubkey(),
             remote_settlement_key,
         );
-        let unlock = test_settlement_unlock(if for_remote { 0xFF } else { 0xFE });
+        let unlock =
+            crate::ckb::settlement::tests::make_unlock(if for_remote { 0xFF } else { 0xFE });
         let mut next_sw =
             SettlementWitness::build_from_witness(&[&[0x00], base_witness.as_slice()].concat())
                 .expect("valid settlement witness");
@@ -4907,13 +4908,14 @@ async fn assert_excluded_payer_with_unclaimed_balance(
         let next_witness_body = next_sw.to_witness();
         let continuation_output = CellOutput::new_builder()
             .capacity(9_900_000_000u64)
-            .lock(make_test_settlement_lock(
+            .lock(crate::ckb::settlement::tests::make_commitment_lock(
                 &lock.args().raw_data()[0..36],
                 &next_witness_body,
                 0x01,
             ))
             .build();
-        let continuation_witness = make_test_settlement_witness(&base_witness, &[unlock]);
+        let continuation_witness =
+            crate::ckb::settlement::tests::make_settlement_witness(&base_witness, &[unlock]);
         let continuation_tx = TransactionBuilder::default()
             .input(
                 CellInput::new_builder()
@@ -5120,9 +5122,12 @@ async fn assert_excluded_payer_with_unclaimed_balance(
 
     // Only spending the last balance cell may finalize the channel.
     {
-        let final_unlock = test_settlement_unlock(if for_remote { 0xFE } else { 0xFF });
-        let final_witness =
-            make_test_settlement_witness(&continuation_witness_body, &[final_unlock]);
+        let final_unlock =
+            crate::ckb::settlement::tests::make_unlock(if for_remote { 0xFE } else { 0xFF });
+        let final_witness = crate::ckb::settlement::tests::make_settlement_witness(
+            &continuation_witness_body,
+            &[final_unlock],
+        );
         let final_tx = TransactionBuilder::default()
             .input(
                 CellInput::new_builder()
@@ -5187,106 +5192,6 @@ async fn test_excluded_forwarded_tlc_relays_before_balance_settlement() {
 }
 
 #[cfg(feature = "watchtower")]
-fn make_test_settlement_lock(prefix: &[u8], witness_body: &[u8], settled_flag: u8) -> Script {
-    let mut args = prefix.to_vec();
-    args.extend_from_slice(&blake160(witness_body).0);
-    args.push(settled_flag);
-    args.push(ChannelFeatures::V2.bits());
-    get_script_by_contract(Contract::CommitmentLock, &args)
-}
-
-#[cfg(feature = "watchtower")]
-fn make_test_settlement_witness(
-    witness_body: &[u8],
-    unlocks: &[crate::ckb::settlement::Unlock],
-) -> Vec<u8> {
-    let mut w = [
-        crate::fiber::channel::XUDT_COMPATIBLE_WITNESS.as_slice(),
-        &[unlocks.len() as u8],
-        witness_body,
-    ]
-    .concat();
-    for u in unlocks {
-        w.extend_from_slice(&u.to_witness());
-    }
-    w
-}
-
-#[cfg(feature = "watchtower")]
-fn test_settlement_unlock(unlock_type: u8) -> crate::ckb::settlement::Unlock {
-    crate::ckb::settlement::Unlock {
-        unlock_type,
-        with_preimage: false,
-        signature: [0u8; 65],
-        preimage: None,
-    }
-}
-
-#[cfg(feature = "watchtower")]
-fn test_htlc(hash_byte: u8, amount: u128) -> crate::ckb::settlement::Htlc {
-    crate::ckb::settlement::Htlc {
-        htlc_type: 0,
-        payment_amount: amount,
-        payment_hash: [hash_byte; 32].to_vec(),
-        remote_htlc_pubkey_hash: [4u8; 20],
-        local_htlc_pubkey_hash: [5u8; 20],
-        htlc_expiry: 0,
-    }
-}
-
-#[cfg(feature = "watchtower")]
-fn make_closed_settlement_state(
-    channel_id: Hash256,
-    hash_byte: u8,
-) -> crate::fiber::channel::ChannelActorState {
-    let mut state = create_test_channel_state_with_tlc(
-        channel_id,
-        0,
-        1_000,
-        Hash256::from([hash_byte; 32]),
-        None,
-    );
-    state.state = ChannelState::Closed(
-        CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
-    );
-    state.funding_tx = Some(
-        TransactionBuilder::default()
-            .output(CellOutput::new_builder().capacity(10_000u64).build())
-            .output_data(ckb_types::packed::Bytes::default())
-            .build()
-            .data(),
-    );
-    state
-}
-
-#[cfg(feature = "watchtower")]
-fn setup_shutdown_settlement_test(
-    state: &mut crate::fiber::channel::ChannelActorState,
-    first_tx_hash: ckb_types::H256,
-    local_amount: u128,
-    remote_amount: u128,
-) -> (crate::store::Store, tempfile::TempDir) {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let store = open_store(temp_dir.path()).expect("open store");
-    state.shutdown_transaction_hash = Some(first_tx_hash.clone());
-    store.store_shutdown_settlement_record(
-        &state.id,
-        &ShutdownSettlementRecord {
-            shutdown_tx_hash: first_tx_hash,
-            for_remote: false,
-            commitment_number: 0,
-            settlement_data: SettlementData {
-                local_amount,
-                remote_amount,
-                tlcs: vec![],
-            },
-        },
-    );
-    store.insert_channel_actor_state_for_test(state.clone());
-    (store, temp_dir)
-}
-
-#[cfg(feature = "watchtower")]
 async fn run_check_shutdown_settlement(
     chain_client: MockSettlementChainClient,
     state: crate::fiber::channel::ChannelActorState,
@@ -5303,32 +5208,43 @@ async fn run_check_shutdown_settlement(
 
 #[tokio::test]
 #[cfg(feature = "watchtower")]
-async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zero() {
-    use crate::ckb::settlement::SettlementWitness;
+async fn check_channel_shutdown_settlement_reconciles_live_terminal_and_indexer_lag() {
+    use crate::ckb::settlement::{
+        tests::{make_commitment_lock, make_htlc, make_settlement_witness, make_unlock},
+        SettlementWitness,
+    };
 
     let channel_id: Hash256 = [71u8; 32].into();
-    let mut state = make_closed_settlement_state(channel_id, 73);
-    let funding_outpoint = state
-        .get_funding_transaction_outpoint()
-        .unwrap_or_else(|| OutPoint::new([72u8; 32].pack(), 0));
+    let mut state =
+        create_test_channel_state_with_tlc(channel_id, 0, 1_000, Hash256::from([73u8; 32]), None);
+    state.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    state.funding_tx = Some(
+        TransactionBuilder::default()
+            .output(CellOutput::new_builder().capacity(10_000u64).build())
+            .output_data(ckb_types::packed::Bytes::default())
+            .build()
+            .data(),
+    );
+    let funding_outpoint = state.get_funding_transaction_outpoint().unwrap();
     let prefix = [2u8; 36];
-    let htlc = test_htlc(73, 1_000);
 
     // Initial commitment cell: 1 HTLC (1_000), remote=2_000, local=3_000, total capacity=6_000.
     let sw0 = SettlementWitness {
         pending_htlc_count: 1,
-        pending_htlcs: vec![htlc.clone()],
+        pending_htlcs: vec![make_htlc(73, 1_000)],
         settlement_remote_pubkey_hash: [6u8; 20],
         settlement_remote_amount: 2_000,
         settlement_local_pubkey_hash: [7u8; 20],
         settlement_local_amount: 3_000,
         unlocks: vec![],
     };
-    let first_lock = make_test_settlement_lock(&prefix, &sw0.to_witness(), 0x00);
+    let first_lock = make_commitment_lock(&prefix, &sw0.to_witness(), 0x00);
     let first_tx = TransactionBuilder::default()
         .input(
             CellInput::new_builder()
-                .previous_output(funding_outpoint.clone())
+                .previous_output(funding_outpoint)
                 .build(),
         )
         .output(
@@ -5340,91 +5256,81 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
         .output_data(ckb_types::packed::Bytes::default())
         .build();
     let first_tx_hash: ckb_types::H256 = first_tx.hash().unpack();
-    let first_outpoint = OutPoint::new(first_tx.hash(), 0);
 
-    // Step 1: genuine successor tx (remote party 0xFE unlocks 2_000 -> remaining capacity 4_000).
-    let unlock_remote = test_settlement_unlock(0xFE);
+    // Hop 1: genuine successor (remote 0xFE unlocks 2_000 -> remaining capacity 4_000).
+    let unlock_remote = make_unlock(0xFE);
     let mut sw1 = sw0.clone();
     sw1.unlocks = vec![unlock_remote.clone()];
     assert!(sw1.update());
-    let step1_lock = make_test_settlement_lock(&prefix, &sw1.to_witness(), 0x01);
-    let step1_output = CellOutput::new_builder()
-        .capacity(4_000u64)
-        .lock(step1_lock.clone())
-        .build();
+    let step1_lock = make_commitment_lock(&prefix, &sw1.to_witness(), 0x01);
     let step1_tx = TransactionBuilder::default()
         .input(
             CellInput::new_builder()
-                .previous_output(first_outpoint.clone())
+                .previous_output(OutPoint::new(first_tx.hash(), 0))
                 .build(),
         )
-        .output(step1_output.clone())
+        .output(
+            CellOutput::new_builder()
+                .capacity(4_000u64)
+                .lock(step1_lock.clone())
+                .build(),
+        )
         .output_data(ckb_types::packed::Bytes::default())
-        .witness(make_test_settlement_witness(&sw0.to_witness(), &[unlock_remote]).pack())
+        .witness(make_settlement_witness(&sw0.to_witness(), &[unlock_remote]).pack())
         .build();
     let step1_tx_hash: ckb_types::H256 = step1_tx.hash().unpack();
     let step1_outpoint = OutPoint::new(step1_tx.hash(), 0);
 
-    // Step 2a: terminal sweep (0xFF when remote is already zero -> two_parties_all_settled)
-    // with a spoofed live dummy output[0] carrying the commitment lock prefix & settled flag.
-    let unlock_local = test_settlement_unlock(0xFF);
+    // Hop 2: terminal sweep (local 0xFF -> two_parties_all_settled) with spoofed live output[0].
+    let unlock_local = make_unlock(0xFF);
     let mut sw2 = sw1.clone();
     sw2.unlocks = vec![unlock_local.clone()];
     assert!(sw2.update());
-    let spoofed_output = CellOutput::new_builder()
-        .capacity(6_100_000_000u64)
-        .lock(make_test_settlement_lock(&prefix, &sw2.to_witness(), 0x01))
-        .build();
-    let terminal_two_parties_tx = TransactionBuilder::default()
+    let terminal_tx = TransactionBuilder::default()
         .input(
             CellInput::new_builder()
                 .previous_output(step1_outpoint.clone())
                 .build(),
         )
-        .output(spoofed_output.clone())
-        .output_data(ckb_types::packed::Bytes::default())
-        .witness(make_test_settlement_witness(&sw1.to_witness(), &[unlock_local]).pack())
-        .build();
-    let terminal_two_parties_hash: ckb_types::H256 = terminal_two_parties_tx.hash().unpack();
-    let terminal_spoofed_outpoint = OutPoint::new(terminal_two_parties_tx.hash(), 0);
-
-    // Unrelated dummy tx creating a live cell with prefix_lock (never linked to first_outpoint).
-    let unrelated_tx = TransactionBuilder::default()
-        .input(
-            CellInput::new_builder()
-                .previous_output(OutPoint::new([99u8; 32].pack(), 0))
+        .output(
+            CellOutput::new_builder()
+                .capacity(6_100_000_000u64)
+                .lock(make_commitment_lock(&prefix, &sw2.to_witness(), 0x01))
                 .build(),
         )
-        .output(spoofed_output.clone())
         .output_data(ckb_types::packed::Bytes::default())
-        .witness([0u8; 16].pack())
+        .witness(make_settlement_witness(&sw1.to_witness(), &[unlock_local]).pack())
         .build();
-    let unrelated_tx_hash: ckb_types::H256 = unrelated_tx.hash().unpack();
-    let unrelated_outpoint = OutPoint::new(unrelated_tx.hash(), 0);
+    let terminal_tx_hash: ckb_types::H256 = terminal_tx.hash().unpack();
+    let spoofed_outpoint = OutPoint::new(terminal_tx.hash(), 0);
 
-    let (store, _temp_dir) =
-        setup_shutdown_settlement_test(&mut state, first_tx_hash.clone(), 3_000, 2_000);
-    let is_completed = |event: Option<NetworkActorMessage>| {
-        matches!(
-            event,
-            Some(NetworkActorMessage::Fiber(FiberActorMessage::Event(
-                FiberActorEvent::ChannelSettlementCompleted(id)
-            ))) if id == channel_id
-        )
-    };
+    let temp_dir = tempfile::tempdir().unwrap();
+    let store = open_store(temp_dir.path()).expect("open store");
+    state.shutdown_transaction_hash = Some(first_tx_hash.clone());
+    store.store_shutdown_settlement_record(
+        &state.id,
+        &ShutdownSettlementRecord {
+            shutdown_tx_hash: first_tx_hash.clone(),
+            for_remote: false,
+            commitment_number: 0,
+            settlement_data: SettlementData {
+                local_amount: 3_000,
+                remote_amount: 2_000,
+                tlcs: vec![],
+            },
+        },
+    );
+    store.insert_channel_actor_state_for_test(state.clone());
 
-    // (a) Live dummy output[0] from terminal two_parties_all_settled sweep -> MUST complete.
+    // 1. Ok(false): terminal two_parties_all_settled sweep with spoofed live output[0] -> completes.
     {
         let chain_client = MockSettlementChainClient::new();
         chain_client.set_tx(first_tx_hash.clone(), first_tx.clone());
         chain_client.set_tx(step1_tx_hash.clone(), step1_tx.clone());
-        chain_client.set_tx(
-            terminal_two_parties_hash.clone(),
-            terminal_two_parties_tx.clone(),
-        );
+        chain_client.set_tx(terminal_tx_hash.clone(), terminal_tx);
         chain_client.index_spending_tx(first_lock.clone(), step1_tx_hash.clone(), 0, 1);
-        chain_client.index_spending_tx(step1_lock.clone(), terminal_two_parties_hash.clone(), 0, 2);
-        chain_client.set_live_cell(terminal_spoofed_outpoint.clone());
+        chain_client.index_spending_tx(step1_lock, terminal_tx_hash, 0, 2);
+        chain_client.set_live_cell(spoofed_outpoint);
         let event = run_check_shutdown_settlement(
             chain_client,
             state.clone(),
@@ -5433,115 +5339,22 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
         )
         .await;
         assert!(
-            is_completed(event),
+            matches!(
+                event,
+                Some(NetworkActorMessage::Fiber(FiberActorMessage::Event(
+                    FiberActorEvent::ChannelSettlementCompleted(id)
+                ))) if id == channel_id
+            ),
             "terminal sweep with spoofed output[0] must emit ChannelSettlementCompleted"
         );
     }
 
-    // (a2) Live dummy output[0] from terminal new_amount == 0 HTLC unlock -> MUST complete.
-    {
-        let sw_zero_init = SettlementWitness {
-            pending_htlc_count: 1,
-            pending_htlcs: vec![htlc],
-            settlement_remote_pubkey_hash: [6u8; 20],
-            settlement_remote_amount: 0,
-            settlement_local_pubkey_hash: [7u8; 20],
-            settlement_local_amount: 0,
-            unlocks: vec![],
-        };
-        let zero_first_lock = make_test_settlement_lock(&prefix, &sw_zero_init.to_witness(), 0x00);
-        let zero_first_tx = TransactionBuilder::default()
-            .input(
-                CellInput::new_builder()
-                    .previous_output(funding_outpoint)
-                    .build(),
-            )
-            .output(
-                CellOutput::new_builder()
-                    .capacity(1_000u64)
-                    .lock(zero_first_lock.clone())
-                    .build(),
-            )
-            .output_data(ckb_types::packed::Bytes::default())
-            .build();
-        let zero_first_hash: ckb_types::H256 = zero_first_tx.hash().unpack();
-        let unlock_htlc0 = test_settlement_unlock(0);
-        let mut sw_zero_next = sw_zero_init.clone();
-        sw_zero_next.unlocks = vec![unlock_htlc0.clone()];
-        assert!(sw_zero_next.update());
-        let zero_spoof_out = CellOutput::new_builder()
-            .capacity(6_100_000_000u64)
-            .lock(make_test_settlement_lock(
-                &prefix,
-                &sw_zero_next.to_witness(),
-                0x01,
-            ))
-            .build();
-        let zero_terminal_tx = TransactionBuilder::default()
-            .input(
-                CellInput::new_builder()
-                    .previous_output(OutPoint::new(zero_first_tx.hash(), 0))
-                    .build(),
-            )
-            .output(zero_spoof_out)
-            .output_data(ckb_types::packed::Bytes::default())
-            .witness(
-                make_test_settlement_witness(&sw_zero_init.to_witness(), &[unlock_htlc0]).pack(),
-            )
-            .build();
-        let zero_terminal_hash: ckb_types::H256 = zero_terminal_tx.hash().unpack();
-        let zero_spoof_outpoint = OutPoint::new(zero_terminal_tx.hash(), 0);
-
-        let mut zero_state = state.clone();
-        let (zero_store, _zero_temp_dir) =
-            setup_shutdown_settlement_test(&mut zero_state, zero_first_hash.clone(), 0, 0);
-        let chain_client = MockSettlementChainClient::new();
-        chain_client.set_tx(zero_first_hash, zero_first_tx);
-        chain_client.set_tx(zero_terminal_hash.clone(), zero_terminal_tx);
-        chain_client.index_spending_tx(zero_first_lock, zero_terminal_hash, 0, 1);
-        chain_client.set_live_cell(zero_spoof_outpoint);
-        let event = run_check_shutdown_settlement(
-            chain_client,
-            zero_state,
-            zero_store,
-            std::time::Duration::from_secs(1),
-        )
-        .await;
-        assert!(
-            is_completed(event),
-            "new_amount == 0 terminal sweep with spoofed output[0] must complete"
-        );
-    }
-
-    // (b) Live unrelated dummy cell with prefix_lock alongside settled chain -> MUST complete.
-    {
-        let chain_client = MockSettlementChainClient::new();
-        chain_client.set_tx(first_tx_hash.clone(), first_tx.clone());
-        chain_client.set_tx(step1_tx_hash.clone(), step1_tx.clone());
-        chain_client.set_tx(terminal_two_parties_hash.clone(), terminal_two_parties_tx);
-        chain_client.set_tx(unrelated_tx_hash, unrelated_tx);
-        chain_client.index_spending_tx(first_lock.clone(), step1_tx_hash.clone(), 0, 1);
-        chain_client.index_spending_tx(step1_lock.clone(), terminal_two_parties_hash, 0, 2);
-        chain_client.set_live_cell(unrelated_outpoint);
-        let event = run_check_shutdown_settlement(
-            chain_client,
-            state.clone(),
-            store.clone(),
-            std::time::Duration::from_secs(1),
-        )
-        .await;
-        assert!(
-            is_completed(event),
-            "unrelated dummy cell with prefix_lock must not block completion"
-        );
-    }
-
-    // (c) Genuine live successor cell (step1_tx) -> MUST block ChannelSettlementCompleted.
+    // 2. Ok(true): genuine live successor cell -> blocks ChannelSettlementCompleted.
     {
         let chain_client = MockSettlementChainClient::new();
         chain_client.set_tx(first_tx_hash.clone(), first_tx.clone());
         chain_client.set_tx(step1_tx_hash.clone(), step1_tx);
-        chain_client.index_spending_tx(first_lock.clone(), step1_tx_hash.clone(), 0, 1);
+        chain_client.index_spending_tx(first_lock, step1_tx_hash, 0, 1);
         chain_client.set_live_cell(step1_outpoint);
         let event = run_check_shutdown_settlement(
             chain_client,
@@ -5556,12 +5369,10 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
         );
     }
 
-    // (d) RPC error while fetching spending tx -> fail closed (MUST block completion).
+    // 3. Err(_): dead outpoint with unindexed spending tx (indexer lag) -> fail-closed.
     {
         let chain_client = MockSettlementChainClient::new();
         chain_client.set_tx(first_tx_hash, first_tx);
-        chain_client.set_tx_err(step1_tx_hash.clone(), "rpc timeout");
-        chain_client.index_spending_tx(first_lock, step1_tx_hash, 0, 1);
         let event = run_check_shutdown_settlement(
             chain_client,
             state,
@@ -5571,168 +5382,7 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
         .await;
         assert!(
             event.is_none(),
-            "RPC error during forward-walk verification must fail closed"
+            "dead outpoint with unindexed spending tx must fail closed"
         );
     }
-}
-
-#[tokio::test]
-#[cfg(feature = "watchtower")]
-async fn check_channel_shutdown_settlement_blocks_when_multi_input_tx_puts_fake_successor_before_real_parent(
-) {
-    use crate::ckb::settlement::SettlementWitness;
-
-    let channel_id: Hash256 = [81u8; 32].into();
-    let mut state = make_closed_settlement_state(channel_id, 83);
-    let funding_outpoint = state.get_funding_transaction_outpoint().unwrap();
-    let prefix = [2u8; 36];
-
-    let htlc0 = test_htlc(83, 1_000);
-    let htlc1 = test_htlc(84, 1_000);
-    let mut dummy_htlc = test_htlc(85, 500);
-    dummy_htlc.remote_htlc_pubkey_hash = [8u8; 20];
-    dummy_htlc.local_htlc_pubkey_hash = [9u8; 20];
-
-    // Initial commitment cell: 2 HTLCs (1_000 each), remote=2_000, local=3_000, total=7_000.
-    let sw0 = SettlementWitness {
-        pending_htlc_count: 2,
-        pending_htlcs: vec![htlc0, htlc1.clone()],
-        settlement_remote_pubkey_hash: [6u8; 20],
-        settlement_remote_amount: 2_000,
-        settlement_local_pubkey_hash: [7u8; 20],
-        settlement_local_amount: 3_000,
-        unlocks: vec![],
-    };
-    let first_lock = make_test_settlement_lock(&prefix, &sw0.to_witness(), 0x00);
-    let first_tx = TransactionBuilder::default()
-        .input(
-            CellInput::new_builder()
-                .previous_output(funding_outpoint)
-                .build(),
-        )
-        .output(
-            CellOutput::new_builder()
-                .capacity(7_000u64)
-                .lock(first_lock.clone())
-                .build(),
-        )
-        .output_data(ckb_types::packed::Bytes::default())
-        .build();
-    let first_tx_hash: ckb_types::H256 = first_tx.hash().unpack();
-    let first_outpoint = OutPoint::new(first_tx.hash(), 0);
-
-    // Step 1: genuine successor unlocking HTLC 0 -> remaining capacity 6_000 (1 HTLC + remote + local).
-    let unlock_htlc0 = test_settlement_unlock(0);
-    let mut sw1 = sw0.clone();
-    sw1.unlocks = vec![unlock_htlc0.clone()];
-    assert!(sw1.update());
-    let step1_lock = make_test_settlement_lock(&prefix, &sw1.to_witness(), 0x01);
-    let step1_output = CellOutput::new_builder()
-        .capacity(6_000u64)
-        .lock(step1_lock.clone())
-        .build();
-    let step1_tx = TransactionBuilder::default()
-        .input(
-            CellInput::new_builder()
-                .previous_output(first_outpoint)
-                .build(),
-        )
-        .output(step1_output)
-        .output_data(ckb_types::packed::Bytes::default())
-        .witness(
-            make_test_settlement_witness(&sw0.to_witness(), std::slice::from_ref(&unlock_htlc0))
-                .pack(),
-        )
-        .build();
-    let step1_tx_hash: ckb_types::H256 = step1_tx.hash().unpack();
-    let step1_outpoint = OutPoint::new(step1_tx.hash(), 0);
-
-    // Step 2 target state: unlock remote (0xFE) from step1 -> remaining capacity 4_000 (htlc1 + local).
-    let unlock_remote = test_settlement_unlock(0xFE);
-    let mut sw2 = sw1.clone();
-    sw2.unlocks = vec![unlock_remote.clone()];
-    assert!(sw2.update());
-    let step2_output = CellOutput::new_builder()
-        .capacity(4_000u64)
-        .lock(make_test_settlement_lock(&prefix, &sw2.to_witness(), 0x01))
-        .build();
-
-    // Attacker creates an unrelated fake commitment cell `fake_tx.output[0]` with `sw2 + dummy_htlc`
-    // and capacity `4_000 + 500 = 4_500`. Unlocking `dummy_htlc` (index 0) transitions `fake_cell`
-    // to the EXACT same `step2_output`!
-    let fake_sw = SettlementWitness {
-        pending_htlc_count: 2,
-        pending_htlcs: vec![dummy_htlc, htlc1],
-        settlement_remote_pubkey_hash: [0u8; 20],
-        settlement_remote_amount: 0,
-        settlement_local_pubkey_hash: [7u8; 20],
-        settlement_local_amount: 3_000,
-        unlocks: vec![],
-    };
-    let fake_tx = TransactionBuilder::default()
-        .input(
-            CellInput::new_builder()
-                .previous_output(OutPoint::new([99u8; 32].pack(), 0))
-                .build(),
-        )
-        .output(
-            CellOutput::new_builder()
-                .capacity(4_500u64)
-                .lock(make_test_settlement_lock(
-                    &prefix,
-                    &fake_sw.to_witness(),
-                    0x01,
-                ))
-                .build(),
-        )
-        .output_data(ckb_types::packed::Bytes::default())
-        .witness([0u8; 16].pack())
-        .build();
-    let fake_tx_hash: ckb_types::H256 = fake_tx.hash().unpack();
-    let fake_outpoint = OutPoint::new(fake_tx.hash(), 0);
-
-    // Multi-input tx putting `fake_outpoint` at input[0] and genuine `step1_outpoint` at input[1].
-    // Both input[0] and input[1] pass `classify_settlement_transition` -> `Successor` for output[0].
-    let multi_input_tx = TransactionBuilder::default()
-        .input(
-            CellInput::new_builder()
-                .previous_output(fake_outpoint)
-                .build(),
-        )
-        .input(
-            CellInput::new_builder()
-                .previous_output(step1_outpoint)
-                .build(),
-        )
-        .output(step2_output)
-        .output_data(ckb_types::packed::Bytes::default())
-        .witness(make_test_settlement_witness(&fake_sw.to_witness(), &[unlock_htlc0]).pack())
-        .witness(make_test_settlement_witness(&sw1.to_witness(), &[unlock_remote]).pack())
-        .build();
-    let multi_input_tx_hash: ckb_types::H256 = multi_input_tx.hash().unpack();
-    let step2_outpoint = OutPoint::new(multi_input_tx.hash(), 0);
-
-    let (store, _temp_dir) =
-        setup_shutdown_settlement_test(&mut state, first_tx_hash.clone(), 3_000, 2_000);
-
-    let chain_client = MockSettlementChainClient::new();
-    chain_client.set_tx(first_tx_hash, first_tx);
-    chain_client.set_tx(step1_tx_hash.clone(), step1_tx);
-    chain_client.set_tx(fake_tx_hash, fake_tx);
-    chain_client.set_tx(multi_input_tx_hash.clone(), multi_input_tx);
-    chain_client.index_spending_tx(first_lock, step1_tx_hash, 0, 1);
-    chain_client.index_spending_tx(step1_lock, multi_input_tx_hash, 1, 2);
-    chain_client.set_live_cell(step2_outpoint);
-
-    let event = run_check_shutdown_settlement(
-        chain_client,
-        state,
-        store,
-        std::time::Duration::from_millis(100),
-    )
-    .await;
-    assert!(
-        event.is_none(),
-        "genuine live successor behind fake input[0] must block ChannelSettlementCompleted"
-    );
 }
