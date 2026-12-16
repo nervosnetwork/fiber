@@ -1,4 +1,5 @@
-use crate::ckb::config::new_ckb_rpc_async_client;
+use std::sync::Arc;
+
 #[cfg(target_arch = "wasm32")]
 use crate::ckb::config::CKB_RPC_TIMEOUT;
 use crate::ckb::CkbConfig;
@@ -145,13 +146,13 @@ pub trait CkbChainClient: Send + Sync {
 
 #[derive(Clone)]
 pub struct CkbRpcClient {
-    config: CkbConfig,
+    client: Arc<ckb_sdk::CkbRpcAsyncClient>,
 }
 
 impl CkbRpcClient {
     pub fn new(config: &CkbConfig) -> Self {
         Self {
-            config: config.clone(),
+            client: Arc::new(config.ckb_rpc_client()),
         }
     }
 }
@@ -294,8 +295,7 @@ where
 #[async_trait::async_trait]
 impl CkbChainClient for CkbRpcClient {
     async fn get_transaction(&self, hash: H256) -> Result<GetTxResponse, anyhow::Error> {
-        let client = self.config.ckb_rpc_client();
-        with_ckb_rpc_timeout(client.get_only_committed_packed_transaction(hash))
+        with_ckb_rpc_timeout(self.client.get_only_committed_packed_transaction(hash))
             .await
             .map(|resp| GetTxResponse::from(Some(resp)))
     }
@@ -307,8 +307,7 @@ impl CkbChainClient for CkbRpcClient {
         limit: u32,
         after: Option<JsonBytes>,
     ) -> Result<Pagination<Cell>, anyhow::Error> {
-        let client = self.config.ckb_rpc_client();
-        client
+        self.client
             .get_cells(search_key, order, limit.into(), after)
             .await
             .map_err(Into::into)
@@ -321,13 +320,15 @@ impl CkbChainClient for CkbRpcClient {
         limit: u32,
         after: Option<JsonBytes>,
     ) -> Result<Pagination<Tx>, anyhow::Error> {
-        let client = self.config.ckb_rpc_client();
-        with_ckb_rpc_timeout(client.get_transactions(search_key, order, limit.into(), after)).await
+        with_ckb_rpc_timeout(
+            self.client
+                .get_transactions(search_key, order, limit.into(), after),
+        )
+        .await
     }
 
     async fn get_block_timestamp(&self, block_hash: Hash256) -> Result<Option<u64>, anyhow::Error> {
-        let client = self.config.ckb_rpc_client();
-        with_ckb_rpc_timeout(client.get_packed_header(block_hash.into()))
+        with_ckb_rpc_timeout(self.client.get_packed_header(block_hash.into()))
             .await
             .map(|maybe_bytes| {
                 maybe_bytes.and_then(|bytes| {
@@ -350,15 +351,13 @@ impl CkbChainClient for CkbRpcClient {
         &self,
         funding_lock_script: Script,
     ) -> Result<Option<GetShutdownTxResponse>, anyhow::Error> {
-        let indexer_client = new_ckb_rpc_async_client(&self.config.rpc_url);
         let Some(tx_hash) =
-            find_first_input_tx_hash_async(&indexer_client, &funding_lock_script).await?
+            find_first_input_tx_hash_async(&self.client, &funding_lock_script).await?
         else {
             return Ok(None);
         };
 
-        let async_client = self.config.ckb_rpc_client();
-        let tx_with_status = async_client.get_transaction(tx_hash).await?;
+        let tx_with_status = self.client.get_transaction(tx_hash).await?;
         Ok(Some(tx_with_status.into()))
     }
 
@@ -367,8 +366,7 @@ impl CkbChainClient for CkbRpcClient {
         out_point: ckb_types::packed::OutPoint,
         with_data: bool,
     ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error> {
-        let client = self.config.ckb_rpc_client();
-        with_ckb_rpc_timeout(client.get_live_cell(out_point.into(), with_data)).await
+        with_ckb_rpc_timeout(self.client.get_live_cell(out_point.into(), with_data)).await
     }
 }
 

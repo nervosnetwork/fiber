@@ -1783,6 +1783,84 @@ impl GossipMessageWithTarget {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ShutdownSettlementCheckTracker {
+    in_flight: Arc<StdMutex<HashSet<Hash256>>>,
+    cursors: Arc<StdMutex<HashMap<Hash256, crate::ckb::settlement::SettlementWalkCursor>>>,
+}
+
+pub(crate) struct ShutdownSettlementInFlightGuard {
+    in_flight: Arc<StdMutex<HashSet<Hash256>>>,
+    channel_id: Hash256,
+}
+
+impl Drop for ShutdownSettlementInFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&self.channel_id);
+    }
+}
+
+impl ShutdownSettlementCheckTracker {
+    pub(crate) fn try_acquire(
+        &self,
+        channel_id: Hash256,
+    ) -> Option<ShutdownSettlementInFlightGuard> {
+        let mut guard = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.insert(channel_id) {
+            Some(ShutdownSettlementInFlightGuard {
+                in_flight: Arc::clone(&self.in_flight),
+                channel_id,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn get_cursor(
+        &self,
+        channel_id: &Hash256,
+    ) -> Option<crate::ckb::settlement::SettlementWalkCursor> {
+        self.cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(channel_id)
+            .cloned()
+    }
+
+    pub(crate) fn set_cursor(
+        &self,
+        channel_id: Hash256,
+        cursor: Option<crate::ckb::settlement::SettlementWalkCursor>,
+    ) {
+        let mut guard = self
+            .cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match cursor {
+            Some(cursor) => {
+                guard.insert(channel_id, cursor);
+            }
+            None => {
+                guard.remove(&channel_id);
+            }
+        }
+    }
+
+    pub(crate) fn remove_cursor(&self, channel_id: &Hash256) {
+        self.cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(channel_id);
+    }
+}
+
 /// Shared Fiber channel/payment data plane.
 ///
 /// This core deliberately has no P2P actor identity of its own. Both
@@ -1797,6 +1875,7 @@ pub(crate) struct FiberActorCore<S, C> {
     store_actor: Option<ActorRef<StoreActorMessage>>,
     network_graph: Arc<RwLock<NetworkGraph<S>>>,
     chain_client: C,
+    shutdown_settlement_tracker: ShutdownSettlementCheckTracker,
 }
 
 struct PublicNetworkRuntimeState {
@@ -1863,6 +1942,7 @@ where
             store_actor,
             network_graph,
             chain_client,
+            shutdown_settlement_tracker: ShutdownSettlementCheckTracker::default(),
         }
     }
 
@@ -2623,6 +2703,7 @@ where
                 Box::pin(state.on_channel_actor_stopped(channel_id, reason)).await;
             }
             FiberActorEvent::ChannelSettlementCompleted(channel_id) => {
+                self.shutdown_settlement_tracker.remove_cursor(&channel_id);
                 if let Some(channel_actor) = state.channels.get(&channel_id) {
                     if let Err(err) = channel_actor.send_message(ChannelActorMessage::Event(
                         ChannelEvent::OnChainSettlementCompleted,
@@ -3150,17 +3231,30 @@ where
                                     .load_shutdown_settlement_record(&self.store)
                                     .is_some()
                             {
+                                self.shutdown_settlement_tracker.remove_cursor(&channel_id);
                                 continue;
                             }
+                            let Some(in_flight_guard) =
+                                self.shutdown_settlement_tracker.try_acquire(channel_id)
+                            else {
+                                debug!(
+                                    "Skipping overlapping shutdown settlement check for channel {:?}",
+                                    channel_id
+                                );
+                                continue;
+                            };
                             let chain_client = self.chain_client.clone();
                             let myself_clone = myself.clone();
                             let store = self.store.clone();
+                            let tracker = self.shutdown_settlement_tracker.clone();
                             crate::tasks::spawn(async move {
+                                let _guard = in_flight_guard;
                                 Self::check_channel_shutdown_settlement(
                                     chain_client,
                                     myself_clone,
                                     actor_state,
                                     store,
+                                    tracker,
                                 )
                                 .await;
                             });
@@ -5498,6 +5592,7 @@ where
         myself: FiberActorRef,
         state: ChannelActorState,
         store: S,
+        tracker: ShutdownSettlementCheckTracker,
     ) {
         let channel_id = state.get_id();
         let ChannelState::Closed(flags) = state.state else {
@@ -5599,18 +5694,29 @@ where
             return;
         }
 
+        let first_created_block = match tx_response.tx_status {
+            ckb_types::core::tx_pool::TxStatus::Committed(block_number, _, _) => Some(block_number),
+            _ => None,
+        };
         let first_outpoint = OutPoint::new(tx_hash.pack(), 0);
         let first_output_data = tx.outputs_data().get(0).unwrap_or_default();
-        match crate::ckb::settlement::has_live_settlement_cell(
+        let mut cursor = tracker.get_cursor(&channel_id);
+        let outcome = crate::ckb::settlement::check_settlement_liveness(
             &chain_client,
             &first_outpoint,
             &output,
-            first_output_data.raw_data().as_ref(),
+            first_output_data.raw_data(),
+            first_created_block,
+            &mut cursor,
         )
-        .await
-        {
-            Ok(true) => return,
-            Ok(false) => {}
+        .await;
+        tracker.set_cursor(channel_id, cursor);
+        match outcome {
+            Ok(
+                crate::ckb::settlement::SettlementCheckOutcome::Live(_)
+                | crate::ckb::settlement::SettlementCheckOutcome::InProgress(_),
+            ) => return,
+            Ok(crate::ckb::settlement::SettlementCheckOutcome::Completed) => {}
             Err(err) => {
                 error!(
                     "Failed to check commitment settlement status for {:?}: {:?}",
@@ -5642,6 +5748,7 @@ pub(crate) async fn check_channel_shutdown_settlement<S, C>(
         FiberActorRef::from_network(&myself),
         state,
         store,
+        ShutdownSettlementCheckTracker::default(),
     )
     .await
 }

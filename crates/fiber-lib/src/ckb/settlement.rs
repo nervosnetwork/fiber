@@ -8,12 +8,15 @@
 use std::collections::HashSet;
 
 use ckb_jsonrpc_types::JsonBytes;
-use ckb_sdk::rpc::ckb_indexer::{CellType, Order, ScriptType, SearchKey, SearchMode, Tx};
+use ckb_sdk::rpc::ckb_indexer::{
+    CellType, Order, ScriptType, SearchKey, SearchKeyFilter, SearchMode, Tx,
+};
 use ckb_sdk::util::blake160;
 #[cfg(any(feature = "watchtower", test))]
 use ckb_sdk::{Since, SinceType};
 use ckb_types::{
-    core::TransactionView,
+    bytes::Bytes,
+    core::{tx_pool::TxStatus, TransactionView},
     packed::{CellOutput, OutPoint, Script, Transaction},
     H256,
 };
@@ -30,7 +33,35 @@ pub(crate) const REVOCATION_WITNESS_LEN: usize = XUDT_COMPATIBLE_WITNESS.len() +
 pub(crate) const MAX_SETTLEMENT_HOPS: usize = 258;
 
 const SPENDING_TX_PAGE_LIMIT: u32 = 100;
-const MAX_SPENDING_TX_PAGES: usize = 1000;
+/// Default maximum number of indexer pages fetched per settlement check tick.
+pub(crate) const MAX_PAGES_PER_TICK: usize = 10;
+
+/// Resumable state for walking a channel's `commitment-lock` settlement UTXO chain
+/// across periodic ticks without restarting from page 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SettlementWalkCursor {
+    /// Initial commitment outpoint this walk started from; used to detect reorgs
+    /// that replace the commitment transaction itself.
+    pub initial_outpoint: OutPoint,
+    pub outpoint: OutPoint,
+    pub output: CellOutput,
+    pub output_data: Bytes,
+    pub created_block: Option<u64>,
+    pub after_cursor: Option<JsonBytes>,
+    pub hops_walked: usize,
+}
+
+/// Result of a bounded-budget forward walk along a channel's `commitment-lock` chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SettlementCheckOutcome {
+    /// Current commitment cell on the chain is still live on-chain.
+    Live(SettlementWalkCursor),
+    /// Per-tick indexer page budget was exhausted before locating the spending tx;
+    /// callers should persist the cursor and resume on the next tick.
+    InProgress(SettlementWalkCursor),
+    /// The chain reached a committed `Terminal` settlement or `Revocation` spend.
+    Completed,
+}
 
 pub(crate) fn valid_v2_commitment_args(args: &[u8]) -> bool {
     args.len() == ChannelFeatures::LOCK_ARGS_LEN && ChannelFeatures::from_bits(args[57]).is_ok()
@@ -478,25 +509,44 @@ pub(crate) fn classify_settlement_transition(
     }
 }
 
-/// Paginate the CKB indexer for `lock_script` (`SearchMode::Exact`) to locate the unique
-/// committed transaction that spends `outpoint`, returning `(tx, input_index)`.
+enum SpendSearchOutcome {
+    Found {
+        tx: TransactionView,
+        input_idx: usize,
+        block_number: Option<u64>,
+        pages_used: usize,
+    },
+    ExhaustedBudget {
+        next_cursor: JsonBytes,
+    },
+    NotFound,
+}
+
+/// Paginate the CKB indexer for `lock_script` (`SearchMode::Exact`, `group_by_transaction: true`)
+/// within `max_pages` to locate the unique committed transaction that spends `outpoint`.
 async fn find_spending_tx<C: CkbChainClient>(
     chain_client: &C,
     outpoint: &OutPoint,
     lock_script: &Script,
-) -> Result<Option<(TransactionView, usize)>, anyhow::Error> {
+    created_block: Option<u64>,
+    mut after: Option<JsonBytes>,
+    max_pages: usize,
+) -> Result<SpendSearchOutcome, anyhow::Error> {
+    let filter = created_block.map(|block_number| SearchKeyFilter {
+        block_range: Some([block_number.into(), u64::MAX.into()]),
+        ..Default::default()
+    });
     let search_key = SearchKey {
         script: lock_script.clone().into(),
         script_type: ScriptType::Lock,
         script_search_mode: Some(SearchMode::Exact),
         with_data: None,
-        filter: None,
-        group_by_transaction: Some(false),
+        filter,
+        group_by_transaction: Some(true),
     };
-    let mut after: Option<JsonBytes> = None;
     let mut seen_tx_hashes: HashSet<H256> = HashSet::new();
 
-    for _ in 0..MAX_SPENDING_TX_PAGES {
+    for page_idx in 0..max_pages {
         let page = chain_client
             .get_transactions(
                 search_key.clone(),
@@ -507,8 +557,10 @@ async fn find_spending_tx<C: CkbChainClient>(
             .await?;
 
         for tx_item in &page.objects {
-            let tx_hash = match tx_item {
-                Tx::Ungrouped(tx) if matches!(tx.io_type, CellType::Input) => tx.tx_hash.clone(),
+            let (tx_hash, indexer_block_number) = match tx_item {
+                Tx::Ungrouped(tx) if matches!(tx.io_type, CellType::Input) => {
+                    (tx.tx_hash.clone(), u64::from(tx.block_number))
+                }
                 Tx::Ungrouped(_) => continue,
                 Tx::Grouped(tx) => {
                     if !tx
@@ -518,7 +570,7 @@ async fn find_spending_tx<C: CkbChainClient>(
                     {
                         continue;
                     }
-                    tx.tx_hash.clone()
+                    (tx.tx_hash.clone(), u64::from(tx.block_number))
                 }
             };
             if !seen_tx_hashes.insert(tx_hash.clone()) {
@@ -533,7 +585,16 @@ async fn find_spending_tx<C: CkbChainClient>(
                 .into_iter()
                 .position(|inp| inp.previous_output() == *outpoint)
             {
-                return Ok(Some((tx, input_idx)));
+                let block_number = match resp.tx_status {
+                    TxStatus::Committed(bn, _, _) if bn > 0 => Some(bn),
+                    _ => Some(indexer_block_number),
+                };
+                return Ok(SpendSearchOutcome::Found {
+                    tx,
+                    input_idx,
+                    block_number,
+                    pages_used: page_idx + 1,
+                });
             }
         }
 
@@ -541,62 +602,164 @@ async fn find_spending_tx<C: CkbChainClient>(
             || page.last_cursor.is_empty()
             || after.as_ref() == Some(&page.last_cursor)
         {
-            return Ok(None);
+            return Ok(SpendSearchOutcome::NotFound);
         }
         after = Some(page.last_cursor);
     }
 
-    Err(anyhow::anyhow!(
-        "spending tx search for {:?} exceeded {} pages",
-        outpoint,
-        MAX_SPENDING_TX_PAGES
-    ))
+    match after {
+        Some(next_cursor) => Ok(SpendSearchOutcome::ExhaustedBudget { next_cursor }),
+        None => Ok(SpendSearchOutcome::NotFound),
+    }
 }
 
 /// Walk forward along the linear `commitment-lock` UTXO chain starting from `first_outpoint`
-/// and report whether a genuine commitment settlement cell is still live on-chain.
+/// (or resuming from `cursor`), bounded by `MAX_PAGES_PER_TICK` indexer pages per call.
 ///
-/// - `Ok(true)`: the current cell on the settlement chain is live (settlement in progress).
-/// - `Ok(false)`: the chain reached a committed `Terminal` settlement or `Revocation` spend.
-/// - `Err(...)`: RPC failure, indexer lag/reorg (cell not live yet spending tx not indexed),
-///   invalid transition, or hop limit exceeded (fail-closed so callers retry on the next tick).
-pub(crate) async fn has_live_settlement_cell<C: CkbChainClient>(
+/// Updates `cursor` in place:
+/// - `Ok(Live(c))` / `Ok(InProgress(c))`: `cursor` is updated to `Some(c)` for the next tick.
+/// - `Ok(Completed)`: `cursor` is cleared to `None`.
+/// - `Err(...)` caused by reaching end-of-pagination (`NotFound`, e.g. indexer lag or reorg),
+///   an invalid transition, or exceeding `MAX_SETTLEMENT_HOPS`: `cursor` is cleared to `None`
+///   so the next tick restarts cleanly from `first_outpoint` (fail-closed).
+/// - `Err(...)` caused by a transient RPC failure: `cursor` preserves the latest valid position.
+pub(crate) async fn check_settlement_liveness<C: CkbChainClient>(
     chain_client: &C,
     first_outpoint: &OutPoint,
     first_output: &CellOutput,
-    first_output_data: &[u8],
-) -> Result<bool, anyhow::Error> {
+    first_output_data: Bytes,
+    first_created_block: Option<u64>,
+    cursor: &mut Option<SettlementWalkCursor>,
+) -> Result<SettlementCheckOutcome, anyhow::Error> {
+    check_settlement_liveness_with_budget(
+        chain_client,
+        first_outpoint,
+        first_output,
+        first_output_data,
+        first_created_block,
+        cursor,
+        MAX_PAGES_PER_TICK,
+    )
+    .await
+}
+
+pub(crate) async fn check_settlement_liveness_with_budget<C: CkbChainClient>(
+    chain_client: &C,
+    first_outpoint: &OutPoint,
+    first_output: &CellOutput,
+    first_output_data: Bytes,
+    first_created_block: Option<u64>,
+    cursor: &mut Option<SettlementWalkCursor>,
+    max_pages: usize,
+) -> Result<SettlementCheckOutcome, anyhow::Error> {
     if !valid_v2_commitment_args(&first_output.lock().args().raw_data()) {
+        *cursor = None;
         return Err(anyhow::anyhow!(
             "invalid initial commitment lock args for {:?}",
             first_outpoint
         ));
     }
 
-    let mut cur_outpoint = first_outpoint.clone();
-    let mut cur_output = first_output.clone();
-    let mut cur_data = first_output_data.to_vec();
+    let mut cur = match cursor.take() {
+        Some(mut cached)
+            if cached.initial_outpoint == *first_outpoint
+                && valid_v2_commitment_args(&cached.output.lock().args().raw_data()) =>
+        {
+            if cached.outpoint == *first_outpoint
+                && cached.after_cursor.is_none()
+                && cached.created_block.is_none()
+            {
+                cached.created_block = first_created_block;
+            }
+            cached
+        }
+        _ => SettlementWalkCursor {
+            initial_outpoint: first_outpoint.clone(),
+            outpoint: first_outpoint.clone(),
+            output: first_output.clone(),
+            output_data: first_output_data,
+            created_block: first_created_block,
+            after_cursor: None,
+            hops_walked: 0,
+        },
+    };
 
-    for _ in 0..MAX_SETTLEMENT_HOPS {
-        let cell_status = chain_client
-            .get_live_cell(cur_outpoint.clone(), false)
-            .await?;
+    let mut remaining_pages = max_pages.max(1);
+
+    while cur.hops_walked < MAX_SETTLEMENT_HOPS {
+        let cell_status = match chain_client
+            .get_live_cell(cur.outpoint.clone(), false)
+            .await
+        {
+            Ok(status) => status,
+            Err(err) => {
+                *cursor = Some(cur);
+                return Err(err);
+            }
+        };
         if cell_status.status == "live" {
-            return Ok(true);
+            cur.after_cursor = None;
+            *cursor = Some(cur.clone());
+            return Ok(SettlementCheckOutcome::Live(cur));
         }
 
-        let Some((spend_tx, input_idx)) =
-            find_spending_tx(chain_client, &cur_outpoint, &cur_output.lock()).await?
-        else {
-            return Err(anyhow::anyhow!(
-                "commitment cell {:?} is not live but no committed spending tx was found",
-                cur_outpoint
-            ));
+        if remaining_pages == 0 {
+            *cursor = Some(cur.clone());
+            return Ok(SettlementCheckOutcome::InProgress(cur));
+        }
+
+        let search_outcome = match find_spending_tx(
+            chain_client,
+            &cur.outpoint,
+            &cur.output.lock(),
+            cur.created_block,
+            cur.after_cursor.clone(),
+            remaining_pages,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                *cursor = Some(cur);
+                return Err(err);
+            }
         };
 
-        match classify_settlement_transition(&cur_output, &cur_data, &spend_tx.data(), input_idx) {
+        let (spend_tx, input_idx, spend_block) = match search_outcome {
+            SpendSearchOutcome::Found {
+                tx,
+                input_idx,
+                block_number,
+                pages_used,
+            } => {
+                remaining_pages = remaining_pages.saturating_sub(pages_used);
+                (tx, input_idx, block_number)
+            }
+            SpendSearchOutcome::ExhaustedBudget { next_cursor } => {
+                cur.after_cursor = Some(next_cursor);
+                *cursor = Some(cur.clone());
+                return Ok(SettlementCheckOutcome::InProgress(cur));
+            }
+            SpendSearchOutcome::NotFound => {
+                // Either indexer lag or a reorg invalidated the cached outpoint / cursor.
+                // Clear cursor so the next tick starts fresh from `first_outpoint` (fail-closed).
+                *cursor = None;
+                return Err(anyhow::anyhow!(
+                    "commitment cell {:?} is not live but no committed spending tx was found",
+                    cur.outpoint
+                ));
+            }
+        };
+
+        match classify_settlement_transition(
+            &cur.output,
+            &cur.output_data,
+            &spend_tx.data(),
+            input_idx,
+        ) {
             SettlementTransition::Successor { .. } => {
                 let Some(next_output) = spend_tx.outputs().get(0) else {
+                    *cursor = None;
                     return Err(anyhow::anyhow!(
                         "successor tx {:?} missing output[0]",
                         spend_tx.hash()
@@ -605,19 +768,24 @@ pub(crate) async fn has_live_settlement_cell<C: CkbChainClient>(
                 let next_data = spend_tx
                     .outputs_data()
                     .get(0)
-                    .map(|b| b.raw_data().to_vec())
+                    .map(|b| b.raw_data())
                     .unwrap_or_default();
-                cur_outpoint = OutPoint::new(spend_tx.hash(), 0);
-                cur_output = next_output;
-                cur_data = next_data;
+                cur.outpoint = OutPoint::new(spend_tx.hash(), 0);
+                cur.output = next_output;
+                cur.output_data = next_data;
+                cur.created_block = spend_block;
+                cur.after_cursor = None;
+                cur.hops_walked += 1;
             }
             SettlementTransition::Terminal { .. } | SettlementTransition::Revocation => {
-                return Ok(false);
+                *cursor = None;
+                return Ok(SettlementCheckOutcome::Completed);
             }
             SettlementTransition::Invalid(reason) => {
+                *cursor = None;
                 return Err(anyhow::anyhow!(
                     "invalid settlement transition spending {:?} in tx {:?}: {}",
-                    cur_outpoint,
+                    cur.outpoint,
                     spend_tx.hash(),
                     reason
                 ));
@@ -625,6 +793,7 @@ pub(crate) async fn has_live_settlement_cell<C: CkbChainClient>(
         }
     }
 
+    *cursor = None;
     Err(anyhow::anyhow!(
         "settlement chain from {:?} exceeded {} hops",
         first_outpoint,

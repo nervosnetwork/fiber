@@ -250,6 +250,49 @@ fn public_messages_cannot_be_derived_as_fiber_messages() {
     assert!(FiberActorMessage::try_from(message).is_err());
 }
 
+#[test]
+fn shutdown_settlement_tracker_enforces_single_flight_and_releases_on_drop_or_panic() {
+    let tracker = ShutdownSettlementCheckTracker::default();
+    let ch1 = Hash256::from([1u8; 32]);
+    let ch2 = Hash256::from([2u8; 32]);
+
+    // First acquisition succeeds; overlapping acquisition for same channel is rejected.
+    let guard1 = tracker
+        .try_acquire(ch1)
+        .expect("first acquire for ch1 should succeed");
+    assert!(
+        tracker.try_acquire(ch1).is_none(),
+        "overlapping check for ch1 must be skipped"
+    );
+
+    // Independent channel can still proceed concurrently.
+    let guard2 = tracker
+        .try_acquire(ch2)
+        .expect("acquire for independent ch2 should succeed");
+    drop(guard2);
+
+    // Dropping the guard releases ch1 for subsequent ticks.
+    drop(guard1);
+    assert!(
+        tracker.try_acquire(ch1).is_some(),
+        "ch1 must be re-acquirable after guard drop"
+    );
+
+    // Even a panic while holding the guard releases ch1 via Drop.
+    let tracker_clone = tracker.clone();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = tracker_clone
+            .try_acquire(ch1)
+            .expect("acquire before panic");
+        panic!("simulated task panic");
+    }));
+    assert!(result.is_err());
+    assert!(
+        tracker.try_acquire(ch1).is_some(),
+        "ch1 must be released even when a check task panics"
+    );
+}
+
 /// Test-only state carried by `FiberActorState`.
 #[derive(Default)]
 pub(crate) struct TestState {
