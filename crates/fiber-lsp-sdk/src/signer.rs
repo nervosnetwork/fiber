@@ -799,6 +799,7 @@ impl<S: SignerStore> ChannelSigner<S> {
     /// memory for pending outbound TLCs that `context.settlement` provably refunds back into
     /// `local_amount`. Those cancellations are only persisted atomically if `sign_commitment`
     /// executes; dismissing or aborting the prepared signing leaves the signer store untouched.
+    #[cfg(feature = "json")]
     pub(crate) async fn prepare_commitment_allowing_outbound_refunds(
         &self,
         content: ChannelSigningContent,
