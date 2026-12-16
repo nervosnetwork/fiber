@@ -2669,37 +2669,26 @@ fn build_settlement_tx<S: WatchtowerStore>(
             match with_preimage {
                 Ok(with_preimage) => {
                     let signed_tx = signed.content.transaction.clone().into_view();
-                    let candidate_tx = match apply_external_settlement_signature(
+                    match verify_signed_settlement_tx(
                         signed_tx,
                         signed.signature,
                         with_preimage,
+                        &verify_finalized,
                     ) {
-                        Ok(tx) => tx,
-                        Err(err) => {
+                        SignedSettlementCheck::Verified(_) => {}
+                        SignedSettlementCheck::Defer(reason) => {
                             warn!(
                                 channel_id = %channel_data.channel_id,
                                 request_id = %signed_id,
-                                "retiring inapplicable signed watchtower settlement tx: {err}"
-                            );
-                            unsafe_ids.insert(signed_id);
-                            continue;
-                        }
-                    };
-                    match verify_finalized(candidate_tx) {
-                        Ok(_) => {}
-                        Err(err) if err.is_transient() => {
-                            warn!(
-                                channel_id = %channel_data.channel_id,
-                                request_id = %signed_id,
-                                "deferring immature signed watchtower settlement tx: {err}"
+                                "deferring immature signed watchtower settlement tx: {reason}"
                             );
                             continue;
                         }
-                        Err(err) => {
+                        SignedSettlementCheck::Retire(reason) => {
                             warn!(
                                 channel_id = %channel_data.channel_id,
                                 request_id = %signed_id,
-                                "retiring invalid finalized signed watchtower settlement tx: {err}"
+                                "retiring invalid signed watchtower settlement tx: {reason}"
                             );
                             unsafe_ids.insert(signed_id);
                             continue;
@@ -2713,7 +2702,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         signed_id,
                         &signed.content,
                         with_preimage,
-                        &verify_finalized,
+                        verify_finalized,
                     )? {
                         if !unsafe_ids.is_empty() {
                             evict_dead_fee_signing_requests(
@@ -3166,7 +3155,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         previous_id,
                         content,
                         unlock.with_preimage,
-                        &verify_finalized,
+                        verify_finalized,
                     );
                 }
                 let reused_tx = content.transaction.clone().into_view();
@@ -4128,6 +4117,33 @@ where
     }
 }
 
+enum SignedSettlementCheck<T> {
+    Verified(T),
+    Defer(String),
+    Retire(String),
+}
+
+fn verify_signed_settlement_tx<T, V>(
+    signed_tx: TransactionView,
+    signature: [u8; 65],
+    with_preimage: bool,
+    verify_finalized: &V,
+) -> SignedSettlementCheck<T>
+where
+    V: Fn(TransactionView) -> Result<T, TxInvariantViolation>,
+{
+    let candidate_tx =
+        match apply_external_settlement_signature(signed_tx, signature, with_preimage) {
+            Ok(tx) => tx,
+            Err(err) => return SignedSettlementCheck::Retire(err.to_string()),
+        };
+    match verify_finalized(candidate_tx) {
+        Ok(verified) => SignedSettlementCheck::Verified(verified),
+        Err(err) if err.is_transient() => SignedSettlementCheck::Defer(err.to_string()),
+        Err(err) => SignedSettlementCheck::Retire(err.to_string()),
+    }
+}
+
 /// Apply an already-accepted entry from `signed_signatures` without ever falling back to
 /// inserting a client-funded (potentially >2-output) transaction into `pending_requests` if
 /// the channel was concurrently removed and recreated.
@@ -4165,41 +4181,26 @@ where
             }
             let signed_tx = signed.content.transaction.clone().into_view();
             let signature = signed.signature;
-            let candidate_tx =
-                match apply_external_settlement_signature(signed_tx, signature, with_preimage) {
-                    Ok(tx) => tx,
-                    Err(err) => {
-                        warn!(
-                            channel_id = %channel_id,
-                            request_id = %request_id,
-                            "retiring inapplicable signed watchtower settlement tx under lock: {err}"
-                        );
-                        external.signed_signatures.remove(&request_id);
-                        if external
-                            .last_applied
-                            .as_ref()
-                            .is_some_and(|a| a.request_id == request_id)
-                        {
-                            external.last_applied = None;
-                        }
-                        return Ok((None, Some(state.clone())));
-                    }
-                };
-            let verified = match verify_finalized(candidate_tx) {
-                Ok(verified) => verified,
-                Err(err) if err.is_transient() => {
+            let verified = match verify_signed_settlement_tx(
+                signed_tx,
+                signature,
+                with_preimage,
+                &verify_finalized,
+            ) {
+                SignedSettlementCheck::Verified(verified) => verified,
+                SignedSettlementCheck::Defer(reason) => {
                     warn!(
                         channel_id = %channel_id,
                         request_id = %request_id,
-                        "deferring immature signed watchtower settlement tx under lock: {err}"
+                        "deferring immature signed watchtower settlement tx under lock: {reason}"
                     );
                     return Ok((None, None));
                 }
-                Err(err) => {
+                SignedSettlementCheck::Retire(reason) => {
                     warn!(
                         channel_id = %channel_id,
                         request_id = %request_id,
-                        "retiring invalid finalized signed watchtower settlement tx under lock: {err}"
+                        "retiring invalid signed watchtower settlement tx under lock: {reason}"
                     );
                     external.signed_signatures.remove(&request_id);
                     if external

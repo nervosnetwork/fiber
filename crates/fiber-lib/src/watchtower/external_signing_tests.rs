@@ -6373,12 +6373,11 @@ fn signed_timeout_tx_preserved_across_transient_tip_lag_and_broadcasts_when_matu
     assert_applied_signature(&built, &funded, &fixture.tlc_key);
 }
 
-#[test]
-fn obsolete_unsigned_party_balance_pending_request_retired_when_preimage_arrives() {
+fn build_expired_received_tlc_fixture(preimage_byte: u8) -> (Privkey, Hash256, Hash256, Fixture) {
     let base_key = Privkey::from([42; 32]);
     let tlc_key =
         fiber_types::channel::derive_private_key(&base_key, &Privkey::from([7; 32]).pubkey());
-    let preimage = Hash256::from([0x77; 32]);
+    let preimage = Hash256::from([preimage_byte; 32]);
     let payment_hash: Hash256 = HashAlgorithm::Sha256.hash(preimage.as_ref()).into();
     let tlcs = vec![SettlementTlc {
         tlc_id: TLCId::Received(1),
@@ -6400,6 +6399,12 @@ fn obsolete_unsigned_party_balance_pending_request_retired_when_preimage_arrives
         vec![],
         false,
     );
+    (base_key, payment_hash, preimage, fixture)
+}
+
+#[test]
+fn obsolete_unsigned_party_balance_pending_request_retired_when_preimage_arrives() {
+    let (base_key, payment_hash, preimage, fixture) = build_expired_received_tlc_fixture(0x77);
 
     // Queue 200 CKB party-balance request while the expired 50 CKB Received TLC has no preimage.
     assert!(fixture.build_at(150_000).expect("queue balance").is_none());
@@ -6605,31 +6610,7 @@ fn toctou_preimage_inserted_before_apply_existing_signed_settlement_tx_rejects_u
         }
     }
 
-    let base_key = Privkey::from([42; 32]);
-    let tlc_key =
-        fiber_types::channel::derive_private_key(&base_key, &Privkey::from([7; 32]).pubkey());
-    let preimage = Hash256::from([0x88; 32]);
-    let payment_hash: Hash256 = HashAlgorithm::Sha256.hash(preimage.as_ref()).into();
-    let tlcs = vec![SettlementTlc {
-        tlc_id: TLCId::Received(1),
-        payment_amount: 5_000_000_000,
-        payment_hash,
-        hash_algorithm: HashAlgorithm::Sha256,
-        expiry: 100_000,
-        local_key: None,
-        local_key_pubkey: Some(tlc_key.pubkey()),
-        local_key_commitment_number: Some(1),
-        remote_key: Privkey::from([15; 32]).pubkey(),
-    }];
-    let fixture = build_custom_ckb_fixture(
-        true,
-        false,
-        20_000_000_000,
-        10_000_000_000,
-        tlcs,
-        vec![],
-        false,
-    );
+    let (base_key, payment_hash, preimage, fixture) = build_expired_received_tlc_fixture(0x88);
 
     assert!(fixture.build_at(150_000).expect("queue balance").is_none());
     let (settlement_id, settlement_req) = fixture.pending_request();
@@ -6637,29 +6618,13 @@ fn toctou_preimage_inserted_before_apply_existing_signed_settlement_tx_rejects_u
         settlement_req.content.key_purpose,
         OnchainKeyPurpose::Settlement
     );
-    let template = &settlement_req.content.transaction;
-    let payout = template.raw().outputs().get(1).unwrap();
-    let payout_cap: u64 = payout.capacity().unpack();
-    let funded_tx = template
-        .clone()
-        .into_view()
-        .as_advanced_builder()
-        .set_outputs(vec![
-            template.raw().outputs().get(0).unwrap(),
-            payout
-                .as_builder()
-                .lock(test_custom_payout_lock())
-                .capacity(payout_cap - 1_000)
-                .build(),
-        ])
-        .build()
-        .data();
+    let funded_balance = fund_pending(&settlement_req);
     sign_and_submit_funded(
         &fixture,
         settlement_id,
         &base_key,
         OnchainKeyPurpose::Settlement,
-        &funded_tx,
+        &funded_balance.transaction,
     );
 
     let racing_store = PreimageRacingWatchtowerStore {

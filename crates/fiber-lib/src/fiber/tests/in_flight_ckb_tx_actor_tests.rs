@@ -591,6 +591,26 @@ async fn only_abort_on_input_spent_ignores_non_spent_rejection_and_fires_on_spen
     ));
 }
 
+async fn assert_invalid_tx_aborts(
+    kind: InFlightCkbTxKind,
+    invalid_tx: TransactionView,
+) -> (FiberActorEvent, Hash256) {
+    let mut spawned =
+        spawn_test_actors_with_tx(TxStatus::Unknown, None, kind, false, invalid_tx).await;
+    let event = timeout(TokioDuration::from_secs(1), spawned.event_rx.recv())
+        .await
+        .expect("should emit failure event on invariant violation")
+        .expect("network event channel open");
+    timeout(TokioDuration::from_secs(1), spawned.in_flight_handle)
+        .await
+        .expect("in-flight actor should stop after invariant violation")
+        .expect("actor task join");
+    assert_eq!(spawned.in_flight_actor.get_status(), ActorStatus::Stopped);
+    assert_eq!(spawned.send_tx_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(spawned.remove_tx_tracers_calls.load(Ordering::SeqCst), 1);
+    (event, spawned.tx_hash)
+}
+
 #[tokio::test]
 async fn invalid_funding_tx_aborts_removes_tracer_and_stops_actor() {
     // Funding output[0] lock args length != 20 violates CheckedTx::verify_funding.
@@ -610,19 +630,11 @@ async fn invalid_funding_tx_aborts_removes_tracer_and_stops_actor() {
         .output_data(ckb_types::packed::Bytes::default())
         .build();
 
-    let mut spawned = spawn_test_actors_with_tx(
-        TxStatus::Unknown,
-        None,
+    let (event, _) = assert_invalid_tx_aborts(
         InFlightCkbTxKind::Funding(Hash256::from([4; 32])),
-        false,
         invalid_funding_tx,
     )
     .await;
-
-    let event = timeout(TokioDuration::from_secs(1), spawned.event_rx.recv())
-        .await
-        .expect("should emit FundingTransactionFailed on invariant violation")
-        .expect("network event channel open");
     assert!(matches!(
         event,
         FiberActorEvent::FundingTransactionFailed {
@@ -630,13 +642,6 @@ async fn invalid_funding_tx_aborts_removes_tracer_and_stops_actor() {
             ..
         }
     ));
-    timeout(TokioDuration::from_secs(1), spawned.in_flight_handle)
-        .await
-        .expect("in-flight actor should stop after invariant violation")
-        .expect("actor task join");
-    assert_eq!(spawned.in_flight_actor.get_status(), ActorStatus::Stopped);
-    assert_eq!(spawned.send_tx_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(spawned.remove_tx_tracers_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -754,31 +759,16 @@ async fn invalid_cooperative_close_tx_aborts_removes_tracer_and_stops_actor() {
             .build(),
     );
 
-    let mut spawned = spawn_test_actors_with_tx(
-        TxStatus::Unknown,
-        None,
+    let (event, tx_hash) = assert_invalid_tx_aborts(
         InFlightCkbTxKind::Closing(pubkey, channel_id, false),
-        false,
         invalid_coop_close_tx,
     )
     .await;
-
-    let event = timeout(TokioDuration::from_secs(1), spawned.event_rx.recv())
-        .await
-        .expect("should emit ClosingTransactionFailed on cooperative close invariant violation")
-        .expect("network event channel open");
     assert!(matches!(
         event,
-        FiberActorEvent::ClosingTransactionFailed(pk, cid, tx_hash)
-            if pk == pubkey && cid == channel_id && tx_hash == spawned.tx_hash.into()
+        FiberActorEvent::ClosingTransactionFailed(pk, cid, hash)
+            if pk == pubkey && cid == channel_id && hash == tx_hash.into()
     ));
-    timeout(TokioDuration::from_secs(1), spawned.in_flight_handle)
-        .await
-        .expect("in-flight actor should stop after cooperative close invariant violation")
-        .expect("actor task join");
-    assert_eq!(spawned.in_flight_actor.get_status(), ActorStatus::Stopped);
-    assert_eq!(spawned.send_tx_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(spawned.remove_tx_tracers_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -804,29 +794,14 @@ async fn invalid_commitment_tx_aborts_removes_tracer_and_stops_actor() {
             .build(),
     );
 
-    let mut spawned = spawn_test_actors_with_tx(
-        TxStatus::Unknown,
-        None,
+    let (event, tx_hash) = assert_invalid_tx_aborts(
         InFlightCkbTxKind::Closing(pubkey, channel_id, true),
-        false,
         invalid_commitment_tx,
     )
     .await;
-
-    let event = timeout(TokioDuration::from_secs(1), spawned.event_rx.recv())
-        .await
-        .expect("should emit ClosingTransactionFailed on commitment invariant violation")
-        .expect("network event channel open");
     assert!(matches!(
         event,
-        FiberActorEvent::ClosingTransactionFailed(pk, cid, tx_hash)
-            if pk == pubkey && cid == channel_id && tx_hash == spawned.tx_hash.into()
+        FiberActorEvent::ClosingTransactionFailed(pk, cid, hash)
+            if pk == pubkey && cid == channel_id && hash == tx_hash.into()
     ));
-    timeout(TokioDuration::from_secs(1), spawned.in_flight_handle)
-        .await
-        .expect("in-flight actor should stop after commitment invariant violation")
-        .expect("actor task join");
-    assert_eq!(spawned.in_flight_actor.get_status(), ActorStatus::Stopped);
-    assert_eq!(spawned.send_tx_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(spawned.remove_tx_tracers_calls.load(Ordering::SeqCst), 1);
 }

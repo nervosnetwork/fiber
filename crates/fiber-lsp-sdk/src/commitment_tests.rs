@@ -4658,6 +4658,47 @@ async fn rejects_nonterminal_settlement_with_signer_claimable_inbound_tlcs_both_
             .build()
     };
 
+    let make_chain = |outpoint: OutPoint, output: CellOutput| TestChain {
+        outpoint,
+        cell: VerifiedCell {
+            output,
+            data: vec![],
+        },
+        now: 21_000,
+        mature: true,
+        extras: vec![],
+    };
+
+    let make_content = |outpoint: OutPoint,
+                        since: u64,
+                        successor: Option<CellOutput>,
+                        payout_cap: u64,
+                        destination: &Script,
+                        body: &[u8],
+                        unlock_code: u8| {
+        let mut builder = TransactionBuilder::default().input(CellInput::new(outpoint, since));
+        if let Some(succ) = successor {
+            builder = builder
+                .output(succ)
+                .output_data(ckb_types::packed::Bytes::default());
+        }
+        let tx = builder
+            .output(
+                CellOutput::new_builder()
+                    .capacity(payout_cap)
+                    .lock(destination.clone())
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .witness(witness_for(body, unlock_code).pack())
+            .build()
+            .data();
+        OnchainSigningContent {
+            key_purpose: OnchainKeyPurpose::Settlement,
+            transaction: tx,
+        }
+    };
+
     for for_remote in [false, true] {
         let unlock_code = if for_remote { 0xffu8 } else { 0xfeu8 };
         let local_offset = if for_remote { 36 } else { 0 };
@@ -4681,33 +4722,16 @@ async fn rejects_nonterminal_settlement_with_signer_claimable_inbound_tlcs_both_
             let mut next = body.clone();
             let balances_start = body.len() - 72;
             next[balances_start + local_offset..balances_start + local_offset + 36].fill(0);
-            let tx = TransactionBuilder::default()
-                .input(CellInput::new(
-                    outpoint.clone(),
-                    u64::from_le_bytes(f.parameters.delay_epoch),
-                ))
-                .output(derived_cell(&source, &next, 590 * CKB_SHANNON))
-                .output_data(ckb_types::packed::Bytes::default())
-                .output(
-                    CellOutput::new_builder()
-                        .capacity(395u64 * CKB_SHANNON)
-                        .lock(destination.clone())
-                        .build(),
-                )
-                .output_data(ckb_types::packed::Bytes::default())
-                .witness(witness_for(&body, unlock_code).pack())
-                .build()
-                .data();
-            let chain = TestChain {
-                outpoint,
-                cell: VerifiedCell {
-                    output: source,
-                    data: vec![],
-                },
-                now: 21_000,
-                mature: true,
-                extras: vec![],
-            };
+            let content = make_content(
+                outpoint.clone(),
+                u64::from_le_bytes(f.parameters.delay_epoch),
+                Some(derived_cell(&source, &next, 590 * CKB_SHANNON)),
+                395 * CKB_SHANNON,
+                &destination,
+                &body,
+                unlock_code,
+            );
+            let chain = make_chain(outpoint, source);
             let terms = OnchainSpendAuthorization {
                 source: record.reference,
                 destination: destination.clone(),
@@ -4718,14 +4742,7 @@ async fn rejects_nonterminal_settlement_with_signer_claimable_inbound_tlcs_both_
             };
             let prepared = f
                 .signer
-                .prepare_onchain(
-                    OnchainSigningContent {
-                        key_purpose: OnchainKeyPurpose::Settlement,
-                        transaction: tx,
-                    },
-                    terms,
-                    &chain,
-                )
+                .prepare_onchain(content, terms, &chain)
                 .await
                 .unwrap_or_else(|e| {
                     panic!(
@@ -4751,33 +4768,16 @@ async fn rejects_nonterminal_settlement_with_signer_claimable_inbound_tlcs_both_
             let mut next = body.clone();
             let balances_start = body.len() - 72;
             next[balances_start + local_offset..balances_start + local_offset + 36].fill(0);
-            let nonterminal_tx = TransactionBuilder::default()
-                .input(CellInput::new(
-                    outpoint.clone(),
-                    u64::from_le_bytes(f.parameters.delay_epoch),
-                ))
-                .output(derived_cell(&source, &next, 590 * CKB_SHANNON))
-                .output_data(ckb_types::packed::Bytes::default())
-                .output(
-                    CellOutput::new_builder()
-                        .capacity(395u64 * CKB_SHANNON)
-                        .lock(destination.clone())
-                        .build(),
-                )
-                .output_data(ckb_types::packed::Bytes::default())
-                .witness(witness_for(&body, unlock_code).pack())
-                .build()
-                .data();
-            let chain = TestChain {
-                outpoint: outpoint.clone(),
-                cell: VerifiedCell {
-                    output: source.clone(),
-                    data: vec![],
-                },
-                now: 21_000,
-                mature: true,
-                extras: vec![],
-            };
+            let content = make_content(
+                outpoint.clone(),
+                u64::from_le_bytes(f.parameters.delay_epoch),
+                Some(derived_cell(&source, &next, 590 * CKB_SHANNON)),
+                395 * CKB_SHANNON,
+                &destination,
+                &body,
+                unlock_code,
+            );
+            let chain = make_chain(outpoint.clone(), source.clone());
             let terms = OnchainSpendAuthorization {
                 source: record.reference.clone(),
                 destination: destination.clone(),
@@ -4785,10 +4785,6 @@ async fn rejects_nonterminal_settlement_with_signer_claimable_inbound_tlcs_both_
                 fee: 5 * CKB_SHANNON,
                 additional_inputs: vec![],
                 cell_deps: vec![],
-            };
-            let content = OnchainSigningContent {
-                key_purpose: OnchainKeyPurpose::Settlement,
-                transaction: nonterminal_tx,
             };
 
             // Prepare while still Pending so we can also confirm sign_onchain rejects after approval.
@@ -4834,39 +4830,22 @@ async fn rejects_nonterminal_settlement_with_signer_claimable_inbound_tlcs_both_
             let mut terminal_body = body.clone();
             terminal_body[balances_start + remote_offset..balances_start + remote_offset + 36]
                 .fill(0);
-            let terminal_source = derived_cell(&source, &terminal_body, 440 * CKB_SHANNON);
-            let terminal_chain = TestChain {
-                outpoint: outpoint.clone(),
-                cell: VerifiedCell {
-                    output: terminal_source,
-                    data: vec![],
-                },
-                now: 21_000,
-                mature: true,
-                extras: vec![],
-            };
-            let terminal_tx = TransactionBuilder::default()
-                .input(CellInput::new(outpoint.clone(), 0))
-                .output(
-                    CellOutput::new_builder()
-                        .capacity(435u64 * CKB_SHANNON)
-                        .lock(destination.clone())
-                        .build(),
-                )
-                .output_data(ckb_types::packed::Bytes::default())
-                .witness(witness_for(&terminal_body, unlock_code).pack())
-                .build()
-                .data();
+            let terminal_chain = make_chain(
+                outpoint.clone(),
+                derived_cell(&source, &terminal_body, 440 * CKB_SHANNON),
+            );
+            let terminal_content = make_content(
+                outpoint.clone(),
+                0,
+                None,
+                435 * CKB_SHANNON,
+                &destination,
+                &terminal_body,
+                unlock_code,
+            );
             let terminal_prepared = f
                 .signer
-                .prepare_onchain(
-                    OnchainSigningContent {
-                        key_purpose: OnchainKeyPurpose::Settlement,
-                        transaction: terminal_tx,
-                    },
-                    terms.clone(),
-                    &terminal_chain,
-                )
+                .prepare_onchain(terminal_content, terms.clone(), &terminal_chain)
                 .await
                 .expect("terminal sweep must be allowed even after fulfillment/preimage release");
             f.signer
@@ -4881,44 +4860,23 @@ async fn rejects_nonterminal_settlement_with_signer_claimable_inbound_tlcs_both_
             let mut no_tlc_next = no_tlc_body.clone();
             no_tlc_next[1 + local_offset..1 + local_offset + 36].fill(0);
             let no_tlc_source = derived_cell(&source, &no_tlc_body, 940 * CKB_SHANNON);
-            let no_tlc_chain = TestChain {
-                outpoint: outpoint.clone(),
-                cell: VerifiedCell {
-                    output: no_tlc_source.clone(),
-                    data: vec![],
-                },
-                now: 21_000,
-                mature: true,
-                extras: vec![],
-            };
-            let no_tlc_tx = TransactionBuilder::default()
-                .input(CellInput::new(outpoint, 0))
-                .output(derived_cell(
+            let no_tlc_chain = make_chain(outpoint.clone(), no_tlc_source.clone());
+            let no_tlc_content = make_content(
+                outpoint,
+                0,
+                Some(derived_cell(
                     &no_tlc_source,
                     &no_tlc_next,
                     540 * CKB_SHANNON,
-                ))
-                .output_data(ckb_types::packed::Bytes::default())
-                .output(
-                    CellOutput::new_builder()
-                        .capacity(395u64 * CKB_SHANNON)
-                        .lock(destination.clone())
-                        .build(),
-                )
-                .output_data(ckb_types::packed::Bytes::default())
-                .witness(witness_for(&no_tlc_body, unlock_code).pack())
-                .build()
-                .data();
+                )),
+                395 * CKB_SHANNON,
+                &destination,
+                &no_tlc_body,
+                unlock_code,
+            );
             let no_tlc_prepared = f
                 .signer
-                .prepare_onchain(
-                    OnchainSigningContent {
-                        key_purpose: OnchainKeyPurpose::Settlement,
-                        transaction: no_tlc_tx,
-                    },
-                    terms,
-                    &no_tlc_chain,
-                )
+                .prepare_onchain(no_tlc_content, terms, &no_tlc_chain)
                 .await
                 .expect("settlement without remaining inbound TLC must be allowed");
             f.signer
