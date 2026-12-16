@@ -161,8 +161,8 @@ pub enum LspServiceMessage {
     ResumeDelivery(LspPaymentDeliveryKey),
     ExpireDelivery(LspPaymentDeliveryKey),
     ReconcileInFlightDeliveries,
-    TenantChannelOnline(Pubkey, Hash256, u64),
-    TenantChannelOffline(Pubkey, Hash256, u64),
+    TenantChannelOnline(Pubkey, Hash256),
+    TenantChannelOffline(Pubkey, Hash256),
     PaymentOutcomeReady(
         PaymentOutcomeRequest,
         RpcReplyPort<Result<PaymentOutcomeDecision, String>>,
@@ -1198,7 +1198,7 @@ impl Actor for LspService {
             LspServiceMessage::ExpireDelivery(key) => {
                 self.expire_delivery(myself, state, key).await?;
             }
-            LspServiceMessage::TenantChannelOnline(tenant_pubkey, channel_id, generation) => {
+            LspServiceMessage::TenantChannelOnline(tenant_pubkey, channel_id) => {
                 if let Some(tenant) = state.registry.find_by_tenant_pubkey(&tenant_pubkey)? {
                     let tenant_store = state
                         .store
@@ -1212,19 +1212,15 @@ impl Actor for LspService {
                             .as_ref()
                             .is_some_and(|ch| matches!(ch.state, ChannelState::Closed(_)));
                     if is_closed {
-                        if state.supervisor.active_generation(&tenant.tenant_id) == Some(generation)
-                        {
-                            let remove_tenant = if let Some(ready) =
-                                state.ready_tenants.get_mut(&tenant.tenant_id)
-                            {
+                        let remove_tenant =
+                            if let Some(ready) = state.ready_tenants.get_mut(&tenant.tenant_id) {
                                 ready.remove(&channel_id);
                                 ready.is_empty()
                             } else {
                                 false
                             };
-                            if remove_tenant {
-                                state.ready_tenants.remove(&tenant.tenant_id);
-                            }
+                        if remove_tenant {
+                            state.ready_tenants.remove(&tenant.tenant_id);
                         }
                         #[cfg(feature = "watchtower")]
                         state.refresh_tenant_pending_unwatched(&tenant);
@@ -1241,20 +1237,16 @@ impl Actor for LspService {
                         );
                         state.refresh_tenant_pending_unwatched(&tenant);
                         if let Err(error) = watch_result {
-                            if state.supervisor.active_generation(&tenant.tenant_id)
-                                == Some(generation)
+                            let remove_tenant = if let Some(ready) =
+                                state.ready_tenants.get_mut(&tenant.tenant_id)
                             {
-                                let remove_tenant = if let Some(ready) =
-                                    state.ready_tenants.get_mut(&tenant.tenant_id)
-                                {
-                                    ready.remove(&channel_id);
-                                    ready.is_empty()
-                                } else {
-                                    false
-                                };
-                                if remove_tenant {
-                                    state.ready_tenants.remove(&tenant.tenant_id);
-                                }
+                                ready.remove(&channel_id);
+                                ready.is_empty()
+                            } else {
+                                false
+                            };
+                            if remove_tenant {
+                                state.ready_tenants.remove(&tenant.tenant_id);
                             }
                             tracing::warn!(
                                 tenant_id = %tenant.tenant_id,
@@ -1292,26 +1284,22 @@ impl Actor for LspService {
                             .as_ref()
                             .is_some_and(|ch| matches!(ch.state, ChannelState::ShuttingDown(_)));
                     if is_shutting_down {
-                        if state.supervisor.active_generation(&tenant.tenant_id) == Some(generation)
-                        {
-                            let remove_tenant = if let Some(ready) =
-                                state.ready_tenants.get_mut(&tenant.tenant_id)
-                            {
+                        let remove_tenant =
+                            if let Some(ready) = state.ready_tenants.get_mut(&tenant.tenant_id) {
                                 ready.remove(&channel_id);
                                 ready.is_empty()
                             } else {
                                 false
                             };
-                            if remove_tenant {
-                                state.ready_tenants.remove(&tenant.tenant_id);
-                            }
+                        if remove_tenant {
+                            state.ready_tenants.remove(&tenant.tenant_id);
                         }
                         return Ok(());
                     }
                     // Durable watchtower registration and channel binding above must still
-                    // persist if a channel just became ready, but only mark online or wake
-                    // deliveries when this notification belongs to the currently active generation.
-                    if state.supervisor.active_generation(&tenant.tenant_id) != Some(generation) {
+                    // persist if a channel just became ready, but do not mark a cold/evicted
+                    // tenant's channel online or wake deliveries from a stale online event.
+                    if !state.supervisor.is_active(&tenant.tenant_id) {
                         return Ok(());
                     }
                     state
@@ -1331,11 +1319,8 @@ impl Actor for LspService {
                     }
                 }
             }
-            LspServiceMessage::TenantChannelOffline(tenant_pubkey, channel_id, generation) => {
+            LspServiceMessage::TenantChannelOffline(tenant_pubkey, channel_id) => {
                 if let Some(tenant) = state.registry.find_by_tenant_pubkey(&tenant_pubkey)? {
-                    if state.supervisor.active_generation(&tenant.tenant_id) != Some(generation) {
-                        return Ok(());
-                    }
                     let remove_tenant =
                         if let Some(ready) = state.ready_tenants.get_mut(&tenant.tenant_id) {
                             ready.remove(&channel_id);

@@ -14,7 +14,6 @@ impl HostedTenantRuntime {
     ) -> Self {
         Self {
             tenant_pubkey,
-            generation: 0,
             runtime_actor: FiberActorRef::from_network(&network_actor),
             public_network_actor: None,
             rpc_context: None,

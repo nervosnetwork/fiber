@@ -171,7 +171,6 @@ fn test_root_signer_for_name(name: &str) -> Privkey {
 struct ExistingRuntime {
     record: HostedTenantRecord,
     network_actor: ActorRef<NetworkActorMessage>,
-    public_network_actor: Option<ActorRef<NetworkActorMessage>>,
     rpc_context: Option<HostedTenantRpcContext>,
 }
 
@@ -184,7 +183,6 @@ impl ExistingRuntimeFactory {
     fn single(
         record: HostedTenantRecord,
         network_actor: ActorRef<NetworkActorMessage>,
-        public_network_actor: Option<ActorRef<NetworkActorMessage>>,
         rpc_context: Option<HostedTenantRpcContext>,
         starts: Arc<AtomicUsize>,
     ) -> Self {
@@ -194,7 +192,6 @@ impl ExistingRuntimeFactory {
                 ExistingRuntime {
                     record,
                     network_actor,
-                    public_network_actor,
                     rpc_context,
                 },
             )]),
@@ -212,46 +209,13 @@ impl TenantRuntimeFactory for ExistingRuntimeFactory {
             .ok_or_else(|| format!("unknown integration-test tenant {tenant_id}"))
     }
 
-    async fn start(
-        &self,
-        record: &HostedTenantRecord,
-        generation: u64,
-    ) -> Result<HostedTenantRuntime, String> {
+    async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
         let existing = self
             .runtimes
             .get(&record.tenant_id)
             .ok_or_else(|| format!("unknown integration-test tenant {}", record.tenant_id))?;
         if record.tenant_pubkey != existing.record.tenant_pubkey {
             return Err("tenant record changed after registration".to_string());
-        }
-        if let Some(public_network_actor) = &existing.public_network_actor {
-            ractor::call_t!(
-                public_network_actor,
-                |reply| NetworkActorMessage::new_command(
-                    FiberActorCommand::RegisterInProcessPeer {
-                        pubkey: record.tenant_pubkey,
-                        actor: FiberActorRef::from_network(&existing.network_actor),
-                        features: crate::fiber::config::FiberConfig::default().gen_node_features(),
-                        generation: Some(generation),
-                        reply,
-                    },
-                ),
-                5_000
-            )
-            .map_err(|error| {
-                format!("failed to register integration tenant generation: {error}")
-            })??;
-            ractor::call_t!(
-                public_network_actor,
-                |reply| NetworkActorMessage::new_command(FiberActorCommand::ActivateInProcessPeer(
-                    record.tenant_pubkey,
-                    reply,
-                )),
-                5_000
-            )
-            .map_err(|error| {
-                format!("failed to activate integration tenant generation: {error}")
-            })??;
         }
         self.starts.fetch_add(1, Ordering::Relaxed);
         let runtime = HostedTenantRuntime::network_backed(
@@ -269,7 +233,6 @@ async fn register_in_process_endpoint(
     local: &NetworkNode,
     remote_pubkey: crate::fiber_types::Pubkey,
     endpoint: FiberActorRef,
-    generation: Option<u64>,
 ) {
     ractor::call_t!(
         local.network_actor,
@@ -277,7 +240,6 @@ async fn register_in_process_endpoint(
             pubkey: remote_pubkey,
             actor: endpoint,
             features: crate::fiber::config::FiberConfig::default().gen_node_features(),
-            generation,
             reply,
         },),
         5_000
@@ -304,14 +266,12 @@ async fn connect_in_process(left: &NetworkNode, right: &NetworkNode) {
         left,
         right.pubkey,
         FiberActorRef::from_network(&right.network_actor),
-        Some(1),
     )
     .await;
     register_in_process_endpoint(
         right,
         left.pubkey,
         FiberActorRef::from_network(&left.network_actor),
-        None,
     )
     .await;
     activate_in_process_peer(left, right).await;
@@ -321,19 +281,13 @@ async fn connect_in_process(left: &NetworkNode, right: &NetworkNode) {
 fn disconnect_in_process(left: &NetworkNode, right: &NetworkNode) {
     left.network_actor
         .send_message(NetworkActorMessage::new_command(
-            FiberActorCommand::UnregisterInProcessPeer {
-                pubkey: right.pubkey,
-                generation: None,
-            },
+            FiberActorCommand::UnregisterInProcessPeer(right.pubkey),
         ))
         .expect("unregister right in-process peer");
     right
         .network_actor
         .send_message(NetworkActorMessage::new_command(
-            FiberActorCommand::UnregisterInProcessPeer {
-                pubkey: left.pubkey,
-                generation: None,
-            },
+            FiberActorCommand::UnregisterInProcessPeer(left.pubkey),
         ))
         .expect("unregister left in-process peer");
 }
@@ -1254,7 +1208,6 @@ pub(super) async fn create_lsp_test_network_inner(
             ExistingRuntime {
                 record,
                 network_actor: tenant.network_actor.clone(),
-                public_network_actor: Some(nodes[*lsp_node_index].network_actor.clone()),
                 rpc_context: Some(HostedTenantRpcContext {
                     tenant_id: tenant_id.clone(),
                     config: tenant.fiber_config.clone(),
@@ -1779,7 +1732,6 @@ async fn production_factory_activates_one_tenant_runtime_via_rpc() {
             pubkey: expected_tenant.tenant_pubkey,
             actor: crate::fiber::FiberActorRef::from_network(&impostor),
             features: crate::fiber::config::FiberConfig::default().gen_node_features(),
-            generation: None,
             reply,
         },),
         5_000
@@ -2228,7 +2180,6 @@ async fn hosted_payment_buffers_offline_private_channel_and_resumes_via_rpc() {
             pubkey: tenant.pubkey,
             actor: crate::fiber::FiberActorRef::from_network(&payer.network_actor),
             features: crate::fiber::config::FiberConfig::default().gen_node_features(),
-            generation: None,
             reply,
         },),
         5_000
@@ -2256,7 +2207,6 @@ async fn hosted_payment_buffers_offline_private_channel_and_resumes_via_rpc() {
     let runtime_factory = Arc::new(ExistingRuntimeFactory::single(
         tenant_record,
         tenant.network_actor.clone(),
-        None,
         None,
         starts.clone(),
     ));
@@ -3568,11 +3518,7 @@ async fn non_hosted_trampoline_forward_succeeds_while_lsp_actor_is_stalled() {
             })
         }
 
-        async fn start(
-            &self,
-            record: &HostedTenantRecord,
-            _generation: u64,
-        ) -> Result<HostedTenantRuntime, String> {
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
             self.entered.notify_one();
             self.release.notified().await;
             let (actor, _) = Actor::spawn(None, super::NoopNetworkActor, ())
