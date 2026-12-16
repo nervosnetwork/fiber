@@ -43,7 +43,6 @@ const STOP_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1)
 pub struct HostedTenantRuntime {
     /// Local Fiber protocol identity. The runtime is not a public network node.
     pub tenant_pubkey: Pubkey,
-    generation: u64,
     runtime_actor: FiberActorRef,
     pub public_network_actor: Option<ActorRef<NetworkActorMessage>>,
     rpc_context: Option<HostedTenantRpcContext>,
@@ -111,10 +110,7 @@ impl HostedTenantRuntime {
     pub fn stop(self) {
         if let Some(public_network_actor) = self.public_network_actor {
             let _ = public_network_actor.send_message(NetworkActorMessage::new_command(
-                FiberActorCommand::UnregisterInProcessPeer {
-                    pubkey: self.tenant_pubkey,
-                    generation: Some(self.generation),
-                },
+                FiberActorCommand::UnregisterInProcessPeer(self.tenant_pubkey),
             ));
         }
         self.runtime_actor
@@ -124,10 +120,7 @@ impl HostedTenantRuntime {
     async fn stop_and_wait_bounded(self, timeout: std::time::Duration) -> Option<FiberActorRef> {
         if let Some(public_network_actor) = self.public_network_actor {
             let _ = public_network_actor.send_message(NetworkActorMessage::new_command(
-                FiberActorCommand::UnregisterInProcessPeer {
-                    pubkey: self.tenant_pubkey,
-                    generation: Some(self.generation),
-                },
+                FiberActorCommand::UnregisterInProcessPeer(self.tenant_pubkey),
             ));
         }
         let actor = self.runtime_actor;
@@ -146,11 +139,7 @@ impl HostedTenantRuntime {
 #[async_trait]
 pub trait TenantRuntimeFactory: Send + Sync {
     fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String>;
-    async fn start(
-        &self,
-        record: &HostedTenantRecord,
-        generation: u64,
-    ) -> Result<HostedTenantRuntime, String>;
+    async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String>;
     /// Optional hook allowing `LspService` to attach its actor reference once started
     /// so tenant runtime lifecycle events can trigger incremental per-tenant refreshes.
     fn set_lsp_service(&self, _lsp_service: ActorRef<super::LspServiceMessage>) {}
@@ -231,11 +220,7 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
         })
     }
 
-    async fn start(
-        &self,
-        record: &HostedTenantRecord,
-        generation: u64,
-    ) -> Result<HostedTenantRuntime, String> {
+    async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
         let config = self.tenant_config(&record.tenant_id);
         let tenant_pubkey = pubkey_from_tentacle(config.try_public_key().map_err(|error| {
             format!(
@@ -325,26 +310,18 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
 
         let mut runtime = HostedTenantRuntime {
             tenant_pubkey,
-            generation,
             runtime_actor: actor.clone(),
             public_network_actor: None,
             rpc_context: None,
         };
 
         let activation_result = async {
-            // Strict ordering:
-            // 1. Register Public T on tenant so tenant can reply to Public T's ReestablishChannelV2.
-            // 2. Register tenant (with generation) on Public T.
-            // 3. Activate tenant on Public T so Public T's ChannelActors enqueue
-            //    PeerReconnected(Some(generation)) before tenant activates.
-            // 4. Activate Public T on tenant.
             ractor::call_t!(
                 actor,
                 |reply| FiberActorMessage::new_command(FiberActorCommand::RegisterInProcessPeer {
                     pubkey: public_node_id,
                     actor: FiberActorRef::from_network(&self.public_network_actor),
                     features: public_features,
-                    generation: None,
                     reply,
                 }),
                 10_000
@@ -358,7 +335,6 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
                         pubkey: tenant_pubkey,
                         actor: actor.clone(),
                         features: tenant_features,
-                        generation: Some(generation),
                         reply,
                     },
                 ),
@@ -392,10 +368,7 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
             let _ = self
                 .public_network_actor
                 .send_message(NetworkActorMessage::new_command(
-                    FiberActorCommand::UnregisterInProcessPeer {
-                        pubkey: tenant_pubkey,
-                        generation: Some(generation),
-                    },
+                    FiberActorCommand::UnregisterInProcessPeer(tenant_pubkey),
                 ));
             let _ = runtime.stop_and_wait_bounded(STOP_WAIT_TIMEOUT).await;
             return Err(error);
@@ -428,7 +401,6 @@ pub struct EnsureTenantOutcome {
 
 struct ManagedTenantRuntime {
     runtime: HostedTenantRuntime,
-    generation: u64,
     last_active_seq: u64,
     active_leases: Arc<AtomicUsize>,
 }
@@ -452,7 +424,6 @@ pub struct TenantSupervisor {
     runtimes: HashMap<TenantId, ManagedTenantRuntime>,
     stopping: HashMap<TenantId, FiberActorRef>,
     activity_seq: u64,
-    next_generation: u64,
 }
 
 impl TenantSupervisor {
@@ -463,14 +434,7 @@ impl TenantSupervisor {
             runtimes: HashMap::new(),
             stopping: HashMap::new(),
             activity_seq: 0,
-            next_generation: 1,
         }
-    }
-
-    fn alloc_generation(&mut self) -> u64 {
-        let generation = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1).max(1);
-        generation
     }
 
     fn reap_stopped(&mut self) {
@@ -683,8 +647,7 @@ impl TenantSupervisor {
                 result: Err(error),
             };
         }
-        let generation = self.alloc_generation();
-        let mut runtime = match self.factory.start(record, generation).await {
+        let runtime = match self.factory.start(record).await {
             Ok(runtime) => runtime,
             Err(error) => {
                 return EnsureTenantOutcome {
@@ -693,13 +656,11 @@ impl TenantSupervisor {
                 };
             }
         };
-        runtime.generation = generation;
         let seq = self.next_activity_seq();
         self.runtimes.insert(
             record.tenant_id.clone(),
             ManagedTenantRuntime {
                 runtime,
-                generation,
                 last_active_seq: seq,
                 active_leases: Arc::new(AtomicUsize::new(0)),
             },
@@ -735,15 +696,9 @@ impl TenantSupervisor {
     }
 
     pub fn is_active(&self, tenant_id: &TenantId) -> bool {
-        self.active_generation(tenant_id).is_some()
-    }
-
-    /// Returns the monotonic runtime generation of `tenant_id` if its runtime is currently active.
-    pub fn active_generation(&self, tenant_id: &TenantId) -> Option<u64> {
         self.runtimes
             .get(tenant_id)
-            .filter(|entry| entry.runtime.is_running())
-            .map(|entry| entry.generation)
+            .is_some_and(|entry| entry.runtime.is_running())
     }
 
     pub fn active_count(&self) -> usize {

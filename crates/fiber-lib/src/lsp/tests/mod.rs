@@ -654,11 +654,7 @@ impl TenantRuntimeFactory for BusyRuntimeFactory {
         })
     }
 
-    async fn start(
-        &self,
-        record: &HostedTenantRecord,
-        _generation: u64,
-    ) -> Result<HostedTenantRuntime, String> {
+    async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
         let actor = Actor::spawn(None, BusyNetworkActor, ())
             .await
             .map_err(|error| error.to_string())?
@@ -687,11 +683,7 @@ impl TenantRuntimeFactory for RestartableRuntimeFactory {
         })
     }
 
-    async fn start(
-        &self,
-        record: &HostedTenantRecord,
-        _generation: u64,
-    ) -> Result<HostedTenantRuntime, String> {
+    async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
         self.starts.fetch_add(1, Ordering::Relaxed);
         let actor = Actor::spawn(None, NoopNetworkActor, ())
             .await
@@ -718,11 +710,7 @@ impl TenantRuntimeFactory for FakeRuntimeFactory {
         })
     }
 
-    async fn start(
-        &self,
-        record: &HostedTenantRecord,
-        _generation: u64,
-    ) -> Result<HostedTenantRuntime, String> {
+    async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
         self.starts.fetch_add(1, Ordering::Relaxed);
         let actor = Actor::spawn(None, NoopNetworkActor, ())
             .await
@@ -2531,7 +2519,6 @@ impl BufferedDeliveryTest {
             .send_message(LspServiceMessage::TenantChannelOnline(
                 self.tenant.tenant_pubkey,
                 channel_id,
-                1,
             ))
             .unwrap();
         ractor::call!(self.service, LspServiceMessage::GetStatus).unwrap();
@@ -2835,14 +2822,12 @@ async fn cold_tenant_delivery_dispatches_only_after_channel_online() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     service
         .send_message(LspServiceMessage::TenantChannelOffline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     let tenant = HostedTenantRecord {
@@ -2892,7 +2877,6 @@ async fn cold_tenant_delivery_dispatches_only_after_channel_online() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant.tenant_pubkey,
             private_channel_id,
-            1,
         ))
         .unwrap();
     wait_for_delivery_status(&manager, payment_hash, LspPaymentDeliveryStatus::InFlight).await;
@@ -2957,14 +2941,12 @@ async fn offline_tenant_does_not_block_an_online_tenant() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             u1_key.pubkey(),
             u1_channel,
-            1,
         ))
         .unwrap();
     service
         .send_message(LspServiceMessage::TenantChannelOffline(
             u1_key.pubkey(),
             u1_channel,
-            1,
         ))
         .unwrap();
     ractor::call!(service, |reply| {
@@ -2976,7 +2958,6 @@ async fn offline_tenant_does_not_block_an_online_tenant() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             u2_key.pubkey(),
             u2_channel,
-            1,
         ))
         .unwrap();
     let u1 = HostedTenantRecord {
@@ -3037,7 +3018,6 @@ async fn offline_tenant_does_not_block_an_online_tenant() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             u1_key.pubkey(),
             u1_channel,
-            2,
         ))
         .unwrap();
     wait_for_delivery_status(
@@ -3079,14 +3059,12 @@ async fn cold_tenant_delivery_fails_at_buffer_deadline() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     service
         .send_message(LspServiceMessage::TenantChannelOffline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     let tenant = HostedTenantRecord {
@@ -3147,14 +3125,12 @@ async fn settling_delivery_resumes_upstream_failure_after_restart_marker() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     service
         .send_message(LspServiceMessage::TenantChannelOffline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     let tenant = HostedTenantRecord {
@@ -3244,14 +3220,12 @@ async fn restart_fails_deferred_delivery_after_upstream_tlc_removal() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     service
         .send_message(LspServiceMessage::TenantChannelOffline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     let tenant = HostedTenantRecord {
@@ -3338,14 +3312,12 @@ async fn zero_buffer_hint_keeps_immediate_trampoline_behavior() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     service
         .send_message(LspServiceMessage::TenantChannelOffline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     let tenant = HostedTenantRecord {
@@ -3403,14 +3375,12 @@ async fn tenant_with_pending_delivery_cannot_be_evicted() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     service
         .send_message(LspServiceMessage::TenantChannelOffline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     let tenant = HostedTenantRecord {
@@ -3475,7 +3445,6 @@ async fn transient_dispatch_failure_returns_to_deferred_and_retries() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     let tenant = HostedTenantRecord {
@@ -3545,7 +3514,6 @@ async fn temporary_dispatch_failure_and_payment_outcome_ready_coalesce_to_single
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     let tenant = HostedTenantRecord {
@@ -3651,7 +3619,6 @@ async fn permanent_dispatch_failure_fails_upstream_without_retrying() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     let tenant = HostedTenantRecord {
@@ -3725,7 +3692,6 @@ async fn transient_payment_outcome_retries_delivery_before_deadline() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     let tenant = HostedTenantRecord {
@@ -3859,7 +3825,6 @@ async fn permanent_payment_outcomes_settle_upstream_without_redispatch() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     let tenant = HostedTenantRecord {
@@ -4011,14 +3976,12 @@ async fn downstream_outcome_is_persisted_before_upstream_settlement() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     service
         .send_message(LspServiceMessage::TenantChannelOffline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     let tenant = HostedTenantRecord {
@@ -4604,7 +4567,6 @@ async fn over_quota_hosted_channel_online_is_not_marked_ready_and_cannot_receive
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant.tenant_pubkey,
             ch_watched,
-            1,
         ))
         .unwrap();
     ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
@@ -4623,7 +4585,6 @@ async fn over_quota_hosted_channel_online_is_not_marked_ready_and_cannot_receive
         .send_message(LspServiceMessage::TenantChannelOffline(
             tenant.tenant_pubkey,
             ch_watched,
-            1,
         ))
         .unwrap();
     ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
@@ -4650,7 +4611,6 @@ async fn over_quota_hosted_channel_online_is_not_marked_ready_and_cannot_receive
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant.tenant_pubkey,
             ch_over_quota,
-            1,
         ))
         .unwrap();
     ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
@@ -4694,7 +4654,6 @@ async fn over_quota_hosted_channel_online_is_not_marked_ready_and_cannot_receive
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant.tenant_pubkey,
             ch_over_quota,
-            1,
         ))
         .unwrap();
     ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
@@ -4811,11 +4770,7 @@ async fn hosted_channel_admission_quota_releases_closed_channels_enforces_global
             })
         }
 
-        async fn start(
-            &self,
-            record: &HostedTenantRecord,
-            _generation: u64,
-        ) -> Result<HostedTenantRuntime, String> {
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
             let actor = Actor::spawn(None, QuotaTestTenantActor, ())
                 .await
                 .map_err(|error| error.to_string())?
@@ -4931,7 +4886,6 @@ async fn hosted_channel_admission_quota_releases_closed_channels_enforces_global
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             ch1,
-            1,
         ))
         .unwrap();
     ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
@@ -4999,7 +4953,6 @@ async fn hosted_channel_admission_quota_releases_closed_channels_enforces_global
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             ch2,
-            1,
         ))
         .unwrap();
     ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
@@ -5112,7 +5065,6 @@ async fn hosted_channel_admission_quota_releases_closed_channels_enforces_global
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             ch_a,
-            1,
         ))
         .unwrap();
     ractor::call!(service2, LspServiceMessage::GetStatus).unwrap();
@@ -5459,11 +5411,7 @@ async fn hosted_channel_admission_quota_serializes_concurrent_opens_and_releases
             })
         }
 
-        async fn start(
-            &self,
-            record: &HostedTenantRecord,
-            _generation: u64,
-        ) -> Result<HostedTenantRuntime, String> {
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
             let tenant_store = self
                 .store
                 .namespaced(NodeNamespace::hosted_tenant(record.tenant_id.as_str()));
@@ -6033,7 +5981,6 @@ async fn watchtower_rpc_create_and_remove_watch_channel_refresh_lsp_global_quota
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_a_key.pubkey(),
             ch_a,
-            1,
         ))
         .unwrap();
     ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
@@ -6466,7 +6413,6 @@ async fn accept_trampoline_delivery_skips_when_reply_port_is_closed() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant_key.pubkey(),
             private_channel_id,
-            1,
         ))
         .unwrap();
     ractor::call_t!(service, LspServiceMessage::GetStatus, 2_000).unwrap();
@@ -6550,11 +6496,7 @@ async fn non_hosted_trampoline_delivery_port_bypasses_stalled_lsp_past_timeout()
             })
         }
 
-        async fn start(
-            &self,
-            record: &HostedTenantRecord,
-            _generation: u64,
-        ) -> Result<HostedTenantRuntime, String> {
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
             self.entered.notify_one();
             self.release.notified().await;
             let (actor, _) = Actor::spawn(None, NoopNetworkActor, ())
@@ -6739,11 +6681,7 @@ impl TenantRuntimeFactory for HangingRuntimeFactory {
         })
     }
 
-    async fn start(
-        &self,
-        record: &HostedTenantRecord,
-        _generation: u64,
-    ) -> Result<HostedTenantRuntime, String> {
+    async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
         let actor = Actor::spawn(None, HangingIdleActor, ())
             .await
             .map_err(|e| e.to_string())?
@@ -6805,11 +6743,7 @@ async fn tenant_supervisor_hanging_oldest_tenant_does_not_starve_later_idle_cand
             })
         }
 
-        async fn start(
-            &self,
-            record: &HostedTenantRecord,
-            _generation: u64,
-        ) -> Result<HostedTenantRuntime, String> {
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
             let actor = if record.tenant_id == self.hanging_tenant {
                 Actor::spawn(None, HangingIdleActor, ())
                     .await
@@ -7128,11 +7062,7 @@ async fn lsp_service_eviction_clears_ready_tenants_when_replacement_start_fails(
             })
         }
 
-        async fn start(
-            &self,
-            record: &HostedTenantRecord,
-            _generation: u64,
-        ) -> Result<HostedTenantRuntime, String> {
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
             if self
                 .fail_tenant
                 .lock()
@@ -7187,7 +7117,6 @@ async fn lsp_service_eviction_clears_ready_tenants_when_replacement_start_fails(
         .send_message(LspServiceMessage::TenantChannelOnline(
             status_a.record.tenant_pubkey,
             channel_id,
-            1,
         ))
         .unwrap();
 
@@ -7278,11 +7207,7 @@ async fn lsp_service_isolates_shared_payment_hash_across_hosted_tenants() {
             })
         }
 
-        async fn start(
-            &self,
-            record: &HostedTenantRecord,
-            _generation: u64,
-        ) -> Result<HostedTenantRuntime, String> {
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
             let actor = Actor::spawn(None, NoopNetworkActor, ())
                 .await
                 .map_err(|e| e.to_string())?
@@ -7508,11 +7433,7 @@ async fn lsp_service_automatic_eviction_blocked_by_pending_delivery() {
             })
         }
 
-        async fn start(
-            &self,
-            record: &HostedTenantRecord,
-            _generation: u64,
-        ) -> Result<HostedTenantRuntime, String> {
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
             let actor = Actor::spawn(None, NoopNetworkActor, ())
                 .await
                 .map_err(|e| e.to_string())?
@@ -7679,11 +7600,7 @@ async fn tenant_supervisor_does_not_evict_candidate_that_becomes_busy_during_wai
             })
         }
 
-        async fn start(
-            &self,
-            record: &HostedTenantRecord,
-            _generation: u64,
-        ) -> Result<HostedTenantRuntime, String> {
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
             let actor = if record.tenant_id == self.hanging_tenant {
                 Actor::spawn(None, HangingIdleActor, ())
                     .await
@@ -7811,11 +7728,7 @@ async fn tenant_supervisor_waits_for_named_actor_teardown_before_immediate_resta
             })
         }
 
-        async fn start(
-            &self,
-            record: &HostedTenantRecord,
-            _generation: u64,
-        ) -> Result<HostedTenantRuntime, String> {
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
             if record.tenant_id == self.fail_tenant {
                 return Err("simulated B startup failure".to_string());
             }
@@ -7897,7 +7810,6 @@ async fn lsp_service_ignores_stale_tenant_channel_online_for_cold_tenant() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             status.record.tenant_pubkey,
             channel_id,
-            1,
         ))
         .unwrap();
 
@@ -7912,257 +7824,6 @@ async fn lsp_service_ignores_stale_tenant_channel_online_for_cold_tenant() {
     assert!(
         after.channels.iter().all(|ch| !ch.online),
         "stale TenantChannelOnline must not mark a cold tenant's channel online"
-    );
-
-    service.stop_and_wait(None, None).await.unwrap();
-}
-
-#[tokio::test]
-async fn lsp_service_rejects_stale_generation_online_after_evict_and_reactivate() {
-    let root = tempdir().expect("temporary directory");
-    let config = lsp_config(root.path().join("lsp"));
-    let store = open_lsp_store(&config);
-    let lsp_key = Privkey::from(&[9; 32]);
-    let factory = Arc::new(FakeRuntimeFactory::new(Arc::new(AtomicUsize::new(0))));
-    let service = start_test_lsp_service(
-        store.clone(),
-        config,
-        factory,
-        lsp_key.clone(),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-    )
-    .await;
-
-    let tenant_id =
-        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
-    // Generation 1 activation -> evict -> Generation 2 activation.
-    let status = ractor::call!(service, |reply| {
-        LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
-    })
-    .unwrap()
-    .expect("activate gen 1");
-    ractor::call!(service, |reply| {
-        LspServiceMessage::EvictTenant(tenant_id.clone(), reply)
-    })
-    .unwrap()
-    .expect("evict gen 1");
-    ractor::call!(service, |reply| {
-        LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
-    })
-    .unwrap()
-    .expect("activate gen 2");
-
-    let channel_id = Hash256::from([0xab; 32]);
-    // Stale gen-1 online notification must be rejected even though gen-2 is active.
-    service
-        .send_message(LspServiceMessage::TenantChannelOnline(
-            status.record.tenant_pubkey,
-            channel_id,
-            1,
-        ))
-        .unwrap();
-    let tenants = ractor::call!(service, LspServiceMessage::ListTenants)
-        .unwrap()
-        .unwrap();
-    let after_stale = tenants
-        .iter()
-        .find(|t| t.record.tenant_id == tenant_id)
-        .expect("tenant listed");
-    assert_eq!(
-        after_stale.runtime_status,
-        crate::lsp::TenantRuntimeStatus::Active
-    );
-    assert!(
-        after_stale.channels.iter().all(|ch| !ch.online),
-        "stale gen-1 TenantChannelOnline must not mark gen-2 channel online"
-    );
-
-    // Gen-2 online notification must succeed.
-    service
-        .send_message(LspServiceMessage::TenantChannelOnline(
-            status.record.tenant_pubkey,
-            channel_id,
-            2,
-        ))
-        .unwrap();
-    let tenants = ractor::call!(service, LspServiceMessage::ListTenants)
-        .unwrap()
-        .unwrap();
-    let after_gen2 = tenants
-        .iter()
-        .find(|t| t.record.tenant_id == tenant_id)
-        .expect("tenant listed");
-    assert!(
-        after_gen2
-            .channels
-            .iter()
-            .any(|ch| ch.channel.channel_id == channel_id && ch.online),
-        "gen-2 TenantChannelOnline must mark channel online"
-    );
-
-    // Stale gen-1 offline notification must not clear gen-2's online state.
-    service
-        .send_message(LspServiceMessage::TenantChannelOffline(
-            status.record.tenant_pubkey,
-            channel_id,
-            1,
-        ))
-        .unwrap();
-    let tenants = ractor::call!(service, LspServiceMessage::ListTenants)
-        .unwrap()
-        .unwrap();
-    let after_stale_offline = tenants
-        .iter()
-        .find(|t| t.record.tenant_id == tenant_id)
-        .expect("tenant listed");
-    assert!(
-        after_stale_offline
-            .channels
-            .iter()
-            .any(|ch| ch.channel.channel_id == channel_id && ch.online),
-        "stale gen-1 TenantChannelOffline must not clear gen-2 online state"
-    );
-
-    // Matching gen-2 offline notification must clear gen-2's online state.
-    service
-        .send_message(LspServiceMessage::TenantChannelOffline(
-            status.record.tenant_pubkey,
-            channel_id,
-            2,
-        ))
-        .unwrap();
-    let tenants = ractor::call!(service, LspServiceMessage::ListTenants)
-        .unwrap()
-        .unwrap();
-    let after_gen2_offline = tenants
-        .iter()
-        .find(|t| t.record.tenant_id == tenant_id)
-        .expect("tenant listed");
-    assert!(
-        after_gen2_offline.channels.iter().all(|ch| !ch.online),
-        "gen-2 TenantChannelOffline must clear gen-2 online state"
-    );
-
-    service.stop_and_wait(None, None).await.unwrap();
-}
-
-#[cfg(feature = "watchtower")]
-#[tokio::test]
-async fn lsp_service_stale_watchtower_error_does_not_wipe_active_gen2_ready_tenants() {
-    let root = tempdir().expect("temporary directory");
-    let mut config = lsp_config(root.path().join("lsp"));
-    config.max_watch_channels_per_tenant = 1;
-    let store = open_lsp_store(&config);
-    let lsp_key = Privkey::from(&[9; 32]);
-    let factory = Arc::new(FakeRuntimeFactory::new(Arc::new(AtomicUsize::new(0))));
-    let service = start_test_lsp_service(
-        store.clone(),
-        config,
-        factory,
-        lsp_key.clone(),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicUsize::new(0)),
-    )
-    .await;
-
-    let tenant_id =
-        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
-    let status = ractor::call!(service, |reply| {
-        LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
-    })
-    .unwrap()
-    .expect("activate gen 1");
-    ractor::call!(service, |reply| {
-        LspServiceMessage::EvictTenant(tenant_id.clone(), reply)
-    })
-    .unwrap()
-    .expect("evict gen 1");
-    ractor::call!(service, |reply| {
-        LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
-    })
-    .unwrap()
-    .expect("activate gen 2");
-
-    // Mark channel online on gen 2 (no channel state in store so ensure_hosted_watch_channel returns Ok(())).
-    let channel_id = Hash256::from([0xcd; 32]);
-    service
-        .send_message(LspServiceMessage::TenantChannelOnline(
-            status.record.tenant_pubkey,
-            channel_id,
-            2,
-        ))
-        .unwrap();
-    let tenants = ractor::call!(service, LspServiceMessage::ListTenants)
-        .unwrap()
-        .unwrap();
-    assert!(tenants
-        .iter()
-        .find(|t| t.record.tenant_id == tenant_id)
-        .unwrap()
-        .channels
-        .iter()
-        .any(|ch| ch.channel.channel_id == channel_id && ch.online));
-
-    // Fill the tenant's watchtower quota (1) with another channel, then seed a ChannelReady
-    // state for `channel_id` so ensure_hosted_watch_channel fails with quota exceeded when a
-    // stale gen-1 TenantChannelOnline arrives for `channel_id`.
-    let tenant_store = store.namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str()));
-    let filler_channel_id = Hash256::from([0xcc; 32]);
-    let mut filler_state = crate::fiber::tests::create_test_channel_state_with_tlc(
-        filler_channel_id,
-        0,
-        0,
-        Hash256::from([0x10; 32]),
-        None,
-    );
-    filler_state.tlc_state.received_tlcs.tlcs.clear();
-    filler_state.remote_channel_public_keys = Some(filler_state.local_channel_public_keys.clone());
-    filler_state.state = crate::fiber_types::ChannelState::ChannelReady;
-    tenant_store.insert_channel_actor_state_for_test(filler_state);
-    service
-        .send_message(LspServiceMessage::TenantChannelOnline(
-            status.record.tenant_pubkey,
-            filler_channel_id,
-            2,
-        ))
-        .unwrap();
-    ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
-
-    let mut channel_state = crate::fiber::tests::create_test_channel_state_with_tlc(
-        channel_id,
-        0,
-        0,
-        Hash256::from([0x11; 32]),
-        None,
-    );
-    channel_state.tlc_state.received_tlcs.tlcs.clear();
-    channel_state.remote_channel_public_keys =
-        Some(channel_state.local_channel_public_keys.clone());
-    channel_state.state = crate::fiber_types::ChannelState::ChannelReady;
-    tenant_store.insert_channel_actor_state_for_test(channel_state);
-
-    service
-        .send_message(LspServiceMessage::TenantChannelOnline(
-            status.record.tenant_pubkey,
-            channel_id,
-            1,
-        ))
-        .unwrap();
-
-    // Gen-2's online channel must NOT be wiped by the stale gen-1 watchtower error.
-    let tenants = ractor::call!(service, LspServiceMessage::ListTenants)
-        .unwrap()
-        .unwrap();
-    assert!(
-        tenants
-            .iter()
-            .find(|t| t.record.tenant_id == tenant_id)
-            .unwrap()
-            .channels
-            .iter()
-            .any(|ch| ch.channel.channel_id == channel_id && ch.online),
-        "stale gen-1 watchtower error must not wipe active gen-2 ready_tenants"
     );
 
     service.stop_and_wait(None, None).await.unwrap();
@@ -8217,7 +7878,6 @@ async fn lsp_service_closed_vs_shutting_down_watchtower_and_online_guards() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             status.record.tenant_pubkey,
             closed_channel_id,
-            1,
         ))
         .unwrap();
     ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
@@ -8249,7 +7909,6 @@ async fn lsp_service_closed_vs_shutting_down_watchtower_and_online_guards() {
         .send_message(LspServiceMessage::TenantChannelOnline(
             status.record.tenant_pubkey,
             shutting_down_channel_id,
-            1,
         ))
         .unwrap();
     let tenants = ractor::call!(service, LspServiceMessage::ListTenants)
@@ -8283,7 +7942,7 @@ async fn public_network_actor_channel_ready_notification_does_not_report_online(
     use crate::fiber_types::Pubkey;
     use crate::tests::NetworkNode;
 
-    type ChannelReport = (Pubkey, Hash256, bool, u64);
+    type ChannelReport = (Pubkey, Hash256, bool);
 
     #[derive(Debug)]
     struct RecordingDeliveryPort {
@@ -8308,17 +7967,11 @@ async fn public_network_actor_channel_ready_notification_does_not_report_online(
 
         fn report_settled_payment(&self, _outcome: SettledPaymentOutcome) {}
 
-        fn report_tenant_channel(
-            &self,
-            tenant_pubkey: Pubkey,
-            channel_id: Hash256,
-            online: bool,
-            generation: u64,
-        ) {
+        fn report_tenant_channel(&self, tenant_pubkey: Pubkey, channel_id: Hash256, online: bool) {
             self.reports
                 .lock()
                 .unwrap()
-                .push((tenant_pubkey, channel_id, online, generation));
+                .push((tenant_pubkey, channel_id, online));
         }
     }
 
@@ -8358,14 +8011,15 @@ async fn public_network_actor_channel_ready_notification_does_not_report_online(
         ))
         .unwrap();
 
-    // Single-hop ChannelConnectivity with peer_generation == Some(7) MUST report.
+    // Single-hop Notification(ChannelOnline) MUST report.
     public_t
         .network_actor
         .send_message(NetworkActorMessage::Fiber(
-            FiberActorMessage::ChannelConnectivity {
-                event: NetworkServiceEvent::ChannelOnline(tenant_pubkey, channel_id, outpoint),
-                peer_generation: Some(7),
-            },
+            FiberActorMessage::new_notification(NetworkServiceEvent::ChannelOnline(
+                tenant_pubkey,
+                channel_id,
+                outpoint,
+            )),
         ))
         .unwrap();
 
@@ -8374,7 +8028,7 @@ async fn public_network_actor_channel_ready_notification_does_not_report_online(
 
     assert_eq!(
         *reports.lock().unwrap(),
-        vec![(tenant_pubkey, channel_id, true, 7)],
-        "only single-hop ChannelConnectivity with generation may report tenant channel online"
+        vec![(tenant_pubkey, channel_id, true)],
+        "only single-hop ChannelOnline/ChannelOffline may report tenant channel status"
     );
 }

@@ -480,8 +480,6 @@ pub struct ChannelEphemeralConfig {
     /// Online shutdown/closing peer-response wait already accrued before disconnecting, tracked
     /// independently from commitment-ack wait.
     pub paused_close_peer_response_wait_ms: u64,
-    /// Runtime generation of the co-located hosted tenant peer, when applicable.
-    pub(crate) peer_generation: Option<u64>,
 }
 
 impl Default for ChannelEphemeralConfig {
@@ -493,7 +491,6 @@ impl Default for ChannelEphemeralConfig {
             external_funding: Default::default(),
             paused_ack_peer_response_wait_ms: 0,
             paused_close_peer_response_wait_ms: 0,
-            peer_generation: None,
         }
     }
 }
@@ -540,7 +537,6 @@ pub struct ChannelActor<S> {
     network: FiberActorRef,
     store: S,
     store_actor: Option<ActorRef<StoreActorMessage>>,
-    peer_generation: Option<u64>,
 }
 
 impl<S> ChannelActor<S>
@@ -561,7 +557,6 @@ where
             network: network.into(),
             store,
             store_actor,
-            peer_generation: None,
         }
     }
 
@@ -570,11 +565,6 @@ where
         events: crate::signing::ChannelSigningEvents,
     ) -> Self {
         self.signing_events = events;
-        self
-    }
-
-    pub(crate) fn with_peer_generation(mut self, peer_generation: Option<u64>) -> Self {
-        self.peer_generation = peer_generation;
         self
     }
 
@@ -4409,8 +4399,7 @@ where
             ChannelEvent::PeerDisconnected => {
                 state.on_peer_disconnected();
             }
-            ChannelEvent::PeerReconnected(peer_generation) => {
-                state.ephemeral_config.peer_generation = peer_generation;
+            ChannelEvent::PeerReconnected => {
                 state.on_peer_reconnected();
                 if state.reestablishing {
                     myself.send_after(state.reestablish_timeout_delay(), || {
@@ -5557,7 +5546,6 @@ where
         state.ephemeral_config = args.ephemeral_config;
         state.ephemeral_config.external_funding = external_funding_runtime;
         state.ephemeral_config.is_internal_channel = is_internal_channel;
-        state.ephemeral_config.peer_generation = self.peer_generation;
         if state.is_closed() {
             if state.signing_context.cancel_request().is_some() {
                 state.pending_messages = Default::default();
@@ -6172,7 +6160,7 @@ impl StopReason {
 #[derive(Debug, AsRefStr)]
 pub enum ChannelEvent {
     PeerDisconnected,
-    PeerReconnected(Option<u64>),
+    PeerReconnected,
     Stop(StopReason),
     FundingTransactionConfirmed(H256, u32, u64),
     // (tx_hash, force, close_by_us)
@@ -7141,10 +7129,7 @@ impl ChannelActorState {
             ChannelConnectivityState::Syncing => return,
         };
         self.network()
-            .send_message(FiberActorMessage::ChannelConnectivity {
-                event,
-                peer_generation: self.ephemeral_config.peer_generation,
-            })
+            .send_message(FiberActorMessage::new_notification(event))
             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
     }
 
@@ -7233,7 +7218,6 @@ impl ChannelActorState {
             _ => self.mark_reestablishing_offline(),
         }
         self.notify_channel_connectivity(ChannelConnectivityState::Offline);
-        self.ephemeral_config.peer_generation = None;
         if let Some(outpoint) = self.get_funding_transaction_outpoint() {
             self.network()
                 .send_message(FiberActorMessage::new_event(

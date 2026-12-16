@@ -157,13 +157,7 @@ pub trait HostedDeliveryPort: std::fmt::Debug + Send + Sync + 'static {
     fn report_settled_payment(&self, outcome: SettledPaymentOutcome);
 
     /// Report a tenant channel going online or offline.
-    fn report_tenant_channel(
-        &self,
-        tenant_pubkey: Pubkey,
-        channel_id: Hash256,
-        online: bool,
-        generation: u64,
-    );
+    fn report_tenant_channel(&self, tenant_pubkey: Pubkey, channel_id: Hash256, online: bool);
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
