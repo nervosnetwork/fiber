@@ -1859,6 +1859,13 @@ impl ShutdownSettlementCheckTracker {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(channel_id);
     }
+
+    pub(crate) fn retain_cursors(&self, active_channels: &HashSet<Hash256>) {
+        self.cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|channel_id, _| active_channels.contains(channel_id));
+    }
 }
 
 /// Shared Fiber channel/payment data plane.
@@ -3198,6 +3205,7 @@ where
                 state.disconnect_in_process_peer(pubkey);
             }
             FiberActorCommand::CheckChannelsShutdown => {
+                let mut waiting_settlement_channels = HashSet::new();
                 for (_pubkey, channel_id, channel_state) in self.store.get_channel_states(None) {
                     if matches!(
                         channel_state,
@@ -3234,6 +3242,7 @@ where
                                 self.shutdown_settlement_tracker.remove_cursor(&channel_id);
                                 continue;
                             }
+                            waiting_settlement_channels.insert(channel_id);
                             let Some(in_flight_guard) =
                                 self.shutdown_settlement_tracker.try_acquire(channel_id)
                             else {
@@ -3261,6 +3270,8 @@ where
                         }
                     }
                 }
+                self.shutdown_settlement_tracker
+                    .retain_cursors(&waiting_settlement_channels);
             }
             FiberActorCommand::SettleHoldTlcSet(payment_hash) => {
                 self.settle_hold_tlc_set(myself, state, payment_hash);

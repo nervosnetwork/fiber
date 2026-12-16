@@ -533,7 +533,7 @@ async fn find_spending_tx<C: CkbChainClient>(
     max_pages: usize,
 ) -> Result<SpendSearchOutcome, anyhow::Error> {
     let filter = created_block.map(|block_number| SearchKeyFilter {
-        block_range: Some([block_number.into(), u64::MAX.into()]),
+        block_range: Some([block_number.into(), (i64::MAX as u64).into()]),
         ..Default::default()
     });
     let search_key = SearchKey {
@@ -598,7 +598,7 @@ async fn find_spending_tx<C: CkbChainClient>(
             }
         }
 
-        if page.objects.len() < SPENDING_TX_PAGE_LIMIT as usize
+        if page.objects.is_empty()
             || page.last_cursor.is_empty()
             || after.as_ref() == Some(&page.last_cursor)
         {
@@ -666,10 +666,11 @@ pub(crate) async fn check_settlement_liveness_with_budget<C: CkbChainClient>(
                 && valid_v2_commitment_args(&cached.output.lock().args().raw_data()) =>
         {
             if cached.outpoint == *first_outpoint
-                && cached.after_cursor.is_none()
-                && cached.created_block.is_none()
+                && first_created_block.is_some()
+                && cached.created_block != first_created_block
             {
                 cached.created_block = first_created_block;
+                cached.after_cursor = None;
             }
             cached
         }
@@ -693,6 +694,9 @@ pub(crate) async fn check_settlement_liveness_with_budget<C: CkbChainClient>(
         {
             Ok(status) => status,
             Err(err) => {
+                // Drop any cached pagination cursor on RPC error so a stale or
+                // backend-incompatible cursor cannot wedge subsequent ticks indefinitely.
+                cur.after_cursor = None;
                 *cursor = Some(cur);
                 return Err(err);
             }
@@ -720,6 +724,9 @@ pub(crate) async fn check_settlement_liveness_with_budget<C: CkbChainClient>(
         {
             Ok(outcome) => outcome,
             Err(err) => {
+                // Drop any cached pagination cursor on RPC error so a stale or
+                // backend-incompatible cursor cannot wedge subsequent ticks indefinitely.
+                cur.after_cursor = None;
                 *cursor = Some(cur);
                 return Err(err);
             }

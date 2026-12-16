@@ -846,7 +846,7 @@ async fn block_range_skips_pre_creation_decoy_history() {
     let keys = client.recorded_search_keys.lock().unwrap();
     assert_eq!(
         keys[0].filter.as_ref().and_then(|f| f.block_range),
-        Some([300u64.into(), u64::MAX.into()])
+        Some([300u64.into(), (i64::MAX as u64).into()])
     );
 }
 
@@ -927,5 +927,120 @@ async fn reorg_or_stale_cursor_resets_to_first_outpoint_and_recovers() {
     .await
     .expect("tick 3 after cursor reset should recover and complete");
     assert_eq!(outcome3, SettlementCheckOutcome::Completed);
+    assert!(cursor.is_none());
+}
+
+#[tokio::test]
+async fn rpc_error_on_cached_after_cursor_clears_cursor_and_recovers() {
+    struct FailOnAfterCursorClient {
+        inner: FakeChainClient,
+    }
+
+    #[async_trait::async_trait]
+    impl CkbChainClient for FailOnAfterCursorClient {
+        async fn get_transaction(&self, hash: H256) -> Result<GetTxResponse, anyhow::Error> {
+            self.inner.get_transaction(hash).await
+        }
+        async fn get_cells(
+            &self,
+            search_key: SearchKey,
+            order: Order,
+            limit: u32,
+            after: Option<JsonBytes>,
+        ) -> Result<Pagination<Cell>, anyhow::Error> {
+            self.inner.get_cells(search_key, order, limit, after).await
+        }
+        async fn get_transactions(
+            &self,
+            search_key: SearchKey,
+            order: Order,
+            limit: u32,
+            after: Option<JsonBytes>,
+        ) -> Result<Pagination<Tx>, anyhow::Error> {
+            if after.is_some() {
+                return Err(anyhow::anyhow!("invalid indexer cursor"));
+            }
+            self.inner
+                .get_transactions(search_key, order, limit, after)
+                .await
+        }
+        async fn get_block_timestamp(
+            &self,
+            block_hash: fiber_types::Hash256,
+        ) -> Result<Option<u64>, anyhow::Error> {
+            self.inner.get_block_timestamp(block_hash).await
+        }
+        async fn get_shutdown_tx(
+            &self,
+            funding_lock_script: Script,
+        ) -> Result<Option<crate::ckb::client::GetShutdownTxResponse>, anyhow::Error> {
+            self.inner.get_shutdown_tx(funding_lock_script).await
+        }
+        async fn get_live_cell(
+            &self,
+            out_point: OutPoint,
+            with_data: bool,
+        ) -> Result<CellWithStatus, anyhow::Error> {
+            self.inner.get_live_cell(out_point, with_data).await
+        }
+    }
+
+    let prefix = [12u8; 36];
+    let sw0 = make_sw(vec![], 0, 5_000);
+    let first_lock = make_commitment_lock(&prefix, &sw0.to_witness(), 0x00);
+    let first_output = make_cell(5_000, first_lock.clone());
+    let first_outpoint = OutPoint::new([0xC1u8; 32].pack(), 0);
+    let (_, unlock_local) = advance_sw(&sw0, 0xFF);
+    let spend_tx = build_spend_tx(
+        first_outpoint.clone(),
+        None,
+        make_settlement_witness(&sw0.to_witness(), &[unlock_local]),
+    );
+
+    let inner = FakeChainClient::default();
+    inner.record_spend_at_block(first_lock, &spend_tx, 99, 0);
+    let client = FailOnAfterCursorClient { inner };
+
+    // Pre-seed a cursor with a poisoned `after_cursor` and a higher `created_block` (100).
+    let mut cursor = Some(SettlementWalkCursor {
+        initial_outpoint: first_outpoint.clone(),
+        outpoint: first_outpoint.clone(),
+        output: first_output.clone(),
+        output_data: Bytes::new(),
+        created_block: Some(100),
+        after_cursor: Some(JsonBytes::from_vec(vec![0xDE, 0xAD])),
+        hops_walked: 0,
+    });
+
+    // Tick 1 (same created_block=100): RPC rejects the stale after_cursor -> must clear after_cursor.
+    let err = check_settlement_liveness(
+        &client,
+        &first_outpoint,
+        &first_output,
+        Bytes::new(),
+        Some(100),
+        &mut cursor,
+    )
+    .await
+    .expect_err("stale cursor RPC error must fail closed");
+    assert!(err.to_string().contains("invalid indexer cursor"));
+    assert!(
+        cursor.as_ref().is_some_and(|c| c.after_cursor.is_none()),
+        "RPC error must clear after_cursor so subsequent ticks do not livelock"
+    );
+
+    // Tick 2 (first_tx reorged to earlier block 98): created_block refreshes to 98,
+    // after_cursor is None, and the spend at block 99 is immediately found -> Completed.
+    let outcome = check_settlement_liveness(
+        &client,
+        &first_outpoint,
+        &first_output,
+        Bytes::new(),
+        Some(98),
+        &mut cursor,
+    )
+    .await
+    .expect("tick 2 should refresh created_block and recover without livelock");
+    assert_eq!(outcome, SettlementCheckOutcome::Completed);
     assert!(cursor.is_none());
 }
