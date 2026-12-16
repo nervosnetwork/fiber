@@ -1971,12 +1971,15 @@ where
                     error!("build_payment_routes failed to build route: {}", e);
                     // No channel exists yet, so a fundable JIT payment looks like
                     // insufficient balance until the open. The network actor opens
-                    // only when the receiver is registered for this asset. A hosted
-                    // invoice is delivered before this route build.
+                    // only when the receiver is registered for this asset. Hosted
+                    // buffered trampoline deliveries carry `upstream_tlc_key` and
+                    // must return the route error directly instead of triggering
+                    // JIT channel opening.
                     if matches!(
                         e,
                         PathFindError::NoPathFound | PathFindError::InsufficientBalance(_)
                     ) && session.request.trampoline_context.is_some()
+                        && session.request.upstream_tlc_key.is_none()
                     {
                         return Err(Error::NeedJitChannel);
                     }

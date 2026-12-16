@@ -2229,7 +2229,8 @@ where
                                 }
                             }
                             JitInboundOpen::Pass => {
-                                let auto_accept = state.will_auto_accept_open_channel(&open_channel);
+                                let auto_accept =
+                                    state.will_auto_accept_open_channel(&open_channel);
                                 if auto_accept {
                                     let accept_channel = AcceptChannelCommand {
                                         temp_channel_id,
@@ -7962,7 +7963,7 @@ where
                     // Run full disconnect cleanup immediately so `p2p_peers`, `p2p_peer_features`,
                     // `peer_message_policy`, and `to_be_accepted_channels` do not leak when
                     // Tentacle's async `PeerDisconnected` event arrives later.
-                    self.on_peer_disconnected(pubkey, session_id);
+                    self.on_peer_disconnected(pubkey, session_id).await;
                 }
                 Err(err) => error!(
                     "Failed to disconnect inbound no-channel peer {:?} on session {:?}: {}",

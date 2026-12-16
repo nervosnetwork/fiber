@@ -106,7 +106,8 @@ pub fn archive_v1_channels(
     channel_ids: Vec<String>,
     apply: bool,
 ) -> Result<JsValue, JsValue> {
-    let config = Config::parse_from_str(config, database_prefix);
+    let config =
+        Config::parse_from_str(config, database_prefix).map_err(|err| JsValue::from_str(&err))?;
     let fiber_config = config
         .fiber
         .as_ref()
@@ -152,7 +153,8 @@ pub async fn fiber(
         fnn::get_git_commit_info()
     );
     info!("Database prefix: {:?}", database_prefix);
-    let mut config = Config::parse_from_str(config, database_prefix).map_err(JsValue::from_str)?;
+    let mut config =
+        Config::parse_from_str(config, database_prefix).map_err(|err| JsValue::from_str(&err))?;
     let fiber_key_pair = match fiber_key_pair.map(|value| KeyPair::try_from(&value[..]).unwrap()) {
         Some(v) => v,
         None => {
