@@ -2619,7 +2619,23 @@ fn build_settlement_tx<S: WatchtowerStore>(
         // Broadcast any already-accepted signed settlement for this live commitment cell before
         // ranking new claims, so an offline wallet's valid signature is not stranded if a higher-
         // priority claim (e.g. a larger preimage) becomes eligible between submit and broadcast.
-        let mut unsafe_signed_ids = HashSet::new();
+        let mut unsafe_ids = HashSet::new();
+        for (&pending_id, pending) in &external.pending_requests {
+            if !request_spends_outpoint(&pending.content, &commitment_outpoint) {
+                continue;
+            }
+            let pending_tx = pending.content.transaction.clone().into_view();
+            if let Err(err) = verify_settlement_template(&pending_tx, &make_settlement_ctx()) {
+                if !err.is_transient() {
+                    warn!(
+                        channel_id = %channel_data.channel_id,
+                        request_id = %pending_id,
+                        "retiring invalid pending watchtower settlement template: {err}"
+                    );
+                    unsafe_ids.insert(pending_id);
+                }
+            }
+        }
         for (&signed_id, signed) in &external.signed_signatures {
             if signed
                 .content
@@ -2665,12 +2681,12 @@ fn build_settlement_tx<S: WatchtowerStore>(
                                 request_id = %signed_id,
                                 "retiring inapplicable signed watchtower settlement tx: {err}"
                             );
-                            unsafe_signed_ids.insert(signed_id);
+                            unsafe_ids.insert(signed_id);
                             continue;
                         }
                     };
-                    let checked = match verify_finalized(candidate_tx) {
-                        Ok(checked) => checked,
+                    match verify_finalized(candidate_tx) {
+                        Ok(_) => {}
                         Err(err) if err.is_transient() => {
                             warn!(
                                 channel_id = %channel_data.channel_id,
@@ -2685,11 +2701,11 @@ fn build_settlement_tx<S: WatchtowerStore>(
                                 request_id = %signed_id,
                                 "retiring invalid finalized signed watchtower settlement tx: {err}"
                             );
-                            unsafe_signed_ids.insert(signed_id);
+                            unsafe_ids.insert(signed_id);
                             continue;
                         }
-                    };
-                    if apply_existing_signed_settlement_tx(
+                    }
+                    if let Some(checked) = apply_existing_signed_settlement_tx(
                         events,
                         store,
                         self_node_id,
@@ -2697,16 +2713,15 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         signed_id,
                         &signed.content,
                         with_preimage,
-                    )?
-                    .is_some()
-                    {
-                        if !unsafe_signed_ids.is_empty() {
+                        &verify_finalized,
+                    )? {
+                        if !unsafe_ids.is_empty() {
                             evict_dead_fee_signing_requests(
                                 events,
                                 store,
                                 self_node_id,
                                 &channel_data.channel_id,
-                                &unsafe_signed_ids,
+                                &unsafe_ids,
                             );
                         }
                         return Ok(Some(checked));
@@ -2721,13 +2736,13 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 }
             }
         }
-        if !unsafe_signed_ids.is_empty() {
+        if !unsafe_ids.is_empty() {
             evict_dead_fee_signing_requests(
                 events,
                 store,
                 self_node_id,
                 &channel_data.channel_id,
-                &unsafe_signed_ids,
+                &unsafe_ids,
             );
         }
     }
@@ -3142,8 +3157,8 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     .map(|()| (id, content, None))
                 });
             if let Some((previous_id, content, maybe_checked)) = previous {
-                if let Some(checked) = maybe_checked {
-                    return Ok(apply_existing_signed_settlement_tx(
+                if maybe_checked.is_some() {
+                    return apply_existing_signed_settlement_tx(
                         events,
                         store,
                         self_node_id,
@@ -3151,8 +3166,8 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         previous_id,
                         content,
                         unlock.with_preimage,
-                    )?
-                    .map(|_| checked));
+                        &verify_finalized,
+                    );
                 }
                 let reused_tx = content.transaction.clone().into_view();
                 return build_signed_settlement_tx(
@@ -3782,11 +3797,6 @@ fn lowest_priority_displaceable_pending(
         })
 }
 
-type SignedSettlementUpdate = (
-    Option<(TransactionView, [u8; 65])>,
-    Option<fiber_types::WatchtowerSignerState>,
-);
-
 #[allow(clippy::too_many_arguments)]
 fn build_signed_settlement_tx<S: WatchtowerStore, T, V>(
     events: &crate::signing::SigningEvents,
@@ -4121,7 +4131,8 @@ where
 /// Apply an already-accepted entry from `signed_signatures` without ever falling back to
 /// inserting a client-funded (potentially >2-output) transaction into `pending_requests` if
 /// the channel was concurrently removed and recreated.
-fn apply_existing_signed_settlement_tx<S: WatchtowerStore>(
+#[allow(clippy::too_many_arguments)]
+fn apply_existing_signed_settlement_tx<S: WatchtowerStore, T, V>(
     events: &crate::signing::SigningEvents,
     store: &S,
     node_id: &NodeId,
@@ -4129,13 +4140,20 @@ fn apply_existing_signed_settlement_tx<S: WatchtowerStore>(
     request_id: Hash256,
     expected_content: &fiber_types::OnchainSigningContent,
     with_preimage: bool,
-) -> Result<Option<TransactionView>, Box<dyn std::error::Error>> {
+    verify_finalized: V,
+) -> Result<Option<T>, Box<dyn std::error::Error>>
+where
+    V: Fn(TransactionView) -> Result<T, TxInvariantViolation>,
+{
     let signing_scope = events.watchtower(node_id);
     let signing_update = signing_scope.prepare_update();
     let (applied, updated_state) = store.update_watchtower_signer(
         node_id,
         &channel_id,
-        |state| -> Result<SignedSettlementUpdate, std::convert::Infallible> {
+        |state| -> Result<
+            (Option<T>, Option<fiber_types::WatchtowerSignerState>),
+            std::convert::Infallible,
+        > {
             let fiber_types::WatchtowerSignerState::External(external) = state else {
                 return Ok((None, None));
             };
@@ -4147,6 +4165,53 @@ fn apply_existing_signed_settlement_tx<S: WatchtowerStore>(
             }
             let signed_tx = signed.content.transaction.clone().into_view();
             let signature = signed.signature;
+            let candidate_tx =
+                match apply_external_settlement_signature(signed_tx, signature, with_preimage) {
+                    Ok(tx) => tx,
+                    Err(err) => {
+                        warn!(
+                            channel_id = %channel_id,
+                            request_id = %request_id,
+                            "retiring inapplicable signed watchtower settlement tx under lock: {err}"
+                        );
+                        external.signed_signatures.remove(&request_id);
+                        if external
+                            .last_applied
+                            .as_ref()
+                            .is_some_and(|a| a.request_id == request_id)
+                        {
+                            external.last_applied = None;
+                        }
+                        return Ok((None, Some(state.clone())));
+                    }
+                };
+            let verified = match verify_finalized(candidate_tx) {
+                Ok(verified) => verified,
+                Err(err) if err.is_transient() => {
+                    warn!(
+                        channel_id = %channel_id,
+                        request_id = %request_id,
+                        "deferring immature signed watchtower settlement tx under lock: {err}"
+                    );
+                    return Ok((None, None));
+                }
+                Err(err) => {
+                    warn!(
+                        channel_id = %channel_id,
+                        request_id = %request_id,
+                        "retiring invalid finalized signed watchtower settlement tx under lock: {err}"
+                    );
+                    external.signed_signatures.remove(&request_id);
+                    if external
+                        .last_applied
+                        .as_ref()
+                        .is_some_and(|a| a.request_id == request_id)
+                    {
+                        external.last_applied = None;
+                    }
+                    return Ok((None, Some(state.clone())));
+                }
+            };
             let signed_transaction_hash =
                 fiber_types::external_funding_watchtower_tx_hash(&signed.content.transaction);
             let new_last_applied = fiber_types::LastAppliedWatchtowerSignature {
@@ -4158,15 +4223,11 @@ fn apply_existing_signed_settlement_tx<S: WatchtowerStore>(
             if changed {
                 external.last_applied = Some(new_last_applied);
             }
-            Ok((Some((signed_tx, signature)), changed.then(|| state.clone())))
+            Ok((Some(verified), changed.then(|| state.clone())))
         },
     )?;
     finish_watchtower_signing_update(store, node_id, channel_id, signing_update, updated_state);
-    applied
-        .map(|(signed_tx, signature)| {
-            apply_external_settlement_signature(signed_tx, signature, with_preimage)
-        })
-        .transpose()
+    Ok(applied)
 }
 
 fn splice_commitment_witness_signature(

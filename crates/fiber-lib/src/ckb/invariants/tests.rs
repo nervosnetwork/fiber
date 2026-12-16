@@ -66,7 +66,7 @@ fn minimal_tx(
     outputs: Vec<(CellOutput, Vec<u8>)>,
     witness: Option<Vec<u8>>,
 ) -> TransactionView {
-    let mut builder = TransactionView::new_advanced_builder();
+    let mut builder = TransactionView::new_advanced_builder().cell_dep(CellDep::default());
     for input in inputs {
         builder = builder.input(input);
     }
@@ -370,9 +370,12 @@ fn verify_commitment_checks_args_delay_epoch_since_and_single_output() {
     assert_eq!(checked.kind(), CheckedTxKind::Commitment);
 
     // Appending a CellDep after signing must still pass (compute_tx_message empties cell_deps).
+    let extra_dep = CellDep::new_builder()
+        .out_point(OutPoint::new(Byte32::from([0xCC; 32]), 0))
+        .build();
     let with_dep = base_commit(commitment_args(false, None), 0)
         .as_advanced_builder()
-        .cell_dep(CellDep::default())
+        .cell_dep(extra_dep)
         .build();
     assert!(CheckedTx::verify_commitment(with_dep).is_ok());
 
@@ -1061,4 +1064,248 @@ fn verify_settlement_enforces_reserved_since_bits_hashes_delays_and_preimages() 
         .unwrap_err()
         .reason
         .contains("preimage hash mismatch"));
+}
+
+#[test]
+fn verify_settlement_udt_conservation_multi_input_and_single_input() {
+    let full = delay_epoch_since(3, 0, 1);
+
+    let mut case = SettlementCase::ckb(
+        true,
+        vec![],
+        Some(70),
+        Some(30),
+        vec![(0xFF, 0, true)],
+        full,
+    );
+    case.input_cap = 300_000_000_000;
+    case.udt_input_amount = Some(100);
+    let (_, succ_args) = case.args_pair();
+    let min_cap = udt_output(0, succ_args.clone())
+        .occupied_capacity(Capacity::bytes(16).unwrap())
+        .unwrap()
+        .as_u64();
+
+    // Multi-input UDT settlement: 100 commitment UDT + extra wallet input -> 70 successor + 30 payout + 10 change (110 >= 100) passes.
+    case.extra_inputs = vec![input_with(1, 0)];
+    let (in_cell, in_data, tx_multi_ok) = case.build_with_outputs(
+        None,
+        vec![
+            (
+                udt_output(min_cap, succ_args.clone()),
+                70u128.to_le_bytes().to_vec(),
+            ),
+            (
+                udt_output(200_000_000_000, vec![0u8; 20]),
+                30u128.to_le_bytes().to_vec(),
+            ),
+            (
+                udt_output(200_000_000_000, vec![1u8; 20]),
+                10u128.to_le_bytes().to_vec(),
+            ),
+        ],
+    );
+    assert!(
+        case.verify_with(&in_cell, &in_data, tx_multi_ok, true)
+            .is_ok(),
+        "multi-input UDT settlement with extra UDT change output should pass"
+    );
+
+    // Multi-input UDT settlement that burns commitment UDT (70 + 20 = 90 < 100) is rejected.
+    let (in_cell, in_data, tx_multi_burn) = case.build_with_outputs(
+        None,
+        vec![
+            (
+                udt_output(min_cap, succ_args.clone()),
+                70u128.to_le_bytes().to_vec(),
+            ),
+            (
+                udt_output(200_000_000_000, vec![0u8; 20]),
+                20u128.to_le_bytes().to_vec(),
+            ),
+        ],
+    );
+    assert!(case
+        .verify_with(&in_cell, &in_data, tx_multi_burn, true)
+        .unwrap_err()
+        .reason
+        .contains("UDT settlement outputs sum"));
+
+    // Single-input UDT settlement with total_out_udt != input_amount (110 > 100 and 90 < 100) is still rejected.
+    case.extra_inputs.clear();
+    for extra_out in [10u128, 0u128] {
+        let outputs = if extra_out > 0 {
+            vec![
+                (
+                    udt_output(min_cap, succ_args.clone()),
+                    70u128.to_le_bytes().to_vec(),
+                ),
+                (
+                    udt_output(200_000_000_000, vec![0u8; 20]),
+                    30u128.to_le_bytes().to_vec(),
+                ),
+                (
+                    udt_output(200_000_000_000, vec![1u8; 20]),
+                    extra_out.to_le_bytes().to_vec(),
+                ),
+            ]
+        } else {
+            vec![
+                (
+                    udt_output(min_cap, succ_args.clone()),
+                    70u128.to_le_bytes().to_vec(),
+                ),
+                (
+                    udt_output(200_000_000_000, vec![0u8; 20]),
+                    20u128.to_le_bytes().to_vec(),
+                ),
+            ]
+        };
+        let (in_cell, in_data, tx_single_bad) = case.build_with_outputs(None, outputs);
+        assert!(case
+            .verify_with(&in_cell, &in_data, tx_single_bad, true)
+            .unwrap_err()
+            .reason
+            .contains("UDT settlement outputs sum"));
+    }
+}
+
+#[test]
+fn verify_settlement_ckb_successor_rejects_type_script_and_non_empty_data() {
+    let full = delay_epoch_since(3, 0, 1);
+    let case = SettlementCase::ckb(
+        true,
+        vec![],
+        Some(150_000_000_000),
+        Some(50_000_000_000),
+        vec![(0xFF, 0, true)],
+        full,
+    );
+    let (_, succ_args) = case.args_pair();
+
+    // CKB settlement whose successor output[0] has a non-None type_ script is rejected.
+    let (in_cell, in_data, tx_with_type) = case.build_with_outputs(
+        None,
+        vec![
+            (udt_output(150_000_000_000, succ_args.clone()), vec![]),
+            (output(49_999_000_000, vec![0u8; 20]), vec![]),
+        ],
+    );
+    assert!(
+        case.verify_with(&in_cell, &in_data, tx_with_type, true)
+            .is_err(),
+        "CKB successor output[0] with non-None type script must be rejected"
+    );
+
+    // CKB settlement whose successor output[0] has non-empty outputs_data[0] is rejected.
+    let (in_cell, in_data, tx_with_data) = case.build_with_outputs(
+        None,
+        vec![
+            (output(150_000_000_000, succ_args), vec![0xAA]),
+            (output(49_999_000_000, vec![0u8; 20]), vec![]),
+        ],
+    );
+    assert!(
+        case.verify_with(&in_cell, &in_data, tx_with_data, true)
+            .is_err(),
+        "CKB successor output[0] with non-empty outputs_data[0] must be rejected"
+    );
+}
+
+#[test]
+fn verify_rejects_missing_inputs_cell_deps_and_funding_spend_witness() {
+    let default_dep = CellDep::default();
+
+    // Valid funding tx with input and cell_dep.
+    let valid_funding = TransactionView::new_advanced_builder()
+        .cell_dep(default_dep.clone())
+        .input(input_with(0, 0))
+        .output(output(200_000_000_000, vec![0u8; 20]))
+        .output_data(Bytes::default())
+        .build();
+    assert!(CheckedTx::verify_funding(valid_funding.clone()).is_ok());
+
+    // Removing inputs from valid funding tx must be rejected.
+    let no_inputs_funding = valid_funding
+        .as_advanced_builder()
+        .set_inputs(vec![])
+        .build();
+    assert!(CheckedTx::verify_funding(no_inputs_funding)
+        .unwrap_err()
+        .reason
+        .contains("no inputs"));
+
+    // Removing cell_deps from valid funding tx must be rejected.
+    let no_deps_funding = valid_funding
+        .as_advanced_builder()
+        .set_cell_deps(vec![])
+        .build();
+    assert!(CheckedTx::verify_funding(no_deps_funding)
+        .unwrap_err()
+        .reason
+        .contains("empty cell_deps"));
+
+    // Valid commitment tx with input, cell_dep, and Schnorr witness.
+    let valid_commit = sign_funding_tx(
+        TransactionView::new_advanced_builder()
+            .cell_dep(default_dep.clone())
+            .input(input_with(0, 0))
+            .output(output(200_000_000_000, commitment_args(false, None)))
+            .output_data(Bytes::default())
+            .build(),
+    );
+    assert!(CheckedTx::verify_commitment(valid_commit.clone()).is_ok());
+
+    // Removing cell_deps from valid commitment tx must be rejected.
+    let no_deps_commit = valid_commit
+        .as_advanced_builder()
+        .set_cell_deps(vec![])
+        .build();
+    assert!(CheckedTx::verify_commitment(no_deps_commit)
+        .unwrap_err()
+        .reason
+        .contains("empty cell_deps"));
+
+    // Removing witness from valid commitment tx must be rejected.
+    let no_witness_commit = valid_commit
+        .as_advanced_builder()
+        .set_witnesses(vec![])
+        .build();
+    assert!(CheckedTx::verify_commitment(no_witness_commit)
+        .unwrap_err()
+        .reason
+        .contains("must have exactly 1 witness"));
+
+    // Valid cooperative-close tx with input, cell_dep, and Schnorr witness.
+    let valid_close = sign_funding_tx(
+        TransactionView::new_advanced_builder()
+            .cell_dep(default_dep)
+            .input(input_with(0, 0))
+            .output(output(100_000_000_000, vec![1u8; 20]))
+            .output_data(Bytes::default())
+            .output(output(100_000_000_000, vec![2u8; 20]))
+            .output_data(Bytes::default())
+            .build(),
+    );
+    assert!(CheckedTx::verify_cooperative_close(valid_close.clone()).is_ok());
+
+    // Removing cell_deps from valid cooperative-close tx must be rejected.
+    let no_deps_close = valid_close
+        .as_advanced_builder()
+        .set_cell_deps(vec![])
+        .build();
+    assert!(CheckedTx::verify_cooperative_close(no_deps_close)
+        .unwrap_err()
+        .reason
+        .contains("empty cell_deps"));
+
+    // Removing witness from valid cooperative-close tx must be rejected.
+    let no_witness_close = valid_close
+        .as_advanced_builder()
+        .set_witnesses(vec![])
+        .build();
+    assert!(CheckedTx::verify_cooperative_close(no_witness_close)
+        .unwrap_err()
+        .reason
+        .contains("must have exactly 1 witness"));
 }

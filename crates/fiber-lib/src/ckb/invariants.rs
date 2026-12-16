@@ -925,13 +925,14 @@ fn verify_settlement_outputs<F: Fn(usize) -> bool>(
             "successor commitment output[0] lock args do not match expected updated settlement script"
         );
 
+        ensure_inv!(
+            output0.type_() == ctx.input_output.type_(),
+            tx,
+            kind,
+            "successor commitment output[0] type script differs from input"
+        );
+
         if is_udt {
-            ensure_inv!(
-                output0.type_() == ctx.input_output.type_(),
-                tx,
-                kind,
-                "UDT successor commitment output[0] type script differs from input"
-            );
             let out0_data = tx
                 .outputs_data()
                 .get(0)
@@ -978,6 +979,18 @@ fn verify_settlement_outputs<F: Fn(usize) -> bool>(
                 );
             }
         } else {
+            let out0_data = tx
+                .outputs_data()
+                .get(0)
+                .expect("outputs_data matches")
+                .raw_data();
+            ensure_inv!(
+                out0_data.is_empty(),
+                tx,
+                kind,
+                "CKB successor commitment output[0] data must be empty, got {} bytes",
+                out0_data.len()
+            );
             let out0_cap = u128::from(Unpack::<u64>::unpack(&output0.capacity()));
             ensure_inv!(
                 out0_cap == new_amount,
@@ -1005,12 +1018,21 @@ fn verify_settlement_outputs<F: Fn(usize) -> bool>(
                     .ok_or_else(|| fail(tx, kind, "UDT settlement output amount sum overflow"))?;
             }
         }
-        ensure_inv!(
-            total_out_udt == input_amount,
-            tx,
-            kind,
-            "UDT settlement outputs sum ({total_out_udt}) != input amount ({input_amount})"
-        );
+        if tx.inputs().len() == 1 {
+            ensure_inv!(
+                total_out_udt == input_amount,
+                tx,
+                kind,
+                "UDT settlement outputs sum ({total_out_udt}) != input amount ({input_amount})"
+            );
+        } else {
+            ensure_inv!(
+                total_out_udt >= input_amount,
+                tx,
+                kind,
+                "UDT settlement outputs sum ({total_out_udt}) < commitment input amount ({input_amount})"
+            );
+        }
     }
 
     Ok(())
@@ -1020,14 +1042,8 @@ fn verify_common_structure(
     tx: &TransactionView,
     kind: CheckedTxKind,
 ) -> Result<(), TxInvariantViolation> {
-    // Unit-test `MockChainActor::Fund` synthesizes coinbase-style 0-input funding txs;
-    // all production funding txs and all non-funding txs must have at least one input.
-    #[cfg(test)]
-    let allow_empty_inputs = matches!(kind, CheckedTxKind::Funding);
-    #[cfg(not(test))]
-    let allow_empty_inputs = false;
     ensure_inv!(
-        allow_empty_inputs || !tx.inputs().is_empty(),
+        !tx.inputs().is_empty(),
         tx,
         kind,
         "transaction has no inputs"
@@ -1043,7 +1059,6 @@ fn verify_common_structure(
         );
     }
 
-    #[cfg(not(test))]
     ensure_inv!(
         !tx.cell_deps().is_empty(),
         tx,
@@ -1136,10 +1151,6 @@ fn verify_funding_spend_witness(
     tx: &TransactionView,
     kind: CheckedTxKind,
 ) -> Result<(), TxInvariantViolation> {
-    #[cfg(test)]
-    if tx.witnesses().is_empty() {
-        return Ok(());
-    }
     ensure_inv!(
         tx.witnesses().len() == 1,
         tx,

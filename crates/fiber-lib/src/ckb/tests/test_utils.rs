@@ -412,6 +412,86 @@ impl MockChainActor {
         actor
     }
 }
+fn append_mock_funding_input_and_deps(
+    tx_builder: ckb_types::core::TransactionBuilder,
+    existing_cell_deps: &packed::CellDepVec,
+    input_capacity: u64,
+    udt_type_script: Option<&Script>,
+    input_udt_amount: u128,
+) -> ckb_types::core::TransactionBuilder {
+    let mut mock_ctx = MOCK_CONTEXT.write().unwrap();
+    let lock_script = mock_ctx
+        .contracts_context
+        .contracts
+        .contract_default_scripts
+        .get(&Contract::Secp256k1Lock)
+        .expect("Secp256k1Lock registered in MOCK_CONTEXT")
+        .clone();
+
+    let (input_cell, input_data) = if let Some(udt_script) = udt_type_script {
+        let mut data = BytesMut::with_capacity(16);
+        data.put(&input_udt_amount.to_le_bytes()[..]);
+        let base_cell = CellOutput::new_builder()
+            .lock(lock_script)
+            .type_(Some(udt_script.clone()).pack())
+            .build();
+        let occupied = base_cell
+            .occupied_capacity(Capacity::bytes(16).expect("16 bytes"))
+            .expect("occupied capacity")
+            .as_u64();
+        let cell = base_cell
+            .as_builder()
+            .capacity(Capacity::shannons(input_capacity.max(occupied)).pack())
+            .build();
+        (cell, data.freeze())
+    } else {
+        let base_cell = CellOutput::new_builder().lock(lock_script).build();
+        let occupied = base_cell
+            .occupied_capacity(Capacity::zero())
+            .expect("occupied capacity")
+            .as_u64();
+        let cell = base_cell
+            .as_builder()
+            .capacity(Capacity::shannons(input_capacity.max(occupied)).pack())
+            .build();
+        (cell, Bytes::new())
+    };
+
+    let out_point = mock_ctx.context.create_cell(input_cell, input_data);
+    let cell_input = packed::CellInput::new_builder()
+        .previous_output(out_point)
+        .build();
+
+    let mut needed_deps: Vec<CellDep> = Vec::new();
+    for contract in
+        std::iter::once(Contract::Secp256k1Lock).chain(udt_type_script.map(|_| Contract::SimpleUDT))
+    {
+        if let Some(deps) = mock_ctx
+            .contracts_context
+            .contracts
+            .script_cell_deps
+            .get(&contract)
+        {
+            for dep in deps {
+                if let ScriptCellDep::CellDep(cell_dep) = dep {
+                    needed_deps.push(cell_dep.clone());
+                }
+            }
+        }
+    }
+    drop(mock_ctx);
+
+    let mut existing: std::collections::HashSet<CellDep> =
+        existing_cell_deps.clone().into_iter().collect();
+    let mut builder = tx_builder.input(cell_input);
+    for dep in needed_deps {
+        if existing.insert(dep.clone()) {
+            builder = builder.cell_dep(dep);
+        }
+    }
+    builder
+}
+
 #[async_trait::async_trait]
 impl Actor for MockChainActor {
     type Msg = CkbChainMessage;
@@ -561,10 +641,26 @@ impl Actor for MockChainActor {
                         }
                     };
 
+                let existing_cell_deps = fulfilled_tx
+                    .as_ref()
+                    .map(|x| x.cell_deps())
+                    .unwrap_or_default();
                 let tx_builder = fulfilled_tx
                     .take()
                     .map(|x| x.as_advanced_builder())
                     .unwrap_or_default();
+                let input_capacity = if request.udt_type_script.is_some() {
+                    request.local_reserved_ckb_amount
+                } else {
+                    (request.local_amount as u64).saturating_add(request.local_reserved_ckb_amount)
+                };
+                let tx_builder = append_mock_funding_input_and_deps(
+                    tx_builder,
+                    &existing_cell_deps,
+                    input_capacity,
+                    request.udt_type_script.as_ref(),
+                    request.local_amount,
+                );
 
                 fulfilled_tx.update_for_self(
                     tx_builder
@@ -616,6 +712,23 @@ impl Actor for MockChainActor {
             }
             SendTx(checked_tx, reply_port) => {
                 let tx = checked_tx.into_tx();
+                let tx_hash: Hash256 = tx.hash().into();
+                if let Some(existing) = state.shared.read().unwrap().txs.get(&tx_hash) {
+                    if matches!(existing.tx_status, TxStatus::Committed(..)) {
+                        debug!(
+                            "Transaction {:?} already committed, skipping resubmit",
+                            tx_hash
+                        );
+                        if let Err(e) = reply_port.send(Ok(())) {
+                            error!(
+                                "[{}] send reply failed: {:?}",
+                                myself.get_name().unwrap_or_default(),
+                                e
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
                 const MAX_CYCLES: u64 = 100_000_000;
                 let f = || {
                     // Mark the inputs as consumed
@@ -862,10 +975,27 @@ impl Actor for MockChainActor {
                     (vec![output], vec![packed::Bytes::default()])
                 };
 
+                let existing_cell_deps = fulfilled_tx
+                    .as_ref()
+                    .map(|x| x.cell_deps())
+                    .unwrap_or_default();
                 let tx_builder = fulfilled_tx
                     .take()
                     .map(|x| x.as_advanced_builder())
                     .unwrap_or_default();
+                let input_capacity: u64 = outputs[0].capacity().unpack();
+                let input_udt_amount = if request.udt_type_script.is_some() {
+                    u128::from_le_bytes(outputs_data[0].raw_data()[..16].try_into().unwrap())
+                } else {
+                    0
+                };
+                let tx_builder = append_mock_funding_input_and_deps(
+                    tx_builder,
+                    &existing_cell_deps,
+                    input_capacity,
+                    request.udt_type_script.as_ref(),
+                    input_udt_amount,
+                );
 
                 fulfilled_tx.update_for_self(
                     tx_builder

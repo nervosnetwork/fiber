@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
 use crate::{
-    commitment::invalid, OnchainKeyPurpose, OnchainSigningContent, RecoveryRecord, SignerError,
+    commitment::{invalid, CommitmentState, Resolution},
+    OnchainKeyPurpose, OnchainSigningContent, RecoveryRecord, SignerError,
 };
 
 /// Cell resolved by a wallet-controlled chain source, never by the LSP signing response.
@@ -68,6 +69,7 @@ pub(crate) async fn validate<C: ChainVerifier>(
     content: &OnchainSigningContent,
     authorization: &OnchainSpendAuthorization,
     record: &RecoveryRecord,
+    commitment: &CommitmentState,
     chain: &C,
 ) -> Result<(), SignerError> {
     let tx = &content.transaction;
@@ -201,6 +203,17 @@ pub(crate) async fn validate<C: ChainVerifier>(
                 if !inbound {
                     return Err(invalid(
                         "settlement attempted with signer-refundable TLCs while counterparty balance is unsettled",
+                    ));
+                }
+                let claimable_inbound =
+                    commitment.payments.iter().any(|p| {
+                        p.terms.payment_hash == tlc.payment_hash
+                            && p.terms.inbound
+                            && p.resolution == Resolution::Fulfill
+                    }) || commitment.lifecycle.released.contains(&tlc.payment_hash);
+                if claimable_inbound {
+                    return Err(invalid(
+                        "settlement attempted with signer-claimable inbound TLCs while counterparty balance is unsettled",
                     ));
                 }
             }

@@ -381,7 +381,17 @@ where
                     self.tx_kind,
                     err
                 );
-                return Ok(());
+                if state.only_abort_on_input_spent {
+                    state.transaction = None;
+                    return Ok(());
+                }
+                let _ = self
+                    .chain_actor
+                    .send_message(CkbChainMessage::RemoveTxTracers(self.tx_hash));
+                let result =
+                    CkbTxTracingResult::new(self.tx_hash, TxStatus::Rejected(err.to_string()));
+                state.result = Some(result.clone());
+                return self.report_tracing_result(myself, result).await;
             }
         };
 
