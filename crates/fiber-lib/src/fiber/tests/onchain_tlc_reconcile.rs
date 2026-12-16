@@ -2539,7 +2539,8 @@ fn test_tracked_settlement_tlcs_preserves_verified_empty_snapshot() {
 #[cfg(feature = "watchtower")]
 struct MockSettlementChainClient {
     transactions: Arc<Mutex<HashMap<ckb_types::H256, Result<GetTxResponse, String>>>>,
-    cells: Arc<Mutex<Vec<ckb_sdk::rpc::ckb_indexer::Cell>>>,
+    live_outpoints: Arc<Mutex<std::collections::HashSet<OutPoint>>>,
+    indexer_txs: Arc<Mutex<Vec<(Script, ckb_sdk::rpc::ckb_indexer::Tx)>>>,
     get_tx_call_count: Arc<AtomicUsize>,
 }
 
@@ -2564,6 +2565,29 @@ impl MockSettlementChainClient {
             .lock()
             .unwrap()
             .insert(hash, Err(err.to_string()));
+    }
+
+    fn set_live_cell(&self, outpoint: OutPoint) {
+        self.live_outpoints.lock().unwrap().insert(outpoint);
+    }
+
+    fn index_spending_tx(
+        &self,
+        lock: Script,
+        tx_hash: ckb_types::H256,
+        io_index: u32,
+        block_number: u64,
+    ) {
+        self.indexer_txs.lock().unwrap().push((
+            lock,
+            ckb_sdk::rpc::ckb_indexer::Tx::Ungrouped(ckb_sdk::rpc::ckb_indexer::TxWithCell {
+                tx_hash,
+                block_number: block_number.into(),
+                tx_index: 0u32.into(),
+                io_index: io_index.into(),
+                io_type: ckb_sdk::rpc::ckb_indexer::CellType::Input,
+            }),
+        ));
     }
 
     fn get_tx_call_count(&self) -> usize {
@@ -2592,10 +2616,47 @@ impl CkbChainClient for MockSettlementChainClient {
         _after: Option<ckb_jsonrpc_types::JsonBytes>,
     ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Cell>, anyhow::Error>
     {
-        let cells = self.cells.lock().unwrap().clone();
         Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
-            objects: cells,
-            last_cursor: ckb_jsonrpc_types::JsonBytes::from_bytes(ckb_types::bytes::Bytes::new()),
+            objects: Vec::new(),
+            last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
+        })
+    }
+
+    async fn get_transactions(
+        &self,
+        search_key: ckb_sdk::rpc::ckb_indexer::SearchKey,
+        _order: ckb_sdk::rpc::ckb_indexer::Order,
+        limit: u32,
+        after: Option<ckb_jsonrpc_types::JsonBytes>,
+    ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Tx>, anyhow::Error>
+    {
+        let target_script: Script = search_key.script.into();
+        let all: Vec<_> = self
+            .indexer_txs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(script, _)| *script == target_script)
+            .map(|(_, tx)| tx.clone())
+            .collect();
+        let offset = after
+            .as_ref()
+            .and_then(|c| c.as_bytes().try_into().ok().map(u32::from_le_bytes))
+            .unwrap_or(0) as usize;
+        let end = (offset + limit as usize).min(all.len());
+        let objects = if offset < all.len() {
+            all[offset..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        let last_cursor = if end < all.len() {
+            ckb_jsonrpc_types::JsonBytes::from_vec((end as u32).to_le_bytes().to_vec())
+        } else {
+            ckb_jsonrpc_types::JsonBytes::default()
+        };
+        Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
+            objects,
+            last_cursor,
         })
     }
 
@@ -2615,10 +2676,19 @@ impl CkbChainClient for MockSettlementChainClient {
 
     async fn get_live_cell(
         &self,
-        _out_point: ckb_types::packed::OutPoint,
+        out_point: ckb_types::packed::OutPoint,
         _with_data: bool,
     ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error> {
-        Err(anyhow::anyhow!("get_live_cell not configured"))
+        let status = if self.live_outpoints.lock().unwrap().contains(&out_point) {
+            "live"
+        } else {
+            "unknown"
+        };
+        Ok(ckb_jsonrpc_types::CellWithStatus {
+            cell: None,
+            status: status.to_owned(),
+            block_hash: None,
+        })
     }
 }
 
@@ -3013,14 +3083,32 @@ async fn test_scenario_c_cell_dep_pending_tx_recovers_snapshot_and_blocks_until_
         .out_point(OutPoint::new(gen_rand_sha256_hash().into(), 0))
         .build();
     let pending_tx_with_deps =
-        create_test_commitment_tx(funding_outpoint, pending_lock, vec![extra_dep]);
+        create_test_commitment_tx(funding_outpoint, pending_lock.clone(), vec![extra_dep]);
     let pending_tx_hash: ckb_types::H256 = pending_tx_with_deps.hash().unpack();
+    let pending_outpoint = OutPoint::new(pending_tx_with_deps.hash(), 0);
+    let rev_witness = [
+        crate::fiber::channel::XUDT_COMPATIBLE_WITNESS.as_slice(),
+        &[0x00],
+        &[0xAA; 104],
+    ]
+    .concat();
+    let pending_spend_tx = TransactionBuilder::default()
+        .input(
+            CellInput::new_builder()
+                .previous_output(pending_outpoint)
+                .build(),
+        )
+        .witness(rev_witness.pack())
+        .build();
+    let pending_spend_hash: ckb_types::H256 = pending_spend_tx.hash().unpack();
 
     state.shutdown_transaction_hash = Some(pending_tx_hash.clone());
     store.insert_channel_actor_state_for_test(state.clone());
 
     let chain_client = MockSettlementChainClient::new();
     chain_client.set_tx(pending_tx_hash.clone(), pending_tx_with_deps);
+    chain_client.set_tx(pending_spend_hash.clone(), pending_spend_tx);
+    chain_client.index_spending_tx(pending_lock, pending_spend_hash, 0, 2);
 
     check_channel_shutdown_settlement(
         chain_client,
@@ -4787,8 +4875,8 @@ async fn assert_excluded_payer_with_unclaimed_balance(
     state.shutdown_transaction_hash = Some(commitment_tx.hash().unpack());
     state.sign_test_bootstrap_v2().expect("signed V2 fixture");
     node.store.insert_channel_actor_state_for_test(state);
-    {
-        use crate::fiber::onchain_tlc_reconcile::SettlementWitness;
+    let (continuation_outpoint, continuation_witness_body) = {
+        use crate::ckb::settlement::SettlementWitness;
 
         let mut chain = node.chain_client.state.write().unwrap();
         let commitment_outpoint = OutPoint::new(commitment_tx.hash(), 0);
@@ -4816,11 +4904,12 @@ async fn assert_excluded_payer_with_unclaimed_balance(
                 .expect("valid settlement witness");
         next_sw.unlocks = vec![unlock.clone()];
         assert!(next_sw.update());
+        let next_witness_body = next_sw.to_witness();
         let continuation_output = CellOutput::new_builder()
             .capacity(9_900_000_000u64)
             .lock(make_test_settlement_lock(
                 &lock.args().raw_data()[0..36],
-                &next_sw.to_witness(),
+                &next_witness_body,
                 0x01,
             ))
             .build();
@@ -4836,6 +4925,7 @@ async fn assert_excluded_payer_with_unclaimed_balance(
             .witness(continuation_witness.pack())
             .build();
         let continuation_hash = continuation_tx.hash();
+        let continuation_outpoint = OutPoint::new(continuation_hash.clone(), 0);
         chain.txs.insert(
             continuation_hash.clone().into(),
             GetTxResponse {
@@ -4850,11 +4940,12 @@ async fn assert_excluded_payer_with_unclaimed_balance(
         chain.indexer_cells.push(ckb_sdk::rpc::ckb_indexer::Cell {
             output: continuation_output.into(),
             output_data: None,
-            out_point: OutPoint::new(continuation_hash, 0).into(),
+            out_point: continuation_outpoint.clone().into(),
             block_number: 2u64.into(),
             tx_index: 0u32.into(),
         });
-    }
+        (continuation_outpoint, next_witness_body)
+    };
     if restart_before_delivery {
         // Model a crash after snapshot persistence but before recovered-event delivery.
         // Recover through the production checker while the node is stopped, then
@@ -5028,12 +5119,32 @@ async fn assert_excluded_payer_with_unclaimed_balance(
     );
 
     // Only spending the last balance cell may finalize the channel.
-    node.chain_client
-        .state
-        .write()
-        .unwrap()
-        .indexer_cells
-        .clear();
+    {
+        let final_unlock = test_settlement_unlock(if for_remote { 0xFE } else { 0xFF });
+        let final_witness =
+            make_test_settlement_witness(&continuation_witness_body, &[final_unlock]);
+        let final_tx = TransactionBuilder::default()
+            .input(
+                CellInput::new_builder()
+                    .previous_output(continuation_outpoint)
+                    .build(),
+            )
+            .witness(final_witness.pack())
+            .build();
+        let mut chain = node.chain_client.state.write().unwrap();
+        chain.indexer_cells.clear();
+        chain.txs.insert(
+            final_tx.hash().into(),
+            GetTxResponse {
+                transaction: Some(final_tx),
+                tx_status: ckb_types::core::tx_pool::TxStatus::Committed(
+                    3,
+                    gen_rand_sha256_hash().into(),
+                    0,
+                ),
+            },
+        );
+    }
     trigger_shutdown_check(&node);
     wait_for_settlement_completion(&node, channel_id).await;
     node.stop().await;
@@ -5087,7 +5198,7 @@ fn make_test_settlement_lock(prefix: &[u8], witness_body: &[u8], settled_flag: u
 #[cfg(feature = "watchtower")]
 fn make_test_settlement_witness(
     witness_body: &[u8],
-    unlocks: &[crate::fiber::onchain_tlc_reconcile::Unlock],
+    unlocks: &[crate::ckb::settlement::Unlock],
 ) -> Vec<u8> {
     let mut w = [
         crate::fiber::channel::XUDT_COMPATIBLE_WITNESS.as_slice(),
@@ -5102,8 +5213,8 @@ fn make_test_settlement_witness(
 }
 
 #[cfg(feature = "watchtower")]
-fn test_settlement_unlock(unlock_type: u8) -> crate::fiber::onchain_tlc_reconcile::Unlock {
-    crate::fiber::onchain_tlc_reconcile::Unlock {
+fn test_settlement_unlock(unlock_type: u8) -> crate::ckb::settlement::Unlock {
+    crate::ckb::settlement::Unlock {
         unlock_type,
         with_preimage: false,
         signature: [0u8; 65],
@@ -5112,29 +5223,14 @@ fn test_settlement_unlock(unlock_type: u8) -> crate::fiber::onchain_tlc_reconcil
 }
 
 #[cfg(feature = "watchtower")]
-fn test_htlc(hash_byte: u8, amount: u128) -> crate::fiber::onchain_tlc_reconcile::Htlc {
-    crate::fiber::onchain_tlc_reconcile::Htlc {
+fn test_htlc(hash_byte: u8, amount: u128) -> crate::ckb::settlement::Htlc {
+    crate::ckb::settlement::Htlc {
         htlc_type: 0,
         payment_amount: amount,
         payment_hash: [hash_byte; 32].to_vec(),
         remote_htlc_pubkey_hash: [4u8; 20],
         local_htlc_pubkey_hash: [5u8; 20],
         htlc_expiry: 0,
-    }
-}
-
-#[cfg(feature = "watchtower")]
-fn to_test_indexer_cell(
-    tx_hash: ckb_types::H256,
-    output: &CellOutput,
-    block_number: u64,
-) -> ckb_sdk::rpc::ckb_indexer::Cell {
-    ckb_sdk::rpc::ckb_indexer::Cell {
-        output: output.clone().into(),
-        output_data: None,
-        out_point: OutPoint::new(tx_hash.pack(), 0).into(),
-        block_number: block_number.into(),
-        tx_index: 0u32.into(),
     }
 }
 
@@ -5208,7 +5304,7 @@ async fn run_check_shutdown_settlement(
 #[tokio::test]
 #[cfg(feature = "watchtower")]
 async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zero() {
-    use crate::fiber::onchain_tlc_reconcile::SettlementWitness;
+    use crate::ckb::settlement::SettlementWitness;
 
     let channel_id: Hash256 = [71u8; 32].into();
     let mut state = make_closed_settlement_state(channel_id, 73);
@@ -5228,6 +5324,7 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
         settlement_local_amount: 3_000,
         unlocks: vec![],
     };
+    let first_lock = make_test_settlement_lock(&prefix, &sw0.to_witness(), 0x00);
     let first_tx = TransactionBuilder::default()
         .input(
             CellInput::new_builder()
@@ -5237,7 +5334,7 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
         .output(
             CellOutput::new_builder()
                 .capacity(6_000u64)
-                .lock(make_test_settlement_lock(&prefix, &sw0.to_witness(), 0x00))
+                .lock(first_lock.clone())
                 .build(),
         )
         .output_data(ckb_types::packed::Bytes::default())
@@ -5250,14 +5347,15 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
     let mut sw1 = sw0.clone();
     sw1.unlocks = vec![unlock_remote.clone()];
     assert!(sw1.update());
+    let step1_lock = make_test_settlement_lock(&prefix, &sw1.to_witness(), 0x01);
     let step1_output = CellOutput::new_builder()
         .capacity(4_000u64)
-        .lock(make_test_settlement_lock(&prefix, &sw1.to_witness(), 0x01))
+        .lock(step1_lock.clone())
         .build();
     let step1_tx = TransactionBuilder::default()
         .input(
             CellInput::new_builder()
-                .previous_output(first_outpoint)
+                .previous_output(first_outpoint.clone())
                 .build(),
         )
         .output(step1_output.clone())
@@ -5280,7 +5378,7 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
     let terminal_two_parties_tx = TransactionBuilder::default()
         .input(
             CellInput::new_builder()
-                .previous_output(step1_outpoint)
+                .previous_output(step1_outpoint.clone())
                 .build(),
         )
         .output(spoofed_output.clone())
@@ -5288,8 +5386,9 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
         .witness(make_test_settlement_witness(&sw1.to_witness(), &[unlock_local]).pack())
         .build();
     let terminal_two_parties_hash: ckb_types::H256 = terminal_two_parties_tx.hash().unpack();
+    let terminal_spoofed_outpoint = OutPoint::new(terminal_two_parties_tx.hash(), 0);
 
-    // Unrelated dummy tx creating a cell with prefix_lock (no settlement witness).
+    // Unrelated dummy tx creating a live cell with prefix_lock (never linked to first_outpoint).
     let unrelated_tx = TransactionBuilder::default()
         .input(
             CellInput::new_builder()
@@ -5301,6 +5400,7 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
         .witness([0u8; 16].pack())
         .build();
     let unrelated_tx_hash: ckb_types::H256 = unrelated_tx.hash().unpack();
+    let unrelated_outpoint = OutPoint::new(unrelated_tx.hash(), 0);
 
     let (store, _temp_dir) =
         setup_shutdown_settlement_test(&mut state, first_tx_hash.clone(), 3_000, 2_000);
@@ -5318,16 +5418,13 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
         let chain_client = MockSettlementChainClient::new();
         chain_client.set_tx(first_tx_hash.clone(), first_tx.clone());
         chain_client.set_tx(step1_tx_hash.clone(), step1_tx.clone());
-        chain_client.set_tx(terminal_two_parties_hash.clone(), terminal_two_parties_tx);
-        chain_client
-            .cells
-            .lock()
-            .unwrap()
-            .push(to_test_indexer_cell(
-                terminal_two_parties_hash,
-                &spoofed_output,
-                1,
-            ));
+        chain_client.set_tx(
+            terminal_two_parties_hash.clone(),
+            terminal_two_parties_tx.clone(),
+        );
+        chain_client.index_spending_tx(first_lock.clone(), step1_tx_hash.clone(), 0, 1);
+        chain_client.index_spending_tx(step1_lock.clone(), terminal_two_parties_hash.clone(), 0, 2);
+        chain_client.set_live_cell(terminal_spoofed_outpoint.clone());
         let event = run_check_shutdown_settlement(
             chain_client,
             state.clone(),
@@ -5352,6 +5449,7 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
             settlement_local_amount: 0,
             unlocks: vec![],
         };
+        let zero_first_lock = make_test_settlement_lock(&prefix, &sw_zero_init.to_witness(), 0x00);
         let zero_first_tx = TransactionBuilder::default()
             .input(
                 CellInput::new_builder()
@@ -5361,11 +5459,7 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
             .output(
                 CellOutput::new_builder()
                     .capacity(1_000u64)
-                    .lock(make_test_settlement_lock(
-                        &prefix,
-                        &sw_zero_init.to_witness(),
-                        0x00,
-                    ))
+                    .lock(zero_first_lock.clone())
                     .build(),
             )
             .output_data(ckb_types::packed::Bytes::default())
@@ -5389,13 +5483,14 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
                     .previous_output(OutPoint::new(zero_first_tx.hash(), 0))
                     .build(),
             )
-            .output(zero_spoof_out.clone())
+            .output(zero_spoof_out)
             .output_data(ckb_types::packed::Bytes::default())
             .witness(
                 make_test_settlement_witness(&sw_zero_init.to_witness(), &[unlock_htlc0]).pack(),
             )
             .build();
         let zero_terminal_hash: ckb_types::H256 = zero_terminal_tx.hash().unpack();
+        let zero_spoof_outpoint = OutPoint::new(zero_terminal_tx.hash(), 0);
 
         let mut zero_state = state.clone();
         let (zero_store, _zero_temp_dir) =
@@ -5403,11 +5498,8 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
         let chain_client = MockSettlementChainClient::new();
         chain_client.set_tx(zero_first_hash, zero_first_tx);
         chain_client.set_tx(zero_terminal_hash.clone(), zero_terminal_tx);
-        chain_client
-            .cells
-            .lock()
-            .unwrap()
-            .push(to_test_indexer_cell(zero_terminal_hash, &zero_spoof_out, 1));
+        chain_client.index_spending_tx(zero_first_lock, zero_terminal_hash, 0, 1);
+        chain_client.set_live_cell(zero_spoof_outpoint);
         let event = run_check_shutdown_settlement(
             chain_client,
             zero_state,
@@ -5421,16 +5513,16 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
         );
     }
 
-    // (b) Live unrelated dummy cell with prefix_lock -> MUST complete.
+    // (b) Live unrelated dummy cell with prefix_lock alongside settled chain -> MUST complete.
     {
         let chain_client = MockSettlementChainClient::new();
         chain_client.set_tx(first_tx_hash.clone(), first_tx.clone());
-        chain_client.set_tx(unrelated_tx_hash.clone(), unrelated_tx);
-        chain_client
-            .cells
-            .lock()
-            .unwrap()
-            .push(to_test_indexer_cell(unrelated_tx_hash, &spoofed_output, 1));
+        chain_client.set_tx(step1_tx_hash.clone(), step1_tx.clone());
+        chain_client.set_tx(terminal_two_parties_hash.clone(), terminal_two_parties_tx);
+        chain_client.set_tx(unrelated_tx_hash, unrelated_tx);
+        chain_client.index_spending_tx(first_lock.clone(), step1_tx_hash.clone(), 0, 1);
+        chain_client.index_spending_tx(step1_lock.clone(), terminal_two_parties_hash, 0, 2);
+        chain_client.set_live_cell(unrelated_outpoint);
         let event = run_check_shutdown_settlement(
             chain_client,
             state.clone(),
@@ -5449,15 +5541,8 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
         let chain_client = MockSettlementChainClient::new();
         chain_client.set_tx(first_tx_hash.clone(), first_tx.clone());
         chain_client.set_tx(step1_tx_hash.clone(), step1_tx);
-        chain_client
-            .cells
-            .lock()
-            .unwrap()
-            .push(to_test_indexer_cell(
-                step1_tx_hash.clone(),
-                &step1_output,
-                1,
-            ));
+        chain_client.index_spending_tx(first_lock.clone(), step1_tx_hash.clone(), 0, 1);
+        chain_client.set_live_cell(step1_outpoint);
         let event = run_check_shutdown_settlement(
             chain_client,
             state.clone(),
@@ -5471,16 +5556,12 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
         );
     }
 
-    // (d) RPC error while fetching lineage tx -> fail closed (MUST block completion).
+    // (d) RPC error while fetching spending tx -> fail closed (MUST block completion).
     {
         let chain_client = MockSettlementChainClient::new();
         chain_client.set_tx(first_tx_hash, first_tx);
         chain_client.set_tx_err(step1_tx_hash.clone(), "rpc timeout");
-        chain_client
-            .cells
-            .lock()
-            .unwrap()
-            .push(to_test_indexer_cell(step1_tx_hash, &step1_output, 1));
+        chain_client.index_spending_tx(first_lock, step1_tx_hash, 0, 1);
         let event = run_check_shutdown_settlement(
             chain_client,
             state,
@@ -5490,7 +5571,7 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
         .await;
         assert!(
             event.is_none(),
-            "RPC error during lineage verification must fail closed"
+            "RPC error during forward-walk verification must fail closed"
         );
     }
 }
@@ -5499,7 +5580,7 @@ async fn check_channel_shutdown_settlement_ignores_spoofed_live_dummy_output_zer
 #[cfg(feature = "watchtower")]
 async fn check_channel_shutdown_settlement_blocks_when_multi_input_tx_puts_fake_successor_before_real_parent(
 ) {
-    use crate::fiber::onchain_tlc_reconcile::SettlementWitness;
+    use crate::ckb::settlement::SettlementWitness;
 
     let channel_id: Hash256 = [81u8; 32].into();
     let mut state = make_closed_settlement_state(channel_id, 83);
@@ -5522,6 +5603,7 @@ async fn check_channel_shutdown_settlement_blocks_when_multi_input_tx_puts_fake_
         settlement_local_amount: 3_000,
         unlocks: vec![],
     };
+    let first_lock = make_test_settlement_lock(&prefix, &sw0.to_witness(), 0x00);
     let first_tx = TransactionBuilder::default()
         .input(
             CellInput::new_builder()
@@ -5531,7 +5613,7 @@ async fn check_channel_shutdown_settlement_blocks_when_multi_input_tx_puts_fake_
         .output(
             CellOutput::new_builder()
                 .capacity(7_000u64)
-                .lock(make_test_settlement_lock(&prefix, &sw0.to_witness(), 0x00))
+                .lock(first_lock.clone())
                 .build(),
         )
         .output_data(ckb_types::packed::Bytes::default())
@@ -5544,9 +5626,10 @@ async fn check_channel_shutdown_settlement_blocks_when_multi_input_tx_puts_fake_
     let mut sw1 = sw0.clone();
     sw1.unlocks = vec![unlock_htlc0.clone()];
     assert!(sw1.update());
+    let step1_lock = make_test_settlement_lock(&prefix, &sw1.to_witness(), 0x01);
     let step1_output = CellOutput::new_builder()
         .capacity(6_000u64)
-        .lock(make_test_settlement_lock(&prefix, &sw1.to_witness(), 0x01))
+        .lock(step1_lock.clone())
         .build();
     let step1_tx = TransactionBuilder::default()
         .input(
@@ -5621,26 +5704,25 @@ async fn check_channel_shutdown_settlement_blocks_when_multi_input_tx_puts_fake_
                 .previous_output(step1_outpoint)
                 .build(),
         )
-        .output(step2_output.clone())
+        .output(step2_output)
         .output_data(ckb_types::packed::Bytes::default())
         .witness(make_test_settlement_witness(&fake_sw.to_witness(), &[unlock_htlc0]).pack())
         .witness(make_test_settlement_witness(&sw1.to_witness(), &[unlock_remote]).pack())
         .build();
     let multi_input_tx_hash: ckb_types::H256 = multi_input_tx.hash().unpack();
+    let step2_outpoint = OutPoint::new(multi_input_tx.hash(), 0);
 
     let (store, _temp_dir) =
         setup_shutdown_settlement_test(&mut state, first_tx_hash.clone(), 3_000, 2_000);
 
     let chain_client = MockSettlementChainClient::new();
     chain_client.set_tx(first_tx_hash, first_tx);
-    chain_client.set_tx(step1_tx_hash, step1_tx);
+    chain_client.set_tx(step1_tx_hash.clone(), step1_tx);
     chain_client.set_tx(fake_tx_hash, fake_tx);
     chain_client.set_tx(multi_input_tx_hash.clone(), multi_input_tx);
-    chain_client
-        .cells
-        .lock()
-        .unwrap()
-        .push(to_test_indexer_cell(multi_input_tx_hash, &step2_output, 3));
+    chain_client.index_spending_tx(first_lock, step1_tx_hash, 0, 1);
+    chain_client.index_spending_tx(step1_lock, multi_input_tx_hash, 1, 2);
+    chain_client.set_live_cell(step2_outpoint);
 
     let event = run_check_shutdown_settlement(
         chain_client,

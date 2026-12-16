@@ -64,6 +64,19 @@ impl CkbChainClient for MockChainClient {
         })
     }
 
+    async fn get_transactions(
+        &self,
+        _search_key: SearchKey,
+        _order: Order,
+        _limit: u32,
+        _after: Option<JsonBytes>,
+    ) -> Result<Pagination<ckb_sdk::rpc::ckb_indexer::Tx>, anyhow::Error> {
+        Ok(Pagination {
+            objects: vec![],
+            last_cursor: JsonBytes::from_bytes(ckb_types::bytes::Bytes::new()),
+        })
+    }
+
     async fn get_block_timestamp(
         &self,
         _block_hash: Hash256,

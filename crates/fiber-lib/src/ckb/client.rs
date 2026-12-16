@@ -122,6 +122,13 @@ pub trait CkbChainClient: Send + Sync {
         limit: u32,
         after: Option<JsonBytes>,
     ) -> Result<Pagination<Cell>, anyhow::Error>;
+    async fn get_transactions(
+        &self,
+        search_key: SearchKey,
+        order: Order,
+        limit: u32,
+        after: Option<JsonBytes>,
+    ) -> Result<Pagination<Tx>, anyhow::Error>;
     async fn get_block_timestamp(&self, block_hash: Hash256) -> Result<Option<u64>, anyhow::Error>;
     async fn get_shutdown_tx(
         &self,
@@ -305,6 +312,17 @@ impl CkbChainClient for CkbRpcClient {
             .get_cells(search_key, order, limit.into(), after)
             .await
             .map_err(Into::into)
+    }
+
+    async fn get_transactions(
+        &self,
+        search_key: SearchKey,
+        order: Order,
+        limit: u32,
+        after: Option<JsonBytes>,
+    ) -> Result<Pagination<Tx>, anyhow::Error> {
+        let client = self.config.ckb_rpc_client();
+        with_ckb_rpc_timeout(client.get_transactions(search_key, order, limit.into(), after)).await
     }
 
     async fn get_block_timestamp(&self, block_hash: Hash256) -> Result<Option<u64>, anyhow::Error> {

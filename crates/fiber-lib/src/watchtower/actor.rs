@@ -31,14 +31,17 @@ use crate::{
     ckb::{
         config::{new_default_cell_collector, CKB_RPC_TIMEOUT},
         contracts::{get_cell_deps_sync, get_script_by_contract, Contract},
+        settlement::{
+            classify_settlement_transition, valid_v2_commitment_args, Htlc, SettlementTransition,
+            SettlementWitness, Unlock,
+        },
         signer::LocalSigner,
         CkbConfig,
     },
     fiber::channel::XUDT_COMPATIBLE_WITNESS,
     fiber::onchain_tlc_reconcile::{
-        classify_settlement_transition, tracked_settlement_tlcs, valid_v2_commitment_args,
-        verify_and_select_settlement_data_with_superseded, Htlc, OnChainTlcSettlement,
-        SettlementTransition, SettlementWitness, TrackedSettlementTlc, Unlock,
+        tracked_settlement_tlcs, verify_and_select_settlement_data_with_superseded,
+        OnChainTlcSettlement, TrackedSettlementTlc,
     },
     now_timestamp_as_millis_u64,
     utils::{
@@ -2333,6 +2336,13 @@ fn process_watched_settlement_tx<S: WatchtowerStore>(
     ) {
         SettlementTransition::Terminal { witness } => (witness, true),
         SettlementTransition::Successor { witness } => (witness, false),
+        SettlementTransition::Revocation => {
+            debug!(
+                "Ignoring revocation transaction for channel {:?}, tx {:?}",
+                channel_id, tx_hash
+            );
+            return None;
+        }
         SettlementTransition::Invalid(reason) => {
             warn!(
                 "Ignoring invalid settlement transition for channel {:?}, tx {:?}: {}",

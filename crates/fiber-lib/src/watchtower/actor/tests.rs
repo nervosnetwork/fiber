@@ -1698,8 +1698,9 @@ fn non_terminal_successor_validation_rejects_mismatched_hash_flag_type_capacity_
         SettlementTransition::Successor { .. }
     ));
 
-    // 7. Revocation witness (witness[16] == 0x00) is rejected
-    let rev_witness = [XUDT_COMPATIBLE_WITNESS.as_slice(), &[0x00], &[0xAA; 80]].concat();
+    // 7. Revocation witness (witness[16] == 0x00) is classified as Revocation when complete,
+    //    and Invalid when truncated below REVOCATION_WITNESS_LEN.
+    let rev_witness = [XUDT_COMPATIBLE_WITNESS.as_slice(), &[0x00], &[0xAA; 104]].concat();
     assert!(matches!(
         classify_out(
             &ckb_input,
@@ -1709,6 +1710,19 @@ fn non_terminal_successor_validation_rejects_mismatched_hash_flag_type_capacity_
             None,
             vec![],
             rev_witness
+        ),
+        SettlementTransition::Revocation
+    ));
+    let short_rev_witness = [XUDT_COMPATIBLE_WITNESS.as_slice(), &[0x00], &[0xAA; 80]].concat();
+    assert!(matches!(
+        classify_out(
+            &ckb_input,
+            &[],
+            6_000,
+            expected_lock.clone(),
+            None,
+            vec![],
+            short_rev_witness
         ),
         SettlementTransition::Invalid(_)
     ));

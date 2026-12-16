@@ -3,6 +3,7 @@ mod error;
 mod funding;
 pub(crate) mod held_cells;
 mod jsonrpc_types_convert;
+pub(crate) mod settlement;
 pub mod signer;
 mod tx_tracing_actor;
 

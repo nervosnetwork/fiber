@@ -1,11 +1,10 @@
 use crate::fiber_types::{PaymentSessionKey, UpstreamTlcKey};
 use crate::store::actor::StoreActorMessage;
 use ckb_hash::blake2b_256;
-use ckb_sdk::rpc::ckb_indexer::{Order, ScriptType, SearchKey, SearchMode};
 use ckb_types::core::tx_pool::TxStatus;
 use ckb_types::core::{EpochNumberWithFraction, TransactionView};
 use ckb_types::packed::{self, Byte32, OutPoint, Script, Transaction};
-use ckb_types::prelude::{Builder, Entity, IntoTransactionView, Pack, Unpack};
+use ckb_types::prelude::{IntoTransactionView, Pack, Unpack};
 use ckb_types::H256;
 use either::Either;
 use once_cell::sync::OnceCell;
@@ -88,7 +87,7 @@ use crate::fiber::channel::{
     derive_temp_channel_id_from_tlc_key, tlc_expiry_delay, AddTlcResponse, ChannelActorState,
     ChannelEphemeralConfig, ChannelInitializationOperation, OfflineChannelRestoreMode,
     OpenChannelWithExternalFundingParameter, TxCollaborationCommand, TxUpdateCommand,
-    MAX_TLC_NUMBER_IN_FLIGHT, XUDT_COMPATIBLE_WITNESS,
+    MAX_TLC_NUMBER_IN_FLIGHT,
 };
 use crate::fiber::config::{DEFAULT_COMMITMENT_DELAY_EPOCHS, MIN_TLC_EXPIRY_DELTA};
 #[cfg(not(target_arch = "wasm32"))]
@@ -100,14 +99,12 @@ use crate::fiber::delivery::{DeliveryDispatchError, TrampolineForwardingRequest}
 use crate::fiber::fee::{check_open_channel_parameters, check_tlc_delta_with_epochs};
 use crate::fiber::gossip::{GossipConfig, GossipService, SubscribableGossipMessageStore};
 use crate::fiber::onchain_tlc_reconcile::{
-    classify_settlement_transition, collect_onchain_confirmed_payer_tlcs,
-    collect_onchain_excluded_fulfilled_tlcs, collect_onchain_excluded_tlcs,
-    collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
+    collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_fulfilled_tlcs,
+    collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
     confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs, onchain_fulfilled_preimage,
-    recover_shutdown_settlement_data_with_superseded, valid_v2_commitment_args,
-    verify_and_select_settlement_data, OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
-    SettlementTransition,
+    recover_shutdown_settlement_data_with_superseded, verify_and_select_settlement_data,
+    OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
 };
 use crate::fiber::payment::{
     PaymentActor, PaymentActorArguments, PaymentActorMessage, PaymentSessionExt, PaymentStartError,
@@ -5601,98 +5598,26 @@ where
         if is_confirmed {
             return;
         }
-        let lock_args = lock.args().raw_data();
-        if lock_args.len() < 36 {
-            warn!(
-                "Commitment tx {:?} lock args too short: {:?}",
-                tx_hash, lock_args
-            );
-            return;
-        }
-        let prefix_lock = lock
-            .clone()
-            .as_builder()
-            .args(lock_args[0..36].to_vec().pack())
-            .build();
 
         let first_outpoint = OutPoint::new(tx_hash.pack(), 0);
         let first_output_data = tx.outputs_data().get(0).unwrap_or_default();
-
-        let search_key = SearchKey {
-            script: prefix_lock.into(),
-            script_type: ScriptType::Lock,
-            script_search_mode: Some(SearchMode::Prefix),
-            with_data: Some(false),
-            filter: None,
-            group_by_transaction: None,
-        };
-
-        const PAGE_LIMIT: u32 = 100;
-        let mut after: Option<ckb_jsonrpc_types::JsonBytes> = None;
-        let mut known_invalid: HashSet<OutPoint> = HashSet::new();
-        loop {
-            let response = match chain_client
-                .get_cells(search_key.clone(), Order::Desc, PAGE_LIMIT, after.clone())
-                .await
-            {
-                Ok(response) => crate::ckb::GetCellsResponse::from(response),
-                Err(err) => {
-                    error!(
-                        "Failed to check commitment cells for {:?}: {:?}",
-                        channel_id, err
-                    );
-                    return;
-                }
-            };
-
-            for cell in &response.objects {
-                let cell_outpoint: OutPoint = cell.out_point.clone().into();
-                if cell_outpoint == first_outpoint {
-                    return;
-                }
-                if known_invalid.contains(&cell_outpoint) {
-                    continue;
-                }
-                let cell_output: ckb_types::packed::CellOutput = cell.output.clone().into();
-                let cell_lock = cell_output.lock();
-                if cell.out_point.index.value() != 0
-                    || !matches_commitment_lock_prefix(&cell_lock, &lock)
-                    || cell_lock.args().raw_data()[56] != 0x01
-                    || (output.type_().to_opt().is_some()
-                        && cell_output.type_().to_opt() != output.type_().to_opt())
-                {
-                    continue;
-                }
-
-                match is_valid_live_settlement_descendant(
-                    &chain_client,
-                    cell_outpoint,
-                    &first_outpoint,
-                    &output,
-                    first_output_data.raw_data().as_ref(),
-                    &mut known_invalid,
-                )
-                .await
-                {
-                    Ok(true) => return,
-                    Ok(false) => {}
-                    Err(err) => {
-                        error!(
-                            "Failed to verify live settlement cell lineage for {:?}: {:?}",
-                            channel_id, err
-                        );
-                        return;
-                    }
-                }
+        match crate::ckb::settlement::has_live_settlement_cell(
+            &chain_client,
+            &first_outpoint,
+            &output,
+            first_output_data.raw_data().as_ref(),
+        )
+        .await
+        {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(err) => {
+                error!(
+                    "Failed to check commitment settlement status for {:?}: {:?}",
+                    channel_id, err
+                );
+                return;
             }
-
-            if response.objects.len() < PAGE_LIMIT as usize
-                || response.last_cursor.is_empty()
-                || after.as_ref() == Some(&response.last_cursor)
-            {
-                break;
-            }
-            after = Some(response.last_cursor);
         }
 
         // Notify actor that settlement is complete
@@ -5700,170 +5625,6 @@ where
             FiberActorEvent::ChannelSettlementCompleted(channel_id),
         ));
     }
-}
-
-fn matches_commitment_lock_prefix(
-    candidate: &ckb_types::packed::Script,
-    reference: &ckb_types::packed::Script,
-) -> bool {
-    let cand_args = candidate.args().raw_data();
-    let ref_args = reference.args().raw_data();
-    ref_args.len() >= 36
-        && valid_v2_commitment_args(&cand_args)
-        && candidate.code_hash() == reference.code_hash()
-        && candidate.hash_type() == reference.hash_type()
-        && cand_args[0..36] == ref_args[0..36]
-}
-
-async fn fetch_settlement_tx<C: CkbChainClient>(
-    chain_client: &C,
-    tx_hash: ckb_types::H256,
-    fetches: &mut usize,
-    max_fetches: usize,
-    capped: &mut bool,
-) -> Result<Option<ckb_types::core::TransactionView>, anyhow::Error> {
-    if *fetches >= max_fetches {
-        *capped = true;
-        return Ok(None);
-    }
-    *fetches += 1;
-    let resp = chain_client.get_transaction(tx_hash.clone()).await?;
-    let tx = resp
-        .transaction
-        .ok_or_else(|| anyhow::anyhow!("settlement tx {:?} not available", tx_hash))?;
-    Ok(Some(tx))
-}
-
-async fn is_valid_live_settlement_descendant<C: CkbChainClient>(
-    chain_client: &C,
-    live_outpoint: OutPoint,
-    first_outpoint: &OutPoint,
-    first_output: &ckb_types::packed::CellOutput,
-    first_output_data: &[u8],
-    known_invalid: &mut HashSet<OutPoint>,
-) -> Result<bool, anyhow::Error> {
-    const MAX_SETTLEMENT_LINEAGE_DEPTH: usize = 258;
-    const MAX_SETTLEMENT_LINEAGE_VISITED: usize = 1024;
-    const MAX_SETTLEMENT_LINEAGE_FETCHES: usize = 1024;
-    let first_lock = first_output.lock();
-    let first_lock_args = first_lock.args().raw_data();
-    if !valid_v2_commitment_args(&first_lock_args) {
-        return Ok(false);
-    }
-
-    let mut visited = HashSet::new();
-    let mut fetches = 0usize;
-    let mut capped = false;
-    let mut queue = std::collections::VecDeque::new();
-    queue.push_back((
-        live_outpoint,
-        None::<ckb_types::core::TransactionView>,
-        0usize,
-    ));
-
-    while let Some((cur_outpoint, cur_tx_opt, depth)) = queue.pop_front() {
-        if depth >= MAX_SETTLEMENT_LINEAGE_DEPTH
-            || visited.len() >= MAX_SETTLEMENT_LINEAGE_VISITED
-            || fetches >= MAX_SETTLEMENT_LINEAGE_FETCHES
-        {
-            capped = true;
-            continue;
-        }
-        if known_invalid.contains(&cur_outpoint) || !visited.insert(cur_outpoint.clone()) {
-            continue;
-        }
-        let cur_tx = match cur_tx_opt {
-            Some(tx) => tx,
-            None => match fetch_settlement_tx(
-                chain_client,
-                cur_outpoint.tx_hash().unpack(),
-                &mut fetches,
-                MAX_SETTLEMENT_LINEAGE_FETCHES,
-                &mut capped,
-            )
-            .await?
-            {
-                Some(tx) => tx,
-                None => continue,
-            },
-        };
-        let cur_tx_packed = cur_tx.data();
-        let inputs = cur_tx.inputs();
-        let witnesses = cur_tx.witnesses();
-        let is_successor_step =
-            |input_output: &ckb_types::packed::CellOutput, input_data: &[u8], idx: usize| {
-                matches!(
-                    classify_settlement_transition(input_output, input_data, &cur_tx_packed, idx),
-                    SettlementTransition::Successor { .. }
-                )
-            };
-
-        let mut candidate_parents = Vec::new();
-        for i in 0..inputs.len() {
-            let Some(witness) = witnesses.get(i) else {
-                continue;
-            };
-            let witness_raw = witness.raw_data();
-            if witness_raw.len() <= 18
-                || witness_raw[0..16] != XUDT_COMPATIBLE_WITNESS
-                || witness_raw[16] == 0x00
-            {
-                continue;
-            }
-            let parent_outpoint = inputs
-                .get(i)
-                .expect("input index checked")
-                .previous_output();
-            if &parent_outpoint == first_outpoint {
-                if is_successor_step(first_output, first_output_data, i) {
-                    return Ok(true);
-                }
-                continue;
-            }
-            let parent_index: u32 = parent_outpoint.index().unpack();
-            if parent_index == 0 {
-                candidate_parents.push((i, parent_outpoint));
-            }
-        }
-
-        if depth + 1 >= MAX_SETTLEMENT_LINEAGE_DEPTH {
-            if !candidate_parents.is_empty() {
-                capped = true;
-            }
-            continue;
-        }
-        for (i, parent_outpoint) in candidate_parents {
-            if visited.contains(&parent_outpoint) || known_invalid.contains(&parent_outpoint) {
-                continue;
-            }
-            let Some(parent_tx) = fetch_settlement_tx(
-                chain_client,
-                parent_outpoint.tx_hash().unpack(),
-                &mut fetches,
-                MAX_SETTLEMENT_LINEAGE_FETCHES,
-                &mut capped,
-            )
-            .await?
-            else {
-                break;
-            };
-            let Some(parent_output) = parent_tx.outputs().get(0) else {
-                continue;
-            };
-            if !matches_commitment_lock_prefix(&parent_output.lock(), &first_lock) {
-                continue;
-            }
-            let parent_output_data = parent_tx.outputs_data().get(0).unwrap_or_default();
-            if is_successor_step(&parent_output, parent_output_data.raw_data().as_ref(), i) {
-                queue.push_back((parent_outpoint, Some(parent_tx), depth + 1));
-            }
-        }
-    }
-
-    if !capped {
-        known_invalid.extend(visited);
-    }
-    Ok(false)
 }
 
 #[allow(dead_code)]
