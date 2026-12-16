@@ -2,7 +2,7 @@ use crate::fiber::channel::{
     ChannelActorMessage, ChannelCommand, ChannelOpenRecordStore, DEFAULT_COMMITMENT_FEE_RATE,
     DEFAULT_FEE_RATE, MAX_TLC_NUMBER_IN_FLIGHT, MIN_COMMITMENT_DELAY_EPOCHS,
 };
-use crate::fiber::fee::MAX_FUNDING_FEE_RATE;
+use crate::fiber::fee::{MAX_FUNDING_FEE_RATE, MAX_TLC_FEE_PROPORTIONAL_MILLIONTHS};
 use crate::fiber::network::get_chain_hash;
 use crate::fiber::network::onchain_upstream_removed_reason_matches;
 use crate::fiber::tests::settle_tlc_set_command_tests::create_test_channel_state_with_tlc;
@@ -15,7 +15,10 @@ use crate::{
         CkbChainMessage, CkbTxTracingResult,
     },
     fiber::{
-        config::{DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT, DEFAULT_TLC_EXPIRY_DELTA},
+        config::{
+            DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT, DEFAULT_TLC_EXPIRY_DELTA,
+            MILLI_SECONDS_PER_EPOCH,
+        },
         gossip::{GossipActorMessage, GossipMessageStore},
         graph::ChannelUpdateInfo,
         network::{
@@ -48,7 +51,8 @@ use ckb_types::{
     prelude::{Builder, Entity, Pack},
 };
 use fiber_types::{
-    ChannelFlags, HashAlgorithm, RemoveTlcFulfill, RemoveTlcReason, ShutdownInfo, TLCId,
+    ChannelFlags, ChannelOpeningStatus, Hash256, HashAlgorithm, RemoveTlcFulfill, RemoveTlcReason,
+    ShutdownInfo, TLCId,
 };
 use musig2::{PartialSignature, SecNonce};
 use ractor::{call, Actor, ActorProcessingErr, ActorRef};
@@ -3609,4 +3613,355 @@ async fn test_to_be_accepted_channels_bytes_limit() {
         .expect("peer alive")
         .expect("open channel");
     node.expect_debug_event("ChannelPendingToBeRejected").await;
+}
+
+fn make_test_open_channel_v2(
+    channel_id: Hash256,
+    funding_amount: u128,
+    commitment_delay_epochs: u64,
+) -> OpenChannelV2 {
+    let rand_privkey = gen_rand_fiber_private_key();
+    let rand_nonce = SecNonce::build(rand_privkey.as_ref())
+        .build()
+        .public_nonce();
+    OpenChannelV2 {
+        chain_hash: get_chain_hash(),
+        channel_id,
+        funding_udt_type_script: None,
+        funding_amount,
+        shutdown_script: Default::default(),
+        reserved_ckb_amount: 100_000_000_000,
+        funding_fee_rate: DEFAULT_FEE_RATE,
+        commitment_fee_rate: DEFAULT_COMMITMENT_FEE_RATE,
+        commitment_delay_epoch: EpochNumberWithFraction::new(commitment_delay_epochs, 0, 1)
+            .full_value(),
+        max_tlc_value_in_flight: 0,
+        max_tlc_number_in_flight: MAX_TLC_NUMBER_IN_FLIGHT,
+        channel_flags: ChannelFlags::empty(),
+        first_per_commitment_point: gen_rand_fiber_public_key(),
+        second_per_commitment_point: gen_rand_fiber_public_key(),
+        funding_pubkey: gen_rand_fiber_public_key(),
+        tlc_basepoint: gen_rand_fiber_public_key(),
+        initial_commitment_nonce: rand_nonce,
+        channel_announcement_nonce: None,
+        channel_features: 1,
+    }
+}
+
+#[tokio::test]
+async fn test_failing_auto_accept_offers_respect_unaccepted_limit_and_eviction() {
+    init_tracing();
+
+    // pending_channels_number_limit = 4 => unaccepted_channel_global_limit = 2.
+    // tlc_expiry_delta = 1 epoch => commitment_delay_epoch = 1 passes auto-accept,
+    // while commitment_delay_epoch = 2 fails check_tlc_delta_with_epochs.
+    let mut target = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .fiber_config_updater(|config| {
+                config.pending_channels_number_limit = Some(4);
+                config.open_channel_auto_accept_min_ckb_funding_amount = Some(50_000_000_000);
+                config.auto_accept_channel_ckb_funding_amount = Some(10_000_000_000);
+                config.tlc_expiry_delta = Some(MILLI_SECONDS_PER_EPOCH);
+            })
+            .build(),
+    )
+    .await;
+    let mut attacker = NetworkNode::new().await;
+    let mut honest = NetworkNode::new().await;
+    attacker.connect_to(&mut target).await;
+    honest.connect_to(&mut target).await;
+
+    // 1. Attacker sends 4 offers that meet the auto-accept funding threshold but fail
+    //    auto-accept parameter validation (commitment_delay_epoch = 2 > tlc_expiry_delta).
+    //    Only unaccepted_channel_global_limit (2) may enter the pending queue; the remaining
+    //    2 must be rejected rather than bypassing the unaccepted limit.
+    let mut attacker_ids = Vec::new();
+    for tag in [0xa1u8, 0xa2, 0xa3, 0xa4] {
+        let id = Hash256::from([tag; 32]);
+        attacker_ids.push(id);
+        let msg = make_test_open_channel_v2(id, 60_000_000_000, 2);
+        target
+            .network_actor
+            .send_message(NetworkActorMessage::new_event(
+                PublicNetworkEvent::FiberMessage(
+                    attacker.pubkey,
+                    FiberMessage::open_channel_v2(msg),
+                    None,
+                ),
+            ))
+            .expect("target alive");
+        if attacker_ids.len() <= 2 {
+            target
+                .expect_event(|event| {
+                    matches!(event, NetworkServiceEvent::ChannelPendingToBeAccepted(_, cid) if *cid == id)
+                })
+                .await;
+            target.expect_debug_event("ChannelAutoAcceptFailed").await;
+        } else {
+            target
+                .expect_debug_event("ChannelPendingToBeRejected")
+                .await;
+        }
+    }
+
+    // Also verify another failing auto-accept parameter check (total CKB overflow) cannot
+    // bypass unaccepted_channel_global_limit.
+    let overflow_offer =
+        make_test_open_channel_v2(Hash256::from([0xa5u8; 32]), u64::MAX as u128, 1);
+    target
+        .network_actor
+        .send_message(NetworkActorMessage::new_event(
+            PublicNetworkEvent::FiberMessage(
+                attacker.pubkey,
+                FiberMessage::open_channel_v2(overflow_offer),
+                None,
+            ),
+        ))
+        .expect("target alive");
+    target
+        .expect_debug_event("ChannelPendingToBeRejected")
+        .await;
+
+    let pending = call!(target.network_actor, |rpc_reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::GetPendingAcceptChannels(rpc_reply))
+    })
+    .expect("target alive")
+    .expect("pending channels");
+    assert_eq!(
+        pending.len(),
+        2,
+        "failing auto-accept offers must be capped at unaccepted_channel_global_limit (2)"
+    );
+
+    // 2. Honest peer with 0 offers sends a manual-accept offer: fair eviction must evict
+    //    attacker's oldest offer and admit honest peer's offer.
+    let honest_manual_id = Hash256::from([0xe1u8; 32]);
+    let honest_manual = make_test_open_channel_v2(honest_manual_id, 10_000_000_000, 1);
+    target
+        .network_actor
+        .send_message(NetworkActorMessage::new_event(
+            PublicNetworkEvent::FiberMessage(
+                honest.pubkey,
+                FiberMessage::open_channel_v2(honest_manual),
+                None,
+            ),
+        ))
+        .expect("target alive");
+    target
+        .expect_event(|event| {
+            matches!(event, NetworkServiceEvent::PendingChannelOfferExpired(cid) if *cid == attacker_ids[0])
+        })
+        .await;
+    target
+        .expect_event(|event| {
+            matches!(event, NetworkServiceEvent::ChannelPendingToBeAccepted(_, cid) if *cid == honest_manual_id)
+        })
+        .await;
+    target.expect_debug_event("ChannelAutoAcceptFailed").await;
+
+    let pending = call!(target.network_actor, |rpc_reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::GetPendingAcceptChannels(rpc_reply))
+    })
+    .expect("target alive")
+    .expect("pending channels");
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().any(|c| c.channel_id == honest_manual_id));
+    assert!(!pending.iter().any(|c| c.channel_id == attacker_ids[0]));
+
+    // 3. Honest peer sends a valid auto-accept offer: pending_channels_number_limit (4) still
+    //    has headroom (2 < 4), so it must be auto-accepted and leave the pending queue.
+    let honest_auto_id = Hash256::from([0xe2u8; 32]);
+    let honest_auto = make_test_open_channel_v2(honest_auto_id, 60_000_000_000, 1);
+    target
+        .network_actor
+        .send_message(NetworkActorMessage::new_event(
+            PublicNetworkEvent::FiberMessage(
+                honest.pubkey,
+                FiberMessage::open_channel_v2(honest_auto),
+                None,
+            ),
+        ))
+        .expect("target alive");
+    target
+        .expect_event(|event| {
+            matches!(event, NetworkServiceEvent::ChannelPendingToBeAccepted(_, cid) if *cid == honest_auto_id)
+        })
+        .await;
+    target
+        .expect_event(|event| {
+            matches!(event, NetworkServiceEvent::ChannelCreated(pubkey, _) if *pubkey == honest.pubkey)
+        })
+        .await;
+
+    let pending = call!(target.network_actor, |rpc_reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::GetPendingAcceptChannels(rpc_reply))
+    })
+    .expect("target alive")
+    .expect("pending channels");
+    assert_eq!(pending.len(), 2);
+    assert!(!pending.iter().any(|c| c.channel_id == honest_auto_id));
+}
+
+#[tokio::test]
+async fn test_accept_channel_invalid_params_preserves_offer_and_allows_retry() {
+    init_tracing();
+
+    let mut target = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .fiber_config_updater(|config| {
+                // Keep inbound offer pending manual acceptance.
+                config.open_channel_auto_accept_min_ckb_funding_amount = Some(200_000_000_000);
+            })
+            .build(),
+    )
+    .await;
+    let mut peer = NetworkNode::new().await;
+    peer.connect_to(&mut target).await;
+
+    let temp_id = Hash256::from([0xb1u8; 32]);
+    let offer = make_test_open_channel_v2(temp_id, 100_000_000_000, 1);
+    target
+        .network_actor
+        .send_message(NetworkActorMessage::new_event(
+            PublicNetworkEvent::FiberMessage(
+                peer.pubkey,
+                FiberMessage::open_channel_v2(offer),
+                None,
+            ),
+        ))
+        .expect("target alive");
+    target
+        .expect_event(|event| {
+            matches!(event, NetworkServiceEvent::ChannelPendingToBeAccepted(_, cid) if *cid == temp_id)
+        })
+        .await;
+
+    // 1. Invalid max_tlc_number_in_flight (> MAX_TLC_NUMBER_IN_FLIGHT) must fail with
+    //    InvalidParameter and preserve both the pending offer and its WaitingForPeer record.
+    let err = call!(target.network_actor, |rpc_reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::AcceptChannel(
+            AcceptChannelCommand {
+                temp_channel_id: temp_id,
+                funding_amount: 10_000_000_000,
+                shutdown_script: None,
+                max_tlc_number_in_flight: Some(MAX_TLC_NUMBER_IN_FLIGHT + 1),
+                max_tlc_value_in_flight: None,
+                min_tlc_value: None,
+                tlc_fee_proportional_millionths: None,
+                tlc_expiry_delta: None,
+            },
+            rpc_reply,
+        ))
+    })
+    .expect("target alive")
+    .expect_err("max_tlc_number_in_flight > 125 must be rejected");
+    assert!(
+        err.contains("Local max TLC number in flight"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Total CKB funding amount overflow (individual local funding passes
+    //    get_funding_and_reserved_amount, but local + remote exceeds max_ckb_amount in
+    //    check_accept_channel_parameters_for_values) must fail and preserve the pending offer.
+    let err = call!(target.network_actor, |rpc_reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::AcceptChannel(
+            AcceptChannelCommand {
+                temp_channel_id: temp_id,
+                funding_amount: (u64::MAX as u128) - 50_000_000_000,
+                shutdown_script: None,
+                max_tlc_number_in_flight: None,
+                max_tlc_value_in_flight: None,
+                min_tlc_value: None,
+                tlc_fee_proportional_millionths: None,
+                tlc_expiry_delta: None,
+            },
+            rpc_reply,
+        ))
+    })
+    .expect("target alive")
+    .expect_err("total CKB amount overflow must be rejected");
+    assert!(
+        err.contains("total funding amount"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Invalid tlc_fee_proportional_millionths must fail and preserve the pending offer.
+    let err = call!(target.network_actor, |rpc_reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::AcceptChannel(
+            AcceptChannelCommand {
+                temp_channel_id: temp_id,
+                funding_amount: 10_000_000_000,
+                shutdown_script: None,
+                max_tlc_number_in_flight: None,
+                max_tlc_value_in_flight: None,
+                min_tlc_value: None,
+                tlc_fee_proportional_millionths: Some(MAX_TLC_FEE_PROPORTIONAL_MILLIONTHS + 1),
+                tlc_expiry_delta: None,
+            },
+            rpc_reply,
+        ))
+    })
+    .expect("target alive")
+    .expect_err("invalid tlc_fee_proportional_millionths must be rejected");
+    assert!(
+        err.contains("TLC fee proportional millionths"),
+        "unexpected error: {err}"
+    );
+
+    // Offer is still present in to_be_accepted_channels and record is still WaitingForPeer.
+    let pending = call!(target.network_actor, |rpc_reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::GetPendingAcceptChannels(rpc_reply))
+    })
+    .expect("target alive")
+    .expect("pending channels");
+    assert!(
+        pending.iter().any(|c| c.channel_id == temp_id),
+        "pending offer must survive failed AcceptChannel validations"
+    );
+    let record = target.store.get_channel_open_record(&temp_id);
+    assert!(
+        record
+            .as_ref()
+            .is_some_and(|r| r.status == ChannelOpeningStatus::WaitingForPeer),
+        "expected WaitingForPeer record before retry, got {record:?}"
+    );
+
+    // 4. Retrying AcceptChannel with valid parameters succeeds and moves the ChannelOpenRecord
+    //    from temp_id to the final channel id (no orphaned WaitingForPeer record).
+    let accepted = call!(target.network_actor, |rpc_reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::AcceptChannel(
+            AcceptChannelCommand {
+                temp_channel_id: temp_id,
+                funding_amount: 10_000_000_000,
+                shutdown_script: None,
+                max_tlc_number_in_flight: Some(100),
+                max_tlc_value_in_flight: None,
+                min_tlc_value: None,
+                tlc_fee_proportional_millionths: None,
+                tlc_expiry_delta: None,
+            },
+            rpc_reply,
+        ))
+    })
+    .expect("target alive")
+    .expect("valid retry must succeed");
+
+    let pending_after = call!(target.network_actor, |rpc_reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::GetPendingAcceptChannels(rpc_reply))
+    })
+    .expect("target alive")
+    .expect("pending channels");
+    assert!(!pending_after.iter().any(|c| c.channel_id == temp_id));
+    assert!(
+        target.store.get_channel_open_record(&temp_id).is_none()
+            || accepted.new_channel_id == temp_id,
+        "temp_id ChannelOpenRecord must not remain orphaned after retry succeeds"
+    );
+    assert!(
+        target
+            .store
+            .get_channel_open_record(&accepted.new_channel_id)
+            .is_some(),
+        "final channel_id must have a ChannelOpenRecord"
+    );
 }
