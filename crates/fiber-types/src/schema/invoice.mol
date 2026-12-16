@@ -43,6 +43,10 @@ table TrampolineRouteHint {
     node_id: Bytes,
 }
 
+table JitOpenFee {
+    value: Uint128,
+}
+
 // 0 - ckb hash (Default)
 // 1 - sha256
 struct HashAlgorithm {
@@ -66,6 +70,7 @@ union InvoiceAttr {
     HashAlgorithm,
     PaymentSecret,
     TrampolineRouteHint,
+    JitOpenFee,
 }
 
 vector InvoiceAttrsVec <InvoiceAttr>;

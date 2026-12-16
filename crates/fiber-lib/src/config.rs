@@ -41,6 +41,29 @@ impl Config {
     }
 }
 
+pub(crate) fn validate_jit_udt_whitelist(
+    fiber: &FiberConfig,
+    ckb: &CkbConfig,
+    services: &[Service],
+) -> std::result::Result<(), String> {
+    if !services.contains(&Service::FIBER) || !services.contains(&Service::CkbChain) {
+        return Ok(());
+    }
+    let Some(script) = fiber.jit_udt_type_script() else {
+        return Ok(());
+    };
+    let whitelisted = ckb.udt_whitelist.as_ref().is_some_and(|wl| {
+        crate::ckb::config::UdtCfgInfosExt::find_matching_udt(wl, &script).is_some()
+    });
+    if !whitelisted {
+        return Err(
+            "invalid fiber-jit-udt-type-script: script must be configured in ckb.udt_whitelist"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize, Parser, Copy, Clone, Debug, PartialEq)]
 pub enum Service {
     #[serde(alias = "fiber", alias = "FIBER")]
@@ -261,6 +284,14 @@ pub mod native {
                 ckb.unwrap_or(CkbConfig::from(&mut args.ckb)),
             );
 
+            if let Err(err) = fiber
+                .validate()
+                .and_then(|()| super::validate_jit_udt_whitelist(&fiber, &ckb, &services))
+            {
+                error!("invalid fiber config: {err}");
+                exit(1);
+            }
+
             let (fiber, disabled_fiber) = if services.contains(&Service::FIBER) {
                 (Some(fiber), None)
             } else {
@@ -293,10 +324,13 @@ mod wasm {
 
     use super::{Config, SerializedConfig, Service};
     impl Config {
-        pub fn parse_from_str(config: impl AsRef<str>, database_prefix: Option<String>) -> Self {
+        pub fn parse_from_str(
+            config: impl AsRef<str>,
+            database_prefix: Option<String>,
+        ) -> std::result::Result<Self, String> {
             let database_prefix = database_prefix.unwrap_or("/wasm".to_string());
             let mut config_from_file = serde_yaml::from_str::<SerializedConfig>(config.as_ref())
-                .expect("valid config file format");
+                .map_err(|err| format!("invalid config file format: {err}"))?;
             if let Some(ref mut ckb) = config_from_file.ckb {
                 ckb.base_dir = Some(Some(PathBuf::from_str(&database_prefix).unwrap()));
             }
@@ -312,8 +346,8 @@ mod wasm {
             let services = config_from_file.services.clone().unwrap_or_default();
 
             if services.is_empty() {
-                panic!("Must run at least one service. Specifying services to run by command line or config file.");
-            };
+                return Err("Must run at least one service. Specifying services to run by command line or config file.".to_string());
+            }
 
             let (fiber, rpc, ckb) = {
                 let SerializedConfig {
@@ -326,7 +360,15 @@ mod wasm {
                 )
             };
 
-            let fiber_config = Some(FiberConfig::from(fiber));
+            let fiber_config = FiberConfig::from(fiber);
+            let ckb_config = CkbConfig::from(ckb);
+            fiber_config
+                .validate()
+                .and_then(|()| {
+                    super::validate_jit_udt_whitelist(&fiber_config, &ckb_config, &services)
+                })
+                .map_err(|err| format!("invalid fiber config: {err}"))?;
+            let fiber_config = Some(fiber_config);
             let (fiber, disabled_fiber) = if services.contains(&Service::FIBER) {
                 (fiber_config, None)
             } else {
@@ -336,12 +378,9 @@ mod wasm {
                 .contains(&Service::RPC)
                 .then_some(rpc)
                 .map(RpcConfig::from);
-            let ckb = services
-                .contains(&Service::CkbChain)
-                .then_some(ckb)
-                .map(CkbConfig::from);
+            let ckb = services.contains(&Service::CkbChain).then_some(ckb_config);
 
-            Self {
+            Ok(Self {
                 fiber,
                 disabled_fiber,
                 #[cfg(not(target_arch = "wasm32"))]
@@ -351,7 +390,7 @@ mod wasm {
                 base_dir: PathBuf::from_str(&database_prefix).unwrap(),
                 check_validate: false,
                 restore: None,
-            }
+            })
         }
     }
 }

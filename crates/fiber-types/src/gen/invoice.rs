@@ -4512,6 +4512,241 @@ impl molecule::prelude::Builder for TrampolineRouteHintBuilder {
     }
 }
 #[derive(Clone)]
+pub struct JitOpenFee(molecule::bytes::Bytes);
+impl ::core::fmt::LowerHex for JitOpenFee {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        use molecule::hex_string;
+        if f.alternate() {
+            write!(f, "0x")?;
+        }
+        write!(f, "{}", hex_string(self.as_slice()))
+    }
+}
+impl ::core::fmt::Debug for JitOpenFee {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        write!(f, "{}({:#x})", Self::NAME, self)
+    }
+}
+impl ::core::fmt::Display for JitOpenFee {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        write!(f, "{} {{ ", Self::NAME)?;
+        write!(f, "{}: {}", "value", self.value())?;
+        let extra_count = self.count_extra_fields();
+        if extra_count != 0 {
+            write!(f, ", .. ({} fields)", extra_count)?;
+        }
+        write!(f, " }}")
+    }
+}
+impl ::core::default::Default for JitOpenFee {
+    fn default() -> Self {
+        let v = molecule::bytes::Bytes::from_static(&Self::DEFAULT_VALUE);
+        JitOpenFee::new_unchecked(v)
+    }
+}
+impl JitOpenFee {
+    const DEFAULT_VALUE: [u8; 24] = [
+        24, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    pub const FIELD_COUNT: usize = 1;
+    pub fn total_size(&self) -> usize {
+        molecule::unpack_number(self.as_slice()) as usize
+    }
+    pub fn field_count(&self) -> usize {
+        if self.total_size() == molecule::NUMBER_SIZE {
+            0
+        } else {
+            (molecule::unpack_number(&self.as_slice()[molecule::NUMBER_SIZE..]) as usize / 4) - 1
+        }
+    }
+    pub fn count_extra_fields(&self) -> usize {
+        self.field_count() - Self::FIELD_COUNT
+    }
+    pub fn has_extra_fields(&self) -> bool {
+        Self::FIELD_COUNT != self.field_count()
+    }
+    pub fn value(&self) -> Uint128 {
+        let slice = self.as_slice();
+        let start = molecule::unpack_number(&slice[4..]) as usize;
+        if self.has_extra_fields() {
+            let end = molecule::unpack_number(&slice[8..]) as usize;
+            Uint128::new_unchecked(self.0.slice(start..end))
+        } else {
+            Uint128::new_unchecked(self.0.slice(start..))
+        }
+    }
+    pub fn as_reader<'r>(&'r self) -> JitOpenFeeReader<'r> {
+        JitOpenFeeReader::new_unchecked(self.as_slice())
+    }
+}
+impl molecule::prelude::Entity for JitOpenFee {
+    type Builder = JitOpenFeeBuilder;
+    const NAME: &'static str = "JitOpenFee";
+    fn new_unchecked(data: molecule::bytes::Bytes) -> Self {
+        JitOpenFee(data)
+    }
+    fn as_bytes(&self) -> molecule::bytes::Bytes {
+        self.0.clone()
+    }
+    fn as_slice(&self) -> &[u8] {
+        &self.0[..]
+    }
+    fn from_slice(slice: &[u8]) -> molecule::error::VerificationResult<Self> {
+        JitOpenFeeReader::from_slice(slice).map(|reader| reader.to_entity())
+    }
+    fn from_compatible_slice(slice: &[u8]) -> molecule::error::VerificationResult<Self> {
+        JitOpenFeeReader::from_compatible_slice(slice).map(|reader| reader.to_entity())
+    }
+    fn new_builder() -> Self::Builder {
+        ::core::default::Default::default()
+    }
+    fn as_builder(self) -> Self::Builder {
+        Self::new_builder().value(self.value())
+    }
+}
+#[derive(Clone, Copy)]
+pub struct JitOpenFeeReader<'r>(&'r [u8]);
+impl<'r> ::core::fmt::LowerHex for JitOpenFeeReader<'r> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        use molecule::hex_string;
+        if f.alternate() {
+            write!(f, "0x")?;
+        }
+        write!(f, "{}", hex_string(self.as_slice()))
+    }
+}
+impl<'r> ::core::fmt::Debug for JitOpenFeeReader<'r> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        write!(f, "{}({:#x})", Self::NAME, self)
+    }
+}
+impl<'r> ::core::fmt::Display for JitOpenFeeReader<'r> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        write!(f, "{} {{ ", Self::NAME)?;
+        write!(f, "{}: {}", "value", self.value())?;
+        let extra_count = self.count_extra_fields();
+        if extra_count != 0 {
+            write!(f, ", .. ({} fields)", extra_count)?;
+        }
+        write!(f, " }}")
+    }
+}
+impl<'r> JitOpenFeeReader<'r> {
+    pub const FIELD_COUNT: usize = 1;
+    pub fn total_size(&self) -> usize {
+        molecule::unpack_number(self.as_slice()) as usize
+    }
+    pub fn field_count(&self) -> usize {
+        if self.total_size() == molecule::NUMBER_SIZE {
+            0
+        } else {
+            (molecule::unpack_number(&self.as_slice()[molecule::NUMBER_SIZE..]) as usize / 4) - 1
+        }
+    }
+    pub fn count_extra_fields(&self) -> usize {
+        self.field_count() - Self::FIELD_COUNT
+    }
+    pub fn has_extra_fields(&self) -> bool {
+        Self::FIELD_COUNT != self.field_count()
+    }
+    pub fn value(&self) -> Uint128Reader<'r> {
+        let slice = self.as_slice();
+        let start = molecule::unpack_number(&slice[4..]) as usize;
+        if self.has_extra_fields() {
+            let end = molecule::unpack_number(&slice[8..]) as usize;
+            Uint128Reader::new_unchecked(&self.as_slice()[start..end])
+        } else {
+            Uint128Reader::new_unchecked(&self.as_slice()[start..])
+        }
+    }
+}
+impl<'r> molecule::prelude::Reader<'r> for JitOpenFeeReader<'r> {
+    type Entity = JitOpenFee;
+    const NAME: &'static str = "JitOpenFeeReader";
+    fn to_entity(&self) -> Self::Entity {
+        Self::Entity::new_unchecked(self.as_slice().to_owned().into())
+    }
+    fn new_unchecked(slice: &'r [u8]) -> Self {
+        JitOpenFeeReader(slice)
+    }
+    fn as_slice(&self) -> &'r [u8] {
+        self.0
+    }
+    fn verify(slice: &[u8], compatible: bool) -> molecule::error::VerificationResult<()> {
+        use molecule::verification_error as ve;
+        let slice_len = slice.len();
+        if slice_len < molecule::NUMBER_SIZE {
+            return ve!(Self, HeaderIsBroken, molecule::NUMBER_SIZE, slice_len);
+        }
+        let total_size = molecule::unpack_number(slice) as usize;
+        if slice_len != total_size {
+            return ve!(Self, TotalSizeNotMatch, total_size, slice_len);
+        }
+        if slice_len < molecule::NUMBER_SIZE * 2 {
+            return ve!(Self, HeaderIsBroken, molecule::NUMBER_SIZE * 2, slice_len);
+        }
+        let offset_first = molecule::unpack_number(&slice[molecule::NUMBER_SIZE..]) as usize;
+        if offset_first % molecule::NUMBER_SIZE != 0 || offset_first < molecule::NUMBER_SIZE * 2 {
+            return ve!(Self, OffsetsNotMatch);
+        }
+        if slice_len < offset_first {
+            return ve!(Self, HeaderIsBroken, offset_first, slice_len);
+        }
+        let field_count = offset_first / molecule::NUMBER_SIZE - 1;
+        if field_count < Self::FIELD_COUNT {
+            return ve!(Self, FieldCountNotMatch, Self::FIELD_COUNT, field_count);
+        } else if !compatible && field_count > Self::FIELD_COUNT {
+            return ve!(Self, FieldCountNotMatch, Self::FIELD_COUNT, field_count);
+        };
+        let mut offsets: Vec<usize> = slice[molecule::NUMBER_SIZE..offset_first]
+            .chunks_exact(molecule::NUMBER_SIZE)
+            .map(|x| molecule::unpack_number(x) as usize)
+            .collect();
+        offsets.push(total_size);
+        if offsets.windows(2).any(|i| i[0] > i[1]) {
+            return ve!(Self, OffsetsNotMatch);
+        }
+        Uint128Reader::verify(&slice[offsets[0]..offsets[1]], compatible)?;
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, Default)]
+pub struct JitOpenFeeBuilder {
+    pub(crate) value: Uint128,
+}
+impl JitOpenFeeBuilder {
+    pub const FIELD_COUNT: usize = 1;
+    pub fn value(mut self, v: Uint128) -> Self {
+        self.value = v;
+        self
+    }
+}
+impl molecule::prelude::Builder for JitOpenFeeBuilder {
+    type Entity = JitOpenFee;
+    const NAME: &'static str = "JitOpenFeeBuilder";
+    fn expected_length(&self) -> usize {
+        molecule::NUMBER_SIZE * (Self::FIELD_COUNT + 1) + self.value.as_slice().len()
+    }
+    fn write<W: molecule::io::Write>(&self, writer: &mut W) -> molecule::io::Result<()> {
+        let mut total_size = molecule::NUMBER_SIZE * (Self::FIELD_COUNT + 1);
+        let mut offsets = Vec::with_capacity(Self::FIELD_COUNT);
+        offsets.push(total_size);
+        total_size += self.value.as_slice().len();
+        writer.write_all(&molecule::pack_number(total_size as molecule::Number))?;
+        for offset in offsets.into_iter() {
+            writer.write_all(&molecule::pack_number(offset as molecule::Number))?;
+        }
+        writer.write_all(self.value.as_slice())?;
+        Ok(())
+    }
+    fn build(&self) -> Self::Entity {
+        let mut inner = Vec::with_capacity(self.expected_length());
+        self.write(&mut inner)
+            .unwrap_or_else(|_| panic!("{} build should be ok", Self::NAME));
+        JitOpenFee::new_unchecked(inner.into())
+    }
+}
+#[derive(Clone)]
 pub struct HashAlgorithm(molecule::bytes::Bytes);
 impl ::core::fmt::LowerHex for HashAlgorithm {
     fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
@@ -4841,7 +5076,7 @@ impl ::core::default::Default for InvoiceAttr {
 }
 impl InvoiceAttr {
     const DEFAULT_VALUE: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    pub const ITEMS_COUNT: usize = 11;
+    pub const ITEMS_COUNT: usize = 12;
     pub fn item_id(&self) -> molecule::Number {
         molecule::unpack_number(self.as_slice())
     }
@@ -4859,6 +5094,7 @@ impl InvoiceAttr {
             8 => HashAlgorithm::new_unchecked(inner).into(),
             9 => PaymentSecret::new_unchecked(inner).into(),
             10 => TrampolineRouteHint::new_unchecked(inner).into(),
+            11 => JitOpenFee::new_unchecked(inner).into(),
             _ => panic!("{}: invalid data", Self::NAME),
         }
     }
@@ -4915,7 +5151,7 @@ impl<'r> ::core::fmt::Display for InvoiceAttrReader<'r> {
     }
 }
 impl<'r> InvoiceAttrReader<'r> {
-    pub const ITEMS_COUNT: usize = 11;
+    pub const ITEMS_COUNT: usize = 12;
     pub fn item_id(&self) -> molecule::Number {
         molecule::unpack_number(self.as_slice())
     }
@@ -4933,6 +5169,7 @@ impl<'r> InvoiceAttrReader<'r> {
             8 => HashAlgorithmReader::new_unchecked(inner).into(),
             9 => PaymentSecretReader::new_unchecked(inner).into(),
             10 => TrampolineRouteHintReader::new_unchecked(inner).into(),
+            11 => JitOpenFeeReader::new_unchecked(inner).into(),
             _ => panic!("{}: invalid data", Self::NAME),
         }
     }
@@ -4969,6 +5206,7 @@ impl<'r> molecule::prelude::Reader<'r> for InvoiceAttrReader<'r> {
             8 => HashAlgorithmReader::verify(inner_slice, compatible),
             9 => PaymentSecretReader::verify(inner_slice, compatible),
             10 => TrampolineRouteHintReader::verify(inner_slice, compatible),
+            11 => JitOpenFeeReader::verify(inner_slice, compatible),
             _ => ve!(Self, UnknownItem, Self::ITEMS_COUNT, item_id),
         }?;
         Ok(())
@@ -4977,7 +5215,7 @@ impl<'r> molecule::prelude::Reader<'r> for InvoiceAttrReader<'r> {
 #[derive(Clone, Debug, Default)]
 pub struct InvoiceAttrBuilder(pub(crate) InvoiceAttrUnion);
 impl InvoiceAttrBuilder {
-    pub const ITEMS_COUNT: usize = 11;
+    pub const ITEMS_COUNT: usize = 12;
     pub fn set<I>(mut self, v: I) -> Self
     where
         I: ::core::convert::Into<InvoiceAttrUnion>,
@@ -5016,6 +5254,7 @@ pub enum InvoiceAttrUnion {
     HashAlgorithm(HashAlgorithm),
     PaymentSecret(PaymentSecret),
     TrampolineRouteHint(TrampolineRouteHint),
+    JitOpenFee(JitOpenFee),
 }
 #[derive(Debug, Clone, Copy)]
 pub enum InvoiceAttrUnionReader<'r> {
@@ -5030,6 +5269,7 @@ pub enum InvoiceAttrUnionReader<'r> {
     HashAlgorithm(HashAlgorithmReader<'r>),
     PaymentSecret(PaymentSecretReader<'r>),
     TrampolineRouteHint(TrampolineRouteHintReader<'r>),
+    JitOpenFee(JitOpenFeeReader<'r>),
 }
 impl ::core::default::Default for InvoiceAttrUnion {
     fn default() -> Self {
@@ -5078,6 +5318,9 @@ impl ::core::fmt::Display for InvoiceAttrUnion {
             InvoiceAttrUnion::TrampolineRouteHint(ref item) => {
                 write!(f, "{}::{}({})", Self::NAME, TrampolineRouteHint::NAME, item)
             }
+            InvoiceAttrUnion::JitOpenFee(ref item) => {
+                write!(f, "{}::{}({})", Self::NAME, JitOpenFee::NAME, item)
+            }
         }
     }
 }
@@ -5123,6 +5366,9 @@ impl<'r> ::core::fmt::Display for InvoiceAttrUnionReader<'r> {
             InvoiceAttrUnionReader::TrampolineRouteHint(ref item) => {
                 write!(f, "{}::{}({})", Self::NAME, TrampolineRouteHint::NAME, item)
             }
+            InvoiceAttrUnionReader::JitOpenFee(ref item) => {
+                write!(f, "{}::{}({})", Self::NAME, JitOpenFee::NAME, item)
+            }
         }
     }
 }
@@ -5140,6 +5386,7 @@ impl InvoiceAttrUnion {
             InvoiceAttrUnion::HashAlgorithm(ref item) => write!(f, "{}", item),
             InvoiceAttrUnion::PaymentSecret(ref item) => write!(f, "{}", item),
             InvoiceAttrUnion::TrampolineRouteHint(ref item) => write!(f, "{}", item),
+            InvoiceAttrUnion::JitOpenFee(ref item) => write!(f, "{}", item),
         }
     }
 }
@@ -5157,6 +5404,7 @@ impl<'r> InvoiceAttrUnionReader<'r> {
             InvoiceAttrUnionReader::HashAlgorithm(ref item) => write!(f, "{}", item),
             InvoiceAttrUnionReader::PaymentSecret(ref item) => write!(f, "{}", item),
             InvoiceAttrUnionReader::TrampolineRouteHint(ref item) => write!(f, "{}", item),
+            InvoiceAttrUnionReader::JitOpenFee(ref item) => write!(f, "{}", item),
         }
     }
 }
@@ -5213,6 +5461,11 @@ impl ::core::convert::From<PaymentSecret> for InvoiceAttrUnion {
 impl ::core::convert::From<TrampolineRouteHint> for InvoiceAttrUnion {
     fn from(item: TrampolineRouteHint) -> Self {
         InvoiceAttrUnion::TrampolineRouteHint(item)
+    }
+}
+impl ::core::convert::From<JitOpenFee> for InvoiceAttrUnion {
+    fn from(item: JitOpenFee) -> Self {
+        InvoiceAttrUnion::JitOpenFee(item)
     }
 }
 impl<'r> ::core::convert::From<ExpiryTimeReader<'r>> for InvoiceAttrUnionReader<'r> {
@@ -5272,6 +5525,11 @@ impl<'r> ::core::convert::From<TrampolineRouteHintReader<'r>> for InvoiceAttrUni
         InvoiceAttrUnionReader::TrampolineRouteHint(item)
     }
 }
+impl<'r> ::core::convert::From<JitOpenFeeReader<'r>> for InvoiceAttrUnionReader<'r> {
+    fn from(item: JitOpenFeeReader<'r>) -> Self {
+        InvoiceAttrUnionReader::JitOpenFee(item)
+    }
+}
 impl InvoiceAttrUnion {
     pub const NAME: &'static str = "InvoiceAttrUnion";
     pub fn as_bytes(&self) -> molecule::bytes::Bytes {
@@ -5287,6 +5545,7 @@ impl InvoiceAttrUnion {
             InvoiceAttrUnion::HashAlgorithm(item) => item.as_bytes(),
             InvoiceAttrUnion::PaymentSecret(item) => item.as_bytes(),
             InvoiceAttrUnion::TrampolineRouteHint(item) => item.as_bytes(),
+            InvoiceAttrUnion::JitOpenFee(item) => item.as_bytes(),
         }
     }
     pub fn as_slice(&self) -> &[u8] {
@@ -5302,6 +5561,7 @@ impl InvoiceAttrUnion {
             InvoiceAttrUnion::HashAlgorithm(item) => item.as_slice(),
             InvoiceAttrUnion::PaymentSecret(item) => item.as_slice(),
             InvoiceAttrUnion::TrampolineRouteHint(item) => item.as_slice(),
+            InvoiceAttrUnion::JitOpenFee(item) => item.as_slice(),
         }
     }
     pub fn item_id(&self) -> molecule::Number {
@@ -5317,6 +5577,7 @@ impl InvoiceAttrUnion {
             InvoiceAttrUnion::HashAlgorithm(_) => 8,
             InvoiceAttrUnion::PaymentSecret(_) => 9,
             InvoiceAttrUnion::TrampolineRouteHint(_) => 10,
+            InvoiceAttrUnion::JitOpenFee(_) => 11,
         }
     }
     pub fn item_name(&self) -> &str {
@@ -5332,6 +5593,7 @@ impl InvoiceAttrUnion {
             InvoiceAttrUnion::HashAlgorithm(_) => "HashAlgorithm",
             InvoiceAttrUnion::PaymentSecret(_) => "PaymentSecret",
             InvoiceAttrUnion::TrampolineRouteHint(_) => "TrampolineRouteHint",
+            InvoiceAttrUnion::JitOpenFee(_) => "JitOpenFee",
         }
     }
     pub fn as_reader<'r>(&'r self) -> InvoiceAttrUnionReader<'r> {
@@ -5347,6 +5609,7 @@ impl InvoiceAttrUnion {
             InvoiceAttrUnion::HashAlgorithm(item) => item.as_reader().into(),
             InvoiceAttrUnion::PaymentSecret(item) => item.as_reader().into(),
             InvoiceAttrUnion::TrampolineRouteHint(item) => item.as_reader().into(),
+            InvoiceAttrUnion::JitOpenFee(item) => item.as_reader().into(),
         }
     }
 }
@@ -5365,6 +5628,7 @@ impl<'r> InvoiceAttrUnionReader<'r> {
             InvoiceAttrUnionReader::HashAlgorithm(item) => item.as_slice(),
             InvoiceAttrUnionReader::PaymentSecret(item) => item.as_slice(),
             InvoiceAttrUnionReader::TrampolineRouteHint(item) => item.as_slice(),
+            InvoiceAttrUnionReader::JitOpenFee(item) => item.as_slice(),
         }
     }
     pub fn item_id(&self) -> molecule::Number {
@@ -5380,6 +5644,7 @@ impl<'r> InvoiceAttrUnionReader<'r> {
             InvoiceAttrUnionReader::HashAlgorithm(_) => 8,
             InvoiceAttrUnionReader::PaymentSecret(_) => 9,
             InvoiceAttrUnionReader::TrampolineRouteHint(_) => 10,
+            InvoiceAttrUnionReader::JitOpenFee(_) => 11,
         }
     }
     pub fn item_name(&self) -> &str {
@@ -5395,6 +5660,7 @@ impl<'r> InvoiceAttrUnionReader<'r> {
             InvoiceAttrUnionReader::HashAlgorithm(_) => "HashAlgorithm",
             InvoiceAttrUnionReader::PaymentSecret(_) => "PaymentSecret",
             InvoiceAttrUnionReader::TrampolineRouteHint(_) => "TrampolineRouteHint",
+            InvoiceAttrUnionReader::JitOpenFee(_) => "JitOpenFee",
         }
     }
 }
@@ -5450,6 +5716,11 @@ impl From<PaymentSecret> for InvoiceAttr {
 }
 impl From<TrampolineRouteHint> for InvoiceAttr {
     fn from(value: TrampolineRouteHint) -> Self {
+        Self::new_builder().set(value).build()
+    }
+}
+impl From<JitOpenFee> for InvoiceAttr {
+    fn from(value: JitOpenFee) -> Self {
         Self::new_builder().set(value).build()
     }
 }
