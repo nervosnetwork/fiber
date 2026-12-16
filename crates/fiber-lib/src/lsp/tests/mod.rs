@@ -6667,25 +6667,100 @@ impl Actor for HangingIdleActor {
     }
 }
 
-struct HangingRuntimeFactory;
+#[derive(Clone)]
+enum TestRuntimeMode {
+    Noop,
+    Hanging,
+    BecomesBusyAfterProbe(Arc<AtomicBool>),
+    DelayedNamedStop { name_prefix: String },
+    FailStart(String),
+}
+
+struct TestRuntimeFactory {
+    keys: Mutex<HashMap<TenantId, Privkey>>,
+    next_seed: AtomicUsize,
+    default_mode: TestRuntimeMode,
+    modes: Mutex<HashMap<TenantId, TestRuntimeMode>>,
+}
+
+impl TestRuntimeFactory {
+    fn new() -> Self {
+        Self::with_default_mode(TestRuntimeMode::Noop)
+    }
+
+    fn with_default_mode(default_mode: TestRuntimeMode) -> Self {
+        Self {
+            keys: Mutex::new(HashMap::new()),
+            next_seed: AtomicUsize::new(1),
+            default_mode,
+            modes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn set_mode(&self, tenant_id: TenantId, mode: TestRuntimeMode) {
+        self.modes.lock().unwrap().insert(tenant_id, mode);
+    }
+
+    fn key_for(&self, tenant_id: &TenantId) -> Privkey {
+        let mut keys = self.keys.lock().unwrap();
+        keys.entry(tenant_id.clone())
+            .or_insert_with(|| {
+                let seed = self.next_seed.fetch_add(1, Ordering::Relaxed) as u8;
+                Privkey::from(&[seed; 32])
+            })
+            .clone()
+    }
+}
 
 #[async_trait]
-impl TenantRuntimeFactory for HangingRuntimeFactory {
+impl TenantRuntimeFactory for TestRuntimeFactory {
     fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
+        let key = self.key_for(tenant_id);
         Ok(HostedTenantRecord {
             tenant_id: tenant_id.clone(),
             root_signer_pubkey: None,
-            tenant_pubkey: Privkey::from(&[5; 32]).pubkey(),
+            tenant_pubkey: key.pubkey(),
             created_at: 42,
             token_epoch: 0,
         })
     }
 
     async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
-        let actor = Actor::spawn(None, HangingIdleActor, ())
-            .await
-            .map_err(|e| e.to_string())?
-            .0;
+        let mode = self
+            .modes
+            .lock()
+            .unwrap()
+            .get(&record.tenant_id)
+            .cloned()
+            .unwrap_or_else(|| self.default_mode.clone());
+        let actor = match mode {
+            TestRuntimeMode::Noop => {
+                Actor::spawn(None, NoopNetworkActor, ())
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .0
+            }
+            TestRuntimeMode::Hanging => {
+                Actor::spawn(None, HangingIdleActor, ())
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .0
+            }
+            TestRuntimeMode::BecomesBusyAfterProbe(became_busy) => {
+                Actor::spawn(None, BecomesBusyAfterProbeActor { became_busy }, ())
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .0
+            }
+            TestRuntimeMode::DelayedNamedStop { name_prefix } => {
+                let actor_name = format!("{name_prefix}-{}", record.tenant_id);
+                Actor::spawn(Some(actor_name), DelayedStopActor, ())
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .0
+            }
+            TestRuntimeMode::FailStart(err) => return Err(err),
+        };
         Ok(HostedTenantRuntime::network_backed(
             record.tenant_pubkey,
             actor,
@@ -6693,9 +6768,127 @@ impl TenantRuntimeFactory for HangingRuntimeFactory {
     }
 }
 
+struct BecomesBusyAfterProbeActor {
+    became_busy: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Actor for BecomesBusyAfterProbeActor {
+    type Msg = NetworkActorMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<Self::Msg>,
+        _: (),
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        match message {
+            NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::GetHostedTenantActivity(reply),
+            )) => {
+                // Report idle on the initial probe, then simulate entering ShuttingDown
+                // before eviction confirmation arrives after A times out.
+                let _ = reply.send(Default::default());
+                self.became_busy.store(true, Ordering::Release);
+            }
+            NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::TryStopHostedTenantIfIdle(reply),
+            )) => {
+                if self.became_busy.load(Ordering::Acquire) {
+                    let _ = reply.send(Err("hosted tenant runtime is busy: 0 in-flight payments, 0 active TLCs, 1 pending channel operations".to_string()));
+                } else {
+                    myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                    let _ = reply.send(Ok(()));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+struct DelayedStopActor;
+
+#[async_trait]
+impl Actor for DelayedStopActor {
+    type Msg = NetworkActorMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<Self::Msg>,
+        _: (),
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn post_stop(
+        &self,
+        _: ActorRef<Self::Msg>,
+        _: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        match message {
+            NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::GetHostedTenantActivity(reply),
+            )) => {
+                let _ = reply.send(Default::default());
+            }
+            NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::TryStopHostedTenantIfIdle(reply),
+            )) => {
+                myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                let _ = reply.send(Ok(()));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn make_test_lsp_channel(
+    channel_id: Hash256,
+    state: crate::fiber_types::ChannelState,
+) -> crate::fiber::channel::ChannelActorState {
+    let mut channel_state = crate::fiber::tests::create_test_channel_state_with_tlc(
+        channel_id,
+        0,
+        0,
+        Hash256::from([0x11; 32]),
+        None,
+    );
+    channel_state.tlc_state.received_tlcs.tlcs.clear();
+    channel_state.remote_channel_public_keys =
+        Some(channel_state.local_channel_public_keys.clone());
+    channel_state.state = state;
+    channel_state
+}
+
 #[tokio::test(start_paused = true)]
 async fn tenant_supervisor_eviction_pass_respects_shared_deadline() {
-    let factory = Arc::new(HangingRuntimeFactory);
+    let factory = Arc::new(TestRuntimeFactory::with_default_mode(
+        TestRuntimeMode::Hanging,
+    ));
     let mut supervisor = TenantSupervisor::new(factory.clone(), 2);
     let u1 = factory.provision(&TenantId::new("u1").unwrap()).unwrap();
     let u2 = factory.provision(&TenantId::new("u2").unwrap()).unwrap();
@@ -6722,50 +6915,9 @@ async fn tenant_supervisor_eviction_pass_respects_shared_deadline() {
 
 #[tokio::test(start_paused = true)]
 async fn tenant_supervisor_hanging_oldest_tenant_does_not_starve_later_idle_candidate() {
-    struct SelectiveHangingFactory {
-        hanging_tenant: TenantId,
-    }
-
-    #[async_trait]
-    impl TenantRuntimeFactory for SelectiveHangingFactory {
-        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
-            let tag = tenant_id
-                .as_str()
-                .bytes()
-                .fold(1u8, u8::wrapping_add)
-                .max(1);
-            Ok(HostedTenantRecord {
-                tenant_id: tenant_id.clone(),
-                root_signer_pubkey: None,
-                tenant_pubkey: Privkey::from(&[tag; 32]).pubkey(),
-                created_at: 42,
-                token_epoch: 0,
-            })
-        }
-
-        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
-            let actor = if record.tenant_id == self.hanging_tenant {
-                Actor::spawn(None, HangingIdleActor, ())
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .0
-            } else {
-                Actor::spawn(None, NoopNetworkActor, ())
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .0
-            };
-            Ok(HostedTenantRuntime::network_backed(
-                record.tenant_pubkey,
-                actor,
-            ))
-        }
-    }
-
     let u1_id = TenantId::new("u1").unwrap();
-    let factory = Arc::new(SelectiveHangingFactory {
-        hanging_tenant: u1_id.clone(),
-    });
+    let factory = Arc::new(TestRuntimeFactory::new());
+    factory.set_mode(u1_id.clone(), TestRuntimeMode::Hanging);
     let mut supervisor = TenantSupervisor::new(factory.clone(), 2);
     let u1 = factory.provision(&u1_id).unwrap();
     let u2 = factory.provision(&TenantId::new("u2").unwrap()).unwrap();
@@ -6868,141 +7020,97 @@ async fn hosted_tenant_eviction_blocks_awaiting_channel_ready_and_allows_idle_ch
     .expect("activate tenant A");
 
     let channel_id = Hash256::from([0x99; 32]);
-    let mut channel_state = crate::fiber::tests::create_test_channel_state_with_tlc(
-        channel_id,
-        0,
-        0,
-        Hash256::from([0x11; 32]),
-        None,
-    );
-    channel_state.tlc_state.received_tlcs.tlcs.clear();
-    channel_state.state = ChannelState::AwaitingTxSignatures(AwaitingTxSignaturesFlags::empty());
-    tenant_a_ctx
+    let mut channel_state = make_test_lsp_channel(channel_id, ChannelState::ChannelReady);
+    let tenant_a_store = public_t
         .store
-        .insert_channel_actor_state_for_test(channel_state.clone());
+        .namespaced(NodeNamespace::hosted_tenant(tenant_a_id.as_str()));
 
     // Holding tenant A's RPC context and a clone must block both automatic and explicit eviction
-    // even if the channel itself were idle; verify lease enforcement first on an idle ChannelReady.
-    channel_state.state = ChannelState::ChannelReady;
-    tenant_a_ctx
-        .store
-        .insert_channel_actor_state_for_test(channel_state.clone());
+    // even if the channel itself is idle ChannelReady.
+    tenant_a_store.insert_channel_actor_state_for_test(channel_state.clone());
     let tenant_a_ctx_clone = tenant_a_ctx.clone();
 
-    let auto_err = match ractor::call!(service, |reply| {
-        LspServiceMessage::GetTenantRpcContext(tenant_b_id.clone(), reply)
-    })
-    .unwrap()
-    {
-        Ok(_) => panic!("held RPC context lease must block automatic eviction"),
-        Err(err) => err,
-    };
-    assert!(
-        auto_err.contains("active tenant limit 1 reached"),
-        "unexpected error: {auto_err}"
-    );
-    let explicit_err = ractor::call!(service, |reply| {
-        LspServiceMessage::EvictTenant(tenant_a_id.clone(), reply)
-    })
-    .unwrap()
-    .expect_err("held RPC context lease must block explicit eviction");
-    assert!(
-        explicit_err.contains("active RPC lease"),
-        "unexpected explicit eviction error: {explicit_err}"
-    );
+    let assert_auto_evict_blocked =
+        |service: ActorRef<LspServiceMessage>, target: TenantId, reason: &'static str| async move {
+            let err = match ractor::call!(service, |reply| {
+                LspServiceMessage::GetTenantRpcContext(target, reply)
+            })
+            .unwrap()
+            {
+                Ok(_) => panic!("{reason}"),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("active tenant limit 1 reached"),
+                "unexpected error: {err}"
+            );
+        };
+    let assert_explicit_evict_lease_blocked =
+        |service: ActorRef<LspServiceMessage>, target: TenantId, reason: &'static str| async move {
+            let err = ractor::call!(service, |reply| {
+                LspServiceMessage::EvictTenant(target, reply)
+            })
+            .unwrap()
+            .expect_err(reason);
+            assert!(
+                err.contains("active RPC lease"),
+                "unexpected explicit eviction error: {err}"
+            );
+        };
+
+    assert_auto_evict_blocked(
+        service.clone(),
+        tenant_b_id.clone(),
+        "held RPC context lease must block automatic eviction",
+    )
+    .await;
+    assert_explicit_evict_lease_blocked(
+        service.clone(),
+        tenant_a_id.clone(),
+        "held RPC context lease must block explicit eviction",
+    )
+    .await;
 
     // Dropping only the original context still leaves the clone's lease active.
     drop(tenant_a_ctx);
-    let auto_err = match ractor::call!(service, |reply| {
-        LspServiceMessage::GetTenantRpcContext(tenant_b_id.clone(), reply)
-    })
-    .unwrap()
-    {
-        Ok(_) => panic!("cloned RPC context lease must still block automatic eviction"),
-        Err(err) => err,
-    };
-    assert!(
-        auto_err.contains("active tenant limit 1 reached"),
-        "unexpected error: {auto_err}"
-    );
-    let explicit_err = ractor::call!(service, |reply| {
-        LspServiceMessage::EvictTenant(tenant_a_id.clone(), reply)
-    })
-    .unwrap()
-    .expect_err("cloned RPC context lease must still block explicit eviction");
-    assert!(
-        explicit_err.contains("active RPC lease"),
-        "unexpected explicit eviction error: {explicit_err}"
-    );
-
-    // Now test SigningCommitment (external funding wallet signing window) with all RPC leases dropped.
-    channel_state.state = ChannelState::SigningCommitment(SigningCommitmentFlags::empty());
-    tenant_a_ctx_clone
-        .store
-        .insert_channel_actor_state_for_test(channel_state.clone());
+    assert_auto_evict_blocked(
+        service.clone(),
+        tenant_b_id.clone(),
+        "cloned RPC context lease must still block automatic eviction",
+    )
+    .await;
+    assert_explicit_evict_lease_blocked(
+        service.clone(),
+        tenant_a_id.clone(),
+        "cloned RPC context lease must still block explicit eviction",
+    )
+    .await;
     drop(tenant_a_ctx_clone);
 
-    let err = match ractor::call!(service, |reply| {
-        LspServiceMessage::GetTenantRpcContext(tenant_b_id.clone(), reply)
-    })
-    .unwrap()
-    {
-        Ok(_) => panic!("SigningCommitment channel must block automatic eviction"),
-        Err(err) => err,
-    };
-    assert!(
-        err.contains("active tenant limit 1 reached"),
-        "unexpected error: {err}"
-    );
-
-    // Now test AwaitingTxSignatures with all RPC leases dropped.
-    channel_state.state = ChannelState::AwaitingTxSignatures(AwaitingTxSignaturesFlags::empty());
-    public_t
-        .store
-        .namespaced(NodeNamespace::hosted_tenant(tenant_a_id.as_str()))
-        .insert_channel_actor_state_for_test(channel_state.clone());
-
-    let err = match ractor::call!(service, |reply| {
-        LspServiceMessage::GetTenantRpcContext(tenant_b_id.clone(), reply)
-    })
-    .unwrap()
-    {
-        Ok(_) => panic!("AwaitingTxSignatures channel must block automatic eviction"),
-        Err(err) => err,
-    };
-    assert!(
-        err.contains("active tenant limit 1 reached"),
-        "unexpected error: {err}"
-    );
-
-    // Transition to AwaitingChannelReady: must also block automatic eviction.
-    channel_state.state = ChannelState::AwaitingChannelReady(AwaitingChannelReadyFlags::empty());
-    public_t
-        .store
-        .namespaced(NodeNamespace::hosted_tenant(tenant_a_id.as_str()))
-        .insert_channel_actor_state_for_test(channel_state.clone());
-
-    // At capacity 1, tenant B cannot evict tenant A while its channel is AwaitingChannelReady.
-    let err = match ractor::call!(service, |reply| {
-        LspServiceMessage::GetTenantRpcContext(tenant_b_id.clone(), reply)
-    })
-    .unwrap()
-    {
-        Ok(_) => panic!("AwaitingChannelReady channel must block eviction"),
-        Err(err) => err,
-    };
-    assert!(
-        err.contains("active tenant limit 1 reached"),
-        "unexpected error: {err}"
-    );
+    // With all RPC leases dropped, each pending handshake state must block automatic eviction.
+    for (state, reason) in [
+        (
+            ChannelState::SigningCommitment(SigningCommitmentFlags::empty()),
+            "SigningCommitment channel must block automatic eviction",
+        ),
+        (
+            ChannelState::AwaitingTxSignatures(AwaitingTxSignaturesFlags::empty()),
+            "AwaitingTxSignatures channel must block automatic eviction",
+        ),
+        (
+            ChannelState::AwaitingChannelReady(AwaitingChannelReadyFlags::empty()),
+            "AwaitingChannelReady channel must block eviction",
+        ),
+    ] {
+        channel_state.state = state;
+        tenant_a_store.insert_channel_actor_state_for_test(channel_state.clone());
+        assert_auto_evict_blocked(service.clone(), tenant_b_id.clone(), reason).await;
+    }
 
     // Once the channel transitions to idle ChannelReady and all leases are dropped,
     // tenant A can be automatically evicted for tenant B.
     channel_state.state = ChannelState::ChannelReady;
-    public_t
-        .store
-        .namespaced(NodeNamespace::hosted_tenant(tenant_a_id.as_str()))
-        .insert_channel_actor_state_for_test(channel_state);
+    tenant_a_store.insert_channel_actor_state_for_test(channel_state);
     let tenant_b_ctx = ractor::call!(service, |reply| {
         LspServiceMessage::GetTenantRpcContext(tenant_b_id.clone(), reply)
     })
@@ -7011,19 +7119,19 @@ async fn hosted_tenant_eviction_blocks_awaiting_channel_ready_and_allows_idle_ch
 
     // Verify explicit eviction on B is blocked while its lease or a clone is held, then succeeds.
     let tenant_b_ctx_clone = tenant_b_ctx.clone();
-    let explicit_err = ractor::call!(service, |reply| {
-        LspServiceMessage::EvictTenant(tenant_b_id.clone(), reply)
-    })
-    .unwrap()
-    .expect_err("held RPC context lease must block explicit eviction");
-    assert!(explicit_err.contains("active RPC lease"));
+    assert_explicit_evict_lease_blocked(
+        service.clone(),
+        tenant_b_id.clone(),
+        "held RPC context lease must block explicit eviction",
+    )
+    .await;
     drop(tenant_b_ctx);
-    let explicit_err = ractor::call!(service, |reply| {
-        LspServiceMessage::EvictTenant(tenant_b_id.clone(), reply)
-    })
-    .unwrap()
-    .expect_err("cloned RPC context lease must still block explicit eviction");
-    assert!(explicit_err.contains("active RPC lease"));
+    assert_explicit_evict_lease_blocked(
+        service.clone(),
+        tenant_b_id.clone(),
+        "cloned RPC context lease must still block explicit eviction",
+    )
+    .await;
     drop(tenant_b_ctx_clone);
 
     let evicted_b = ractor::call!(service, |reply| {
@@ -7041,56 +7149,12 @@ async fn hosted_tenant_eviction_blocks_awaiting_channel_ready_and_allows_idle_ch
 
 #[tokio::test]
 async fn lsp_service_eviction_clears_ready_tenants_when_replacement_start_fails() {
-    struct FailSecondTenantFactory {
-        fail_tenant: std::sync::Mutex<Option<TenantId>>,
-    }
-
-    #[async_trait]
-    impl TenantRuntimeFactory for FailSecondTenantFactory {
-        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
-            let tag = tenant_id
-                .as_str()
-                .bytes()
-                .fold(1u8, u8::wrapping_add)
-                .max(1);
-            Ok(HostedTenantRecord {
-                tenant_id: tenant_id.clone(),
-                root_signer_pubkey: None,
-                tenant_pubkey: Privkey::from(&[tag; 32]).pubkey(),
-                created_at: 42,
-                token_epoch: 0,
-            })
-        }
-
-        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
-            if self
-                .fail_tenant
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|id| id == &record.tenant_id)
-            {
-                return Err("simulated tenant B startup failure".to_string());
-            }
-            let actor = Actor::spawn(None, NoopNetworkActor, ())
-                .await
-                .map_err(|e| e.to_string())?
-                .0;
-            Ok(HostedTenantRuntime::network_backed(
-                record.tenant_pubkey,
-                actor,
-            ))
-        }
-    }
-
     let root = tempdir().expect("temporary directory");
     let mut config = lsp_config(root.path().join("lsp"));
     config.max_active_tenants = 1;
     let store = open_lsp_store(&config);
     let lsp_key = Privkey::from(&[9; 32]);
-    let factory = Arc::new(FailSecondTenantFactory {
-        fail_tenant: std::sync::Mutex::new(None),
-    });
+    let factory = Arc::new(TestRuntimeFactory::new());
     let service = start_test_lsp_service(
         store.clone(),
         config,
@@ -7105,7 +7169,10 @@ async fn lsp_service_eviction_clears_ready_tenants_when_replacement_start_fails(
         register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
     let tenant_b_id =
         register_authenticated_test_tenant(&service, &lsp_key, &Privkey::from(&[0x77; 32])).await;
-    *factory.fail_tenant.lock().unwrap() = Some(tenant_b_id.clone());
+    factory.set_mode(
+        tenant_b_id.clone(),
+        TestRuntimeMode::FailStart("simulated tenant B startup failure".to_string()),
+    );
 
     let status_a = ractor::call!(service, |reply| {
         LspServiceMessage::EnsureTenant(tenant_a_id.clone(), reply)
@@ -7170,60 +7237,11 @@ async fn lsp_service_eviction_clears_ready_tenants_when_replacement_start_fails(
 
 #[tokio::test(start_paused = true)]
 async fn lsp_service_isolates_shared_payment_hash_across_hosted_tenants() {
-    struct DistinctKeyRuntimeFactory {
-        keys: std::sync::Mutex<std::collections::HashMap<TenantId, Privkey>>,
-        next_seed: AtomicUsize,
-    }
-
-    impl DistinctKeyRuntimeFactory {
-        fn new() -> Self {
-            Self {
-                keys: std::sync::Mutex::new(std::collections::HashMap::new()),
-                next_seed: AtomicUsize::new(1),
-            }
-        }
-
-        fn key_for(&self, tenant_id: &TenantId) -> Privkey {
-            let mut keys = self.keys.lock().unwrap();
-            keys.entry(tenant_id.clone())
-                .or_insert_with(|| {
-                    let seed = self.next_seed.fetch_add(1, Ordering::Relaxed) as u8;
-                    Privkey::from(&[seed; 32])
-                })
-                .clone()
-        }
-    }
-
-    #[async_trait]
-    impl TenantRuntimeFactory for DistinctKeyRuntimeFactory {
-        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
-            let key = self.key_for(tenant_id);
-            Ok(HostedTenantRecord {
-                tenant_id: tenant_id.clone(),
-                root_signer_pubkey: None,
-                tenant_pubkey: key.pubkey(),
-                created_at: 42,
-                token_epoch: 0,
-            })
-        }
-
-        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
-            let actor = Actor::spawn(None, NoopNetworkActor, ())
-                .await
-                .map_err(|e| e.to_string())?
-                .0;
-            Ok(HostedTenantRuntime::network_backed(
-                record.tenant_pubkey,
-                actor,
-            ))
-        }
-    }
-
     let root = tempdir().expect("temporary directory");
     let config = lsp_config(root.path().join("lsp"));
     let store = open_lsp_store(&config);
     let lsp_key = Privkey::from(&[9; 32]);
-    let factory = Arc::new(DistinctKeyRuntimeFactory::new());
+    let factory = Arc::new(TestRuntimeFactory::new());
     let service = start_test_lsp_service(
         store.clone(),
         config,
@@ -7396,61 +7414,12 @@ async fn tenant_supervisor_evicts_least_recently_used_idle_tenant() {
 
 #[tokio::test]
 async fn lsp_service_automatic_eviction_blocked_by_pending_delivery() {
-    struct UniqueKeyFactory {
-        keys: std::sync::Mutex<std::collections::HashMap<TenantId, Privkey>>,
-        next_seed: AtomicUsize,
-    }
-
-    impl UniqueKeyFactory {
-        fn new() -> Self {
-            Self {
-                keys: std::sync::Mutex::new(std::collections::HashMap::new()),
-                next_seed: AtomicUsize::new(1),
-            }
-        }
-
-        fn key_for(&self, tenant_id: &TenantId) -> Privkey {
-            let mut keys = self.keys.lock().unwrap();
-            keys.entry(tenant_id.clone())
-                .or_insert_with(|| {
-                    let seed = self.next_seed.fetch_add(1, Ordering::Relaxed) as u8;
-                    Privkey::from(&[seed; 32])
-                })
-                .clone()
-        }
-    }
-
-    #[async_trait]
-    impl TenantRuntimeFactory for UniqueKeyFactory {
-        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
-            let key = self.key_for(tenant_id);
-            Ok(HostedTenantRecord {
-                tenant_id: tenant_id.clone(),
-                root_signer_pubkey: None,
-                tenant_pubkey: key.pubkey(),
-                created_at: 42,
-                token_epoch: 0,
-            })
-        }
-
-        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
-            let actor = Actor::spawn(None, NoopNetworkActor, ())
-                .await
-                .map_err(|e| e.to_string())?
-                .0;
-            Ok(HostedTenantRuntime::network_backed(
-                record.tenant_pubkey,
-                actor,
-            ))
-        }
-    }
-
     let root = tempdir().expect("temporary directory");
     let mut config = lsp_config(root.path().join("lsp"));
     config.max_active_tenants = 1;
     let store = open_lsp_store(&config);
     let lsp_key = Privkey::from(&[9; 32]);
-    let factory = Arc::new(UniqueKeyFactory::new());
+    let factory = Arc::new(TestRuntimeFactory::new());
     let service = start_test_lsp_service(
         store.clone(),
         config,
@@ -7528,115 +7497,14 @@ async fn lsp_service_automatic_eviction_blocked_by_pending_delivery() {
 
 #[tokio::test(start_paused = true)]
 async fn tenant_supervisor_does_not_evict_candidate_that_becomes_busy_during_wait() {
-    struct BecomesBusyAfterProbeActor {
-        became_busy: Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    #[async_trait]
-    impl Actor for BecomesBusyAfterProbeActor {
-        type Msg = NetworkActorMessage;
-        type State = ();
-        type Arguments = ();
-
-        async fn pre_start(
-            &self,
-            _: ActorRef<Self::Msg>,
-            _: (),
-        ) -> Result<Self::State, ActorProcessingErr> {
-            Ok(())
-        }
-
-        async fn handle(
-            &self,
-            myself: ActorRef<Self::Msg>,
-            message: Self::Msg,
-            _: &mut Self::State,
-        ) -> Result<(), ActorProcessingErr> {
-            match message {
-                NetworkActorMessage::Fiber(FiberActorMessage::Command(
-                    FiberActorCommand::GetHostedTenantActivity(reply),
-                )) => {
-                    // Report idle on the initial probe, then simulate entering ShuttingDown
-                    // before eviction confirmation arrives after A times out.
-                    let _ = reply.send(Default::default());
-                    self.became_busy.store(true, Ordering::Release);
-                }
-                NetworkActorMessage::Fiber(FiberActorMessage::Command(
-                    FiberActorCommand::TryStopHostedTenantIfIdle(reply),
-                )) => {
-                    if self.became_busy.load(Ordering::Acquire) {
-                        let _ = reply.send(Err("hosted tenant runtime is busy: 0 in-flight payments, 0 active TLCs, 1 pending channel operations".to_string()));
-                    } else {
-                        myself.stop(Some("hosted tenant runtime evicted".to_string()));
-                        let _ = reply.send(Ok(()));
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-    }
-
-    struct ToctouFactory {
-        hanging_tenant: TenantId,
-        racy_tenant: TenantId,
-        became_busy: Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    #[async_trait]
-    impl TenantRuntimeFactory for ToctouFactory {
-        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
-            let tag = tenant_id
-                .as_str()
-                .bytes()
-                .fold(1u8, u8::wrapping_add)
-                .max(1);
-            Ok(HostedTenantRecord {
-                tenant_id: tenant_id.clone(),
-                root_signer_pubkey: None,
-                tenant_pubkey: Privkey::from(&[tag; 32]).pubkey(),
-                created_at: 42,
-                token_epoch: 0,
-            })
-        }
-
-        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
-            let actor = if record.tenant_id == self.hanging_tenant {
-                Actor::spawn(None, HangingIdleActor, ())
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .0
-            } else if record.tenant_id == self.racy_tenant {
-                Actor::spawn(
-                    None,
-                    BecomesBusyAfterProbeActor {
-                        became_busy: self.became_busy.clone(),
-                    },
-                    (),
-                )
-                .await
-                .map_err(|e| e.to_string())?
-                .0
-            } else {
-                Actor::spawn(None, NoopNetworkActor, ())
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .0
-            };
-            Ok(HostedTenantRuntime::network_backed(
-                record.tenant_pubkey,
-                actor,
-            ))
-        }
-    }
-
     let u1_id = TenantId::new("u1").unwrap();
     let u2_id = TenantId::new("u2").unwrap();
-    let factory = Arc::new(ToctouFactory {
-        hanging_tenant: u1_id.clone(),
-        racy_tenant: u2_id.clone(),
-        became_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    });
+    let factory = Arc::new(TestRuntimeFactory::new());
+    factory.set_mode(u1_id.clone(), TestRuntimeMode::Hanging);
+    factory.set_mode(
+        u2_id.clone(),
+        TestRuntimeMode::BecomesBusyAfterProbe(Arc::new(AtomicBool::new(false))),
+    );
     let mut supervisor = TenantSupervisor::new(factory.clone(), 2);
     let u1 = factory.provision(&u1_id).unwrap();
     let u2 = factory.provision(&u2_id).unwrap();
@@ -7657,99 +7525,17 @@ async fn tenant_supervisor_does_not_evict_candidate_that_becomes_busy_during_wai
 
 #[tokio::test]
 async fn tenant_supervisor_waits_for_named_actor_teardown_before_immediate_restart() {
-    struct DelayedStopActor;
-
-    #[async_trait]
-    impl Actor for DelayedStopActor {
-        type Msg = NetworkActorMessage;
-        type State = ();
-        type Arguments = ();
-
-        async fn pre_start(
-            &self,
-            _: ActorRef<Self::Msg>,
-            _: (),
-        ) -> Result<Self::State, ActorProcessingErr> {
-            Ok(())
-        }
-
-        async fn post_stop(
-            &self,
-            _: ActorRef<Self::Msg>,
-            _: &mut Self::State,
-        ) -> Result<(), ActorProcessingErr> {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            Ok(())
-        }
-
-        async fn handle(
-            &self,
-            myself: ActorRef<Self::Msg>,
-            message: Self::Msg,
-            _: &mut Self::State,
-        ) -> Result<(), ActorProcessingErr> {
-            match message {
-                NetworkActorMessage::Fiber(FiberActorMessage::Command(
-                    FiberActorCommand::GetHostedTenantActivity(reply),
-                )) => {
-                    let _ = reply.send(Default::default());
-                }
-                NetworkActorMessage::Fiber(FiberActorMessage::Command(
-                    FiberActorCommand::TryStopHostedTenantIfIdle(reply),
-                )) => {
-                    myself.stop(Some("hosted tenant runtime evicted".to_string()));
-                    let _ = reply.send(Ok(()));
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-    }
-
-    struct NamedDelayedFactory {
-        fail_tenant: TenantId,
-        name_prefix: String,
-    }
-
-    #[async_trait]
-    impl TenantRuntimeFactory for NamedDelayedFactory {
-        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
-            let tag = tenant_id
-                .as_str()
-                .bytes()
-                .fold(1u8, u8::wrapping_add)
-                .max(1);
-            Ok(HostedTenantRecord {
-                tenant_id: tenant_id.clone(),
-                root_signer_pubkey: None,
-                tenant_pubkey: Privkey::from(&[tag; 32]).pubkey(),
-                created_at: 42,
-                token_epoch: 0,
-            })
-        }
-
-        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
-            if record.tenant_id == self.fail_tenant {
-                return Err("simulated B startup failure".to_string());
-            }
-            let actor_name = format!("{}-{}", self.name_prefix, record.tenant_id);
-            let actor = Actor::spawn(Some(actor_name), DelayedStopActor, ())
-                .await
-                .map_err(|e| e.to_string())?
-                .0;
-            Ok(HostedTenantRuntime::network_backed(
-                record.tenant_pubkey,
-                actor,
-            ))
-        }
-    }
-
     let a_id = TenantId::new("a").unwrap();
     let b_id = TenantId::new("b").unwrap();
-    let factory = Arc::new(NamedDelayedFactory {
-        fail_tenant: b_id.clone(),
-        name_prefix: format!("named-teardown-{}", crate::gen_rand_sha256_hash()),
-    });
+    let factory = Arc::new(TestRuntimeFactory::with_default_mode(
+        TestRuntimeMode::DelayedNamedStop {
+            name_prefix: format!("named-teardown-{}", crate::gen_rand_sha256_hash()),
+        },
+    ));
+    factory.set_mode(
+        b_id.clone(),
+        TestRuntimeMode::FailStart("simulated B startup failure".to_string()),
+    );
     let mut supervisor = TenantSupervisor::new(factory.clone(), 1);
     let a = factory.provision(&a_id).unwrap();
     let b = factory.provision(&b_id).unwrap();
@@ -7862,17 +7648,10 @@ async fn lsp_service_closed_vs_shutting_down_watchtower_and_online_guards() {
 
     // 1. Closed(_) channel must NOT resurrect a watchtower row and must NOT be marked online.
     let closed_channel_id = Hash256::from([0xe1; 32]);
-    let mut closed_state = crate::fiber::tests::create_test_channel_state_with_tlc(
+    tenant_store.insert_channel_actor_state_for_test(make_test_lsp_channel(
         closed_channel_id,
-        0,
-        0,
-        Hash256::from([0x11; 32]),
-        None,
-    );
-    closed_state.tlc_state.received_tlcs.tlcs.clear();
-    closed_state.remote_channel_public_keys = Some(closed_state.local_channel_public_keys.clone());
-    closed_state.state = ChannelState::Closed(CloseFlags::COOPERATIVE);
-    tenant_store.insert_channel_actor_state_for_test(closed_state);
+        ChannelState::Closed(CloseFlags::COOPERATIVE),
+    ));
 
     service
         .send_message(LspServiceMessage::TenantChannelOnline(
@@ -7891,19 +7670,10 @@ async fn lsp_service_closed_vs_shutting_down_watchtower_and_online_guards() {
     // 2. ShuttingDown(WAITING_COMMITMENT_CONFIRMATION) must STILL create a watchtower row
     //    (even though ChannelState::is_closed() is true), while NEVER marking online.
     let shutting_down_channel_id = Hash256::from([0xe2; 32]);
-    let mut shutting_down_state = crate::fiber::tests::create_test_channel_state_with_tlc(
+    tenant_store.insert_channel_actor_state_for_test(make_test_lsp_channel(
         shutting_down_channel_id,
-        0,
-        0,
-        Hash256::from([0x12; 32]),
-        None,
-    );
-    shutting_down_state.tlc_state.received_tlcs.tlcs.clear();
-    shutting_down_state.remote_channel_public_keys =
-        Some(shutting_down_state.local_channel_public_keys.clone());
-    shutting_down_state.state =
-        ChannelState::ShuttingDown(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION);
-    tenant_store.insert_channel_actor_state_for_test(shutting_down_state);
+        ChannelState::ShuttingDown(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION),
+    ));
 
     service
         .send_message(LspServiceMessage::TenantChannelOnline(

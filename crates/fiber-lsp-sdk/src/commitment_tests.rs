@@ -4320,8 +4320,9 @@ async fn external_funding_status_result_handler_timeout_tlc_and_single_output_se
     );
 }
 
+#[cfg(feature = "json")]
 #[tokio::test]
-async fn inferred_outbound_refund_signs_full_local_refund_rejects_remote_credit_and_persists_only_on_sign(
+async fn hosted_session_inferred_outbound_refund_rejects_remote_credit_and_persists_only_on_confirm(
 ) {
     let f = Fixture::new(false).await;
     f.sign(false, 0, f.opening()).await;
@@ -4339,26 +4340,45 @@ async fn inferred_outbound_refund_signs_full_local_refund_rejects_remote_credit_
     };
     f.sign(true, 1, outgoing).await;
 
-    // Removing the pending outbound TLC while crediting remote_amount must be rejected.
+    // Build both candidate requests before moving `f.root` into `HostedSession`.
     let remote_credit = SettlementData {
         local_amount: f.parameters.local_amount - f.tlc_amount(),
         remote_amount: f.parameters.remote_amount + f.tlc_amount(),
         tlcs: vec![],
     };
     let (bad_content, bad_context) = f.request(true, 2, remote_credit).await;
-    assert!(f
-        .signer
-        .prepare_commitment_allowing_outbound_refunds(bad_content, bad_context, 1_000)
-        .await
-        .is_err());
-
-    // Preparing a full local refund and abandoning it must leave the payment Pending in storage.
     let (refund_content, refund_context) = f.request(true, 2, f.opening()).await;
-    let abandoned = f
-        .signer
-        .prepare_commitment_allowing_outbound_refunds(refund_content, refund_context, 1_000)
+    let (refund_content_2, refund_context_2) = f.request(true, 2, f.opening()).await;
+
+    let channel_id = fiber_types::Hash256::from([1; 32]);
+    let mut directory = HostedSessionState::default();
+    directory
+        .bindings
+        .insert(channel_id, f.signer.channel_key_id());
+    let mut session = HostedSession::new(f.root)
+        .with_state(directory)
+        .with_policy(SigningPolicy::Manual);
+
+    // Removing the pending outbound TLC while crediting remote_amount must be rejected.
+    let err = session
+        .handle_channel_status(channel_id, rpc_status(bad_content, bad_context), 1_000)
         .await
-        .expect("full local refund preparation must succeed");
+        .expect_err("crediting remote_amount without authorization must be rejected");
+    assert!(
+        matches!(err, SessionError::Signer(SignerError::InvalidContent(_))),
+        "expected invalid commitment rejection for remote credit, got {err:?}"
+    );
+
+    // Preparing a full local refund via HostedSession and abandoning it must leave Pending on reload.
+    let abandoned = session
+        .handle_channel_status(
+            channel_id,
+            rpc_status(refund_content, refund_context),
+            1_000,
+        )
+        .await
+        .expect("HostedSession must prepare inferred outbound refund");
+    assert!(matches!(abandoned, ProcessOutcome::NeedConfirmation(_)));
     drop(abandoned);
 
     let (_, state_after_abandon) = f.signer.load_signing_state().await.unwrap();
@@ -4375,20 +4395,26 @@ async fn inferred_outbound_refund_signs_full_local_refund_rejects_remote_credit_
         "abandoning prepared inferred refund must not persist cancellation early"
     );
 
-    // Signing the full local refund must succeed and persist Resolution::Cancel on reload.
-    let (refund_content, refund_context) = f.request(true, 2, f.opening()).await;
-    let prepared = f
-        .signer
-        .prepare_commitment_allowing_outbound_refunds(refund_content, refund_context, 1_000)
+    // Re-preparing and confirming through HostedSession must sign and persist Resolution::Cancel.
+    let outcome = session
+        .handle_channel_status(
+            channel_id,
+            rpc_status(refund_content_2, refund_context_2),
+            1_000,
+        )
         .await
-        .expect("full local refund preparation must succeed");
-    f.signer
-        .sign_commitment(prepared, 1_000)
+        .expect("HostedSession must prepare inferred outbound refund");
+    let ProcessOutcome::NeedConfirmation(pending) = outcome else {
+        panic!("expected NeedConfirmation under Manual policy");
+    };
+    let submit = session
+        .confirm(pending, 1_000)
         .await
-        .expect("full local refund must sign");
+        .expect("HostedSession must sign inferred outbound refund");
+    assert!(matches!(submit, SubmitParams::Channel(_)));
 
-    let (_, state_after_sign) = f.signer.load_signing_state().await.unwrap();
-    let payment_after_sign = state_after_sign
+    let (_, state_after_confirm) = f.signer.load_signing_state().await.unwrap();
+    let payment_after_confirm = state_after_confirm
         .commitment
         .expect("commitment state persisted")
         .payments
@@ -4396,7 +4422,7 @@ async fn inferred_outbound_refund_signs_full_local_refund_rejects_remote_credit_
         .find(|p| p.terms.payment_hash == payment_hash)
         .expect("outbound payment present");
     assert_eq!(
-        payment_after_sign.resolution,
+        payment_after_confirm.resolution,
         crate::commitment::Resolution::Cancel,
         "signing inferred outbound refund must persist cancellation"
     );
@@ -4454,80 +4480,4 @@ async fn cancelled_inbound_invoice_allows_first_tlc_refund_only_and_rejects_diff
         "retired TLC or invoice replay",
     )
     .await;
-}
-
-#[cfg(feature = "json")]
-#[tokio::test]
-async fn hosted_session_prepares_and_signs_inferred_outbound_refund_without_explicit_cancellation()
-{
-    let f = Fixture::new(false).await;
-    f.sign(false, 0, f.opening()).await;
-    f.sign(true, 0, f.opening()).await;
-
-    let outbound_terms = f.terms(false);
-    let payment_hash = outbound_terms.payment_hash;
-    f.signer.authorize_payment(outbound_terms).await.unwrap();
-
-    // Commit the outbound TLC on the remote lane without calling authorize_cancellation.
-    let outgoing = SettlementData {
-        local_amount: f.parameters.local_amount - f.tlc_amount(),
-        remote_amount: f.parameters.remote_amount,
-        tlcs: vec![f.tlc(false, true)],
-    };
-    f.sign(true, 1, outgoing).await;
-
-    let (refund_content, refund_context) = f.request(true, 2, f.opening()).await;
-    let status = rpc_status(refund_content, refund_context);
-
-    let channel_id = fiber_types::Hash256::from([1; 32]);
-    let mut directory = HostedSessionState::default();
-    directory
-        .bindings
-        .insert(channel_id, f.signer.channel_key_id());
-    let mut session = HostedSession::new(f.root)
-        .with_state(directory)
-        .with_policy(SigningPolicy::Manual);
-
-    // HostedSession must prepare the valid full local refund without explicit cancellation.
-    let outcome = session
-        .handle_channel_status(channel_id, status, 1_000)
-        .await
-        .expect("HostedSession must prepare inferred outbound refund");
-    let ProcessOutcome::NeedConfirmation(pending) = outcome else {
-        panic!("expected NeedConfirmation under Manual policy");
-    };
-
-    // Before confirmation, cancellation must not yet be persisted in storage.
-    let (_, state_before_confirm) = f.signer.load_signing_state().await.unwrap();
-    let payment_before = state_before_confirm
-        .commitment
-        .expect("commitment state persisted")
-        .payments
-        .into_iter()
-        .find(|p| p.terms.payment_hash == payment_hash)
-        .expect("outbound payment present");
-    assert_eq!(
-        payment_before.resolution,
-        crate::commitment::Resolution::Pending
-    );
-
-    // Confirming through HostedSession must sign and persist Resolution::Cancel.
-    let submit = session
-        .confirm(pending, 1_000)
-        .await
-        .expect("HostedSession must sign inferred outbound refund");
-    assert!(matches!(submit, SubmitParams::Channel(_)));
-
-    let (_, state_after_confirm) = f.signer.load_signing_state().await.unwrap();
-    let payment_after = state_after_confirm
-        .commitment
-        .expect("commitment state persisted")
-        .payments
-        .into_iter()
-        .find(|p| p.terms.payment_hash == payment_hash)
-        .expect("outbound payment present");
-    assert_eq!(
-        payment_after.resolution,
-        crate::commitment::Resolution::Cancel
-    );
 }
