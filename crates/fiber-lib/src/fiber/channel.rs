@@ -1326,11 +1326,14 @@ where
             }
         };
 
-        let channel_update = if error_code.is_update() {
-            state.try_create_channel_update_message()
-        } else {
-            None
-        };
+        // The payer may relay an update attached to this error. Do not attach
+        // one when its announcement cannot be queried by other peers.
+        let channel_update =
+            if error_code.is_update() && state.can_broadcast_public_channel_gossip() {
+                state.try_create_channel_update_message()
+            } else {
+                None
+            };
         error!(
             "Generating TlcErr from error {:?} to error_code {:?} for channel {}",
             error,
@@ -7392,10 +7395,8 @@ impl ChannelActorState {
     }
 
     fn try_create_channel_update_message(&mut self) -> Option<ChannelUpdate> {
-        // The payer republishes an update attached to a TLC error on its own.
-        // Do not attach one if peers cannot query its channel announcement.
-        if !self.can_broadcast_public_channel_gossip() {
-            debug!("Ignoring channel update without a queryable announcement");
+        if !self.is_public() {
+            debug!("Ignoring non-public channel update");
             return None;
         }
 

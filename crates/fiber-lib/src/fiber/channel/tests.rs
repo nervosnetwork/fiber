@@ -55,7 +55,7 @@ impl Actor for NoticeChannelMailbox {
 }
 
 #[tokio::test]
-async fn test_oversized_public_channel_ready_does_not_broadcast_standalone_update() {
+async fn test_oversized_public_channel_becomes_ready_without_gossip() {
     use ckb_types::prelude::{Builder, Entity};
 
     let mut context = crate::ChannelTestContext::gen().await;
@@ -145,6 +145,17 @@ async fn test_oversized_public_channel_ready_does_not_broadcast_standalone_updat
         .expect("public channel")
         .channel_update
         .is_none());
+
+    // The channel is already funded: inability to relay its announcement must
+    // not prevent it from becoming locally ready. This network handle has no
+    // public-gossip capability, so an attempted broadcast also fails the test.
+    state.network = Some(FiberActorRef::from_fiber(&network));
+    state.funding_tx_confirmed_at = Some((Default::default(), 0, 1));
+    state.state = ChannelState::AwaitingChannelReady(AwaitingChannelReadyFlags::CHANNEL_READY);
+    state.maybe_public_channel_is_ready(&myself);
+    assert!(matches!(state.state, ChannelState::ChannelReady));
+    assert!(state.scheduled_channel_update_handle.is_none());
+
     network.stop(None);
     network_task.await.expect("network mailbox stopped");
     myself.stop(None);
