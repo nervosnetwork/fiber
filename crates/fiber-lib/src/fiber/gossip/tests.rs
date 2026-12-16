@@ -181,3 +181,475 @@ where
         &self.extended_store.actor
     }
 }
+
+fn signed_node_announcement(seed: u8, timestamp: u64, feature_padding: usize) -> NodeAnnouncement {
+    use fiber_types::{FeatureVector, Privkey};
+
+    let mut privkey_bytes = [0u8; 32];
+    privkey_bytes[31] = seed.max(1);
+    let privkey = Privkey::from(privkey_bytes);
+    let pubkey = privkey.pubkey();
+    let peer_id = PeerId::from_public_key(&crate::fiber::types::pubkey_to_tentacle(pubkey));
+    let addr: tentacle::multiaddr::Multiaddr =
+        format!("/ip4/1.2.3.4/tcp/8228/p2p/{}", peer_id.to_base58())
+            .parse()
+            .expect("valid public multiaddr");
+    NodeAnnouncement::new_signed(
+        "test-node".into(),
+        FeatureVector::from(vec![0u8; feature_padding]),
+        vec![addr],
+        &privkey,
+        get_chain_hash(),
+        timestamp,
+        0,
+        Default::default(),
+        "0.11.0".to_string(),
+    )
+}
+
+fn oversized_channel_announcement(seed: u8, script_args_len: usize) -> ChannelAnnouncement {
+    use ckb_types::{
+        packed::{OutPoint, Script},
+        prelude::{Builder, Pack},
+    };
+    use fiber_types::{Privkey, SchnorrSignature};
+
+    let mut privkey1 = [0u8; 32];
+    privkey1[31] = seed.max(1);
+    let mut privkey2 = [0u8; 32];
+    privkey2[30] = seed.max(1);
+    let sk1 = Privkey::from(privkey1);
+    let sk2 = Privkey::from(privkey2);
+    let tx_hash = [seed; 32];
+    let outpoint = OutPoint::new_builder()
+        .tx_hash(tx_hash.pack())
+        .index(0u32)
+        .build();
+    let script = Script::new_builder()
+        .args(vec![0u8; script_args_len].pack())
+        .build();
+    let pk1 = sk1.pubkey();
+    let pk2 = sk2.pubkey();
+    let xonly = secp256k1::XOnlyPublicKey::from_slice(&pk1.0[1..33]).expect("xonly pubkey");
+    let mut announcement = ChannelAnnouncement::new_unsigned(
+        &pk1,
+        &pk2,
+        outpoint,
+        get_chain_hash(),
+        &xonly,
+        10_000,
+        Some(script),
+    );
+    let msg = announcement.message_to_sign();
+    announcement.node1_signature = Some(sk1.sign(msg));
+    announcement.node2_signature = Some(sk2.sign(msg));
+    announcement.ckb_signature = Some(SchnorrSignature::from_slice(&[1u8; 64]).unwrap());
+    announcement
+}
+
+struct NoopGossipActor;
+
+#[async_trait::async_trait]
+impl Actor for NoopGossipActor {
+    type Msg = GossipActorMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        _: Self::Msg,
+        _: &mut (),
+    ) -> Result<(), ActorProcessingErr> {
+        Ok(())
+    }
+}
+
+struct CountingStore<S> {
+    inner: S,
+    get_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl<S: GossipMessageStore> GossipMessageStore for CountingStore<S> {
+    fn get_broadcast_messages(
+        &self,
+        after_cursor: &Cursor,
+        limit: usize,
+    ) -> Vec<BroadcastMessageWithTimestamp> {
+        self.get_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.get_broadcast_messages(after_cursor, limit)
+    }
+
+    fn get_broadcast_messages_reverse(
+        &self,
+        before_cursor: Option<&Cursor>,
+        limit: usize,
+    ) -> Vec<BroadcastMessageWithTimestamp> {
+        self.inner
+            .get_broadcast_messages_reverse(before_cursor, limit)
+    }
+
+    fn get_broadcast_message_with_cursor(
+        &self,
+        cursor: &Cursor,
+    ) -> Option<BroadcastMessageWithTimestamp> {
+        self.inner.get_broadcast_message_with_cursor(cursor)
+    }
+
+    fn get_latest_broadcast_message_cursor(&self) -> Option<Cursor> {
+        self.inner.get_latest_broadcast_message_cursor()
+    }
+
+    fn get_latest_channel_announcement_timestamp(&self, outpoint: &OutPoint) -> Option<u64> {
+        self.inner
+            .get_latest_channel_announcement_timestamp(outpoint)
+    }
+
+    fn get_latest_channel_update_timestamp(
+        &self,
+        outpoint: &OutPoint,
+        is_node1: bool,
+    ) -> Option<u64> {
+        self.inner
+            .get_latest_channel_update_timestamp(outpoint, is_node1)
+    }
+
+    fn get_latest_node_announcement_timestamp(&self, node_id: &Pubkey) -> Option<u64> {
+        self.inner.get_latest_node_announcement_timestamp(node_id)
+    }
+
+    fn delete_broadcast_message(&self, cursor: &Cursor) {
+        self.inner.delete_broadcast_message(cursor);
+    }
+
+    fn save_channel_announcement(&self, timestamp: u64, channel_announcement: ChannelAnnouncement) {
+        self.inner
+            .save_channel_announcement(timestamp, channel_announcement);
+    }
+
+    fn save_channel_update(&self, channel_update: ChannelUpdate) {
+        self.inner.save_channel_update(channel_update);
+    }
+
+    fn save_node_announcement(&self, node_announcement: NodeAnnouncement) {
+        self.inner.save_node_announcement(node_announcement);
+    }
+
+    fn get_channel_timestamps_iter(&self) -> impl IntoIterator<Item = (OutPoint, [u64; 3])> {
+        self.inner.get_channel_timestamps_iter()
+    }
+
+    fn delete_channel_timestamps(&self, outpoint: &OutPoint) {
+        self.inner.delete_channel_timestamps(outpoint);
+    }
+}
+
+#[tokio::test]
+async fn test_insert_rejects_oversized_announcements_before_queueing() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+            .await
+            .expect("spawn mock chain actor");
+    let (gossip_actor, _gossip_handle) = Actor::spawn(None, NoopGossipActor, ())
+        .await
+        .expect("spawn noop gossip actor");
+    let mut state = ExtendedGossipMessageStoreState::new(
+        false,
+        ChannelUpdateRateLimitConfig::default(),
+        store,
+        gossip_actor,
+        Arc::new(AtomicU64::new(0)),
+        chain_actor,
+        MockCkbChainClient::new(shared_state),
+    );
+    let peer = gen_rand_fiber_public_key();
+    let now = now_timestamp_as_millis_u64();
+
+    // 1. Validly signed, publicly addressed oversized NodeAnnouncement is rejected before queueing
+    //    without penalizing legacy relays.
+    let valid_oversized = signed_node_announcement(1, now, MAX_NODE_ANNOUNCEMENT_BYTES);
+    assert!(valid_oversized.verify());
+    let valid_msg = BroadcastMessage::NodeAnnouncement(valid_oversized.clone());
+    assert!(broadcast_message_encoded_len(&valid_msg) > MAX_NODE_ANNOUNCEMENT_BYTES);
+    let err = state
+        .insert_message_to_be_saved_list(&peer, &valid_msg)
+        .await
+        .expect_err("oversized node announcement must be rejected before queueing");
+    assert!(matches!(
+        err,
+        GossipMessageProcessingError::OversizedLegacyNodeAnnouncement(_, _)
+    ));
+    assert_eq!(err.violation(), None);
+    assert!(state.messages_to_be_saved.is_empty());
+
+    // Active sync advances past validly signed legacy oversized announcements without banning.
+    let active_res = state
+        .save_active_sync_messages(&peer, vec![valid_msg.clone()])
+        .await;
+    assert!(matches!(
+        active_res,
+        ActiveSyncSaveMessagesResult::Validated(cursor) if cursor == valid_oversized.cursor()
+    ));
+
+    // 2. Present-but-invalid signature oversized NodeAnnouncement incurs a ban violation.
+    let mut bad_sig = signed_node_announcement(2, now, MAX_NODE_ANNOUNCEMENT_BYTES);
+    bad_sig.signature = valid_oversized.signature;
+    assert!(bad_sig.signature.is_some());
+    assert!(!bad_sig.verify());
+    let bad_sig_msg = BroadcastMessage::NodeAnnouncement(bad_sig);
+    let err = state
+        .insert_message_to_be_saved_list(&peer, &bad_sig_msg)
+        .await
+        .expect_err("bad-signature oversized announcement must fail");
+    assert!(matches!(
+        err,
+        GossipMessageProcessingError::MessageTooLarge(_, _)
+    ));
+    assert_eq!(
+        err.violation(),
+        Some(GossipViolation::InvalidBroadcastMessage)
+    );
+    assert!(state.messages_to_be_saved.is_empty());
+
+    // 3. Future-dated oversized NodeAnnouncement preserves the MessageTooNew clock-skew penalty.
+    let future_oversized = signed_node_announcement(
+        3,
+        now + MAX_BROADCAST_MESSAGE_TIMESTAMP_DRIFT_MILLIS + 10_000,
+        MAX_NODE_ANNOUNCEMENT_BYTES,
+    );
+    let err = state
+        .insert_message_to_be_saved_list(
+            &peer,
+            &BroadcastMessage::NodeAnnouncement(future_oversized),
+        )
+        .await
+        .expect_err("future oversized announcement must fail");
+    assert!(matches!(
+        err,
+        GossipMessageProcessingError::MessageTooNew(_, _)
+    ));
+    assert_eq!(
+        err.violation(),
+        Some(GossipViolation::PolicyRejectedMessage)
+    );
+
+    // 4. Oversized ChannelAnnouncement is rejected before queueing with ban violation.
+    let oversized_ca = oversized_channel_announcement(4, MAX_CHANNEL_ANNOUNCEMENT_BYTES);
+    let oversized_ca_msg = BroadcastMessage::ChannelAnnouncement(oversized_ca);
+    assert!(broadcast_message_encoded_len(&oversized_ca_msg) > MAX_CHANNEL_ANNOUNCEMENT_BYTES);
+    let err = state
+        .insert_message_to_be_saved_list(&peer, &oversized_ca_msg)
+        .await
+        .expect_err("oversized channel announcement must be rejected before queueing");
+    assert!(matches!(
+        err,
+        GossipMessageProcessingError::MessageTooLarge(_, _)
+    ));
+    assert_eq!(
+        err.violation(),
+        Some(GossipViolation::InvalidBroadcastMessage)
+    );
+    assert!(state.messages_to_be_saved.is_empty());
+}
+
+#[test]
+fn test_passive_filter_results_respect_frame_limit_and_default_burst() {
+    let now = now_timestamp_as_millis_u64();
+    let messages: Vec<BroadcastMessageWithTimestamp> = (1..=60u8)
+        .map(|i| {
+            BroadcastMessageWithTimestamp::NodeAnnouncement(signed_node_announcement(
+                i,
+                now.saturating_sub(60_000) + i as u64,
+                3_500,
+            ))
+        })
+        .collect();
+    let updates = GossipMessageUpdates::new(messages);
+
+    // Passing usize::MAX must still clamp each encoded frame to MAX_SERVICE_PROTOCOAL_DATA_SIZE.
+    let max_batches = updates.create_broadcast_messages_filter_results_with_limit(usize::MAX);
+    assert!(max_batches.len() > 1);
+    assert_eq!(
+        max_batches.iter().map(|b| b.messages.len()).sum::<usize>(),
+        60
+    );
+    for batch in &max_batches {
+        let bytes = GossipMessage::BroadcastMessagesFilterResult(batch.clone())
+            .to_molecule_bytes()
+            .len();
+        assert!(bytes <= MAX_SERVICE_PROTOCOAL_DATA_SIZE);
+    }
+
+    // Default packing caps each frame to MAX_OUTBOUND_GOSSIP_FRAME_BYTES (64 KiB),
+    // so consecutive frames pass through default GossipPolicyState without dropping batch 1.
+    let default_batches = updates.create_broadcast_messages_filter_results();
+    assert!(default_batches.len() >= 3);
+    let mut policy = GossipPolicyState::default();
+    let mut delayed = DelayedGossipMessageQueue::new(policy.outbound_delay_queue_capacity());
+    let peer = gen_rand_fiber_public_key();
+    for (idx, batch) in default_batches.iter().take(2).enumerate() {
+        let msg = GossipMessage::BroadcastMessagesFilterResult(batch.clone());
+        let encoded_len = msg.clone().to_molecule_bytes().len();
+        assert!(encoded_len <= MAX_OUTBOUND_GOSSIP_FRAME_BYTES);
+        let outcome = reserve_or_delay_outbound_message(&mut policy, &mut delayed, &peer, msg, 0);
+        assert!(
+            outcome.is_ok(),
+            "consecutive passive frame {idx} ({encoded_len} B) must not be dropped under default burst"
+        );
+    }
+
+    // A custom burst smaller than a single valid announcement must still emit the singleton frame.
+    let single = GossipMessageUpdates::new(vec![BroadcastMessageWithTimestamp::NodeAnnouncement(
+        signed_node_announcement(77, now, 2_500),
+    )]);
+    let single_batches = single.create_broadcast_messages_filter_results_with_limit(1_500);
+    assert_eq!(single_batches.len(), 1);
+    assert_eq!(single_batches[0].messages.len(), 1);
+}
+
+#[test]
+fn test_active_get_bounds_frame_size_and_skips_legacy_oversized_records() {
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let base_ts = now_timestamp_as_millis_u64().saturating_sub(100_000);
+
+    // 15 legacy oversized NodeAnnouncements followed by 40 valid ~3.5 KiB NodeAnnouncements.
+    for i in 1..=15u8 {
+        store.save_node_announcement(signed_node_announcement(
+            i,
+            base_ts + i as u64,
+            MAX_NODE_ANNOUNCEMENT_BYTES,
+        ));
+    }
+    for i in 16..=55u8 {
+        store.save_node_announcement(signed_node_announcement(i, base_ts + i as u64, 3_500));
+    }
+
+    let counting = CountingStore {
+        inner: store,
+        get_calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let policy = GossipPolicyState::default();
+    let frame_limit = outbound_frame_byte_limit(&policy);
+
+    // count = 1 must skip all 15 legacy oversized records in a single DB scan and return 1 valid record.
+    let first =
+        bounded_get_broadcast_messages_result(1, &counting, &Cursor::default(), 1, frame_limit);
+    assert_eq!(first.messages.len(), 1);
+    assert_eq!(counting.get_calls.load(Ordering::Relaxed), 1);
+
+    // Two consecutive packed pages stay <= 64 KiB and pass through default GossipPolicyState.
+    let page1 =
+        bounded_get_broadcast_messages_result(2, &counting, &Cursor::default(), 100, frame_limit);
+    assert!(!page1.messages.is_empty());
+    assert!(page1.messages.len() < 25);
+    let page1_msg = GossipMessage::GetBroadcastMessagesResult(page1.clone());
+    assert!(page1_msg.clone().to_molecule_bytes().len() <= MAX_OUTBOUND_GOSSIP_FRAME_BYTES);
+
+    let last_cursor = match page1.messages.last().expect("non-empty page") {
+        BroadcastMessage::NodeAnnouncement(na) => na.cursor(),
+        _ => unreachable!(),
+    };
+    let page2 = bounded_get_broadcast_messages_result(3, &counting, &last_cursor, 100, frame_limit);
+    assert!(!page2.messages.is_empty());
+    let page2_msg = GossipMessage::GetBroadcastMessagesResult(page2);
+    assert!(page2_msg.clone().to_molecule_bytes().len() <= MAX_OUTBOUND_GOSSIP_FRAME_BYTES);
+
+    let mut live_policy = GossipPolicyState::default();
+    let mut delayed = DelayedGossipMessageQueue::new(live_policy.outbound_delay_queue_capacity());
+    let peer = gen_rand_fiber_public_key();
+    assert!(
+        reserve_or_delay_outbound_message(&mut live_policy, &mut delayed, &peer, page1_msg, 0)
+            .expect("page1 admitted")
+            .is_some()
+    );
+    assert!(
+        reserve_or_delay_outbound_message(&mut live_policy, &mut delayed, &peer, page2_msg, 0)
+            .expect("page2 delayed cleanly under default burst")
+            .is_none()
+    );
+}
+
+#[test]
+fn test_query_result_bounds_repeated_queries_and_fits_honest_dependency_batch() {
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let base_ts = now_timestamp_as_millis_u64().saturating_sub(100_000);
+    let frame_limit = outbound_frame_byte_limit(&GossipPolicyState::default());
+
+    // Store MAX_DEPENDENCY_QUERIES_PER_REQUEST distinct near-max ChannelAnnouncements (~3.5 KiB each).
+    let mut dep_queries = Vec::new();
+    for i in 1..=(MAX_DEPENDENCY_QUERIES_PER_REQUEST as u8) {
+        let ca = oversized_channel_announcement(
+            i,
+            fiber_types::MAX_CHANNEL_ANNOUNCEMENT_UDT_SCRIPT_BYTES - 100,
+        );
+        assert!(
+            broadcast_message_encoded_len(&BroadcastMessage::ChannelAnnouncement(ca.clone()))
+                <= MAX_CHANNEL_ANNOUNCEMENT_BYTES
+        );
+        dep_queries.push(BroadcastMessageQuery {
+            flags: BroadcastMessageQueryFlags::ChannelAnnouncement,
+            channel_outpoint: ca.channel_outpoint.clone(),
+        });
+        store.save_channel_announcement(base_ts + i as u64, ca);
+    }
+
+    // Honest dependency query batch always fits in a single frame with zero missing queries.
+    let dep_reply =
+        bounded_query_broadcast_messages_result(1, &store, dep_queries.clone(), frame_limit);
+    assert_eq!(dep_reply.messages.len(), MAX_DEPENDENCY_QUERIES_PER_REQUEST);
+    assert!(dep_reply.missing_queries.is_empty());
+    let dep_bytes = GossipMessage::QueryBroadcastMessagesResult(dep_reply)
+        .to_molecule_bytes()
+        .len();
+    assert!(dep_bytes <= MAX_OUTBOUND_GOSSIP_FRAME_BYTES);
+
+    // 1,000 repeated queries for one valid ChannelAnnouncement stay within the frame budget
+    // and report omitted entries in missing_queries.
+    let repeated_queries = vec![dep_queries[0].clone(); MAX_NUM_OF_BROADCAST_MESSAGES as usize];
+    let repeated_reply =
+        bounded_query_broadcast_messages_result(2, &store, repeated_queries, frame_limit);
+    assert!(!repeated_reply.messages.is_empty());
+    assert_eq!(
+        repeated_reply.messages.len() + repeated_reply.missing_queries.len(),
+        MAX_NUM_OF_BROADCAST_MESSAGES as usize
+    );
+    let repeated_bytes = GossipMessage::QueryBroadcastMessagesResult(repeated_reply)
+        .to_molecule_bytes()
+        .len();
+    assert!(repeated_bytes <= MAX_OUTBOUND_GOSSIP_FRAME_BYTES);
+}
+
+#[test]
+fn test_reserve_or_delay_rejects_oversized_gossip_frame() {
+    let now = now_timestamp_as_millis_u64();
+    let oversized_batch = BroadcastMessagesFilterResult::new(
+        (1..=40u8)
+            .map(|i| {
+                BroadcastMessage::NodeAnnouncement(signed_node_announcement(
+                    i,
+                    now + i as u64,
+                    3_600,
+                ))
+            })
+            .collect(),
+    );
+    let msg = GossipMessage::BroadcastMessagesFilterResult(oversized_batch);
+    assert!(msg.clone().to_molecule_bytes().len() > MAX_SERVICE_PROTOCOAL_DATA_SIZE);
+
+    let mut policy = GossipPolicyState::default();
+    let mut delayed = DelayedGossipMessageQueue::new(policy.outbound_delay_queue_capacity());
+    let peer = gen_rand_fiber_public_key();
+    assert!(
+        reserve_or_delay_outbound_message(&mut policy, &mut delayed, &peer, msg, 0).is_err(),
+        "outbound payloads above MAX_SERVICE_PROTOCOAL_DATA_SIZE must be rejected before queueing"
+    );
+    assert!(delayed.messages.is_empty());
+}

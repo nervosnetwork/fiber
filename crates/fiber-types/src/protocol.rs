@@ -22,6 +22,17 @@ use std::time::Duration;
 
 /// The size of a serialized cursor in bytes.
 pub const CURSOR_SIZE: usize = 45;
+/// Maximum Molecule-encoded `BroadcastMessage::NodeAnnouncement` size accepted by gossip.
+/// Untrusted nodes can sign announcements without on-chain funding, so each record must stay small.
+pub const MAX_NODE_ANNOUNCEMENT_BYTES: usize = 4 * 1024;
+/// Maximum Molecule-encoded `BroadcastMessage::ChannelAnnouncement` size accepted by gossip.
+/// Real CKB/xUDT channel announcements are ~525 bytes; capping at 4 KiB leaves ample room for UDT
+/// scripts while ensuring every valid announcement fits comfortably inside all gossip envelopes.
+pub const MAX_CHANNEL_ANNOUNCEMENT_BYTES: usize = 4 * 1024;
+/// Maximum Molecule-encoded `udt_type_script` size accepted for channel funding.
+/// Guarantees every public channel's `ChannelAnnouncement` stays well below
+/// `MAX_CHANNEL_ANNOUNCEMENT_BYTES`.
+pub const MAX_CHANNEL_ANNOUNCEMENT_UDT_SCRIPT_BYTES: usize = 3 * 1024;
 pub use feature_bits::*;
 
 type Secp256k1Signature = secp256k1::ecdsa::Signature;

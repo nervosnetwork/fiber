@@ -243,6 +243,14 @@ pub(crate) fn check_open_channel_parameters(
     max_tlc_number_in_flight: u64,
 ) -> ProcessingChannelResult {
     if let Some(udt_type_script) = udt_type_script {
+        let script_len = udt_type_script.as_slice().len();
+        if script_len > fiber_types::MAX_CHANNEL_ANNOUNCEMENT_UDT_SCRIPT_BYTES {
+            return Err(ProcessingChannelError::InvalidParameter(format!(
+                "UDT type script size {} exceeds maximum {} bytes",
+                script_len,
+                fiber_types::MAX_CHANNEL_ANNOUNCEMENT_UDT_SCRIPT_BYTES,
+            )));
+        }
         if !check_udt_script(udt_type_script) {
             return Err(ProcessingChannelError::InvalidParameter(format!(
                 "Invalid UDT type script: {:?}",

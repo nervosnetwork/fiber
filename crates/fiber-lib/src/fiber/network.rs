@@ -7710,6 +7710,18 @@ where
                     get_udt_whitelist(),
                     env!("CARGO_PKG_VERSION").to_string(),
                 );
+                let encoded_len = super::gossip::broadcast_message_encoded_len(
+                    &fiber_types::BroadcastMessage::NodeAnnouncement(announcement.clone()),
+                );
+                if encoded_len > fiber_types::MAX_NODE_ANNOUNCEMENT_BYTES {
+                    error!(
+                        encoded_len,
+                        max_encoded_len = fiber_types::MAX_NODE_ANNOUNCEMENT_BYTES,
+                        "Cannot publish node announcement: configured addresses or UDT list is too large"
+                    );
+                    self.public.last_node_announcement_message = None;
+                    return None;
+                }
                 debug!(
                     "Created new node announcement message: {:?}, previous {:?}",
                     &announcement, self.public.last_node_announcement_message

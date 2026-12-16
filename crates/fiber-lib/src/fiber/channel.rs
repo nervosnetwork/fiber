@@ -7736,6 +7736,14 @@ impl ChannelActorState {
         if let Some(udt_type_script) = udt_type_script {
             crate::rpc::channel::validate_packed_script_hash_type(udt_type_script)
                 .map_err(ProcessingChannelError::InvalidParameter)?;
+            let script_len = udt_type_script.as_slice().len();
+            if script_len > fiber_types::MAX_CHANNEL_ANNOUNCEMENT_UDT_SCRIPT_BYTES {
+                return Err(ProcessingChannelError::InvalidParameter(format!(
+                    "UDT type script size {} exceeds maximum {} bytes",
+                    script_len,
+                    fiber_types::MAX_CHANNEL_ANNOUNCEMENT_UDT_SCRIPT_BYTES,
+                )));
+            }
         }
 
         if local_max_tlc_number_in_flight > MAX_TLC_NUMBER_IN_FLIGHT {

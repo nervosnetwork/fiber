@@ -14221,6 +14221,42 @@ fn check_accept_channel_parameters_rejects_non_udt_total_capacity_overflow() {
 }
 
 #[test]
+fn check_open_channel_parameters_rejects_oversized_udt_type_script() {
+    let oversized_script = Some(
+        Script::new_builder()
+            .args(vec![0u8; fiber_types::MAX_CHANNEL_ANNOUNCEMENT_UDT_SCRIPT_BYTES].pack())
+            .build(),
+    );
+    expect_invalid_parameter(
+        check_open_channel_parameters(
+            &oversized_script,
+            &Script::default(),
+            100_000_000_000,
+            DEFAULT_FEE_RATE,
+            DEFAULT_COMMITMENT_FEE_RATE,
+            EpochNumberWithFraction::new(MIN_COMMITMENT_DELAY_EPOCHS, 0, 1).full_value(),
+            MAX_TLC_NUMBER_IN_FLIGHT,
+        ),
+        "UDT type script size",
+    );
+    expect_invalid_parameter(
+        ChannelActorState::check_accept_channel_parameters_for_values(
+            0,
+            0,
+            100_000_000_000,
+            100_000_000_000,
+            DEFAULT_COMMITMENT_FEE_RATE,
+            &oversized_script,
+            &Script::default(),
+            &Script::default(),
+            MAX_TLC_NUMBER_IN_FLIGHT,
+            MAX_TLC_NUMBER_IN_FLIGHT,
+        ),
+        "UDT type script size",
+    );
+}
+
+#[test]
 fn check_open_channel_parameters_rejects_commitment_fee_overflow() {
     let udt_type_script = Some(script_with_large_args());
     let err = check_open_channel_parameters(
