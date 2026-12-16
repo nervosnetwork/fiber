@@ -14,6 +14,7 @@ use crate::rpc::utils::rpc_error;
 #[cfg(feature = "lsp")]
 use crate::rpc::utils::RpcResultExt;
 use crate::{gen_rand_sha256_hash, handle_actor_call, log_and_error, FiberConfig};
+use ckb_types::packed::Script;
 use fiber_types::{FeatureVector, Privkey};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -83,6 +84,8 @@ pub struct InvoiceBackend<S> {
     keypair: Option<(PublicKey, SecretKey)>,
     currency: Option<Currency>,
     node_features: Option<FeatureVector>,
+    jit_lsp_pubkey: Option<PublicKey>,
+    jit_udt_type_script: Option<Script>,
     trampoline_route_hint: Option<PublicKey>,
     /// Hosted tenants must supply `payment_hash` or `payment_preimage` so the
     /// LSP does not generate and store a settle secret.
@@ -107,36 +110,42 @@ impl<S> InvoiceBackend<S> {
         fiber_actor: Option<FiberActorRef>,
         config: Option<FiberConfig>,
     ) -> Self {
-        let (keypair, currency, node_features) = if let Some(config) = config {
-            let kp = config
-                .read_or_generate_secret_key()
-                .expect("read or generate secret key");
-            let private_key: Privkey = <[u8; 32]>::try_from(kp.as_ref())
-                .expect("valid length for key")
-                .into();
-            let secio_kp = SecioKeyPair::from(kp);
-            let keypair = (
-                PublicKey::from_slice(secio_kp.public_key().inner_ref()).expect("valid public key"),
-                private_key.into(),
-            );
+        let (keypair, currency, node_features, jit_lsp_pubkey, jit_udt_type_script) =
+            if let Some(config) = config {
+                let kp = config
+                    .read_or_generate_secret_key()
+                    .expect("read or generate secret key");
+                let private_key: Privkey = <[u8; 32]>::try_from(kp.as_ref())
+                    .expect("valid length for key")
+                    .into();
+                let secio_kp = SecioKeyPair::from(kp);
+                let keypair = (
+                    PublicKey::from_slice(secio_kp.public_key().inner_ref())
+                        .expect("valid public key"),
+                    private_key.into(),
+                );
 
-            // restrict currency to be the same as network
-            let currency = config.currency();
+                // restrict currency to be the same as network
+                let currency = config.currency();
 
-            (
-                Some(keypair),
-                Some(currency),
-                Some(config.gen_node_features()),
-            )
-        } else {
-            (None, None, None)
-        };
+                (
+                    Some(keypair),
+                    Some(currency),
+                    Some(config.gen_node_features()),
+                    config.jit_lsp_pubkey().map(Into::into),
+                    config.jit_udt_type_script(),
+                )
+            } else {
+                (None, None, None, None, None)
+            };
         Self {
             store,
             fiber_actor,
             keypair,
             currency,
             node_features,
+            jit_lsp_pubkey,
+            jit_udt_type_script,
             trampoline_route_hint: None,
             require_client_payment_lock: false,
         }
@@ -267,7 +276,7 @@ where
                     .lsp()
                     .as_ref()
                     .ok_or_else(|| rpc_error("hosted LSP service is not enabled"))?;
-                let (invoice, preimage_opt) = backend.build_invoice(params)?;
+                let (invoice, preimage_opt) = backend.build_invoice(params).await?;
                 crate::lsp::LspInvoiceRegistration::validate_invoice_terms(
                     &invoice,
                     tenant.public_node_id,
@@ -369,7 +378,7 @@ impl<S> InvoiceBackend<S>
 where
     S: InvoiceStore + Send + Sync + 'static,
 {
-    fn build_invoice(
+    async fn build_invoice(
         &self,
         params: NewInvoiceParams,
     ) -> Result<(InternalCkbInvoice, Option<fiber_types::Hash256>), ErrorObjectOwned> {
@@ -450,7 +459,47 @@ where
         };
 
         if let Some(node_id) = self.trampoline_route_hint {
+            // Hosted invoices name Public T and do not quote a JIT open fee.
             invoice_builder = invoice_builder.trampoline_route_hint(node_id);
+        } else {
+            let invoice_udt = params
+                .udt_type_script
+                .clone()
+                .map(ckb_types::packed::Script::from);
+            // JIT terms follow the registered asset. A CKB registration does not
+            // mark a UDT invoice, and a UDT registration does not mark a CKB invoice.
+            let jit_asset_matches = self.jit_udt_type_script == invoice_udt;
+            if jit_asset_matches && params.allow_trampoline_routing != Some(false) {
+                if let Some(lsp_pubkey) = self.jit_lsp_pubkey {
+                    if params.allow_mpp == Some(true) {
+                        return error("JIT channel invoices do not support multi-part payments");
+                    }
+                    if !self
+                        .node_features
+                        .as_ref()
+                        .is_some_and(|features| features.supports_trampoline_routing())
+                    {
+                        return error("Node does not support trampoline routing, please enable trampoline routing feature");
+                    }
+                    let acked_fee = match &self.fiber_actor {
+                        Some(fiber_actor) => {
+                            let message = |rpc_reply| {
+                                FiberActorMessage::new_command(
+                                    FiberActorCommand::GetJitInvoiceTerms(rpc_reply),
+                                )
+                            };
+                            handle_actor_call!(fiber_actor, message, params)?
+                        }
+                        None => return error("network actor not initialized"),
+                    };
+                    // A UDT invoice quotes 0. The CKB open fee is not added to the token amount.
+                    let open_fee = if invoice_udt.is_some() { 0 } else { acked_fee };
+                    invoice_builder = invoice_builder
+                        .trampoline_route_hint(lsp_pubkey)
+                        .jit_open_fee(open_fee)
+                        .allow_trampoline_routing(true);
+                }
+            }
         }
 
         let final_expiry_delta = params.final_expiry_delta.unwrap_or(MIN_TLC_EXPIRY_DELTA);
@@ -510,7 +559,7 @@ where
         &self,
         params: NewInvoiceParams,
     ) -> Result<InvoiceResult, ErrorObjectOwned> {
-        let (invoice, preimage_opt) = self.build_invoice(params)?;
+        let (invoice, preimage_opt) = self.build_invoice(params).await?;
         self.insert_built_invoice(invoice, preimage_opt)
     }
 

@@ -42,9 +42,101 @@ not reassigned to other messages. Remaining messages retain their existing IDs:
 | 25 | ShutdownV2 |
 | 26 | ClosingSignedV2 |
 | 27 | TxCompleteV2 |
+| 28 | JitChannelRegister |
 
 Malformed messages, including removed wire IDs, are rejected before dispatch.
 The onion/trampoline packet version is independent of the channel protocol.
+
+`JitChannelRegister` is a session-scoped message, not a channel operation. A
+receiver sends it after `Init` to a peer that advertised the optional
+`JIT_CHANNEL` feature (bit 9). `funding_udt_type_script` is empty for CKB and
+set to one UDT type script for a UDT registration. A receiver registers one
+asset for the session. `jit_udt_type_script` must also match an entry in
+`ckb.udt_whitelist`. `max_amount` is the largest inbound payment the receiver
+wants, in shannons for CKB and in that UDT's units for a UDT. The receiver
+sends `open_fee` as 0. The liquidity node ignores the message unless JIT
+service is enabled. A UDT registration is accepted only when the script is the
+UDT that node is configured to fund, is whitelisted in `ckb.udt_whitelist`,
+`jit_udt_max_funding` is positive, and `jit_udt_ckb_capacity` covers the
+protocol reserved cell capacity. When it accepts a CKB registration, it
+sends `JitChannelRegister` back with an empty script, the same `max_amount`,
+and `open_fee` set to its configured CKB fee, in shannons. When it accepts a
+UDT registration, it echoes that script and sets `open_fee` to 0. The CKB open
+fee is not quoted on a UDT invoice and is not added to the UDT amount. Silence
+is a rejection, including a script the liquidity node does not fund or a CKB
+registration sent to a liquidity node configured for UDT only (`jit_udt_type_script`
+set and `jit_max_funding` unset/0). If the
+node can fund a CKB channel and the CKB fee was not configured, it rejects the
+CKB registration. Explicit 0 charges nothing. The payer pays the CKB fee only
+to the invoice's `trampoline_route_hint`, and only when `max_fee_amount` or
+`max_fee_rate` is set. A payer that sets neither does not pay a non-zero open
+fee. The liquidity node requires the CKB fee only when it has to open a CKB
+channel. A UDT open charges 0. A channel that can already forward the payment
+is paid a normal routing fee. A higher payer fee cap does not increase the
+open fee. The receiver quotes the acknowledged fee only when it is within
+`jit_max_open_fee`; unset accepts only 0. A non-zero open fee on a UDT
+registration is rejected.
+The receiver auto-accepts one private two-way open of the registered asset from
+that peer at a time, only after that acknowledgement, and only when
+`jit_max_amount` is set and the funder's inbound amount is positive and within
+it. For CKB
+that amount is the funding amount above reserved cell capacity. For UDT,
+`OpenChannelV2.funding_amount` is the token amount and `reserved_ckb_amount`
+is the CKB locked for the cell. The receiver contributes no tokens and only
+the CKB cell reserve on its side, the same reserve a normal UDT accept derives
+from its shutdown script. Public, one-way, and externally funded opens are
+aborted, as is an asset that does not match the registration. A CKB
+registration does not accept a UDT open. The liquidity node also refuses a
+payment below `jit_min_amount` (for CKB) or `jit_udt_min_amount` (for UDT),
+above `max_amount`, or a multi-part payment. A receiver disconnect
+before the funding signatures are sent abandons the open and fails the payment.
+The liquidity node opens at most `jit_max_inflight_opens` channels at once (default 8)
+and fails a payment that arrives while that many opens are still unconfirmed. A later
+payment to the same receiver waits until the open sized for an earlier payment has
+finished. It does not share that earlier funding. Once the open is ready, that balance
+stays reserved for its payment until the payment finishes, and the next payment opens
+its own channel. An existing private channel of the same asset that can forward
+the amount is used instead of opening another. A CKB open is sized as the payment
+plus the reserved cell capacity plus `jit_inbound_cushion` shannons, capped by
+`jit_max_funding`. That cushion is not applied to UDT. A UDT open sets
+`funding_amount` to the token amount, with no token cushion, and locks the
+protocol reserved CKB capacity when that reserve is within `jit_udt_ckb_capacity`
+shannons. `jit_udt_max_funding` caps the token amount. `jit_udt_min_amount` sets
+the smallest UDT payment that will open a channel.
+
+### Timeouts and recovery
+
+An open starts only when the remaining TLC expiry covers funding setup (3
+minutes), four confirmations at an assumed 30 seconds each, two minutes after
+the channel is ready, and the payment's final TLC expiry delta. Otherwise the
+payment fails and no channel is opened. That budget is checked once, before the
+open.
+
+Before our funding signature is sent, the funding timeout (default 24 hours
+from channel creation) aborts a stalled open. A receiver disconnect, an upstream
+TLC removal, or a failed open does the same: the channel is abandoned, the
+payment fails, and the in-flight slot is freed.
+
+After our funding signature is sent, including while the channel waits to
+become ready, the open stays. A broadcast funding transaction is traced until
+four confirmations, a failed transaction, or a spent funding input. An
+unbroadcast transaction has no JIT timer. A receiver disconnect leaves that open
+and its payment in place and fails only payments queued behind it.
+
+Removing the upstream TLC after the open can no longer be abandoned fails the
+payment immediately. The channel stays tracked, occupies one
+`jit_max_inflight_opens` slot, and blocks the next open to that receiver until
+the channel is ready or the funding actor stops. When the channel becomes ready
+after that TLC is gone, the reservation is dropped. A later payment uses the
+ready channel when it can forward, and opens another channel when it cannot.
+
+Restart restores an in-flight open, its queue, and its reservation while the
+upstream TLC is still held. When that TLC is already gone, JIT tracking drops
+the open. The funding channel can still confirm, and a new payment to that
+receiver is refused while the channel is still opening.
+
+A watchtower settles TLCs on-chain, including the upstream TLC on the channel
+into the liquidity node. The funding transaction stays with the tracer.
 
 ## Channel establishment
 

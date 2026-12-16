@@ -51,6 +51,83 @@ const MAX_TRAMPOLINE_HOPS_LIMIT: u16 = 5;
 const DEFAULT_MAX_FEE_RATE: u64 = 5;
 pub(crate) const MAX_FEE_RATE_DENOMINATOR: u128 = 1000;
 
+fn split_trampoline_hop_hints(hints: Vec<HopHint>) -> (Vec<Pubkey>, Vec<HopHint>) {
+    let mut trampoline = Vec::new();
+    let mut routes = Vec::new();
+    for hint in hints {
+        // Zero outpoint: trampoline to this pubkey. The channel does not exist yet.
+        if hint.channel_outpoint == OutPoint::default() {
+            trampoline.push(hint.pubkey);
+        } else {
+            routes.push(hint);
+        }
+    }
+    (trampoline, routes)
+}
+
+/// Fee cap for one payment.
+///
+/// A non-zero JIT open fee requires an explicit `max_fee_amount` or `max_fee_rate`,
+/// and that ceiling has to cover the open fee.
+fn payment_max_fee(
+    amount: u128,
+    open_fee: u128,
+    requested_max_fee: Option<u128>,
+    max_fee_rate: Option<u64>,
+) -> Result<u128, String> {
+    let rate = max_fee_rate.unwrap_or(DEFAULT_MAX_FEE_RATE) as u128;
+    if open_fee == 0 {
+        let rate_cap = calculate_fee_with_base(amount, rate, MAX_FEE_RATE_DENOMINATOR)?;
+        return Ok(match requested_max_fee {
+            Some(requested) => requested.min(rate_cap),
+            None => rate_cap,
+        });
+    }
+
+    if requested_max_fee.is_none() && max_fee_rate.is_none() {
+        return Err(
+            "invoice JIT open fee requires max_fee_amount or max_fee_rate; set one to pay it"
+                .to_string(),
+        );
+    }
+
+    if let Some(requested) = requested_max_fee {
+        if requested < open_fee {
+            return Err(format!(
+                "max_fee_amount is below the invoice JIT open fee: {requested} < {open_fee}"
+            ));
+        }
+    }
+
+    if let Some(explicit_rate) = max_fee_rate {
+        let rate_cap =
+            calculate_fee_with_base(amount, explicit_rate as u128, MAX_FEE_RATE_DENOMINATOR)?;
+        if rate_cap < open_fee {
+            return Err(format!(
+                "max fee rate does not cover the invoice JIT open fee: {rate_cap} < {open_fee}"
+            ));
+        }
+        return Ok(match requested_max_fee {
+            Some(requested) => requested.min(rate_cap),
+            None => rate_cap,
+        });
+    }
+
+    let routed_amount = amount.checked_add(open_fee).ok_or_else(|| {
+        format!("amount + JIT open fee overflow: amount = {amount}, open_fee = {open_fee}")
+    })?;
+    let routing_allowance = calculate_fee_with_base(routed_amount, rate, MAX_FEE_RATE_DENOMINATOR)?;
+    let total = routing_allowance.checked_add(open_fee).ok_or_else(|| {
+        format!(
+            "routing allowance + JIT open fee overflow: routing = {routing_allowance}, open_fee = {open_fee}"
+        )
+    })?;
+    Ok(match requested_max_fee {
+        Some(requested) => requested.min(total),
+        None => total,
+    })
+}
+
 fn check_trampoline_outgoing_tlc_expiry(
     session: &mut PaymentSession,
     hops: &[PaymentHopData],
@@ -412,21 +489,6 @@ impl SendPaymentCommand {
             }
         }
 
-        let trampoline_hops = command.trampoline_hops.or_else(|| {
-            let hinted_lsp: Pubkey = invoice.as_ref()?.trampoline_route_hint().copied()?.into();
-            if source == Some(hinted_lsp) {
-                None
-            } else if let Some(local_lsp) = hosted_lsp {
-                if local_lsp == hinted_lsp {
-                    Some(vec![local_lsp])
-                } else {
-                    Some(vec![local_lsp, hinted_lsp])
-                }
-            } else {
-                Some(vec![hinted_lsp])
-            }
-        });
-
         fn validate_field<T: PartialEq + Clone>(
             field: Option<T>,
             invoice_field: Option<T>,
@@ -459,15 +521,9 @@ impl SendPaymentCommand {
             "amount",
         )?;
 
-        let max_fee_rate = command.max_fee_rate.unwrap_or(DEFAULT_MAX_FEE_RATE) as u128;
-        let max_fee_amount_by_rate =
-            calculate_fee_with_base(amount, max_fee_rate, MAX_FEE_RATE_DENOMINATOR)?;
-
-        let max_fee_amount = match command.max_fee_amount {
-            Some(max_fee_amount) => Some(max_fee_amount.min(max_fee_amount_by_rate)),
-            None => Some(max_fee_amount_by_rate),
-        };
-
+        // Resolve the asset before quoting a JIT open fee. The open fee is a CKB
+        // amount, in shannons. A UDT invoice quotes 0, so the fee is not added
+        // to the token amount. A non-zero fee on a UDT payment is rejected.
         let udt_type_script = match validate_field(
             command.udt_type_script.clone(),
             invoice.as_ref().and_then(|i| i.udt_type_script().cloned()),
@@ -477,6 +533,19 @@ impl SendPaymentCommand {
             Err(e) if e == "udt_type_script is missing" => None,
             Err(e) => return Err(e),
         };
+        let open_fee = invoice
+            .as_ref()
+            .and_then(|inv| inv.jit_open_fee())
+            .unwrap_or(0);
+        if udt_type_script.is_some() && open_fee != 0 {
+            return Err("JIT open fee is only valid for CKB payments".to_string());
+        }
+        let max_fee_amount = Some(payment_max_fee(
+            amount,
+            open_fee,
+            command.max_fee_amount,
+            command.max_fee_rate,
+        )?);
 
         // check htlc expiry delta and limit are both valid if it is set
         let final_tlc_expiry_delta = match invoice.as_ref() {
@@ -532,11 +601,14 @@ impl SendPaymentCommand {
             (payment_hash, Some(preimage))
         };
 
-        let hop_hints = command.hop_hints.unwrap_or_default();
-        if !hop_hints.is_empty()
-            && invoice
-                .as_ref()
-                .is_some_and(|inv| !inv.allow_trampoline_routing())
+        let (command_trampoline, hop_hints) = match command.hop_hints {
+            Some(hints) => split_trampoline_hop_hints(hints),
+            None => (Vec::new(), Vec::new()),
+        };
+        if invoice
+            .as_ref()
+            .is_some_and(|inv| !inv.allow_trampoline_routing())
+            && (!hop_hints.is_empty() || !command_trampoline.is_empty())
         {
             return Err("invoice does not support hop hints".to_string());
         }
@@ -567,6 +639,55 @@ impl SendPaymentCommand {
         if let Some(payment_secret) = payment_secret {
             let records = custom_records.get_or_insert_with(PaymentCustomRecords::default);
             BasicMppPaymentData::new(payment_secret, amount).write(records);
+        }
+
+        // Explicit hops win. A zero-outpoint hop hint is the next source.
+        // Otherwise the invoice trampoline hint is used: a hosted payer inserts
+        // its own LSP in front of a foreign hint, and the hinted LSP itself
+        // does not trampoline back to itself. A UDT invoice keeps that hint
+        // only when it does not quote a CKB open fee.
+        let trampoline_hops = if let Some(hops) = command.trampoline_hops {
+            Some(hops)
+        } else if !command_trampoline.is_empty() {
+            Some(command_trampoline)
+        } else {
+            invoice.as_ref().and_then(|inv| {
+                if udt_type_script.is_some() && inv.jit_open_fee().is_some_and(|fee| fee != 0) {
+                    return None;
+                }
+                let hinted_lsp = Pubkey::from(inv.trampoline_route_hint().copied()?);
+                if source == Some(hinted_lsp) {
+                    None
+                } else if let Some(local_lsp) = hosted_lsp {
+                    if local_lsp == hinted_lsp {
+                        Some(vec![local_lsp])
+                    } else {
+                        Some(vec![local_lsp, hinted_lsp])
+                    }
+                } else {
+                    Some(vec![hinted_lsp])
+                }
+            })
+        };
+        if invoice
+            .as_ref()
+            .is_some_and(|invoice| invoice.jit_open_fee().is_some())
+        {
+            let Some(provider) = invoice
+                .as_ref()
+                .and_then(|invoice| invoice.trampoline_route_hint().copied().map(Pubkey::from))
+            else {
+                return Err("JIT open fee requires the invoice trampoline route hint".to_string());
+            };
+            let pays_provider = trampoline_hops
+                .as_ref()
+                .and_then(|hops| hops.last())
+                .is_some_and(|hop| *hop == provider);
+            if !pays_provider {
+                return Err(
+                    "JIT open fee must be paid to the invoice trampoline route hint".to_string(),
+                );
+            }
         }
 
         SendPaymentDataBuilder::new(target, amount, payment_hash)
@@ -1042,6 +1163,14 @@ pub struct PaymentActorState {
     // result arrives, the channel's persisted state may not own the attempt yet.
     // On restart those mailboxes disappear and durable channel ownership wins.
     pending_add_results: HashSet<u64>,
+    // Set after the liquidity node rejects a route that omitted the invoice open fee.
+    charge_jit_open_fee: bool,
+    // Set after the liquidity node rejects a zero-open-fee route with FeeInsufficient
+    // (e.g. forwarding over an existing channel with a non-zero routing fee rate).
+    probe_jit_routing_fee: bool,
+    // Set when that bounded probe is still short of the channel fee. The next
+    // route gives the liquidity node the rest of the payer's fee cap.
+    probe_jit_routing_fee_at_cap: bool,
 }
 
 impl PaymentActorState {
@@ -1059,8 +1188,48 @@ impl PaymentActorState {
             processed_closed_adds: HashSet::new(),
             attempts_with_retry_work: HashSet::new(),
             pending_add_results: HashSet::new(),
+            charge_jit_open_fee: false,
+            probe_jit_routing_fee: false,
+            probe_jit_routing_fee_at_cap: false,
         }
     }
+}
+
+fn invoice_jit_open_fee(session: &PaymentSession) -> u128 {
+    session
+        .request
+        .payment_invoice()
+        .and_then(|invoice| invoice.jit_open_fee())
+        .unwrap_or(0)
+}
+
+fn charge_jit_open_fee_on_route(session: &PaymentSession, state: &PaymentActorState) -> bool {
+    session.is_dry_run() || state.charge_jit_open_fee || invoice_jit_open_fee(session) == 0
+}
+
+fn probe_jit_routing_fee_on_route(session: &PaymentSession, state: &PaymentActorState) -> bool {
+    !session.is_dry_run() && state.probe_jit_routing_fee
+}
+
+fn probe_jit_routing_fee_at_cap_on_route(
+    session: &PaymentSession,
+    state: &PaymentActorState,
+) -> bool {
+    !session.is_dry_run() && state.probe_jit_routing_fee_at_cap
+}
+
+fn jit_provider_fee_refusal(session: &PaymentSession, error: &TlcErr) -> bool {
+    if error.error_code != TlcErrorCode::FeeInsufficient {
+        return false;
+    }
+    let Some(provider) = session
+        .request
+        .payment_invoice()
+        .and_then(|invoice| invoice.trampoline_route_hint().copied().map(Pubkey::from))
+    else {
+        return false;
+    };
+    error.error_node_id() == Some(provider)
 }
 
 pub struct PaymentActorArguments {
@@ -1615,15 +1784,26 @@ where
                     "Retry payment amount overflows remaining amount".to_string(),
                 )
             })?;
-            let max_fee = session.retry_fee_amount(attempt);
+            // A trampoline retry keeps the original fee budget that pays the open fee.
+            // Other retries use the fee still available to this attempt.
+            let max_fee = if session.request.use_trampoline_routing() {
+                session.request.max_fee_amount
+            } else {
+                session.retry_fee_amount(attempt)
+            };
             let (source, channel_stats) = {
                 let graph = self.network_graph.read().await;
                 (graph.get_source_pubkey(), graph.channel_stats())
             };
 
-            let channel_stats = GraphChannelStat::new(Some(channel_stats));
-            let payment_state =
+            let mut channel_stats = GraphChannelStat::new(Some(channel_stats));
+            self.exclude_reserved_jit_channels(&mut channel_stats, session.payment_hash());
+            let mut payment_state =
                 SendPaymentState::with_channel_stats(session.request.clone(), channel_stats);
+            payment_state.charge_jit_open_fee = charge_jit_open_fee_on_route(session, state);
+            payment_state.probe_jit_routing_fee = probe_jit_routing_fee_on_route(session, state);
+            payment_state.probe_jit_routing_fee_at_cap =
+                probe_jit_routing_fee_at_cap_on_route(session, state);
             #[cfg(not(target_arch = "wasm32"))]
             let route = self
                 .build_route_in_spawn_task(amount, None, max_fee, payment_state)
@@ -1660,9 +1840,35 @@ where
         Ok(())
     }
 
+    fn exclude_reserved_jit_channels(
+        &self,
+        channel_stats: &mut GraphChannelStat,
+        payment_hash: Hash256,
+    ) {
+        let Some(saved) = self.store.get_jit_tracking() else {
+            return;
+        };
+        for reservation in saved.reserved {
+            if reservation.payment_hash == payment_hash {
+                continue;
+            }
+            let Some(outpoint) = self
+                .store
+                .get_channel_actor_state(&reservation.channel_id)
+                .and_then(|channel| channel.get_funding_transaction_outpoint())
+            else {
+                continue;
+            };
+            channel_stats.block_channel(outpoint);
+        }
+    }
+
     async fn build_payment_routes(
         &self,
         session: &mut PaymentSession,
+        charge_jit_open_fee: bool,
+        probe_jit_routing_fee: bool,
+        probe_jit_routing_fee_at_cap: bool,
     ) -> Result<Vec<Attempt>, Error> {
         let (source, channel_stats) = {
             let graph = self.network_graph.read().await;
@@ -1680,6 +1886,7 @@ where
         }
 
         let mut channel_stats = GraphChannelStat::new(Some(channel_stats));
+        self.exclude_reserved_jit_channels(&mut channel_stats, session.payment_hash());
         let amount_low_bound = Some(1);
         // Derive the next id from the highest retained id: a retried session can
         // keep settled attempts, so ids may not be contiguous and `attempts_count`
@@ -1696,10 +1903,14 @@ where
         if session.max_parts() > 1 && !is_self_pay {
             let path_max = {
                 let graph = self.network_graph.read().await;
-                graph.find_path_max_capacity(&SendPaymentState::with_channel_stats(
+                let mut payment_state = SendPaymentState::with_channel_stats(
                     session.request.clone(),
                     channel_stats.clone(),
-                ))?
+                );
+                payment_state.charge_jit_open_fee = charge_jit_open_fee;
+                payment_state.probe_jit_routing_fee = probe_jit_routing_fee;
+                payment_state.probe_jit_routing_fee_at_cap = probe_jit_routing_fee_at_cap;
+                graph.find_path_max_capacity(&payment_state)?
             };
             if path_max
                 .checked_mul(session.max_parts() as u128)
@@ -1734,10 +1945,13 @@ where
                 session.max_parts(),
                 max_fee,
             );
-            let payment_state = SendPaymentState::with_channel_stats(
+            let mut payment_state = SendPaymentState::with_channel_stats(
                 session.request.clone(),
                 channel_stats.clone(),
             );
+            payment_state.charge_jit_open_fee = charge_jit_open_fee;
+            payment_state.probe_jit_routing_fee = probe_jit_routing_fee;
+            payment_state.probe_jit_routing_fee_at_cap = probe_jit_routing_fee_at_cap;
             #[cfg(not(target_arch = "wasm32"))]
             let build_route_result = self
                 .build_route_in_spawn_task(
@@ -1755,6 +1969,17 @@ where
             match build_route_result {
                 Err(e) => {
                     error!("build_payment_routes failed to build route: {}", e);
+                    // No channel exists yet, so a fundable JIT payment looks like
+                    // insufficient balance until the open. The network actor opens
+                    // only when the receiver is registered for this asset. A hosted
+                    // invoice is delivered before this route build.
+                    if matches!(
+                        e,
+                        PathFindError::NoPathFound | PathFindError::InsufficientBalance(_)
+                    ) && session.request.trampoline_context.is_some()
+                    {
+                        return Err(Error::NeedJitChannel);
+                    }
                     return Err(Error::BuildPaymentRouteError(e));
                 }
                 Ok(mut hops) => {
@@ -2146,13 +2371,36 @@ where
         // it depends on the path finding algorithm to create how many of attempts,
         // if a payment can not be met in the network graph, an build path error will be returned
         // and no attempts be stored in the payment session and db.
-        let mut attempts = self
-            .build_payment_routes(&mut session)
+        let charge_open_fee = charge_jit_open_fee_on_route(&session, state);
+        let probe_routing_fee = probe_jit_routing_fee_on_route(&session, state);
+        let probe_routing_fee_at_cap = probe_jit_routing_fee_at_cap_on_route(&session, state);
+        let mut attempts = match self
+            .build_payment_routes(
+                &mut session,
+                charge_open_fee,
+                probe_routing_fee,
+                probe_routing_fee_at_cap,
+            )
             .await
-            .inspect_err(|e| {
-                let code = Self::update_route_failure_code(&mut session, e);
+        {
+            Ok(attempts) => attempts,
+            Err(Error::NeedJitChannel) => {
+                self.network
+                    .send_message(FiberActorMessage::new_command(
+                        FiberActorCommand::MaybeOpenJitChannel(
+                            session.payment_hash(),
+                            session.request.target_pubkey,
+                        ),
+                    ))
+                    .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                return Ok(());
+            }
+            Err(e) => {
+                let code = Self::update_route_failure_code(&mut session, &e);
                 self.set_payment_fail_with_error(&mut session, &e.to_string(), code);
-            })?;
+                return Err(e);
+            }
+        };
 
         for attempt in attempts.iter_mut() {
             self.send_attempt(myself.clone(), state, &mut session, attempt)
@@ -2177,6 +2425,26 @@ where
             return Ok(());
         }
         let Some(attempt_id) = attempt_id else {
+            let orphan_created: Vec<u64> = session
+                .attempts()
+                .filter(|attempt| attempt.status == AttemptStatus::Created)
+                .map(|attempt| attempt.id)
+                .collect();
+            for attempt_id in orphan_created {
+                if state.pending_add_results.contains(&attempt_id) {
+                    continue;
+                }
+                let Some(mut attempt) = self.store.get_attempt(session.payment_hash(), attempt_id)
+                else {
+                    continue;
+                };
+                if attempt.status != AttemptStatus::Created || self.channel_owns_attempt(&attempt) {
+                    continue;
+                }
+                state.attempts_with_retry_work.insert(attempt_id);
+                self.send_attempt(myself.clone(), state, session, &mut attempt)
+                    .await?;
+            }
             return Ok(());
         };
         if state.pending_add_results.contains(&attempt_id) {
@@ -2519,19 +2787,49 @@ where
                             }
                         }
                     };
-                    let need_to_retry = if let Some(route_index) = route_index {
-                        self.network_graph.write().await.record_attempt_fail_at_hop(
-                            &attempt,
-                            tlc_error.clone(),
-                            route_index,
-                        )
-                    } else {
-                        self.network_graph.write().await.record_attempt_fail(
-                            &attempt,
-                            tlc_error.clone(),
-                            false,
-                        )
-                    };
+                    let provider_fee_refusal = jit_provider_fee_refusal(&session, &tlc_error);
+                    let attach_open_fee = provider_fee_refusal
+                        && invoice_jit_open_fee(&session) > 0
+                        && !state.charge_jit_open_fee;
+                    let zero_open_fee = session
+                        .request
+                        .payment_invoice()
+                        .is_some_and(|inv| inv.jit_open_fee() == Some(0));
+                    let attach_routing_fee =
+                        provider_fee_refusal && zero_open_fee && !state.probe_jit_routing_fee;
+                    // The bounded probe was still short. One more try spends the fee cap.
+                    let raise_routing_fee_to_cap = provider_fee_refusal
+                        && zero_open_fee
+                        && state.probe_jit_routing_fee
+                        && !state.probe_jit_routing_fee_at_cap;
+                    let need_to_retry =
+                        if attach_open_fee || attach_routing_fee || raise_routing_fee_to_cap {
+                            // Skip record_attempt_fail so this node is not blacklisted.
+                            if attach_open_fee {
+                                state.charge_jit_open_fee = true;
+                            } else if attach_routing_fee {
+                                state.probe_jit_routing_fee = true;
+                            } else {
+                                state.probe_jit_routing_fee_at_cap = true;
+                            }
+                            self.network_graph
+                                .write()
+                                .await
+                                .untrack_attempt_router(&attempt);
+                            true
+                        } else if let Some(route_index) = route_index {
+                            self.network_graph.write().await.record_attempt_fail_at_hop(
+                                &attempt,
+                                tlc_error.clone(),
+                                route_index,
+                            )
+                        } else {
+                            self.network_graph.write().await.record_attempt_fail(
+                                &attempt,
+                                tlc_error.clone(),
+                                false,
+                            )
+                        };
                     debug!(
                         "payment_hash: {:?} set attempt failed with: {:?} need_to_retry: {:?}",
                         session_key,
@@ -2785,7 +3083,17 @@ where
         // will not store the payment session and send the onion packet
         if payment_data.dry_run {
             let mut payment_session = PaymentSession::new_session(&self.store, payment_data, 0);
-            self.build_payment_routes(&mut payment_session).await?;
+            let charge_open_fee = charge_jit_open_fee_on_route(&payment_session, state);
+            let probe_routing_fee = probe_jit_routing_fee_on_route(&payment_session, state);
+            let probe_routing_fee_at_cap =
+                probe_jit_routing_fee_at_cap_on_route(&payment_session, state);
+            self.build_payment_routes(
+                &mut payment_session,
+                charge_open_fee,
+                probe_routing_fee,
+                probe_routing_fee_at_cap,
+            )
+            .await?;
             return Ok(SendPaymentResponse::from_session(
                 payment_session,
                 &self.store,

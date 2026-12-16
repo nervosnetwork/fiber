@@ -78,6 +78,10 @@ pub enum Attribute {
     PaymentSecret(String),
     /// A public trampoline node suggested by the payee
     TrampolineRouteHint(Pubkey),
+    #[serde(with = "U128Hex")]
+    #[schemars(schema_with = "schema_as_uint_hex")]
+    /// Fee the liquidity node charges to open a JIT channel. The payer also pays the route to that node.
+    JitOpenFee(u128),
 }
 
 /// The metadata of the invoice.

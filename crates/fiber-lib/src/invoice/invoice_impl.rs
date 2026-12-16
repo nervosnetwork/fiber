@@ -94,16 +94,18 @@ impl InvoiceBuilder {
 
     attr_setter!(description, Description, String);
     attr_setter!(payee_pub_key, PayeePublicKey, PublicKey);
+    attr_setter!(jit_open_fee, JitOpenFee, u128);
+
+    /// Names the trampoline node that should receive this payment, and marks the invoice as trampoline-capable.
+    pub fn trampoline_route_hint(self, node_id: PublicKey) -> Self {
+        self.allow_trampoline_routing(true)
+            .add_attr(Attribute::TrampolineRouteHint(node_id))
+    }
     attr_setter!(expiry_time, ExpiryTime, Duration);
     attr_setter!(fallback_address, FallbackAddr, String);
     attr_setter!(final_expiry_delta, FinalHtlcMinimumExpiryDelta, u64);
     attr_setter!(payment_secret, PaymentSecret, Hash256);
     attr_setter!(hash_algorithm, HashAlgorithm, HashAlgorithm);
-
-    pub fn trampoline_route_hint(self, node_id: PublicKey) -> Self {
-        self.allow_trampoline_routing(true)
-            .add_attr(Attribute::TrampolineRouteHint(node_id))
-    }
 
     fn update_feature_vector<F>(self, f: F) -> Self
     where
