@@ -1500,6 +1500,7 @@ pub enum FiberActorEvent {
         u64,
         u64,
         u64,
+        bool,
     ),
     /// A channel with external funding has been accepted.
     /// This is used when the user wants to sign the funding transaction themselves.
@@ -1935,6 +1936,7 @@ where
                 is_internal_channel: false,
                 paused_ack_peer_response_wait_ms: 0,
                 paused_close_peer_response_wait_ms: 0,
+                sponsor_remote_reserve_max_ckb: None,
             },
             inflight_payments: Default::default(),
             pending_trampoline_settlements: Default::default(),
@@ -2403,6 +2405,7 @@ where
                 local_reserved_ckb_amount,
                 remote_reserved_ckb_amount,
                 funding_fee_rate,
+                sponsor_remote_reserve,
             ) => {
                 assert_ne!(new, old, "new and old channel id must be different");
                 if let Some(channel) = state.channels.remove(&old) {
@@ -2429,6 +2432,7 @@ where
                                     remote_amount: remote,
                                     local_reserved_ckb_amount,
                                     remote_reserved_ckb_amount,
+                                    sponsor_remote_reserve,
                                 },
                             ),
                         ))
@@ -3084,6 +3088,7 @@ where
                 funding_fee_rate,
                 local_reserved_ckb_amount,
                 remote_reserved_ckb_amount,
+                sponsor_remote_reserve: false,
             };
 
             let funding_tx = FundingTx::new();
@@ -8840,6 +8845,16 @@ where
         open_channel: OpenChannelCommand,
         network_graph: Arc<RwLock<NetworkGraph<S>>>,
     ) -> Result<(ActorRef<ChannelActorMessage>, Hash256), ProcessingChannelError> {
+        self.create_outbound_channel_with_sponsor(open_channel, network_graph, None)
+            .await
+    }
+
+    async fn create_outbound_channel_with_sponsor(
+        &mut self,
+        open_channel: OpenChannelCommand,
+        network_graph: Arc<RwLock<NetworkGraph<S>>>,
+        sponsor_remote_reserve_max_ckb: Option<u64>,
+    ) -> Result<(ActorRef<ChannelActorMessage>, Hash256), ProcessingChannelError> {
         // Enforce the signing boundary here as internal actor calls bypass the RPC allowlist.
         if self.network.public_network.is_none() {
             return Err(ProcessingChannelError::InvalidParameter(
@@ -8953,7 +8968,10 @@ where
                     max_tlc_number_in_flight: max_tlc_number_in_flight
                         .unwrap_or(MAX_TLC_NUMBER_IN_FLIGHT),
                 }),
-                ephemeral_config: self.channel_ephemeral_config.clone(),
+                ephemeral_config: ChannelEphemeralConfig {
+                    sponsor_remote_reserve_max_ckb,
+                    ..self.channel_ephemeral_config.clone()
+                },
                 private_key: self.private_key.clone(),
             },
             network.clone().get_cell(),
@@ -13062,7 +13080,12 @@ where
                         return None;
                     }
                 };
-            if reserved > self.jit.config().udt_ckb_capacity {
+            let required_ckb_capacity = if self.jit.config().sponsor_receiver_reserve {
+                reserved.saturating_mul(2)
+            } else {
+                reserved
+            };
+            if required_ckb_capacity > self.jit.config().udt_ckb_capacity {
                 self.fail_jit_payment(
                     payment_hash,
                     "JIT UDT cell capacity exceeds configured CKB capacity",
@@ -13083,12 +13106,17 @@ where
                     return None;
                 }
             };
+            let max_funding = if self.jit.config().sponsor_receiver_reserve {
+                self.jit.config().max_funding.saturating_sub(reserved)
+            } else {
+                self.jit.config().max_funding
+            };
             let funding_amount = match jit_channel_funding_amount(
                 amount,
                 reserved,
                 self.jit
                     .inbound_cushion_within_registration(&target, amount),
-                self.jit.config().max_funding,
+                max_funding,
             ) {
                 Ok(total) => total,
                 Err(reason) => {
@@ -13145,7 +13173,52 @@ where
             self.persist_jit();
             return;
         }
-        match Box::pin(self.create_outbound_channel(open_channel, network_graph)).await {
+        let sponsor_remote_reserve_max_ckb = if self.jit.config().sponsor_receiver_reserve {
+            match reserved_capacity(
+                &self.default_shutdown_script,
+                &open_channel.funding_udt_type_script,
+            ) {
+                Ok(local_reserved) => {
+                    let local_reserved = local_reserved.as_u64();
+                    let remaining_budget = if open_channel.funding_udt_type_script.is_some() {
+                        self.jit
+                            .config()
+                            .udt_ckb_capacity
+                            .saturating_sub(local_reserved)
+                    } else {
+                        u64::try_from(
+                            self.jit
+                                .config()
+                                .max_funding
+                                .saturating_sub(open_channel.funding_amount),
+                        )
+                        .unwrap_or(u64::MAX)
+                    };
+                    Some(remaining_budget.min(local_reserved))
+                }
+                Err(err) => {
+                    error!(
+                        "Failed to compute reserved capacity for JIT channel to {target:?}: {err}"
+                    );
+                    self.fail_jit_payment(
+                        payment_hash,
+                        &format!("failed to compute JIT reserved capacity: {err}"),
+                    )
+                    .await;
+                    self.persist_jit();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        match Box::pin(self.create_outbound_channel_with_sponsor(
+            open_channel,
+            network_graph,
+            sponsor_remote_reserve_max_ckb,
+        ))
+        .await
+        {
             Ok((_, channel_id)) => {
                 if !self.planned_jit_open_still_current(payment_hash, &target) {
                     debug!(

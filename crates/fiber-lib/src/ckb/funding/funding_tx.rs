@@ -220,6 +220,10 @@ pub struct FundingRequest {
     pub local_reserved_ckb_amount: u64,
     /// CKB amount to be provided by the remote party.
     pub remote_reserved_ckb_amount: u64,
+    /// Whether the local party sponsors the remote party's reserved CKB amount
+    /// when building the initial funding cell.
+    #[serde(default)]
+    pub sponsor_remote_reserve: bool,
 }
 
 // TODO: trace locked cells
@@ -335,6 +339,17 @@ impl FundingTxBuilder {
                             );
                             FundingError::OverflowError
                         })?;
+                } else if self.request.sponsor_remote_reserve {
+                    ckb_amount = ckb_amount
+                        .checked_add(self.request.remote_reserved_ckb_amount)
+                        .ok_or_else(|| {
+                            debug!(
+                                "Overflow sponsoring remote reserved CKB: local={} + remote={}",
+                                self.request.local_reserved_ckb_amount,
+                                self.request.remote_reserved_ckb_amount
+                            );
+                            FundingError::OverflowError
+                        })?;
                 }
 
                 let udt_output = packed::CellOutput::new_builder()
@@ -388,6 +403,17 @@ impl FundingTxBuilder {
                                 "Overflow combining CKB amounts: local_total={} + remote={} + remote_reserved={}",
                                 ckb_amount,
                                 remote_amount,
+                                self.request.remote_reserved_ckb_amount
+                            );
+                            FundingError::OverflowError
+                        })?;
+                } else if self.request.sponsor_remote_reserve {
+                    ckb_amount = ckb_amount
+                        .checked_add(self.request.remote_reserved_ckb_amount)
+                        .ok_or_else(|| {
+                            debug!(
+                                "Overflow sponsoring remote reserved CKB: local_total={} + remote_reserved={}",
+                                ckb_amount,
                                 self.request.remote_reserved_ckb_amount
                             );
                             FundingError::OverflowError

@@ -342,6 +342,15 @@ pub struct FiberConfig {
     )]
     pub jit_max_inflight_opens: Option<usize>,
 
+    /// Whether this JIT liquidity node sponsors a 0-CKB receiver's reserved channel capacity on open.
+    #[arg(
+        name = "FIBER_JIT_SPONSOR_RECEIVER_RESERVE",
+        long = "fiber-jit-sponsor-receiver-reserve",
+        env,
+        help = "Sponsor a 0-CKB receiver's reserved channel capacity when opening a JIT channel [default: false]"
+    )]
+    pub jit_sponsor_receiver_reserve: Option<bool>,
+
     /// The expiry delta to forward a tlc, in milliseconds. [default: 86400000 (1 day)]
     #[arg(
         name = "FIBER_TLC_EXPIRY_DELTA",
@@ -834,6 +843,10 @@ impl FiberConfig {
             .unwrap_or(DEFAULT_JIT_MAX_INFLIGHT_OPENS)
     }
 
+    pub fn jit_sponsor_receiver_reserve(&self) -> bool {
+        self.jit_sponsor_receiver_reserve.unwrap_or(false)
+    }
+
     /// Receiver cap advertised in `JitChannelRegister`. `None` refuses JIT opens.
     ///
     /// Shannons above the cell reserve for CKB. The UDT's own units when
@@ -867,6 +880,7 @@ impl FiberConfig {
             max_amount: self.jit_max_amount(),
             max_open_fee: self.jit_max_open_fee(),
             max_inflight_opens: self.jit_max_inflight_opens(),
+            sponsor_receiver_reserve: self.jit_sponsor_receiver_reserve(),
         }
     }
 
@@ -973,6 +987,7 @@ pub struct JitChannelConfig {
     pub max_amount: Option<u128>,
     pub max_open_fee: Option<u128>,
     pub max_inflight_opens: usize,
+    pub sponsor_receiver_reserve: bool,
 }
 
 impl JitChannelConfig {

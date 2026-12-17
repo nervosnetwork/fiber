@@ -81,6 +81,7 @@ async fn test_build_unsigned_funding_tx_rejects_local_funding_lock() {
                 remote_amount: 0,
                 local_reserved_ckb_amount: 0,
                 remote_reserved_ckb_amount: 0,
+                sponsor_remote_reserve: false,
             },
             funding_source_lock_script: local_lock.clone(),
             funding_source_lock_script_cell_deps: Vec::new(),

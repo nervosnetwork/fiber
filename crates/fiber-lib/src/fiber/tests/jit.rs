@@ -2301,3 +2301,479 @@ async fn test_dual_asset_lsp_isolates_ckb_settings_and_tlc_min_value_from_udt_ji
         "a UDT JIT channel does not inherit the node's CKB TLC minimum"
     );
 }
+
+#[derive(Clone, Debug)]
+struct ZeroBalanceWalletMiddleware {
+    fund_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ZeroBalanceWalletMiddleware {
+    fn new() -> (Self, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let fund_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (
+            Self {
+                fund_calls: fund_calls.clone(),
+            },
+            fund_calls,
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::ckb::tests::test_utils::MockChainActorMiddleware for ZeroBalanceWalletMiddleware {
+    async fn handle(
+        &mut self,
+        _inner_self: ractor::ActorRef<crate::ckb::CkbChainMessage>,
+        message: crate::ckb::CkbChainMessage,
+        _state: &mut crate::ckb::tests::test_utils::MockChainActorState,
+    ) -> Result<Option<crate::ckb::CkbChainMessage>, ractor::ActorProcessingErr> {
+        if let crate::ckb::CkbChainMessage::Fund(_tx, _request, reply) = message {
+            self.fund_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = reply.send(Err(crate::ckb::FundingError::DeadCell));
+            return Ok(None);
+        }
+        Ok(Some(message))
+    }
+
+    fn clone_box(&self) -> Box<dyn crate::ckb::tests::test_utils::MockChainActorMiddleware> {
+        Box::new(self.clone())
+    }
+}
+
+#[test]
+fn test_jit_config_sponsor_receiver_reserve_default_and_yaml() {
+    let default_cfg = FiberConfig::default();
+    assert!(!default_cfg.jit_sponsor_receiver_reserve());
+    assert!(!default_cfg.jit_channel_config().sponsor_receiver_reserve);
+
+    let yaml = "jit_service_enabled: true\njit_sponsor_receiver_reserve: true\n";
+    let opt: <FiberConfig as ClapSerde>::Opt = serde_yaml::from_str(yaml).expect("parse yaml");
+    let parsed = FiberConfig::from(opt);
+    assert!(parsed.jit_sponsor_receiver_reserve());
+    assert!(parsed.jit_channel_config().sponsor_receiver_reserve);
+}
+
+#[tokio::test]
+async fn test_jit_zero_ckb_receiver_succeeds_when_lsp_sponsors_reserve() {
+    init_tracing();
+
+    // Baseline: with jit_sponsor_receiver_reserve = false (default), a 0-CKB receiver cannot fund its reserve.
+    {
+        let mut lsp = start_jit_lsp().await;
+        let mut payer = NetworkNode::new_with_node_name("jit-unsponsored-payer").await;
+        let (middleware, fund_calls) = ZeroBalanceWalletMiddleware::new();
+        let hex_pk = hex::encode(lsp.pubkey.serialize());
+        let mut receiver = NetworkNode::new_with_config(
+            NetworkNodeConfigBuilder::new()
+                .node_name(Some("jit-unsponsored-zero-receiver".to_string()))
+                .mock_chain_actor_middleware(Box::new(middleware))
+                .fiber_config_updater(move |config| {
+                    config.jit_lsp_pubkey = Some(hex_pk);
+                    config.jit_max_amount = Some(u128::MAX);
+                    config.jit_max_open_fee = Some(u128::MAX);
+                })
+                .build(),
+        )
+        .await;
+
+        payer.connect_to(&mut lsp).await;
+        establish_channel_between_nodes(
+            &mut payer,
+            &mut lsp,
+            ChannelParameters {
+                public: true,
+                node_a_funding_amount: HUGE_CKB_AMOUNT,
+                node_b_funding_amount: HUGE_CKB_AMOUNT,
+                ..Default::default()
+            },
+        )
+        .await;
+        wait_for_network_graph_update(&payer, 1).await;
+        wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+        receiver.connect_to(&mut lsp).await;
+        wait_jit_registration(&mut receiver, &mut lsp).await;
+
+        let invoice = new_receiver_jit_invoice(&receiver, 1_000).await;
+        let res = payer
+            .send_payment(SendPaymentCommand {
+                invoice: Some(invoice.to_string()),
+                max_fee_amount: Some(10_000),
+                ..Default::default()
+            })
+            .await
+            .expect("send payment");
+        payer.wait_until_failed(res.payment_hash).await;
+        assert!(
+            fund_calls.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "without sponsoring, receiver attempted to fund its own reserve and hit 0 balance"
+        );
+    }
+
+    // Sponsored: with jit_sponsor_receiver_reserve = true, the LSP funds both reserves and payment succeeds.
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-sponsored-lsp".to_string()))
+            .fiber_config_updater(|config| {
+                config.jit_service_enabled = Some(true);
+                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit_open_fee = Some(0);
+                config.jit_sponsor_receiver_reserve = Some(true);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+    let mut payer = NetworkNode::new_with_node_name("jit-sponsored-payer").await;
+    let (middleware, fund_calls) = ZeroBalanceWalletMiddleware::new();
+    let hex_pk = hex::encode(lsp.pubkey.serialize());
+    let mut receiver = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-sponsored-zero-receiver".to_string()))
+            .mock_chain_actor_middleware(Box::new(middleware))
+            .fiber_config_updater(move |config| {
+                config.jit_lsp_pubkey = Some(hex_pk);
+                config.jit_max_amount = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u128::MAX);
+            })
+            .build(),
+    )
+    .await;
+
+    payer.connect_to(&mut lsp).await;
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let amount = 1_000;
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    let res = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(10_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send payment");
+    payer.wait_until_success(res.payment_hash).await;
+
+    let channel_ids = channel_ids_with_peer(&receiver, lsp.pubkey);
+    assert_eq!(channel_ids.len(), 1);
+    let channel_id = channel_ids[0];
+    let receiver_state = receiver.get_channel_actor_state(channel_id);
+    assert_eq!(receiver_state.state, ChannelState::ChannelReady);
+    assert_eq!(receiver.get_local_balance_from_channel(channel_id), amount);
+    assert_eq!(
+        fund_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "0-CKB receiver must not attempt local funding when LSP sponsors its reserve"
+    );
+
+    use ckb_types::prelude::Unpack;
+    let lsp_state = lsp.get_channel_actor_state(channel_id);
+    let funding_tx = lsp_state.funding_tx.as_ref().expect("funding tx recorded");
+    let cell_capacity: u64 = funding_tx
+        .raw()
+        .outputs()
+        .get(0)
+        .expect("funding cell output")
+        .capacity()
+        .unpack();
+    assert_eq!(
+        cell_capacity as u128,
+        lsp_state.to_local_amount
+            + lsp_state.to_remote_amount
+            + lsp_state.local_reserved_ckb_amount as u128
+            + lsp_state.remote_reserved_ckb_amount as u128
+    );
+}
+
+#[tokio::test]
+async fn test_jit_sponsor_receiver_reserve_enforces_max_funding_budget() {
+    init_tracing();
+
+    let reserved =
+        crate::fiber::channel::reserved_capacity(&ckb_types::packed::Script::default(), &None)
+            .expect("default reserve")
+            .as_u64() as u128;
+    // Allow local funding (reserved + payment_amount) <= max_funding,
+    // while local + remote_reserved exceeds max_funding.
+    let payment_amount = MIN_RESERVED_CKB;
+    let max_funding = reserved + payment_amount + reserved - 1;
+
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-budget-lsp".to_string()))
+            .fiber_config_updater(move |config| {
+                config.jit_service_enabled = Some(true);
+                config.jit_max_funding = Some(max_funding);
+                config.jit_open_fee = Some(0);
+                config.jit_sponsor_receiver_reserve = Some(true);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+    let mut payer = NetworkNode::new_with_node_name("jit-budget-payer").await;
+    let (middleware, _) = ZeroBalanceWalletMiddleware::new();
+    let hex_pk = hex::encode(lsp.pubkey.serialize());
+    let mut receiver = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-budget-receiver".to_string()))
+            .mock_chain_actor_middleware(Box::new(middleware))
+            .fiber_config_updater(move |config| {
+                config.jit_lsp_pubkey = Some(hex_pk);
+                config.jit_max_amount = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u128::MAX);
+            })
+            .build(),
+    )
+    .await;
+
+    payer.connect_to(&mut lsp).await;
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let invoice = new_receiver_jit_invoice(&receiver, payment_amount).await;
+    let res = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(10_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send payment");
+    payer.wait_until_failed(res.payment_hash).await;
+    assert!(channel_ids_with_peer(&receiver, lsp.pubkey).is_empty());
+    assert!(channel_ids_with_peer(&lsp, receiver.pubkey).is_empty());
+}
+
+struct DummyChannelProbe;
+
+#[async_trait::async_trait]
+impl ractor::Actor for DummyChannelProbe {
+    type Msg = crate::fiber::channel::ChannelActorMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(
+        &self,
+        _myself: ractor::ActorRef<Self::Msg>,
+        _args: Self::Arguments,
+    ) -> Result<Self::State, ractor::ActorProcessingErr> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_jit_sponsor_receiver_reserve_rejects_oversized_shutdown_script() {
+    init_tracing();
+
+    let lsp = start_jit_lsp().await;
+    let peer_sk = Privkey::from_slice(&[0x42; 32]);
+    let peer_pubkey: crate::fiber::types::Pubkey = peer_sk.pubkey();
+    let (id_tx, _id_rx) = tokio::sync::oneshot::channel();
+    let local_reserved =
+        crate::fiber::channel::reserved_capacity(&ckb_types::packed::Script::default(), &None)
+            .expect("default reserve")
+            .as_u64();
+
+    let channel_actor = crate::fiber::channel::ChannelActor::new(
+        lsp.pubkey,
+        peer_pubkey,
+        FiberActorRef::from_network(&lsp.network_actor),
+        lsp.store.clone(),
+        None,
+    );
+    let (myself, _myself_task) = ractor::Actor::spawn(None, DummyChannelProbe, ())
+        .await
+        .expect("spawn dummy probe");
+
+    let channel_signer = crate::fiber::channel_signer::ChannelSigner::local(
+        fiber_types::InMemorySigner::generate_from_seed(&[0x11; 32]),
+    );
+    let mut state = ractor::Actor::pre_start(
+        &channel_actor,
+        myself.clone(),
+        crate::fiber::channel::ChannelInitializationParameter {
+            operation: crate::fiber::channel::ChannelInitializationOperation::OpenChannel(
+                crate::fiber::channel::OpenChannelParameter {
+                    funding_amount: local_reserved as u128 + 10_000_000_000,
+                    channel_signer,
+                    tlc_info: fiber_types::ChannelTlcInfo::new(
+                        0,
+                        crate::fiber::config::MIN_TLC_EXPIRY_DELTA,
+                        0,
+                        crate::now_timestamp_as_millis_u64(),
+                    ),
+                    public_channel_info: None,
+                    is_one_way: false,
+                    funding_udt_type_script: None,
+                    shutdown_script: ckb_types::packed::Script::default(),
+                    channel_id_sender: id_tx,
+                    commitment_fee_rate: None,
+                    commitment_delay_epoch: None,
+                    funding_fee_rate: None,
+                    max_tlc_value_in_flight: crate::fiber::channel::DEFAULT_MAX_TLC_VALUE_IN_FLIGHT,
+                    max_tlc_number_in_flight: crate::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT,
+                },
+            ),
+            ephemeral_config: crate::fiber::channel::ChannelEphemeralConfig {
+                sponsor_remote_reserve_max_ckb: Some(local_reserved),
+                ..Default::default()
+            },
+            private_key: lsp.private_key.clone(),
+        },
+    )
+    .await
+    .expect("initialize channel actor");
+
+    let peer_signer = fiber_types::InMemorySigner::generate_from_seed(&[0x55; 32]);
+    let peer_pubkeys = peer_signer.get_base_public_keys();
+    let peer_nonce = musig2::SecNonce::build([0x77; 32]).build().public_nonce();
+    let oversized_shutdown_script = ckb_types::packed::Script::new_builder()
+        .args([0xaa_u8; 200].pack())
+        .build();
+    let oversized_reserve =
+        crate::fiber::channel::reserved_capacity(&oversized_shutdown_script, &None)
+            .expect("oversized reserve")
+            .as_u64();
+    assert!(oversized_reserve > local_reserved);
+
+    let accept = crate::fiber::types::AcceptChannelV2 {
+        channel_id: state.get_id(),
+        funding_amount: 0,
+        shutdown_script: oversized_shutdown_script,
+        reserved_ckb_amount: oversized_reserve,
+        max_tlc_value_in_flight: u128::MAX,
+        max_tlc_number_in_flight: 10,
+        funding_pubkey: peer_pubkeys.funding_pubkey,
+        tlc_basepoint: peer_pubkeys.tlc_base_key,
+        first_per_commitment_point: peer_signer.get_commitment_point(1),
+        second_per_commitment_point: peer_signer.get_commitment_point(2),
+        initial_commitment_nonce: peer_nonce,
+        channel_features: 1,
+        channel_announcement_nonce: None,
+    };
+    let err = channel_actor
+        .handle_peer_message(
+            &myself,
+            &mut state,
+            crate::fiber::types::FiberChannelMessage::AcceptChannelV2(accept),
+        )
+        .await
+        .expect_err("oversized shutdown_script must be rejected by sponsor cap");
+    assert!(
+        err.to_string().contains("exceeds sponsored reserve cap"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_udt_jit_zero_ckb_receiver_succeeds_when_lsp_sponsors_reserve() {
+    init_tracing();
+
+    let script_json = jit_udt_script_json(&jit_udt_script());
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-udt-sponsored-lsp".to_string()))
+            .fiber_config_updater(move |config| {
+                config.jit_service_enabled = Some(true);
+                config.jit_udt_type_script = Some(script_json.clone());
+                config.jit_udt_max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit_udt_ckb_capacity = Some(u64::MAX);
+                config.jit_sponsor_receiver_reserve = Some(true);
+            })
+            .build(),
+    )
+    .await;
+    let mut payer = NetworkNode::new_with_node_name("jit-udt-sponsored-payer").await;
+    let (middleware, fund_calls) = ZeroBalanceWalletMiddleware::new();
+    let hex_pk = hex::encode(lsp.pubkey.serialize());
+    let udt_json = jit_udt_script_json(&jit_udt_script());
+    let mut receiver = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-udt-zero-receiver".to_string()))
+            .mock_chain_actor_middleware(Box::new(middleware))
+            .fiber_config_updater(move |config| {
+                config.jit_lsp_pubkey = Some(hex_pk);
+                config.jit_udt_type_script = Some(udt_json);
+                config.jit_max_amount = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u128::MAX);
+            })
+            .build(),
+    )
+    .await;
+
+    payer.connect_to(&mut lsp).await;
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            funding_udt_type_script: Some(jit_udt_script()),
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let amount = 1_000;
+    let invoice = new_receiver_invoice(&receiver, amount, Some(jit_udt_script())).await;
+    assert_eq!(invoice.jit_open_fee(), Some(0));
+
+    let res = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(10_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send payment");
+    payer.wait_until_payment_finished(res.payment_hash).await;
+
+    let channel_ids = channel_ids_with_peer(&receiver, lsp.pubkey);
+    assert_eq!(channel_ids.len(), 1);
+    let channel_id = channel_ids[0];
+    assert_eq!(receiver.get_local_balance_from_channel(channel_id), amount);
+    assert_eq!(lsp.get_local_balance_from_channel(channel_id), 0);
+    assert_eq!(
+        fund_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "0-CKB UDT receiver must not attempt local funding when LSP sponsors its reserve"
+    );
+}

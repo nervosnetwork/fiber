@@ -480,6 +480,9 @@ pub struct ChannelEphemeralConfig {
     /// Online shutdown/closing peer-response wait already accrued before disconnecting, tracked
     /// independently from commitment-ack wait.
     pub paused_close_peer_response_wait_ms: u64,
+    /// When set, this outbound channel may sponsor the remote peer's `reserved_ckb_amount`
+    /// (up to this many shannons) when the remote peer contributes zero funding.
+    pub sponsor_remote_reserve_max_ckb: Option<u64>,
 }
 
 impl Default for ChannelEphemeralConfig {
@@ -491,6 +494,7 @@ impl Default for ChannelEphemeralConfig {
             external_funding: Default::default(),
             paused_ack_peer_response_wait_ms: 0,
             paused_close_peer_response_wait_ms: 0,
+            sponsor_remote_reserve_max_ckb: None,
         }
     }
 }
@@ -767,6 +771,7 @@ where
                                 state.local_reserved_ckb_amount,
                                 state.remote_reserved_ckb_amount,
                                 state.funding_fee_rate,
+                                state.should_sponsor_remote_reserve(),
                             ),
                         ))
                         .expect(ASSUME_NETWORK_ACTOR_ALIVE);
@@ -8629,6 +8634,16 @@ impl ChannelActorState {
         get_script_by_contract(Contract::FundingLock, &pubkey_hash[0..20])
     }
 
+    pub fn should_sponsor_remote_reserve(&self) -> bool {
+        self.ephemeral_config
+            .sponsor_remote_reserve_max_ckb
+            .is_some_and(|max_ckb| {
+                !self.is_acceptor
+                    && self.to_remote_amount == 0
+                    && self.remote_reserved_ckb_amount <= max_ckb
+            })
+    }
+
     pub fn get_funding_request(&self) -> FundingRequest {
         FundingRequest {
             script: self.get_funding_lock_script(),
@@ -8638,6 +8653,7 @@ impl ChannelActorState {
             remote_amount: self.to_remote_amount,
             local_reserved_ckb_amount: self.local_reserved_ckb_amount,
             remote_reserved_ckb_amount: self.remote_reserved_ckb_amount,
+            sponsor_remote_reserve: self.should_sponsor_remote_reserve(),
         }
     }
 
@@ -9270,6 +9286,15 @@ impl ChannelActorState {
             self.local_constraints.max_tlc_number_in_flight,
             accept_channel.max_tlc_number_in_flight,
         )?;
+
+        if let Some(max_ckb) = self.ephemeral_config.sponsor_remote_reserve_max_ckb {
+            if accept_channel.funding_amount == 0 && accept_channel.reserved_ckb_amount > max_ckb {
+                return Err(ProcessingChannelError::InvalidParameter(format!(
+                    "remote reserved_ckb_amount {} exceeds sponsored reserve cap {}",
+                    accept_channel.reserved_ckb_amount, max_ckb
+                )));
+            }
+        }
 
         if !is_tlc_key_derivation_safe(
             &accept_channel.tlc_basepoint,

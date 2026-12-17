@@ -526,11 +526,19 @@ impl Actor for MockChainActor {
                             }
                         }
                         None => {
+                            let sponsored_remote_reserve = if request.sponsor_remote_reserve {
+                                request.remote_reserved_ckb_amount
+                            } else {
+                                0
+                            };
                             if let Some(ref udt_script) = request.udt_type_script {
                                 let outputs: packed::CellOutputVec = [CellOutput::new_builder()
                                     .capacity(
-                                        Capacity::shannons(request.local_reserved_ckb_amount)
-                                            .pack(),
+                                        Capacity::shannons(
+                                            request.local_reserved_ckb_amount
+                                                + sponsored_remote_reserve,
+                                        )
+                                        .pack(),
                                     )
                                     .lock(request.script.clone())
                                     .type_(Some(udt_script.clone()).pack())
@@ -548,7 +556,8 @@ impl Actor for MockChainActor {
                                 let outputs: packed::CellOutputVec = [CellOutput::new_builder()
                                     .capacity(
                                         request.local_amount as u64
-                                            + request.local_reserved_ckb_amount,
+                                            + request.local_reserved_ckb_amount
+                                            + sponsored_remote_reserve,
                                     )
                                     .lock(request.script.clone())
                                     .build()]

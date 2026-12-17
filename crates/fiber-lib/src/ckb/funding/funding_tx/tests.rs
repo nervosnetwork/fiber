@@ -268,3 +268,70 @@ fn test_funding_udt_lock_dep_missing_fails() {
         .add_udt_lock_dep(&resolver, &[], &mut deps)
         .expect("no UDT input needs no lock dep");
 }
+
+#[test]
+fn test_build_funding_cell_sponsors_remote_reserve_for_ckb_and_udt() {
+    let mut b = builder(None);
+    b.request = FundingRequest {
+        script: Script::default(),
+        udt_type_script: None,
+        local_amount: 100_000_000_000,
+        funding_fee_rate: 1000,
+        remote_amount: 0,
+        local_reserved_ckb_amount: 10_000_000_000,
+        remote_reserved_ckb_amount: 10_000_000_000,
+        sponsor_remote_reserve: true,
+    };
+    let (output, data) = b.build_funding_cell().expect("ckb sponsored cell");
+    let capacity: u64 = output.capacity().unpack();
+    assert_eq!(capacity, 120_000_000_000);
+    assert_eq!(data, packed::Bytes::default());
+
+    b.request.sponsor_remote_reserve = false;
+    let (unsponsored_output, _) = b.build_funding_cell().expect("ckb unsponsored cell");
+    let unsponsored_capacity: u64 = unsponsored_output.capacity().unpack();
+    assert_eq!(unsponsored_capacity, 110_000_000_000);
+
+    let udt_script = packed::Script::new_builder()
+        .code_hash(packed::Byte32::from_slice(&[9u8; 32]).unwrap())
+        .build();
+    b.request.udt_type_script = Some(udt_script.clone());
+    b.request.local_amount = 1_000_000;
+    b.request.local_reserved_ckb_amount = 14_200_000_000;
+    b.request.remote_reserved_ckb_amount = 14_200_000_000;
+    b.request.sponsor_remote_reserve = true;
+    let (udt_output, udt_data) = b.build_funding_cell().expect("udt sponsored cell");
+    let udt_capacity: u64 = udt_output.capacity().unpack();
+    assert_eq!(udt_capacity, 28_400_000_000);
+    assert_eq!(udt_output.type_().to_opt(), Some(udt_script.clone()));
+    assert_eq!(udt_data.raw_data().as_ref(), &1_000_000u128.to_le_bytes());
+
+    // If peer output already exists (remote_funded == true), remote reserve must not be double-counted.
+    let existing_peer_tx = packed::Transaction::default()
+        .as_advanced_builder()
+        .set_outputs(vec![packed::CellOutput::new_builder()
+            .capacity(Capacity::shannons(14_200_000_000).pack())
+            .type_(Some(udt_script).pack())
+            .build()])
+        .set_outputs_data(vec![0u128.to_le_bytes().to_vec().pack()])
+        .build();
+    let b_after_remote = FundingTxBuilder {
+        funding_tx: FundingTx {
+            tx: Some(existing_peer_tx),
+        },
+        request: b.request.clone(),
+        context: b.context.clone(),
+    };
+    let (combined_udt_output, _) = b_after_remote
+        .build_funding_cell()
+        .expect("udt cell after remote added");
+    let combined_udt_capacity: u64 = combined_udt_output.capacity().unpack();
+    assert_eq!(combined_udt_capacity, 28_400_000_000);
+
+    // Overflow on sponsored reserve returns FundingError::OverflowError.
+    b.request.remote_reserved_ckb_amount = u64::MAX;
+    assert!(matches!(
+        b.build_funding_cell(),
+        Err(FundingError::OverflowError)
+    ));
+}
