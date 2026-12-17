@@ -89,9 +89,9 @@ async fn hosted_no_path_after_retry_buffers_until_route_recovers() {
         .find(|tlc| tlc.payment_hash == hash)
         .unwrap()
         .clone();
-    // A transient failure permits a PaymentActor retry. This fixture has only
-    // one recipient/path: after that node is penalized, the retry's route search
-    // must terminate cleanly rather than report the initial failure immediately.
+    // A transient channel failure permits a PaymentActor retry. This fixture has only
+    // one channel/path: after that channel is penalized for the attempted amount, the
+    // retry's route search must terminate cleanly rather than report the initial failure immediately.
     let channel = buyer
         .node
         .get_channel_actor(buyer.private_channel_id)
@@ -104,7 +104,7 @@ async fn hosted_no_path_after_retry_buffers_until_route_recovers() {
                 crate::fiber::channel::RemoveTlcCommand {
                     id: u64::from(received.tlc_id),
                     reason: RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                        TlcErr::new(TlcErrorCode::TemporaryNodeFailure),
+                        TlcErr::new(TlcErrorCode::TemporaryChannelFailure),
                         &received.shared_secret,
                     )),
                 },
