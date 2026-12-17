@@ -2052,6 +2052,7 @@ pub struct ExtendedGossipMessageStoreState<S, C> {
     // as stale and advance active-sync cursors without penalizing the peer.
     verified_spent_channel_outpoints: VerifiedSpentOutpoints,
     num_query_tasks_running: usize,
+    in_flight_query_peers: HashSet<Pubkey>,
 }
 
 impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
@@ -2079,6 +2080,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             messages_to_be_saved: Default::default(),
             verified_spent_channel_outpoints: Default::default(),
             num_query_tasks_running: 0,
+            in_flight_query_peers: Default::default(),
         }
     }
 
@@ -2394,20 +2396,22 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         if MAX_NUM_CONCURRENT_QUERY_TASKS == self.num_query_tasks_running {
             return;
         }
-        let peers_to_query = self
-            .messages_to_be_saved
-            .keys()
-            .filter(|peer| {
-                self.messages_to_be_saved
-                    .get(peer)
-                    .is_some_and(|messages| messages.iter().any(Self::message_requires_query))
-            })
-            .take(MAX_NUM_CONCURRENT_QUERY_TASKS - self.num_query_tasks_running)
-            .cloned()
-            .collect::<Vec<_>>();
+        let peers_to_query =
+            self.messages_to_be_saved
+                .keys()
+                .filter(|peer| {
+                    !self.in_flight_query_peers.contains(*peer)
+                        && self.messages_to_be_saved.get(peer).is_some_and(|messages| {
+                            messages.iter().any(Self::message_requires_query)
+                        })
+                })
+                .take(MAX_NUM_CONCURRENT_QUERY_TASKS - self.num_query_tasks_running)
+                .cloned()
+                .collect::<Vec<_>>();
         self.num_query_tasks_running += peers_to_query.len();
 
         for peer in peers_to_query {
+            self.in_flight_query_peers.insert(peer);
             // The assumption is that when a peer sends us a message, it should have all the dependencies.
             // So here we will send queries to the peer for the missing messages.
             let incomplete_messages = self
@@ -2429,37 +2433,44 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             ractor::concurrency::spawn(async move {
                 let mut is_success = true;
                 let n_queries = incomplete_messages.len();
-                for messages in incomplete_messages.chunks(MAX_DEPENDENCY_QUERIES_PER_REQUEST) {
-                    let mut seen_outpoints = HashSet::new();
-                    let queries = messages
+                let mut grouped_by_outpoint: HashMap<OutPoint, Vec<BroadcastMessage>> =
+                    HashMap::new();
+                for message in incomplete_messages {
+                    if let BroadcastMessage::ChannelUpdate(ref channel_update) = message {
+                        grouped_by_outpoint
+                            .entry(channel_update.channel_outpoint.clone())
+                            .or_default()
+                            .push(message);
+                    }
+                }
+                let grouped_outpoints: Vec<(OutPoint, Vec<BroadcastMessage>)> =
+                    grouped_by_outpoint.into_iter().collect();
+                for chunk in grouped_outpoints.chunks(MAX_DEPENDENCY_QUERIES_PER_REQUEST) {
+                    let queries = chunk
                         .iter()
-                        .filter_map(|m| match m {
-                            BroadcastMessage::ChannelUpdate(channel_update)
-                                if seen_outpoints
-                                    .insert(channel_update.channel_outpoint.clone()) =>
-                            {
-                                Some(BroadcastMessageQuery {
-                                    flags: BroadcastMessageQueryFlags::ChannelAnnouncement,
-                                    channel_outpoint: channel_update.channel_outpoint.clone(),
-                                })
-                            }
-                            _ => None,
+                        .map(|(channel_outpoint, _)| BroadcastMessageQuery {
+                            flags: BroadcastMessageQueryFlags::ChannelAnnouncement,
+                            channel_outpoint: channel_outpoint.clone(),
                         })
                         .collect::<Vec<_>>();
-                    if queries.is_empty() {
-                        continue;
-                    }
+                    let chunk_messages = chunk
+                        .iter()
+                        .flat_map(|(_, messages)| messages.iter().cloned())
+                        .collect::<Vec<_>>();
                     observe_dependency_query_request(queries.len());
                     match call!(
                         gossip_actor,
                         GossipActorMessage::QueryBroadcastMessages,
                         peer,
-                        queries.to_vec()
+                        queries
                     ) {
                         Ok(Ok(result)) => {
                             let mut all_messages = result.messages;
                             let messages_with_dependencies =
-                                filter_messages_with_returned_dependencies(&all_messages, messages);
+                                filter_messages_with_returned_dependencies(
+                                    &all_messages,
+                                    &chunk_messages,
+                                );
                             all_messages.extend(messages_with_dependencies);
                             if !all_messages.is_empty() {
                                 myself
@@ -2473,10 +2484,12 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         Ok(Err(e)) => {
                             error!("Failed to query messages from peer {:?}: {:?}", peer, e);
                             is_success = false;
+                            break;
                         }
                         Err(e) => {
                             error!("Failed to send query to peer {:?}: {:?}", peer, e);
                             is_success = false;
+                            break;
                         }
                     };
                 }
@@ -2604,6 +2617,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         &mut self,
         pubkey: &Pubkey,
         message: &BroadcastMessage,
+        allow_legacy_oversized_skip: bool,
     ) -> Result<InsertMessageStatus, GossipMessageProcessingError> {
         let msg_chain_hash = match message {
             BroadcastMessage::NodeAnnouncement(msg) => msg.chain_hash,
@@ -2681,14 +2695,19 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         }
 
         if let Err((encoded_len, max_len)) = check_broadcast_message_size(message) {
-            if let BroadcastMessage::NodeAnnouncement(node_announcement) = message {
-                if node_announcement.verify() {
-                    return Err(
-                        GossipMessageProcessingError::OversizedLegacyNodeAnnouncement(
-                            encoded_len,
-                            max_len,
-                        ),
-                    );
+            // Only perform inline signature verification for legacy oversized NodeAnnouncements
+            // on requested active-sync pages; unsolicited passive pushes are rejected directly
+            // without running inline verification to prevent unpenalized CPU verification DoS.
+            if allow_legacy_oversized_skip {
+                if let BroadcastMessage::NodeAnnouncement(node_announcement) = message {
+                    if node_announcement.verify() {
+                        return Err(
+                            GossipMessageProcessingError::OversizedLegacyNodeAnnouncement(
+                                encoded_len,
+                                max_len,
+                            ),
+                        );
+                    }
                 }
             }
             return Err(GossipMessageProcessingError::MessageTooLarge(
@@ -2760,6 +2779,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         let mut no_deps_channel_updates: Vec<ChannelUpdate> = Vec::new();
         let mut newly_confirmed_spent_outpoints: HashSet<OutPoint> = HashSet::new();
         let mut live_cell_cache: HashMap<OutPoint, Option<bool>> = HashMap::new();
+        let mut skipped_legacy_cursors: HashSet<Cursor> = HashSet::new();
 
         for message in messages {
             match self
@@ -2798,7 +2818,16 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                 break;
             }
 
-            match self.insert_message_to_be_saved_list(peer, &message).await {
+            let allow_legacy_skip = match &message {
+                BroadcastMessage::NodeAnnouncement(na) => {
+                    !skipped_legacy_cursors.contains(&na.cursor())
+                }
+                _ => false,
+            };
+            match self
+                .insert_message_to_be_saved_list(peer, &message, allow_legacy_skip)
+                .await
+            {
                 Ok(InsertMessageStatus::Inserted) => {
                     if !self.has_dependencies_available(&message) {
                         skipped_no_deps += 1;
@@ -2878,6 +2907,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         peer, error
                     );
                     if let Some(cursor) = self.cursor_for_known_message(&message) {
+                        skipped_legacy_cursors.insert(cursor.clone());
                         advance_cursor(&mut latest_validated_cursor, cursor);
                     }
                     continue;
@@ -3358,7 +3388,10 @@ impl<
                             continue;
                         }
                     }
-                    match state.insert_message_to_be_saved_list(&peer, &message).await {
+                    match state
+                        .insert_message_to_be_saved_list(&peer, &message, false)
+                        .await
+                    {
                         Ok(InsertMessageStatus::Inserted) => {
                             if !state.has_dependencies_available(&message) {
                                 observe_missing_dependency_message(broadcast_message_type(
@@ -3412,6 +3445,7 @@ impl<
                     "Querying task done"
                 );
                 state.num_query_tasks_running -= 1;
+                state.in_flight_query_peers.remove(&peer);
             }
 
             ExtendedGossipMessageStoreMessage::Tick => {

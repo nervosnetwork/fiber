@@ -373,24 +373,37 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
     let peer = gen_rand_fiber_public_key();
     let now = now_timestamp_as_millis_u64();
 
-    // 1. Validly signed, publicly addressed oversized NodeAnnouncement is rejected before queueing
-    //    without penalizing legacy relays.
+    // 1. Unsolicited passive path rejects even a validly signed oversized NodeAnnouncement with a
+    //    ban violation (no unpenalized replay or inline verification DoS).
     let valid_oversized = signed_node_announcement(1, now, MAX_NODE_ANNOUNCEMENT_BYTES);
     assert!(valid_oversized.verify());
     let valid_msg = BroadcastMessage::NodeAnnouncement(valid_oversized.clone());
     assert!(broadcast_message_encoded_len(&valid_msg) > MAX_NODE_ANNOUNCEMENT_BYTES);
     let err = state
-        .insert_message_to_be_saved_list(&peer, &valid_msg)
+        .insert_message_to_be_saved_list(&peer, &valid_msg, false)
         .await
-        .expect_err("oversized node announcement must be rejected before queueing");
+        .expect_err("oversized passive node announcement must be rejected before queueing");
+    assert!(matches!(
+        err,
+        GossipMessageProcessingError::MessageTooLarge(_, _)
+    ));
+    assert_eq!(
+        err.violation(),
+        Some(GossipViolation::InvalidBroadcastMessage)
+    );
+    assert!(state.messages_to_be_saved.is_empty());
+
+    // Requested active sync advances past a validly signed legacy oversized NodeAnnouncement
+    // without banning, while rejecting duplicate replays within the same page.
+    let err = state
+        .insert_message_to_be_saved_list(&peer, &valid_msg, true)
+        .await
+        .expect_err("oversized active node announcement must be skipped before queueing");
     assert!(matches!(
         err,
         GossipMessageProcessingError::OversizedLegacyNodeAnnouncement(_, _)
     ));
     assert_eq!(err.violation(), None);
-    assert!(state.messages_to_be_saved.is_empty());
-
-    // Active sync advances past validly signed legacy oversized announcements without banning.
     let active_res = state
         .save_active_sync_messages(&peer, vec![valid_msg.clone()])
         .await;
@@ -398,15 +411,23 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
         active_res,
         ActiveSyncSaveMessagesResult::Validated(cursor) if cursor == valid_oversized.cursor()
     ));
+    let duplicate_active_res = state
+        .save_active_sync_messages(&peer, vec![valid_msg.clone(), valid_msg.clone()])
+        .await;
+    assert!(matches!(
+        duplicate_active_res,
+        ActiveSyncSaveMessagesResult::Rejected(GossipViolation::InvalidBroadcastMessage)
+    ));
 
-    // 2. Present-but-invalid signature oversized NodeAnnouncement incurs a ban violation.
+    // 2. Present-but-invalid signature oversized NodeAnnouncement incurs a ban violation even in
+    //    active sync.
     let mut bad_sig = signed_node_announcement(2, now, MAX_NODE_ANNOUNCEMENT_BYTES);
     bad_sig.signature = valid_oversized.signature;
     assert!(bad_sig.signature.is_some());
     assert!(!bad_sig.verify());
     let bad_sig_msg = BroadcastMessage::NodeAnnouncement(bad_sig);
     let err = state
-        .insert_message_to_be_saved_list(&peer, &bad_sig_msg)
+        .insert_message_to_be_saved_list(&peer, &bad_sig_msg, true)
         .await
         .expect_err("bad-signature oversized announcement must fail");
     assert!(matches!(
@@ -429,6 +450,7 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
         .insert_message_to_be_saved_list(
             &peer,
             &BroadcastMessage::NodeAnnouncement(future_oversized),
+            true,
         )
         .await
         .expect_err("future oversized announcement must fail");
@@ -446,7 +468,7 @@ async fn test_insert_rejects_oversized_announcements_before_queueing() {
     let oversized_ca_msg = BroadcastMessage::ChannelAnnouncement(oversized_ca);
     assert!(broadcast_message_encoded_len(&oversized_ca_msg) > MAX_CHANNEL_ANNOUNCEMENT_BYTES);
     let err = state
-        .insert_message_to_be_saved_list(&peer, &oversized_ca_msg)
+        .insert_message_to_be_saved_list(&peer, &oversized_ca_msg, true)
         .await
         .expect_err("oversized channel announcement must be rejected before queueing");
     assert!(matches!(
@@ -652,4 +674,174 @@ fn test_reserve_or_delay_rejects_oversized_gossip_frame() {
         "outbound payloads above MAX_SERVICE_PROTOCOAL_DATA_SIZE must be rejected before queueing"
     );
     assert!(delayed.messages.is_empty());
+}
+
+struct TimeoutQueryGossipActor {
+    query_calls: Arc<std::sync::atomic::AtomicUsize>,
+    total_queried_items: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Actor for TimeoutQueryGossipActor {
+    type Msg = GossipActorMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _: &mut (),
+    ) -> Result<(), ActorProcessingErr> {
+        if let GossipActorMessage::QueryBroadcastMessages(_, queries, reply) = message {
+            self.query_calls.fetch_add(1, Ordering::Relaxed);
+            self.total_queried_items
+                .fetch_add(queries.len(), Ordering::Relaxed);
+            let _ = reply.send(Err(GossipError::Timeout));
+        }
+        Ok(())
+    }
+}
+
+struct QueryDoneWaiter {
+    done_tx: Arc<tokio::sync::Mutex<Option<oneshot::Sender<QueryResult>>>>,
+}
+
+#[async_trait::async_trait]
+impl Actor for QueryDoneWaiter {
+    type Msg = ExtendedGossipMessageStoreMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(&self, _: ActorRef<Self::Msg>, _: ()) -> Result<(), ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _: &mut (),
+    ) -> Result<(), ActorProcessingErr> {
+        if let ExtendedGossipMessageStoreMessage::QueryTaskDone(result) = message {
+            if let Some(tx) = self.done_tx.lock().await.take() {
+                let _ = tx.send(result);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_spawn_query_tasks_deduplicates_globally_breaks_on_timeout_and_limits_peer() {
+    use crate::ckb::tests::test_utils::{MockChainActor, MockChainState, MockCkbChainClient};
+    use crate::fiber::types::new_channel_update_unsigned;
+    use ckb_types::{
+        packed::OutPoint,
+        prelude::{Builder, Pack},
+    };
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let shared_state = Arc::new(std::sync::RwLock::new(MockChainState::new()));
+    let (chain_actor, _chain_handle) =
+        Actor::spawn(None, MockChainActor::new(), (None, shared_state.clone()))
+            .await
+            .expect("spawn mock chain actor");
+    let query_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let total_queried_items = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (gossip_actor, _gossip_handle) = Actor::spawn(
+        None,
+        TimeoutQueryGossipActor {
+            query_calls: query_calls.clone(),
+            total_queried_items: total_queried_items.clone(),
+        },
+        (),
+    )
+    .await
+    .expect("spawn timeout gossip actor");
+    let (done_tx, done_rx) = oneshot::channel();
+    let (store_actor, _store_handle) = Actor::spawn(
+        None,
+        QueryDoneWaiter {
+            done_tx: Arc::new(tokio::sync::Mutex::new(Some(done_tx))),
+        },
+        (),
+    )
+    .await
+    .expect("spawn query done waiter");
+
+    let mut state = ExtendedGossipMessageStoreState::new(
+        false,
+        ChannelUpdateRateLimitConfig::default(),
+        store,
+        gossip_actor,
+        Arc::new(AtomicU64::new(0)),
+        chain_actor,
+        MockCkbChainClient::new(shared_state),
+    );
+    let peer = gen_rand_fiber_public_key();
+    let now = now_timestamp_as_millis_u64();
+
+    // Insert 40 updates referencing 20 distinct outpoints (2 updates per outpoint).
+    // Global grouping yields 20 unique outpoints (2 chunks of 15 + 5), and the first timeout
+    // must break immediately so only 1 QueryBroadcastMessages call is sent.
+    let pending = state.messages_to_be_saved.entry(peer).or_default();
+    for outpoint_idx in 0..20u8 {
+        let outpoint = OutPoint::new_builder()
+            .tx_hash([outpoint_idx + 1; 32].pack())
+            .index(0u32)
+            .build();
+        for ts_offset in 0..2u64 {
+            let update = new_channel_update_unsigned(
+                outpoint.clone(),
+                now + ts_offset * 2,
+                fiber_types::ChannelUpdateMessageFlags::UPDATE_OF_NODE1,
+                ChannelUpdateChannelFlags::empty(),
+                42,
+                42,
+                42,
+            );
+            pending.insert(BroadcastMessage::ChannelUpdate(update));
+        }
+    }
+
+    state.spawn_query_tasks(&store_actor);
+    assert_eq!(state.num_query_tasks_running, 1);
+    assert!(state.in_flight_query_peers.contains(&peer));
+
+    // Re-inserting another update for the same peer while its query task is in flight must not
+    // spawn a second concurrent task for that peer.
+    let extra_outpoint = OutPoint::new_builder()
+        .tx_hash([99u8; 32].pack())
+        .index(0u32)
+        .build();
+    state
+        .messages_to_be_saved
+        .entry(peer)
+        .or_default()
+        .insert(BroadcastMessage::ChannelUpdate(
+            new_channel_update_unsigned(
+                extra_outpoint,
+                now + 100,
+                fiber_types::ChannelUpdateMessageFlags::UPDATE_OF_NODE1,
+                ChannelUpdateChannelFlags::empty(),
+                42,
+                42,
+                42,
+            ),
+        ));
+    state.spawn_query_tasks(&store_actor);
+    assert_eq!(state.num_query_tasks_running, 1);
+
+    let done = done_rx.await.expect("query task finishes");
+    assert!(!done.is_success);
+    assert_eq!(query_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        total_queried_items.load(Ordering::Relaxed),
+        MAX_DEPENDENCY_QUERIES_PER_REQUEST
+    );
 }

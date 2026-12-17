@@ -11,7 +11,8 @@ use super::{
 use crate::fiber::config::{CKB_SHANNONS, MILLI_SECONDS_PER_EPOCH};
 pub(crate) use crate::fiber::fee::MAX_TLC_FEE_PROPORTIONAL_MILLIONTHS;
 use crate::fiber::fee::{
-    check_commitment_reserved_fee, check_open_channel_parameters, check_tlc_delta_with_epochs,
+    check_commitment_reserved_fee, check_open_channel_parameters,
+    check_public_channel_udt_type_script_size, check_tlc_delta_with_epochs,
     check_tlc_fee_proportional_millionths, checked_calculate_commitment_tx_fee,
     checked_calculate_shutdown_tx_fee,
 };
@@ -5067,7 +5068,7 @@ where
         }
 
         check_tlc_fee_proportional_millionths(tlc_info.tlc_fee_proportional_millionths)?;
-
+        check_public_channel_udt_type_script_size(public, funding_udt_type_script)?;
         ChannelActorState::check_accept_channel_parameters_for_values(
             local_funding_amount,
             *funding_amount,
@@ -5238,6 +5239,7 @@ where
             private_key,
         )?;
 
+        check_public_channel_udt_type_script_size(public, &channel.funding_udt_type_script)?;
         check_open_channel_parameters(
             &channel.funding_udt_type_script,
             &channel.local_shutdown_script,
@@ -5432,6 +5434,7 @@ where
             .external_funding
             .funding_lock_script_cell_deps = funding_lock_script_cell_deps;
 
+        check_public_channel_udt_type_script_size(public, &channel.funding_udt_type_script)?;
         check_open_channel_parameters(
             &channel.funding_udt_type_script,
             &channel.local_shutdown_script,
@@ -7736,14 +7739,6 @@ impl ChannelActorState {
         if let Some(udt_type_script) = udt_type_script {
             crate::rpc::channel::validate_packed_script_hash_type(udt_type_script)
                 .map_err(ProcessingChannelError::InvalidParameter)?;
-            let script_len = udt_type_script.as_slice().len();
-            if script_len > fiber_types::MAX_CHANNEL_ANNOUNCEMENT_UDT_SCRIPT_BYTES {
-                return Err(ProcessingChannelError::InvalidParameter(format!(
-                    "UDT type script size {} exceeds maximum {} bytes",
-                    script_len,
-                    fiber_types::MAX_CHANNEL_ANNOUNCEMENT_UDT_SCRIPT_BYTES,
-                )));
-            }
         }
 
         if local_max_tlc_number_in_flight > MAX_TLC_NUMBER_IN_FLIGHT {
@@ -7835,6 +7830,7 @@ impl ChannelActorState {
     }
 
     fn check_accept_channel_parameters(&self) -> ProcessingChannelResult {
+        check_public_channel_udt_type_script_size(self.is_public(), &self.funding_udt_type_script)?;
         Self::check_accept_channel_parameters_for_values(
             self.to_local_amount,
             self.to_remote_amount,
@@ -9260,6 +9256,7 @@ impl ChannelActorState {
             )));
         }
 
+        check_public_channel_udt_type_script_size(self.is_public(), &self.funding_udt_type_script)?;
         ChannelActorState::check_accept_channel_parameters_for_values(
             self.to_local_amount,
             accept_channel.funding_amount,

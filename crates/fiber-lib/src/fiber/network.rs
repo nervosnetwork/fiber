@@ -98,8 +98,8 @@ use crate::fiber::delivery::{
 };
 use crate::fiber::delivery::{DeliveryDispatchError, TrampolineForwardingRequest};
 use crate::fiber::fee::{
-    check_open_channel_parameters, check_tlc_delta_with_epochs,
-    check_tlc_fee_proportional_millionths,
+    check_open_channel_parameters, check_public_channel_udt_type_script_size,
+    check_tlc_delta_with_epochs, check_tlc_fee_proportional_millionths,
 };
 use crate::fiber::gossip::{GossipConfig, GossipService, SubscribableGossipMessageStore};
 use crate::fiber::onchain_tlc_reconcile::{
@@ -9086,6 +9086,7 @@ where
                     .to_string(),
             ));
         }
+        check_public_channel_udt_type_script_size(public, &open_channel.funding_udt_type_script)?;
 
         let selected_max_tlc_number_in_flight =
             max_tlc_number_in_flight.unwrap_or(MAX_TLC_NUMBER_IN_FLIGHT);
@@ -10381,6 +10382,10 @@ where
         let result = self
             .check_feature_compatibility(&peer_pubkey)
             .and_then(|_| {
+                check_public_channel_udt_type_script_size(
+                    open_channel.is_public(),
+                    &open_channel.funding_udt_type_script,
+                )?;
                 check_open_channel_parameters(
                     &open_channel.funding_udt_type_script,
                     &open_channel.shutdown_script,
