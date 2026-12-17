@@ -1615,6 +1615,131 @@ fn test_history_amount_zero_failure_recovers_over_time() {
 
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_direct_channel_final_amount_and_expiry_errors_do_not_penalize_channel() {
+    for error_code in [
+        TlcErrorCode::FinalIncorrectTlcAmount,
+        TlcErrorCode::FinalIncorrectExpiryDelta,
+    ] {
+        let mock = MockHistory::new();
+        let mut history = mock.history;
+        let node_a = gen_rand_fiber_public_key();
+        let node_b = gen_rand_fiber_public_key();
+        let channel_ab = gen_rand_channel_outpoint();
+        let route = vec![
+            SessionRouteNode {
+                pubkey: node_a,
+                amount: 50_000_000,
+                channel_outpoint: channel_ab.clone(),
+            },
+            SessionRouteNode {
+                pubkey: node_b,
+                amount: 50_000_000,
+                channel_outpoint: OutPoint::default(),
+            },
+        ];
+
+        let mut result = InternalResult::default();
+        let need_retry = result.record_payment_fail_at_hop(&route, 1, TlcErr::new(error_code));
+
+        assert!(!need_retry);
+        assert!(result.fail_node.is_none());
+        assert!(result.pairs.is_empty());
+
+        history.apply_internal_result(result);
+        assert_eq!(
+            history.eval_probability(node_a, node_b, &channel_ab, 10_000_000, 34_300_000_000),
+            1.0
+        );
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_direct_channel_other_final_hop_errors_do_not_fail_node() {
+    let node_a = gen_rand_fiber_public_key();
+    let node_b = gen_rand_fiber_public_key();
+    let channel_ab = gen_rand_channel_outpoint();
+    let (forward_dir, _) = output_direction(node_a, node_b);
+    let route = vec![
+        SessionRouteNode {
+            pubkey: node_a,
+            amount: 50_000_000,
+            channel_outpoint: channel_ab.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node_b,
+            amount: 50_000_000,
+            channel_outpoint: OutPoint::default(),
+        },
+    ];
+
+    for error_code in [
+        TlcErrorCode::TemporaryNodeFailure,
+        TlcErrorCode::AmountBelowMinimum,
+        TlcErrorCode::InvalidOnionVersion,
+        TlcErrorCode::InvalidOnionHmac,
+        TlcErrorCode::InvalidOnionKey,
+        TlcErrorCode::InvalidOnionPayload,
+        TlcErrorCode::InvalidOnionError,
+        TlcErrorCode::IncorrectTlcDirection,
+        TlcErrorCode::UnknownNextPeer,
+        TlcErrorCode::FeeInsufficient,
+        TlcErrorCode::IncorrectTlcExpiry,
+    ] {
+        let mut result = InternalResult::default();
+        let need_retry = result.record_payment_fail_at_hop(&route, 1, TlcErr::new(error_code));
+
+        assert!(!need_retry, "unexpected retry for {error_code:?}");
+        assert!(
+            result.fail_node.is_none(),
+            "unexpected fail_node for {error_code:?}"
+        );
+        assert!(
+            result.pairs.is_empty(),
+            "unexpected pair penalty for {error_code:?}"
+        );
+    }
+
+    // TemporaryChannelFailure on a direct channel records only the refused amount, not 0.
+    let mock = MockHistory::new();
+    let mut history = mock.history;
+    let mut result = InternalResult::default();
+    let need_retry = result.record_payment_fail_at_hop(
+        &route,
+        1,
+        TlcErr::new(TlcErrorCode::TemporaryChannelFailure),
+    );
+    assert!(need_retry);
+    assert!(result.fail_node.is_none());
+    assert_eq!(result.pairs.len(), 1);
+    let pair = result
+        .pairs
+        .get(&(channel_ab.clone(), forward_dir))
+        .unwrap();
+    assert!(!pair.success);
+    assert_eq!(pair.amount, 50_000_000);
+    history.apply_internal_result(result);
+    assert!(
+        history.eval_probability(node_a, node_b, &channel_ab, 10_000_000, 34_300_000_000) > 0.0
+    );
+
+    // PermanentChannelFailure / ChannelDisabled penalize only the direct channel, not the peer node.
+    for error_code in [
+        TlcErrorCode::PermanentChannelFailure,
+        TlcErrorCode::ChannelDisabled,
+    ] {
+        let mut result = InternalResult::default();
+        let need_retry = result.record_payment_fail_at_hop(&route, 1, TlcErr::new(error_code));
+        assert!(need_retry);
+        assert!(result.fail_node.is_none());
+        assert!(result.pairs.iter().any(|((outpoint, _), pair)| {
+            outpoint == &channel_ab && !pair.success && pair.amount == 0
+        }));
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 fn test_history_success_clears_amount_zero_failure() {
     struct ClearMockedTime;
     impl Drop for ClearMockedTime {
@@ -1704,4 +1829,76 @@ fn test_history_nonzero_failure_recorded_after_amount_zero_cooldown() {
         history.eval_probability(from, target, &channel_outpoint, 1_000_000, u128::MAX),
         0.0
     );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_multihop_final_hop_errors_do_not_fail_target_node() {
+    let node_a = gen_rand_fiber_public_key();
+    let node_b = gen_rand_fiber_public_key();
+    let node_c = gen_rand_fiber_public_key();
+    let channel_ab = gen_rand_channel_outpoint();
+    let channel_bc = gen_rand_channel_outpoint();
+    let (bc_forward, _) = output_direction(node_b, node_c);
+    let route = vec![
+        SessionRouteNode {
+            pubkey: node_a,
+            amount: 1000,
+            channel_outpoint: channel_ab.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node_b,
+            amount: 900,
+            channel_outpoint: channel_bc.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node_c,
+            amount: 800,
+            channel_outpoint: OutPoint::default(),
+        },
+    ];
+
+    let mut temp_node_result = InternalResult::default();
+    let need_retry = temp_node_result.record_payment_fail_at_hop(
+        &route,
+        2,
+        TlcErr::new(TlcErrorCode::TemporaryNodeFailure),
+    );
+    assert!(!need_retry);
+    assert!(temp_node_result.fail_node.is_none());
+    assert!(temp_node_result.pairs.is_empty());
+
+    for error_code in [
+        TlcErrorCode::TemporaryChannelFailure,
+        TlcErrorCode::AmountBelowMinimum,
+    ] {
+        let mut result = InternalResult::default();
+        let need_retry = result.record_payment_fail_at_hop(&route, 2, TlcErr::new(error_code));
+        assert!(need_retry);
+        assert!(result.fail_node.is_none());
+        let bc_pair = result.pairs.get(&(channel_bc.clone(), bc_forward)).unwrap();
+        assert!(!bc_pair.success);
+        assert_eq!(bc_pair.amount, 800);
+        assert!(result.pairs.iter().any(|((outpoint, _), pair)| {
+            outpoint == &channel_ab && pair.success && pair.amount == 1000
+        }));
+    }
+
+    for error_code in [
+        TlcErrorCode::PermanentChannelFailure,
+        TlcErrorCode::ChannelDisabled,
+        TlcErrorCode::InvalidOnionPayload,
+        TlcErrorCode::InvalidOnionError,
+    ] {
+        let mut result = InternalResult::default();
+        let need_retry = result.record_payment_fail_at_hop(&route, 2, TlcErr::new(error_code));
+        assert!(need_retry);
+        assert!(result.fail_node.is_none());
+        assert!(result.pairs.iter().any(|((outpoint, _), pair)| {
+            outpoint == &channel_bc && !pair.success && pair.amount == 0
+        }));
+        assert!(result.pairs.iter().any(|((outpoint, _), pair)| {
+            outpoint == &channel_ab && pair.success && pair.amount == 1000
+        }));
+    }
 }
