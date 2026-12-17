@@ -559,6 +559,14 @@ fn test_graph_private_hop_hint_recovers_after_amount_zero_failure() {
         Attempt, AttemptStatus, Hash256, SessionRoute, SessionRouteNode, TlcErr, TlcErrorCode,
     };
 
+    struct ClearMockedTime;
+    impl Drop for ClearMockedTime {
+        fn drop(&mut self) {
+            crate::clear_mocked_time();
+        }
+    }
+    let _clear_mocked_time = ClearMockedTime;
+
     let mut network = MockNetworkGraph::new(3);
     network.add_edge(1, 2, Some(1_000_000_000), Some(0));
 

@@ -1540,6 +1540,14 @@ fn record_payment_fail_with_index_does_not_panic_on_single_node_route() {
 fn test_history_amount_zero_failure_recovers_over_time() {
     use crate::fiber::history::DEFAULT_BIMODAL_DECAY_TIME;
 
+    struct ClearMockedTime;
+    impl Drop for ClearMockedTime {
+        fn drop(&mut self) {
+            crate::clear_mocked_time();
+        }
+    }
+    let _clear_mocked_time = ClearMockedTime;
+
     let mock = MockHistory::new();
     let mut history = mock.history;
     let from = gen_rand_fiber_public_key();
@@ -1603,6 +1611,14 @@ fn test_history_amount_zero_failure_recovers_over_time() {
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 fn test_history_success_clears_amount_zero_failure() {
+    struct ClearMockedTime;
+    impl Drop for ClearMockedTime {
+        fn drop(&mut self) {
+            crate::clear_mocked_time();
+        }
+    }
+    let _clear_mocked_time = ClearMockedTime;
+
     let mock = MockHistory::new();
     let mut history = mock.history;
     let from = gen_rand_fiber_public_key();
