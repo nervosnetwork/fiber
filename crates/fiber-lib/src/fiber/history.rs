@@ -495,7 +495,11 @@ where
                 if amount > current.success_amount {
                     current.success_amount = amount;
                 }
-                if current.fail_time != 0 && amount >= current.fail_amount {
+                if current.fail_time != 0 && current.fail_amount == 0 {
+                    // An amount-0 failure marks a channel/node-level failure rather than a
+                    // liquidity bound; a subsequent success proves the hop is usable again.
+                    current.fail_time = 0;
+                } else if current.fail_time != 0 && amount >= current.fail_amount {
                     current.fail_amount = amount + 1;
                 }
             } else {
@@ -601,6 +605,16 @@ where
         let (direction, _) = output_direction(from, target);
         if let Some(result) = self.get_result(channel, direction) {
             if result.fail_time != 0 {
+                if result.fail_amount == 0 {
+                    if amount > capacity || amount == 0 || capacity == 0 {
+                        return 0.0;
+                    }
+                    // An amount-0 failure records a channel/node-level failure (such as
+                    // UnknownNextPeer or PermanentChannelFailure), not a 1-shannon liquidity
+                    // bound. Recover probability directly over time so recovery does not scale
+                    // logarithmically with payment amount or asset decimals.
+                    return (1.0 - self.time_factor(result.fail_time)).clamp(0.0, 1.0);
+                }
                 fail_amount = self.cannot_send(result.fail_amount, result.fail_time, capacity);
             }
             if result.success_time != 0 {

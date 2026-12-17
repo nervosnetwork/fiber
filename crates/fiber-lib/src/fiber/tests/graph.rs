@@ -554,6 +554,186 @@ fn test_graph_find_path_with_private_hop_hint() {
 
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_private_hop_hint_recovers_after_amount_zero_failure() {
+    use fiber_types::{
+        Attempt, AttemptStatus, Hash256, SessionRoute, SessionRouteNode, TlcErr, TlcErrorCode,
+    };
+
+    let mut network = MockNetworkGraph::new(3);
+    network.add_edge(1, 2, Some(1_000_000_000), Some(0));
+
+    let source = network.keys[1];
+    let hub = network.keys[2];
+    let target = network.keys[3];
+    let private_channel_outpoint = OutPoint::new(Hash256::from([0x42; 32]).into(), 0);
+    let hop_hints = vec![HopHint {
+        pubkey: hub.into(),
+        channel_outpoint: private_channel_outpoint.clone(),
+        fee_rate: 0,
+        tlc_expiry_delta: DEFAULT_TLC_EXPIRY_DELTA,
+    }];
+
+    let initial_route = network
+        .graph
+        .find_path(
+            source.into(),
+            target.into(),
+            Some(1_000_000),
+            Some(100_000),
+            None,
+            FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+            MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+            false,
+            &hop_hints,
+            &Default::default(),
+            true,
+        )
+        .expect("initial private hop hint should be routable");
+    assert_eq!(initial_route.len(), 2);
+
+    let t0 = now_timestamp_as_millis_u64();
+    let attempt = Attempt {
+        upstream_tlc_key: None,
+        id: 1,
+        hash: Hash256::default(),
+        try_limit: 3,
+        tried_times: 1,
+        payment_hash: Hash256::default(),
+        route: SessionRoute {
+            nodes: vec![
+                SessionRouteNode {
+                    pubkey: source.into(),
+                    amount: initial_route[0].amount_received,
+                    channel_outpoint: initial_route[0].channel_outpoint.clone(),
+                },
+                SessionRouteNode {
+                    pubkey: hub.into(),
+                    amount: initial_route[1].amount_received,
+                    channel_outpoint: initial_route[1].channel_outpoint.clone(),
+                },
+                SessionRouteNode {
+                    pubkey: target.into(),
+                    amount: initial_route[1].amount_received,
+                    channel_outpoint: OutPoint::default(),
+                },
+            ],
+        },
+        route_hops: vec![],
+        session_key: [0; 32],
+        preimage: None,
+        created_at: t0,
+        last_updated_at: t0,
+        last_error: None,
+        status: AttemptStatus::Created,
+    };
+
+    // Simulate UnknownNextPeer reported by hub (index 1) for the private hop hint (amount = 0).
+    let need_retry = network.graph.record_attempt_fail_at_hop(
+        &attempt,
+        TlcErr::new(TlcErrorCode::UnknownNextPeer),
+        1,
+    );
+    assert!(need_retry);
+
+    let fail_ts = now_timestamp_as_millis_u64();
+    crate::set_mocked_time(fail_ts);
+
+    // Immediately after failure, pathfinding skips the failed hop hint.
+    let immediate = network.graph.find_path(
+        source.into(),
+        target.into(),
+        Some(1_000_000),
+        Some(100_000),
+        None,
+        FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+        MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+        false,
+        &hop_hints,
+        &Default::default(),
+        true,
+    );
+    assert!(immediate.is_err());
+
+    // After 1 minute (instead of ~7-9 hours), both 0.01 CKB and 1 CKB can probe the hop hint again.
+    crate::set_mocked_time(fail_ts + 60_000);
+    for amount in [1_000_000_u128, 100_000_000_u128] {
+        let route = network
+            .graph
+            .find_path(
+                source.into(),
+                target.into(),
+                Some(amount),
+                Some(100_000),
+                None,
+                FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+                MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+                false,
+                &hop_hints,
+                &Default::default(),
+                true,
+            )
+            .expect("private hop hint should recover after brief backoff");
+        assert_eq!(route.len(), 2);
+        assert_eq!(route[1].channel_outpoint, private_channel_outpoint);
+    }
+
+    // When a healthy alternative hop hint is also available, pathfinding still prefers it over
+    // the recently failed hop hint.
+    let healthy_outpoint = OutPoint::from_slice(&[0x43; 36]).unwrap();
+    let two_hints = vec![
+        hop_hints[0].clone(),
+        HopHint {
+            pubkey: hub.into(),
+            channel_outpoint: healthy_outpoint.clone(),
+            fee_rate: 0,
+            tlc_expiry_delta: DEFAULT_TLC_EXPIRY_DELTA,
+        },
+    ];
+    let route = network
+        .graph
+        .find_path(
+            source.into(),
+            target.into(),
+            Some(1_000_000),
+            Some(100_000),
+            None,
+            FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+            MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+            false,
+            &two_hints,
+            &Default::default(),
+            true,
+        )
+        .expect("healthy hop hint should be routable");
+    assert_eq!(route[1].channel_outpoint, healthy_outpoint);
+
+    // Once a small payment succeeds over the recovered hop hint, larger amounts also succeed
+    // without being capped at small_amount + 1.
+    network.graph.record_attempt_success(&attempt);
+    let route_after_success = network
+        .graph
+        .find_path(
+            source.into(),
+            target.into(),
+            Some(100_000_000),
+            Some(100_000),
+            None,
+            FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+            MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+            false,
+            &hop_hints,
+            &Default::default(),
+            true,
+        )
+        .expect("larger payment should succeed once amount-0 failure is cleared");
+    assert_eq!(
+        route_after_success[1].channel_outpoint,
+        private_channel_outpoint
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 fn test_graph_find_path_fee() {
     let mut network = MockNetworkGraph::new(5);
 
