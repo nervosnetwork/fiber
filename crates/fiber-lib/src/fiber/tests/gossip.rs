@@ -1827,6 +1827,7 @@ impl Actor for FastFakeChainActor {
 }
 
 struct FakeChainGossipContext {
+    store: Store,
     chain_client: CountingFakeChainClient,
     _gossip_actor: ActorRef<GossipActorMessage>,
     gossip_service: GossipService<Store, CountingFakeChainClient>,
@@ -1834,7 +1835,12 @@ struct FakeChainGossipContext {
 
 impl FakeChainGossipContext {
     async fn new() -> Self {
+        Self::new_with_announce_private_addr(true).await
+    }
+
+    async fn new_with_announce_private_addr(announce_private_addr: bool) -> Self {
         let mut gossip_config = GossipConfig {
+            announce_private_addr,
             gossip_store_maintenance_interval: std::time::Duration::from_secs(3_600),
             gossip_network_maintenance_interval: std::time::Duration::from_secs(3_600),
             ..GossipConfig::default()
@@ -1850,7 +1856,7 @@ impl FakeChainGossipContext {
         let root_actor = get_test_root_actor().await;
         let (gossip_service, handle) = GossipService::start(
             gossip_config,
-            store,
+            store.clone(),
             chain_actor,
             chain_client.clone(),
             None,
@@ -1859,6 +1865,7 @@ impl FakeChainGossipContext {
         )
         .await;
         Self {
+            store,
             chain_client,
             _gossip_actor: handle.actor().clone(),
             gossip_service,
@@ -2004,4 +2011,189 @@ async fn test_repeated_spent_outpoint_updates_share_lookup_on_both_ingress_paths
         );
         assert_eq!(ctx.chain_client.live_cell_calls(), 1);
     }
+}
+
+fn make_signed_node_announcement(
+    addr: &str,
+    timestamp: u64,
+) -> crate::fiber::types::NodeAnnouncement {
+    let sk = crate::gen_rand_fiber_private_key();
+    crate::fiber::types::NodeAnnouncement::new_signed(
+        fiber_types::protocol::AnnouncedNodeName::from_string("test-node").expect("valid name"),
+        fiber_types::FeatureVector::default(),
+        vec![addr.parse().expect("valid multiaddr")],
+        &sk,
+        get_chain_hash(),
+        timestamp,
+        0,
+        Default::default(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    )
+}
+
+#[tokio::test]
+async fn test_private_address_node_announcement_advances_cursor_without_penalizing() {
+    use crate::fiber::gossip_policy::GossipViolation;
+
+    let ctx = FakeChainGossipContext::new_with_announce_private_addr(false).await;
+    let peer = crate::gen_rand_fiber_public_key();
+    let now = crate::now_timestamp_as_millis_u64();
+
+    let private_na = make_signed_node_announcement("/ip4/127.0.0.1/tcp/8228", now - 2_000);
+    let public_na = make_signed_node_announcement("/ip4/1.2.3.4/tcp/8228", now - 1_000);
+
+    // 1. A validly signed private-only NodeAnnouncement advances the active sync cursor without
+    // penalizing the peer or saving the announcement to the gossip store.
+    let res = ctx
+        .save_active_sync(
+            peer,
+            vec![BroadcastMessage::NodeAnnouncement(private_na.clone())],
+        )
+        .await;
+    assert!(matches!(
+        res,
+        ActiveSyncSaveMessagesResult::Validated(cursor) if cursor == private_na.cursor()
+    ));
+    assert!(ctx
+        .store
+        .get_latest_node_announcement(&private_na.node_id)
+        .is_none());
+
+    // 2. A private-only NodeAnnouncement followed by a public NodeAnnouncement does not stall
+    // the batch: the public announcement is saved and cursor advances to it.
+    let private_na_2 = make_signed_node_announcement("/ip4/192.168.1.2/tcp/8228", now - 1_500);
+    let res = ctx
+        .save_active_sync(
+            peer,
+            vec![
+                BroadcastMessage::NodeAnnouncement(private_na_2.clone()),
+                BroadcastMessage::NodeAnnouncement(public_na.clone()),
+            ],
+        )
+        .await;
+    assert!(matches!(
+        res,
+        ActiveSyncSaveMessagesResult::Validated(cursor) if cursor == public_na.cursor()
+    ));
+    assert!(ctx
+        .store
+        .get_latest_node_announcement(&private_na_2.node_id)
+        .is_none());
+    assert_eq!(
+        ctx.store.get_latest_node_announcement(&public_na.node_id),
+        Some(public_na)
+    );
+
+    // 3. A forged (missing or tampered signature) private-only NodeAnnouncement is still rejected
+    // as malicious so a peer cannot advance the active sync cursor with unauthenticated messages.
+    let mut unsigned_private_na =
+        make_signed_node_announcement("/ip4/127.0.0.1/tcp/8229", now - 500);
+    unsigned_private_na.signature = None;
+    let res = ctx
+        .save_active_sync(
+            peer,
+            vec![BroadcastMessage::NodeAnnouncement(unsigned_private_na)],
+        )
+        .await;
+    assert!(matches!(
+        res,
+        ActiveSyncSaveMessagesResult::Rejected(GossipViolation::InvalidBroadcastMessage)
+    ));
+
+    // A tampered `Some(EcdsaSignature)` sharing the EXACT same `(node_id, timestamp)` cursor as
+    // the already-cached valid `private_na` must miss the full-payload digest cache and be rejected.
+    let other_na = make_signed_node_announcement("/ip4/127.0.0.1/tcp/8230", now - 2_000);
+    let mut tampered_same_cursor = private_na.clone();
+    tampered_same_cursor.signature = other_na.signature;
+    assert_eq!(tampered_same_cursor.cursor(), private_na.cursor());
+    let res = ctx
+        .save_active_sync(
+            peer,
+            vec![BroadcastMessage::NodeAnnouncement(tampered_same_cursor)],
+        )
+        .await;
+    assert!(matches!(
+        res,
+        ActiveSyncSaveMessagesResult::Rejected(GossipViolation::InvalidBroadcastMessage)
+    ));
+}
+
+#[tokio::test]
+async fn test_private_address_node_announcement_does_not_ban_peer_over_active_sync() {
+    crate::init_tracing();
+
+    // Node A announces only a loopback address (announce_private_addr = true).
+    // Node B uses announce_private_addr = false and connects to A.
+    // B must complete active sync past A's private announcement without banning or disconnecting A.
+    let node_a_config = NetworkNodeConfigBuilder::new()
+        .node_name(Some("private-hub".to_string()))
+        .fiber_config_updater(|config| {
+            config.announce_listening_addr = Some(true);
+            config.announce_private_addr = Some(true);
+        })
+        .build();
+    let mut node_a = NetworkNode::new_with_config(node_a_config).await;
+
+    let private_na = make_signed_node_announcement(
+        "/ip4/127.0.0.1/tcp/8228",
+        crate::now_timestamp_as_millis_u64() - 1_000,
+    );
+    node_a.send_message_to_gossip_actor(GossipActorMessage::TryBroadcastMessages(vec![
+        BroadcastMessageWithTimestamp::NodeAnnouncement(private_na.clone()),
+    ]));
+    crate::wait_until_async_timeout(|| async {
+        node_a
+            .get_store()
+            .get_latest_node_announcement(&private_na.node_id)
+            .is_some()
+    })
+    .await;
+
+    let node_b_config = NetworkNodeConfigBuilder::new()
+        .node_name(Some("public-filter-client".to_string()))
+        .fiber_config_updater(|config| {
+            config.announce_listening_addr = Some(false);
+            config.announce_private_addr = Some(false);
+            config.announced_addrs.clear();
+        })
+        .build();
+    let mut node_b = NetworkNode::new_with_config(node_b_config).await;
+
+    node_b.connect_to(&mut node_a).await;
+
+    // Active sync must finish cleanly (which proves cursor advanced past A's private announcement).
+    crate::wait_until_async_timeout(|| async {
+        node_b.node_info().await.synced_to_graph == Some(true)
+    })
+    .await;
+
+    // The private-only announcement must not be stored in B's gossip store or graph.
+    assert!(node_b
+        .get_store()
+        .get_latest_node_announcement(&private_na.node_id)
+        .is_none());
+    assert!(node_b
+        .get_network_graph_node(&private_na.node_id)
+        .await
+        .is_none());
+
+    // Wait past several test retry intervals (ACTIVE_SYNC_FAILURE_RETRY_DELAY is 200ms in tests)
+    // and confirm B keeps A connected and accepts subsequent valid public announcements from A.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(node_b.node_info().await.peers_count, 1);
+
+    let public_na = make_signed_node_announcement(
+        "/ip4/1.2.3.4/tcp/8228",
+        crate::now_timestamp_as_millis_u64(),
+    );
+    node_a.send_message_to_gossip_actor(GossipActorMessage::TryBroadcastMessages(vec![
+        BroadcastMessageWithTimestamp::NodeAnnouncement(public_na.clone()),
+    ]));
+    crate::wait_until_async_timeout(|| async {
+        node_b
+            .get_store()
+            .get_latest_node_announcement(&public_na.node_id)
+            .is_some()
+    })
+    .await;
 }

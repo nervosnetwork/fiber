@@ -1886,8 +1886,18 @@ pub enum GossipError {
 pub enum GossipMessageProcessingError {
     #[error("The message timestamp is too far in the future: expected to before {1}, has {0}")]
     MessageTooNew(u64, u64),
+    /// The broadcast message failed structural or cryptographic validation.
+    #[error("Invalid broadcast message: {0}")]
+    InvalidBroadcastMessage(String),
     #[error("Failed to process the message: {0}")]
     ProcessingError(String),
+    /// A private-only node announcement is ignored when `announce_private_addr` is disabled.
+    #[error("Ignoring private address node announcement")]
+    PrivateAddressNodeAnnouncement(Cursor),
+    /// The per-peer verification budget for uncached private-only node announcements is exhausted
+    /// for the current store-maintenance window.
+    #[error("Per-peer private address node announcement verification budget exceeded")]
+    PrivateAddressVerificationBudgetExceeded,
     #[error("Incomplete gossip message backlog is full")]
     IncompleteBacklogFull,
     #[error("Global gossip message backlog is full")]
@@ -1905,15 +1915,18 @@ pub enum GossipMessageProcessingError {
 impl GossipMessageProcessingError {
     fn violation(&self) -> Option<GossipViolation> {
         match self {
+            GossipMessageProcessingError::InvalidBroadcastMessage(_)
+            | GossipMessageProcessingError::MessageTooLarge(_, _) => {
+                Some(GossipViolation::InvalidBroadcastMessage)
+            }
             GossipMessageProcessingError::MessageTooNew(_, _)
             | GossipMessageProcessingError::ProcessingError(_)
             | GossipMessageProcessingError::IncompleteBacklogFull => {
                 Some(GossipViolation::PolicyRejectedMessage)
             }
-            GossipMessageProcessingError::MessageTooLarge(_, _) => {
-                Some(GossipViolation::InvalidBroadcastMessage)
-            }
-            GossipMessageProcessingError::GlobalBacklogFull
+            GossipMessageProcessingError::PrivateAddressNodeAnnouncement(_)
+            | GossipMessageProcessingError::PrivateAddressVerificationBudgetExceeded
+            | GossipMessageProcessingError::GlobalBacklogFull
             | GossipMessageProcessingError::NewerMessageSaved(_)
             | GossipMessageProcessingError::OversizedLegacyNodeAnnouncement(_, _) => None,
         }
@@ -1922,7 +1935,14 @@ impl GossipMessageProcessingError {
     fn rejected_broadcast_metrics_reason(&self) -> &'static str {
         match self {
             GossipMessageProcessingError::MessageTooNew(_, _) => "message_too_new",
+            GossipMessageProcessingError::InvalidBroadcastMessage(_) => "invalid_broadcast_message",
             GossipMessageProcessingError::ProcessingError(_) => "processing_error",
+            GossipMessageProcessingError::PrivateAddressNodeAnnouncement(_) => {
+                "private_address_node_announcement"
+            }
+            GossipMessageProcessingError::PrivateAddressVerificationBudgetExceeded => {
+                "private_address_verification_budget_exceeded"
+            }
             GossipMessageProcessingError::IncompleteBacklogFull => "incomplete_backlog_full",
             GossipMessageProcessingError::GlobalBacklogFull => "global_backlog_full",
             GossipMessageProcessingError::NewerMessageSaved(_) => "newer_message_saved",
@@ -1990,6 +2010,35 @@ pub(crate) enum ActiveSyncSaveMessagesResult {
 }
 
 const MAX_VERIFIED_SPENT_CHANNEL_OUTPOINTS: usize = 4096;
+const MAX_VERIFIED_PRIVATE_NODE_ANNOUNCEMENTS: usize = 4096;
+
+#[derive(Default)]
+struct VerifiedPrivateNodeAnnouncements {
+    set: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl VerifiedPrivateNodeAnnouncements {
+    fn contains(&self, digest: &[u8; 32]) -> bool {
+        self.set.contains(digest)
+    }
+
+    fn insert(&mut self, digest: [u8; 32]) {
+        if self.set.insert(digest) {
+            self.order.push_back(digest);
+            while self.order.len() > MAX_VERIFIED_PRIVATE_NODE_ANNOUNCEMENTS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.set.remove(&evicted);
+                }
+            }
+        }
+    }
+}
+
+fn private_node_announcement_digest(node_announcement: &NodeAnnouncement) -> [u8; 32] {
+    let encoded: fiber_types::gen::gossip::NodeAnnouncement = node_announcement.clone().into();
+    blake2b_256(encoded.as_slice())
+}
 
 #[derive(Default)]
 struct VerifiedSpentOutpoints {
@@ -2051,6 +2100,12 @@ pub struct ExtendedGossipMessageStoreState<S, C> {
     // (StaleChannelAnnouncement), so dependent ChannelUpdates are also discarded
     // as stale and advance active-sync cursors without penalizing the peer.
     verified_spent_channel_outpoints: VerifiedSpentOutpoints,
+    // Bounded cache of full signed payload digests for private-only NodeAnnouncements already
+    // verified during active sync, avoiding repeated signature verification on replays.
+    verified_private_node_announcements: VerifiedPrivateNodeAnnouncements,
+    // Per-peer count of uncached private-only NodeAnnouncement verifications performed in the
+    // current store-maintenance window, bounded by MAX_PENDING_GOSSIP_MESSAGES_PER_PEER.
+    private_node_announcement_verifications: HashMap<Pubkey, usize>,
     num_query_tasks_running: usize,
     in_flight_query_peers: HashSet<Pubkey>,
 }
@@ -2079,6 +2134,8 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             output_ports: Default::default(),
             messages_to_be_saved: Default::default(),
             verified_spent_channel_outpoints: Default::default(),
+            verified_private_node_announcements: Default::default(),
+            private_node_announcement_verifications: Default::default(),
             num_query_tasks_running: 0,
             in_flight_query_peers: Default::default(),
         }
@@ -2617,6 +2674,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         &mut self,
         pubkey: &Pubkey,
         message: &BroadcastMessage,
+        is_active_sync: bool,
         allow_legacy_oversized_skip: bool,
     ) -> Result<InsertMessageStatus, GossipMessageProcessingError> {
         let msg_chain_hash = match message {
@@ -2680,20 +2738,6 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             }
         }
 
-        if !self.announce_private_addr {
-            if let BroadcastMessage::NodeAnnouncement(node_announcement) = &message {
-                if !node_announcement
-                    .addresses
-                    .iter()
-                    .any(crate::utils::is_addr_reachable)
-                {
-                    return Err(GossipMessageProcessingError::ProcessingError(
-                        "private address node announcement".to_string(),
-                    ));
-                }
-            }
-        }
-
         if let Err((encoded_len, max_len)) = check_broadcast_message_size(message) {
             // Only perform inline signature verification for legacy oversized NodeAnnouncements
             // on requested active-sync pages; unsolicited passive pushes are rejected directly
@@ -2714,6 +2758,75 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                 encoded_len,
                 max_len,
             ));
+        }
+
+        if !self.announce_private_addr {
+            if let BroadcastMessage::NodeAnnouncement(node_announcement) = &message {
+                if !node_announcement
+                    .addresses
+                    .iter()
+                    .any(crate::utils::is_addr_reachable)
+                {
+                    // Passive pushes (`SaveMessages`) discard the returned cursor, so drop
+                    // private-only announcements immediately without spending CPU on signature
+                    // verification. Active sync (`is_active_sync`) verifies uncached payloads
+                    // before advancing the cursor, deduplicates by full signed payload digest,
+                    // and enforces the per-peer pending budget per maintenance window.
+                    if !is_active_sync {
+                        return Err(
+                            GossipMessageProcessingError::PrivateAddressNodeAnnouncement(
+                                node_announcement.cursor(),
+                            ),
+                        );
+                    }
+                    let digest = private_node_announcement_digest(node_announcement);
+                    if self.verified_private_node_announcements.contains(&digest) {
+                        return Err(
+                            GossipMessageProcessingError::PrivateAddressNodeAnnouncement(
+                                node_announcement.cursor(),
+                            ),
+                        );
+                    }
+                    let peer_pending_count = self
+                        .messages_to_be_saved
+                        .get(pubkey)
+                        .map_or(0, HashSet::len);
+                    let peer_private_count = self
+                        .private_node_announcement_verifications
+                        .get(pubkey)
+                        .copied()
+                        .unwrap_or(0);
+                    if peer_pending_count.saturating_add(peer_private_count)
+                        >= MAX_PENDING_GOSSIP_MESSAGES_PER_PEER
+                    {
+                        warn!(
+                            peer = format!("{pubkey:?}"),
+                            peer_pending_count,
+                            peer_private_count,
+                            peer_limit = MAX_PENDING_GOSSIP_MESSAGES_PER_PEER,
+                            "Deferring uncached private node announcement due to per-peer verification budget"
+                        );
+                        return Err(
+                            GossipMessageProcessingError::PrivateAddressVerificationBudgetExceeded,
+                        );
+                    }
+                    *self
+                        .private_node_announcement_verifications
+                        .entry(*pubkey)
+                        .or_insert(0) += 1;
+                    if !node_announcement.verify() {
+                        return Err(GossipMessageProcessingError::InvalidBroadcastMessage(
+                            "Node announcement message signature verification failed".to_string(),
+                        ));
+                    }
+                    self.verified_private_node_announcements.insert(digest);
+                    return Err(
+                        GossipMessageProcessingError::PrivateAddressNodeAnnouncement(
+                            node_announcement.cursor(),
+                        ),
+                    );
+                }
+            }
         }
 
         self.ensure_incomplete_backlog_capacity(pubkey, message)?;
@@ -2825,7 +2938,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                 _ => false,
             };
             match self
-                .insert_message_to_be_saved_list(peer, &message, allow_legacy_skip)
+                .insert_message_to_be_saved_list(peer, &message, true, allow_legacy_skip)
                 .await
             {
                 Ok(InsertMessageStatus::Inserted) => {
@@ -2910,6 +3023,20 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         skipped_legacy_cursors.insert(cursor.clone());
                         advance_cursor(&mut latest_validated_cursor, cursor);
                     }
+                    continue;
+                }
+                Err(
+                    ref error @ GossipMessageProcessingError::PrivateAddressNodeAnnouncement(
+                        ref cursor,
+                    ),
+                ) => {
+                    observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
+                    trace!(
+                        "Ignoring private address node announcement without penalizing peer {:?}: {:?}",
+                        peer,
+                        message
+                    );
+                    advance_cursor(&mut latest_validated_cursor, cursor.clone());
                     continue;
                 }
                 Err(error) => {
@@ -3389,7 +3516,7 @@ impl<
                         }
                     }
                     match state
-                        .insert_message_to_be_saved_list(&peer, &message, false)
+                        .insert_message_to_be_saved_list(&peer, &message, false, false)
                         .await
                     {
                         Ok(InsertMessageStatus::Inserted) => {
@@ -3457,6 +3584,7 @@ impl<
 
                 // These are the messages that have complete dependencies and can be sent to the subscribers.
                 let complete_messages = state.prune_messages_to_be_saved().await;
+                state.private_node_announcement_verifications.clear();
                 state.broadcast_messages(&complete_messages);
                 state.spawn_query_tasks(&myself);
             }
