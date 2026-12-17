@@ -359,3 +359,123 @@ pub(crate) fn hold_fiber_message<S, C>(
     state.test_state.held_messages.push_back(message.clone());
     true
 }
+
+#[test]
+fn jit_retry_backoff_grows_then_stays_at_five_seconds() {
+    assert_eq!(jit_retry_backoff(None), (50, 100));
+    assert_eq!(jit_retry_backoff(Some(100)), (100, 200));
+    assert_eq!(jit_retry_backoff(Some(4_000)), (4_000, 5_000));
+    assert_eq!(jit_retry_backoff(Some(5_000)), (5_000, 5_000));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn jit_upstream_still_held_rejects_closed_and_queued_remove_channels() {
+    use crate::fiber::payment::SendPaymentDataBuilder;
+    use crate::tests::create_nodes_with_established_channel;
+    use fiber_types::{
+        CommitmentNumbers, HashAlgorithm, InboundTlcStatus, RemoveTlcReason, TlcErr, TlcInfo,
+        TlcStatus, TrampolineContext,
+    };
+
+    let (_node_a, mut node_b, channel_id) =
+        create_nodes_with_established_channel(100_000_000_000, 100_000_000_000, false).await;
+
+    let dummy_target = Privkey::from_slice(&[99u8; 32]).pubkey();
+    let base_state = node_b.get_channel_actor_state(channel_id);
+
+    for (tag, mutate_channel) in [
+        (
+            "closed",
+            Box::new(|s: &mut ChannelActorState, _tlc_id: u64| {
+                s.state = ChannelState::Closed(CloseFlags::UNCOOPERATIVE_LOCAL);
+            }) as Box<dyn FnOnce(&mut ChannelActorState, u64) + Send>,
+        ),
+        (
+            "queued_remove",
+            Box::new(|s: &mut ChannelActorState, tlc_id: u64| {
+                s.retryable_tlc_operations
+                    .push_back(RetryableTlcOperation::RemoveTlc(
+                        TLCId::Received(tlc_id),
+                        RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+                            TlcErr::new(TlcErrorCode::TemporaryNodeFailure),
+                            &[0u8; 32],
+                        )),
+                    ));
+            }),
+        ),
+    ] {
+        let preimage = Hash256::from([if tag == "closed" { 9u8 } else { 10u8 }; 32]);
+        let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage.as_ref()).into();
+        let tlc_id = 0u64;
+
+        let mut channel_state = base_state.clone();
+        channel_state.tlc_state.add_received_tlc(TlcInfo {
+            upstream_tlc_key: None,
+            status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+            tlc_id: TLCId::Received(tlc_id),
+            amount: 1_000,
+            payment_hash,
+            total_amount: None,
+            payment_secret: None,
+            attempt_id: None,
+            expiry: u64::MAX,
+            hash_algorithm: HashAlgorithm::CkbHash,
+            onion_packet: None,
+            shared_secret: [0u8; 32],
+            is_trampoline_hop: false,
+            created_at: CommitmentNumbers::new(),
+            removed_reason: None,
+            forwarding_tlc: None,
+            removed_confirmed_at: None,
+            applied_flags: AppliedFlags::empty(),
+        });
+        mutate_channel(&mut channel_state, tlc_id);
+        node_b.store.insert_channel_actor_state(channel_state);
+
+        let mut request = SendPaymentDataBuilder::new(dummy_target, 1_000, payment_hash)
+            .max_fee_amount(Some(0))
+            .build()
+            .unwrap();
+        request.trampoline_context = Some(TrampolineContext {
+            remaining_trampoline_onion: Vec::new(),
+            previous_tlcs: vec![PrevTlcInfo {
+                prev_channel_id: channel_id,
+                prev_tlc_id: tlc_id,
+                shared_secret: Some([0u8; 32]),
+                forwarding_fee: 0,
+            }],
+            hash_algorithm: HashAlgorithm::CkbHash,
+            max_outgoing_tlc_expiry: Some(u64::MAX),
+        });
+        let mut session = PaymentSession::new_session(&node_b.store, request, 1);
+        session.set_inflight_status();
+        node_b.store.insert_payment_session(session);
+
+        node_b
+            .network_actor
+            .send_message(NetworkActorMessage::new_command(
+                FiberActorCommand::MaybeOpenJitChannel(payment_hash, dummy_target),
+            ))
+            .expect("send MaybeOpenJitChannel");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let saved = node_b.store.get_payment_session(payment_hash).unwrap();
+            if saved.status == PaymentStatus::Failed {
+                assert_eq!(
+                    saved.last_error.as_deref(),
+                    Some("upstream TLC is no longer held"),
+                    "case {tag}: expected upstream-gone failure"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "case {tag}: payment did not fail when upstream TLC was no longer held"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let _ = &mut node_b;
+}

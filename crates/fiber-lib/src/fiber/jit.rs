@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use ckb_types::packed::Script;
 
 use fiber_types::{
-    Hash256, PersistedJit, PersistedJitOpen, PersistedJitQueue, PersistedJitReservation, Pubkey,
+    Hash256, PersistedJit, PersistedJitOpen, PersistedJitQueue, PersistedJitReservation,
+    PersistedJitSponsoredOpen, Pubkey,
 };
 
 use super::config::JitChannelConfig;
@@ -147,7 +148,9 @@ impl JitSession {
     }
 
     pub(crate) fn accept_lsp(&mut self, peer: Pubkey, register: &JitChannelRegister) -> bool {
-        let expected = self.config.max_amount.unwrap_or(0);
+        let Some(expected) = self.config.max_amount.filter(|&max| max > 0) else {
+            return false;
+        };
         // A UDT acknowledgement must echo the registered script and charge no open fee.
         // The CKB fee is not a token amount and must not be quoted on a UDT invoice.
         if register.funding_udt_type_script != self.config.udt_type_script
@@ -177,6 +180,10 @@ impl JitSession {
         self.registrations
             .get(peer)
             .is_some_and(|register| &register.funding_udt_type_script == asset)
+    }
+
+    pub(crate) fn has_registration(&self, peer: &Pubkey) -> bool {
+        self.registrations.contains_key(peer)
     }
 
     pub(crate) fn allows_zero_open_fee(&self, next: &Pubkey) -> bool {
@@ -309,6 +316,51 @@ impl JitSession {
         true
     }
 
+    pub(crate) fn has_sponsored_channel(&self, channel_id: &Hash256) -> bool {
+        self.sponsored_channels.contains_key(channel_id)
+    }
+
+    pub(crate) fn sponsored_channel_cap(&self, channel_id: &Hash256) -> Option<u64> {
+        self.sponsored_channels
+            .get(channel_id)
+            .map(|(_, reserve_ckb)| *reserve_ckb)
+    }
+
+    pub(crate) fn restore_sponsored_state(
+        &mut self,
+        total_ckb: u64,
+        opens: Vec<(Hash256, Pubkey, u64)>,
+    ) {
+        self.sponsored_total_ckb = total_ckb;
+        for (channel_id, peer, reserve_ckb) in opens {
+            self.sponsored_peers.insert(peer);
+            self.sponsored_channels
+                .insert(channel_id, (peer, reserve_ckb));
+        }
+    }
+
+    pub(crate) fn reconcile_sponsored_open(
+        &mut self,
+        channel_id: Hash256,
+        actual_reserve_ckb: Option<u64>,
+    ) -> bool {
+        let Some((_, cap)) = self.sponsored_channels.get_mut(&channel_id) else {
+            return false;
+        };
+        match actual_reserve_ckb {
+            Some(actual) => {
+                let prev = *cap;
+                *cap = actual;
+                self.sponsored_total_ckb = self
+                    .sponsored_total_ckb
+                    .saturating_sub(prev)
+                    .saturating_add(actual);
+                true
+            }
+            None => self.refund_sponsored_open(&channel_id),
+        }
+    }
+
     pub(crate) fn reserve_sponsored_open(
         &mut self,
         peer: Pubkey,
@@ -325,15 +377,18 @@ impl JitSession {
         }
     }
 
-    pub(crate) fn refund_sponsored_open(&mut self, channel_id: &Hash256) {
+    pub(crate) fn refund_sponsored_open(&mut self, channel_id: &Hash256) -> bool {
         if let Some((peer, reserve_ckb)) = self.sponsored_channels.remove(channel_id) {
             self.sponsored_total_ckb = self.sponsored_total_ckb.saturating_sub(reserve_ckb);
             self.sponsored_peers.remove(&peer);
+            true
+        } else {
+            false
         }
     }
 
-    pub(crate) fn finalize_sponsored_open(&mut self, channel_id: &Hash256) {
-        self.sponsored_channels.remove(channel_id);
+    pub(crate) fn finalize_sponsored_open(&mut self, channel_id: &Hash256) -> bool {
+        self.sponsored_channels.remove(channel_id).is_some()
     }
 
     pub(crate) fn record_open_failure(&mut self, peer: Pubkey, now_ms: u64) {
@@ -483,10 +538,26 @@ impl JitSession {
             )
             .collect();
         reserved.sort_by(|left, right| left.channel_id.as_ref().cmp(right.channel_id.as_ref()));
+        let mut sponsored_opens: Vec<_> = self
+            .sponsored_channels
+            .iter()
+            .filter(|(channel_id, _)| **channel_id != Hash256::default())
+            .map(
+                |(channel_id, (peer, reserve_ckb))| PersistedJitSponsoredOpen {
+                    peer: *peer,
+                    channel_id: *channel_id,
+                    reserve_ckb: *reserve_ckb,
+                },
+            )
+            .collect();
+        sponsored_opens
+            .sort_by(|left, right| left.channel_id.as_ref().cmp(right.channel_id.as_ref()));
         PersistedJit {
             opens,
             queued,
             reserved,
+            sponsored_opens,
+            sponsored_total_ckb: self.sponsored_total_ckb,
         }
     }
 

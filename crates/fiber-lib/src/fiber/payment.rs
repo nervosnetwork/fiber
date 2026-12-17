@@ -679,10 +679,11 @@ impl SendPaymentCommand {
             else {
                 return Err("JIT open fee requires the invoice trampoline route hint".to_string());
             };
-            let pays_provider = trampoline_hops
-                .as_ref()
-                .and_then(|hops| hops.last())
-                .is_some_and(|hop| *hop == provider);
+            let pays_provider = (source == Some(provider) && trampoline_hops.is_none())
+                || trampoline_hops
+                    .as_ref()
+                    .and_then(|hops| hops.last())
+                    .is_some_and(|hop| *hop == provider);
             if !pays_provider {
                 return Err(
                     "JIT open fee must be paid to the invoice trampoline route hint".to_string(),
@@ -1229,7 +1230,17 @@ fn jit_provider_fee_refusal(session: &PaymentSession, error: &TlcErr) -> bool {
     else {
         return false;
     };
-    error.error_node_id() == Some(provider)
+    if error.error_node_id() == Some(provider) {
+        return true;
+    }
+    match &error.extra_data {
+        Some(TlcErrData::TrampolineFailed { node_id, .. }) => session
+            .request
+            .trampoline_hops
+            .as_ref()
+            .is_some_and(|hops| hops.last() == Some(&provider) && hops.contains(node_id)),
+        _ => false,
+    }
 }
 
 pub struct PaymentActorArguments {
@@ -2791,18 +2802,18 @@ where
                         }
                     };
                     let provider_fee_refusal = jit_provider_fee_refusal(&session, &tlc_error);
-                    let attach_open_fee = provider_fee_refusal
-                        && invoice_jit_open_fee(&session) > 0
-                        && !state.charge_jit_open_fee;
-                    let zero_open_fee = session
+                    let open_fee = invoice_jit_open_fee(&session);
+                    let has_jit_quote = session
                         .request
                         .payment_invoice()
-                        .is_some_and(|inv| inv.jit_open_fee() == Some(0));
+                        .is_some_and(|inv| inv.jit_open_fee().is_some());
+                    let attach_open_fee =
+                        provider_fee_refusal && open_fee > 0 && !state.charge_jit_open_fee;
                     let attach_routing_fee =
-                        provider_fee_refusal && zero_open_fee && !state.probe_jit_routing_fee;
+                        provider_fee_refusal && has_jit_quote && !state.probe_jit_routing_fee;
                     // The bounded probe was still short. One more try spends the fee cap.
                     let raise_routing_fee_to_cap = provider_fee_refusal
-                        && zero_open_fee
+                        && has_jit_quote
                         && state.probe_jit_routing_fee
                         && !state.probe_jit_routing_fee_at_cap;
                     let need_to_retry =
@@ -2810,6 +2821,11 @@ where
                             // Skip record_attempt_fail so this node is not blacklisted.
                             if attach_open_fee {
                                 state.charge_jit_open_fee = true;
+                                if crate::fiber::graph::jit_probe_hop_fee(session.request.amount)
+                                    .is_ok_and(|probe| probe >= open_fee)
+                                {
+                                    state.probe_jit_routing_fee = true;
+                                }
                             } else if attach_routing_fee {
                                 state.probe_jit_routing_fee = true;
                             } else {

@@ -44,7 +44,10 @@ pub use channel_signer::*;
 pub use config::*;
 pub use hosted_lsp::*;
 pub use invoice::*;
-pub use jit::{PersistedJit, PersistedJitOpen, PersistedJitQueue, PersistedJitReservation};
+pub use jit::{
+    PersistedJit, PersistedJitOpen, PersistedJitQueue, PersistedJitReservation,
+    PersistedJitSponsoredOpen,
+};
 pub use network::{HopRequire, PersistentNetworkActorState};
 pub use onion::*;
 pub use payment::*;

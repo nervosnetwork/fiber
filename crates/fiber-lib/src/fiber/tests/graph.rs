@@ -1937,8 +1937,142 @@ fn test_jit_fee_cap_search_handles_large_cap_within_step_bound() {
             ..
         } => {
             assert_eq!(amount_to_forward, amount);
-            assert!(build_max_fee_amount >= 1);
+            assert!(
+                build_max_fee_amount > 100_000,
+                "128-step search must reach large feasible fee, got {build_max_fee_amount}"
+            );
             assert!(source != lsp);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_jit_probe_falls_back_to_cap_when_below_minimal_and_escalates_above_nonzero_open_fee()
+{
+    init_tracing();
+
+    let mut network = MockNetworkGraph::new(4);
+    network.graph.set_fixed_rand_expiry_delta(0);
+    let sender = network.keys[1];
+    network.set_source(sender);
+    let lsp = network.keys[3];
+    let recipient = network.keys[4];
+    network.add_edge_with_config(
+        1,
+        2,
+        Some(10_000_000_000),
+        Some(100),
+        Some(0),
+        None,
+        Some(100),
+        None,
+    );
+    network.add_edge_with_config(
+        2,
+        3,
+        Some(10_000_000_000),
+        Some(100),
+        Some(0),
+        None,
+        Some(100),
+        None,
+    );
+
+    // 1. open_fee == 0, probe_jit_routing_fee = true, max_fee_amount < minimal (1000 ppm)
+    //    must still succeed by falling back to the fee-cap search.
+    let amount_small = 1_000_000u128;
+    let zero_invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(amount_small))
+        .payment_preimage(Hash256::default())
+        .payee_pub_key(recipient)
+        .final_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .trampoline_route_hint(lsp)
+        .jit_open_fee(0)
+        .allow_trampoline_routing(true)
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &network.secret_keys[4]))
+        .expect("build zero jit invoice");
+    let tight_payment = SendPaymentData::new(
+        SendPaymentCommand {
+            invoice: Some(zero_invoice.to_string()),
+            max_fee_amount: Some(500),
+            max_fee_rate: Some(1_000),
+            ..Default::default()
+        },
+        Currency::Fibd,
+    )
+    .expect("build tight payment");
+    let mut tight_state: SendPaymentState = tight_payment.into();
+    tight_state.probe_jit_routing_fee = true;
+    let tight_route = network
+        .graph
+        .build_route(tight_state.amount, None, None, &tight_state)
+        .expect("probe must fall back to fee-cap search when max_fee_amount < minimal");
+    let tight_peeled =
+        TrampolineOnionPacket::new(tight_route.last().unwrap().trampoline_onion().unwrap())
+            .peel(
+                &Privkey(network.secret_keys[3]),
+                Some(tight_state.payment_hash.as_ref()),
+                SECP256K1,
+            )
+            .expect("peel tight liquidity node");
+    match tight_peeled.current {
+        crate::fiber::types::TrampolineHopPayload::Forward {
+            build_max_fee_amount,
+            ..
+        } => {
+            assert!((100..=500).contains(&build_max_fee_amount));
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // 2. open_fee > 0 (1_000) with probe_jit_routing_fee = true must escalate above open_fee.
+    let amount_large = 100_000_000u128;
+    let nonzero_invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(amount_large))
+        .payment_preimage(Hash256::default())
+        .payee_pub_key(recipient)
+        .final_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .trampoline_route_hint(lsp)
+        .jit_open_fee(1_000)
+        .allow_trampoline_routing(true)
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &network.secret_keys[4]))
+        .expect("build nonzero jit invoice");
+    let large_payment = SendPaymentData::new(
+        SendPaymentCommand {
+            invoice: Some(nonzero_invoice.to_string()),
+            max_fee_amount: Some(2_000_000),
+            max_fee_rate: Some(1_000),
+            ..Default::default()
+        },
+        Currency::Fibd,
+    )
+    .expect("build large payment");
+    let mut large_state: SendPaymentState = large_payment.into();
+    large_state.charge_jit_open_fee = true;
+    large_state.probe_jit_routing_fee = true;
+    let large_route = network
+        .graph
+        .build_route(large_state.amount, None, None, &large_state)
+        .expect("probe must escalate above nonzero open_fee");
+    let large_peeled =
+        TrampolineOnionPacket::new(large_route.last().unwrap().trampoline_onion().unwrap())
+            .peel(
+                &Privkey(network.secret_keys[3]),
+                Some(large_state.payment_hash.as_ref()),
+                SECP256K1,
+            )
+            .expect("peel large liquidity node");
+    match large_peeled.current {
+        crate::fiber::types::TrampolineHopPayload::Forward {
+            build_max_fee_amount,
+            ..
+        } => {
+            assert!(
+                build_max_fee_amount > 1_000,
+                "expected routing probe > open_fee (1000), got {build_max_fee_amount}"
+            );
         }
         other => panic!("unexpected payload: {other:?}"),
     }

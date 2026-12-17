@@ -320,6 +320,7 @@ impl InternalResult {
                 | TlcErrorCode::RequiredNodeFeatureMissing
                 | TlcErrorCode::RequiredChannelFeatureMissing
                 | TlcErrorCode::PermanentNodeFailure
+                | TlcErrorCode::FeeInsufficient
                 | TlcErrorCode::InvoiceExpired
                 | TlcErrorCode::InvoiceCancelled
                 | TlcErrorCode::HoldTlcTimeout => {

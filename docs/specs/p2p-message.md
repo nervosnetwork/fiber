@@ -53,7 +53,7 @@ receiver sends it after `Init` to a peer that advertised the optional
 set to one UDT type script for a UDT registration. A receiver registers one
 asset for the session. `jit_udt_type_script` must also match an entry in
 `ckb.udt_whitelist`. `max_amount` is the largest inbound payment the receiver
-wants, in shannons for CKB and in that UDT's units for a UDT. The receiver
+wants (must be positive), in shannons for CKB and in that UDT's units for a UDT. The receiver
 sends `open_fee` as 0. The liquidity node ignores the message unless JIT
 service is enabled. A UDT registration is accepted only when the script is the
 UDT that node is configured to fund, is whitelisted in `ckb.udt_whitelist`,
@@ -112,8 +112,9 @@ the channel is ready, and the payment's final TLC expiry delta. Otherwise the
 payment fails and no channel is opened. That budget is checked once, before the
 open.
 
-Before our funding signature is sent, the funding timeout (default 24 hours
-from channel creation) aborts a stalled open. A receiver disconnect, an upstream
+Before our funding signature is sent, the funding timeout (default 180 seconds via
+`jit_funding_timeout_seconds`, capped by `funding_timeout_seconds`) aborts a
+stalled open. A receiver disconnect, an upstream
 TLC removal, or a failed open does the same: the channel is abandoned, the
 payment fails, and the in-flight slot is freed.
 

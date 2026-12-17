@@ -180,7 +180,7 @@ fn classify_open_aborts_public_udt_and_uncapped_opens() {
         max_open_fee: Some(0),
         ..JitChannelConfig::default()
     });
-    assert!(uncapped.accept_lsp(
+    assert!(!uncapped.accept_lsp(
         peer,
         &JitChannelRegister {
             funding_udt_type_script: None,
@@ -190,7 +190,22 @@ fn classify_open_aborts_public_udt_and_uncapped_opens() {
     ));
     assert!(matches!(
         uncapped.classify_open(peer, &private, false),
-        JitInboundOpen::Abort(_)
+        JitInboundOpen::Pass
+    ));
+
+    let mut zero_capped = JitSession::new(JitChannelConfig {
+        lsp_pubkey: Some(peer),
+        max_amount: Some(0),
+        max_open_fee: Some(0),
+        ..JitChannelConfig::default()
+    });
+    assert!(!zero_capped.accept_lsp(
+        peer,
+        &JitChannelRegister {
+            funding_udt_type_script: None,
+            max_amount: 0,
+            open_fee: 0,
+        }
     ));
 }
 
@@ -405,4 +420,64 @@ fn existing_channel_wait_is_listed_for_its_peer() {
     assert!(session.waiting_existing_for_peer(&other).is_empty());
     session.forget_direct_retry(payment_hash);
     assert!(session.waiting_existing_for_peer(&peer).is_empty());
+}
+
+#[test]
+fn sponsor_state_persists_reconciles_and_restores() {
+    let peer1 = gen_rand_fiber_public_key();
+    let peer2 = gen_rand_fiber_public_key();
+    let channel1 = Hash256::from([11u8; 32]);
+    let channel2 = Hash256::from([12u8; 32]);
+    let payment1 = Hash256::from([21u8; 32]);
+    let payment2 = Hash256::from([22u8; 32]);
+
+    let mut session = JitSession::new(JitChannelConfig {
+        service_enabled: true,
+        sponsor_receiver_reserve: true,
+        sponsor_max_total_ckb: Some(25_000),
+        ..JitChannelConfig::default()
+    });
+    session.record_open(peer1, channel1, payment1);
+    session.reserve_sponsored_open(peer1, channel1, 12_000);
+    // Reconcile actual remote reserve down to 10_000.
+    assert!(session.reconcile_sponsored_open(channel1, Some(10_000)));
+    assert_eq!(session.sponsored_channel_cap(&channel1), Some(10_000));
+    assert!(!session.peer_eligible_for_sponsor(&peer2, 16_000, false));
+    assert!(session.peer_eligible_for_sponsor(&peer2, 15_000, false));
+
+    // Finalizing channel1 keeps its 10_000 in the cumulative budget while clearing the open entry.
+    assert!(session.finalize_sponsored_open(&channel1));
+    assert!(!session.has_sponsored_channel(&channel1));
+
+    session.record_open(peer2, channel2, payment2);
+    session.reserve_sponsored_open(peer2, channel2, 15_000);
+
+    let saved = session.snapshot();
+    assert_eq!(saved.sponsored_total_ckb, 25_000);
+    assert_eq!(saved.sponsored_opens.len(), 1);
+    assert_eq!(saved.sponsored_opens[0].channel_id, channel2);
+    assert_eq!(saved.sponsored_opens[0].reserve_ckb, 15_000);
+
+    let mut restored = JitSession::new(JitChannelConfig {
+        service_enabled: true,
+        sponsor_receiver_reserve: true,
+        sponsor_max_total_ckb: Some(25_000),
+        ..JitChannelConfig::default()
+    });
+    restored.restore_sponsored_state(
+        saved.sponsored_total_ckb,
+        saved
+            .sponsored_opens
+            .iter()
+            .map(|o| (o.channel_id, o.peer, o.reserve_ckb))
+            .collect(),
+    );
+    let peer3 = gen_rand_fiber_public_key();
+    assert!(!restored.peer_eligible_for_sponsor(&peer3, 1, false));
+
+    // Refunding an un-signed sponsored open restores its reserve back to the budget.
+    assert!(restored.reconcile_sponsored_open(channel2, None));
+    assert!(!restored.has_sponsored_channel(&channel2));
+    assert!(restored.peer_eligible_for_sponsor(&peer3, 15_000, false));
+    assert!(!restored.peer_eligible_for_sponsor(&peer3, 15_001, false));
 }

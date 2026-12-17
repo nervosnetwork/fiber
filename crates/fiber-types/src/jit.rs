@@ -8,6 +8,16 @@ pub struct PersistedJit {
     pub opens: Vec<PersistedJitOpen>,
     pub queued: Vec<PersistedJitQueue>,
     pub reserved: Vec<PersistedJitReservation>,
+    pub sponsored_opens: Vec<PersistedJitSponsoredOpen>,
+    pub sponsored_total_ckb: u64,
+}
+
+/// One in-flight sponsored JIT channel open and its reserved CKB cap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedJitSponsoredOpen {
+    pub peer: Pubkey,
+    pub channel_id: Hash256,
+    pub reserve_ckb: u64,
 }
 
 /// One JIT channel open and the payment it was sized for.

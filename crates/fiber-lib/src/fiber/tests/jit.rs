@@ -285,6 +285,7 @@ async fn test_jit_register_rejected_when_service_disabled() {
             .node_name(Some("jit-receiver".to_string()))
             .fiber_config_updater(move |config| {
                 config.jit_lsp_pubkey = Some(hex_pk);
+                config.jit_max_amount = Some(u128::MAX);
                 // Valid opens also meet the normal auto-accept minimum.
                 config.auto_accept_channel_ckb_funding_amount = Some(0);
             })
@@ -3310,4 +3311,634 @@ async fn test_jit_restore_rehydrates_sponsor_cap_and_timeout() {
 
     assert_eq!(receiver.get_local_balance_from_channel(channel_id), amount);
     assert_eq!(fund_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_jit_two_hop_trampoline_retries_after_open_fee_refusal() {
+    init_tracing();
+
+    let open_fee = 2_500;
+    let mut lsp = start_jit_lsp_with_fee(open_fee).await;
+    let mut t1 = NetworkNode::new_with_node_name("jit-2hop-t1").await;
+    let mut payer = NetworkNode::new_with_node_name("jit-2hop-payer").await;
+    let mut receiver = start_jit_receiver(lsp.pubkey).await;
+
+    payer.connect_to(&mut t1).await;
+    let (c_payer_t1, tx_payer_t1_hash) = establish_channel_between_nodes(
+        &mut payer,
+        &mut t1,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    let tx_payer_t1 = payer
+        .get_transaction_view_from_hash(tx_payer_t1_hash)
+        .await
+        .expect("payer->t1 funding tx");
+    lsp.submit_tx(tx_payer_t1).await;
+    lsp.add_channel_tx(c_payer_t1, tx_payer_t1_hash);
+
+    t1.connect_to(&mut lsp).await;
+    let (c_t1_lsp, tx_t1_lsp_hash) = establish_channel_between_nodes(
+        &mut t1,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    let tx_t1_lsp = t1
+        .get_transaction_view_from_hash(tx_t1_lsp_hash)
+        .await
+        .expect("t1->lsp funding tx");
+    payer.submit_tx(tx_t1_lsp).await;
+    payer.add_channel_tx(c_t1_lsp, tx_t1_lsp_hash);
+
+    wait_for_network_graph_update(&payer, 2).await;
+    wait_for_network_graph_update(&t1, 2).await;
+    wait_until_node_supports_trampoline_routing(&payer, &t1).await;
+    wait_until_node_supports_trampoline_routing(&t1, &lsp).await;
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let amount = 1_000;
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    assert_eq!(invoice.jit_open_fee(), Some(open_fee));
+
+    let res = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            trampoline_hops: Some(vec![t1.pubkey, lsp.pubkey]),
+            max_fee_amount: Some(50_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send 2-hop payment");
+    payer.wait_until_success(res.payment_hash).await;
+
+    let channel_ids = channel_ids_with_peer(&receiver, lsp.pubkey);
+    assert_eq!(channel_ids.len(), 1);
+    assert_eq!(
+        receiver.get_local_balance_from_channel(channel_ids[0]),
+        amount
+    );
+    let session = payer.get_payment_session(res.payment_hash).unwrap();
+    assert!(
+        session
+            .attempts()
+            .any(|attempt| attempt.is_success() && attempt.tried_times >= 2),
+        "2-hop trampoline must retry with open_fee after FeeInsufficient"
+    );
+}
+
+#[tokio::test]
+async fn test_jit_existing_nonzero_fee_channel_exceeding_nonzero_open_fee_succeeds() {
+    init_tracing();
+
+    let open_fee = 1_000;
+    let (payer, lsp, mut receiver) = start_jit_payment_nodes_with_fee(open_fee).await;
+
+    // Existing private channel charges 1000 ppm: forwarding 100_000_000 requires 100_000 > open_fee (1_000).
+    let message = |rpc_reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
+            OpenChannelCommand {
+                pubkey: receiver.pubkey,
+                public: false,
+                one_way: false,
+                shutdown_script: None,
+                funding_amount: HUGE_CKB_AMOUNT,
+                funding_udt_type_script: None,
+                commitment_fee_rate: None,
+                commitment_delay_epoch: None,
+                funding_fee_rate: None,
+                tlc_expiry_delta: None,
+                tlc_min_value: None,
+                tlc_fee_proportional_millionths: Some(1_000),
+                max_tlc_number_in_flight: None,
+                max_tlc_value_in_flight: None,
+            },
+            rpc_reply,
+        ))
+    };
+    call!(lsp.network_actor, message)
+        .expect("lsp alive")
+        .expect("open channel");
+    let channel_id = receiver
+        .expect_to_process_event(|event| match event {
+            NetworkServiceEvent::ChannelCreated(pubkey, channel_id) if *pubkey == lsp.pubkey => {
+                Some(*channel_id)
+            }
+            _ => None,
+        })
+        .await;
+    wait_channel_ready(&receiver, channel_id).await;
+    wait_channel_ready(&lsp, channel_id).await;
+
+    let amount = 100_000_000u128;
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    assert_eq!(invoice.jit_open_fee(), Some(open_fee));
+
+    let res = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(500_000),
+            max_fee_rate: Some(10),
+            ..Default::default()
+        })
+        .await
+        .expect("send payment");
+    payer.wait_until_success(res.payment_hash).await;
+
+    let channel_ids = channel_ids_with_peer(&receiver, lsp.pubkey);
+    assert_eq!(channel_ids, vec![channel_id]);
+    assert_eq!(receiver.get_local_balance_from_channel(channel_id), amount);
+}
+
+#[tokio::test]
+async fn test_jit_sponsor_global_budget_persists_across_lsp_restart() {
+    init_tracing();
+
+    let lsp_dir = std::sync::Arc::new(crate::test_utils::TempDir::new(
+        "jit-sponsor-restart-budget-lsp",
+    ));
+    let lsp_pubkey = crate::test_utils::get_fiber_config(
+        lsp_dir.as_ref(),
+        Some("jit-sponsor-restart-budget-lsp"),
+    )
+    .public_key();
+    let lsp_hex = hex::encode(lsp_pubkey.inner_ref());
+
+    let reserved =
+        crate::fiber::channel::reserved_capacity(&ckb_types::packed::Script::default(), &None)
+            .expect("default reserve")
+            .as_u64();
+
+    let spawn_zero_receiver = |name: &'static str, lsp_pk: String| async move {
+        let (middleware, _calls) = ZeroBalanceWalletMiddleware::new();
+        NetworkNode::new_with_config(
+            NetworkNodeConfigBuilder::new()
+                .node_name(Some(name.to_string()))
+                .mock_chain_actor_middleware(Box::new(middleware))
+                .fiber_config_updater(move |config| {
+                    config.jit_lsp_pubkey = Some(lsp_pk);
+                    config.jit_max_amount = Some(u128::MAX);
+                    config.jit_max_open_fee = Some(u128::MAX);
+                })
+                .build(),
+        )
+        .await
+    };
+
+    let mut receiver_1 = spawn_zero_receiver("jit-budget-r1", lsp_hex.clone()).await;
+    let mut receiver_2 = spawn_zero_receiver("jit-budget-r2", lsp_hex).await;
+    let allowed = vec![
+        hex::encode(receiver_1.pubkey.serialize()),
+        hex::encode(receiver_2.pubkey.serialize()),
+    ];
+
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .base_dir(lsp_dir)
+            .node_name(Some("jit-sponsor-restart-budget-lsp".to_string()))
+            .fiber_config_updater(move |config| {
+                config.jit_service_enabled = Some(true);
+                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit_open_fee = Some(0);
+                config.jit_sponsor_receiver_reserve = Some(true);
+                config.jit_sponsor_allowed_peers = Some(allowed);
+                config.jit_sponsor_max_total_ckb = Some(reserved);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+    let mut payer = NetworkNode::new_with_node_name("jit-budget-payer").await;
+
+    payer.connect_to(&mut lsp).await;
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    receiver_1.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver_1, &mut lsp).await;
+
+    let inv1 = new_receiver_jit_invoice(&receiver_1, 1_000).await;
+    let res1 = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(inv1.to_string()),
+            max_fee_amount: Some(10_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send r1 payment");
+    payer.wait_until_success(res1.payment_hash).await;
+    assert_eq!(channel_ids_with_peer(&receiver_1, lsp.pubkey).len(), 1);
+
+    // Restart LSP: cumulative sponsored budget must remain exhausted.
+    lsp.restart().await;
+    if !lsp_channel_is_reachable(&lsp, payer.pubkey).await {
+        payer.connect_to_nonblocking(&lsp).await;
+        assert!(
+            lsp_channel_is_reachable(&lsp, payer.pubkey).await,
+            "payer channel should reestablish with restarted LSP"
+        );
+    }
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    receiver_2.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver_2, &mut lsp).await;
+
+    let inv2 = new_receiver_jit_invoice(&receiver_2, 1_000).await;
+    let res2 = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(inv2.to_string()),
+            max_fee_amount: Some(10_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send r2 payment");
+    payer.wait_until_failed(res2.payment_hash).await;
+    assert!(channel_ids_with_peer(&receiver_2, lsp.pubkey).is_empty());
+}
+
+#[tokio::test]
+async fn test_jit_ckb_below_tlc_min_value_refuses_open() {
+    init_tracing();
+
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-tlc-min-lsp".to_string()))
+            .fiber_config_updater(|config| {
+                config.jit_service_enabled = Some(true);
+                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit_open_fee = Some(0);
+                config.jit_min_amount = Some(0);
+                config.tlc_min_value = Some(10_000);
+            })
+            .build(),
+    )
+    .await;
+    let mut payer = NetworkNode::new_with_node_name("jit-tlc-min-payer").await;
+    let mut receiver = start_jit_receiver(lsp.pubkey).await;
+
+    payer.connect_to(&mut lsp).await;
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let invoice = new_receiver_jit_invoice(&receiver, 1_000).await;
+    let res = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(10_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send payment");
+    payer.wait_until_failed(res.payment_hash).await;
+    assert!(channel_ids_with_peer(&receiver, lsp.pubkey).is_empty());
+}
+
+#[tokio::test]
+async fn test_jit_lsp_can_pay_own_receiver_invoice() {
+    init_tracing();
+
+    let open_fee = 2_500;
+    let mut lsp = start_jit_lsp_with_fee(open_fee).await;
+    let mut receiver = start_jit_receiver(lsp.pubkey).await;
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    // Establish a direct channel from LSP to receiver.
+    let message = |rpc_reply| {
+        NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
+            OpenChannelCommand {
+                pubkey: receiver.pubkey,
+                public: false,
+                one_way: false,
+                shutdown_script: None,
+                funding_amount: HUGE_CKB_AMOUNT,
+                funding_udt_type_script: None,
+                commitment_fee_rate: None,
+                commitment_delay_epoch: None,
+                funding_fee_rate: None,
+                tlc_expiry_delta: None,
+                tlc_min_value: None,
+                tlc_fee_proportional_millionths: None,
+                max_tlc_number_in_flight: None,
+                max_tlc_value_in_flight: None,
+            },
+            rpc_reply,
+        ))
+    };
+    call!(lsp.network_actor, message)
+        .expect("lsp alive")
+        .expect("open channel");
+    let channel_id = receiver
+        .expect_to_process_event(|event| match event {
+            NetworkServiceEvent::ChannelCreated(pubkey, channel_id) if *pubkey == lsp.pubkey => {
+                Some(*channel_id)
+            }
+            _ => None,
+        })
+        .await;
+    wait_channel_ready(&receiver, channel_id).await;
+    wait_channel_ready(&lsp, channel_id).await;
+
+    let amount = 10_000;
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    assert_eq!(invoice.jit_open_fee(), Some(open_fee));
+
+    let res = lsp
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(10_000),
+            ..Default::default()
+        })
+        .await
+        .expect("LSP must be allowed to pay its own receiver JIT invoice directly");
+    lsp.wait_until_success(res.payment_hash).await;
+    assert_eq!(receiver.get_local_balance_from_channel(channel_id), amount);
+}
+
+#[tokio::test]
+async fn test_jit_receiver_without_max_amount_does_not_register_or_quote() {
+    init_tracing();
+
+    let mut lsp = start_jit_lsp().await;
+    let mut receiver = start_jit_receiver_with_cap(lsp.pubkey, None).await;
+    receiver.connect_to(&mut lsp).await;
+
+    // Receiver with unset jit_max_amount must not send JitChannelRegister or quote JIT terms.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let rpc = InvoiceRpcServerImpl::new(
+        receiver.store.clone(),
+        Some(receiver.network_actor.clone()),
+        Some(receiver.fiber_config.clone()),
+    );
+    let err = rpc
+        .public_handler()
+        .new_invoice(NewInvoiceParams {
+            amount: 1_000,
+            description: Some("no-max".to_string()),
+            currency: fiber_json_types::Currency::Fibd,
+            payment_preimage: Some(gen_rand_sha256_hash().into()),
+            payment_hash: None,
+            expiry: None,
+            fallback_address: None,
+            final_expiry_delta: None,
+            udt_type_script: None,
+            hash_algorithm: None,
+            allow_mpp: None,
+            allow_trampoline_routing: None,
+        })
+        .await
+        .expect_err("unregistered receiver must fail closed instead of quoting JIT terms");
+    assert!(
+        err.to_string()
+            .contains("JIT liquidity node has not confirmed the open fee"),
+        "unexpected invoice error: {err}"
+    );
+
+    // Even if a malicious/buggy peer sends max_amount = 0, LSP rejects it.
+    receiver
+        .network_actor
+        .send_message(NetworkActorMessage::new_command(
+            FiberActorCommand::SendFiberMessage(
+                crate::fiber::network::FiberMessageWithTarget::new(
+                    lsp.pubkey,
+                    crate::fiber::types::FiberMessage::jit_channel_register(
+                        crate::fiber::types::JitChannelRegister {
+                            funding_udt_type_script: None,
+                            max_amount: 0,
+                            open_fee: 0,
+                        },
+                    ),
+                ),
+            ),
+        ))
+        .expect("send zero max_amount register");
+    lsp.expect_debug_event("JitChannelRegisterRejected").await;
+}
+
+#[derive(Clone, Debug)]
+struct HoldTxTracerMiddleware {
+    hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    held: std::sync::Arc<std::sync::Mutex<Vec<crate::ckb::CkbTxTracer>>>,
+}
+
+impl HoldTxTracerMiddleware {
+    fn new() -> (Self, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let hold = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (
+            Self {
+                hold: hold.clone(),
+                held: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            },
+            hold,
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::ckb::tests::test_utils::MockChainActorMiddleware for HoldTxTracerMiddleware {
+    async fn handle(
+        &mut self,
+        _inner_self: ractor::ActorRef<crate::ckb::CkbChainMessage>,
+        message: crate::ckb::CkbChainMessage,
+        _state: &mut crate::ckb::tests::test_utils::MockChainActorState,
+    ) -> Result<Option<crate::ckb::CkbChainMessage>, ractor::ActorProcessingErr> {
+        if self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+            if let crate::ckb::CkbChainMessage::CreateTxTracer(tracer) = message {
+                self.held.lock().expect("held tracers lock").push(tracer);
+                return Ok(None);
+            }
+        }
+        Ok(Some(message))
+    }
+
+    fn clone_box(&self) -> Box<dyn crate::ckb::tests::test_utils::MockChainActorMiddleware> {
+        Box::new(self.clone())
+    }
+}
+
+#[tokio::test]
+async fn test_jit_queued_payment_drains_after_restart_when_orphan_open_becomes_ready() {
+    init_tracing();
+
+    let (hold_middleware, hold) = HoldTxTracerMiddleware::new();
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-orphan-drain-lsp".to_string()))
+            .mock_chain_actor_middleware(Box::new(hold_middleware))
+            .fiber_config_updater(|config| {
+                config.jit_service_enabled = Some(true);
+                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit_open_fee = Some(0);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+    let mut payer = NetworkNode::new_with_node_name("jit-orphan-drain-payer").await;
+    let mut receiver = start_jit_receiver(lsp.pubkey).await;
+
+    payer.connect_to(&mut lsp).await;
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    // Hold funding transaction tracer confirmations so C1 stops at AwaitingChannelReady
+    // while P2 arrives and queues behind it.
+    hold.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let inv1 = new_receiver_jit_invoice(&receiver, 1_000).await;
+    let res1 = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(inv1.to_string()),
+            max_fee_amount: Some(10_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send P1");
+    let p1_hash = res1.payment_hash;
+
+    let c1 = receiver
+        .expect_to_process_event(|event| match event {
+            NetworkServiceEvent::ChannelCreated(pubkey, channel_id) if *pubkey == lsp.pubkey => {
+                Some(*channel_id)
+            }
+            _ => None,
+        })
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                lsp_jit_channel_state(&lsp, receiver.pubkey, c1),
+                Some(ChannelState::AwaitingChannelReady(_))
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("C1 should reach AwaitingChannelReady while tracer is held");
+
+    let inv2 = new_receiver_jit_invoice(&receiver, 1_000).await;
+    let res2 = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(inv2.to_string()),
+            max_fee_amount: Some(10_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send P2");
+    let p2_hash = res2.payment_hash;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let queued_behind_c1 = lsp.store.get_jit_tracking().is_some_and(|tracking| {
+                tracking.opens.iter().any(|o| o.payment_hash == p1_hash)
+                    && tracking
+                        .queued
+                        .iter()
+                        .any(|q| q.payments.contains(&p2_hash))
+            });
+            if queued_behind_c1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("P2 should be queued behind C1");
+
+    // Simulate P1 failing before restart so restore drops C1 from `opens` while
+    // retaining P2 in `queued`.
+    let mut p1_session = lsp.store.get_payment_session(p1_hash).expect("P1 session");
+    p1_session.set_failed_status("upstream TLC removed");
+    lsp.store.insert_payment_session(p1_session);
+
+    hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    lsp.restart().await;
+
+    let tracking = lsp
+        .store
+        .get_jit_tracking()
+        .expect("jit tracking persisted");
+    assert!(
+        tracking.opens.is_empty(),
+        "orphaned P1 open should be dropped on restore"
+    );
+    assert!(
+        tracking
+            .queued
+            .iter()
+            .any(|q| q.payments.contains(&p2_hash)),
+        "P2 should remain queued after restart"
+    );
+
+    reconnect_receiver_to_lsp(&mut receiver, &mut lsp).await;
+    if !lsp_channel_is_reachable(&lsp, payer.pubkey).await {
+        payer.connect_to_nonblocking(&lsp).await;
+        assert!(
+            lsp_channel_is_reachable(&lsp, payer.pubkey).await,
+            "payer channel should reestablish with restarted LSP"
+        );
+    }
+
+    // When C1 becomes ready after restart, P2 must drain from `queued` and succeed.
+    payer.wait_until_success(p2_hash).await;
+    let channels = channel_ids_with_peer(&receiver, lsp.pubkey);
+    assert_eq!(
+        channels.len(),
+        1,
+        "P2 must reuse orphaned C1 instead of opening a second channel"
+    );
+    assert_eq!(receiver.get_local_balance_from_channel(channels[0]), 1_000);
 }

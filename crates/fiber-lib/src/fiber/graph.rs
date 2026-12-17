@@ -554,7 +554,18 @@ struct ResolvedRoute {
     final_hop_expiry_delta_override: Option<u64>,
 }
 
-const MAX_JIT_FEE_SEARCH_STEPS: usize = 48;
+const MAX_JIT_FEE_SEARCH_STEPS: usize = u128::BITS as usize;
+
+/// Routing fee for one trampoline hop when the open fee is not being charged.
+pub(crate) fn jit_probe_hop_fee(final_amount: u128) -> Result<u128, PathFindError> {
+    let one_hop_fee = calculate_tlc_forward_fee(final_amount, DEFAULT_FEE_RATE as u128)
+        .map_err(|err| PathFindError::Other(format!("invalid JIT probe fee: {err}")))?;
+    Ok(checked_mul_u128(
+        one_hop_fee.max(1),
+        10,
+        "JIT probe hop fee",
+    )?)
+}
 
 struct TrampolineRouteParts<'a> {
     hops: &'a [Pubkey],
@@ -1718,7 +1729,7 @@ where
             .payment_invoice()
             .and_then(|invoice| invoice.jit_open_fee());
         if let Some(open_fee) = jit_open_fee {
-            if open_fee == 0 && payment_data.probe_jit_routing_fee_at_cap {
+            if payment_data.probe_jit_routing_fee_at_cap {
                 return self.find_jit_route_spending_fee_cap(
                     source,
                     final_amount,
@@ -1727,12 +1738,12 @@ where
                     payment_data,
                 );
             }
-            if open_fee == 0 && payment_data.probe_jit_routing_fee {
-                let generous = self.jit_probe_hop_fee(final_amount)?;
+            if payment_data.probe_jit_routing_fee {
+                let generous = jit_probe_hop_fee(final_amount)?;
                 let minimal = calculate_tlc_forward_fee(final_amount, DEFAULT_FEE_RATE as u128)
                     .map_err(|err| PathFindError::Other(format!("invalid JIT probe fee: {err}")))?
                     .max(1);
-                if generous <= max_fee_amount {
+                if generous > open_fee && generous <= max_fee_amount {
                     if let Ok(route) = self.find_jit_trampoline_route(
                         source,
                         final_amount,
@@ -1744,11 +1755,22 @@ where
                         return Ok(route);
                     }
                 }
-                return self.find_jit_trampoline_route(
+                if minimal > open_fee && minimal <= max_fee_amount {
+                    if let Ok(route) = self.find_jit_trampoline_route(
+                        source,
+                        final_amount,
+                        max_fee_amount,
+                        minimal,
+                        hops,
+                        payment_data,
+                    ) {
+                        return Ok(route);
+                    }
+                }
+                return self.find_jit_route_spending_fee_cap(
                     source,
                     final_amount,
                     max_fee_amount,
-                    minimal,
                     hops,
                     payment_data,
                 );
@@ -1756,12 +1778,7 @@ where
             let routed_fee = if payment_data.charge_jit_open_fee || open_fee == 0 {
                 open_fee
             } else {
-                let probe = self.jit_probe_hop_fee(final_amount)?;
-                if probe >= open_fee {
-                    open_fee
-                } else {
-                    probe
-                }
+                jit_probe_hop_fee(final_amount)?.min(open_fee)
             };
             return self.find_jit_trampoline_route(
                 source,
@@ -2083,17 +2100,6 @@ where
             route_tlc_expiry_limit: planned.route_tlc_expiry_limit,
             final_hop_expiry_delta: planned.trampoline_forward_expiry_delta,
         })
-    }
-
-    /// Routing fee for one trampoline hop when the open fee is not being charged.
-    fn jit_probe_hop_fee(&self, final_amount: u128) -> Result<u128, PathFindError> {
-        let one_hop_fee = calculate_tlc_forward_fee(final_amount, DEFAULT_FEE_RATE as u128)
-            .map_err(|err| PathFindError::Other(format!("invalid JIT probe fee: {err}")))?;
-        Ok(checked_mul_u128(
-            one_hop_fee.max(1),
-            10,
-            "JIT probe hop fee",
-        )?)
     }
 
     /// Last hop fee is the quoted JIT open fee. Earlier trampoline hops get a
@@ -3564,30 +3570,6 @@ pub trait NetworkGraphStateStore {
     fn get_jit_tracking(&self) -> Option<PersistedJit>;
     /// Replaces the saved JIT tracking snapshot.
     fn insert_jit_tracking(&self, tracking: PersistedJit);
-}
-
-#[cfg(test)]
-mod jit_fee_tests {
-    use super::choose_jit_trampoline_fees;
-
-    #[test]
-    fn default_rate_fits_when_the_tenfold_estimate_does_not() {
-        let generous = vec![1_010, 1_000];
-        let minimal = vec![101, 1_000];
-        let (chosen, routing) =
-            choose_jit_trampoline_fees(generous.clone(), minimal.clone(), 1_010, 1_000, 2_010)
-                .unwrap();
-        assert_eq!(chosen, generous);
-        assert_eq!(routing, 1_010);
-
-        let (chosen, routing) =
-            choose_jit_trampoline_fees(generous.clone(), minimal.clone(), 101, 1_000, 1_101)
-                .unwrap();
-        assert_eq!(chosen, minimal);
-        assert_eq!(routing, 101);
-
-        assert!(choose_jit_trampoline_fees(generous, minimal, 100, 1_000, 1_100).is_err());
-    }
 }
 
 #[cfg(test)]
