@@ -5066,6 +5066,8 @@ where
             )));
         }
 
+        check_tlc_fee_proportional_millionths(tlc_info.tlc_fee_proportional_millionths)?;
+
         ChannelActorState::check_accept_channel_parameters_for_values(
             local_funding_amount,
             *funding_amount,
