@@ -447,7 +447,7 @@ pub(crate) fn classify_settlement_transition(
         }
     }
 
-    if two_parties_all_settled || new_amount == 0 {
+    if two_parties_all_settled || (new_amount == 0 && udt_type.is_none()) {
         return SettlementTransition::Terminal {
             witness: settlement_witness,
         };
@@ -459,53 +459,68 @@ pub(crate) fn classify_settlement_transition(
     }
     let next_hash = blake160(&next_sw.to_witness()).0;
 
-    let Some(output0) = tx.raw().outputs().get(0) else {
-        return SettlementTransition::Invalid("missing successor output[0]");
-    };
-    let input_lock = input_output.lock();
-    let output0_lock = output0.lock();
-    let output0_lock_args = output0_lock.args().raw_data();
-    if output0_lock_args.len() != ChannelFeatures::LOCK_ARGS_LEN
-        || output0_lock.code_hash() != input_lock.code_hash()
-        || output0_lock.hash_type() != input_lock.hash_type()
-        || output0_lock_args[0..36] != input_lock_args[0..36]
-        || output0_lock_args[36..56] != next_hash
-        || output0_lock_args[56] != 0x01
-        || output0_lock_args[57] != input_lock_args[57]
-    {
-        return SettlementTransition::Invalid("successor output[0] lock mismatch");
-    }
-
-    if let Some(udt_type_script) = udt_type {
-        if output0.type_().to_opt() != Some(udt_type_script) {
-            return SettlementTransition::Invalid("successor output[0] UDT type mismatch");
-        }
-        let Some(output0_data) = tx.raw().outputs_data().get(0) else {
-            return SettlementTransition::Invalid("missing successor output_data[0]");
+    let validate_successor = || -> Result<(), &'static str> {
+        let Some(output0) = tx.raw().outputs().get(0) else {
+            return Err("missing successor output[0]");
         };
-        let output0_data_raw = output0_data.raw_data();
-        if output0_data_raw.len() < 16 {
-            return SettlementTransition::Invalid("successor output_data[0] UDT data too short");
+        let input_lock = input_output.lock();
+        let output0_lock = output0.lock();
+        let output0_lock_args = output0_lock.args().raw_data();
+        if output0_lock_args.len() != ChannelFeatures::LOCK_ARGS_LEN
+            || output0_lock.code_hash() != input_lock.code_hash()
+            || output0_lock.hash_type() != input_lock.hash_type()
+            || output0_lock_args[0..36] != input_lock_args[0..36]
+            || output0_lock_args[36..56] != next_hash
+            || output0_lock_args[56] != 0x01
+            || output0_lock_args[57] != input_lock_args[57]
+        {
+            return Err("successor output[0] lock mismatch");
         }
-        let output0_udt_amount =
-            u128::from_le_bytes(output0_data_raw[0..16].try_into().expect("checked length"));
-        if output0_udt_amount != new_amount {
-            return SettlementTransition::Invalid("successor output[0] UDT amount mismatch");
-        }
-        if !is_party_settlement && output0.capacity() != input_output.capacity() {
-            return SettlementTransition::Invalid("successor output[0] UDT capacity mismatch");
-        }
-    } else {
-        // Deployed commitment-lock binaries prior to the CKB successor type-script check
-        // only enforce `output_capacity == new_amount` when the input has no type script;
-        // newer binaries enforce `output[0].type_.is_none()` on-chain already.
-        if u64::from(output0.capacity()) as u128 != new_amount {
-            return SettlementTransition::Invalid("successor output[0] CKB capacity mismatch");
-        }
-    }
 
-    SettlementTransition::Successor {
-        witness: settlement_witness,
+        if let Some(udt_type_script) = udt_type.as_ref() {
+            if output0.type_().to_opt().as_ref() != Some(udt_type_script) {
+                return Err("successor output[0] UDT type mismatch");
+            }
+            let Some(output0_data) = tx.raw().outputs_data().get(0) else {
+                return Err("missing successor output_data[0]");
+            };
+            let output0_data_raw = output0_data.raw_data();
+            if output0_data_raw.len() < 16 {
+                return Err("successor output_data[0] UDT data too short");
+            }
+            let output0_udt_amount =
+                u128::from_le_bytes(output0_data_raw[0..16].try_into().expect("checked length"));
+            if output0_udt_amount != new_amount {
+                return Err("successor output[0] UDT amount mismatch");
+            }
+            if !is_party_settlement && output0.capacity() != input_output.capacity() {
+                return Err("successor output[0] UDT capacity mismatch");
+            }
+        } else {
+            // Deployed commitment-lock binaries prior to the CKB successor type-script check
+            // only enforce `output_capacity == new_amount` when the input has no type script;
+            // newer binaries enforce `output[0].type_.is_none()` on-chain already.
+            if u64::from(output0.capacity()) as u128 != new_amount {
+                return Err("successor output[0] CKB capacity mismatch");
+            }
+        }
+
+        Ok(())
+    };
+
+    match validate_successor() {
+        Ok(()) => SettlementTransition::Successor {
+            witness: settlement_witness,
+        },
+        // In a UDT channel with `!two_parties_all_settled`, `new_amount == 0` means zero UDT
+        // remains, but an honest settlement still emits a valid `output[0]` carrying the
+        // unsettled party's reserved CKB (handled by `Ok(())` above). When no valid successor
+        // `output[0]` is emitted, the contract skips `output[0]` checks at `new_amount == 0`,
+        // so the commitment cell is terminally consumed.
+        Err(_) if new_amount == 0 => SettlementTransition::Terminal {
+            witness: settlement_witness,
+        },
+        Err(reason) => SettlementTransition::Invalid(reason),
     }
 }
 

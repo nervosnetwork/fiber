@@ -1454,8 +1454,9 @@ fn terminal_new_amount_zero_without_party_unlock_ckb_and_udt() {
         assert!(watched_outpoints.is_empty());
     }
 
-    // UDT: input UDT amount == 1_000 (HTLC 0 payment_amount) -> new_amount == 0, with and without spoofed output[0]
-    for output_lock in [party_lock, next_commitment_lock(&lock_prefix, &sw)] {
+    // UDT: input UDT amount == 1_000 (HTLC 0 payment_amount) -> new_amount == 0, with no successor
+    // and with a spoofed prefix-matching output[0] (wrong witness hash) -> Terminal.
+    for output_lock in [party_lock, settlement_lock(&lock_prefix)] {
         let tx = tx_with_outputs(
             vec![first_commitment_out_point.clone()],
             vec![udt_output(14_200_000_000, output_lock, udt_type.clone(), 0)],
@@ -1985,6 +1986,73 @@ fn test_fresh_channel_pre_tlc_commitment_builds_settlement() {
     assert_eq!(&actual[offset..offset + witness.len()], witness.as_slice());
     let remaining_capacity: u64 = tx.outputs().get(0).unwrap().capacity().unpack();
     assert_eq!(remaining_capacity, 100_000_000_000);
+}
+
+#[test]
+fn udt_zero_remaining_amount_with_valid_successor_tracks_reserved_ckb_cell() {
+    // Reproduces a one-sided UDT channel where remote settles all 1,000 UDT (`new_amount == 0`)
+    // via 0xFE while local still has non-zero pubkey_hash (`!two_parties_all_settled`) and
+    // reserved CKB capacity left in a valid successor `output[0]` carrying 0 UDT.
+    let prefix = commitment_lock_prefix();
+    let channel_id = Hash256::from([0xE0u8; 32]);
+    let udt_type = Script::new_builder()
+        .code_hash([0xAAu8; 32].pack())
+        .args([0xBBu8; 32])
+        .build();
+    let first_outpoint = OutPoint::new(Byte32::from([0xE1u8; 32]), 0);
+    let (sw0, witness) =
+        build_settlement_witness_parts(&[], [0x11; 20], 1_000, [0x22; 20], 0, vec![unlock(0xFE)]);
+    let input_cell = watched_udt_cell(&prefix, &sw0, 30_000, udt_type.clone(), 1_000, vec![], 0x00);
+    let next_lock = next_commitment_lock(&prefix, &sw0);
+
+    // 1. Valid UDT successor `output[0]` carrying 0 UDT and local's reserved CKB -> Successor
+    //    (must be tracked in `watched_outpoints` so local's watchtower can recover its CKB).
+    let valid_successor_tx = tx_with_outputs(
+        vec![first_outpoint.clone()],
+        vec![udt_output(18_000, next_lock, udt_type.clone(), 0)],
+        vec![witness.clone()],
+    );
+    assert!(matches!(
+        classify_settlement_transition(
+            &input_cell.output,
+            input_cell.output_data.raw_data().as_ref(),
+            &valid_successor_tx,
+            0,
+        ),
+        SettlementTransition::Successor { .. }
+    ));
+    let (processed, watched, _store) = run_single_watched_tx(
+        &channel_id,
+        first_outpoint.clone(),
+        input_cell.clone(),
+        &valid_successor_tx,
+    );
+    assert_eq!(processed, Some(0));
+    assert!(
+        watched.contains_key(&OutPoint::new(valid_successor_tx.calc_tx_hash(), 0)),
+        "valid 0-UDT successor carrying unsettled party's reserved CKB must stay tracked"
+    );
+
+    // 2. Spoofed `output[0]` (wrong hash) at `new_amount == 0` -> Terminal (not tracked).
+    let spoofed_lock = commitment_lock_with_witness(&prefix, &[0xFF; 73], 0x01);
+    let spoofed_tx = tx_with_outputs(
+        vec![first_outpoint.clone()],
+        vec![udt_output(18_000, spoofed_lock, udt_type, 0)],
+        vec![witness],
+    );
+    assert!(matches!(
+        classify_settlement_transition(
+            &input_cell.output,
+            input_cell.output_data.raw_data().as_ref(),
+            &spoofed_tx,
+            0,
+        ),
+        SettlementTransition::Terminal { .. }
+    ));
+    let (processed, watched, _store) =
+        run_single_watched_tx(&channel_id, first_outpoint, input_cell, &spoofed_tx);
+    assert_eq!(processed, Some(0));
+    assert!(watched.is_empty());
 }
 
 pub(crate) fn expire_external_signing_requests<S: WatchtowerStore>(
