@@ -17,7 +17,7 @@ pub use fiber_types::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
 #[cfg(not(any(test, feature = "bench")))]
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf, str::FromStr};
+use std::{collections::HashSet, fs, path::PathBuf, str::FromStr};
 use tentacle::secio::{PublicKey, SecioKeyPair};
 
 use fiber_types::FeatureVector;
@@ -39,6 +39,12 @@ pub const DEFAULT_OPEN_CHANNEL_AUTO_ACCEPT_MIN_CKB_FUNDING_AMOUNT: u64 = 100 * C
 
 /// Default number of JIT channels a liquidity node will open at the same time.
 pub const DEFAULT_JIT_MAX_INFLIGHT_OPENS: usize = 8;
+
+/// Default funding negotiation timeout for JIT channel opens, in seconds.
+pub const DEFAULT_JIT_FUNDING_TIMEOUT_SECONDS: u64 = 180;
+
+/// Default per-peer cooldown after a failed or aborted JIT channel open, in seconds.
+pub const DEFAULT_JIT_OPEN_FAILURE_COOLDOWN_SECONDS: u64 = 30;
 
 // The default commitment delay is 1 epochs.
 pub const DEFAULT_COMMITMENT_DELAY_EPOCHS: u64 = 1;
@@ -350,6 +356,45 @@ pub struct FiberConfig {
         help = "Sponsor a 0-CKB receiver's reserved channel capacity when opening a JIT channel [default: false]"
     )]
     pub jit_sponsor_receiver_reserve: Option<bool>,
+
+    /// Optional allowlist of receiver hex pubkeys eligible for sponsored channel reserve.
+    #[arg(
+        name = "FIBER_JIT_SPONSOR_ALLOWED_PEERS",
+        long = "fiber-jit-sponsor-allowed-peers",
+        env,
+        value_parser = clap::value_parser!(String),
+        num_args = 0..,
+        value_delimiter = ',',
+        help = "Comma-separated receiver hex pubkeys allowed to receive sponsored channel reserves (required non-empty on mainnet and testnet when jit_sponsor_receiver_reserve is true)"
+    )]
+    pub jit_sponsor_allowed_peers: Option<Vec<String>>,
+
+    /// Maximum cumulative CKB shannons committed to sponsored receiver reserves.
+    #[arg(
+        name = "FIBER_JIT_SPONSOR_MAX_TOTAL_CKB",
+        long = "fiber-jit-sponsor-max-total-ckb",
+        env,
+        help = "Maximum cumulative shannons across all sponsored receiver reserves (required > 0 on mainnet and testnet when jit_sponsor_receiver_reserve is true)"
+    )]
+    pub jit_sponsor_max_total_ckb: Option<u64>,
+
+    /// Funding negotiation timeout for JIT channel opens, in seconds.
+    #[arg(
+        name = "FIBER_JIT_FUNDING_TIMEOUT_SECONDS",
+        long = "fiber-jit-funding-timeout-seconds",
+        env,
+        help = "Funding negotiation timeout for JIT channel opens, in seconds [default: 180]"
+    )]
+    pub jit_funding_timeout_seconds: Option<u64>,
+
+    /// Base cooldown after a failed or aborted JIT channel open for the same peer, in seconds.
+    #[arg(
+        name = "FIBER_JIT_OPEN_FAILURE_COOLDOWN_SECONDS",
+        long = "fiber-jit-open-failure-cooldown-seconds",
+        env,
+        help = "Base cooldown in seconds before reopening a JIT channel to a peer after open failure (0 disables) [default: 30]"
+    )]
+    pub jit_open_failure_cooldown_seconds: Option<u64>,
 
     /// The expiry delta to forward a tlc, in milliseconds. [default: 86400000 (1 day)]
     #[arg(
@@ -772,7 +817,7 @@ impl FiberConfig {
             .unwrap_or(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT)
     }
 
-    /// Only the JIT liquidity-node pubkey and UDT script are checked here. Other JIT settings apply at runtime.
+    /// Validate parsed JIT config fields and mainnet/testnet safety invariants.
     pub fn validate(&self) -> std::result::Result<(), String> {
         if let Some(raw) = &self.jit_lsp_pubkey {
             parse_jit_pubkey(raw).map_err(|err| format!("invalid fiber-jit-lsp-pubkey: {err}"))?;
@@ -780,6 +825,32 @@ impl FiberConfig {
         if let Some(raw) = &self.jit_udt_type_script {
             parse_jit_udt_script(raw)
                 .map_err(|err| format!("invalid fiber-jit-udt-type-script: {err}"))?;
+        }
+        if let Some(peers) = &self.jit_sponsor_allowed_peers {
+            for raw in peers {
+                parse_jit_pubkey(raw)
+                    .map_err(|err| format!("invalid fiber-jit-sponsor-allowed-peers: {err}"))?;
+            }
+        }
+        if self.jit_sponsor_receiver_reserve()
+            && matches!(self.currency(), Currency::Fibb | Currency::Fibt)
+        {
+            let has_allowlist = self
+                .jit_sponsor_allowed_peers
+                .as_ref()
+                .is_some_and(|peers| !peers.is_empty());
+            if !has_allowlist {
+                return Err(format!(
+                    "jit_sponsor_receiver_reserve on {} requires a non-empty jit_sponsor_allowed_peers allowlist",
+                    self.chain
+                ));
+            }
+            if self.jit_sponsor_max_total_ckb.is_none_or(|cap| cap == 0) {
+                return Err(format!(
+                    "jit_sponsor_receiver_reserve on {} requires jit_sponsor_max_total_ckb > 0",
+                    self.chain
+                ));
+            }
         }
         Ok(())
     }
@@ -847,6 +918,29 @@ impl FiberConfig {
         self.jit_sponsor_receiver_reserve.unwrap_or(false)
     }
 
+    pub fn jit_sponsor_allowed_peers(&self) -> Option<HashSet<Pubkey>> {
+        self.jit_sponsor_allowed_peers.as_ref().map(|peers| {
+            peers
+                .iter()
+                .filter_map(|raw| parse_jit_pubkey(raw).ok())
+                .collect()
+        })
+    }
+
+    pub fn jit_sponsor_max_total_ckb(&self) -> Option<u64> {
+        self.jit_sponsor_max_total_ckb
+    }
+
+    pub fn jit_funding_timeout_seconds(&self) -> u64 {
+        self.jit_funding_timeout_seconds
+            .unwrap_or(DEFAULT_JIT_FUNDING_TIMEOUT_SECONDS)
+    }
+
+    pub fn jit_open_failure_cooldown_seconds(&self) -> u64 {
+        self.jit_open_failure_cooldown_seconds
+            .unwrap_or(DEFAULT_JIT_OPEN_FAILURE_COOLDOWN_SECONDS)
+    }
+
     /// Receiver cap advertised in `JitChannelRegister`. `None` refuses JIT opens.
     ///
     /// Shannons above the cell reserve for CKB. The UDT's own units when
@@ -881,6 +975,10 @@ impl FiberConfig {
             max_open_fee: self.jit_max_open_fee(),
             max_inflight_opens: self.jit_max_inflight_opens(),
             sponsor_receiver_reserve: self.jit_sponsor_receiver_reserve(),
+            sponsor_allowed_peers: self.jit_sponsor_allowed_peers(),
+            sponsor_max_total_ckb: self.jit_sponsor_max_total_ckb(),
+            funding_timeout_seconds: self.jit_funding_timeout_seconds(),
+            open_failure_cooldown_seconds: self.jit_open_failure_cooldown_seconds(),
         }
     }
 
@@ -988,6 +1086,10 @@ pub struct JitChannelConfig {
     pub max_open_fee: Option<u128>,
     pub max_inflight_opens: usize,
     pub sponsor_receiver_reserve: bool,
+    pub sponsor_allowed_peers: Option<HashSet<Pubkey>>,
+    pub sponsor_max_total_ckb: Option<u64>,
+    pub funding_timeout_seconds: u64,
+    pub open_failure_cooldown_seconds: u64,
 }
 
 impl JitChannelConfig {

@@ -15,6 +15,10 @@ const ASSUMED_BLOCK_INTERVAL_MS: u64 = 30_000;
 const FUNDING_SETUP_SLACK_MS: u64 = 3 * 60 * 1000;
 /// Time after the funding transaction is confirmed for the payment to be forwarded and settled.
 const POST_READY_SLACK_MS: u64 = 2 * 60 * 1000;
+/// Maximum number of peers tracked in the JIT open-failure cooldown map.
+const MAX_TRACKED_COOLDOWN_PEERS: usize = 4_096;
+/// Maximum exponential backoff cooldown after repeated JIT open failures, in milliseconds.
+const MAX_JIT_OPEN_FAILURE_COOLDOWN_MS: u64 = 600_000;
 
 /// CKB funding total, in shannons: payment plus reserved cell capacity, plus the cushion when it fits.
 ///
@@ -72,6 +76,10 @@ pub(crate) struct JitSession {
     waiting_existing: HashSet<Hash256>,
     reserved: HashMap<Hash256, (Pubkey, Hash256)>,
     restored_forwards: HashSet<Hash256>,
+    sponsored_peers: HashSet<Pubkey>,
+    sponsored_channels: HashMap<Hash256, (Pubkey, u64)>,
+    sponsored_total_ckb: u64,
+    open_failure_cooldowns: HashMap<Pubkey, (u32, u64)>,
 }
 
 impl JitSession {
@@ -91,6 +99,10 @@ impl JitSession {
             waiting_existing: HashSet::new(),
             reserved: HashMap::new(),
             restored_forwards: HashSet::new(),
+            sponsored_peers: HashSet::new(),
+            sponsored_channels: HashMap::new(),
+            sponsored_total_ckb: 0,
+            open_failure_cooldowns: HashMap::new(),
         }
     }
 
@@ -267,6 +279,106 @@ impl JitSession {
         if let Some(reservation) = self.reserved.remove(&old) {
             self.reserved.insert(new, reservation);
         }
+        if let Some(sponsored) = self.sponsored_channels.remove(&old) {
+            self.sponsored_channels.insert(new, sponsored);
+        }
+    }
+
+    pub(crate) fn peer_eligible_for_sponsor(
+        &self,
+        peer: &Pubkey,
+        reserve_ckb: u64,
+        has_existing_channel_history: bool,
+    ) -> bool {
+        if !self.config.sponsor_receiver_reserve
+            || has_existing_channel_history
+            || self.sponsored_peers.contains(peer)
+        {
+            return false;
+        }
+        if let Some(allowed) = self.config.sponsor_allowed_peers.as_ref() {
+            if !allowed.contains(peer) {
+                return false;
+            }
+        }
+        if let Some(max_total) = self.config.sponsor_max_total_ckb {
+            if self.sponsored_total_ckb.saturating_add(reserve_ckb) > max_total {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn reserve_sponsored_open(
+        &mut self,
+        peer: Pubkey,
+        channel_id: Hash256,
+        reserve_ckb: u64,
+    ) {
+        self.sponsored_peers.insert(peer);
+        if self
+            .sponsored_channels
+            .insert(channel_id, (peer, reserve_ckb))
+            .is_none()
+        {
+            self.sponsored_total_ckb = self.sponsored_total_ckb.saturating_add(reserve_ckb);
+        }
+    }
+
+    pub(crate) fn refund_sponsored_open(&mut self, channel_id: &Hash256) {
+        if let Some((peer, reserve_ckb)) = self.sponsored_channels.remove(channel_id) {
+            self.sponsored_total_ckb = self.sponsored_total_ckb.saturating_sub(reserve_ckb);
+            self.sponsored_peers.remove(&peer);
+        }
+    }
+
+    pub(crate) fn finalize_sponsored_open(&mut self, channel_id: &Hash256) {
+        self.sponsored_channels.remove(channel_id);
+    }
+
+    pub(crate) fn record_open_failure(&mut self, peer: Pubkey, now_ms: u64) {
+        let base_seconds = self.config.open_failure_cooldown_seconds;
+        if base_seconds == 0 {
+            return;
+        }
+        if !self.open_failure_cooldowns.contains_key(&peer)
+            && self.open_failure_cooldowns.len() >= MAX_TRACKED_COOLDOWN_PEERS
+        {
+            self.open_failure_cooldowns
+                .retain(|_, &mut (_, until)| until > now_ms);
+            if self.open_failure_cooldowns.len() >= MAX_TRACKED_COOLDOWN_PEERS {
+                if let Some(evict_peer) = self
+                    .open_failure_cooldowns
+                    .iter()
+                    .min_by_key(|(_, (_, until))| *until)
+                    .map(|(k, _)| *k)
+                {
+                    self.open_failure_cooldowns.remove(&evict_peer);
+                }
+            }
+        }
+        let failures = self
+            .open_failure_cooldowns
+            .get(&peer)
+            .map(|(count, _)| count.saturating_add(1))
+            .unwrap_or(1);
+        let shift = failures.saturating_sub(1).min(5);
+        let cooldown_ms = base_seconds
+            .saturating_mul(1_000)
+            .saturating_mul(1u64 << shift)
+            .min(MAX_JIT_OPEN_FAILURE_COOLDOWN_MS);
+        self.open_failure_cooldowns
+            .insert(peer, (failures, now_ms.saturating_add(cooldown_ms)));
+    }
+
+    pub(crate) fn clear_open_failure_cooldown(&mut self, peer: &Pubkey) {
+        self.open_failure_cooldowns.remove(peer);
+    }
+
+    pub(crate) fn is_in_open_cooldown(&self, peer: &Pubkey, now_ms: u64) -> bool {
+        self.open_failure_cooldowns
+            .get(peer)
+            .is_some_and(|(_, until)| *until > now_ms)
     }
 
     pub(crate) fn reserve_channel(

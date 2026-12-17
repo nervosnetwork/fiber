@@ -554,6 +554,8 @@ struct ResolvedRoute {
     final_hop_expiry_delta_override: Option<u64>,
 }
 
+const MAX_JIT_FEE_SEARCH_STEPS: usize = 48;
+
 struct TrampolineRouteParts<'a> {
     hops: &'a [Pubkey],
     fees: &'a [u128],
@@ -563,6 +565,14 @@ struct TrampolineRouteParts<'a> {
     payment_data: &'a SendPaymentState,
     route_tlc_expiry_limit: u64,
     final_hop_expiry_delta: u64,
+}
+
+struct PlannedJitRoute {
+    fees: Vec<u128>,
+    route_to_trampoline: Vec<RouterHop>,
+    delivered: u128,
+    route_tlc_expiry_limit: u64,
+    trampoline_forward_expiry_delta: u64,
 }
 
 fn choose_jit_trampoline_fees(
@@ -1884,7 +1894,7 @@ where
     ///
     /// Hops before that node are paid from the rest of the fee cap. The unused
     /// part of the cap is not added to the liquidity node's trampoline fee.
-    fn find_jit_trampoline_route(
+    fn plan_jit_trampoline_route(
         &self,
         source: Pubkey,
         final_amount: u128,
@@ -1892,7 +1902,7 @@ where
         open_fee: u128,
         hops: &[Pubkey],
         payment_data: &SendPaymentState,
-    ) -> Result<ResolvedRoute, PathFindError> {
+    ) -> Result<PlannedJitRoute, PathFindError> {
         if payment_data.payment_invoice().is_some_and(|invoice| {
             invoice.jit_open_fee().is_some()
                 && invoice
@@ -1966,22 +1976,49 @@ where
             )));
         }
 
+        Ok(PlannedJitRoute {
+            fees,
+            route_to_trampoline,
+            delivered,
+            route_tlc_expiry_limit,
+            trampoline_forward_expiry_delta,
+        })
+    }
+
+    fn find_jit_trampoline_route(
+        &self,
+        source: Pubkey,
+        final_amount: u128,
+        max_fee_amount: u128,
+        open_fee: u128,
+        hops: &[Pubkey],
+        payment_data: &SendPaymentState,
+    ) -> Result<ResolvedRoute, PathFindError> {
+        let planned = self.plan_jit_trampoline_route(
+            source,
+            final_amount,
+            max_fee_amount,
+            open_fee,
+            hops,
+            payment_data,
+        )?;
         self.pack_trampoline_route(TrampolineRouteParts {
             hops,
-            fees: &fees,
-            route_to_trampoline,
-            resolved_amount: delivered,
+            fees: &planned.fees,
+            route_to_trampoline: planned.route_to_trampoline,
+            resolved_amount: planned.delivered,
             final_amount,
             payment_data,
-            route_tlc_expiry_limit,
-            final_hop_expiry_delta: trampoline_forward_expiry_delta,
+            route_tlc_expiry_limit: planned.route_tlc_expiry_limit,
+            final_hop_expiry_delta: planned.trampoline_forward_expiry_delta,
         })
     }
 
     /// Largest fee the liquidity node can take while a route to it still fits the cap.
     ///
     /// The public hops in front of that node are paid from the same cap, and their
-    /// fee grows with the amount delivered, so the remainder is found by search.
+    /// fee grows with the amount delivered, so the remainder is found by bounded search
+    /// before packing the trampoline onion once.
     fn find_jit_route_spending_fee_cap(
         &self,
         source: Pubkey,
@@ -1992,10 +2029,13 @@ where
     ) -> Result<ResolvedRoute, PathFindError> {
         let mut low = 1u128;
         let mut high = max_fee_amount;
-        let mut best = None;
-        while low <= high {
+        let mut best: Option<PlannedJitRoute> = None;
+        for _ in 0..MAX_JIT_FEE_SEARCH_STEPS {
+            if low > high {
+                break;
+            }
             let fee = low + (high - low) / 2;
-            match self.find_jit_trampoline_route(
+            match self.plan_jit_trampoline_route(
                 source,
                 final_amount,
                 max_fee_amount,
@@ -2003,8 +2043,8 @@ where
                 hops,
                 payment_data,
             ) {
-                Ok(route) => {
-                    best = Some(route);
+                Ok(planned) => {
+                    best = Some(planned);
                     low = fee.saturating_add(1);
                 }
                 Err(_) => {
@@ -2015,11 +2055,33 @@ where
                 }
             }
         }
-        best.ok_or_else(|| {
+        if best.is_none() && low <= high {
+            if let Ok(planned) = self.plan_jit_trampoline_route(
+                source,
+                final_amount,
+                max_fee_amount,
+                low,
+                hops,
+                payment_data,
+            ) {
+                best = Some(planned);
+            }
+        }
+        let planned = best.ok_or_else(|| {
             PathFindError::Other(
                 "max_fee_amount does not leave a routing fee for the JIT liquidity node"
                     .to_string(),
             )
+        })?;
+        self.pack_trampoline_route(TrampolineRouteParts {
+            hops,
+            fees: &planned.fees,
+            route_to_trampoline: planned.route_to_trampoline,
+            resolved_amount: planned.delivered,
+            final_amount,
+            payment_data,
+            route_tlc_expiry_limit: planned.route_tlc_expiry_limit,
+            final_hop_expiry_delta: planned.trampoline_forward_expiry_delta,
         })
     }
 
