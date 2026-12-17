@@ -2324,10 +2324,10 @@ fn process_watched_settlement_tx<S: WatchtowerStore>(
 
     let watched_cell = watched_outpoints.get(&watched_outpoint)?.clone();
     // Classify the transition using the exact commitment-lock rules rather than checking
-    // only whether `output[0]` has a matching commitment lock prefix. When the contract
-    // reaches `two_parties_all_settled || new_amount == 0`, it skips all `output[0]`
-    // checks, so any `output[0]` (even one mimicking `expected_lock_args`) is not a
-    // successor commitment cell.
+    // only whether `output[0]` has a matching commitment lock prefix. When `two_parties_all_settled`
+    // or a CKB cell reaches `new_amount == 0`, any `output[0]` is unconditionally ignored; for a
+    // UDT cell reaching `new_amount == 0` with `!two_parties_all_settled`, `output[0]` is tracked
+    // only if it satisfies the full successor invariants (carrying the unsettled party's reserved CKB).
     let (settlement_witness, terminal) = match classify_settlement_transition(
         &watched_cell.output,
         watched_cell.output_data.raw_data().as_ref(),
@@ -2471,10 +2471,9 @@ fn reconcile_settlement_witness<S: WatchtowerStore>(
     }
 
     if terminal {
-        // The unlock consumes the last commitment cell (`two_parties_all_settled || new_amount == 0`),
-        // so no successor commitment cell exists. Record `preimage: None` only for TLCs that
-        // were NOT already explicitly unlocked in this transaction so combined
-        // terminal witnesses never drop or overwrite preimage proofs (issue #1611).
+        // The unlock consumes the last commitment cell (no valid successor commitment cell exists).
+        // Record `preimage: None` only for TLCs that were NOT already explicitly unlocked in this
+        // transaction so combined terminal witnesses never drop or overwrite preimage proofs (issue #1611).
         for (index, tlc) in tracked_tlcs.iter().enumerate() {
             if settled_indices.contains(&index) {
                 continue;
@@ -3399,7 +3398,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
         let settlement_output_data = if two_parties_all_settled {
             amount
         } else {
-            unlock_amount
+            amount.saturating_sub(new_amount)
         }
         .to_le_bytes()
         .to_vec()

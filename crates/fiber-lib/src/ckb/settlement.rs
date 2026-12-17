@@ -333,11 +333,12 @@ impl SettlementWitness {
 /// `commitment-lock/src/main.rs` on-chain rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SettlementTransition {
-    /// `two_parties_all_settled || new_amount == 0`: unconditionally terminal regardless of
-    /// `output[0]` (the contract skips all successor checks).
+    /// Terminal settlement consuming the last commitment cell: either `two_parties_all_settled`,
+    /// a CKB cell reaching `new_amount == 0`, or a UDT cell reaching `new_amount == 0` without a
+    /// valid successor `output[0]`.
     Terminal { witness: SettlementWitness },
-    /// `new_amount > 0 && !two_parties_all_settled` and `output[0]` satisfies every
-    /// `commitment-lock` successor invariant.
+    /// `!two_parties_all_settled` and `output[0]` satisfies every `commitment-lock` successor
+    /// invariant (including a UDT successor carrying `0` UDT and the unsettled party's reserved CKB).
     Successor { witness: SettlementWitness },
     /// Revocation spend (`witness[0..16] == XUDT_COMPATIBLE_WITNESS && witness[16] == 0x00`
     /// with at least `REVOCATION_WITNESS_LEN` bytes): ends the commitment chain.
