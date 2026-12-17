@@ -4431,7 +4431,30 @@ where
                     return Ok(());
                 }
                 if reason == StopReason::Abandon {
+                    if !state.state.can_abort_funding() || state.funding_tx_confirmed_at.is_some() {
+                        warn!(
+                            "Skip abandon channel: channel {} state {:?} is no longer abandonable",
+                            state.get_id(),
+                            state.state
+                        );
+                        return Ok(());
+                    }
                     state.update_state(ChannelState::Closed(CloseFlags::ABANDONED));
+                    let abort_message = FiberMessageWithTarget {
+                        target: state.get_remote_pubkey(),
+                        message: FiberMessage::ChannelNormalOperation(
+                            FiberChannelMessage::TxAbort(TxAbort {
+                                channel_id: state.get_id(),
+                                message: b"Channel abandoned".to_vec(),
+                            }),
+                        ),
+                    };
+                    state
+                        .network()
+                        .send_message(FiberActorMessage::new_command(
+                            FiberActorCommand::SendFiberMessage(abort_message),
+                        ))
+                        .expect(ASSUME_NETWORK_ACTOR_ALIVE);
                 } else if reason.is_abort_funding() {
                     // For timeout-based aborts: re-verify that the channel
                     // hasn't advanced past the abortable state. FundingFailed
