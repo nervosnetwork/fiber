@@ -12981,3 +12981,55 @@ async fn assert_startup_skips_closed_upstream_channel(success: bool) {
         .collect();
     assert_eq!(removals, Vec::<String>::new());
 }
+
+#[tokio::test]
+async fn test_direct_channel_supports_max_tlc_number_in_flight_hold_payments() {
+    init_tracing();
+    let max_in_flight = crate::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize;
+    let (buyer, hub, channel_id) =
+        create_nodes_with_established_channel(100_000_000_000, 10_000_000_000, true).await;
+
+    let mut payment_hashes = Vec::with_capacity(max_in_flight);
+    for i in 0..max_in_flight {
+        let preimage = gen_rand_sha256_hash();
+        let invoice = hub.build_basic_invoice(100_000_000, preimage);
+        let payment_hash = *invoice.payment_hash();
+        hub.insert_invoice(invoice.clone(), None);
+        let res = buyer
+            .send_payment(SendPaymentCommand {
+                invoice: Some(invoice.to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "hold payment #{} (of {}) should find route and start, got: {}",
+                    i + 1,
+                    max_in_flight,
+                    err
+                )
+            });
+        assert_eq!(res.payment_hash, payment_hash);
+        payment_hashes.push(payment_hash);
+    }
+
+    wait_until_timeout(60_000, || {
+        let state = hub.get_channel_actor_state(channel_id);
+        let committed_count = state
+            .tlc_state
+            .received_tlcs
+            .tlcs
+            .iter()
+            .filter(|tlc| tlc.inbound_status() == fiber_types::InboundTlcStatus::Committed)
+            .count();
+        committed_count == max_in_flight
+    })
+    .await;
+
+    for payment_hash in payment_hashes {
+        assert_eq!(
+            buyer.get_payment_status(payment_hash).await,
+            PaymentStatus::Inflight
+        );
+    }
+}

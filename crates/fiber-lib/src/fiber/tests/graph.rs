@@ -8,6 +8,7 @@ use crate::fiber::graph::NetworkGraph;
 use crate::fiber::graph::PathFindError;
 use crate::fiber::graph::SendPaymentState;
 use crate::fiber::graph::TRAMPOLINE_FORWARDING_ROUTE_DELTA_COUNT;
+use crate::fiber::history::SentNode;
 use crate::fiber::network::{get_chain_hash, BuildRouterCommand};
 use crate::fiber::payment::{SendPaymentCommand, SendPaymentDataBuilder, SendPaymentDataExt};
 use crate::fiber::types::new_channel_update_unsigned;
@@ -3086,4 +3087,121 @@ fn test_graph_channels_filters_oversized_fee_rate_consistently_with_memory_graph
         Some(u64::MAX)
     );
     assert_eq!(from_rpc.update_of_node2.map(|u| u.fee_rate), Some(u64::MAX));
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_find_path_high_pending_count_does_not_prune_single_channel() {
+    let mut network = MockNetworkGraph::new(3);
+    network.add_edge(1, 2, Some(100_000_000_000), Some(1));
+    network.add_edge(2, 3, Some(100_000_000_000), Some(1));
+    let node1: Pubkey = network.keys[1].into();
+    let node2: Pubkey = network.keys[2].into();
+    let node3: Pubkey = network.keys[3].into();
+    let channel_12 = network.edges[0].2.clone();
+    let channel_23 = network.edges[1].2.clone();
+
+    let send_node_12 = if node1 < node2 {
+        SentNode::Node1
+    } else {
+        SentNode::Node2
+    };
+    let send_node_23 = if node2 < node3 {
+        SentNode::Node1
+    } else {
+        SentNode::Node2
+    };
+
+    // 90 pending attempts used to drop 0.95^90 (~0.00989) below DEFAULT_MIN_PROBABILITY (0.01).
+    // 124 tests up to MAX_TLC_NUMBER_IN_FLIGHT (125), and 1000 checks the exponent cap avoids overflow.
+    for pending in [90usize, 124, 1000] {
+        let mut stats = GraphChannelStat::default();
+        for _ in 0..pending {
+            stats.add_channel(&channel_12, send_node_12, 1);
+            stats.add_channel(&channel_23, send_node_23, 1);
+        }
+
+        let direct_route = network
+            .graph
+            .find_path(
+                node1,
+                node2,
+                Some(100_000_000),
+                Some(10_000),
+                None,
+                FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+                MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+                false,
+                &[],
+                &stats,
+                false,
+            )
+            .expect("direct channel should not be pruned solely by pending_count");
+        assert_eq!(direct_route.len(), 1);
+        assert_eq!(direct_route[0].channel_outpoint, channel_12);
+
+        let multihop_route = network
+            .graph
+            .find_path(
+                node1,
+                node3,
+                Some(100_000_000),
+                Some(10_000),
+                None,
+                FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+                MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+                false,
+                &[],
+                &stats,
+                false,
+            )
+            .expect("multi-hop channel should not be pruned solely by pending_count");
+        assert_eq!(multihop_route.len(), 2);
+        assert_eq!(multihop_route[0].channel_outpoint, channel_12);
+        assert_eq!(multihop_route[1].channel_outpoint, channel_23);
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_find_path_pending_count_still_prefers_less_busy_channel() {
+    let mut network = MockNetworkGraph::new(2);
+    network.add_edge(1, 2, Some(100_000_000_000), Some(1));
+    network.add_edge(1, 2, Some(100_000_000_000), Some(1));
+    let node1: Pubkey = network.keys[1].into();
+    let node2: Pubkey = network.keys[2].into();
+    let channel_busy = network.edges[0].2.clone();
+    let channel_less_busy = network.edges[1].2.clone();
+    let send_node = if node1 < node2 {
+        SentNode::Node1
+    } else {
+        SentNode::Node2
+    };
+
+    let mut stats = GraphChannelStat::default();
+    for _ in 0..95 {
+        stats.add_channel(&channel_busy, send_node, 1);
+    }
+    for _ in 0..94 {
+        stats.add_channel(&channel_less_busy, send_node, 1);
+    }
+
+    let route = network
+        .graph
+        .find_path(
+            node1,
+            node2,
+            Some(100_000_000),
+            Some(10_000),
+            None,
+            FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+            MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+            false,
+            &[],
+            &stats,
+            false,
+        )
+        .expect("parallel busy channels should still be routable");
+    assert_eq!(route.len(), 1);
+    assert_eq!(route[0].channel_outpoint, channel_less_busy);
 }

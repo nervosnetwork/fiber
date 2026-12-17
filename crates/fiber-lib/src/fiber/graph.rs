@@ -46,6 +46,10 @@ use thiserror::Error;
 use tracing::log::error;
 use tracing::{debug, info, trace, warn};
 const DEFAULT_MIN_PROBABILITY: f64 = 0.01;
+const PENDING_COUNT_PROBABILITY_DECAY: f64 = 0.95;
+// Cap the pending-count decay exponent so distance penalty stays finite and within u128 bounds
+// even for very high cumulative pending counts.
+const MAX_PENDING_COUNT_PENALTY_EXPONENT: i32 = 500;
 // Budget a short forwarding route for each remaining trampoline segment.
 pub(crate) const TRAMPOLINE_FORWARDING_ROUTE_DELTA_COUNT: u64 = 3;
 
@@ -2218,7 +2222,7 @@ where
         nodes_heap: &mut NodeHeap,
         channel_stats: &GraphChannelStat,
     ) {
-        let mut probability = cur_probability
+        let probability = cur_probability
             * self.history.eval_probability(
                 from,
                 target,
@@ -2226,6 +2230,11 @@ where
                 next_hop_received_amount,
                 channel_capacity,
             );
+
+        if probability < DEFAULT_MIN_PROBABILITY {
+            debug!("probability is too low: {:?}", probability);
+            return;
+        }
 
         let Some(pending_count) = channel_stats
             .get_channel_count(channel_outpoint)
@@ -2235,14 +2244,14 @@ where
             return;
         };
 
-        if pending_count > 0 {
-            probability *= (0.95f64).powi(pending_count as i32);
-        }
-
-        if probability < DEFAULT_MIN_PROBABILITY {
-            debug!("probability is too low: {:?}", probability);
-            return;
-        }
+        // Apply pending-count decay only to the routing distance so busy channels are
+        // deprioritized when alternatives exist without pruning the last available path.
+        let effective_probability = if pending_count > 0 {
+            let exponent = pending_count.min(MAX_PENDING_COUNT_PENALTY_EXPONENT as usize) as i32;
+            probability * PENDING_COUNT_PROBABILITY_DECAY.powi(exponent)
+        } else {
+            probability
+        };
 
         let agg_weight = match self.edge_weight(next_hop_received_amount, fee, tlc_expiry_delta) {
             Ok(weight) => weight,
@@ -2256,13 +2265,14 @@ where
             return;
         };
 
-        let distance = match self.calculate_distance_based_probability(probability, weight) {
-            Ok(distance) => distance,
-            Err(err) => {
-                debug!("distance overflow while evaluating path edge: {}", err);
-                return;
-            }
-        };
+        let distance =
+            match self.calculate_distance_based_probability(effective_probability, weight) {
+                Ok(distance) => distance,
+                Err(err) => {
+                    debug!("distance overflow while evaluating path edge: {}", err);
+                    return;
+                }
+            };
 
         if let Some(node) = distances.get(&from) {
             if distance >= node.distance {
