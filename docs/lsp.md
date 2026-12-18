@@ -105,14 +105,17 @@ running:
 With Biscuit authentication, inspection needs `read("lsp")` and management
 needs `write("lsp")`. Tenant tokens cannot call these methods. They can call a
 restricted set of ordinary Fiber RPC methods, including `new_invoice`,
-`send_payment`, `get_invoice`, `get_payment`, `list_channels`, the external
+`send_payment`, `get_invoice`, `list_invoices`, `get_payment`, `list_channels`, the external
 channel-funding and signing methods, and tenant-scoped watchtower and
 subscription methods. The authoritative allowlist is
 [`TENANT_SCOPED_METHODS`](../crates/fiber-lib/src/rpc/tenant.rs); all other
 methods, including the ordinary `open_channel`, are denied to tenant tokens.
-`get_invoice` and `get_payment` also accept an optional `tenant_id` for
+`get_invoice`, `list_invoices`, and `get_payment` also accept an optional `tenant_id` for
 authorized queries: a tenant may only select itself, while an operator needs
 both the ordinary read permission and `read("lsp")` to select a tenant.
+Without a target, an operator lists only public node invoices. To recover a
+tenant's outstanding invoices after a restart, use `list_invoices` with
+`"statuses": ["Open", "Received"]` and follow `last_cursor` until it is null.
 
 ## Private channels and remote signing
 

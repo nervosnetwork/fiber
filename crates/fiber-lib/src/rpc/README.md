@@ -47,6 +47,7 @@ You may refer to the e2e test cases in the `tests/bruno/e2e` directory for examp
         * [Method `new_invoice`](#invoice-new_invoice)
         * [Method `parse_invoice`](#invoice-parse_invoice)
         * [Method `get_invoice`](#invoice-get_invoice)
+        * [Method `list_invoices`](#invoice-list_invoices)
         * [Method `cancel_invoice`](#invoice-cancel_invoice)
         * [Method `settle_invoice`](#invoice-settle_invoice)
     * [Module Lsp](#module-lsp)
@@ -849,6 +850,38 @@ Retrieves an invoice.
 * `invoice_address` - <em>`String`</em>, The encoded invoice address.
 * `invoice` - <em>[CkbInvoice](#type-ckbinvoice)</em>, The invoice.
 * `status` - <em>[CkbInvoiceStatus](#type-ckbinvoicestatus)</em>, The invoice status
+
+---
+
+
+
+<a id="invoice-list_invoices"></a>
+#### Method `list_invoices`
+
+Lists locally issued invoices, including hold invoices without a live TLC.
+ To recover pending invoices, use `{"statuses":["Open","Received"],"limit":"0x32"}`.
+ Results are ordered by payment hash, not creation time. Each call examines
+ at most 1,000 invoices. Keep the same filters and pass `last_cursor` as
+ `after` until the cursor is null, even when a page has no matches. The
+ cursor is not a creation watermark: start a fresh scan to find new invoices.
+ Reduce `limit` if large invoices exceed the RPC response size limit.
+
+##### Params
+
+* `statuses` - <em>Option<Vec<[CkbInvoiceStatus](#type-ckbinvoicestatus)>></em>, Match any of these statuses. Omit to include all statuses. Must not be empty.
+* `created_at_start` - <em>`Option<u128>`</em>, Inclusive lower bound on invoice creation time, in Unix milliseconds.
+* `created_at_end` - <em>`Option<u128>`</em>, Inclusive upper bound on invoice creation time, in Unix milliseconds.
+* `limit` - <em>`Option<u64>`</em>, Maximum number of matches to return. Defaults to 15, capped at 500. Must be positive.
+* `after` - <em>Option<[Hash256](#type-hash256)></em>, Resume strictly after this payment hash. Use the previous page's `last_cursor`.
+* `tenant_id` - <em>`Option<String>`</em>, Hosted tenant to query. Tenant tokens can only select themselves. With
+ authentication enabled, operators need both `read("lsp")` and `read("invoices")`
+ to select a tenant. Omit to query the caller's own invoices.
+
+##### Returns
+
+* `invoices` - <em>Vec<[GetInvoiceResult](#type-getinvoiceresult)></em>, Matching invoices, in the same format as [get_invoice](#invoice-get_invoice).
+* `last_cursor` - <em>Option<[Hash256](#type-hash256)></em>, Last payment hash examined, or null when the scan is complete. Continue
+ while this is non-null, even if filtering produced an empty page.
 
 ---
 

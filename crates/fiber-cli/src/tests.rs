@@ -893,6 +893,48 @@ mod invoice_cli_tests {
     use fiber_json_types::serde_utils::Hash256;
 
     #[test]
+    fn test_list_invoices_without_filters() {
+        crate::build_cli()
+            .try_get_matches_from(["fnn-cli", "invoice", "list_invoices"])
+            .expect("list_invoices should be registered with no required filters");
+    }
+
+    #[test]
+    fn test_list_invoices_filters_and_cursor() {
+        let hash = format!("0x{}", "ab".repeat(32));
+        let matches = parse_args(
+            ListInvoicesParams::augment_command,
+            &[
+                "test",
+                "--statuses",
+                r#"["Open","Received"]"#,
+                "--created-at-start",
+                "1000",
+                "--created-at-end",
+                "2000",
+                "--limit",
+                "50",
+                "--after",
+                &hash,
+                "--tenant-id",
+                "alice",
+            ],
+        );
+        let params = ListInvoicesParams::from_arg_matches(&matches).unwrap();
+        assert_eq!(
+            serde_json::to_value(params).unwrap(),
+            serde_json::json!({
+                "statuses": ["Open", "Received"],
+                "created_at_start": "0x3e8",
+                "created_at_end": "0x7d0",
+                "limit": "0x32",
+                "after": hash,
+                "tenant_id": "alice",
+            })
+        );
+    }
+
+    #[test]
     fn test_new_invoice_required_fields() {
         let matches = parse_args(
             NewInvoiceParams::augment_command,

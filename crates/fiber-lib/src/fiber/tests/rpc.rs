@@ -31,6 +31,97 @@ fn rpc_config_with_auth() -> (RpcConfig, KeyPair) {
     (config, root)
 }
 
+async fn invoice_rpc_node() -> NetworkNode {
+    NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("list-invoices".to_owned()))
+            .base_dir_prefix("test-list-invoices-")
+            .rpc_config(Some(gen_rpc_config()))
+            .build(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_list_invoices_rejects_invalid_filters() {
+    use serde_json::json;
+
+    let node = invoice_rpc_node().await;
+    for (params, expected) in [
+        (json!({"limit": "0x0"}), "limit must be positive"),
+        (json!({"statuses": []}), "statuses must not be empty"),
+        (
+            json!({"created_at_start": "0x2", "created_at_end": "0x1"}),
+            "created_at_start must not exceed created_at_end",
+        ),
+    ] {
+        let err = node
+            .send_rpc_request_raw("list_invoices", params)
+            .await
+            .unwrap_err();
+        assert!(err.contains(expected), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn test_list_invoices_filters_before_paging_and_matches_get_invoice() {
+    use crate::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore};
+    use serde_json::json;
+
+    let node = invoice_rpc_node().await;
+    // Deliberately insert out of order. Neither open nor held invoices need a live TLC.
+    for (tag, timestamp, status) in [
+        (4, 200, CkbInvoiceStatus::Received),
+        (1, 99, CkbInvoiceStatus::Open),
+        (3, 150, CkbInvoiceStatus::Paid),
+        (2, 100, CkbInvoiceStatus::Open),
+        (5, 201, CkbInvoiceStatus::Open),
+    ] {
+        let hash = Hash256::from([tag; 32]);
+        let mut invoice = InvoiceBuilder::new(Currency::Fibd)
+            .amount(Some(1000))
+            .payment_hash(hash)
+            .build()
+            .unwrap();
+        invoice.data.timestamp = timestamp;
+        node.store.insert_invoice(invoice, None).unwrap();
+        node.store.update_invoice_status(&hash, status).unwrap();
+    }
+    let mut params = json!({
+        "statuses": ["Open", "Received"],
+        "created_at_start": "0x64",
+        "created_at_end": "0xc8",
+        "limit": "0x1",
+    });
+    for tag in [2, 4] {
+        let page = node
+            .send_rpc_request_raw("list_invoices", &params)
+            .await
+            .unwrap();
+        let hash = Hash256::from([tag; 32]);
+        let expected = node
+            .send_rpc_request_raw(
+                "get_invoice",
+                InvoiceParams {
+                    payment_hash: hash.into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page["invoices"], json!([expected]));
+        assert_eq!(
+            page["last_cursor"],
+            expected["invoice"]["data"]["payment_hash"]
+        );
+        params["after"] = page["last_cursor"].clone();
+    }
+    let end = node
+        .send_rpc_request_raw("list_invoices", &params)
+        .await
+        .unwrap();
+    assert_eq!(end, json!({"invoices": [], "last_cursor": null}));
+}
+
 #[tokio::test]
 async fn test_list_payments_filters_effective_status_with_cursor() {
     use crate::fiber::config::DEFAULT_TLC_EXPIRY_DELTA;
