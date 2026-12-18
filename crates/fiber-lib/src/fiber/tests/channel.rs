@@ -14221,6 +14221,33 @@ fn check_accept_channel_parameters_rejects_non_udt_total_capacity_overflow() {
 }
 
 #[test]
+fn check_public_channel_udt_type_script_size_bounds_only_public_channels() {
+    use crate::fiber::fee::check_public_channel_udt_type_script_size;
+
+    let max_bytes = fiber_types::MAX_CHANNEL_ANNOUNCEMENT_UDT_SCRIPT_BYTES;
+    let within_limit_script = Some(Script::new_builder().args(vec![0u8; 512].pack()).build());
+    assert!(within_limit_script.as_ref().unwrap().as_slice().len() <= max_bytes);
+
+    let oversized_script = Some(
+        Script::new_builder()
+            .args(vec![0u8; max_bytes].pack())
+            .build(),
+    );
+    assert!(oversized_script.as_ref().unwrap().as_slice().len() > max_bytes);
+
+    // Public channels accept scripts within the 3 KiB cap and reject oversized ones.
+    assert!(check_public_channel_udt_type_script_size(true, &within_limit_script).is_ok());
+    expect_invalid_parameter(
+        check_public_channel_udt_type_script_size(true, &oversized_script),
+        "UDT type script size",
+    );
+
+    // Private channels are allowed on both sides of the 3 KiB boundary.
+    assert!(check_public_channel_udt_type_script_size(false, &within_limit_script).is_ok());
+    assert!(check_public_channel_udt_type_script_size(false, &oversized_script).is_ok());
+}
+
+#[test]
 fn check_open_channel_parameters_rejects_commitment_fee_overflow() {
     let udt_type_script = Some(script_with_large_args());
     let err = check_open_channel_parameters(
