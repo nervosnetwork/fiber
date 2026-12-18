@@ -3845,3 +3845,570 @@ fn test_graph_channel_stat_aggregates_bidirectional_pending_count() {
     assert_eq!(route.len(), 1);
     assert_eq!(route[0].channel_outpoint, channel);
 }
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_select_auto_trampoline_hop_picks_highest_liquidity_allowed_trampoline_peer() {
+    init_tracing();
+
+    let mut network = MockNetworkGraph::new(6);
+    let source = network.keys[1];
+    network.set_source(source);
+    let hub_small = network.keys[2];
+    let hub_large = network.keys[3];
+    let hub_no_trampoline = network.keys[4];
+    let hub_untrusted = network.keys[5];
+    let seller = network.keys[6];
+
+    network.add_edge(1, 2, Some(2_000), Some(0));
+    network.add_edge(1, 3, Some(5_000), Some(0));
+    network.add_edge(1, 4, Some(9_000), Some(0));
+    // Highest liquidity overall, but NOT in allowed_trampoline_nodes.
+    network.add_edge(1, 5, Some(50_000), Some(0));
+
+    let payment = SendPaymentDataBuilder::new(seller.into(), 1_000, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(100))
+        .build()
+        .expect("valid payment");
+
+    // Empty allowlist must fail closed.
+    assert_eq!(
+        network
+            .graph
+            .select_auto_trampoline_hop(&payment, &[], |_| true),
+        None
+    );
+
+    let allowed = [hub_small.into(), hub_large.into(), hub_no_trampoline.into()];
+    let selected = network
+        .graph
+        .select_auto_trampoline_hop(&payment, &allowed, |peer| *peer != hub_no_trampoline.into());
+    assert_eq!(
+        selected,
+        Some(hub_large.into()),
+        "must pick highest-liquidity allowed trampoline peer, ignoring untrusted {hub_untrusted:?}"
+    );
+
+    // Excluding hub_large should fall back to hub_small.
+    let selected_small = network
+        .graph
+        .select_auto_trampoline_hop(&payment, &allowed, |peer| {
+            *peer != hub_no_trampoline.into() && *peer != hub_large.into()
+        });
+    assert_eq!(selected_small, Some(hub_small.into()));
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_select_auto_trampoline_hop_skips_when_local_route_exists() {
+    init_tracing();
+
+    let mut network = MockNetworkGraph::new(3);
+    let source = network.keys[1];
+    network.set_source(source);
+    let target = network.keys[2];
+    let hub = network.keys[3];
+
+    // Direct channel to target plus another peer.
+    network.add_edge(1, 2, Some(5_000), Some(0));
+    network.add_edge(1, 3, Some(10_000), Some(0));
+
+    let payment = SendPaymentDataBuilder::new(target.into(), 1_000, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(100))
+        .build()
+        .expect("valid payment");
+
+    assert_eq!(
+        network
+            .graph
+            .select_auto_trampoline_hop(&payment, &[hub.into()], |_| true),
+        None,
+        "direct reachable target must not trigger auto-trampoline"
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_select_auto_trampoline_hop_respects_asset_liquidity_budget_and_guards() {
+    init_tracing();
+
+    let mut network = MockNetworkGraph::new(3);
+    let source = network.keys[1];
+    network.set_source(source);
+    let hub = network.keys[2];
+    let seller = network.keys[3];
+    let allowed = [hub.into()];
+
+    // Source only has a 1_050 CKB channel to hub (node 2).
+    network.add_edge(1, 2, Some(1_050), Some(0));
+
+    // Insufficient for amount + max_fee_amount (1_000 + 100 = 1_100 > 1_050).
+    let insufficient = SendPaymentDataBuilder::new(seller.into(), 1_000, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(100))
+        .build()
+        .expect("valid payment");
+    assert_eq!(
+        network
+            .graph
+            .select_auto_trampoline_hop(&insufficient, &allowed, |_| true),
+        None
+    );
+
+    // Zero fee budget cannot satisfy trampoline fee requirements -> do not switch to trampoline.
+    let zero_fee = SendPaymentDataBuilder::new(seller.into(), 500, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(0))
+        .build()
+        .expect("valid zero-fee payment");
+    assert_eq!(
+        network
+            .graph
+            .select_auto_trampoline_hop(&zero_fee, &allowed, |_| true),
+        None
+    );
+
+    // Positive fee budget below `low_total_trampoline_fee` (for amount=1_001, minimal fee=2,
+    // while max_fee_amount=1 has `1 / 1 != 0` and `1_002 <= 1_050`) must also return None.
+    let below_min_trampoline_fee =
+        SendPaymentDataBuilder::new(seller.into(), 1_001, Hash256::default())
+            .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+            .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+            .max_fee_amount(Some(1))
+            .build()
+            .expect("valid low-fee payment");
+    assert_eq!(
+        network
+            .graph
+            .select_auto_trampoline_hop(&below_min_trampoline_fee, &allowed, |_| true),
+        None
+    );
+
+    // Mismatched UDT script.
+    let udt_payment = SendPaymentDataBuilder::new(seller.into(), 500, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(50))
+        .udt_type_script(Some(Script::default()))
+        .build()
+        .expect("valid udt payment");
+    assert_eq!(
+        network
+            .graph
+            .select_auto_trampoline_hop(&udt_payment, &allowed, |_| true),
+        None
+    );
+
+    // Explicit hop_hints disables auto-trampoline.
+    let with_hint = SendPaymentDataBuilder::new(seller.into(), 500, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(50))
+        .hop_hints(vec![HopHint {
+            pubkey: hub.into(),
+            channel_outpoint: OutPoint::default(),
+            fee_rate: 0,
+            tlc_expiry_delta: DEFAULT_TLC_EXPIRY_DELTA,
+        }])
+        .build()
+        .expect("valid hop_hint payment");
+    assert_eq!(
+        network
+            .graph
+            .select_auto_trampoline_hop(&with_hint, &allowed, |_| true),
+        None
+    );
+
+    // Self-payment disables auto-trampoline.
+    let self_pay = SendPaymentDataBuilder::new(source.into(), 500, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(50))
+        .allow_self_payment(true)
+        .build()
+        .expect("valid self payment");
+    assert_eq!(
+        network
+            .graph
+            .select_auto_trampoline_hop(&self_pay, &allowed, |_| true),
+        None
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_select_auto_trampoline_hop_prepends_for_unreachable_invoice_hint() {
+    init_tracing();
+
+    let mut network = MockNetworkGraph::new(4);
+    let source = network.keys[1];
+    network.set_source(source);
+    let hub = network.keys[2];
+    let remote_lsp = network.keys[3];
+    let seller = network.keys[4];
+    let allowed = [hub.into()];
+
+    network.add_edge(1, 2, Some(10_000), Some(0));
+
+    // Invoice hints a remote LSP that is unreachable in the local graph -> prepend allowed hub.
+    let remote_hint_payment = SendPaymentDataBuilder::new(seller.into(), 1_000, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(200))
+        .trampoline_hops(Some(vec![remote_lsp.into()]))
+        .build()
+        .expect("valid payment");
+    assert_eq!(
+        network
+            .graph
+            .select_auto_trampoline_hop(&remote_hint_payment, &allowed, |_| true),
+        Some(hub.into())
+    );
+
+    // Invoice hints our directly connected hub -> already reachable, do not prepend.
+    let local_hint_payment = SendPaymentDataBuilder::new(seller.into(), 1_000, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(200))
+        .trampoline_hops(Some(vec![hub.into()]))
+        .build()
+        .expect("valid payment");
+    assert_eq!(
+        network
+            .graph
+            .select_auto_trampoline_hop(&local_hint_payment, &allowed, |_| true),
+        None
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_select_auto_trampoline_hop_requires_single_channel_for_mpp_outer_leg() {
+    init_tracing();
+
+    let mut network = MockNetworkGraph::new(4);
+    let source = network.keys[1];
+    network.set_source(source);
+    let hub_split = network.keys[2];
+    let hub_single = network.keys[3];
+    let seller = network.keys[4];
+
+    // hub_split has two parallel channels summing to 1_200, but neither single channel can carry
+    // 1_050; hub_single has one single channel of 1_100.
+    network.add_edge(1, 2, Some(600), Some(0));
+    network.add_edge(1, 2, Some(600), Some(0));
+    network.add_edge(1, 3, Some(1_100), Some(0));
+
+    let mpp = SendPaymentDataBuilder::new(seller.into(), 1_000, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(50))
+        .allow_mpp(true)
+        .build()
+        .expect("valid mpp payment");
+
+    // Must choose hub_single over hub_split because the outer trampoline leg is always single-path.
+    assert_eq!(
+        network.graph.select_auto_trampoline_hop(
+            &mpp,
+            &[hub_split.into(), hub_single.into()],
+            |_| true,
+        ),
+        Some(hub_single.into())
+    );
+    // If only split channels are allowed, must return None rather than selecting an unroutable hub.
+    assert_eq!(
+        network
+            .graph
+            .select_auto_trampoline_hop(&mpp, &[hub_split.into()], |_| true),
+        None
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_select_auto_trampoline_hop_filters_tlc_min_value_and_expiry_delta() {
+    init_tracing();
+
+    let mut network = MockNetworkGraph::new(5);
+    let source = network.keys[1];
+    network.set_source(source);
+    let hub_high_min = network.keys[2];
+    let hub_high_expiry = network.keys[3];
+    let hub_valid = network.keys[4];
+    let seller = network.keys[5];
+
+    // hub_high_min has higher liquidity (2_000) but tlc_minimum_value = 1_500 > required (1_050).
+    network.add_edge_with_config(1, 2, Some(2_000), Some(0), Some(1_500), None, None, None);
+    // hub_high_expiry has even higher liquidity (5_000) but tlc_expiry_delta > DEFAULT_TLC_EXPIRY_DELTA.
+    network.add_edge_with_config(
+        1,
+        3,
+        Some(5_000),
+        Some(0),
+        Some(0),
+        None,
+        None,
+        Some(DEFAULT_TLC_EXPIRY_DELTA + 1),
+    );
+    // hub_valid satisfies all outer-leg channel filters.
+    network.add_edge_with_config(
+        1,
+        4,
+        Some(1_500),
+        Some(0),
+        Some(0),
+        None,
+        None,
+        Some(DEFAULT_TLC_EXPIRY_DELTA),
+    );
+
+    let mpp = SendPaymentDataBuilder::new(seller.into(), 1_000, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(50))
+        .allow_mpp(true)
+        .build()
+        .expect("valid mpp payment");
+
+    assert_eq!(
+        network.graph.select_auto_trampoline_hop(
+            &mpp,
+            &[
+                hub_high_min.into(),
+                hub_high_expiry.into(),
+                hub_valid.into()
+            ],
+            |_| true,
+        ),
+        Some(hub_valid.into())
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_select_auto_trampoline_hop_mpp_falls_back_when_direct_channel_drained() {
+    init_tracing();
+
+    let mut network = MockNetworkGraph::new(3);
+    let source = network.keys[1];
+    network.set_source(source);
+    let target = network.keys[2];
+    let hub = network.keys[3];
+
+    // Direct channel to target has capacity 5_000, but 0 outbound liquidity (drained/inbound-only).
+    // Add all edges before applying the in-memory OwnedChannelUpdateEvent since `add_edge` reloads
+    // from store.
+    network.add_edge(1, 2, Some(5_000), Some(0));
+    network.add_edge(1, 3, Some(5_000), Some(0));
+    let direct_outpoint = network.edges[0].2.clone();
+    network.graph.process_owned_channel_update_event(
+        crate::fiber::graph::OwnedChannelUpdateEvent::Updated(
+            direct_outpoint,
+            source.into(),
+            crate::fiber::graph::ChannelUpdateInfo {
+                timestamp: now_timestamp_as_millis_u64(),
+                enabled: true,
+                outbound_liquidity: Some(0),
+                tlc_expiry_delta: TLC_EXPIRY_DELTA_IN_TESTS,
+                tlc_minimum_value: 0,
+                fee_rate: 0,
+            },
+        ),
+    );
+
+    let mpp = SendPaymentDataBuilder::new(target.into(), 1_000, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(50))
+        .allow_mpp(true)
+        .build()
+        .expect("valid mpp payment");
+
+    assert_eq!(
+        network
+            .graph
+            .select_auto_trampoline_hop(&mpp, &[hub.into()], |_| true),
+        Some(hub.into()),
+        "0-outbound direct channel must not block MPP fallback to trampoline peer"
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_select_auto_trampoline_hop_mpp_tlc_min_value_reprobe() {
+    init_tracing();
+
+    let run_case = |direct_outbound: u128, direct_min_tlc: u128| {
+        let mut network = MockNetworkGraph::new(3);
+        let source = network.keys[1];
+        network.set_source(source);
+        let target = network.keys[2];
+        let hub = network.keys[3];
+
+        network.add_edge_with_config(
+            1,
+            2,
+            Some(5_000),
+            Some(0),
+            Some(direct_min_tlc),
+            None,
+            None,
+            None,
+        );
+        network.add_edge(1, 3, Some(5_000), Some(0));
+        let direct_outpoint = network.edges[0].2.clone();
+        network.graph.process_owned_channel_update_event(
+            crate::fiber::graph::OwnedChannelUpdateEvent::Updated(
+                direct_outpoint,
+                source.into(),
+                crate::fiber::graph::ChannelUpdateInfo {
+                    timestamp: now_timestamp_as_millis_u64(),
+                    enabled: true,
+                    outbound_liquidity: Some(direct_outbound),
+                    tlc_expiry_delta: TLC_EXPIRY_DELTA_IN_TESTS,
+                    tlc_minimum_value: direct_min_tlc,
+                    fee_rate: 0,
+                },
+            ),
+        );
+
+        let mpp = SendPaymentDataBuilder::new(target.into(), 1_000, Hash256::default())
+            .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+            .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+            .max_fee_amount(Some(50))
+            .allow_mpp(true)
+            .build()
+            .expect("valid mpp payment");
+
+        (
+            network
+                .graph
+                .select_auto_trampoline_hop(&mpp, &[hub.into()], |_| true),
+            Pubkey::from(hub),
+        )
+    };
+
+    // (outbound=50, min=100): re-probing at min=100 exceeds outbound=50 -> falls back to hub.
+    let (res, hub) = run_case(50, 100);
+    assert_eq!(res, Some(hub));
+
+    // (outbound=5_000, min=2_000): min exceeds payment amount (1_000) -> falls back to hub.
+    let (res, hub) = run_case(5_000, 2_000);
+    assert_eq!(res, Some(hub));
+
+    // (outbound=5_000, min=100): re-probing at min=100 succeeds locally -> must stay on local MPP.
+    let (res, _) = run_case(5_000, 100);
+    assert_eq!(res, None);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_select_auto_trampoline_hop_skips_history_penalized_peer() {
+    init_tracing();
+
+    let mut network = MockNetworkGraph::new(4);
+    let source = network.keys[1];
+    network.set_source(source);
+    let hub_primary = network.keys[2];
+    let hub_backup = network.keys[3];
+    let seller = network.keys[4];
+
+    network.add_edge(1, 2, Some(5_000), Some(0));
+    let primary_outpoint = network.edges[0].2.clone();
+    network.add_edge(1, 3, Some(2_000), Some(0));
+
+    let payment = SendPaymentDataBuilder::new(seller.into(), 1_000, Hash256::default())
+        .final_tlc_expiry_delta(FINAL_TLC_EXPIRY_DELTA_IN_TESTS)
+        .tlc_expiry_limit(MAX_PAYMENT_TLC_EXPIRY_LIMIT)
+        .max_fee_amount(Some(100))
+        .build()
+        .expect("valid payment");
+    let allowed = [hub_primary.into(), hub_backup.into()];
+
+    assert_eq!(
+        network
+            .graph
+            .select_auto_trampoline_hop(&payment, &allowed, |_| true),
+        Some(hub_primary.into())
+    );
+
+    // Penalize hub_primary in PaymentHistory via TemporaryNodeFailure on source -> hub_primary.
+    let attempt = fiber_types::Attempt {
+        id: 1,
+        try_limit: 1,
+        tried_times: 1,
+        hash: Hash256::default(),
+        status: fiber_types::AttemptStatus::Created,
+        payment_hash: Hash256::default(),
+        route: fiber_types::SessionRoute {
+            nodes: vec![
+                fiber_types::SessionRouteNode {
+                    pubkey: source.into(),
+                    amount: 1_100,
+                    channel_outpoint: primary_outpoint,
+                },
+                fiber_types::SessionRouteNode {
+                    pubkey: hub_primary.into(),
+                    amount: 1_100,
+                    channel_outpoint: OutPoint::default(),
+                },
+            ],
+        },
+        route_hops: vec![],
+        session_key: [0u8; 32],
+        preimage: None,
+        created_at: now_timestamp_as_millis_u64(),
+        last_updated_at: now_timestamp_as_millis_u64(),
+        last_error: None,
+        upstream_tlc_key: None,
+    };
+    network.graph.record_attempt_fail(
+        &attempt,
+        fiber_types::TlcErr::new_node_fail(
+            fiber_types::TlcErrorCode::TemporaryNodeFailure,
+            hub_primary.into(),
+        ),
+        false,
+    );
+
+    assert_eq!(
+        network
+            .graph
+            .select_auto_trampoline_hop(&payment, &allowed, |_| true),
+        Some(hub_backup.into()),
+        "history-penalized hub_primary should be skipped in favor of healthy hub_backup"
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_fiber_config_default_trampoline_nodes_parsing_and_default() {
+    use clap_serde_derive::ClapSerde;
+    use std::str::FromStr;
+
+    let default_config = crate::FiberConfig::default();
+    assert!(default_config.default_trampoline_nodes().is_empty());
+
+    let hub: Pubkey = crate::gen_rand_fiber_public_key();
+    let hex_no_prefix = hex::encode(hub.serialize());
+    let hex_with_prefix = format!("0x{hex_no_prefix}");
+    assert_eq!(Pubkey::from_str(&hex_no_prefix).expect("parse hex"), hub);
+    assert_eq!(
+        Pubkey::from_str(&hex_with_prefix).expect("parse 0x hex"),
+        hub
+    );
+    assert!(Pubkey::from_str("not-a-pubkey").is_err());
+
+    let yaml = format!("default_trampoline_nodes:\n  - \"{hex_no_prefix}\"\n");
+    let opt: <crate::FiberConfig as ClapSerde>::Opt =
+        serde_yaml::from_str(&yaml).expect("parse fiber config yaml");
+    let parsed = crate::FiberConfig::from(opt);
+    assert_eq!(parsed.default_trampoline_nodes(), &[hub]);
+}

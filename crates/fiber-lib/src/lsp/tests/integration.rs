@@ -3616,5 +3616,105 @@ async fn non_hosted_trampoline_forward_succeeds_while_lsp_actor_is_stalled() {
     lsp_actor.stop(Some("integration test complete".to_string()));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosted_tenant_auto_falls_back_to_hosted_lsp_for_unhinted_external_payee() {
+    init_tracing();
+
+    let network = create_lsp_test_network(
+        &[((0, 1), (HUGE_CKB_AMOUNT, HUGE_CKB_AMOUNT), true)],
+        2,
+        &[((0, TENANT_ID), (HUGE_CKB_AMOUNT, HUGE_CKB_AMOUNT))],
+    )
+    .await;
+
+    let tenant = network.tenant(0, TENANT_ID);
+    let receiver = &network.nodes[1];
+    let (invoice, _preimage) = receiver.gen_basic_invoice(1_000_000);
+    assert!(
+        invoice.trampoline_route_hint().is_none(),
+        "external payee invoice must not carry a trampoline_route_hint"
+    );
+    let payment_hash = *invoice.payment_hash();
+
+    // Hosted tenant has empty `default_trampoline_nodes` and passes `trampoline_hops: None`.
+    // It must automatically route through its configured `hosted_lsp` via `in_process_peers`.
+    let response = network
+        .send_payment(
+            0,
+            TENANT_ID,
+            SendPaymentCommand {
+                invoice: Some(invoice.to_string()),
+                max_fee_amount: Some(100_000),
+                trampoline_hops: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("hosted tenant should auto-fallback to hosted_lsp for unhinted external payee");
+    assert_eq!(response.payment_hash, payment_hash.into());
+
+    tenant.node.wait_until_success(payment_hash).await;
+    wait_until_async_timeout(|| async {
+        receiver.get_invoice_status(&payment_hash) == Some(CkbInvoiceStatus::Paid)
+    })
+    .await;
+
+    network.stop().await;
+}
+
+#[tokio::test]
+async fn ordinary_node_excludes_in_process_peer_from_default_trampoline_nodes() {
+    init_tracing();
+
+    let mut in_process_peer = NetworkNode::new_with_node_name("in-process-peer").await;
+    let in_process_pubkey = in_process_peer.pubkey;
+
+    let public_config = crate::NetworkNodeConfigBuilder::new()
+        .node_name(Some("public-node".to_string()))
+        .base_dir_prefix("test-ordinary-excludes-in-process-")
+        .fiber_config_updater(move |config| {
+            config.sync_network_graph = Some(false);
+            config.default_trampoline_nodes = vec![in_process_pubkey];
+        })
+        .build();
+    let mut public_node = NetworkNode::new_with_config(public_config).await;
+
+    // Connect ONLY via `in_process_peers` (no P2P session, so absent from `p2p_peer_features`).
+    connect_in_process(&public_node, &in_process_peer).await;
+    establish_channel_between_nodes(
+        &mut public_node,
+        &mut in_process_peer,
+        ChannelParameters {
+            public: false,
+            node_a_funding_amount: MIN_RESERVED_CKB + 1_000_000,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_until_async_timeout(|| async {
+        !public_node.get_network_graph_channels().await.is_empty()
+    })
+    .await;
+
+    let unreachable_target = crate::gen_rand_fiber_public_key();
+    let err = public_node
+        .send_payment(SendPaymentCommand {
+            target_pubkey: Some(unreachable_target),
+            amount: Some(10_000),
+            keysend: Some(true),
+            max_fee_amount: Some(500),
+            trampoline_hops: None,
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("ordinary node must ignore in_process_peers for default_trampoline_nodes");
+    assert!(
+        err.to_string().contains("no path found"),
+        "expected no path found, got: {err}"
+    );
+}
+
 #[path = "same_hash.rs"]
 mod same_hash;
