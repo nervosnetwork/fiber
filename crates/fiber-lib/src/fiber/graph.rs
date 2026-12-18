@@ -480,7 +480,7 @@ pub struct NetworkGraph<S> {
     // The formal use of the store is defined as a GossipMessageStore, while the latter is defined
     // as a NetworkGraphStateStore.
     store: S,
-    history: PaymentHistory<S>,
+    pub(crate) history: PaymentHistory<S>,
     // Whether to process announcement of private address
     announce_private_addr: bool,
 
@@ -2189,7 +2189,7 @@ where
     // This should be called after some sanity checks on the edge, e.g. the amount to send
     // is less than the capacity and the expiry is less than the limit.
     #[allow(clippy::too_many_arguments)]
-    fn eval_and_update(
+    pub(crate) fn eval_and_update(
         &self,
         // The channel outpoint of the edge.
         channel_outpoint: &OutPoint,
@@ -2941,7 +2941,7 @@ where
         Ok(checked_add_u128(fee, time_lock_penalty, "edge weight")?)
     }
 
-    fn calculate_distance_based_probability(
+    pub(crate) fn calculate_distance_based_probability(
         &self,
         probability: f64,
         weight: u128,
