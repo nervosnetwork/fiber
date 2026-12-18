@@ -306,8 +306,9 @@ impl InternalResult {
             match error_code {
                 TlcErrorCode::FinalIncorrectExpiryDelta | TlcErrorCode::FinalIncorrectTlcAmount => {
                     if len == 2 {
+                        // Direct-channel refusal reflects this payment's amount or expiry,
+                        // not a broken peer or channel.
                         need_retry = false;
-                        self.fail_node(nodes, len - 1);
                     } else {
                         // The recipient reported a bad final amount or expiry. The previous
                         // hop forwarded that TLC, so penalize its outgoing channel.
@@ -325,15 +326,45 @@ impl InternalResult {
                     need_retry = false;
                     self.succeed_range_pairs(nodes, 0, len - 1);
                 }
-                TlcErrorCode::ExpiryTooSoon | TlcErrorCode::ExpiryTooFar => {
-                    // these two error code will not be reported from last hop in theory
-                    // anyway, don't retry payment anymore
+                TlcErrorCode::TemporaryNodeFailure
+                | TlcErrorCode::ExpiryTooSoon
+                | TlcErrorCode::ExpiryTooFar => {
                     need_retry = false;
                 }
-                _ => {
-                    self.fail_node(nodes, len - 1);
-                    if len > 1 {
-                        self.succeed_range_pairs(nodes, 0, len - 2);
+                TlcErrorCode::TemporaryChannelFailure => {
+                    self.fail_pair_balanced(nodes, index);
+                    if len > 2 {
+                        self.succeed_range_pairs(nodes, 0, index - 1);
+                    }
+                }
+                TlcErrorCode::PermanentChannelFailure | TlcErrorCode::ChannelDisabled => {
+                    self.fail_pair(nodes, index);
+                    if len > 2 {
+                        self.succeed_range_pairs(nodes, 0, index - 1);
+                    }
+                }
+                TlcErrorCode::AmountBelowMinimum => {
+                    if len == 2 {
+                        need_retry = false;
+                    } else {
+                        self.fail_pair_balanced(nodes, index);
+                        self.succeed_range_pairs(nodes, 0, index - 1);
+                    }
+                }
+                TlcErrorCode::InvalidOnionVersion
+                | TlcErrorCode::InvalidOnionHmac
+                | TlcErrorCode::InvalidOnionKey
+                | TlcErrorCode::InvalidOnionPayload
+                | TlcErrorCode::InvalidOnionError
+                | TlcErrorCode::IncorrectTlcDirection
+                | TlcErrorCode::UnknownNextPeer
+                | TlcErrorCode::FeeInsufficient
+                | TlcErrorCode::IncorrectTlcExpiry => {
+                    if len == 2 {
+                        need_retry = false;
+                    } else {
+                        self.fail_pair(nodes, index);
+                        self.succeed_range_pairs(nodes, 0, index - 1);
                     }
                 }
             }

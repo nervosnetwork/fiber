@@ -1548,17 +1548,45 @@ fn hosted_payment_failure_classification_matches_retry_policy() {
         TlcErrorCode::FinalIncorrectExpiryDelta,
         TlcErrorCode::FinalIncorrectTlcAmount,
         TlcErrorCode::HoldTlcTimeout,
+        TlcErrorCode::PermanentNodeFailure,
+        TlcErrorCode::RequiredNodeFeatureMissing,
+        TlcErrorCode::RequiredChannelFeatureMissing,
+        TlcErrorCode::InvalidOnionVersion,
+        TlcErrorCode::InvalidOnionHmac,
+        TlcErrorCode::InvalidOnionKey,
+        TlcErrorCode::InvalidOnionPayload,
+        TlcErrorCode::InvalidOnionError,
+        TlcErrorCode::IncorrectTlcDirection,
+        TlcErrorCode::ExpiryTooSoon,
+        TlcErrorCode::ExpiryTooFar,
+        TlcErrorCode::FeeInsufficient,
+        TlcErrorCode::IncorrectTlcExpiry,
+        TlcErrorCode::AmountBelowMinimum,
     ] {
         assert!(is_permanent_hosted_payment_failure(code), "{code:?}");
     }
     for code in [
         TlcErrorCode::TemporaryNodeFailure,
         TlcErrorCode::TemporaryChannelFailure,
+        TlcErrorCode::PermanentChannelFailure,
         TlcErrorCode::UnknownNextPeer,
         TlcErrorCode::ChannelDisabled,
     ] {
         assert!(!is_permanent_hosted_payment_failure(code), "{code:?}");
     }
+}
+
+#[test]
+fn hosted_delivery_retry_backoff_is_exponential_and_capped() {
+    assert_eq!(super::service::delivery_retry_delay_ms(0), 1_000);
+    assert_eq!(super::service::delivery_retry_delay_ms(1), 2_000);
+    assert_eq!(super::service::delivery_retry_delay_ms(2), 4_000);
+    assert_eq!(super::service::delivery_retry_delay_ms(3), 8_000);
+    assert_eq!(super::service::delivery_retry_delay_ms(4), 16_000);
+    assert_eq!(super::service::delivery_retry_delay_ms(5), 32_000);
+    assert_eq!(super::service::delivery_retry_delay_ms(6), 60_000);
+    assert_eq!(super::service::delivery_retry_delay_ms(10), 60_000);
+    assert_eq!(super::service::delivery_retry_delay_ms(u32::MAX), 60_000);
 }
 
 #[test]
@@ -3527,7 +3555,12 @@ async fn temporary_dispatch_failure_and_payment_outcome_ready_coalesce_to_single
     assert_eq!(after_second.attempt_count, 2);
     assert_eq!(after_second.status, LspPaymentDeliveryStatus::Deferred);
 
-    // The timer armed after attempt #2 still fires and succeeds on attempt #3.
+    // With exponential backoff, the retry after attempt #2 waits 2s rather than 1s.
+    tokio::time::advance(Duration::from_millis(1_000)).await;
+    ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
+    assert_eq!(dispatches.load(Ordering::Relaxed), 2);
+
+    // Once the 2s backoff elapses, the timer armed after attempt #2 fires and succeeds on attempt #3.
     tokio::time::advance(Duration::from_millis(1_000)).await;
     ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
     let settled_in_flight = manager.get_by_payment_hash(&payment_hash).unwrap().unwrap();

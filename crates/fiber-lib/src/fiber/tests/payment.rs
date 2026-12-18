@@ -13033,3 +13033,66 @@ async fn test_direct_channel_supports_max_tlc_number_in_flight_hold_payments() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_direct_channel_final_incorrect_amount_does_not_block_next_payment() {
+    init_tracing();
+    let (node_a, node_b, _channel_id) =
+        create_nodes_with_established_channel(34_300_000_000, 10_000_000_000, true).await;
+
+    // 1. B creates a 1 CKB invoice, and A pays B directly with a wrong amount (0.5 CKB).
+    let preimage_1 = gen_rand_sha256_hash();
+    let invoice_1 = node_b.build_basic_invoice(100_000_000, preimage_1);
+    let payment_hash_1 = *invoice_1.payment_hash();
+    node_b.insert_invoice(invoice_1, Some(preimage_1));
+
+    let first_res = node_a
+        .send_payment(SendPaymentCommand {
+            target_pubkey: Some(node_b.pubkey),
+            amount: Some(50_000_000),
+            payment_hash: Some(payment_hash_1),
+            ..Default::default()
+        })
+        .await
+        .expect("send wrong-amount direct payment");
+    assert_eq!(first_res.payment_hash, payment_hash_1);
+    node_a.wait_until_failed(payment_hash_1).await;
+
+    let failed_res = node_a.get_payment_result(payment_hash_1).await;
+    assert_eq!(failed_res.status, PaymentStatus::Failed);
+    assert!(
+        failed_res
+            .failed_error
+            .as_deref()
+            .is_some_and(|e| e.contains("FinalIncorrectTlcAmount")),
+        "expected FinalIncorrectTlcAmount, got {:?}",
+        failed_res.failed_error
+    );
+
+    // 2. B creates a new 0.1 CKB invoice; A's dry_run and subsequent payment must succeed
+    //    immediately over the same direct channel without disconnecting.
+    let preimage_2 = gen_rand_sha256_hash();
+    let invoice_2 = node_b.build_basic_invoice(10_000_000, preimage_2);
+    let payment_hash_2 = *invoice_2.payment_hash();
+    node_b.insert_invoice(invoice_2.clone(), Some(preimage_2));
+
+    let dry_run = node_a
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice_2.to_string()),
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .expect("dry_run after direct final-hop refusal should still find a route");
+    assert_eq!(dry_run.payment_hash, payment_hash_2);
+
+    let second_res = node_a
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice_2.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("second direct payment should start");
+    assert_eq!(second_res.payment_hash, payment_hash_2);
+    node_a.wait_until_success(payment_hash_2).await;
+}
