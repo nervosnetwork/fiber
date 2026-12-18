@@ -637,7 +637,8 @@ where
             && !matches!(message, FiberChannelMessage::ReestablishChannelV2(_))
             && !(matches!(message, FiberChannelMessage::TxAbort(_))
                 && state.state.can_abort_funding()
-                && !state.has_submitted_local_external_funding())
+                && !state.has_submitted_local_external_funding()
+                && state.funding_tx_confirmed_at.is_none())
         {
             return state.queue_pending_peer_message(message);
         }
@@ -1212,7 +1213,9 @@ where
             }
 
             FiberChannelMessage::TxAbort(tx_abort) => {
-                if state.state.can_abort_funding() && !state.has_submitted_local_external_funding()
+                if state.state.can_abort_funding()
+                    && !state.has_submitted_local_external_funding()
+                    && state.funding_tx_confirmed_at.is_none()
                 {
                     let peer_msg = String::from_utf8_lossy(&tx_abort.message);
                     let detail = if !tx_abort.message.is_empty() {

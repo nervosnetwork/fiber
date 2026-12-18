@@ -9297,7 +9297,8 @@ where
                 ChannelState::ChannelReady
                 | ChannelState::ShuttingDown(_)
                 | ChannelState::Closed(_)
-                | ChannelState::AwaitingChannelReady(_) => {
+                | ChannelState::AwaitingChannelReady(_)
+                | ChannelState::Stale => {
                     return Err(ProcessingChannelError::InvalidParameter(format!(
                         "Channel {} is in state {:?}, cannot be abandoned, please shutdown the channel instead",
                         channel_id, channel_actor_state.state
