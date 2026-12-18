@@ -8,7 +8,9 @@ use crate::fiber::graph::NetworkGraph;
 use crate::fiber::graph::PathFindError;
 use crate::fiber::graph::SendPaymentState;
 use crate::fiber::graph::TRAMPOLINE_FORWARDING_ROUTE_DELTA_COUNT;
+use crate::fiber::history::{output_direction, SentNode};
 use crate::fiber::network::{get_chain_hash, BuildRouterCommand};
+use crate::fiber::path::{NodeHeap, NodeHeapElement};
 use crate::fiber::payment::{SendPaymentCommand, SendPaymentDataBuilder, SendPaymentDataExt};
 use crate::fiber::types::new_channel_update_unsigned;
 use crate::fiber::types::TrampolineOnionPacket;
@@ -24,6 +26,7 @@ use ckb_types::{
     prelude::Entity,
 };
 use secp256k1::{PublicKey, SecretKey, XOnlyPublicKey, SECP256K1};
+use std::collections::HashMap;
 use tracing::debug;
 
 use crate::{
@@ -3279,4 +3282,566 @@ fn test_graph_channels_filters_oversized_fee_rate_consistently_with_memory_graph
         Some(u64::MAX)
     );
     assert_eq!(from_rpc.update_of_node2.map(|u| u.fee_rate), Some(u64::MAX));
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_find_path_high_pending_count_does_not_prune_single_channel() {
+    let mut network = MockNetworkGraph::new(3);
+    network.add_edge(1, 2, Some(100_000_000_000), Some(1));
+    network.add_edge(2, 3, Some(100_000_000_000), Some(1));
+    let node1: Pubkey = network.keys[1].into();
+    let node2: Pubkey = network.keys[2].into();
+    let node3: Pubkey = network.keys[3].into();
+    let channel_12 = network.edges[0].2.clone();
+    let channel_23 = network.edges[1].2.clone();
+
+    let send_node_12 = if node1 < node2 {
+        SentNode::Node1
+    } else {
+        SentNode::Node2
+    };
+    let send_node_23 = if node2 < node3 {
+        SentNode::Node1
+    } else {
+        SentNode::Node2
+    };
+
+    // 90 pending attempts used to drop 0.95^90 (~0.00989) below DEFAULT_MIN_PROBABILITY (0.01).
+    // 124 tests up to MAX_TLC_NUMBER_IN_FLIGHT (125), and 1000 exercises cumulative pending count
+    // 2000 on the 2-hop branch (which would overflow u128 distance penalty without the exponent cap).
+    for pending in [90usize, 124, 1000] {
+        let mut stats = GraphChannelStat::default();
+        for _ in 0..pending {
+            stats.add_channel(&channel_12, send_node_12, 1);
+            stats.add_channel(&channel_23, send_node_23, 1);
+        }
+
+        let direct_route = network
+            .graph
+            .find_path(
+                node1,
+                node2,
+                Some(100_000_000),
+                Some(10_000),
+                None,
+                FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+                MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+                false,
+                &[],
+                &stats,
+                false,
+            )
+            .expect("direct channel should not be pruned solely by pending_count");
+        assert_eq!(direct_route.len(), 1);
+        assert_eq!(direct_route[0].channel_outpoint, channel_12);
+
+        let multihop_route = network
+            .graph
+            .find_path(
+                node1,
+                node3,
+                Some(100_000_000),
+                Some(10_000),
+                None,
+                FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+                MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+                false,
+                &[],
+                &stats,
+                false,
+            )
+            .expect("multi-hop channel should not be pruned solely by pending_count");
+        assert_eq!(multihop_route.len(), 2);
+        assert_eq!(multihop_route[0].channel_outpoint, channel_12);
+        assert_eq!(multihop_route[1].channel_outpoint, channel_23);
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_find_path_pending_count_still_prefers_less_busy_channel() {
+    let mut network = MockNetworkGraph::new(2);
+    network.add_edge(1, 2, Some(100_000_000_000), Some(1));
+    network.add_edge(1, 2, Some(100_000_000_000), Some(1));
+    let node1: Pubkey = network.keys[1].into();
+    let node2: Pubkey = network.keys[2].into();
+    let channel_0 = network.edges[0].2.clone();
+    let channel_1 = network.edges[1].2.clone();
+    let send_node = if node1 < node2 {
+        SentNode::Node1
+    } else {
+        SentNode::Node2
+    };
+
+    // Check both edge orders for (94 vs 95) and (124 vs 125) to rule out outpoint-order bias.
+    for (count_0, count_1, expected) in [
+        (95usize, 94usize, &channel_1),
+        (94, 95, &channel_0),
+        (125, 124, &channel_1),
+        (124, 125, &channel_0),
+    ] {
+        let mut stats = GraphChannelStat::default();
+        for _ in 0..count_0 {
+            stats.add_channel(&channel_0, send_node, 1);
+        }
+        for _ in 0..count_1 {
+            stats.add_channel(&channel_1, send_node, 1);
+        }
+
+        let route = network
+            .graph
+            .find_path(
+                node1,
+                node2,
+                Some(100_000_000),
+                Some(10_000),
+                None,
+                FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+                MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+                false,
+                &[],
+                &stats,
+                false,
+            )
+            .expect("parallel busy channels should still be routable");
+        assert_eq!(route.len(), 1);
+        assert_eq!(
+            &route[0].channel_outpoint, expected,
+            "expected less busy channel for counts ({count_0}, {count_1})"
+        );
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_find_path_legacy_multihop_compounding_boundaries() {
+    // Previously, pending_count decay compounded across hops inside NodeHeapElement.probability:
+    // - 2 hops with 30 pending each yielded 0.95^(30 + 60) = 0.95^90 < 0.01
+    // - 3 hops with 15 pending each yielded 0.95^(15 + 30 + 45) = 0.95^90 < 0.01
+    let mut network = MockNetworkGraph::new(4);
+    network.add_edge(1, 2, Some(100_000_000_000), Some(1));
+    network.add_edge(2, 3, Some(100_000_000_000), Some(1));
+    network.add_edge(3, 4, Some(100_000_000_000), Some(1));
+    let node1: Pubkey = network.keys[1].into();
+    let node2: Pubkey = network.keys[2].into();
+    let node3: Pubkey = network.keys[3].into();
+    let node4: Pubkey = network.keys[4].into();
+    let ch12 = network.edges[0].2.clone();
+    let ch23 = network.edges[1].2.clone();
+    let ch34 = network.edges[2].2.clone();
+    let dir = |a: Pubkey, b: Pubkey| {
+        if a < b {
+            SentNode::Node1
+        } else {
+            SentNode::Node2
+        }
+    };
+
+    let mut two_hop_stats = GraphChannelStat::default();
+    for _ in 0..30 {
+        two_hop_stats.add_channel(&ch12, dir(node1, node2), 1);
+        two_hop_stats.add_channel(&ch23, dir(node2, node3), 1);
+    }
+    let two_hop = network
+        .graph
+        .find_path(
+            node1,
+            node3,
+            Some(100_000_000),
+            Some(10_000),
+            None,
+            FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+            MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+            false,
+            &[],
+            &two_hop_stats,
+            false,
+        )
+        .expect("2-hop route with 30 pending per hop should not be pruned");
+    assert_eq!(two_hop.len(), 2);
+
+    let mut three_hop_stats = GraphChannelStat::default();
+    for _ in 0..15 {
+        three_hop_stats.add_channel(&ch12, dir(node1, node2), 1);
+        three_hop_stats.add_channel(&ch23, dir(node2, node3), 1);
+        three_hop_stats.add_channel(&ch34, dir(node3, node4), 1);
+    }
+    let three_hop = network
+        .graph
+        .find_path(
+            node1,
+            node4,
+            Some(100_000_000),
+            Some(10_000),
+            None,
+            FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+            MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+            false,
+            &[],
+            &three_hop_stats,
+            false,
+        )
+        .expect("3-hop route with 15 pending per hop should not be pruned");
+    assert_eq!(three_hop.len(), 3);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_eval_and_update_probability_threshold_and_low_history_with_high_pending() {
+    let mut network = MockNetworkGraph::new(2);
+    let capacity = 100_000_000_000u128;
+    network.add_edge(1, 2, Some(capacity), Some(1));
+    let node1: Pubkey = network.keys[1].into();
+    let node2: Pubkey = network.keys[2].into();
+    let channel = network.edges[0].2.clone();
+    let stats = GraphChannelStat::default();
+
+    // Below DEFAULT_MIN_PROBABILITY (0.01): pruned even with 0 pending attempts.
+    let mut distances: HashMap<Pubkey, NodeHeapElement> = HashMap::new();
+    let mut heap = NodeHeap::new(2);
+    network.graph.eval_and_update(
+        &channel,
+        capacity,
+        0,
+        node1,
+        node2,
+        1_000,
+        0,
+        FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+        0,
+        0.009_999,
+        0,
+        0,
+        &mut distances,
+        &mut heap,
+        &stats,
+    );
+    assert!(distances.is_empty());
+
+    // Exactly at DEFAULT_MIN_PROBABILITY (0.01): kept even with high pending_count,
+    // and stored NodeHeapElement.probability stays un-decayed at 0.01.
+    let mut distances: HashMap<Pubkey, NodeHeapElement> = HashMap::new();
+    let mut heap = NodeHeap::new(2);
+    network.graph.eval_and_update(
+        &channel,
+        capacity,
+        0,
+        node1,
+        node2,
+        1_000,
+        0,
+        FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+        0,
+        0.01,
+        0,
+        124,
+        &mut distances,
+        &mut heap,
+        &stats,
+    );
+    let kept = distances
+        .get(&node1)
+        .expect("0.01 probability should not be pruned");
+    assert_eq!(kept.probability, 0.01);
+    assert_eq!(kept.pending_count, 124);
+
+    // End-to-end find_path check: low (but >= 0.01) history probability combined with
+    // high pending_count remains routable.
+    let (direction, _) = output_direction(node1, node2);
+    let now = now_timestamp_as_millis_u64();
+    network
+        .graph
+        .history
+        .apply_pair_result(channel.clone(), direction, 500_000_000, false, now);
+    let hist_prob =
+        network
+            .graph
+            .history
+            .eval_probability(node1, node2, &channel, 250_000_000, capacity);
+    assert!(
+        (0.01..1.0).contains(&hist_prob),
+        "expected history probability in [0.01, 1.0), got {hist_prob}"
+    );
+    let send_node = if node1 < node2 {
+        SentNode::Node1
+    } else {
+        SentNode::Node2
+    };
+    let mut busy_stats = GraphChannelStat::default();
+    for _ in 0..124 {
+        busy_stats.add_channel(&channel, send_node, 1);
+    }
+    let route = network
+        .graph
+        .find_path(
+            node1,
+            node2,
+            Some(250_000_000),
+            Some(10_000),
+            None,
+            FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+            MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+            false,
+            &[],
+            &busy_stats,
+            false,
+        )
+        .expect("low history probability >= 0.01 with high pending_count should remain routable");
+    assert_eq!(route.len(), 1);
+    assert_eq!(route[0].channel_outpoint, channel);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_eval_and_update_pending_count_exponent_cap_boundary() {
+    let mut network = MockNetworkGraph::new(2);
+    let capacity = 100_000_000_000u128;
+    network.add_edge(1, 2, Some(capacity), Some(1));
+    let node1: Pubkey = network.keys[1].into();
+    let node2: Pubkey = network.keys[2].into();
+    let channel = network.edges[0].2.clone();
+    let stats = GraphChannelStat::default();
+
+    let eval_distance = |pending: usize| {
+        let mut distances: HashMap<Pubkey, NodeHeapElement> = HashMap::new();
+        let mut heap = NodeHeap::new(2);
+        network.graph.eval_and_update(
+            &channel,
+            capacity,
+            0,
+            node1,
+            node2,
+            1_000,
+            0,
+            FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+            0,
+            1.0,
+            0,
+            pending,
+            &mut distances,
+            &mut heap,
+            &stats,
+        );
+        distances
+            .get(&node1)
+            .expect("edge should be evaluated without overflow")
+            .distance
+    };
+
+    let d499 = eval_distance(499);
+    let d500 = eval_distance(500);
+    let d501 = eval_distance(501);
+    let d1000 = eval_distance(1000);
+    assert!(
+        d499 < d500,
+        "499 ({d499}) must remain strictly cheaper than 500 ({d500})"
+    );
+    assert_eq!(d500, d501, "exponent cap must plateau at 500");
+    assert_eq!(d500, d1000, "exponent cap must plateau at 500");
+
+    // On the plateau (500 vs 501), an equal-distance second edge does not replace the first.
+    let mut distances: HashMap<Pubkey, NodeHeapElement> = HashMap::new();
+    let mut heap = NodeHeap::new(2);
+    let channel_other = OutPoint::from_slice(&[9u8; 36]).unwrap();
+    network.graph.eval_and_update(
+        &channel,
+        capacity,
+        0,
+        node1,
+        node2,
+        1_000,
+        0,
+        FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+        0,
+        1.0,
+        0,
+        500,
+        &mut distances,
+        &mut heap,
+        &stats,
+    );
+    network.graph.eval_and_update(
+        &channel_other,
+        capacity,
+        0,
+        node1,
+        node2,
+        1_000,
+        0,
+        FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+        0,
+        1.0,
+        0,
+        501,
+        &mut distances,
+        &mut heap,
+        &stats,
+    );
+    assert_eq!(
+        distances
+            .get(&node1)
+            .unwrap()
+            .next_hop
+            .as_ref()
+            .unwrap()
+            .channel_outpoint,
+        channel
+    );
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_eval_and_update_distance_and_pending_count_overflow_boundaries() {
+    let mut network = MockNetworkGraph::new(2);
+    let capacity = 100_000_000_000u128;
+    network.add_edge(1, 2, Some(capacity), Some(1));
+    let node1: Pubkey = network.keys[1].into();
+    let node2: Pubkey = network.keys[2].into();
+    let channel = network.edges[0].2.clone();
+    let empty_stats = GraphChannelStat::default();
+
+    // 1. weight + distance_penalty boundary: exact u128::MAX succeeds, +1 overflows and is skipped.
+    let penalty = network
+        .graph
+        .calculate_distance_based_probability(1.0, 0)
+        .expect("base distance penalty");
+    let max_valid_weight = u128::MAX - penalty;
+
+    let mut distances: HashMap<Pubkey, NodeHeapElement> = HashMap::new();
+    let mut heap = NodeHeap::new(2);
+    network.graph.eval_and_update(
+        &channel,
+        capacity,
+        0,
+        node1,
+        node2,
+        1_000,
+        0,
+        FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+        0,
+        1.0,
+        max_valid_weight,
+        0,
+        &mut distances,
+        &mut heap,
+        &empty_stats,
+    );
+    assert_eq!(distances.get(&node1).unwrap().distance, u128::MAX);
+
+    let mut overflow_distances: HashMap<Pubkey, NodeHeapElement> = HashMap::new();
+    let mut overflow_heap = NodeHeap::new(2);
+    network.graph.eval_and_update(
+        &channel,
+        capacity,
+        0,
+        node1,
+        node2,
+        1_000,
+        0,
+        FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+        0,
+        1.0,
+        max_valid_weight + 1,
+        0,
+        &mut overflow_distances,
+        &mut overflow_heap,
+        &empty_stats,
+    );
+    assert!(overflow_distances.is_empty());
+
+    // 2. pending_count checked_add boundary: usize::MAX succeeds (capped at 500), +1 overflows.
+    let mut one_pending = GraphChannelStat::default();
+    one_pending.add_channel(&channel, SentNode::Node1, 1);
+
+    let mut max_pending_distances: HashMap<Pubkey, NodeHeapElement> = HashMap::new();
+    let mut max_pending_heap = NodeHeap::new(2);
+    network.graph.eval_and_update(
+        &channel,
+        capacity,
+        0,
+        node1,
+        node2,
+        1_000,
+        0,
+        FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+        0,
+        1.0,
+        0,
+        usize::MAX - 1,
+        &mut max_pending_distances,
+        &mut max_pending_heap,
+        &one_pending,
+    );
+    assert_eq!(
+        max_pending_distances.get(&node1).unwrap().pending_count,
+        usize::MAX
+    );
+
+    let mut overflow_pending_distances: HashMap<Pubkey, NodeHeapElement> = HashMap::new();
+    let mut overflow_pending_heap = NodeHeap::new(2);
+    network.graph.eval_and_update(
+        &channel,
+        capacity,
+        0,
+        node1,
+        node2,
+        1_000,
+        0,
+        FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+        0,
+        1.0,
+        0,
+        usize::MAX,
+        &mut overflow_pending_distances,
+        &mut overflow_pending_heap,
+        &one_pending,
+    );
+    assert!(overflow_pending_distances.is_empty());
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_channel_stat_aggregates_bidirectional_pending_count() {
+    let mut network = MockNetworkGraph::new(2);
+    network.add_edge(1, 2, Some(100_000_000_000), Some(1));
+    let node1: Pubkey = network.keys[1].into();
+    let node2: Pubkey = network.keys[2].into();
+    let channel = network.edges[0].2.clone();
+
+    let mut stats = GraphChannelStat::default();
+    for _ in 0..45 {
+        stats.add_channel(&channel, SentNode::Node1, 10);
+        stats.add_channel(&channel, SentNode::Node2, 20);
+    }
+
+    assert_eq!(stats.get_channel_count(&channel), 90);
+    assert_eq!(
+        stats.get_channel_sent_amount(&channel, SentNode::Node1),
+        450
+    );
+    assert_eq!(
+        stats.get_channel_sent_amount(&channel, SentNode::Node2),
+        900
+    );
+
+    // 45 + 45 = 90 bidirectional pending attempts still must not prune the channel.
+    let route = network
+        .graph
+        .find_path(
+            node1,
+            node2,
+            Some(100_000_000),
+            Some(10_000),
+            None,
+            FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+            MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+            false,
+            &[],
+            &stats,
+            false,
+        )
+        .expect("channel with 90 bidirectional pending attempts should remain routable");
+    assert_eq!(route.len(), 1);
+    assert_eq!(route[0].channel_outpoint, channel);
 }
