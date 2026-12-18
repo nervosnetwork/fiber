@@ -540,3 +540,16 @@ impl Pubkey {
         Ok(PublicKey::from(point).into())
     }
 }
+
+impl core::str::FromStr for Pubkey {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let hex_str = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .unwrap_or(s);
+        let bytes = hex::decode(hex_str).map_err(|err| format!("invalid pubkey hex: {err}"))?;
+        Self::from_slice(&bytes).map_err(|err| format!("invalid pubkey: {err}"))
+    }
+}

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, str::FromStr};
 use tentacle::secio::{PublicKey, SecioKeyPair};
 
-use fiber_types::FeatureVector;
+use fiber_types::{FeatureVector, Pubkey};
 
 pub const CKB_SHANNONS: u64 = 100_000_000; // 1 CKB = 10 ^ 8 shannons
 pub const DEFAULT_MIN_SHUTDOWN_FEE: u64 = CKB_SHANNONS; // 1 CKB prepared for shutdown transaction fee
@@ -349,6 +349,19 @@ pub struct FiberConfig {
     )]
     pub(crate) sync_network_graph: Option<bool>,
 
+    /// Trusted direct peers to fall back to as trampoline hops when no local route is found
+    /// and `trampoline_hops` is not explicitly provided (separated by `,`).
+    #[arg(
+        name = "FIBER_DEFAULT_TRAMPOLINE_NODES",
+        long = "fiber-default-trampoline-nodes",
+        env,
+        value_parser,
+        num_args = 0..,
+        value_delimiter = ',',
+        help = "Trusted direct peers to use as fallback trampoline hops when no local route is found (separated by `,`)"
+    )]
+    pub default_trampoline_nodes: Vec<Pubkey>,
+
     /// Whether every store write waits for the disk before it returns. Off is faster, but a
     /// power loss or a hard reboot can lose the last writes and bring the node back with an
     /// older channel state. A node that holds others' funds should turn it on. [default: false]
@@ -584,6 +597,7 @@ impl FiberConfig {
         config.auto_announce_node = Some(false);
         config.announce_node_interval_seconds = Some(0);
         config.sync_network_graph = Some(false);
+        config.default_trampoline_nodes.clear();
         config.min_outbound_peers = Some(0);
         config.reuse_port_for_websocket = false;
         config
@@ -680,6 +694,11 @@ impl FiberConfig {
     pub fn sync_network_graph(&self) -> bool {
         self.sync_network_graph
             .unwrap_or(DEFAULT_SYNC_NETWORK_GRAPH)
+    }
+
+    /// Trusted direct peers eligible for automatic trampoline fallback when no local route exists.
+    pub fn default_trampoline_nodes(&self) -> &[Pubkey] {
+        &self.default_trampoline_nodes
     }
 
     pub fn store_sync_writes(&self) -> bool {

@@ -6135,3 +6135,258 @@ async fn test_trampoline_forward_ignores_open_local_hold_invoice() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn test_default_trampoline_nodes_routing_with_sync_disabled_on_sender() {
+    init_tracing();
+
+    // Light node A (sync_network_graph = false, default_trampoline_nodes = [hub B])
+    // --(private)--> hub B --(private)--> seller C.
+    // A has no downstream gossip graph for B -> C and should automatically fall back to B as
+    // trampoline hop without requiring explicit `trampoline_hops`.
+    let mut node_b = NetworkNode::new_with_node_name("node-hub").await;
+    let mut node_c = NetworkNode::new_with_node_name("node-seller").await;
+    let hub_pubkey = node_b.get_public_key();
+
+    let node_a_config = NetworkNodeConfigBuilder::new()
+        .node_name(Some("node-light".to_string()))
+        .base_dir_prefix("test-default-trampoline-light-")
+        .fiber_config_updater(move |config| {
+            config.sync_network_graph = Some(false);
+            config.default_trampoline_nodes = vec![hub_pubkey];
+        })
+        .build();
+    let mut node_a = NetworkNode::new_with_config(node_a_config).await;
+
+    node_a.connect_to(&mut node_b).await;
+    node_b.connect_to(&mut node_c).await;
+
+    establish_channel_between_nodes(
+        &mut node_a,
+        &mut node_b,
+        ChannelParameters {
+            public: false,
+            node_a_funding_amount: MIN_RESERVED_CKB + 1_000_000,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    establish_channel_between_nodes(
+        &mut node_b,
+        &mut node_c,
+        ChannelParameters {
+            public: false,
+            node_a_funding_amount: MIN_RESERVED_CKB + 1_000_000,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    wait_until_async_timeout(|| async { !node_a.get_network_graph_channels().await.is_empty() })
+        .await;
+
+    // 1-hop direct payment A -> B still uses direct routing with zero fee.
+    let (direct_invoice, _direct_preimage) = node_b.gen_basic_invoice(10_000);
+    let direct_res = node_a
+        .send_payment(SendPaymentCommand {
+            invoice: Some(direct_invoice.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("1-hop direct payment should succeed");
+    node_a.wait_until_success(direct_res.payment_hash).await;
+    let direct_payment = node_a.get_payment_result(direct_res.payment_hash).await;
+    assert_eq!(direct_payment.fee, 0);
+
+    // 2-hop payment A -> B -> C without explicit `trampoline_hops` should succeed automatically.
+    let (invoice, _preimage) = node_c.gen_basic_invoice(10_000);
+    let res = node_a
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("2-hop payment should auto-select configured default trampoline hub");
+    node_a.wait_until_success(res.payment_hash).await;
+
+    // 2-hop hold payment A -> B -> C without explicit `trampoline_hops` should also succeed.
+    let hold_preimage = gen_rand_sha256_hash();
+    let hold_invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(10_000))
+        .payment_preimage(hold_preimage)
+        .payee_pub_key(node_c.get_public_key().into())
+        .expiry_time(Duration::from_secs(3600))
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &node_c.private_key.0))
+        .expect("build hold invoice");
+    let hold_hash = *hold_invoice.payment_hash();
+    node_c.insert_invoice(hold_invoice.clone(), None);
+
+    node_a
+        .send_payment(SendPaymentCommand {
+            invoice: Some(hold_invoice.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("2-hop hold payment should start");
+
+    wait_until_timeout(20_000, || {
+        node_c
+            .store
+            .get_node_hold_tlcs()
+            .iter()
+            .any(|(hash, _)| *hash == hold_hash)
+    })
+    .await;
+    node_c
+        .settle_invoice(&hold_hash, hold_preimage)
+        .await
+        .expect("seller settles hold invoice");
+    node_a.wait_until_success(hold_hash).await;
+}
+
+#[tokio::test]
+async fn test_default_trampoline_nodes_empty_fails_closed_with_no_path() {
+    init_tracing();
+
+    // Without configured `default_trampoline_nodes`, even a light node (`sync_network_graph = false`)
+    // must fail closed rather than delegating to an unvetted peer.
+    let nodes = NetworkNode::new_n_interconnected_nodes_with_config(3, |i| {
+        let mut builder = NetworkNodeConfigBuilder::new()
+            .node_name(Some(format!("node-{}", i)))
+            .base_dir_prefix(&format!("test-default-trampoline-empty-{}-", i));
+        if i == 0 {
+            builder = builder.fiber_config_updater(|config| {
+                config.sync_network_graph = Some(false);
+            });
+        }
+        builder.build()
+    })
+    .await;
+
+    let [mut node_a, mut node_b, mut node_c] = nodes.try_into().expect("3 nodes");
+
+    establish_channel_between_nodes(
+        &mut node_a,
+        &mut node_b,
+        ChannelParameters {
+            public: false,
+            node_a_funding_amount: MIN_RESERVED_CKB + 1_000_000,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    establish_channel_between_nodes(
+        &mut node_b,
+        &mut node_c,
+        ChannelParameters {
+            public: false,
+            node_a_funding_amount: MIN_RESERVED_CKB + 1_000_000,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    wait_until_async_timeout(|| async { !node_a.get_network_graph_channels().await.is_empty() })
+        .await;
+
+    let (invoice, _preimage) = node_c.gen_basic_invoice(10_000);
+    let err = node_a
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("2-hop payment without default_trampoline_nodes must fail closed");
+    assert!(
+        err.to_string().contains("no path found"),
+        "expected no path found, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_default_trampoline_nodes_with_sync_enabled_private_downstream_and_explicit_guard() {
+    init_tracing();
+
+    // Sender A keeps gossip sync enabled and explicitly configures `default_trampoline_nodes = [B]`.
+    // Because B -> C is private, A has no local route to C and falls back to B as trampoline.
+    // Meanwhile, explicit `trampoline_hops` must never be overridden or prepended with B.
+    let mut node_b = NetworkNode::new_with_node_name("node-hub").await;
+    let mut node_c = NetworkNode::new_with_node_name("node-seller").await;
+    let hub_pubkey = node_b.get_public_key();
+
+    let node_a_config = NetworkNodeConfigBuilder::new()
+        .node_name(Some("node-sync".to_string()))
+        .base_dir_prefix("test-default-trampoline-opt-in-")
+        .fiber_config_updater(move |config| {
+            config.sync_network_graph = Some(true);
+            config.default_trampoline_nodes = vec![hub_pubkey];
+        })
+        .build();
+    let mut node_a = NetworkNode::new_with_config(node_a_config).await;
+
+    node_a.connect_to(&mut node_b).await;
+    node_b.connect_to(&mut node_c).await;
+
+    establish_channel_between_nodes(
+        &mut node_a,
+        &mut node_b,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: MIN_RESERVED_CKB + 1_000_000,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    establish_channel_between_nodes(
+        &mut node_b,
+        &mut node_c,
+        ChannelParameters {
+            public: false,
+            node_a_funding_amount: MIN_RESERVED_CKB + 1_000_000,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    wait_until_node_supports_trampoline_routing(&node_a, &node_b).await;
+
+    // Explicit unreachable `trampoline_hops` must NOT have `hub_pubkey` prepended.
+    let (explicit_invoice, _) = node_c.gen_basic_invoice(10_000);
+    let unreachable_trampoline = gen_rand_fiber_public_key();
+    let explicit_err = node_a
+        .send_payment(SendPaymentCommand {
+            invoice: Some(explicit_invoice.to_string()),
+            max_fee_amount: Some(500),
+            trampoline_hops: Some(vec![unreachable_trampoline]),
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("explicit unreachable trampoline_hops must not fall back to default hub");
+    assert!(
+        explicit_err.to_string().contains("no path found"),
+        "expected no path found for explicit unreachable trampoline hop, got: {explicit_err}"
+    );
+
+    // Without explicit `trampoline_hops`, fallback selects configured hub B and succeeds.
+    let (invoice, _preimage) = node_c.gen_basic_invoice(10_000);
+    let res = node_a
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect(
+            "configured default_trampoline_nodes should route across private downstream channel",
+        );
+    node_a.wait_until_success(res.payment_hash).await;
+}
