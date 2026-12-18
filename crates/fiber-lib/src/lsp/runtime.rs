@@ -36,6 +36,7 @@ use super::{HostedTenantRecord, LspConfig, TenantId};
 
 const IDLE_CHECK_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_EVICTION_PASS_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+const PER_CANDIDATE_CONFIRM_TIMEOUT_MS: u64 = 250;
 const STOP_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A running tenant-scoped Fiber runtime. It reuses the channel/payment
@@ -48,22 +49,38 @@ pub struct HostedTenantRuntime {
     rpc_context: Option<HostedTenantRpcContext>,
 }
 
-async fn is_actor_idle_within(runtime_actor: FiberActorRef, timeout_ms: u64) -> Result<(), String> {
-    let activity = ractor::call_t!(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProbeOutcome {
+    Idle,
+    Busy,
+    Stopping,
+}
+
+async fn probe_actor_for_eviction(runtime_actor: FiberActorRef, timeout_ms: u64) -> ProbeOutcome {
+    if runtime_actor.get_status() >= ActorStatus::Stopping {
+        return ProbeOutcome::Stopping;
+    }
+    match ractor::call_t!(
         runtime_actor,
         |reply| FiberActorMessage::new_command(FiberActorCommand::GetHostedTenantActivity(reply)),
         timeout_ms
-    )
-    .map_err(|error| format!("failed to inspect hosted tenant activity: {error}"))?;
-    if activity.is_idle() {
-        Ok(())
-    } else {
-        Err(format!(
-            "hosted tenant runtime is busy: {} in-flight payments, {} active TLCs, {} pending channel operations",
-            activity.inflight_payments,
-            activity.active_tlcs,
-            activity.pending_channel_operations
-        ))
+    ) {
+        Ok(activity) if activity.is_idle() => ProbeOutcome::Idle,
+        Ok(_) => ProbeOutcome::Busy,
+        Err(error) => {
+            if runtime_actor.get_status() >= ActorStatus::Stopping {
+                return ProbeOutcome::Stopping;
+            }
+            if matches!(error, ractor::RactorErr::Messaging(_))
+                && wait_for_actor_stopping(&runtime_actor, std::time::Duration::from_millis(50))
+                    .await
+            {
+                // `ractor` drops the actor's message receiver (closing queued reply ports)
+                // just before transitioning `ActorStatus` to `Stopping`.
+                return ProbeOutcome::Stopping;
+            }
+            ProbeOutcome::Busy
+        }
     }
 }
 
@@ -119,6 +136,7 @@ async fn wait_for_actor_stopping(actor: &FiberActorRef, timeout: std::time::Dura
     if actor.get_status() >= ActorStatus::Stopping {
         return true;
     }
+    tokio::task::yield_now().await;
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if actor.get_status() >= ActorStatus::Stopping {
@@ -196,6 +214,11 @@ pub trait TenantRuntimeFactory: Send + Sync {
     /// Optional hook allowing `LspService` to attach its actor reference once started
     /// so tenant runtime lifecycle events can trigger incremental per-tenant refreshes.
     fn set_lsp_service(&self, _lsp_service: ActorRef<super::LspServiceMessage>) {}
+    /// Optional hook allowing a factory to finish or reject prior failed-start teardown
+    /// for `tenant_id` before `TenantSupervisor` evicts an unrelated active tenant.
+    async fn wait_for_prior_teardown(&self, _tenant_id: &TenantId) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Starts a tenant-scoped Fiber channel/payment runtime and wires it to Public
@@ -285,6 +308,10 @@ impl<C: CkbChainClient + Clone + Send + Sync + 'static> TenantRuntimeFactory
         let _ = self.lsp_service.set(lsp_service);
         #[cfg(not(feature = "watchtower"))]
         let _ = lsp_service;
+    }
+
+    async fn wait_for_prior_teardown(&self, tenant_id: &TenantId) -> Result<(), String> {
+        self.wait_for_prior_failed_start_teardown(tenant_id).await
     }
 
     fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
@@ -532,21 +559,20 @@ impl TenantSupervisor {
 
     async fn wait_for_prior_teardown(&mut self, tenant_id: &TenantId) -> Result<(), String> {
         self.reap_stopped();
-        let Some(actor) = self.stopping.get(tenant_id).cloned() else {
-            return Ok(());
-        };
-        if wait_for_actor_stopped(&actor, STOP_WAIT_TIMEOUT).await {
-            if self
-                .stopping
-                .get(tenant_id)
-                .is_some_and(|current| current.get_id() == actor.get_id())
-            {
-                self.stopping.remove(tenant_id);
+        if let Some(actor) = self.stopping.get(tenant_id).cloned() {
+            if wait_for_actor_stopped(&actor, STOP_WAIT_TIMEOUT).await {
+                if self
+                    .stopping
+                    .get(tenant_id)
+                    .is_some_and(|current| current.get_id() == actor.get_id())
+                {
+                    self.stopping.remove(tenant_id);
+                }
+            } else {
+                return Err(format!("hosted tenant {tenant_id} is still stopping"));
             }
-            Ok(())
-        } else {
-            Err(format!("hosted tenant {tenant_id} is still stopping"))
         }
+        self.factory.wait_for_prior_teardown(tenant_id).await
     }
 
     async fn try_evict_candidate(&mut self, candidate_id: &TenantId, timeout_ms: u64) -> bool {
@@ -632,6 +658,16 @@ impl TenantSupervisor {
                 )),
             };
         }
+        // Wait for any prior teardown of the requested tenant (including one just moved from
+        // `self.runtimes` into `self.stopping` above, or a failed start tracked by the factory)
+        // BEFORE evicting an unrelated healthy tenant for capacity.
+        if let Err(error) = self.wait_for_prior_teardown(&record.tenant_id).await {
+            return EnsureTenantOutcome {
+                evicted,
+                result: Err(error),
+            };
+        }
+        evicted.extend(self.remove_stopped_runtimes());
         if self.runtimes.len() >= self.max_active_tenants {
             let deadline = tokio::time::Instant::now() + DEFAULT_EVICTION_PASS_BUDGET;
             let mut candidates: Vec<(u64, TenantId)> = self
@@ -646,9 +682,6 @@ impl TenantSupervisor {
                 if self.runtimes.len() < self.max_active_tenants {
                     break;
                 }
-                if !can_evict(&candidate_id) {
-                    continue;
-                }
                 match self.runtimes.get(&candidate_id) {
                     Some(entry) if !entry.runtime.is_running() => {
                         if let Some(entry) = self.runtimes.remove(&candidate_id) {
@@ -660,6 +693,7 @@ impl TenantSupervisor {
                             evicted.push(candidate_id);
                         }
                     }
+                    Some(_) if !can_evict(&candidate_id) => continue,
                     Some(entry) if entry.active_lease_count() > 0 => continue,
                     Some(entry) => {
                         probe_candidates.push((candidate_id, entry.runtime.runtime_actor.clone()));
@@ -669,55 +703,68 @@ impl TenantSupervisor {
             }
 
             if self.runtimes.len() >= self.max_active_tenants && !probe_candidates.is_empty() {
-                let timeout_ms = DEFAULT_EVICTION_PASS_BUDGET
-                    .as_millis()
+                // Allow inner probe RPCs to survive across both the probe and stop phases;
+                // outer `timeout_at(deadline, ...)` and `timeout_at(stop_deadline, ...)`
+                // enforce the exact per-phase budgets.
+                let probe_timeout_ms = (DEFAULT_EVICTION_PASS_BUDGET.as_millis() * 2)
                     .clamp(1, IDLE_CHECK_TIMEOUT_MS as u128)
                     as u64;
                 let mut probes = FuturesUnordered::new();
                 for (idx, (_, actor)) in probe_candidates.iter().enumerate() {
                     let actor = actor.clone();
                     probes.push(async move {
-                        let idle = is_actor_idle_within(actor, timeout_ms).await.is_ok();
-                        (idx, idle)
+                        let outcome = probe_actor_for_eviction(actor, probe_timeout_ms).await;
+                        (idx, outcome)
                     });
                 }
 
                 let needed = self.runtimes.len() - self.max_active_tenants + 1;
                 let mut resolved = vec![None; probe_candidates.len()];
                 let probe_completed_before_deadline = tokio::time::timeout_at(deadline, async {
-                    while let Some((idx, is_idle)) = probes.next().await {
-                        resolved[idx] = Some(is_idle);
-                        // Stop probing early once we have `needed` confirmed-idle candidates
-                        // with no unresolved older candidates ahead of them in LRU order.
+                    while let Some((idx, outcome)) = probes.next().await {
+                        resolved[idx] = Some(outcome);
+                        // Dead/stopping candidates free capacity without violating LRU order.
+                        let stopping_count = resolved
+                            .iter()
+                            .filter(|status| matches!(status, Some(ProbeOutcome::Stopping)))
+                            .count();
+                        // Stop probing early once dead candidates plus confirmed-idle oldest
+                        // candidates (with no unresolved older candidates ahead of them) cover
+                        // `needed`.
                         let mut idle_prefix = 0usize;
                         for status in &resolved {
                             match status {
-                                Some(true) => {
-                                    idle_prefix += 1;
-                                    if idle_prefix >= needed {
-                                        return;
-                                    }
-                                }
-                                Some(false) => {}
+                                Some(ProbeOutcome::Idle) => idle_prefix += 1,
+                                Some(ProbeOutcome::Busy | ProbeOutcome::Stopping) => {}
                                 None => break,
                             }
+                        }
+                        if stopping_count + idle_prefix >= needed {
+                            return;
                         }
                     }
                 })
                 .await
                 .is_ok();
 
+                // Reap any candidate that stopped during probing BEFORE evicting healthy tenants.
+                evicted.extend(self.remove_stopped_runtimes());
+
                 // Perform atomic check-and-stop OUTSIDE `timeout_at` so eviction confirmation
                 // is never cancelled mid-await by the probe deadline, and candidates that became
                 // busy during the wait are refused cleanly. Share one bounded stop budget across
-                // the loop so multiple stalled candidates cannot multiply `LspService` latency.
+                // the loop so multiple stalled candidates cannot multiply `LspService` latency,
+                // and cap per-candidate wait while other candidates remain so one stalled actor
+                // cannot starve healthy idle fallbacks.
                 let stop_deadline = tokio::time::Instant::now() + DEFAULT_EVICTION_PASS_BUDGET;
+                let max_budget_ms = DEFAULT_EVICTION_PASS_BUDGET.as_millis() as u64;
                 let mut attempted = vec![false; probe_candidates.len()];
                 for (idx, (candidate_id, _)) in probe_candidates.iter().enumerate() {
+                    evicted.extend(self.remove_stopped_runtimes());
                     if self.runtimes.len() < self.max_active_tenants {
                         break;
                     }
-                    if resolved[idx] != Some(true) {
+                    if resolved[idx] != Some(ProbeOutcome::Idle) {
                         continue;
                     }
                     let remaining =
@@ -726,56 +773,70 @@ impl TenantSupervisor {
                         break;
                     }
                     attempted[idx] = true;
-                    let timeout_ms = remaining
-                        .as_millis()
-                        .clamp(1, DEFAULT_EVICTION_PASS_BUDGET.as_millis())
-                        as u64;
+                    let has_more_candidates = resolved[idx + 1..]
+                        .iter()
+                        .any(|status| matches!(status, Some(ProbeOutcome::Idle) | None));
+                    let cap_ms = if has_more_candidates {
+                        PER_CANDIDATE_CONFIRM_TIMEOUT_MS
+                    } else {
+                        max_budget_ms
+                    };
+                    let timeout_ms = remaining.as_millis().clamp(1, cap_ms as u128) as u64;
                     if self.try_evict_candidate(candidate_id, timeout_ms).await {
                         evicted.push(candidate_id.clone());
                     }
                 }
-                // If probing exited early on an idle prefix that subsequently became busy, resume
-                // draining the remaining concurrent `probes` within the shared stop budget so a
-                // hanging intermediate candidate cannot starve a later responsive idle candidate.
-                if probe_completed_before_deadline
+                // If probing exited early on an idle prefix that subsequently became busy or
+                // timed out, resume draining any remaining concurrent `probes` within the shared
+                // stop budget so a hanging intermediate candidate cannot starve a later responsive
+                // idle candidate. Skip resuming when probing already exhausted `deadline` so
+                // already-hanging probes do not burn a second full budget.
+                while probe_completed_before_deadline
                     && self.runtimes.len() >= self.max_active_tenants
                     && !probes.is_empty()
                 {
-                    while self.runtimes.len() >= self.max_active_tenants {
-                        let remaining =
-                            stop_deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        match tokio::time::timeout_at(stop_deadline, probes.next()).await {
-                            Ok(Some((idx, is_idle))) => {
-                                resolved[idx] = Some(is_idle);
-                                if is_idle && !attempted[idx] {
-                                    attempted[idx] = true;
-                                    let remaining = stop_deadline
-                                        .saturating_duration_since(tokio::time::Instant::now());
-                                    if remaining.is_zero() {
-                                        break;
-                                    }
-                                    let timeout_ms = remaining
-                                        .as_millis()
-                                        .clamp(1, DEFAULT_EVICTION_PASS_BUDGET.as_millis())
-                                        as u64;
-                                    let candidate_id = &probe_candidates[idx].0;
-                                    if self.try_evict_candidate(candidate_id, timeout_ms).await {
-                                        evicted.push(candidate_id.clone());
-                                    }
+                    evicted.extend(self.remove_stopped_runtimes());
+                    if self.runtimes.len() < self.max_active_tenants {
+                        break;
+                    }
+                    let remaining =
+                        stop_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout_at(stop_deadline, probes.next()).await {
+                        Ok(Some((idx, outcome))) => {
+                            resolved[idx] = Some(outcome);
+                            evicted.extend(self.remove_stopped_runtimes());
+                            if self.runtimes.len() < self.max_active_tenants {
+                                break;
+                            }
+                            if outcome == ProbeOutcome::Idle && !attempted[idx] {
+                                attempted[idx] = true;
+                                let remaining = stop_deadline
+                                    .saturating_duration_since(tokio::time::Instant::now());
+                                if remaining.is_zero() {
+                                    break;
+                                }
+                                let cap_ms = if !probes.is_empty() {
+                                    PER_CANDIDATE_CONFIRM_TIMEOUT_MS
+                                } else {
+                                    max_budget_ms
+                                };
+                                let timeout_ms =
+                                    remaining.as_millis().clamp(1, cap_ms as u128) as u64;
+                                let candidate_id = &probe_candidates[idx].0;
+                                if self.try_evict_candidate(candidate_id, timeout_ms).await {
+                                    evicted.push(candidate_id.clone());
                                 }
                             }
-                            Ok(None) | Err(_) => break,
                         }
+                        Ok(None) | Err(_) => break,
                     }
                 }
             }
         }
-        if self.runtimes.len() >= self.max_active_tenants {
-            evicted.extend(self.remove_stopped_runtimes());
-        }
+        evicted.extend(self.remove_stopped_runtimes());
         if self.runtimes.len() >= self.max_active_tenants {
             return EnsureTenantOutcome {
                 evicted,
@@ -783,12 +844,6 @@ impl TenantSupervisor {
                     "active tenant limit {} reached",
                     self.max_active_tenants
                 )),
-            };
-        }
-        if let Err(error) = self.wait_for_prior_teardown(&record.tenant_id).await {
-            return EnsureTenantOutcome {
-                evicted,
-                result: Err(error),
             };
         }
         let runtime = match self.factory.start(record).await {
