@@ -1,9 +1,13 @@
-//! Cross-tenant coverage for the ordinary `get_invoice`/`get_payment` query RPCs.
+//! Cross-tenant coverage for invoice and payment query RPCs.
 
 use std::str::FromStr;
 
 use biscuit_auth::{macros::biscuit, KeyPair, PrivateKey};
-use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder, rpc_params};
+use jsonrpsee::{
+    core::client::ClientT,
+    http_client::{HttpClient, HttpClientBuilder},
+    rpc_params,
+};
 
 use super::integration::{authenticated_client, create_lsp_test_network_inner};
 use crate::{
@@ -14,7 +18,7 @@ use crate::{
     fiber_types::{Hash256, PaymentStatus, Pubkey},
     invoice::{CkbInvoice, Currency, InvoiceBuilder, InvoiceStore},
     rpc::{
-        invoice::{GetInvoiceParams, GetInvoiceResult},
+        invoice::{GetInvoiceParams, GetInvoiceResult, ListInvoicesParams, ListInvoicesResult},
         payment::{GetPaymentCommandParams, GetPaymentCommandResult},
         server::start_rpc,
     },
@@ -145,6 +149,46 @@ async fn query_rpcs_resolve_tenant_scope_and_operator_lsp_permission() {
         .expect("encode LSP query operator token");
     let query_client = authenticated_client(lsp.rpc_addr, &query_token);
     let lsp_query_client = authenticated_client(lsp.rpc_addr, &lsp_query_token);
+
+    // Listing needs no known hash. Prove that the entire page, not just a
+    // single lookup, is confined to the selected namespace.
+    let list = async |client: &HttpClient, tenant_id: Option<&str>| {
+        client
+            .request::<ListInvoicesResult, _>(
+                "list_invoices",
+                rpc_params![ListInvoicesParams {
+                    tenant_id: tenant_id.map(str::to_owned),
+                    ..Default::default()
+                }],
+            )
+            .await
+    };
+    let a = Some(tenant_a.tenant_id.as_str());
+    let b = Some(tenant_b.tenant_id.as_str());
+    for (client, target, expected) in [
+        (&tenant_a.client, None, tenant_a_invoice_hash),
+        (&tenant_a.client, a, tenant_a_invoice_hash),
+        (&tenant_b.client, None, tenant_b_invoice_hash),
+        (&query_client, None, public_invoice_hash),
+        (&lsp_query_client, b, tenant_b_invoice_hash),
+    ] {
+        let page = list(client, target).await.unwrap();
+        assert_eq!(page.invoices.len(), 1);
+        assert_eq!(page.invoices[0].invoice.data.payment_hash, expected.into());
+        assert_eq!(page.last_cursor, None);
+    }
+    for (client, target, expected) in [
+        (&tenant_a.client, b, "another tenant"),
+        (&query_client, a, "explicit tenant_id requires"),
+        (&lsp.client, a, "Unauthorized"), // read("lsp") without read("invoices")
+        (&lsp_query_client, Some("missing"), "not registered"),
+    ] {
+        let err = list(client, target)
+            .await
+            .err()
+            .expect("must deny invoice listing");
+        assert!(err.to_string().contains(expected), "{err}");
+    }
 
     // Tenant tokens default to their own namespace and may repeat their own id.
     for tenant_id in [None, Some(tenant_a.tenant_id.as_str())] {

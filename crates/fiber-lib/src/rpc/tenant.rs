@@ -137,6 +137,7 @@ pub(crate) const TENANT_SCOPED_METHODS: &[&str] = &[
     "get_payment",
     "get_watchtower_signing_status",
     "list_channels",
+    "list_invoices",
     "list_payments",
     "new_invoice",
     "open_channel_with_external_funding",
@@ -257,7 +258,7 @@ pub(crate) async fn resolve_tenant_rpc_context(
     Ok(None)
 }
 
-/// Resolve a query target for the ordinary `get_invoice`/`get_payment` methods.
+/// Resolve a query target for `get_invoice`, `list_invoices`, and `get_payment`.
 ///
 /// Tenant tokens default to their own namespace and may only name themselves.
 /// Operator requests without a target use the public namespace; selecting any
