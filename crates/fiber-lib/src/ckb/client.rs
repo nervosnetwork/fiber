@@ -266,14 +266,32 @@ mod wasm_timeout {
     unsafe impl<F: Send> Send for WasmTimeout<F> {}
 }
 
-async fn with_ckb_rpc_timeout<F, T, E>(fut: F) -> Result<T, anyhow::Error>
+/// Run a CKB RPC future with a timeout on `wasm32` (native uses `reqwest` client timeouts),
+/// returning `Err(())` if the timeout elapses before `fut` completes.
+pub(crate) async fn with_ckb_rpc_timeout_raw<F, T>(fut: F) -> Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_timeout::timeout(CKB_RPC_TIMEOUT, fut).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(fut.await)
+    }
+}
+
+/// Run a fallible CKB RPC future with a timeout on `wasm32`, mapping both timeouts and inner
+/// errors into [`anyhow::Error`].
+pub(crate) async fn with_ckb_rpc_timeout<F, T, E>(fut: F) -> Result<T, anyhow::Error>
 where
     F: std::future::Future<Output = Result<T, E>>,
     E: Into<anyhow::Error>,
 {
     #[cfg(target_arch = "wasm32")]
     {
-        wasm_timeout::timeout(CKB_RPC_TIMEOUT, fut)
+        with_ckb_rpc_timeout_raw(fut)
             .await
             .map_err(|_| anyhow::anyhow!("CKB RPC timed out after {:?}", CKB_RPC_TIMEOUT))?
             .map_err(Into::into)

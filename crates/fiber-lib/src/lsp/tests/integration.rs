@@ -1467,6 +1467,7 @@ async fn tenant_key_file_error_does_not_stop_shared_lsp_service() {
         udt_whitelist: None,
         tx_tracing_polling_interval_ms: 4_000,
         funding_tx_shell_builder: None,
+        ..Default::default()
     };
     let root_actor = get_test_root_actor().await;
     let runtime_factory = Arc::new(FiberTenantRuntimeFactory::new(
@@ -1561,6 +1562,7 @@ async fn production_factory_activates_one_tenant_runtime_via_rpc() {
         udt_whitelist: None,
         tx_tracing_polling_interval_ms: 4_000,
         funding_tx_shell_builder: None,
+        ..Default::default()
     };
     let root_actor = get_test_root_actor().await;
     let runtime_factory = Arc::new(FiberTenantRuntimeFactory::new(
@@ -1794,6 +1796,7 @@ async fn biscuit_tenant_context_routes_standard_rpc_to_hosted_runtime() {
         udt_whitelist: None,
         tx_tracing_polling_interval_ms: 4_000,
         funding_tx_shell_builder: None,
+        ..Default::default()
     };
     let root_actor = get_test_root_actor().await;
     let runtime_factory = Arc::new(FiberTenantRuntimeFactory::new(
@@ -3250,6 +3253,7 @@ async fn hosted_tenant_restart_resumes_persisted_inflight_payment() {
         udt_whitelist: None,
         tx_tracing_polling_interval_ms: 4_000,
         funding_tx_shell_builder: None,
+        ..Default::default()
     };
     let root_actor = get_test_root_actor().await;
     let runtime_factory = Arc::new(FiberTenantRuntimeFactory::new(
