@@ -3,7 +3,7 @@ use super::gossip::GossipMessageStore;
 use super::history::{Direction, InternalResult, PaymentHistory, TimedResult};
 use super::network::{get_chain_hash, BuildRouterCommand};
 use super::path::NodeHeap;
-use super::payment::SendPaymentDataExt;
+use super::payment::{SendPaymentDataExt, MAX_TRAMPOLINE_HOPS_LIMIT};
 use super::types::BroadcastMessageWithTimestamp;
 use crate::fiber::channel::DEFAULT_FEE_RATE;
 use crate::fiber::config::{
@@ -1353,6 +1353,222 @@ where
             .get(node)
             .map(|node_info| node_info.features.supports_trampoline_routing())
             .unwrap_or(true)
+    }
+
+    /// Selects the best allowed direct trampoline-capable peer when no local route reaches the
+    /// payment's next hop (`target_pubkey`, or the first invoice-hinted trampoline hop).
+    ///
+    /// Returns `None` if `allowed_trampoline_nodes` is empty, if a local route already exists,
+    /// if trampoline routing cannot be applied to this payment, or if no allowed direct peer
+    /// satisfies the outer-leg channel, liquidity, fee/expiry budget, and history checks.
+    pub(crate) fn select_auto_trampoline_hop<F>(
+        &self,
+        payment_data: &SendPaymentData,
+        allowed_trampoline_nodes: &[Pubkey],
+        peer_supports_trampoline: F,
+    ) -> Option<Pubkey>
+    where
+        F: Fn(&Pubkey) -> bool,
+    {
+        if allowed_trampoline_nodes.is_empty()
+            || payment_data.allow_self_payment
+            || !payment_data.hop_hints.is_empty()
+            || !payment_data.router.is_empty()
+            || payment_data.trampoline_context.is_some()
+        {
+            return None;
+        }
+
+        let max_fee_amount = payment_data.max_fee_amount?;
+        let source = self.get_source_pubkey();
+        let target = payment_data.target_pubkey;
+        if source == target {
+            return None;
+        }
+
+        let can_split = payment_data.allow_mpp && payment_data.max_parts() > 1;
+        let existing_hops = payment_data.trampoline_hops.as_deref().unwrap_or(&[]);
+        if !existing_hops.is_empty()
+            && (existing_hops.len() >= MAX_TRAMPOLINE_HOPS_LIMIT as usize || can_split)
+        {
+            return None;
+        }
+
+        let outer_target = existing_hops.first().copied().unwrap_or(target);
+        if outer_target == source {
+            return None;
+        }
+
+        let route_tlc_expiry_limit = self
+            .route_tlc_expiry_limit(payment_data.tlc_expiry_limit)
+            .ok()?;
+        let required_amount = payment_data.amount.checked_add(max_fee_amount)?;
+        // `find_trampoline_route` passes `(Some(required_amount), Some(max_fee_amount))` into
+        // `find_path`, which checks `amount + max_fee_amount` for overflow.
+        required_amount.checked_add(max_fee_amount)?;
+
+        // Check if we can already reach `outer_target` with our current local graph.
+        // For MPP payments without existing trampoline hops, probe starting at `Some(1)` rather
+        // than `None` (max-capacity search) so drained / 0-outbound direct channels do not falsely
+        // suppress fallback, and re-probe on `TlcMinValue(min)` up to `payment_data.amount`.
+        let channel_stats = self.channel_stats.lock().clone();
+        if existing_hops.is_empty() && can_split {
+            let mut probe_amount = 1u128;
+            loop {
+                match self.inner_find_path(
+                    source,
+                    outer_target,
+                    Some(probe_amount),
+                    Some(max_fee_amount),
+                    payment_data.udt_type_script.clone(),
+                    payment_data.final_tlc_expiry_delta,
+                    route_tlc_expiry_limit,
+                    &[],
+                    &channel_stats,
+                    true,
+                    None,
+                    None,
+                ) {
+                    Err(PathFindError::NoPathFound) => break,
+                    Err(PathFindError::TlcMinValue(min)) => {
+                        if min > probe_amount && min <= payment_data.amount {
+                            probe_amount = min;
+                            continue;
+                        }
+                        break;
+                    }
+                    Ok(_) | Err(_) => return None,
+                }
+            }
+        } else {
+            let (check_amount, check_expiry) = if existing_hops.is_empty() {
+                (payment_data.amount, payment_data.final_tlc_expiry_delta)
+            } else {
+                let trampoline_expiry = self
+                    .trampoline_forward_expiry_delta(
+                        payment_data.final_tlc_expiry_delta,
+                        existing_hops,
+                        route_tlc_expiry_limit,
+                    )
+                    .ok()?;
+                (required_amount, trampoline_expiry)
+            };
+
+            match self.inner_find_path(
+                source,
+                outer_target,
+                Some(check_amount),
+                Some(max_fee_amount),
+                payment_data.udt_type_script.clone(),
+                check_expiry,
+                route_tlc_expiry_limit,
+                &[],
+                &channel_stats,
+                false,
+                None,
+                None,
+            ) {
+                Err(PathFindError::NoPathFound) => {}
+                Ok(_) | Err(_) => return None,
+            }
+        }
+
+        // Pre-validate fee and expiry budgets for the augmented trampoline hop chain so fallback
+        // does not convert a `NoPathFound` into an unexpected trampoline budget error.
+        let mut augmented_hops = Vec::with_capacity(existing_hops.len() + 1);
+        augmented_hops.push(source);
+        augmented_hops.extend_from_slice(existing_hops);
+        let trampoline_expiry = self
+            .trampoline_forward_expiry_delta(
+                payment_data.final_tlc_expiry_delta,
+                &augmented_hops,
+                route_tlc_expiry_limit,
+            )
+            .ok()?;
+        let low_total_trampoline_fee = self
+            .estimate_trampoline_fee(payment_data.amount, 1, &augmented_hops)
+            .ok()?;
+        if max_fee_amount < low_total_trampoline_fee
+            || max_fee_amount / (augmented_hops.len() as u128) == 0
+        {
+            return None;
+        }
+
+        // The outer leg to the first trampoline hop is always single-path (`allow_mpp = false` in
+        // `find_trampoline_route`), so evaluate each candidate channel individually using the same
+        // `check_channel_amount_and_expiry` and `PaymentHistory` probability gates as `find_path`.
+        let mut peer_best: HashMap<Pubkey, (f64, u128)> = HashMap::new();
+        for (peer, channel_info, channel_update) in self.get_node_outbounds(source) {
+            if !allowed_trampoline_nodes.contains(&peer) {
+                continue;
+            }
+            if peer == source || peer == target || existing_hops.contains(&peer) {
+                continue;
+            }
+            if channel_info.udt_type_script() != &payment_data.udt_type_script {
+                continue;
+            }
+            if !peer_supports_trampoline(&peer) || !self.is_node_support_trampoline_routing(&peer) {
+                continue;
+            }
+            let Some(sent_node) = channel_info.get_send_node(source) else {
+                continue;
+            };
+            if !self.check_channel_amount_and_expiry(
+                required_amount,
+                channel_info,
+                channel_update,
+                trampoline_expiry,
+                route_tlc_expiry_limit,
+                sent_node,
+                &channel_stats,
+                false,
+            ) {
+                continue;
+            }
+
+            let probability = self.history.eval_probability(
+                source,
+                peer,
+                channel_info.out_point(),
+                required_amount,
+                channel_info.capacity(),
+            );
+            if probability < DEFAULT_MIN_PROBABILITY {
+                continue;
+            }
+            let pending_count = channel_stats.get_channel_count(channel_info.out_point());
+            let effective_probability = if pending_count > 0 {
+                let exponent =
+                    pending_count.min(MAX_PENDING_COUNT_PENALTY_EXPONENT as usize) as i32;
+                probability * PENDING_COUNT_PROBABILITY_DECAY.powi(exponent)
+            } else {
+                probability
+            };
+
+            let sent_amount =
+                channel_stats.get_channel_sent_amount(channel_info.out_point(), sent_node);
+            let available_liquidity = channel_update
+                .outbound_liquidity
+                .unwrap_or_else(|| channel_info.capacity())
+                .saturating_sub(sent_amount);
+            let entry = peer_best.entry(peer).or_insert((0.0_f64, 0_u128));
+            if effective_probability > entry.0
+                || (effective_probability == entry.0 && available_liquidity > entry.1)
+            {
+                *entry = (effective_probability, available_liquidity);
+            }
+        }
+
+        peer_best
+            .into_iter()
+            .max_by(|(a_peer, (a_prob, a_liq)), (b_peer, (b_prob, b_liq))| {
+                a_prob
+                    .total_cmp(b_prob)
+                    .then_with(|| a_liq.cmp(b_liq))
+                    .then_with(|| b_peer.cmp(a_peer))
+            })
+            .map(|(peer, _)| peer)
     }
 
     fn resolve_route(

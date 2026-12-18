@@ -1919,6 +1919,7 @@ where
             tlc_expiry_delta: config.tlc_expiry_delta(),
             tlc_min_value: config.tlc_min_value(),
             tlc_fee_proportional_millionths: config.tlc_fee_proportional_millionths(),
+            default_trampoline_nodes: config.default_trampoline_nodes().to_vec(),
             features,
             channel_ephemeral_config: ChannelEphemeralConfig {
                 funding_timeout_seconds: config.funding_timeout_seconds,
@@ -3970,11 +3971,12 @@ where
                 }
             }
             FiberActorCommand::SendPayment(payment_request, reply) => {
+                let explicit_trampoline_hops = payment_request.trampoline_hops.is_some();
                 let (source, hosted_lsp) = {
                     let graph = self.network_graph.read().await;
                     (graph.get_source_pubkey(), graph.hosted_lsp())
                 };
-                let payment_request = match payment_request.build_send_payment_data_for_payer(
+                let mut payment_request = match payment_request.build_send_payment_data_for_payer(
                     state.currency,
                     source,
                     hosted_lsp,
@@ -3986,6 +3988,36 @@ where
                         return Ok(());
                     }
                 };
+
+                if !explicit_trampoline_hops {
+                    // Hosted tenants may only delegate to their configured `hosted_lsp` (reached
+                    // via `in_process_peers`). Ordinary nodes only delegate to explicitly
+                    // configured `default_trampoline_nodes` over P2P, excluding non-routing
+                    // hosted-tenant `in_process_peers` on public LSP nodes.
+                    let allowed_trampoline_nodes: &[Pubkey] = match hosted_lsp.as_ref() {
+                        Some(lsp) => std::slice::from_ref(lsp),
+                        None => &state.default_trampoline_nodes,
+                    };
+                    if !allowed_trampoline_nodes.is_empty() {
+                        let allow_in_process = hosted_lsp.is_some();
+                        let graph = self.network_graph.read().await;
+                        if let Some(trampoline_hop) = graph.select_auto_trampoline_hop(
+                            &payment_request,
+                            allowed_trampoline_nodes,
+                            |peer| state.peer_supports_trampoline_routing(peer, allow_in_process),
+                        ) {
+                            let mut hops = vec![trampoline_hop];
+                            if let Some(existing) = payment_request.trampoline_hops.take() {
+                                hops.extend(existing);
+                            }
+                            debug!(
+                                "Auto-selected trampoline hops {:?} for payment {:?}",
+                                hops, payment_request.payment_hash
+                            );
+                            payment_request.trampoline_hops = Some(hops);
+                        }
+                    }
+                }
 
                 Box::pin(self.start_payment_with_rpc_reply(state, payment_request, reply)).await;
             }
@@ -7586,6 +7618,8 @@ pub struct FiberActorState<S, C> {
     tlc_min_value: u128,
     // The default tlc fee proportional millionths to be used when auto accepting a channel.
     tlc_fee_proportional_millionths: u128,
+    // Trusted direct peers eligible for automatic trampoline fallback when no local route is found.
+    default_trampoline_nodes: Vec<Pubkey>,
     // The features of the node, used to indicate the capabilities of the node.
     features: FeatureVector,
     channel_ephemeral_config: ChannelEphemeralConfig,
@@ -9196,6 +9230,18 @@ where
         }
 
         self.check_peer_pending_channel_limit(peer_pubkey)
+    }
+
+    fn peer_supports_trampoline_routing(&self, pubkey: &Pubkey, allow_in_process: bool) -> bool {
+        let peer_features = if allow_in_process {
+            self.in_process_peers
+                .get(pubkey)
+                .map(|peer| &peer.features)
+                .or_else(|| self.p2p_peer_features.get(pubkey))
+        } else {
+            self.p2p_peer_features.get(pubkey)
+        };
+        peer_features.is_some_and(|features| features.supports_trampoline_routing())
     }
 
     fn check_feature_compatibility(&self, pubkey: &Pubkey) -> ProcessingChannelResult {
