@@ -8721,3 +8721,723 @@ fn terminal_closed_channel_with_stale_inflight_fields_is_evictable() {
         "Closed(WAITING_ONCHAIN_SETTLEMENT) must block eviction until settlement finishes"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn ensure_evicting_idle_64_stalled_confirmations_stays_under_delivery_timeout() {
+    use tokio::sync::Notify;
+
+    struct StallOnConfirmActor {
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Actor for StallOnConfirmActor {
+        type Msg = NetworkActorMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            match message {
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::GetHostedTenantActivity(reply),
+                )) => {
+                    let _ = reply.send(Default::default());
+                }
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::TryStopHostedTenantIfIdle { gate, reply },
+                )) => {
+                    self.release.notified().await;
+                    if gate.is_cancelled() || reply.is_closed() || !gate.try_accept() {
+                        return Ok(());
+                    }
+                    myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                    let _ = reply.send(Ok(()));
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct Scale64Factory {
+        keys: Mutex<HashMap<TenantId, Privkey>>,
+        next_seed: AtomicUsize,
+        release: Arc<Notify>,
+        hanging_id: Mutex<Option<TenantId>>,
+    }
+
+    #[async_trait]
+    impl TenantRuntimeFactory for Scale64Factory {
+        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
+            let mut keys = self.keys.lock().unwrap();
+            let key = keys
+                .entry(tenant_id.clone())
+                .or_insert_with(|| {
+                    let seed = self.next_seed.fetch_add(1, Ordering::Relaxed);
+                    let mut bytes = [0u8; 32];
+                    bytes[..8].copy_from_slice(&(seed as u64).to_le_bytes());
+                    bytes[31] = 1;
+                    Privkey::from(&bytes)
+                })
+                .clone();
+            Ok(HostedTenantRecord {
+                tenant_id: tenant_id.clone(),
+                root_signer_pubkey: None,
+                tenant_pubkey: key.pubkey(),
+                created_at: 42,
+                token_epoch: 0,
+            })
+        }
+
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
+            let is_hanging = self
+                .hanging_id
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|id| id == &record.tenant_id);
+            let actor = if is_hanging {
+                Actor::spawn(None, HangingIdleActor, ()).await.unwrap().0
+            } else {
+                Actor::spawn(
+                    None,
+                    StallOnConfirmActor {
+                        release: Arc::clone(&self.release),
+                    },
+                    (),
+                )
+                .await
+                .unwrap()
+                .0
+            };
+            Ok(HostedTenantRuntime::network_backed(
+                record.tenant_pubkey,
+                actor,
+            ))
+        }
+    }
+
+    let release = Arc::new(Notify::new());
+    let factory = Arc::new(Scale64Factory {
+        keys: Mutex::new(HashMap::new()),
+        next_seed: AtomicUsize::new(1),
+        release: Arc::clone(&release),
+        hanging_id: Mutex::new(None),
+    });
+    let mut supervisor = TenantSupervisor::new(factory.clone(), 64);
+    let mut records = Vec::new();
+    for i in 0..64 {
+        let rec = supervisor
+            .provision(&TenantId::new(format!("scale64-{i}")).unwrap())
+            .unwrap();
+        if i == 0 {
+            *factory.hanging_id.lock().unwrap() = Some(rec.tenant_id.clone());
+        }
+        supervisor.ensure(&rec).await.unwrap();
+        records.push(rec);
+    }
+    let extra = supervisor
+        .provision(&TenantId::new("scale64-extra").unwrap())
+        .unwrap();
+
+    // 1 hanging probe + 63 stalled confirmations must stay bounded around ~1s (probe 500ms +
+    // shared stop_deadline 500ms), never 32s (> 15s DELIVERY_CALL_TIMEOUT_MS).
+    let started = tokio::time::Instant::now();
+    let err = supervisor.ensure(&extra).await.unwrap_err();
+    assert!(err.contains("active tenant limit 64 reached"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1_500),
+        "64-tenant stalled eviction pass exceeded shared budget: elapsed={:?}",
+        started.elapsed()
+    );
+    release.notify_waiters();
+    assert_eq!(supervisor.active_count(), 64);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ensure_evicting_idle_stalled_oldest_confirmation_does_not_starve_idle_fallback() {
+    use tokio::sync::Notify;
+
+    enum Behavior {
+        StallConfirm(Arc<Notify>),
+        SlowProbeThenBusy(Duration),
+        SlowProbeIdle(Duration),
+        Noop,
+    }
+
+    struct CustomActor {
+        behavior: Behavior,
+    }
+
+    #[async_trait]
+    impl Actor for CustomActor {
+        type Msg = NetworkActorMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            match message {
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::GetHostedTenantActivity(reply),
+                )) => match &self.behavior {
+                    Behavior::SlowProbeThenBusy(delay) | Behavior::SlowProbeIdle(delay) => {
+                        tokio::time::sleep(*delay).await;
+                        let _ = reply.send(Default::default());
+                    }
+                    _ => {
+                        let _ = reply.send(Default::default());
+                    }
+                },
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::TryStopHostedTenantIfIdle { gate, reply },
+                )) => match &self.behavior {
+                    Behavior::StallConfirm(release) => {
+                        release.notified().await;
+                        if gate.is_cancelled() || reply.is_closed() || !gate.try_accept() {
+                            return Ok(());
+                        }
+                        myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                        let _ = reply.send(Ok(()));
+                    }
+                    Behavior::SlowProbeThenBusy(_) => {
+                        let _ = reply.send(Err("hosted tenant runtime is busy".to_string()));
+                    }
+                    Behavior::SlowProbeIdle(_) | Behavior::Noop => {
+                        if gate.is_cancelled() || reply.is_closed() || !gate.try_accept() {
+                            return Ok(());
+                        }
+                        myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                        let _ = reply.send(Ok(()));
+                    }
+                },
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct FallbackFactory {
+        keys: Mutex<HashMap<TenantId, Privkey>>,
+        next_seed: AtomicUsize,
+        behaviors: Mutex<HashMap<TenantId, Box<dyn Fn() -> Behavior + Send + Sync>>>,
+        spawned: Mutex<HashMap<TenantId, ActorRef<NetworkActorMessage>>>,
+    }
+
+    impl FallbackFactory {
+        fn new() -> Self {
+            Self {
+                keys: Mutex::new(HashMap::new()),
+                next_seed: AtomicUsize::new(70),
+                behaviors: Mutex::new(HashMap::new()),
+                spawned: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TenantRuntimeFactory for FallbackFactory {
+        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
+            let mut keys = self.keys.lock().unwrap();
+            let key = keys
+                .entry(tenant_id.clone())
+                .or_insert_with(|| {
+                    let seed = self.next_seed.fetch_add(1, Ordering::Relaxed) as u8;
+                    Privkey::from(&[seed; 32])
+                })
+                .clone();
+            Ok(HostedTenantRecord {
+                tenant_id: tenant_id.clone(),
+                root_signer_pubkey: None,
+                tenant_pubkey: key.pubkey(),
+                created_at: 42,
+                token_epoch: 0,
+            })
+        }
+
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
+            let behavior = self
+                .behaviors
+                .lock()
+                .unwrap()
+                .get(&record.tenant_id)
+                .map(|f| f())
+                .unwrap_or(Behavior::Noop);
+            let actor = Actor::spawn(None, CustomActor { behavior }, ())
+                .await
+                .unwrap()
+                .0;
+            self.spawned
+                .lock()
+                .unwrap()
+                .insert(record.tenant_id.clone(), actor.clone());
+            Ok(HostedTenantRuntime::network_backed(
+                record.tenant_pubkey,
+                actor,
+            ))
+        }
+    }
+
+    // Subcase A: Oldest candidate A replies idle on probe then STALLS on TryStopHostedTenantIfIdle.
+    // Per-candidate confirmation cap (250ms) prevents A from eating the full 500ms stop_deadline
+    // so healthy idle B is evicted and C activates cleanly.
+    let release = Arc::new(Notify::new());
+    let factory = Arc::new(FallbackFactory::new());
+    let mut sup1 = TenantSupervisor::new(factory.clone(), 2);
+    let a1 = sup1.provision(&TenantId::new("cap-a").unwrap()).unwrap();
+    let b1 = sup1.provision(&TenantId::new("cap-b").unwrap()).unwrap();
+    let c1 = sup1.provision(&TenantId::new("cap-c").unwrap()).unwrap();
+    let release_clone = Arc::clone(&release);
+    factory.behaviors.lock().unwrap().insert(
+        a1.tenant_id.clone(),
+        Box::new(move || Behavior::StallConfirm(Arc::clone(&release_clone))),
+    );
+    sup1.ensure(&a1).await.unwrap();
+    sup1.ensure(&b1).await.unwrap();
+
+    sup1.ensure(&c1)
+        .await
+        .expect("stalled oldest candidate A must not starve healthy idle B");
+    assert!(sup1.is_active(&a1.tenant_id));
+    assert!(!sup1.is_active(&b1.tenant_id));
+    assert!(sup1.is_active(&c1.tenant_id));
+    release.notify_waiters();
+    let a1_actor = factory
+        .spawned
+        .lock()
+        .unwrap()
+        .get(&a1.tenant_id)
+        .cloned()
+        .unwrap();
+    ractor::call_t!(
+        a1_actor,
+        |reply| NetworkActorMessage::Fiber(FiberActorMessage::new_command(
+            FiberActorCommand::GetHostedTenantActivity(reply),
+        )),
+        1_000
+    )
+    .expect("cancelled stalled A must stay alive");
+
+    // Subcase B: A replies idle at 400ms then turns busy; B replies idle at 520ms (past the
+    // 500ms probe deadline, but well inside stop_deadline = 900ms). Because inner probe timeout
+    // spans both phases, resumed probing still collects B and activates C.
+    let mut sup2 = TenantSupervisor::new(factory.clone(), 2);
+    let a2 = sup2.provision(&TenantId::new("hor-a").unwrap()).unwrap();
+    let b2 = sup2.provision(&TenantId::new("hor-b").unwrap()).unwrap();
+    let c2 = sup2.provision(&TenantId::new("hor-c").unwrap()).unwrap();
+    factory.behaviors.lock().unwrap().insert(
+        a2.tenant_id.clone(),
+        Box::new(|| Behavior::SlowProbeThenBusy(Duration::from_millis(400))),
+    );
+    factory.behaviors.lock().unwrap().insert(
+        b2.tenant_id.clone(),
+        Box::new(|| Behavior::SlowProbeIdle(Duration::from_millis(520))),
+    );
+    sup2.ensure(&a2).await.unwrap();
+    sup2.ensure(&b2).await.unwrap();
+
+    sup2.ensure(&c2)
+        .await
+        .expect("fallback probe must survive past t=500ms while stop_deadline remains open");
+    assert!(sup2.is_active(&a2.tenant_id));
+    assert!(!sup2.is_active(&b2.tenant_id));
+    assert!(sup2.is_active(&c2.tenant_id));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ensure_evicting_idle_reaps_candidate_stopping_during_probe_without_evicting_healthy_tenant(
+) {
+    struct StopOnProbeActor;
+
+    #[async_trait]
+    impl Actor for StopOnProbeActor {
+        type Msg = NetworkActorMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            if let NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::GetHostedTenantActivity(reply),
+            )) = message
+            {
+                // Drop reply BEFORE `myself.stop` finishes transitioning ActorStatus::Stopping,
+                // reproducing the ractor MessagingErr-before-Stopping window during probing.
+                drop(reply);
+                myself.stop(Some("stopped during probe".to_string()));
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        }
+    }
+
+    struct StopOnProbeFactory {
+        keys: Mutex<HashMap<TenantId, Privkey>>,
+        next_seed: AtomicUsize,
+        stop_on_probe: Mutex<HashSet<TenantId>>,
+    }
+
+    #[async_trait]
+    impl TenantRuntimeFactory for StopOnProbeFactory {
+        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
+            let mut keys = self.keys.lock().unwrap();
+            let key = keys
+                .entry(tenant_id.clone())
+                .or_insert_with(|| {
+                    let seed = self.next_seed.fetch_add(1, Ordering::Relaxed) as u8;
+                    Privkey::from(&[seed; 32])
+                })
+                .clone();
+            Ok(HostedTenantRecord {
+                tenant_id: tenant_id.clone(),
+                root_signer_pubkey: None,
+                tenant_pubkey: key.pubkey(),
+                created_at: 42,
+                token_epoch: 0,
+            })
+        }
+
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
+            let should_stop = self
+                .stop_on_probe
+                .lock()
+                .unwrap()
+                .contains(&record.tenant_id);
+            let actor = if should_stop {
+                Actor::spawn(None, StopOnProbeActor, ()).await.unwrap().0
+            } else {
+                Actor::spawn(None, NoopNetworkActor, ()).await.unwrap().0
+            };
+            Ok(HostedTenantRuntime::network_backed(
+                record.tenant_pubkey,
+                actor,
+            ))
+        }
+    }
+
+    let factory = Arc::new(StopOnProbeFactory {
+        keys: Mutex::new(HashMap::new()),
+        next_seed: AtomicUsize::new(90),
+        stop_on_probe: Mutex::new(HashSet::new()),
+    });
+
+    // Subcase A (capacity 1): A stops during GetHostedTenantActivity -> must be reaped and B starts.
+    let mut sup1 = TenantSupervisor::new(factory.clone(), 1);
+    let a1 = sup1
+        .provision(&TenantId::new("probe-die-a1").unwrap())
+        .unwrap();
+    let b1 = sup1
+        .provision(&TenantId::new("probe-die-b1").unwrap())
+        .unwrap();
+    factory
+        .stop_on_probe
+        .lock()
+        .unwrap()
+        .insert(a1.tenant_id.clone());
+    sup1.ensure(&a1).await.unwrap();
+
+    let outcome1 = sup1.ensure_evicting_idle(&b1, |_| true).await;
+    assert!(
+        outcome1.result.is_ok(),
+        "candidate stopping during probe must be reaped before capacity check: {:?}",
+        outcome1.result
+    );
+    assert_eq!(outcome1.evicted, vec![a1.tenant_id.clone()]);
+    assert!(!sup1.is_active(&a1.tenant_id));
+    assert!(sup1.is_active(&b1.tenant_id));
+
+    // Subcase B (capacity 2): older LRU A stops during probe while newer B is healthy idle.
+    // Reaping dead A BEFORE confirmation must keep healthy B active and activate C!
+    let mut sup2 = TenantSupervisor::new(factory.clone(), 2);
+    let a2 = sup2
+        .provision(&TenantId::new("probe-die-a2").unwrap())
+        .unwrap();
+    let b2 = sup2
+        .provision(&TenantId::new("probe-die-b2").unwrap())
+        .unwrap();
+    let c2 = sup2
+        .provision(&TenantId::new("probe-die-c2").unwrap())
+        .unwrap();
+    factory
+        .stop_on_probe
+        .lock()
+        .unwrap()
+        .insert(a2.tenant_id.clone());
+    sup2.ensure(&a2).await.unwrap();
+    sup2.ensure(&b2).await.unwrap();
+
+    let outcome2 = sup2.ensure_evicting_idle(&c2, |_| true).await;
+    assert!(outcome2.result.is_ok(), "{:?}", outcome2.result);
+    assert_eq!(
+        outcome2.evicted,
+        vec![a2.tenant_id.clone()],
+        "only dead A must be reaped; healthy B must NOT be evicted"
+    );
+    assert!(!sup2.is_active(&a2.tenant_id));
+    assert!(sup2.is_active(&b2.tenant_id));
+    assert!(sup2.is_active(&c2.tenant_id));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ensure_evicting_idle_checks_supervisor_and_factory_prior_teardown_before_evicting_healthy_tenant(
+) {
+    struct SlowPostStopActor {
+        post_stop_delay: Duration,
+    }
+
+    #[async_trait]
+    impl Actor for SlowPostStopActor {
+        type Msg = NetworkActorMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn post_stop(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            tokio::time::sleep(self.post_stop_delay).await;
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            match message {
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::GetHostedTenantActivity(reply),
+                )) => {
+                    let _ = reply.send(Default::default());
+                }
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::TryStopHostedTenantIfIdle { gate, reply },
+                )) => {
+                    if gate.is_cancelled() || reply.is_closed() || !gate.try_accept() {
+                        return Ok(());
+                    }
+                    myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                    let _ = reply.send(Ok(()));
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct TeardownOrderFactory {
+        keys: Mutex<HashMap<TenantId, Privkey>>,
+        next_seed: AtomicUsize,
+        slow_stop_tenants: Mutex<HashSet<TenantId>>,
+        factory_stopping_tenants: Mutex<HashSet<TenantId>>,
+        starts: Mutex<HashMap<TenantId, usize>>,
+        spawned: Mutex<HashMap<TenantId, ActorRef<NetworkActorMessage>>>,
+    }
+
+    #[async_trait]
+    impl TenantRuntimeFactory for TeardownOrderFactory {
+        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
+            let mut keys = self.keys.lock().unwrap();
+            let key = keys
+                .entry(tenant_id.clone())
+                .or_insert_with(|| {
+                    let seed = self.next_seed.fetch_add(1, Ordering::Relaxed) as u8;
+                    Privkey::from(&[seed; 32])
+                })
+                .clone();
+            Ok(HostedTenantRecord {
+                tenant_id: tenant_id.clone(),
+                root_signer_pubkey: None,
+                tenant_pubkey: key.pubkey(),
+                created_at: 42,
+                token_epoch: 0,
+            })
+        }
+
+        async fn wait_for_prior_teardown(&self, tenant_id: &TenantId) -> Result<(), String> {
+            if self
+                .factory_stopping_tenants
+                .lock()
+                .unwrap()
+                .contains(tenant_id)
+            {
+                return Err(format!("hosted tenant {tenant_id} is still stopping"));
+            }
+            Ok(())
+        }
+
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
+            *self
+                .starts
+                .lock()
+                .unwrap()
+                .entry(record.tenant_id.clone())
+                .or_default() += 1;
+            let slow = self
+                .slow_stop_tenants
+                .lock()
+                .unwrap()
+                .contains(&record.tenant_id);
+            let actor = if slow {
+                Actor::spawn(
+                    None,
+                    SlowPostStopActor {
+                        post_stop_delay: Duration::from_secs(5),
+                    },
+                    (),
+                )
+                .await
+                .unwrap()
+                .0
+            } else {
+                Actor::spawn(None, NoopNetworkActor, ()).await.unwrap().0
+            };
+            self.spawned
+                .lock()
+                .unwrap()
+                .insert(record.tenant_id.clone(), actor.clone());
+            Ok(HostedTenantRuntime::network_backed(
+                record.tenant_pubkey,
+                actor,
+            ))
+        }
+    }
+
+    let factory = Arc::new(TeardownOrderFactory {
+        keys: Mutex::new(HashMap::new()),
+        next_seed: AtomicUsize::new(110),
+        slow_stop_tenants: Mutex::new(HashSet::new()),
+        factory_stopping_tenants: Mutex::new(HashSet::new()),
+        starts: Mutex::new(HashMap::new()),
+        spawned: Mutex::new(HashMap::new()),
+    });
+
+    // Subcase A: A is still in supervisor.stopping (5s post_stop), healthy B is active (cap 1).
+    // Re-activating A must fail BEFORE evicting healthy B.
+    let mut sup = TenantSupervisor::new(factory.clone(), 1);
+    let a = sup.provision(&TenantId::new("slow-a").unwrap()).unwrap();
+    let b = sup.provision(&TenantId::new("healthy-b").unwrap()).unwrap();
+    factory
+        .slow_stop_tenants
+        .lock()
+        .unwrap()
+        .insert(a.tenant_id.clone());
+    sup.ensure(&a).await.unwrap();
+    assert!(sup.evict(&a.tenant_id).await.unwrap());
+    sup.ensure(&b).await.unwrap();
+
+    let outcome = sup.ensure_evicting_idle(&a, |_| true).await;
+    let err = outcome
+        .result
+        .expect_err("re-activating still-stopping A must fail");
+    assert!(err.contains("is still stopping"), "{err}");
+    assert!(
+        outcome.evicted.is_empty(),
+        "healthy B must NOT be evicted when target A is still stopping: {:?}",
+        outcome.evicted
+    );
+    assert!(sup.is_active(&b.tenant_id));
+    assert_eq!(sup.active_count(), 1);
+
+    // Subcase B: Factory reports prior failed-start teardown still stopping for C (cap 1, B active).
+    // Must fail BEFORE evicting healthy B.
+    let c = sup
+        .provision(&TenantId::new("factory-stop-c").unwrap())
+        .unwrap();
+    factory
+        .factory_stopping_tenants
+        .lock()
+        .unwrap()
+        .insert(c.tenant_id.clone());
+    let outcome_b = sup.ensure_evicting_idle(&c, |_| true).await;
+    let err_b = outcome_b
+        .result
+        .expect_err("factory still-stopping C must fail before evicting B");
+    assert!(err_b.contains("is still stopping"), "{err_b}");
+    assert!(outcome_b.evicted.is_empty());
+    assert!(sup.is_active(&b.tenant_id));
+    assert_eq!(sup.active_count(), 1);
+
+    // Subcase C: Target D is in self.runtimes with status Stopping (5s post_stop).
+    // remove_stopped_runtimes() must move D into self.stopping FIRST, then wait_for_prior_teardown
+    // rejects without calling factory.start(&D) a second time.
+    let mut sup2 = TenantSupervisor::new(factory.clone(), 1);
+    let d = sup2
+        .provision(&TenantId::new("self-stop-d").unwrap())
+        .unwrap();
+    factory
+        .slow_stop_tenants
+        .lock()
+        .unwrap()
+        .insert(d.tenant_id.clone());
+    sup2.ensure(&d).await.unwrap();
+    assert_eq!(factory.starts.lock().unwrap().get(&d.tenant_id), Some(&1));
+    let d_actor = factory
+        .spawned
+        .lock()
+        .unwrap()
+        .get(&d.tenant_id)
+        .cloned()
+        .unwrap();
+    d_actor.stop(Some("self stopping".to_string()));
+    tokio::task::yield_now().await;
+
+    let outcome_c = sup2.ensure_evicting_idle(&d, |_| true).await;
+    let err_c = outcome_c
+        .result
+        .expect_err("self-stopping D in runtimes must be moved to stopping and rejected");
+    assert!(err_c.contains("is still stopping"), "{err_c}");
+    assert_eq!(outcome_c.evicted, vec![d.tenant_id.clone()]);
+    assert_eq!(
+        factory.starts.lock().unwrap().get(&d.tenant_id),
+        Some(&1),
+        "must NOT spawn a duplicate actor while prior D is still stopping"
+    );
+}
