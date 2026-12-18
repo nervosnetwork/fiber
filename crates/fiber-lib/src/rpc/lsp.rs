@@ -65,7 +65,9 @@ trait LspRpc {
     /// Retrieves durable delivery state for a hosted incoming payment.
     ///
     /// Returns the active incoming-TLC execution when present, otherwise the
-    /// most recently updated final execution for the payment hash.
+    /// most recently updated final execution for the payment hash. When multiple
+    /// tenants share a payment hash, pass `tenant_id` to scope the lookup to a
+    /// specific hosted tenant.
     #[method(name = "lsp_get_payment_delivery")]
     async fn lsp_get_payment_delivery(
         &self,
@@ -189,11 +191,12 @@ impl LspRpcServer for LspRpcServerImpl {
         params: LspPaymentHashParams,
     ) -> Result<LspPaymentDelivery, ErrorObjectOwned> {
         let payment_hash = params.payment_hash.into();
-        call!(
-            self.actor,
-            LspServiceMessage::GetPaymentDelivery,
-            payment_hash
-        )
+        let tenant_id = params.tenant_id.map(TenantId::new).transpose().rpc_err()?;
+        call!(self.actor, |reply| LspServiceMessage::GetPaymentDelivery {
+            payment_hash,
+            tenant_id,
+            reply,
+        })
         .rpc_err()?
         .rpc_err()?
         .map(Into::into)

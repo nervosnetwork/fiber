@@ -56,8 +56,13 @@ share one Fiber database. `NodeNamespace::lsp_metadata()` and
 runtime files, including the LSP-held protocol key, live under
 `$BASE_DIR/lsp/tenants/<tenant-id>`. `TenantRegistry` persists identities and
 channel bindings; `TenantSupervisor` tracks only active actors. The active
-runtime count is bounded, and eviction is explicit and denied while relevant
-payments, TLCs, channel operations, or deliveries are still live. A cold tenant
+runtime count is bounded: in addition to explicit eviction, activating a cold
+tenant at capacity automatically evicts least-recently-used idle runtimes.
+Eviction (both automatic and explicit) is denied for any tenant with busy
+runtime activity (live payments, active TLCs, or pending/in-progress channel
+operations), outstanding RPC leases, or pending payment deliveries; if no active
+tenant is eligible at capacity, activation fails with an active-tenant-limit
+error. A cold tenant
 can be activated again without losing its stored state. A tenant can bind
 multiple private channels, including channels for different assets.
 The host keeps watchtower rows for admitted private channels even when their
@@ -287,14 +292,21 @@ LSP reconciles non-final records with the **exact** upstream channel and TLC,
 the payment session, and the persisted settlement state before resuming.
 
 The delivery key is `(incoming_channel_id, incoming_tlc_id)`, not merely the
-payment hash. A separate hash index finds the invoice/delivery. Hosted
-downstream payment sessions use the real payment hash plus an optional
-`UpstreamTlcKey` so another same-hash payment cannot donate its outcome to
-this delivery. Ordinary payment sessions retain their hash-only identity.
-Only one active incoming hosted execution for a payment hash is accepted; a
-second incoming part is not aggregated. One accepted upstream TLC can,
-however, be split into multiple **downstream** parts using existing MPP sender
-logic. These are different directions of MPP support.
+payment hash. A separate tenant-scoped hash index
+`(payment_hash, tenant_pubkey, incoming_channel_id, incoming_tlc_id)` finds the
+invoice/delivery. Hosted downstream payment sessions use the real payment hash
+plus an optional `UpstreamTlcKey` so another same-hash payment cannot donate
+its outcome to this delivery. Ordinary payment sessions retain their hash-only
+identity. Only one active incoming hosted execution per tenant and payment hash
+is accepted; a second incoming part for the same tenant is not aggregated, while
+different tenants may independently have active deliveries for the same payment
+hash. One accepted upstream TLC can, however, be split into multiple
+**downstream** parts using existing MPP sender logic. These are different
+directions of MPP support. When querying `lsp_get_payment_delivery`, operators
+can pass an optional `tenant_id` to scope the lookup to a specific tenant; if
+`tenant_id` is omitted and multiple tenants have active deliveries for the same
+payment hash, the RPC returns an ambiguity error asking the caller to specify
+`tenant_id`.
 
 ## Configuration and operating boundaries
 

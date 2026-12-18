@@ -31,6 +31,11 @@
 //! question; the tests exist so that forgetting to give a handler the inputs
 //! fails CI instead of leaking public state silently.
 
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::{anyhow, bail};
 #[cfg(not(target_arch = "wasm32"))]
@@ -75,6 +80,39 @@ pub(crate) type LspActorHandle = Option<UnavailableLspActor>;
 #[derive(Clone, Debug)]
 pub enum UnavailableLspActor {}
 
+/// RAII lease tracking an in-flight RPC reference to a hosted tenant runtime.
+///
+/// Cloning increments the shared counter and dropping decrements it so the
+/// supervisor will not evict the runtime as idle while an RPC is mid-flight
+/// (e.g. awaiting watchtower admission before dispatching an actor command).
+#[derive(Debug)]
+pub(crate) struct TenantRuntimeLease {
+    active_leases: Arc<AtomicUsize>,
+}
+
+impl TenantRuntimeLease {
+    #[cfg_attr(not(feature = "lsp"), allow(dead_code))]
+    pub(crate) fn acquire(active_leases: Arc<AtomicUsize>) -> Self {
+        active_leases.fetch_add(1, Ordering::AcqRel);
+        Self { active_leases }
+    }
+}
+
+impl Clone for TenantRuntimeLease {
+    fn clone(&self) -> Self {
+        self.active_leases.fetch_add(1, Ordering::AcqRel);
+        Self {
+            active_leases: Arc::clone(&self.active_leases),
+        }
+    }
+}
+
+impl Drop for TenantRuntimeLease {
+    fn drop(&mut self) {
+        self.active_leases.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Tenant-scoped handles used by the authenticated LSP RPC facade.
 ///
 /// Lives here rather than in the LSP module so the RPC layer keeps its signature
@@ -89,6 +127,7 @@ pub struct HostedTenantRpcContext {
     pub(crate) fiber_actor: FiberActorRef,
     pub(crate) public_node_id: Pubkey,
     pub(crate) store: Store,
+    pub(crate) runtime_lease: Option<TenantRuntimeLease>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -36,6 +36,10 @@ pub struct RegisterLspTenantParams {
 pub struct LspPaymentHashParams {
     /// Payment hash of the hosted invoice.
     pub payment_hash: Hash256,
+    /// Optional hosted tenant identifier to disambiguate deliveries when multiple
+    /// tenants share the same payment hash.
+    #[serde(default)]
+    pub tenant_id: Option<String>,
 }
 
 /// Current in-process state of a hosted tenant runtime.

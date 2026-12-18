@@ -544,15 +544,26 @@ impl Actor for NoopNetworkActor {
 
     async fn handle(
         &self,
-        _myself: ActorRef<Self::Msg>,
+        myself: ActorRef<Self::Msg>,
         message: Self::Msg,
         _state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        if let NetworkActorMessage::Fiber(FiberActorMessage::Command(
-            FiberActorCommand::GetHostedTenantActivity(reply),
-        )) = message
-        {
-            let _ = reply.send(Default::default());
+        match message {
+            NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::GetHostedTenantActivity(reply),
+            )) => {
+                let _ = reply.send(Default::default());
+            }
+            NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::TryStopHostedTenantIfIdle { gate, reply },
+            )) => {
+                if gate.is_cancelled() || reply.is_closed() || !gate.try_accept() {
+                    return Ok(());
+                }
+                myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                let _ = reply.send(Ok(()));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -608,15 +619,25 @@ impl Actor for BusyNetworkActor {
         message: Self::Msg,
         _state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        if let NetworkActorMessage::Fiber(FiberActorMessage::Command(
-            FiberActorCommand::GetHostedTenantActivity(reply),
-        )) = message
-        {
-            let _ = reply.send(HostedTenantActivity {
-                inflight_payments: 1,
-                active_tlcs: 2,
-                pending_channel_operations: 3,
-            });
+        match message {
+            NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::GetHostedTenantActivity(reply),
+            )) => {
+                let _ = reply.send(HostedTenantActivity {
+                    inflight_payments: 1,
+                    active_tlcs: 2,
+                    pending_channel_operations: 3,
+                });
+            }
+            NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::TryStopHostedTenantIfIdle { reply, .. },
+            )) => {
+                let _ = reply.send(Err(
+                    "hosted tenant runtime is busy: 1 in-flight payments, 2 active TLCs, 3 pending channel operations"
+                        .to_string(),
+                ));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -717,16 +738,13 @@ async fn tenant_supervisor_hydrates_evicts_and_enforces_capacity() {
     supervisor.ensure(&u1).await.unwrap();
     assert_eq!(starts.load(Ordering::Relaxed), 1);
     assert_eq!(supervisor.active_count(), 1);
-    assert_eq!(
-        supervisor.ensure(&u2).await,
-        Err("active tenant limit 1 reached".to_string())
-    );
-
-    assert!(supervisor.evict(&u1.tenant_id).await.unwrap());
-    assert!(!supervisor.is_active(&u1.tenant_id));
+    // Idle u1 is automatically evicted when u2 activates at capacity 1.
     supervisor.ensure(&u2).await.unwrap();
+    assert!(!supervisor.is_active(&u1.tenant_id));
     assert!(supervisor.is_active(&u2.tenant_id));
     assert_eq!(starts.load(Ordering::Relaxed), 2);
+    assert!(supervisor.evict(&u2.tenant_id).await.unwrap());
+    assert!(!supervisor.is_active(&u2.tenant_id));
 }
 
 #[tokio::test]
@@ -2495,6 +2513,11 @@ impl BufferedDeliveryTest {
     }
 
     async fn online(&self, channel_id: Hash256) {
+        ractor::call!(self.service, |reply| {
+            LspServiceMessage::EnsureTenant(self.tenant.tenant_id.clone(), reply)
+        })
+        .unwrap()
+        .expect("activate tenant before marking channel online");
         self.service
             .send_message(LspServiceMessage::TenantChannelOnline(
                 self.tenant.tenant_pubkey,
@@ -2848,6 +2871,11 @@ async fn cold_tenant_delivery_dispatches_only_after_channel_online() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(dispatches.load(Ordering::Relaxed), 0);
 
+    ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant before channel comes online");
     service
         .send_message(LspServiceMessage::TenantChannelOnline(
             tenant.tenant_pubkey,
@@ -2924,6 +2952,11 @@ async fn offline_tenant_does_not_block_an_online_tenant() {
             u1_channel,
         ))
         .unwrap();
+    ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(u2_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate u2 before channel online");
     service
         .send_message(LspServiceMessage::TenantChannelOnline(
             u2_key.pubkey(),
@@ -2979,6 +3012,11 @@ async fn offline_tenant_does_not_block_an_online_tenant() {
     assert_eq!(starts.load(Ordering::Relaxed), 1);
     assert_eq!(dispatches.load(Ordering::Relaxed), 1);
 
+    ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(u1_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate u1 before channel comes online");
     service
         .send_message(LspServiceMessage::TenantChannelOnline(
             u1_key.pubkey(),
@@ -3400,6 +3438,11 @@ async fn transient_dispatch_failure_returns_to_deferred_and_retries() {
         register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
     let payment_hash = Hash256::from([22; 32]);
     register_test_invoice(&service, tenant_id.clone(), &tenant_key, payment_hash).await;
+    ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant");
     let private_channel_id = Hash256::from([29; 32]);
     service
         .send_message(LspServiceMessage::TenantChannelOnline(
@@ -3464,6 +3507,11 @@ async fn temporary_dispatch_failure_and_payment_outcome_ready_coalesce_to_single
         register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
     let payment_hash = Hash256::from([26; 32]);
     register_test_invoice(&service, tenant_id.clone(), &tenant_key, payment_hash).await;
+    ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant");
     let private_channel_id = Hash256::from([36; 32]);
     service
         .send_message(LspServiceMessage::TenantChannelOnline(
@@ -3564,6 +3612,11 @@ async fn permanent_dispatch_failure_fails_upstream_without_retrying() {
         register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
     let payment_hash = Hash256::from([24; 32]);
     register_test_invoice(&service, tenant_id.clone(), &tenant_key, payment_hash).await;
+    ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant");
     let private_channel_id = Hash256::from([31; 32]);
     service
         .send_message(LspServiceMessage::TenantChannelOnline(
@@ -3632,6 +3685,11 @@ async fn transient_payment_outcome_retries_delivery_before_deadline() {
         register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
     let payment_hash = Hash256::from([25; 32]);
     register_test_invoice(&service, tenant_id.clone(), &tenant_key, payment_hash).await;
+    ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant");
     let private_channel_id = Hash256::from([32; 32]);
     service
         .send_message(LspServiceMessage::TenantChannelOnline(
@@ -3696,10 +3754,11 @@ async fn transient_payment_outcome_retries_delivery_before_deadline() {
             ))
             .unwrap();
         // The query is ordered after the notification in the service mailbox.
-        let after = ractor::call!(service, |reply| LspServiceMessage::GetPaymentDelivery(
+        let after = ractor::call!(service, |reply| LspServiceMessage::GetPaymentDelivery {
             payment_hash,
-            reply
-        ))
+            tenant_id: None,
+            reply,
+        })
         .unwrap()
         .unwrap()
         .unwrap();
@@ -3759,6 +3818,11 @@ async fn permanent_payment_outcomes_settle_upstream_without_redispatch() {
     let lsp_key = Privkey::from(&[9; 32]);
     let tenant_id =
         register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
+    ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant");
     let private_channel_id = Hash256::from([33; 32]);
     service
         .send_message(LspServiceMessage::TenantChannelOnline(
@@ -4723,6 +4787,7 @@ async fn hosted_channel_admission_quota_releases_closed_channels_enforces_global
                 fiber_actor: crate::fiber::FiberActorRef::from_network(&actor),
                 store: tenant_store,
                 config: crate::FiberConfig::default(),
+                runtime_lease: None,
             };
             Ok(
                 HostedTenantRuntime::network_backed(record.tenant_pubkey, actor)
@@ -5375,6 +5440,7 @@ async fn hosted_channel_admission_quota_serializes_concurrent_opens_and_releases
                 fiber_actor: crate::fiber::FiberActorRef::from_network(&actor),
                 store: tenant_store,
                 config: crate::FiberConfig::default(),
+                runtime_lease: None,
             };
             Ok(
                 HostedTenantRuntime::network_backed(record.tenant_pubkey, actor)
@@ -6340,6 +6406,11 @@ async fn accept_trampoline_delivery_skips_when_reply_port_is_closed() {
         register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
     let payment_hash = Hash256::from([0x51; 32]);
     register_test_invoice(&service, tenant_id.clone(), &tenant_key, payment_hash).await;
+    ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant before marking channel online");
     let private_channel_id = Hash256::from([0x52; 32]);
     service
         .send_message(LspServiceMessage::TenantChannelOnline(
@@ -6554,4 +6625,2819 @@ async fn non_hosted_trampoline_delivery_port_bypasses_stalled_lsp_past_timeout()
     release.notify_one();
     ensure_task.await.unwrap();
     service.stop_and_wait(None, None).await.unwrap();
+}
+
+struct HangingIdleActor;
+
+#[async_trait]
+impl Actor for HangingIdleActor {
+    type Msg = NetworkActorMessage;
+    type State = (
+        Vec<ractor::RpcReplyPort<HostedTenantActivity>>,
+        Vec<ractor::RpcReplyPort<Result<(), String>>>,
+    );
+    type Arguments = ();
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<Self::Msg>,
+        _: (),
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok((Vec::new(), Vec::new()))
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        match message {
+            NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::GetHostedTenantActivity(reply),
+            )) => {
+                // Keep the reply port alive so `is_actor_idle_within` genuinely waits until timeout.
+                state.0.push(reply);
+            }
+            NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::TryStopHostedTenantIfIdle { reply, .. },
+            )) => {
+                state.1.push(reply);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum TestRuntimeMode {
+    Noop,
+    Hanging,
+    BecomesBusyAfterProbe(Arc<AtomicBool>),
+    DelayedNamedStop { name_prefix: String },
+    FailStart(String),
+}
+
+struct TestRuntimeFactory {
+    keys: Mutex<HashMap<TenantId, Privkey>>,
+    next_seed: AtomicUsize,
+    default_mode: TestRuntimeMode,
+    modes: Mutex<HashMap<TenantId, TestRuntimeMode>>,
+}
+
+impl TestRuntimeFactory {
+    fn new() -> Self {
+        Self::with_default_mode(TestRuntimeMode::Noop)
+    }
+
+    fn with_default_mode(default_mode: TestRuntimeMode) -> Self {
+        Self {
+            keys: Mutex::new(HashMap::new()),
+            next_seed: AtomicUsize::new(1),
+            default_mode,
+            modes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn set_mode(&self, tenant_id: TenantId, mode: TestRuntimeMode) {
+        self.modes.lock().unwrap().insert(tenant_id, mode);
+    }
+
+    fn key_for(&self, tenant_id: &TenantId) -> Privkey {
+        let mut keys = self.keys.lock().unwrap();
+        keys.entry(tenant_id.clone())
+            .or_insert_with(|| {
+                let seed = self.next_seed.fetch_add(1, Ordering::Relaxed) as u8;
+                Privkey::from(&[seed; 32])
+            })
+            .clone()
+    }
+}
+
+#[async_trait]
+impl TenantRuntimeFactory for TestRuntimeFactory {
+    fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
+        let key = self.key_for(tenant_id);
+        Ok(HostedTenantRecord {
+            tenant_id: tenant_id.clone(),
+            root_signer_pubkey: None,
+            tenant_pubkey: key.pubkey(),
+            created_at: 42,
+            token_epoch: 0,
+        })
+    }
+
+    async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
+        let mode = self
+            .modes
+            .lock()
+            .unwrap()
+            .get(&record.tenant_id)
+            .cloned()
+            .unwrap_or_else(|| self.default_mode.clone());
+        let actor = match mode {
+            TestRuntimeMode::Noop => {
+                Actor::spawn(None, NoopNetworkActor, ())
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .0
+            }
+            TestRuntimeMode::Hanging => {
+                Actor::spawn(None, HangingIdleActor, ())
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .0
+            }
+            TestRuntimeMode::BecomesBusyAfterProbe(became_busy) => {
+                Actor::spawn(None, BecomesBusyAfterProbeActor { became_busy }, ())
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .0
+            }
+            TestRuntimeMode::DelayedNamedStop { name_prefix } => {
+                let actor_name = format!("{name_prefix}-{}", record.tenant_id);
+                Actor::spawn(Some(actor_name), DelayedStopActor, ())
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .0
+            }
+            TestRuntimeMode::FailStart(err) => return Err(err),
+        };
+        Ok(HostedTenantRuntime::network_backed(
+            record.tenant_pubkey,
+            actor,
+        ))
+    }
+}
+
+struct BecomesBusyAfterProbeActor {
+    became_busy: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Actor for BecomesBusyAfterProbeActor {
+    type Msg = NetworkActorMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<Self::Msg>,
+        _: (),
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        match message {
+            NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::GetHostedTenantActivity(reply),
+            )) => {
+                // Report idle on the initial probe, then simulate entering ShuttingDown
+                // before eviction confirmation arrives after A times out.
+                let _ = reply.send(Default::default());
+                self.became_busy.store(true, Ordering::Release);
+            }
+            NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::TryStopHostedTenantIfIdle { gate, reply },
+            )) => {
+                if self.became_busy.load(Ordering::Acquire) {
+                    let _ = reply.send(Err("hosted tenant runtime is busy: 0 in-flight payments, 0 active TLCs, 1 pending channel operations".to_string()));
+                } else if !gate.is_cancelled() && !reply.is_closed() && gate.try_accept() {
+                    myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                    let _ = reply.send(Ok(()));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+struct DelayedStopActor;
+
+#[async_trait]
+impl Actor for DelayedStopActor {
+    type Msg = NetworkActorMessage;
+    type State = ();
+    type Arguments = ();
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<Self::Msg>,
+        _: (),
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(())
+    }
+
+    async fn post_stop(
+        &self,
+        _: ActorRef<Self::Msg>,
+        _: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        _: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        match message {
+            NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::GetHostedTenantActivity(reply),
+            )) => {
+                let _ = reply.send(Default::default());
+            }
+            NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::TryStopHostedTenantIfIdle { gate, reply },
+            )) => {
+                if gate.is_cancelled() || reply.is_closed() || !gate.try_accept() {
+                    return Ok(());
+                }
+                myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                let _ = reply.send(Ok(()));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn make_test_lsp_channel(
+    channel_id: Hash256,
+    state: crate::fiber_types::ChannelState,
+) -> crate::fiber::channel::ChannelActorState {
+    let mut channel_state = crate::fiber::tests::create_test_channel_state_with_tlc(
+        channel_id,
+        0,
+        0,
+        Hash256::from([0x11; 32]),
+        None,
+    );
+    channel_state.tlc_state.received_tlcs.tlcs.clear();
+    channel_state.remote_channel_public_keys =
+        Some(channel_state.local_channel_public_keys.clone());
+    channel_state.state = state;
+    channel_state
+}
+
+#[tokio::test(start_paused = true)]
+async fn tenant_supervisor_eviction_pass_respects_shared_deadline() {
+    let factory = Arc::new(TestRuntimeFactory::with_default_mode(
+        TestRuntimeMode::Hanging,
+    ));
+    let mut supervisor = TenantSupervisor::new(factory.clone(), 2);
+    let u1 = factory.provision(&TenantId::new("u1").unwrap()).unwrap();
+    let u2 = factory.provision(&TenantId::new("u2").unwrap()).unwrap();
+    let u3 = factory.provision(&TenantId::new("u3").unwrap()).unwrap();
+
+    supervisor.ensure(&u1).await.unwrap();
+    supervisor.ensure(&u2).await.unwrap();
+
+    let started = tokio::time::Instant::now();
+    let err = supervisor.ensure(&u3).await.unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(
+        err.contains("active tenant limit 2 reached"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(500) && elapsed < Duration::from_millis(900),
+        "eviction pass with two hanging candidates must share the 500ms budget, took {elapsed:?}"
+    );
+    assert!(supervisor.is_active(&u1.tenant_id));
+    assert!(supervisor.is_active(&u2.tenant_id));
+}
+
+#[tokio::test(start_paused = true)]
+async fn tenant_supervisor_hanging_oldest_tenant_does_not_starve_later_idle_candidate() {
+    let u1_id = TenantId::new("u1").unwrap();
+    let factory = Arc::new(TestRuntimeFactory::new());
+    factory.set_mode(u1_id.clone(), TestRuntimeMode::Hanging);
+    let mut supervisor = TenantSupervisor::new(factory.clone(), 2);
+    let u1 = factory.provision(&u1_id).unwrap();
+    let u2 = factory.provision(&TenantId::new("u2").unwrap()).unwrap();
+    let u3 = factory.provision(&TenantId::new("u3").unwrap()).unwrap();
+
+    supervisor.ensure(&u1).await.unwrap();
+    supervisor.ensure(&u2).await.unwrap();
+
+    let started = tokio::time::Instant::now();
+    supervisor
+        .ensure(&u3)
+        .await
+        .expect("idle B must be evicted for C even when oldest tenant A never replies");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "eviction pass must finish within the shared 500ms budget, took {elapsed:?}"
+    );
+    assert!(supervisor.is_active(&u1.tenant_id));
+    assert!(!supervisor.is_active(&u2.tenant_id));
+    assert!(supervisor.is_active(&u3.tenant_id));
+}
+
+#[tokio::test]
+async fn hosted_tenant_eviction_blocks_awaiting_channel_ready_and_allows_idle_channel_ready() {
+    use crate::fiber_types::{
+        AwaitingChannelReadyFlags, AwaitingTxSignaturesFlags, ChannelState, SigningCommitmentFlags,
+    };
+    use crate::lsp::FiberTenantRuntimeFactory;
+    use crate::tests::NetworkNode;
+    use biscuit_auth::KeyPair;
+
+    let public_t = NetworkNode::new_n_interconnected_nodes_with_config(1, |index| {
+        crate::tests::NetworkNodeConfigBuilder::new()
+            .node_name(Some(format!("awaiting-ready-evict-{index}")))
+            .base_dir_prefix(&format!("awaiting-ready-evict-{index}-"))
+            .build()
+    })
+    .await
+    .pop()
+    .expect("one node");
+
+    let root = tempdir().expect("temporary LSP directory");
+    let mut config = lsp_config(root.path().join("lsp"));
+    config.max_active_tenants = 1;
+    let root_actor = crate::tests::get_test_root_actor().await;
+    let runtime_factory = Arc::new(FiberTenantRuntimeFactory::new(
+        public_t.signing_events.clone(),
+        config.clone(),
+        public_t.fiber_config.clone(),
+        public_t.chain_client.clone(),
+        public_t.chain_actor.clone(),
+        public_t.network_actor.clone(),
+        public_t.store.clone(),
+        root_actor.get_cell(),
+        Script::default(),
+    ));
+    let biscuit_root = KeyPair::new();
+    let token_issuer = BiscuitTokenIssuer::from_private_key(
+        &biscuit_root.private().to_prefixed_string(),
+        &biscuit_root.public().to_string(),
+    )
+    .expect("configure test Biscuit issuer");
+    let service = Actor::spawn_linked(
+        None,
+        LspService,
+        LspServiceArgs {
+            config,
+            public_node_id: public_t.pubkey,
+            public_network_actor: public_t.network_actor.clone(),
+            store: public_t.store.namespaced(NodeNamespace::lsp_metadata()),
+            runtime_factory,
+            signing_key: public_t.private_key.clone(),
+            token_issuer,
+            watchtower_store: public_t.store.clone(),
+            signing_events: public_t.signing_events.clone(),
+        },
+        root_actor.get_cell(),
+    )
+    .await
+    .expect("start LSP service")
+    .0;
+
+    let tenant_a_id =
+        register_authenticated_test_tenant(&service, &public_t.private_key, &test_root_signer())
+            .await;
+    let tenant_b_id = register_authenticated_test_tenant(
+        &service,
+        &public_t.private_key,
+        &Privkey::from(&[0x88; 32]),
+    )
+    .await;
+
+    // Activate tenant A and persist an AwaitingChannelReady channel in its store.
+    let tenant_a_ctx = ractor::call!(service, |reply| {
+        LspServiceMessage::GetTenantRpcContext(tenant_a_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant A");
+
+    let channel_id = Hash256::from([0x99; 32]);
+    let mut channel_state = make_test_lsp_channel(channel_id, ChannelState::ChannelReady);
+    let tenant_a_store = public_t
+        .store
+        .namespaced(NodeNamespace::hosted_tenant(tenant_a_id.as_str()));
+
+    // Holding tenant A's RPC context and a clone must block both automatic and explicit eviction
+    // even if the channel itself is idle ChannelReady.
+    tenant_a_store.insert_channel_actor_state_for_test(channel_state.clone());
+    let tenant_a_ctx_clone = tenant_a_ctx.clone();
+
+    let assert_auto_evict_blocked =
+        |service: ActorRef<LspServiceMessage>, target: TenantId, reason: &'static str| async move {
+            let err = match ractor::call!(service, |reply| {
+                LspServiceMessage::GetTenantRpcContext(target, reply)
+            })
+            .unwrap()
+            {
+                Ok(_) => panic!("{reason}"),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("active tenant limit 1 reached"),
+                "unexpected error: {err}"
+            );
+        };
+    let assert_explicit_evict_lease_blocked =
+        |service: ActorRef<LspServiceMessage>, target: TenantId, reason: &'static str| async move {
+            let err = ractor::call!(service, |reply| {
+                LspServiceMessage::EvictTenant(target, reply)
+            })
+            .unwrap()
+            .expect_err(reason);
+            assert!(
+                err.contains("active RPC lease"),
+                "unexpected explicit eviction error: {err}"
+            );
+        };
+
+    assert_auto_evict_blocked(
+        service.clone(),
+        tenant_b_id.clone(),
+        "held RPC context lease must block automatic eviction",
+    )
+    .await;
+    assert_explicit_evict_lease_blocked(
+        service.clone(),
+        tenant_a_id.clone(),
+        "held RPC context lease must block explicit eviction",
+    )
+    .await;
+
+    // Dropping only the original context still leaves the clone's lease active.
+    drop(tenant_a_ctx);
+    assert_auto_evict_blocked(
+        service.clone(),
+        tenant_b_id.clone(),
+        "cloned RPC context lease must still block automatic eviction",
+    )
+    .await;
+    assert_explicit_evict_lease_blocked(
+        service.clone(),
+        tenant_a_id.clone(),
+        "cloned RPC context lease must still block explicit eviction",
+    )
+    .await;
+    drop(tenant_a_ctx_clone);
+
+    // With all RPC leases dropped, each pending handshake state must block automatic eviction.
+    for (state, reason) in [
+        (
+            ChannelState::SigningCommitment(SigningCommitmentFlags::empty()),
+            "SigningCommitment channel must block automatic eviction",
+        ),
+        (
+            ChannelState::AwaitingTxSignatures(AwaitingTxSignaturesFlags::empty()),
+            "AwaitingTxSignatures channel must block automatic eviction",
+        ),
+        (
+            ChannelState::AwaitingChannelReady(AwaitingChannelReadyFlags::empty()),
+            "AwaitingChannelReady channel must block eviction",
+        ),
+    ] {
+        channel_state.state = state;
+        tenant_a_store.insert_channel_actor_state_for_test(channel_state.clone());
+        assert_auto_evict_blocked(service.clone(), tenant_b_id.clone(), reason).await;
+    }
+
+    // Once the channel transitions to idle ChannelReady and all leases are dropped,
+    // tenant A can be automatically evicted for tenant B.
+    channel_state.state = ChannelState::ChannelReady;
+    tenant_a_store.insert_channel_actor_state_for_test(channel_state);
+    let tenant_b_ctx = ractor::call!(service, |reply| {
+        LspServiceMessage::GetTenantRpcContext(tenant_b_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("idle ChannelReady tenant A must be evicted so tenant B can activate");
+
+    // Verify explicit eviction on B is blocked while its lease or a clone is held, then succeeds.
+    let tenant_b_ctx_clone = tenant_b_ctx.clone();
+    assert_explicit_evict_lease_blocked(
+        service.clone(),
+        tenant_b_id.clone(),
+        "held RPC context lease must block explicit eviction",
+    )
+    .await;
+    drop(tenant_b_ctx);
+    assert_explicit_evict_lease_blocked(
+        service.clone(),
+        tenant_b_id.clone(),
+        "cloned RPC context lease must still block explicit eviction",
+    )
+    .await;
+    drop(tenant_b_ctx_clone);
+
+    let evicted_b = ractor::call!(service, |reply| {
+        LspServiceMessage::EvictTenant(tenant_b_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("explicit eviction must succeed after last RPC lease drops");
+    assert_eq!(
+        evicted_b.runtime_status,
+        crate::lsp::TenantRuntimeStatus::Cold
+    );
+
+    service.stop_and_wait(None, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn lsp_service_eviction_clears_ready_tenants_when_replacement_start_fails() {
+    let root = tempdir().expect("temporary directory");
+    let mut config = lsp_config(root.path().join("lsp"));
+    config.max_active_tenants = 1;
+    let store = open_lsp_store(&config);
+    let lsp_key = Privkey::from(&[9; 32]);
+    let factory = Arc::new(TestRuntimeFactory::new());
+    let service = start_test_lsp_service(
+        store.clone(),
+        config,
+        factory.clone(),
+        lsp_key.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+
+    let tenant_a_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
+    let tenant_b_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &Privkey::from(&[0x77; 32])).await;
+    factory.set_mode(
+        tenant_b_id.clone(),
+        TestRuntimeMode::FailStart("simulated tenant B startup failure".to_string()),
+    );
+
+    let status_a = ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_a_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant A");
+    let channel_id = Hash256::from([0xaa; 32]);
+    service
+        .send_message(LspServiceMessage::TenantChannelOnline(
+            status_a.record.tenant_pubkey,
+            channel_id,
+        ))
+        .unwrap();
+
+    // Confirm tenant A is active with an online channel before eviction.
+    let tenants = ractor::call!(service, LspServiceMessage::ListTenants)
+        .unwrap()
+        .unwrap();
+    let status_a_before = tenants
+        .iter()
+        .find(|t| t.record.tenant_id == tenant_a_id)
+        .expect("tenant A listed");
+    assert_eq!(
+        status_a_before.runtime_status,
+        crate::lsp::TenantRuntimeStatus::Active
+    );
+    assert!(
+        status_a_before.channels.iter().any(|ch| ch.online),
+        "tenant A must have an online channel before eviction"
+    );
+
+    // Activating tenant B evicts idle tenant A, then fails inside factory.start(B).
+    let err = ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_b_id.clone(), reply)
+    })
+    .unwrap()
+    .expect_err("tenant B startup must fail");
+    assert!(
+        err.contains("simulated tenant B startup failure"),
+        "unexpected error: {err}"
+    );
+
+    // Tenant A must be Cold with zero online channels (ready_tenants cleared even on start error).
+    let tenants = ractor::call!(service, LspServiceMessage::ListTenants)
+        .unwrap()
+        .unwrap();
+    let status_a_after = tenants
+        .iter()
+        .find(|t| t.record.tenant_id == tenant_a_id)
+        .expect("tenant A listed");
+    assert_eq!(
+        status_a_after.runtime_status,
+        crate::lsp::TenantRuntimeStatus::Cold
+    );
+    assert!(
+        status_a_after.channels.iter().all(|ch| !ch.online),
+        "evicted tenant A must have no online channels after replacement startup failure"
+    );
+
+    service.stop_and_wait(None, None).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn lsp_service_isolates_shared_payment_hash_across_hosted_tenants() {
+    let root = tempdir().expect("temporary directory");
+    let config = lsp_config(root.path().join("lsp"));
+    let store = open_lsp_store(&config);
+    let lsp_key = Privkey::from(&[9; 32]);
+    let factory = Arc::new(TestRuntimeFactory::new());
+    let service = start_test_lsp_service(
+        store.clone(),
+        config,
+        factory.clone(),
+        lsp_key.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+
+    let tenant_a_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
+    let tenant_b_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &Privkey::from(&[0x66; 32])).await;
+
+    let tenants = ractor::call!(service, LspServiceMessage::ListTenants)
+        .unwrap()
+        .unwrap();
+    let record_a = tenants
+        .iter()
+        .find(|t| t.record.tenant_id == tenant_a_id)
+        .expect("tenant A")
+        .record
+        .clone();
+    let record_b = tenants
+        .iter()
+        .find(|t| t.record.tenant_id == tenant_b_id)
+        .expect("tenant B")
+        .record
+        .clone();
+
+    let registry = TenantRegistry::new(store.namespaced(NodeNamespace::lsp_metadata()));
+    registry
+        .bind_channel(&tenant_a_id, Hash256::from([0xc1; 32]), None)
+        .expect("bind channel for tenant A");
+    registry
+        .bind_channel(&tenant_b_id, Hash256::from([0xc2; 32]), None)
+        .expect("bind channel for tenant B");
+
+    let shared_hash = Hash256::from([0x55; 32]);
+    let key_a = factory.key_for(&tenant_a_id);
+    let key_b = factory.key_for(&tenant_b_id);
+    register_test_invoice(&service, tenant_a_id.clone(), &key_a, shared_hash).await;
+    register_test_invoice(&service, tenant_b_id.clone(), &key_b, shared_hash).await;
+
+    let now = crate::now_timestamp_as_millis_u64();
+    let mut req_a = hosted_forwarding_request(&record_a, shared_hash, now);
+    req_a.previous_tlc =
+        PrevTlcInfo::new_with_shared_secret(Hash256::from([0xa1; 32]), 11, 10, [6; 32]);
+    let mut req_b = hosted_forwarding_request(&record_b, shared_hash, now);
+    req_b.previous_tlc =
+        PrevTlcInfo::new_with_shared_secret(Hash256::from([0xb2; 32]), 22, 10, [7; 32]);
+
+    // Both tenants independently admit their own upstream TLC for the same payment_hash.
+    assert_eq!(
+        ractor::call!(service, |reply| {
+            LspServiceMessage::AcceptTrampolineDelivery(req_a.clone(), reply)
+        })
+        .unwrap()
+        .unwrap(),
+        DeliveryDecision::Buffered
+    );
+    assert_eq!(
+        ractor::call!(service, |reply| {
+            LspServiceMessage::AcceptTrampolineDelivery(req_b.clone(), reply)
+        })
+        .unwrap()
+        .unwrap(),
+        DeliveryDecision::Buffered
+    );
+
+    // Tenant-scoped lookups must return each tenant's own delivery.
+    let del_a = ractor::call!(service, |reply| LspServiceMessage::GetPaymentDelivery {
+        payment_hash: shared_hash,
+        tenant_id: Some(tenant_a_id.clone()),
+        reply,
+    })
+    .unwrap()
+    .unwrap()
+    .expect("tenant A delivery");
+    let del_b = ractor::call!(service, |reply| LspServiceMessage::GetPaymentDelivery {
+        payment_hash: shared_hash,
+        tenant_id: Some(tenant_b_id.clone()),
+        reply,
+    })
+    .unwrap()
+    .unwrap()
+    .expect("tenant B delivery");
+    assert_eq!(del_a.tenant_id, tenant_a_id);
+    assert_eq!(del_a.request.previous_tlc.prev_tlc_id, 11);
+    assert_eq!(del_b.tenant_id, tenant_b_id);
+    assert_eq!(del_b.request.previous_tlc.prev_tlc_id, 22);
+
+    // Persist cancellation only in tenant A's store, then notify LspService for tenant A.
+    let tenant_a_store = store.namespaced(NodeNamespace::hosted_tenant(tenant_a_id.as_str()));
+    let inv_a = signed_invoice(&key_a, shared_hash);
+    tenant_a_store
+        .insert_invoice(inv_a, None)
+        .expect("insert tenant A invoice");
+    tenant_a_store
+        .update_invoice_status(&shared_hash, CkbInvoiceStatus::Cancelled)
+        .expect("cancel tenant A invoice");
+    service
+        .send_message(LspServiceMessage::InvoiceCancelled {
+            tenant_id: tenant_a_id.clone(),
+            payment_hash: shared_hash,
+        })
+        .unwrap();
+
+    // The first barrier follows InvoiceCancelled; the second follows the ResumeDelivery
+    // message it enqueues. Under paused time, no 1s retry timer can fire.
+    ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
+    ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
+
+    let current_a = ractor::call!(service, |reply| LspServiceMessage::GetPaymentDelivery {
+        payment_hash: shared_hash,
+        tenant_id: Some(tenant_a_id.clone()),
+        reply,
+    })
+    .unwrap()
+    .unwrap()
+    .expect("tenant A delivery");
+    assert!(
+        matches!(
+            current_a.status,
+            LspPaymentDeliveryStatus::SettlingUpstream {
+                payment_status: PaymentStatus::Failed,
+                ..
+            } | LspPaymentDeliveryStatus::Failed { .. }
+        ),
+        "cancelled tenant A delivery should fail upstream immediately without retry timer, got {:?}",
+        current_a.status
+    );
+
+    let current_b = ractor::call!(service, |reply| LspServiceMessage::GetPaymentDelivery {
+        payment_hash: shared_hash,
+        tenant_id: Some(tenant_b_id.clone()),
+        reply,
+    })
+    .unwrap()
+    .unwrap()
+    .expect("tenant B delivery");
+    assert_eq!(current_b.status, LspPaymentDeliveryStatus::Deferred);
+    assert_eq!(current_b.request.previous_tlc.prev_tlc_id, 22);
+
+    service.stop_and_wait(None, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn tenant_supervisor_evicts_least_recently_used_idle_tenant() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let factory = Arc::new(FakeRuntimeFactory::new(starts));
+    let mut supervisor = TenantSupervisor::new(factory.clone(), 2);
+    let a = factory.provision(&TenantId::new("a").unwrap()).unwrap();
+    let b = factory.provision(&TenantId::new("b").unwrap()).unwrap();
+    let c = factory.provision(&TenantId::new("c").unwrap()).unwrap();
+
+    supervisor.ensure(&a).await.unwrap();
+    supervisor.ensure(&b).await.unwrap();
+    // Touch A so B becomes the least-recently-used idle tenant.
+    supervisor.ensure(&a).await.unwrap();
+
+    let outcome = supervisor.ensure_evicting_idle(&c, |_| true).await;
+    outcome.result.expect("C should activate by evicting B");
+    assert_eq!(outcome.evicted, vec![b.tenant_id.clone()]);
+    assert!(supervisor.is_active(&a.tenant_id));
+    assert!(!supervisor.is_active(&b.tenant_id));
+    assert!(supervisor.is_active(&c.tenant_id));
+}
+
+#[tokio::test]
+async fn lsp_service_automatic_eviction_blocked_by_pending_delivery() {
+    let root = tempdir().expect("temporary directory");
+    let mut config = lsp_config(root.path().join("lsp"));
+    config.max_active_tenants = 1;
+    let store = open_lsp_store(&config);
+    let lsp_key = Privkey::from(&[9; 32]);
+    let factory = Arc::new(TestRuntimeFactory::new());
+    let service = start_test_lsp_service(
+        store.clone(),
+        config,
+        factory.clone(),
+        lsp_key.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+
+    let tenant_a_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
+    let tenant_b_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &Privkey::from(&[0x55; 32])).await;
+
+    let tenants = ractor::call!(service, LspServiceMessage::ListTenants)
+        .unwrap()
+        .unwrap();
+    let record_a = tenants
+        .iter()
+        .find(|t| t.record.tenant_id == tenant_a_id)
+        .expect("tenant A")
+        .record
+        .clone();
+
+    // Activate A and create a pending Deferred delivery for A.
+    ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_a_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant A");
+    let registry = TenantRegistry::new(store.namespaced(NodeNamespace::lsp_metadata()));
+    registry
+        .bind_channel(&tenant_a_id, Hash256::from([0xd1; 32]), None)
+        .expect("bind channel for A");
+    let key_a = factory.key_for(&tenant_a_id);
+    let payment_hash = Hash256::from([0x61; 32]);
+    register_test_invoice(&service, tenant_a_id.clone(), &key_a, payment_hash).await;
+    let now = crate::now_timestamp_as_millis_u64();
+    let req_a = hosted_forwarding_request(&record_a, payment_hash, now);
+    assert_eq!(
+        ractor::call!(service, |reply| {
+            LspServiceMessage::AcceptTrampolineDelivery(req_a, reply)
+        })
+        .unwrap()
+        .unwrap(),
+        DeliveryDecision::Buffered
+    );
+
+    // At capacity 1, activating B must fail because A has a pending delivery.
+    let err = ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_b_id.clone(), reply)
+    })
+    .unwrap()
+    .expect_err("pending delivery must block automatic eviction of tenant A");
+    assert!(
+        err.contains("active tenant limit 1 reached"),
+        "unexpected error: {err}"
+    );
+
+    let tenants = ractor::call!(service, LspServiceMessage::ListTenants)
+        .unwrap()
+        .unwrap();
+    let status_a = tenants
+        .iter()
+        .find(|t| t.record.tenant_id == tenant_a_id)
+        .expect("tenant A");
+    assert_eq!(
+        status_a.runtime_status,
+        crate::lsp::TenantRuntimeStatus::Active
+    );
+
+    service.stop_and_wait(None, None).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn tenant_supervisor_does_not_evict_candidate_that_becomes_busy_during_wait() {
+    let u1_id = TenantId::new("u1").unwrap();
+    let u2_id = TenantId::new("u2").unwrap();
+    let factory = Arc::new(TestRuntimeFactory::new());
+    factory.set_mode(u1_id.clone(), TestRuntimeMode::Hanging);
+    factory.set_mode(
+        u2_id.clone(),
+        TestRuntimeMode::BecomesBusyAfterProbe(Arc::new(AtomicBool::new(false))),
+    );
+    let mut supervisor = TenantSupervisor::new(factory.clone(), 2);
+    let u1 = factory.provision(&u1_id).unwrap();
+    let u2 = factory.provision(&u2_id).unwrap();
+    let u3 = factory.provision(&TenantId::new("u3").unwrap()).unwrap();
+
+    supervisor.ensure(&u1).await.unwrap();
+    supervisor.ensure(&u2).await.unwrap();
+
+    let err = supervisor
+        .ensure(&u3)
+        .await
+        .expect_err("B became busy during wait for A and must not be evicted");
+    assert!(err.contains("active tenant limit 2 reached"));
+    assert!(supervisor.is_active(&u1.tenant_id));
+    assert!(supervisor.is_active(&u2.tenant_id));
+    assert!(!supervisor.is_active(&u3.tenant_id));
+}
+
+#[tokio::test]
+async fn tenant_supervisor_waits_for_named_actor_teardown_before_immediate_restart() {
+    let a_id = TenantId::new("a").unwrap();
+    let b_id = TenantId::new("b").unwrap();
+    let factory = Arc::new(TestRuntimeFactory::with_default_mode(
+        TestRuntimeMode::DelayedNamedStop {
+            name_prefix: format!("named-teardown-{}", crate::gen_rand_sha256_hash()),
+        },
+    ));
+    factory.set_mode(
+        b_id.clone(),
+        TestRuntimeMode::FailStart("simulated B startup failure".to_string()),
+    );
+    let mut supervisor = TenantSupervisor::new(factory.clone(), 1);
+    let a = factory.provision(&a_id).unwrap();
+    let b = factory.provision(&b_id).unwrap();
+
+    supervisor.ensure(&a).await.unwrap();
+    // Evicts named actor A (which sleeps 50ms in post_stop), then fails starting B.
+    let err = supervisor.ensure(&b).await.unwrap_err();
+    assert!(err.contains("simulated B startup failure"));
+    assert!(!supervisor.is_active(&a.tenant_id));
+
+    // Immediately re-activating A must wait for teardown and succeed without a name collision.
+    supervisor
+        .ensure(&a)
+        .await
+        .expect("immediate retry of evicted named tenant must not collide on actor name");
+    assert!(supervisor.is_active(&a.tenant_id));
+}
+
+#[tokio::test]
+async fn lsp_service_ignores_stale_tenant_channel_online_for_cold_tenant() {
+    let root = tempdir().expect("temporary directory");
+    let config = lsp_config(root.path().join("lsp"));
+    let store = open_lsp_store(&config);
+    let lsp_key = Privkey::from(&[9; 32]);
+    let factory = Arc::new(FakeRuntimeFactory::new(Arc::new(AtomicUsize::new(0))));
+    let service = start_test_lsp_service(
+        store.clone(),
+        config,
+        factory,
+        lsp_key.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+
+    let tenant_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
+    let status = ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant");
+    let channel_id = Hash256::from([0xee; 32]);
+
+    // Evict tenant so it becomes Cold.
+    let evicted = ractor::call!(service, |reply| {
+        LspServiceMessage::EvictTenant(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("evict tenant");
+    assert_eq!(
+        evicted.runtime_status,
+        crate::lsp::TenantRuntimeStatus::Cold
+    );
+
+    // Deliver a stale TenantChannelOnline after eviction.
+    service
+        .send_message(LspServiceMessage::TenantChannelOnline(
+            status.record.tenant_pubkey,
+            channel_id,
+        ))
+        .unwrap();
+
+    let tenants = ractor::call!(service, LspServiceMessage::ListTenants)
+        .unwrap()
+        .unwrap();
+    let after = tenants
+        .iter()
+        .find(|t| t.record.tenant_id == tenant_id)
+        .expect("tenant listed");
+    assert_eq!(after.runtime_status, crate::lsp::TenantRuntimeStatus::Cold);
+    assert!(
+        after.channels.iter().all(|ch| !ch.online),
+        "stale TenantChannelOnline must not mark a cold tenant's channel online"
+    );
+
+    service.stop_and_wait(None, None).await.unwrap();
+}
+
+#[cfg(feature = "watchtower")]
+#[tokio::test]
+async fn lsp_service_closed_vs_shutting_down_watchtower_and_online_guards() {
+    use crate::fiber_types::{ChannelState, CloseFlags, ShuttingDownFlags};
+    use crate::watchtower::WatchtowerStore;
+
+    let root = tempdir().expect("temporary directory");
+    let config = lsp_config(root.path().join("lsp"));
+    let store = open_lsp_store(&config);
+    let lsp_key = Privkey::from(&[9; 32]);
+    let factory = Arc::new(FakeRuntimeFactory::new(Arc::new(AtomicUsize::new(0))));
+    let service = start_test_lsp_service(
+        store.clone(),
+        config,
+        factory,
+        lsp_key.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+
+    let tenant_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
+    let status = ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate gen 1");
+    let node_id = crate::lsp::tenant_watchtower_node_id(&status.record.tenant_pubkey);
+    let tenant_store = store.namespaced(NodeNamespace::hosted_tenant(tenant_id.as_str()));
+
+    // 1. Closed(_) channel must NOT resurrect a watchtower row and must NOT be marked online.
+    let closed_channel_id = Hash256::from([0xe1; 32]);
+    tenant_store.insert_channel_actor_state_for_test(make_test_lsp_channel(
+        closed_channel_id,
+        ChannelState::Closed(CloseFlags::COOPERATIVE),
+    ));
+
+    service
+        .send_message(LspServiceMessage::TenantChannelOnline(
+            status.record.tenant_pubkey,
+            closed_channel_id,
+        ))
+        .unwrap();
+    ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
+    assert!(
+        store
+            .get_watch_channel(&node_id, &closed_channel_id)
+            .is_none(),
+        "Closed channel must never resurrect a zombie watchtower row"
+    );
+
+    // 2. ShuttingDown(WAITING_COMMITMENT_CONFIRMATION) must STILL create a watchtower row
+    //    (even though ChannelState::is_closed() is true), while NEVER marking online.
+    let shutting_down_channel_id = Hash256::from([0xe2; 32]);
+    tenant_store.insert_channel_actor_state_for_test(make_test_lsp_channel(
+        shutting_down_channel_id,
+        ChannelState::ShuttingDown(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION),
+    ));
+
+    service
+        .send_message(LspServiceMessage::TenantChannelOnline(
+            status.record.tenant_pubkey,
+            shutting_down_channel_id,
+        ))
+        .unwrap();
+    let tenants = ractor::call!(service, LspServiceMessage::ListTenants)
+        .unwrap()
+        .unwrap();
+    let tenant_status = tenants
+        .iter()
+        .find(|t| t.record.tenant_id == tenant_id)
+        .expect("tenant listed");
+    assert!(
+        store
+            .get_watch_channel(&node_id, &shutting_down_channel_id)
+            .is_some(),
+        "ShuttingDown(WAITING_COMMITMENT_CONFIRMATION) must still receive watchtower protection"
+    );
+    assert!(
+        tenant_status.channels.iter().all(|ch| !ch.online),
+        "Neither Closed nor ShuttingDown channels may be marked online in ready_tenants"
+    );
+
+    service.stop_and_wait(None, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn public_network_actor_channel_ready_notification_does_not_report_online() {
+    use crate::fiber::delivery::{
+        DeliveryDecision, HostedDeliveryPort, PaymentOutcomeDecision, PaymentOutcomeRequest,
+        SettledPaymentOutcome, TrampolineForwardingRequest,
+    };
+    use crate::fiber::network::{NetworkServiceEvent, PublicNetworkCommand};
+    use crate::fiber_types::Pubkey;
+    use crate::tests::NetworkNode;
+
+    type ChannelReport = (Pubkey, Hash256, bool);
+
+    #[derive(Debug)]
+    struct RecordingDeliveryPort {
+        reports: Arc<std::sync::Mutex<Vec<ChannelReport>>>,
+    }
+
+    #[async_trait]
+    impl HostedDeliveryPort for RecordingDeliveryPort {
+        async fn accept_trampoline_delivery(
+            &self,
+            _request: TrampolineForwardingRequest,
+        ) -> Result<DeliveryDecision, String> {
+            Ok(DeliveryDecision::NotHosted)
+        }
+
+        async fn decide_payment_outcome(
+            &self,
+            _request: PaymentOutcomeRequest,
+        ) -> Result<PaymentOutcomeDecision, String> {
+            Ok(PaymentOutcomeDecision::SettleUpstream)
+        }
+
+        fn report_settled_payment(&self, _outcome: SettledPaymentOutcome) {}
+
+        fn report_tenant_channel(&self, tenant_pubkey: Pubkey, channel_id: Hash256, online: bool) {
+            self.reports
+                .lock()
+                .unwrap()
+                .push((tenant_pubkey, channel_id, online));
+        }
+    }
+
+    let public_t = NetworkNode::new_n_interconnected_nodes_with_config(1, |index| {
+        crate::tests::NetworkNodeConfigBuilder::new()
+            .node_name(Some(format!("channel-ready-no-report-{index}")))
+            .base_dir_prefix(&format!("channel-ready-no-report-{index}-"))
+            .build()
+    })
+    .await
+    .pop()
+    .expect("one node");
+
+    let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+    public_t
+        .network_actor
+        .send_message(NetworkActorMessage::new_command(
+            PublicNetworkCommand::SetDeliveryPort(Arc::new(RecordingDeliveryPort {
+                reports: reports.clone(),
+            })),
+        ))
+        .unwrap();
+
+    let tenant_pubkey = Privkey::from(&[0x44; 32]).pubkey();
+    let channel_id = Hash256::from([0x77; 32]);
+    let outpoint = ckb_types::packed::OutPoint::default();
+
+    // Two-hop Notification(ChannelReady) must NOT report to delivery_port.
+    public_t
+        .network_actor
+        .send_message(NetworkActorMessage::Fiber(
+            FiberActorMessage::new_notification(NetworkServiceEvent::ChannelReady(
+                tenant_pubkey,
+                channel_id,
+                outpoint.clone(),
+            )),
+        ))
+        .unwrap();
+
+    // Single-hop Notification(ChannelOnline) MUST report.
+    public_t
+        .network_actor
+        .send_message(NetworkActorMessage::Fiber(
+            FiberActorMessage::new_notification(NetworkServiceEvent::ChannelOnline(
+                tenant_pubkey,
+                channel_id,
+                outpoint,
+            )),
+        ))
+        .unwrap();
+
+    // Barrier on public_network_actor mailbox.
+    let _ = public_t.node_info().await;
+
+    assert_eq!(
+        *reports.lock().unwrap(),
+        vec![(tenant_pubkey, channel_id, true)],
+        "only single-hop ChannelOnline/ChannelOffline may report tenant channel status"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_evict_tenant_does_not_kill_newly_leased_hosted_tenant_actor() {
+    use crate::ckb::CkbChainMessage;
+    use crate::fiber::network::OpenChannelWithExternalFundingCommand;
+    use crate::lsp::FiberTenantRuntimeFactory;
+    use crate::tests::NetworkNode;
+    use biscuit_auth::KeyPair;
+    use ractor::ActorStatus;
+    use tokio::sync::Notify;
+
+    struct BlockingChainActor {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Actor for BlockingChainActor {
+        type Msg = CkbChainMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            _: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            if let CkbChainMessage::GetFundingSourceLockScript(reply) = message {
+                self.entered.notify_one();
+                self.release.notified().await;
+                // Return matching lock script so the open fails cleanly and leaves actor idle.
+                let _ = reply.send(Some(Script::default()));
+            }
+            Ok(())
+        }
+    }
+
+    let public_t = NetworkNode::new_n_interconnected_nodes_with_config(1, |index| {
+        crate::tests::NetworkNodeConfigBuilder::new()
+            .node_name(Some(format!("evict-timeout-lease-{index}")))
+            .base_dir_prefix(&format!("evict-timeout-lease-{index}-"))
+            .build()
+    })
+    .await
+    .pop()
+    .expect("one node");
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (blocking_chain, _) = Actor::spawn(
+        None,
+        BlockingChainActor {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        },
+        (),
+    )
+    .await
+    .expect("spawn blocking chain actor");
+
+    let root = tempdir().expect("temporary LSP directory");
+    let mut config = lsp_config(root.path().join("lsp"));
+    config.max_active_tenants = 1;
+    let root_actor = crate::tests::get_test_root_actor().await;
+    let runtime_factory = Arc::new(FiberTenantRuntimeFactory::new(
+        public_t.signing_events.clone(),
+        config.clone(),
+        public_t.fiber_config.clone(),
+        public_t.chain_client.clone(),
+        blocking_chain.clone(),
+        public_t.network_actor.clone(),
+        public_t.store.clone(),
+        root_actor.get_cell(),
+        Script::default(),
+    ));
+    let biscuit_root = KeyPair::new();
+    let token_issuer = BiscuitTokenIssuer::from_private_key(
+        &biscuit_root.private().to_prefixed_string(),
+        &biscuit_root.public().to_string(),
+    )
+    .expect("configure test Biscuit issuer");
+    let service = Actor::spawn_linked(
+        None,
+        LspService,
+        LspServiceArgs {
+            config,
+            public_node_id: public_t.pubkey,
+            public_network_actor: public_t.network_actor.clone(),
+            store: public_t.store.namespaced(NodeNamespace::lsp_metadata()),
+            runtime_factory,
+            signing_key: public_t.private_key.clone(),
+            token_issuer,
+            watchtower_store: public_t.store.clone(),
+            signing_events: public_t.signing_events.clone(),
+        },
+        root_actor.get_cell(),
+    )
+    .await
+    .expect("start LSP service")
+    .0;
+
+    let tenant_a_id =
+        register_authenticated_test_tenant(&service, &public_t.private_key, &test_root_signer())
+            .await;
+
+    // 1. Acquire lease 1 and stall HostedTenantActor inside GetFundingSourceLockScript.
+    let ctx1 = ractor::call!(service, |reply| {
+        LspServiceMessage::GetTenantRpcContext(tenant_a_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant A");
+    let open_actor = ctx1.fiber_actor.clone();
+    let nonce = |offset: u8| musig2::SecNonce::build([offset; 32]).build().public_nonce();
+    let signer = crate::fiber_types::ChannelOpenSignerMaterial {
+        base_public_keys: crate::fiber_types::ChannelBasePublicKeys {
+            funding_pubkey: Privkey::from(&[0x31; 32]).pubkey(),
+            tlc_base_key: Privkey::from(&[0x32; 32]).pubkey(),
+        },
+        v2_nonces: vec![nonce(0x33), nonce(0x34)],
+        first_commitment_point: Privkey::from(&[0x35; 32]).pubkey(),
+        second_commitment_point: Privkey::from(&[0x36; 32]).pubkey(),
+        commitment_nonce: nonce(0x37),
+        next_commitment_nonce: nonce(0x38),
+        revocation_nonce: nonce(0x39),
+        channel_announcement_nonce: None,
+    };
+    let open_cmd = OpenChannelWithExternalFundingCommand {
+        pubkey: public_t.pubkey,
+        funding_amount: 100_000_000_000,
+        public: false,
+        shutdown_script: Script::default(),
+        funding_lock_script: Script::default(),
+        funding_lock_script_cell_deps: Vec::new(),
+        funding_udt_type_script: None,
+        commitment_fee_rate: None,
+        commitment_delay_epoch: None,
+        funding_fee_rate: None,
+        tlc_expiry_delta: None,
+        tlc_min_value: None,
+        tlc_fee_proportional_millionths: None,
+        max_tlc_value_in_flight: None,
+        max_tlc_number_in_flight: None,
+        external_channel_signer: Some(signer),
+    };
+    let open_task = tokio::spawn(async move {
+        ractor::call!(open_actor, |reply| {
+            FiberActorMessage::new_command(FiberActorCommand::OpenChannelWithExternalFunding(
+                open_cmd, reply,
+            ))
+        })
+    });
+    entered.notified().await;
+    // Simulate Client 1 disconnecting/dropping its RPC context while HostedTenantActor is blocked.
+    drop(ctx1);
+
+    // 2. EvictTenant times out after 5s, leaving TryStopHostedTenantIfIdle queued in mailbox.
+    let evict_err = ractor::call!(service, |reply| {
+        LspServiceMessage::EvictTenant(tenant_a_id.clone(), reply)
+    })
+    .unwrap()
+    .expect_err("EvictTenant must time out while HostedTenantActor is awaiting chain actor");
+    assert!(
+        evict_err.contains("failed to confirm hosted tenant idle before stop"),
+        "unexpected evict error: {evict_err}"
+    );
+
+    // 3. Acquire a new live RPC lease on Tenant A.
+    let ctx2 = ractor::call!(service, |reply| {
+        LspServiceMessage::GetTenantRpcContext(tenant_a_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("tenant A must remain active after timed-out EvictTenant");
+
+    // 4. Release the chain barrier so the stale open fails and the timed-out TryStop dequeues.
+    release.notify_one();
+    let _ = open_task.await;
+
+    // 5. Follow-up commands on ctx2 must succeed (two round-trips guarantee both Phase 1
+    //    and any self-enqueued Phase 2 have drained) and actor must still be Running.
+    for _ in 0..2 {
+        let activity = ractor::call_t!(
+            ctx2.fiber_actor,
+            |reply| FiberActorMessage::new_command(FiberActorCommand::GetHostedTenantActivity(
+                reply
+            )),
+            5_000
+        )
+        .expect("timed-out TryStopHostedTenantIfIdle must not kill newly leased HostedTenantActor");
+        assert!(activity.is_idle());
+    }
+    assert_eq!(ctx2.fiber_actor.get_status(), ActorStatus::Running);
+
+    drop(ctx2);
+    blocking_chain.stop(None);
+    service.stop_and_wait(None, None).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn eviction_timeout_boundary_accept_and_dead_actor_reap_clean_up_supervisor_and_service() {
+    use ractor::ActorStatus;
+
+    // Wins `gate.try_accept()` and stays `ActorStatus::Running` past the 5s `IDLE_CHECK_TIMEOUT_MS`
+    // timeout (mimicking Phase 2 awaiting child teardown) before calling `myself.stop(...)`.
+    // Deleting `if !gate.try_cancel() { return Ok(()); }` in `try_stop_actor_if_idle_within`
+    // MUST fail this test because `actor.get_status()` is still `Running` when `call_t!` times out.
+    struct BoundaryAcceptActor {
+        stop_delay: Duration,
+    }
+
+    #[async_trait]
+    impl Actor for BoundaryAcceptActor {
+        type Msg = NetworkActorMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            match message {
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::GetHostedTenantActivity(reply),
+                )) => {
+                    let _ = reply.send(Default::default());
+                }
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::TryStopHostedTenantIfIdle { gate, reply },
+                )) => {
+                    assert!(gate.try_accept());
+                    // Stay Running while holding `reply` past caller timeout, then stop.
+                    tokio::time::sleep(self.stop_delay).await;
+                    myself.stop(Some("boundary accept stop".to_string()));
+                    let _ = reply.send(Ok(()));
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct CrashBeforeEvictActor;
+
+    #[async_trait]
+    impl Actor for CrashBeforeEvictActor {
+        type Msg = NetworkActorMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            if let NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::TryStopHostedTenantIfIdle { .. },
+            )) = message
+            {
+                // Drop reply port and stop WITHOUT claiming the gate (simulates crash/stop race).
+                myself.stop(Some("independent stop".to_string()));
+            }
+            Ok(())
+        }
+    }
+
+    struct EdgeEvictFactory {
+        keys: Mutex<HashMap<TenantId, Privkey>>,
+        next_seed: AtomicUsize,
+        boundary_tenants: Mutex<HashSet<TenantId>>,
+        crash_tenants: Mutex<HashSet<TenantId>>,
+        spawned: Mutex<HashMap<TenantId, ActorRef<NetworkActorMessage>>>,
+    }
+
+    impl EdgeEvictFactory {
+        fn new() -> Self {
+            Self {
+                keys: Mutex::new(HashMap::new()),
+                next_seed: AtomicUsize::new(10),
+                boundary_tenants: Mutex::new(HashSet::new()),
+                crash_tenants: Mutex::new(HashSet::new()),
+                spawned: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TenantRuntimeFactory for EdgeEvictFactory {
+        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
+            let mut keys = self.keys.lock().unwrap();
+            let key = keys
+                .entry(tenant_id.clone())
+                .or_insert_with(|| {
+                    let seed = self.next_seed.fetch_add(1, Ordering::Relaxed) as u8;
+                    Privkey::from(&[seed; 32])
+                })
+                .clone();
+            Ok(HostedTenantRecord {
+                tenant_id: tenant_id.clone(),
+                root_signer_pubkey: None,
+                tenant_pubkey: key.pubkey(),
+                created_at: 42,
+                token_epoch: 0,
+            })
+        }
+
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
+            let actor = if self
+                .boundary_tenants
+                .lock()
+                .unwrap()
+                .contains(&record.tenant_id)
+            {
+                Actor::spawn(
+                    None,
+                    BoundaryAcceptActor {
+                        stop_delay: Duration::from_millis(5_050),
+                    },
+                    (),
+                )
+                .await
+                .unwrap()
+                .0
+            } else if self
+                .crash_tenants
+                .lock()
+                .unwrap()
+                .contains(&record.tenant_id)
+            {
+                Actor::spawn(None, CrashBeforeEvictActor, ())
+                    .await
+                    .unwrap()
+                    .0
+            } else {
+                Actor::spawn(None, NoopNetworkActor, ()).await.unwrap().0
+            };
+            self.spawned
+                .lock()
+                .unwrap()
+                .insert(record.tenant_id.clone(), actor.clone());
+            Ok(HostedTenantRuntime::network_backed(
+                record.tenant_pubkey,
+                actor,
+            ))
+        }
+    }
+
+    // 1. Test through real LspService: boundary-accept on EvictTenant times out at 5s while
+    //    actor is still Running, sees !gate.try_cancel(), cleans up runtimes & ready_tenants,
+    //    and reports Cold once teardown finishes.
+    let root = tempdir().expect("temporary directory");
+    let config = lsp_config(root.path().join("lsp"));
+    let store = open_lsp_store(&config);
+    let lsp_key = Privkey::from(&[19; 32]);
+    let factory = Arc::new(EdgeEvictFactory::new());
+    let service = start_test_lsp_service(
+        store,
+        config,
+        factory.clone(),
+        lsp_key.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+
+    let boundary_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &Privkey::from(&[21; 32])).await;
+    let crashed_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &Privkey::from(&[22; 32])).await;
+    factory
+        .boundary_tenants
+        .lock()
+        .unwrap()
+        .insert(boundary_id.clone());
+    factory
+        .crash_tenants
+        .lock()
+        .unwrap()
+        .insert(crashed_id.clone());
+
+    let boundary_status = ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(boundary_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate boundary tenant");
+    let boundary_actor = factory
+        .spawned
+        .lock()
+        .unwrap()
+        .get(&boundary_id)
+        .cloned()
+        .expect("boundary actor spawned");
+    service
+        .send_message(LspServiceMessage::TenantChannelOnline(
+            boundary_status.record.tenant_pubkey,
+            Hash256::from([0xd1; 32]),
+        ))
+        .unwrap();
+
+    let started = tokio::time::Instant::now();
+    let evicted = ractor::call!(service, |reply| {
+        LspServiceMessage::EvictTenant(boundary_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("boundary-accepted eviction must clean up as Cold");
+    assert!(
+        started.elapsed() >= Duration::from_millis(5_000),
+        "must have genuinely hit the 5s call_t! timeout boundary, elapsed={:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        evicted.runtime_status,
+        crate::lsp::TenantRuntimeStatus::Cold
+    );
+    assert!(
+        evicted.channels.iter().all(|ch| !ch.online),
+        "ready_tenants must be cleared on boundary-accepted eviction"
+    );
+    assert_eq!(boundary_actor.get_status(), ActorStatus::Stopped);
+
+    // 2. Actor independently stopping without accepting gate: EvictTenant reaps it cleanly.
+    ractor::call!(service, |reply| {
+        LspServiceMessage::EnsureTenant(crashed_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate crashed tenant");
+    let crashed_actor = factory
+        .spawned
+        .lock()
+        .unwrap()
+        .get(&crashed_id)
+        .cloned()
+        .expect("crashed actor spawned");
+    let evicted = ractor::call!(service, |reply| {
+        LspServiceMessage::EvictTenant(crashed_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("independently stopped actor must be reaped as Cold");
+    assert_eq!(
+        evicted.runtime_status,
+        crate::lsp::TenantRuntimeStatus::Cold
+    );
+    assert_eq!(crashed_actor.get_status(), ActorStatus::Stopped);
+
+    service.stop_and_wait(None, None).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn ensure_evicting_idle_shares_stop_budget_and_falls_back_after_early_probe_prefix_turns_busy(
+) {
+    use tokio::sync::Notify;
+
+    struct StallOnStopActor {
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Actor for StallOnStopActor {
+        type Msg = NetworkActorMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            match message {
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::GetHostedTenantActivity(reply),
+                )) => {
+                    let _ = reply.send(Default::default());
+                }
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::TryStopHostedTenantIfIdle { gate, reply },
+                )) => {
+                    self.release.notified().await;
+                    if gate.is_cancelled() || reply.is_closed() || !gate.try_accept() {
+                        return Ok(());
+                    }
+                    myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                    let _ = reply.send(Ok(()));
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct DelayedProbeIdleActor {
+        probe_delay: Duration,
+    }
+
+    #[async_trait]
+    impl Actor for DelayedProbeIdleActor {
+        type Msg = NetworkActorMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            match message {
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::GetHostedTenantActivity(reply),
+                )) => {
+                    tokio::time::sleep(self.probe_delay).await;
+                    let _ = reply.send(Default::default());
+                }
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::TryStopHostedTenantIfIdle { gate, reply },
+                )) => {
+                    if gate.is_cancelled() || reply.is_closed() || !gate.try_accept() {
+                        return Ok(());
+                    }
+                    myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                    let _ = reply.send(Ok(()));
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct StallStopFactory {
+        keys: Mutex<HashMap<TenantId, Privkey>>,
+        next_seed: AtomicUsize,
+        release: Arc<Notify>,
+        stall_tenants: Mutex<HashSet<TenantId>>,
+        delayed_probe_tenants: Mutex<HashMap<TenantId, Duration>>,
+        hanging_tenants: Mutex<HashSet<TenantId>>,
+        becomes_busy_tenants: Mutex<HashMap<TenantId, Arc<AtomicBool>>>,
+        spawned: Mutex<HashMap<TenantId, ActorRef<NetworkActorMessage>>>,
+    }
+
+    #[async_trait]
+    impl TenantRuntimeFactory for StallStopFactory {
+        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
+            let mut keys = self.keys.lock().unwrap();
+            let key = keys
+                .entry(tenant_id.clone())
+                .or_insert_with(|| {
+                    let seed = self.next_seed.fetch_add(1, Ordering::Relaxed) as u8;
+                    Privkey::from(&[seed; 32])
+                })
+                .clone();
+            Ok(HostedTenantRecord {
+                tenant_id: tenant_id.clone(),
+                root_signer_pubkey: None,
+                tenant_pubkey: key.pubkey(),
+                created_at: 42,
+                token_epoch: 0,
+            })
+        }
+
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
+            let is_stall = self
+                .stall_tenants
+                .lock()
+                .unwrap()
+                .contains(&record.tenant_id);
+            let delayed_probe = self
+                .delayed_probe_tenants
+                .lock()
+                .unwrap()
+                .get(&record.tenant_id)
+                .copied();
+            let is_hanging = self
+                .hanging_tenants
+                .lock()
+                .unwrap()
+                .contains(&record.tenant_id);
+            let becomes_busy = self
+                .becomes_busy_tenants
+                .lock()
+                .unwrap()
+                .get(&record.tenant_id)
+                .cloned();
+            let actor = if is_stall {
+                Actor::spawn(
+                    None,
+                    StallOnStopActor {
+                        release: Arc::clone(&self.release),
+                    },
+                    (),
+                )
+                .await
+                .unwrap()
+                .0
+            } else if let Some(delay) = delayed_probe {
+                Actor::spawn(None, DelayedProbeIdleActor { probe_delay: delay }, ())
+                    .await
+                    .unwrap()
+                    .0
+            } else if is_hanging {
+                Actor::spawn(None, HangingIdleActor, ()).await.unwrap().0
+            } else if let Some(flag) = becomes_busy {
+                Actor::spawn(None, BecomesBusyAfterProbeActor { became_busy: flag }, ())
+                    .await
+                    .unwrap()
+                    .0
+            } else {
+                Actor::spawn(None, NoopNetworkActor, ()).await.unwrap().0
+            };
+            self.spawned
+                .lock()
+                .unwrap()
+                .insert(record.tenant_id.clone(), actor.clone());
+            Ok(HostedTenantRuntime::network_backed(
+                record.tenant_pubkey,
+                actor,
+            ))
+        }
+    }
+
+    // Part 1: Two candidates reply idle to probe then both stall in TryStopHostedTenantIfIdle.
+    // Shared stop budget caps total eviction time to ~500ms (< 900ms, not 2 * 500ms), and
+    // releasing them afterwards leaves both actors alive (cancelled gates).
+    let release = Arc::new(Notify::new());
+    let factory = Arc::new(StallStopFactory {
+        keys: Mutex::new(HashMap::new()),
+        next_seed: AtomicUsize::new(30),
+        release: Arc::clone(&release),
+        stall_tenants: Mutex::new(HashSet::new()),
+        delayed_probe_tenants: Mutex::new(HashMap::new()),
+        hanging_tenants: Mutex::new(HashSet::new()),
+        becomes_busy_tenants: Mutex::new(HashMap::new()),
+        spawned: Mutex::new(HashMap::new()),
+    });
+    let mut supervisor = TenantSupervisor::new(factory.clone(), 2);
+    let u1 = supervisor
+        .provision(&TenantId::new("stall-1").unwrap())
+        .unwrap();
+    let u2 = supervisor
+        .provision(&TenantId::new("stall-2").unwrap())
+        .unwrap();
+    let u3 = supervisor
+        .provision(&TenantId::new("stall-3").unwrap())
+        .unwrap();
+    factory
+        .stall_tenants
+        .lock()
+        .unwrap()
+        .insert(u1.tenant_id.clone());
+    factory
+        .stall_tenants
+        .lock()
+        .unwrap()
+        .insert(u2.tenant_id.clone());
+    supervisor.ensure(&u1).await.unwrap();
+    supervisor.ensure(&u2).await.unwrap();
+
+    let started = tokio::time::Instant::now();
+    let err = supervisor.ensure(&u3).await.unwrap_err();
+    assert!(err.contains("active tenant limit 2 reached"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "stop phase must share one 500ms budget, elapsed={:?}",
+        started.elapsed()
+    );
+    release.notify_waiters();
+    for id in [&u1.tenant_id, &u2.tenant_id] {
+        let actor = factory.spawned.lock().unwrap().get(id).cloned().unwrap();
+        let activity = ractor::call_t!(
+            actor,
+            |reply| NetworkActorMessage::Fiber(FiberActorMessage::new_command(
+                FiberActorCommand::GetHostedTenantActivity(reply),
+            )),
+            1_000
+        )
+        .expect("stalled actor must remain alive after cancelled stop");
+        assert!(activity.is_idle());
+    }
+    assert!(
+        supervisor.is_active(&u1.tenant_id) && supervisor.is_active(&u2.tenant_id),
+        "timed-out stop attempts must leave both stalled actors alive"
+    );
+
+    // Part 2: Early probe exit on A (turns busy before stop) with hanging intermediate H and
+    // delayed-probe idle B (50ms). Because B stays `None` on early exit, deleting the resumed
+    // probe fallback or probing serially behind H would fail this test.
+    let mut supervisor2 = TenantSupervisor::new(factory.clone(), 3);
+    let a = supervisor2
+        .provision(&TenantId::new("fb-a").unwrap())
+        .unwrap();
+    let h = supervisor2
+        .provision(&TenantId::new("fb-h").unwrap())
+        .unwrap();
+    let b = supervisor2
+        .provision(&TenantId::new("fb-b").unwrap())
+        .unwrap();
+    let c = supervisor2
+        .provision(&TenantId::new("fb-c").unwrap())
+        .unwrap();
+    factory
+        .becomes_busy_tenants
+        .lock()
+        .unwrap()
+        .insert(a.tenant_id.clone(), Arc::new(AtomicBool::new(false)));
+    factory
+        .hanging_tenants
+        .lock()
+        .unwrap()
+        .insert(h.tenant_id.clone());
+    factory
+        .delayed_probe_tenants
+        .lock()
+        .unwrap()
+        .insert(b.tenant_id.clone(), Duration::from_millis(50));
+    supervisor2.ensure(&a).await.unwrap();
+    supervisor2.ensure(&h).await.unwrap();
+    supervisor2.ensure(&b).await.unwrap();
+
+    supervisor2
+        .ensure(&c)
+        .await
+        .expect("resumed parallel fallback must evict delayed idle B without starving on H");
+    assert!(supervisor2.is_active(&a.tenant_id));
+    assert!(supervisor2.is_active(&h.tenant_id));
+    assert!(!supervisor2.is_active(&b.tenant_id));
+    assert!(supervisor2.is_active(&c.tenant_id));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hosted_tenant_eviction_aborts_when_notification_queued_behind_try_stop() {
+    use crate::fiber::network::{HostedTenantEvictionGate, NetworkServiceEvent};
+    use crate::lsp::FiberTenantRuntimeFactory;
+    use crate::tests::NetworkNode;
+    use biscuit_auth::KeyPair;
+    use ractor::ActorStatus;
+
+    let public_t = NetworkNode::new_n_interconnected_nodes_with_config(1, |index| {
+        crate::tests::NetworkNodeConfigBuilder::new()
+            .node_name(Some(format!("evict-epoch-notif-{index}")))
+            .base_dir_prefix(&format!("evict-epoch-notif-{index}-"))
+            .build()
+    })
+    .await
+    .pop()
+    .expect("one node");
+
+    let root = tempdir().expect("temporary LSP directory");
+    let config = lsp_config(root.path().join("lsp"));
+    let root_actor = crate::tests::get_test_root_actor().await;
+    let runtime_factory = Arc::new(FiberTenantRuntimeFactory::new(
+        public_t.signing_events.clone(),
+        config.clone(),
+        public_t.fiber_config.clone(),
+        public_t.chain_client.clone(),
+        public_t.chain_actor.clone(),
+        public_t.network_actor.clone(),
+        public_t.store.clone(),
+        root_actor.get_cell(),
+        Script::default(),
+    ));
+    let biscuit_root = KeyPair::new();
+    let token_issuer = BiscuitTokenIssuer::from_private_key(
+        &biscuit_root.private().to_prefixed_string(),
+        &biscuit_root.public().to_string(),
+    )
+    .expect("configure test Biscuit issuer");
+    let service = Actor::spawn_linked(
+        None,
+        LspService,
+        LspServiceArgs {
+            config,
+            public_node_id: public_t.pubkey,
+            public_network_actor: public_t.network_actor.clone(),
+            store: public_t.store.namespaced(NodeNamespace::lsp_metadata()),
+            runtime_factory,
+            signing_key: public_t.private_key.clone(),
+            token_issuer,
+            watchtower_store: public_t.store.clone(),
+            signing_events: public_t.signing_events.clone(),
+        },
+        root_actor.get_cell(),
+    )
+    .await
+    .expect("start LSP service")
+    .0;
+
+    let tenant_id =
+        register_authenticated_test_tenant(&service, &public_t.private_key, &test_root_signer())
+            .await;
+    let ctx = ractor::call!(service, |reply| {
+        LspServiceMessage::GetTenantRpcContext(tenant_id.clone(), reply)
+    })
+    .unwrap()
+    .expect("activate tenant");
+    let tenant_actor = ctx.fiber_actor.clone();
+    drop(ctx);
+
+    // Enqueue TryStopHostedTenantIfIdle immediately followed by a Notification in the same turn.
+    // Phase 1 self-enqueues Phase 2 behind the Notification, so the Notification is processed first,
+    // bumps hosted_activity_epoch, and Phase 2 refuses eviction instead of dropping the Notification.
+    let gate = Arc::new(HostedTenantEvictionGate::new());
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    tenant_actor
+        .send_message(FiberActorMessage::new_command(
+            FiberActorCommand::TryStopHostedTenantIfIdle {
+                gate: Arc::clone(&gate),
+                reply: reply_tx.into(),
+            },
+        ))
+        .expect("enqueue TryStopHostedTenantIfIdle");
+    tenant_actor
+        .send_message(FiberActorMessage::new_notification(
+            NetworkServiceEvent::ChannelOffline(
+                public_t.pubkey,
+                Hash256::from([0xaa; 32]),
+                ckb_types::packed::OutPoint::default(),
+            ),
+        ))
+        .expect("enqueue Notification behind TryStop");
+
+    let evict_result = tokio::time::timeout(Duration::from_secs(5), reply_rx)
+        .await
+        .expect("reply must arrive")
+        .expect("reply channel open");
+    let err = evict_result.expect_err("queued Notification must abort two-phase eviction");
+    assert!(
+        err.contains("became busy during idle confirmation"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(tenant_actor.get_status(), ActorStatus::Running);
+
+    service.stop_and_wait(None, None).await.unwrap();
+}
+
+#[test]
+fn terminal_closed_channel_with_stale_inflight_fields_is_evictable() {
+    use crate::fiber::network::is_channel_in_progress_for_hosted_eviction;
+    use crate::fiber_types::{ChannelState, CloseFlags, TlcReplayUpdate};
+
+    let channel_id = Hash256::from([0xc7; 32]);
+    let mut closed = make_test_lsp_channel(
+        channel_id,
+        ChannelState::Closed(CloseFlags::UNCOOPERATIVE_LOCAL),
+    );
+    closed.tlc_state.set_waiting_ack(true);
+    closed.session.pending_ack = Some(Default::default());
+    closed
+        .pending_replay_updates
+        .push(TlcReplayUpdate::Remove(crate::fiber_types::RemoveTlc {
+            channel_id,
+            tlc_id: 1,
+            reason: crate::fiber_types::RemoveTlcReason::RemoveTlcFulfill(
+                crate::fiber_types::RemoveTlcFulfill {
+                    payment_preimage: Hash256::from([0x11; 32]),
+                },
+            ),
+        }));
+
+    assert!(
+        !is_channel_in_progress_for_hosted_eviction(&closed),
+        "terminal Closed channel with stale waiting_ack/pending_ack/pending_replay_updates must not wedge eviction"
+    );
+
+    // By contrast, a Closed channel still waiting for on-chain settlement MUST block eviction.
+    closed.state = ChannelState::Closed(
+        CloseFlags::UNCOOPERATIVE_LOCAL | CloseFlags::WAITING_ONCHAIN_SETTLEMENT,
+    );
+    assert!(
+        is_channel_in_progress_for_hosted_eviction(&closed),
+        "Closed(WAITING_ONCHAIN_SETTLEMENT) must block eviction until settlement finishes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn ensure_evicting_idle_64_stalled_confirmations_stays_under_delivery_timeout() {
+    use tokio::sync::Notify;
+
+    struct StallOnConfirmActor {
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Actor for StallOnConfirmActor {
+        type Msg = NetworkActorMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            match message {
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::GetHostedTenantActivity(reply),
+                )) => {
+                    let _ = reply.send(Default::default());
+                }
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::TryStopHostedTenantIfIdle { gate, reply },
+                )) => {
+                    self.release.notified().await;
+                    if gate.is_cancelled() || reply.is_closed() || !gate.try_accept() {
+                        return Ok(());
+                    }
+                    myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                    let _ = reply.send(Ok(()));
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct Scale64Factory {
+        keys: Mutex<HashMap<TenantId, Privkey>>,
+        next_seed: AtomicUsize,
+        release: Arc<Notify>,
+        hanging_id: Mutex<Option<TenantId>>,
+    }
+
+    #[async_trait]
+    impl TenantRuntimeFactory for Scale64Factory {
+        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
+            let mut keys = self.keys.lock().unwrap();
+            let key = keys
+                .entry(tenant_id.clone())
+                .or_insert_with(|| {
+                    let seed = self.next_seed.fetch_add(1, Ordering::Relaxed);
+                    let mut bytes = [0u8; 32];
+                    bytes[..8].copy_from_slice(&(seed as u64).to_le_bytes());
+                    bytes[31] = 1;
+                    Privkey::from(&bytes)
+                })
+                .clone();
+            Ok(HostedTenantRecord {
+                tenant_id: tenant_id.clone(),
+                root_signer_pubkey: None,
+                tenant_pubkey: key.pubkey(),
+                created_at: 42,
+                token_epoch: 0,
+            })
+        }
+
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
+            let is_hanging = self
+                .hanging_id
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|id| id == &record.tenant_id);
+            let actor = if is_hanging {
+                Actor::spawn(None, HangingIdleActor, ()).await.unwrap().0
+            } else {
+                Actor::spawn(
+                    None,
+                    StallOnConfirmActor {
+                        release: Arc::clone(&self.release),
+                    },
+                    (),
+                )
+                .await
+                .unwrap()
+                .0
+            };
+            Ok(HostedTenantRuntime::network_backed(
+                record.tenant_pubkey,
+                actor,
+            ))
+        }
+    }
+
+    let release = Arc::new(Notify::new());
+    let factory = Arc::new(Scale64Factory {
+        keys: Mutex::new(HashMap::new()),
+        next_seed: AtomicUsize::new(1),
+        release: Arc::clone(&release),
+        hanging_id: Mutex::new(None),
+    });
+    let mut supervisor = TenantSupervisor::new(factory.clone(), 64);
+    let mut records = Vec::new();
+    for i in 0..64 {
+        let rec = supervisor
+            .provision(&TenantId::new(format!("scale64-{i}")).unwrap())
+            .unwrap();
+        if i == 0 {
+            *factory.hanging_id.lock().unwrap() = Some(rec.tenant_id.clone());
+        }
+        supervisor.ensure(&rec).await.unwrap();
+        records.push(rec);
+    }
+    let extra = supervisor
+        .provision(&TenantId::new("scale64-extra").unwrap())
+        .unwrap();
+
+    // 1 hanging probe + 63 stalled confirmations must stay bounded around ~1s (probe 500ms +
+    // shared stop_deadline 500ms), never 32s (> 15s DELIVERY_CALL_TIMEOUT_MS).
+    let started = tokio::time::Instant::now();
+    let err = supervisor.ensure(&extra).await.unwrap_err();
+    assert!(err.contains("active tenant limit 64 reached"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1_500),
+        "64-tenant stalled eviction pass exceeded shared budget: elapsed={:?}",
+        started.elapsed()
+    );
+    release.notify_waiters();
+    assert_eq!(supervisor.active_count(), 64);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ensure_evicting_idle_stalled_oldest_confirmation_does_not_starve_idle_fallback() {
+    use tokio::sync::Notify;
+
+    enum Behavior {
+        StallConfirm(Arc<Notify>),
+        SlowProbeThenBusy(Duration),
+        SlowProbeIdle(Duration),
+        Noop,
+    }
+
+    struct CustomActor {
+        behavior: Behavior,
+    }
+
+    #[async_trait]
+    impl Actor for CustomActor {
+        type Msg = NetworkActorMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            match message {
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::GetHostedTenantActivity(reply),
+                )) => match &self.behavior {
+                    Behavior::SlowProbeThenBusy(delay) | Behavior::SlowProbeIdle(delay) => {
+                        tokio::time::sleep(*delay).await;
+                        let _ = reply.send(Default::default());
+                    }
+                    _ => {
+                        let _ = reply.send(Default::default());
+                    }
+                },
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::TryStopHostedTenantIfIdle { gate, reply },
+                )) => match &self.behavior {
+                    Behavior::StallConfirm(release) => {
+                        release.notified().await;
+                        if gate.is_cancelled() || reply.is_closed() || !gate.try_accept() {
+                            return Ok(());
+                        }
+                        myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                        let _ = reply.send(Ok(()));
+                    }
+                    Behavior::SlowProbeThenBusy(_) => {
+                        let _ = reply.send(Err("hosted tenant runtime is busy".to_string()));
+                    }
+                    Behavior::SlowProbeIdle(_) | Behavior::Noop => {
+                        if gate.is_cancelled() || reply.is_closed() || !gate.try_accept() {
+                            return Ok(());
+                        }
+                        myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                        let _ = reply.send(Ok(()));
+                    }
+                },
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct FallbackFactory {
+        keys: Mutex<HashMap<TenantId, Privkey>>,
+        next_seed: AtomicUsize,
+        behaviors: Mutex<HashMap<TenantId, Box<dyn Fn() -> Behavior + Send + Sync>>>,
+        spawned: Mutex<HashMap<TenantId, ActorRef<NetworkActorMessage>>>,
+    }
+
+    impl FallbackFactory {
+        fn new() -> Self {
+            Self {
+                keys: Mutex::new(HashMap::new()),
+                next_seed: AtomicUsize::new(70),
+                behaviors: Mutex::new(HashMap::new()),
+                spawned: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TenantRuntimeFactory for FallbackFactory {
+        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
+            let mut keys = self.keys.lock().unwrap();
+            let key = keys
+                .entry(tenant_id.clone())
+                .or_insert_with(|| {
+                    let seed = self.next_seed.fetch_add(1, Ordering::Relaxed) as u8;
+                    Privkey::from(&[seed; 32])
+                })
+                .clone();
+            Ok(HostedTenantRecord {
+                tenant_id: tenant_id.clone(),
+                root_signer_pubkey: None,
+                tenant_pubkey: key.pubkey(),
+                created_at: 42,
+                token_epoch: 0,
+            })
+        }
+
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
+            let behavior = self
+                .behaviors
+                .lock()
+                .unwrap()
+                .get(&record.tenant_id)
+                .map(|f| f())
+                .unwrap_or(Behavior::Noop);
+            let actor = Actor::spawn(None, CustomActor { behavior }, ())
+                .await
+                .unwrap()
+                .0;
+            self.spawned
+                .lock()
+                .unwrap()
+                .insert(record.tenant_id.clone(), actor.clone());
+            Ok(HostedTenantRuntime::network_backed(
+                record.tenant_pubkey,
+                actor,
+            ))
+        }
+    }
+
+    // Subcase A: Oldest candidate A replies idle on probe then STALLS on TryStopHostedTenantIfIdle.
+    // Per-candidate confirmation cap (250ms) prevents A from eating the full 500ms stop_deadline
+    // so healthy idle B is evicted and C activates cleanly.
+    let release = Arc::new(Notify::new());
+    let factory = Arc::new(FallbackFactory::new());
+    let mut sup1 = TenantSupervisor::new(factory.clone(), 2);
+    let a1 = sup1.provision(&TenantId::new("cap-a").unwrap()).unwrap();
+    let b1 = sup1.provision(&TenantId::new("cap-b").unwrap()).unwrap();
+    let c1 = sup1.provision(&TenantId::new("cap-c").unwrap()).unwrap();
+    let release_clone = Arc::clone(&release);
+    factory.behaviors.lock().unwrap().insert(
+        a1.tenant_id.clone(),
+        Box::new(move || Behavior::StallConfirm(Arc::clone(&release_clone))),
+    );
+    sup1.ensure(&a1).await.unwrap();
+    sup1.ensure(&b1).await.unwrap();
+
+    sup1.ensure(&c1)
+        .await
+        .expect("stalled oldest candidate A must not starve healthy idle B");
+    assert!(sup1.is_active(&a1.tenant_id));
+    assert!(!sup1.is_active(&b1.tenant_id));
+    assert!(sup1.is_active(&c1.tenant_id));
+    release.notify_waiters();
+    let a1_actor = factory
+        .spawned
+        .lock()
+        .unwrap()
+        .get(&a1.tenant_id)
+        .cloned()
+        .unwrap();
+    ractor::call_t!(
+        a1_actor,
+        |reply| NetworkActorMessage::Fiber(FiberActorMessage::new_command(
+            FiberActorCommand::GetHostedTenantActivity(reply),
+        )),
+        1_000
+    )
+    .expect("cancelled stalled A must stay alive");
+
+    // Subcase B: A replies idle at 400ms then turns busy; B replies idle at 520ms (past the
+    // 500ms probe deadline, but well inside stop_deadline = 900ms). Because inner probe timeout
+    // spans both phases, resumed probing still collects B and activates C.
+    let mut sup2 = TenantSupervisor::new(factory.clone(), 2);
+    let a2 = sup2.provision(&TenantId::new("hor-a").unwrap()).unwrap();
+    let b2 = sup2.provision(&TenantId::new("hor-b").unwrap()).unwrap();
+    let c2 = sup2.provision(&TenantId::new("hor-c").unwrap()).unwrap();
+    factory.behaviors.lock().unwrap().insert(
+        a2.tenant_id.clone(),
+        Box::new(|| Behavior::SlowProbeThenBusy(Duration::from_millis(400))),
+    );
+    factory.behaviors.lock().unwrap().insert(
+        b2.tenant_id.clone(),
+        Box::new(|| Behavior::SlowProbeIdle(Duration::from_millis(520))),
+    );
+    sup2.ensure(&a2).await.unwrap();
+    sup2.ensure(&b2).await.unwrap();
+
+    sup2.ensure(&c2)
+        .await
+        .expect("fallback probe must survive past t=500ms while stop_deadline remains open");
+    assert!(sup2.is_active(&a2.tenant_id));
+    assert!(!sup2.is_active(&b2.tenant_id));
+    assert!(sup2.is_active(&c2.tenant_id));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ensure_evicting_idle_reaps_candidate_stopping_during_probe_without_evicting_healthy_tenant(
+) {
+    struct StopOnProbeActor;
+
+    #[async_trait]
+    impl Actor for StopOnProbeActor {
+        type Msg = NetworkActorMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            if let NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                FiberActorCommand::GetHostedTenantActivity(reply),
+            )) = message
+            {
+                // Drop reply BEFORE `myself.stop` finishes transitioning ActorStatus::Stopping,
+                // reproducing the ractor MessagingErr-before-Stopping window during probing.
+                drop(reply);
+                myself.stop(Some("stopped during probe".to_string()));
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        }
+    }
+
+    struct StopOnProbeFactory {
+        keys: Mutex<HashMap<TenantId, Privkey>>,
+        next_seed: AtomicUsize,
+        stop_on_probe: Mutex<HashSet<TenantId>>,
+    }
+
+    #[async_trait]
+    impl TenantRuntimeFactory for StopOnProbeFactory {
+        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
+            let mut keys = self.keys.lock().unwrap();
+            let key = keys
+                .entry(tenant_id.clone())
+                .or_insert_with(|| {
+                    let seed = self.next_seed.fetch_add(1, Ordering::Relaxed) as u8;
+                    Privkey::from(&[seed; 32])
+                })
+                .clone();
+            Ok(HostedTenantRecord {
+                tenant_id: tenant_id.clone(),
+                root_signer_pubkey: None,
+                tenant_pubkey: key.pubkey(),
+                created_at: 42,
+                token_epoch: 0,
+            })
+        }
+
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
+            let should_stop = self
+                .stop_on_probe
+                .lock()
+                .unwrap()
+                .contains(&record.tenant_id);
+            let actor = if should_stop {
+                Actor::spawn(None, StopOnProbeActor, ()).await.unwrap().0
+            } else {
+                Actor::spawn(None, NoopNetworkActor, ()).await.unwrap().0
+            };
+            Ok(HostedTenantRuntime::network_backed(
+                record.tenant_pubkey,
+                actor,
+            ))
+        }
+    }
+
+    let factory = Arc::new(StopOnProbeFactory {
+        keys: Mutex::new(HashMap::new()),
+        next_seed: AtomicUsize::new(90),
+        stop_on_probe: Mutex::new(HashSet::new()),
+    });
+
+    // Subcase A (capacity 1): A stops during GetHostedTenantActivity -> must be reaped and B starts.
+    let mut sup1 = TenantSupervisor::new(factory.clone(), 1);
+    let a1 = sup1
+        .provision(&TenantId::new("probe-die-a1").unwrap())
+        .unwrap();
+    let b1 = sup1
+        .provision(&TenantId::new("probe-die-b1").unwrap())
+        .unwrap();
+    factory
+        .stop_on_probe
+        .lock()
+        .unwrap()
+        .insert(a1.tenant_id.clone());
+    sup1.ensure(&a1).await.unwrap();
+
+    let outcome1 = sup1.ensure_evicting_idle(&b1, |_| true).await;
+    assert!(
+        outcome1.result.is_ok(),
+        "candidate stopping during probe must be reaped before capacity check: {:?}",
+        outcome1.result
+    );
+    assert_eq!(outcome1.evicted, vec![a1.tenant_id.clone()]);
+    assert!(!sup1.is_active(&a1.tenant_id));
+    assert!(sup1.is_active(&b1.tenant_id));
+
+    // Subcase B (capacity 2): older LRU A stops during probe while newer B is healthy idle.
+    // Reaping dead A BEFORE confirmation must keep healthy B active and activate C!
+    let mut sup2 = TenantSupervisor::new(factory.clone(), 2);
+    let a2 = sup2
+        .provision(&TenantId::new("probe-die-a2").unwrap())
+        .unwrap();
+    let b2 = sup2
+        .provision(&TenantId::new("probe-die-b2").unwrap())
+        .unwrap();
+    let c2 = sup2
+        .provision(&TenantId::new("probe-die-c2").unwrap())
+        .unwrap();
+    factory
+        .stop_on_probe
+        .lock()
+        .unwrap()
+        .insert(a2.tenant_id.clone());
+    sup2.ensure(&a2).await.unwrap();
+    sup2.ensure(&b2).await.unwrap();
+
+    let outcome2 = sup2.ensure_evicting_idle(&c2, |_| true).await;
+    assert!(outcome2.result.is_ok(), "{:?}", outcome2.result);
+    assert_eq!(
+        outcome2.evicted,
+        vec![a2.tenant_id.clone()],
+        "only dead A must be reaped; healthy B must NOT be evicted"
+    );
+    assert!(!sup2.is_active(&a2.tenant_id));
+    assert!(sup2.is_active(&b2.tenant_id));
+    assert!(sup2.is_active(&c2.tenant_id));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ensure_evicting_idle_checks_supervisor_and_factory_prior_teardown_before_evicting_healthy_tenant(
+) {
+    struct SlowPostStopActor {
+        post_stop_delay: Duration,
+    }
+
+    #[async_trait]
+    impl Actor for SlowPostStopActor {
+        type Msg = NetworkActorMessage;
+        type State = ();
+        type Arguments = ();
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: (),
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+
+        async fn post_stop(
+            &self,
+            _: ActorRef<Self::Msg>,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            tokio::time::sleep(self.post_stop_delay).await;
+            Ok(())
+        }
+
+        async fn handle(
+            &self,
+            myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            _: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            match message {
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::GetHostedTenantActivity(reply),
+                )) => {
+                    let _ = reply.send(Default::default());
+                }
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::TryStopHostedTenantIfIdle { gate, reply },
+                )) => {
+                    if gate.is_cancelled() || reply.is_closed() || !gate.try_accept() {
+                        return Ok(());
+                    }
+                    myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                    let _ = reply.send(Ok(()));
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct TeardownOrderFactory {
+        keys: Mutex<HashMap<TenantId, Privkey>>,
+        next_seed: AtomicUsize,
+        slow_stop_tenants: Mutex<HashSet<TenantId>>,
+        factory_stopping_tenants: Mutex<HashSet<TenantId>>,
+        starts: Mutex<HashMap<TenantId, usize>>,
+        spawned: Mutex<HashMap<TenantId, ActorRef<NetworkActorMessage>>>,
+    }
+
+    #[async_trait]
+    impl TenantRuntimeFactory for TeardownOrderFactory {
+        fn provision(&self, tenant_id: &TenantId) -> Result<HostedTenantRecord, String> {
+            let mut keys = self.keys.lock().unwrap();
+            let key = keys
+                .entry(tenant_id.clone())
+                .or_insert_with(|| {
+                    let seed = self.next_seed.fetch_add(1, Ordering::Relaxed) as u8;
+                    Privkey::from(&[seed; 32])
+                })
+                .clone();
+            Ok(HostedTenantRecord {
+                tenant_id: tenant_id.clone(),
+                root_signer_pubkey: None,
+                tenant_pubkey: key.pubkey(),
+                created_at: 42,
+                token_epoch: 0,
+            })
+        }
+
+        async fn wait_for_prior_teardown(&self, tenant_id: &TenantId) -> Result<(), String> {
+            if self
+                .factory_stopping_tenants
+                .lock()
+                .unwrap()
+                .contains(tenant_id)
+            {
+                return Err(format!("hosted tenant {tenant_id} is still stopping"));
+            }
+            Ok(())
+        }
+
+        async fn start(&self, record: &HostedTenantRecord) -> Result<HostedTenantRuntime, String> {
+            *self
+                .starts
+                .lock()
+                .unwrap()
+                .entry(record.tenant_id.clone())
+                .or_default() += 1;
+            let slow = self
+                .slow_stop_tenants
+                .lock()
+                .unwrap()
+                .contains(&record.tenant_id);
+            let actor = if slow {
+                Actor::spawn(
+                    None,
+                    SlowPostStopActor {
+                        post_stop_delay: Duration::from_secs(5),
+                    },
+                    (),
+                )
+                .await
+                .unwrap()
+                .0
+            } else {
+                Actor::spawn(None, NoopNetworkActor, ()).await.unwrap().0
+            };
+            self.spawned
+                .lock()
+                .unwrap()
+                .insert(record.tenant_id.clone(), actor.clone());
+            Ok(HostedTenantRuntime::network_backed(
+                record.tenant_pubkey,
+                actor,
+            ))
+        }
+    }
+
+    let factory = Arc::new(TeardownOrderFactory {
+        keys: Mutex::new(HashMap::new()),
+        next_seed: AtomicUsize::new(110),
+        slow_stop_tenants: Mutex::new(HashSet::new()),
+        factory_stopping_tenants: Mutex::new(HashSet::new()),
+        starts: Mutex::new(HashMap::new()),
+        spawned: Mutex::new(HashMap::new()),
+    });
+
+    // Subcase A: A is still in supervisor.stopping (5s post_stop), healthy B is active (cap 1).
+    // Re-activating A must fail BEFORE evicting healthy B.
+    let mut sup = TenantSupervisor::new(factory.clone(), 1);
+    let a = sup.provision(&TenantId::new("slow-a").unwrap()).unwrap();
+    let b = sup.provision(&TenantId::new("healthy-b").unwrap()).unwrap();
+    factory
+        .slow_stop_tenants
+        .lock()
+        .unwrap()
+        .insert(a.tenant_id.clone());
+    sup.ensure(&a).await.unwrap();
+    assert!(sup.evict(&a.tenant_id).await.unwrap());
+    sup.ensure(&b).await.unwrap();
+
+    let outcome = sup.ensure_evicting_idle(&a, |_| true).await;
+    let err = outcome
+        .result
+        .expect_err("re-activating still-stopping A must fail");
+    assert!(err.contains("is still stopping"), "{err}");
+    assert!(
+        outcome.evicted.is_empty(),
+        "healthy B must NOT be evicted when target A is still stopping: {:?}",
+        outcome.evicted
+    );
+    assert!(sup.is_active(&b.tenant_id));
+    assert_eq!(sup.active_count(), 1);
+
+    // Subcase B: Factory reports prior failed-start teardown still stopping for C (cap 1, B active).
+    // Must fail BEFORE evicting healthy B.
+    let c = sup
+        .provision(&TenantId::new("factory-stop-c").unwrap())
+        .unwrap();
+    factory
+        .factory_stopping_tenants
+        .lock()
+        .unwrap()
+        .insert(c.tenant_id.clone());
+    let outcome_b = sup.ensure_evicting_idle(&c, |_| true).await;
+    let err_b = outcome_b
+        .result
+        .expect_err("factory still-stopping C must fail before evicting B");
+    assert!(err_b.contains("is still stopping"), "{err_b}");
+    assert!(outcome_b.evicted.is_empty());
+    assert!(sup.is_active(&b.tenant_id));
+    assert_eq!(sup.active_count(), 1);
+
+    // Subcase C: Target D is in self.runtimes with status Stopping (5s post_stop).
+    // remove_stopped_runtimes() must move D into self.stopping FIRST, then wait_for_prior_teardown
+    // rejects without calling factory.start(&D) a second time.
+    let mut sup2 = TenantSupervisor::new(factory.clone(), 1);
+    let d = sup2
+        .provision(&TenantId::new("self-stop-d").unwrap())
+        .unwrap();
+    factory
+        .slow_stop_tenants
+        .lock()
+        .unwrap()
+        .insert(d.tenant_id.clone());
+    sup2.ensure(&d).await.unwrap();
+    assert_eq!(factory.starts.lock().unwrap().get(&d.tenant_id), Some(&1));
+    let d_actor = factory
+        .spawned
+        .lock()
+        .unwrap()
+        .get(&d.tenant_id)
+        .cloned()
+        .unwrap();
+    d_actor.stop(Some("self stopping".to_string()));
+    tokio::task::yield_now().await;
+
+    let outcome_c = sup2.ensure_evicting_idle(&d, |_| true).await;
+    let err_c = outcome_c
+        .result
+        .expect_err("self-stopping D in runtimes must be moved to stopping and rejected");
+    assert!(err_c.contains("is still stopping"), "{err_c}");
+    assert_eq!(outcome_c.evicted, vec![d.tenant_id.clone()]);
+    assert_eq!(
+        factory.starts.lock().unwrap().get(&d.tenant_id),
+        Some(&1),
+        "must NOT spawn a duplicate actor while prior D is still stopping"
+    );
 }

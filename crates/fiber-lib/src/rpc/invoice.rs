@@ -87,6 +87,8 @@ pub struct InvoiceBackend<S> {
     /// Hosted tenants must supply `payment_hash` or `payment_preimage` so the
     /// LSP does not generate and store a settle secret.
     require_client_payment_lock: bool,
+    /// Keeps the hosted tenant runtime leased for the lifetime of this backend.
+    _runtime_lease: Option<crate::rpc::tenant::TenantRuntimeLease>,
 }
 
 impl<S> InvoiceBackend<S> {
@@ -139,7 +141,16 @@ impl<S> InvoiceBackend<S> {
             node_features,
             trampoline_route_hint: None,
             require_client_payment_lock: false,
+            _runtime_lease: None,
         }
+    }
+
+    pub(crate) fn with_runtime_lease(
+        mut self,
+        runtime_lease: Option<crate::rpc::tenant::TenantRuntimeLease>,
+    ) -> Self {
+        self._runtime_lease = runtime_lease;
+        self
     }
 
     pub fn with_trampoline_route_hint(mut self, node_id: PublicKey) -> Self {
@@ -217,7 +228,8 @@ impl<S: crate::rpc_scope::RpcBackendStore> InvoiceRpcServerImpl<S> {
             .map(|tenant| tenant.config.clone())
             .or_else(|| self.config.clone());
         let mut backend =
-            InvoiceBackend::new_fiber(scope.store.clone(), scope.actor_opt().cloned(), config);
+            InvoiceBackend::new_fiber(scope.store.clone(), scope.actor_opt().cloned(), config)
+                .with_runtime_lease(scope.runtime_lease());
         if let Some(tenant) = scope.tenant() {
             backend = backend
                 .with_trampoline_route_hint(tenant.public_node_id.into())
