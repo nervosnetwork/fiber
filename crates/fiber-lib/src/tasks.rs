@@ -31,6 +31,23 @@ impl TaskTrackerWithCancellation {
         self.tracker.close();
         self.tracker.wait().await;
     }
+
+    /// Drain running blocking jobs on close, but let queued jobs skip their work.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn spawn_blocking(
+        &self,
+        job: impl FnOnce(&CancellationToken) + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let tasks = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // Register before checking the closed bit on the same tracker. Either
+            // close waits for this job, or the job cannot start using the runtime.
+            let _tracked = tasks.tracker.token();
+            if !tasks.tracker.is_closed() && !tasks.token.is_cancelled() {
+                job(&tasks.token);
+            }
+        })
+    }
 }
 
 static TOKIO_TASK_TRACKER_WITH_CANCELLATION: once_cell::sync::Lazy<TaskTrackerWithCancellation> =

@@ -1,5 +1,69 @@
-use super::validate_watchtower_config;
-use fnn::FiberConfig;
+use std::time::Duration;
+
+use fnn::{ExitMessage, FiberConfig};
+use tokio::runtime::{Builder, Handle};
+use tokio::sync::oneshot;
+use tokio::time::{sleep, timeout};
+
+use super::{run_with_watchtower, validate_watchtower_config};
+
+#[test]
+fn startup_error_drains_running_watchtower_check_before_returning() {
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (finished, mut finished_rx) = oneshot::channel();
+    let result = run_with_watchtower(&runtime, async |checks| {
+        let (started, started_rx) = oneshot::channel();
+        checks.spawn_blocking(move |cancel| {
+            started.send(()).unwrap();
+            // Like the synchronous CKB SDK, this worker needs Tokio's timer
+            // driver even after the node has decided to exit.
+            Handle::current().block_on(async {
+                timeout(Duration::from_secs(5), cancel.cancelled())
+                    .await
+                    .unwrap();
+                sleep(Duration::from_millis(1)).await;
+            });
+            finished.send(()).unwrap();
+        });
+        started_rx.await.unwrap();
+        Err(ExitMessage("late startup failure".into()))
+    });
+    assert_eq!(result.unwrap_err().0, "late startup failure");
+    finished_rx
+        .try_recv()
+        .expect("worker must finish before returning the error");
+}
+
+#[test]
+fn queued_watchtower_check_skips_work_after_shutdown() {
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (release, gate) = oneshot::channel();
+    let (started, ready) = oneshot::channel();
+    let blocker = runtime.spawn_blocking(move || {
+        started.send(()).unwrap();
+        gate.blocking_recv().unwrap();
+    });
+    ready.blocking_recv().unwrap();
+    let checks = fnn::tasks::TaskTrackerWithCancellation::new();
+    runtime.block_on(async {
+        let queued = checks.spawn_blocking(|_| panic!("queued check started after shutdown"));
+        timeout(Duration::from_secs(5), checks.close())
+            .await
+            .expect("queued work must not delay close");
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        queued.await.unwrap();
+    });
+}
 
 #[test]
 fn validate_watchtower_config_rejects_lsp_with_disabled_built_in_watchtower() {
