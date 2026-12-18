@@ -51,7 +51,7 @@ impl MockChainActorMiddleware for PendingClosingTxBlocker {
             .read()
             .expect("closing tx blocker lock")
             .as_ref()
-            .is_some_and(|blocked| tx.input_pts_iter().any(|input| input == *blocked));
+            .is_some_and(|blocked| tx.as_tx().input_pts_iter().any(|input| input == *blocked));
 
         if should_block {
             let _ = reply.send(Err(ckb_sdk::RpcError::Other(anyhow::anyhow!(

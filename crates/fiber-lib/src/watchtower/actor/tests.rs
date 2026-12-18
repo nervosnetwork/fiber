@@ -1265,7 +1265,8 @@ fn test_fresh_channel_pre_tlc_commitment_builds_settlement() {
         &store,
     )
     .expect("build settlement")
-    .expect("mature pre-TLC commitment must settle");
+    .expect("mature pre-TLC commitment must settle")
+    .into_tx();
     let actual = tx.witnesses().get(0).unwrap().raw_data();
     let offset = XUDT_COMPATIBLE_WITNESS.len() + 1;
     assert_eq!(&actual[offset..offset + witness.len()], witness.as_slice());

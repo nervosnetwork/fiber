@@ -7,9 +7,12 @@ use ckb_jsonrpc_types::JsonBytes;
 use ckb_sdk::rpc::ckb_indexer::{Cell, Order, Pagination, SearchKey};
 use ckb_sdk::RpcError;
 use ckb_types::core::{tx_pool::TxStatus, TransactionView};
+use ckb_types::packed::{CellDep, CellInput, CellOutput, OutPoint, Script};
+use ckb_types::prelude::*;
 use ckb_types::H256;
-use fiber_types::Hash256;
-use ractor::{concurrency::Duration, Actor, ActorProcessingErr, ActorRef};
+use fiber_types::{channel_v2_validation::XUDT_COMPATIBLE_WITNESS, Hash256};
+use ractor::{concurrency::Duration, Actor, ActorProcessingErr, ActorRef, ActorStatus};
+use secp256k1::{Keypair, SecretKey, SECP256K1};
 use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration as TokioDuration};
 
@@ -18,10 +21,12 @@ use crate::ckb::{
     CkbChainMessage, CkbTxTracingActor, CkbTxTracingArguments, CkbTxTracingMessage,
     CkbTxTracingResult,
 };
+use crate::fiber::in_flight_ckb_tx_actor::InternalMessage;
 use crate::fiber::{
     FiberActorEvent, FiberActorMessage, FiberActorRef, InFlightCkbTxActor,
     InFlightCkbTxActorArguments, InFlightCkbTxActorMessage, InFlightCkbTxKind, NetworkActorMessage,
 };
+use crate::utils::tx::compute_tx_message;
 
 /// CKB's PoolRejectedRBF: another transaction in the pool spends an input.
 fn pool_conflict() -> RpcError {
@@ -40,11 +45,13 @@ fn permanent_send_tx_error() -> RpcError {
 
 struct MockChainClient {
     tx_status: TxStatus,
+    get_transaction_calls: Arc<AtomicUsize>,
 }
 
 #[async_trait::async_trait]
 impl CkbChainClient for MockChainClient {
     async fn get_transaction(&self, _hash: H256) -> Result<GetTxResponse, anyhow::Error> {
+        self.get_transaction_calls.fetch_add(1, Ordering::SeqCst);
         Ok(GetTxResponse {
             transaction: None,
             tx_status: self.tx_status.clone(),
@@ -92,6 +99,7 @@ struct TestChainState {
     send_tx_error: Option<fn() -> RpcError>,
     send_tx_calls: Arc<AtomicUsize>,
     report_send_tx_error_calls: Arc<AtomicUsize>,
+    remove_tx_tracers_calls: Arc<AtomicUsize>,
 }
 
 struct TestChainActor;
@@ -129,6 +137,12 @@ impl Actor for TestChainActor {
                 state
                     .tracing_actor
                     .send_message(CkbTxTracingMessage::CreateTracer(tracer))?;
+            }
+            CkbChainMessage::RemoveTxTracers(tx_hash) => {
+                state.remove_tx_tracers_calls.fetch_add(1, Ordering::SeqCst);
+                state
+                    .tracing_actor
+                    .send_message(CkbTxTracingMessage::RemoveTracers(tx_hash))?;
             }
             CkbChainMessage::ReportSendTxError(tx_hash, err) => {
                 state
@@ -194,19 +208,113 @@ async fn spawn_test_actors(
     .await
 }
 
-async fn spawn_test_actors_with(
+fn sign_funding_spend_tx(tx: TransactionView) -> TransactionView {
+    let sk = SecretKey::from_slice(&[0x11; 32]).expect("valid secret key");
+    let keypair = Keypair::from_secret_key(SECP256K1, &sk);
+    let (xonly, _) = keypair.x_only_public_key();
+    let msg = compute_tx_message(&tx);
+    let sig = SECP256K1.sign_schnorr_no_aux_rand(&msg, &keypair);
+    let mut witness = Vec::with_capacity(XUDT_COMPATIBLE_WITNESS.len() + 32 + 64);
+    witness.extend_from_slice(&XUDT_COMPATIBLE_WITNESS);
+    witness.extend_from_slice(&xonly.serialize());
+    witness.extend_from_slice(sig.as_ref());
+    tx.as_advanced_builder()
+        .set_witnesses(vec![witness.pack()])
+        .build()
+}
+
+fn valid_tx_for_kind(tx_kind: &InFlightCkbTxKind) -> TransactionView {
+    match tx_kind {
+        InFlightCkbTxKind::Funding(_) => TransactionView::new_advanced_builder()
+            .cell_dep(CellDep::default())
+            .input(
+                CellInput::new_builder()
+                    .previous_output(OutPoint::default())
+                    .build(),
+            )
+            .output(
+                CellOutput::new_builder()
+                    .capacity(200_000_000_000u64)
+                    .lock(Script::new_builder().args([0u8; 20].pack()).build())
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .build(),
+        InFlightCkbTxKind::Closing(_, _, true) => {
+            let mut output_lock_args = [0u8; 58];
+            let delay_since = ckb_sdk::Since::new(
+                ckb_sdk::SinceType::EpochNumberWithFraction,
+                ckb_types::core::EpochNumberWithFraction::new(1, 0, 1).full_value(),
+                true,
+            )
+            .value();
+            output_lock_args[20..28].copy_from_slice(&delay_since.to_le_bytes());
+            output_lock_args[56] = 0x00;
+            output_lock_args[57] = fiber_types::ChannelFeatures::V2.bits();
+            let tx = TransactionView::new_advanced_builder()
+                .cell_dep(CellDep::default())
+                .input(
+                    CellInput::new_builder()
+                        .previous_output(OutPoint::default())
+                        .build(),
+                )
+                .output(
+                    CellOutput::new_builder()
+                        .capacity(200_000_000_000u64)
+                        .lock(Script::new_builder().args(output_lock_args.pack()).build())
+                        .build(),
+                )
+                .output_data(ckb_types::packed::Bytes::default())
+                .build();
+            sign_funding_spend_tx(tx)
+        }
+        InFlightCkbTxKind::Closing(_, _, false) => {
+            let tx = TransactionView::new_advanced_builder()
+                .cell_dep(CellDep::default())
+                .input(
+                    CellInput::new_builder()
+                        .previous_output(OutPoint::default())
+                        .build(),
+                )
+                .output(
+                    CellOutput::new_builder()
+                        .capacity(100_000_000_000u64)
+                        .lock(Script::new_builder().args([1u8; 20].pack()).build())
+                        .build(),
+                )
+                .output_data(ckb_types::packed::Bytes::default())
+                .output(
+                    CellOutput::new_builder()
+                        .capacity(100_000_000_000u64)
+                        .lock(Script::new_builder().args([2u8; 20].pack()).build())
+                        .build(),
+                )
+                .output_data(ckb_types::packed::Bytes::default())
+                .build();
+            sign_funding_spend_tx(tx)
+        }
+    }
+}
+
+struct SpawnedTestActors {
+    in_flight_actor: ActorRef<InFlightCkbTxActorMessage>,
+    in_flight_handle: ractor::concurrency::JoinHandle<()>,
+    event_rx: mpsc::UnboundedReceiver<FiberActorEvent>,
+    send_tx_calls: Arc<AtomicUsize>,
+    report_send_tx_error_calls: Arc<AtomicUsize>,
+    remove_tx_tracers_calls: Arc<AtomicUsize>,
+    get_transaction_calls: Arc<AtomicUsize>,
+    tracing_actor: ActorRef<CkbTxTracingMessage>,
+    tx_hash: Hash256,
+}
+
+async fn spawn_test_actors_with_tx(
     tx_status: TxStatus,
     send_tx_error: Option<fn() -> RpcError>,
     tx_kind: InFlightCkbTxKind,
     only_abort_on_input_spent: bool,
-) -> (
-    ActorRef<InFlightCkbTxActorMessage>,
-    mpsc::UnboundedReceiver<FiberActorEvent>,
-    Arc<AtomicUsize>,
-    Arc<AtomicUsize>,
-    ActorRef<CkbTxTracingMessage>,
-    Hash256,
-) {
+    tx: TransactionView,
+) -> SpawnedTestActors {
     let (tracing_actor, _) = Actor::spawn(
         None,
         CkbTxTracingActor::new(),
@@ -221,6 +329,8 @@ async fn spawn_test_actors_with(
     let tracing_actor_for_test = tracing_actor.clone();
     let send_tx_calls = Arc::new(AtomicUsize::new(0));
     let report_send_tx_error_calls = Arc::new(AtomicUsize::new(0));
+    let remove_tx_tracers_calls = Arc::new(AtomicUsize::new(0));
+    let get_transaction_calls = Arc::new(AtomicUsize::new(0));
     let (chain_actor, _) = Actor::spawn(
         None,
         TestChainActor,
@@ -229,6 +339,7 @@ async fn spawn_test_actors_with(
             send_tx_error,
             send_tx_calls: send_tx_calls.clone(),
             report_send_tx_error_calls: report_send_tx_error_calls.clone(),
+            remove_tx_tracers_calls: remove_tx_tracers_calls.clone(),
         },
     )
     .await
@@ -239,14 +350,14 @@ async fn spawn_test_actors_with(
         .await
         .expect("spawn network actor");
 
-    let tx = TransactionView::new_advanced_builder().build();
     let tx_hash: Hash256 = tx.hash().into();
-    let (in_flight_actor, _) = Actor::spawn(
+    let (in_flight_actor, in_flight_handle) = Actor::spawn(
         None,
         InFlightCkbTxActor {
             chain_actor,
             chain_client: MockChainClient {
                 tx_status: tx_status.clone(),
+                get_transaction_calls: get_transaction_calls.clone(),
             },
             network_actor: FiberActorRef::from_network(&network_actor),
             tx_hash,
@@ -262,13 +373,48 @@ async fn spawn_test_actors_with(
     .await
     .expect("spawn in flight actor");
 
-    (
+    SpawnedTestActors {
         in_flight_actor,
+        in_flight_handle,
         event_rx,
         send_tx_calls,
         report_send_tx_error_calls,
-        tracing_actor_for_test,
+        remove_tx_tracers_calls,
+        get_transaction_calls,
+        tracing_actor: tracing_actor_for_test,
         tx_hash,
+    }
+}
+
+async fn spawn_test_actors_with(
+    tx_status: TxStatus,
+    send_tx_error: Option<fn() -> RpcError>,
+    tx_kind: InFlightCkbTxKind,
+    only_abort_on_input_spent: bool,
+) -> (
+    ActorRef<InFlightCkbTxActorMessage>,
+    mpsc::UnboundedReceiver<FiberActorEvent>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    ActorRef<CkbTxTracingMessage>,
+    Hash256,
+) {
+    let tx = valid_tx_for_kind(&tx_kind);
+    let spawned = spawn_test_actors_with_tx(
+        tx_status,
+        send_tx_error,
+        tx_kind,
+        only_abort_on_input_spent,
+        tx,
+    )
+    .await;
+    (
+        spawned.in_flight_actor,
+        spawned.event_rx,
+        spawned.send_tx_calls,
+        spawned.report_send_tx_error_calls,
+        spawned.tracing_actor,
+        spawned.tx_hash,
     )
 }
 
@@ -442,5 +588,220 @@ async fn only_abort_on_input_spent_ignores_non_spent_rejection_and_fires_on_spen
             input_spent: true,
             ..
         }
+    ));
+}
+
+async fn assert_invalid_tx_aborts(
+    kind: InFlightCkbTxKind,
+    invalid_tx: TransactionView,
+) -> (FiberActorEvent, Hash256) {
+    let mut spawned =
+        spawn_test_actors_with_tx(TxStatus::Unknown, None, kind, false, invalid_tx).await;
+    let event = timeout(TokioDuration::from_secs(1), spawned.event_rx.recv())
+        .await
+        .expect("should emit failure event on invariant violation")
+        .expect("network event channel open");
+    timeout(TokioDuration::from_secs(1), spawned.in_flight_handle)
+        .await
+        .expect("in-flight actor should stop after invariant violation")
+        .expect("actor task join");
+    assert_eq!(spawned.in_flight_actor.get_status(), ActorStatus::Stopped);
+    assert_eq!(spawned.send_tx_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(spawned.remove_tx_tracers_calls.load(Ordering::SeqCst), 1);
+    (event, spawned.tx_hash)
+}
+
+#[tokio::test]
+async fn invalid_funding_tx_aborts_removes_tracer_and_stops_actor() {
+    // Funding output[0] lock args length != 20 violates CheckedTx::verify_funding.
+    let invalid_funding_tx = TransactionView::new_advanced_builder()
+        .cell_dep(CellDep::default())
+        .input(
+            CellInput::new_builder()
+                .previous_output(OutPoint::default())
+                .build(),
+        )
+        .output(
+            CellOutput::new_builder()
+                .capacity(200_000_000_000u64)
+                .lock(Script::new_builder().args([0u8; 19].pack()).build())
+                .build(),
+        )
+        .output_data(ckb_types::packed::Bytes::default())
+        .build();
+
+    let (event, _) = assert_invalid_tx_aborts(
+        InFlightCkbTxKind::Funding(Hash256::from([4; 32])),
+        invalid_funding_tx,
+    )
+    .await;
+    assert!(matches!(
+        event,
+        FiberActorEvent::FundingTransactionFailed {
+            input_spent: false,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn invalid_external_funding_tx_stops_resending_and_waits_for_input_spent() {
+    // Signed external funding (only_abort_on_input_spent = true) failing verify_funding
+    // must NOT emit FundingTransactionFailed { input_spent: false }, must clear state.transaction
+    // so periodic SendTx stops, and must still emit input_spent = true when watched input is spent.
+    let invalid_funding_tx = TransactionView::new_advanced_builder()
+        .cell_dep(CellDep::default())
+        .input(
+            CellInput::new_builder()
+                .previous_output(OutPoint::default())
+                .build(),
+        )
+        .output(
+            CellOutput::new_builder()
+                .capacity(200_000_000_000u64)
+                .lock(Script::new_builder().args([0u8; 19].pack()).build())
+                .build(),
+        )
+        .output_data(ckb_types::packed::Bytes::default())
+        .build();
+
+    let mut spawned = spawn_test_actors_with_tx(
+        TxStatus::Unknown,
+        None,
+        InFlightCkbTxKind::Funding(Hash256::from([5; 32])),
+        true,
+        invalid_funding_tx,
+    )
+    .await;
+
+    tokio::time::sleep(TokioDuration::from_millis(100)).await;
+    assert_eq!(spawned.send_tx_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(spawned.remove_tx_tracers_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(spawned.get_transaction_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(spawned.in_flight_actor.get_status(), ActorStatus::Running);
+
+    let recv_result = timeout(TokioDuration::from_millis(150), spawned.event_rx.recv()).await;
+    assert!(
+        recv_result.is_err(),
+        "external funding invariant violation must not emit FundingTransactionFailed {{ input_spent: false }}"
+    );
+
+    // Trigger another SendTx tick; because state.transaction was cleared to None,
+    // send_tx must return early without re-querying CKB or re-verifying.
+    spawned
+        .in_flight_actor
+        .send_message(InFlightCkbTxActorMessage::Internal(InternalMessage::SendTx))
+        .expect("send manual SendTx tick");
+    tokio::time::sleep(TokioDuration::from_millis(100)).await;
+    assert_eq!(
+        spawned.get_transaction_calls.load(Ordering::SeqCst),
+        1,
+        "state.transaction should be cleared so periodic SendTx stops"
+    );
+    assert_eq!(spawned.send_tx_calls.load(Ordering::SeqCst), 0);
+
+    // Tracer remains armed: once watched input is spent, FundingTransactionFailed { input_spent: true } fires.
+    spawned
+        .tracing_actor
+        .send_message(CkbTxTracingMessage::report_tracing_result(
+            CkbTxTracingResult::watched_input_spent(spawned.tx_hash),
+            120,
+        ))
+        .expect("report input spent at tip 120");
+    spawned
+        .tracing_actor
+        .send_message(CkbTxTracingMessage::report_tracing_result(
+            CkbTxTracingResult::watched_input_spent(spawned.tx_hash),
+            121,
+        ))
+        .expect("report input spent at tip 121");
+
+    let event = timeout(TokioDuration::from_secs(1), spawned.event_rx.recv())
+        .await
+        .expect("should emit FundingTransactionFailed once input spend confirms")
+        .expect("network event channel open");
+    assert!(matches!(
+        event,
+        FiberActorEvent::FundingTransactionFailed {
+            input_spent: true,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn invalid_cooperative_close_tx_aborts_removes_tracer_and_stops_actor() {
+    let pubkey = fiber_types::Privkey::from([8u8; 32]).pubkey();
+    let channel_id = Hash256::from([6; 32]);
+    // Sub-occupied output capacity (1 shannon) violates CheckedTx::verify_cooperative_close.
+    let invalid_coop_close_tx = sign_funding_spend_tx(
+        TransactionView::new_advanced_builder()
+            .cell_dep(CellDep::default())
+            .input(
+                CellInput::new_builder()
+                    .previous_output(OutPoint::default())
+                    .build(),
+            )
+            .output(
+                CellOutput::new_builder()
+                    .capacity(1u64)
+                    .lock(Script::new_builder().args([1u8; 20].pack()).build())
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .output(
+                CellOutput::new_builder()
+                    .capacity(100_000_000_000u64)
+                    .lock(Script::new_builder().args([2u8; 20].pack()).build())
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .build(),
+    );
+
+    let (event, tx_hash) = assert_invalid_tx_aborts(
+        InFlightCkbTxKind::Closing(pubkey, channel_id, false),
+        invalid_coop_close_tx,
+    )
+    .await;
+    assert!(matches!(
+        event,
+        FiberActorEvent::ClosingTransactionFailed(pk, cid, hash)
+            if pk == pubkey && cid == channel_id && hash == tx_hash.into()
+    ));
+}
+
+#[tokio::test]
+async fn invalid_commitment_tx_aborts_removes_tracer_and_stops_actor() {
+    let pubkey = fiber_types::Privkey::from([9u8; 32]).pubkey();
+    let channel_id = Hash256::from([7; 32]);
+    // Commitment output[0] with invalid lock args length (20 instead of 57/58) violates verify_commitment.
+    let invalid_commitment_tx = sign_funding_spend_tx(
+        TransactionView::new_advanced_builder()
+            .cell_dep(CellDep::default())
+            .input(
+                CellInput::new_builder()
+                    .previous_output(OutPoint::default())
+                    .build(),
+            )
+            .output(
+                CellOutput::new_builder()
+                    .capacity(200_000_000_000u64)
+                    .lock(Script::new_builder().args([0u8; 20].pack()).build())
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .build(),
+    );
+
+    let (event, tx_hash) = assert_invalid_tx_aborts(
+        InFlightCkbTxKind::Closing(pubkey, channel_id, true),
+        invalid_commitment_tx,
+    )
+    .await;
+    assert!(matches!(
+        event,
+        FiberActorEvent::ClosingTransactionFailed(pk, cid, hash)
+            if pk == pubkey && cid == channel_id && hash == tx_hash.into()
     ));
 }

@@ -2564,6 +2564,46 @@ async fn timeout_then_descendant_settlement_rechecks_time_lineage_and_residual()
             chain.chain.mature = true;
             chain.valid_lineage = true;
         }
+        let mut premature_next = body.clone();
+        let body_len = premature_next.len();
+        premature_next[body_len - 72..body_len - 36].fill(0);
+        let premature_balance_tx = TransactionBuilder::default()
+            .input(CellInput::new(
+                chain.chain.outpoint.clone(),
+                u64::from_le_bytes(f.parameters.delay_epoch),
+            ))
+            .output(residual(&premature_next, 640 * CKB_SHANNON))
+            .output_data(ckb_types::packed::Bytes::default())
+            .output(
+                CellOutput::new_builder()
+                    .capacity(345u64 * CKB_SHANNON)
+                    .lock(destination.clone())
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .witness(witness_for(&body, 0xfe).pack())
+            .build()
+            .data();
+        let mut premature_terms = terms.clone();
+        premature_terms.additional_inputs.clear();
+        let premature_err = f
+            .signer
+            .prepare_onchain(
+                OnchainSigningContent {
+                    key_purpose: OnchainKeyPurpose::Settlement,
+                    transaction: premature_balance_tx,
+                },
+                premature_terms,
+                &chain,
+            )
+            .await
+            .expect_err("must reject 0xFE while signer-refundable TLC remains");
+        assert!(
+            premature_err
+                .to_string()
+                .contains("signer-refundable TLCs while counterparty balance is unsettled"),
+            "unexpected error: {premature_err}"
+        );
         let prepared = f
             .signer
             .prepare_onchain(content, terms.clone(), &chain)
@@ -4318,4 +4358,531 @@ async fn external_funding_status_result_handler_timeout_tlc_and_single_output_se
         ckb_types::packed::Transaction::from(tlc_params.signed_transaction).as_slice(),
         tlc_funded.as_slice()
     );
+}
+
+#[tokio::test]
+async fn onchain_alignment_udt_trailing_data_final_party_and_preimage_since() {
+    // #8: CommitmentParameters::safety_margin_ms must reject relative epoch with length == 0.
+    let f_udt = Fixture::new_ckb(true).await;
+    let mut zero_len_params = f_udt.parameters.clone();
+    zero_len_params.delay_epoch = 0xa000_0000_0000_0001u64.to_le_bytes();
+    assert!(zero_len_params.safety_margin_ms().is_err());
+
+    // Set up a UDT channel with an inbound TLC (expiry > now) for testing #4, #5, and #6.
+    f_udt
+        .signer
+        .authorize_invoice(f_udt.terms(true), [9; 32].into())
+        .await
+        .unwrap();
+    f_udt.sign(false, 0, f_udt.opening()).await;
+    f_udt.sign(false, 1, f_udt.incoming(false)).await;
+    f_udt.sign(true, 0, f_udt.opening()).await;
+    f_udt.sign(true, 1, f_udt.incoming(true)).await;
+    let (rev_content, rev_ctx) = f_udt.revocation(true, 1).await;
+    let prepared_rev = f_udt
+        .signer
+        .prepare_revocation(rev_content, rev_ctx, 100)
+        .await
+        .unwrap();
+    f_udt
+        .signer
+        .sign_revocation(prepared_rev, 100)
+        .await
+        .unwrap();
+    let record = f_udt
+        .signer
+        .recovery_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| !r.reference.for_remote && r.reference.version == 2)
+        .unwrap();
+    let source = record.transaction.raw().outputs().get(0).unwrap();
+    let outpoint = OutPoint::new(record.transaction.calc_tx_hash(), 0);
+    let destination = Script::new_builder().args([42u8].pack()).build();
+    let auxiliary = OutPoint::new([88u8; 32].pack(), 0);
+
+    // #4: Source UDT cell with >16 bytes of data (trailing extension bytes) must be accepted.
+    let mut extended_udt_data = record
+        .transaction
+        .raw()
+        .outputs_data()
+        .get(0)
+        .unwrap()
+        .raw_data()
+        .to_vec();
+    extended_udt_data.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    let chain = TestChain {
+        outpoint: outpoint.clone(),
+        cell: VerifiedCell {
+            output: source.clone(),
+            data: extended_udt_data,
+        },
+        now: 100,
+        mature: true,
+        extras: vec![(
+            auxiliary.clone(),
+            VerifiedCell {
+                output: CellOutput::new_builder()
+                    .capacity(100u64 * CKB_SHANNON)
+                    .lock(destination.clone())
+                    .build(),
+                data: vec![],
+            },
+        )],
+    };
+
+    let body = fiber_types::settlement_data_to_witness(
+        &record.settlement.data,
+        false,
+        record.settlement.local_settlement_key,
+        record.settlement.remote_settlement_key,
+    );
+    let mut next = body.clone();
+    next.drain(1..98);
+    next[0] = 0;
+    let mut next_args = source.lock().args().raw_data()[..36].to_vec();
+    next_args.extend_from_slice(&fiber_types::blake2b_hash_with_salt(&next, &[])[..20]);
+    next_args.push(1);
+    next_args.push(fiber_types::ChannelFeatures::V2.bits());
+    let remainder = source
+        .clone()
+        .as_builder()
+        .capacity(990u64 * CKB_SHANNON)
+        .lock(source.lock().as_builder().args(next_args.pack()).build())
+        .build();
+
+    let mut witness = vec![16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 1];
+    witness.extend_from_slice(&body);
+    witness.extend_from_slice(&[0, 1]);
+    witness.extend_from_slice(&[0; 65]);
+    witness.extend_from_slice(&[9; 32]);
+
+    let valid_preimage_tx = TransactionBuilder::default()
+        .input(CellInput::new(
+            outpoint.clone(),
+            u64::from_le_bytes(f_udt.parameters.delay_epoch),
+        ))
+        .input(CellInput::new(auxiliary.clone(), 0))
+        .output(remainder.clone())
+        .output_data(950u128.to_le_bytes().to_vec().pack())
+        .output(
+            CellOutput::new_builder()
+                .capacity(95u64 * CKB_SHANNON)
+                .type_(source.type_())
+                .lock(destination.clone())
+                .build(),
+        )
+        .output_data(50u128.to_le_bytes().to_vec().pack())
+        .witness(witness.clone().pack())
+        .build()
+        .data();
+    let preimage_terms = OnchainSpendAuthorization {
+        source: record.reference.clone(),
+        destination: destination.clone(),
+        fee_sponsor_lock: None,
+        fee: 5 * CKB_SHANNON,
+        additional_inputs: vec![auxiliary.clone()],
+        cell_deps: vec![],
+    };
+    let prepared_udt = f_udt
+        .signer
+        .prepare_onchain(
+            OnchainSigningContent {
+                key_purpose: OnchainKeyPurpose::Tlc {
+                    commitment_number: 1,
+                },
+                transaction: valid_preimage_tx.clone(),
+            },
+            preimage_terms.clone(),
+            &chain,
+        )
+        .await
+        .expect("#4: >16B UDT source cell data must be accepted");
+    f_udt
+        .signer
+        .sign_onchain(prepared_udt, &chain)
+        .await
+        .expect("sign valid preimage tx");
+
+    // #6: Inbound preimage unlock carrying an absolute-timestamp input since must be rejected.
+    let bad_preimage_since_tx = valid_preimage_tx
+        .into_view()
+        .as_advanced_builder()
+        .set_inputs(vec![
+            CellInput::new(
+                outpoint.clone(),
+                u64::from_le_bytes(f_udt.parameters.delay_epoch),
+            ),
+            CellInput::new(auxiliary.clone(), (0x40u64 << 56) | 200),
+        ])
+        .build()
+        .data();
+    assert!(
+        f_udt
+            .signer
+            .prepare_onchain(
+                OnchainSigningContent {
+                    key_purpose: OnchainKeyPurpose::Tlc {
+                        commitment_number: 1,
+                    },
+                    transaction: bad_preimage_since_tx,
+                },
+                preimage_terms,
+                &chain,
+            )
+            .await
+            .is_err(),
+        "#6: inbound preimage unlock with absolute-timestamp input since must be rejected"
+    );
+
+    // #5: Final party settlement (counterparty already settled -> final_party == true) must be
+    // allowed even when unexpired TLCs remain (aligned with commitment-lock two_parties_all_settled).
+    let mut body_cp_settled = body.clone();
+    // For `for_remote == false`, local_offset == 0 (0xFE) and remote_offset == 36 (local slot).
+    let balances_start = 1 + 97;
+    body_cp_settled[balances_start + 36..balances_start + 72].fill(0);
+    let mut derived_args = source.lock().args().raw_data()[..36].to_vec();
+    derived_args
+        .extend_from_slice(&fiber_types::blake2b_hash_with_salt(&body_cp_settled, &[])[..20]);
+    derived_args.push(1);
+    derived_args.push(fiber_types::ChannelFeatures::V2.bits());
+    let derived_source = source
+        .clone()
+        .as_builder()
+        .lock(source.lock().as_builder().args(derived_args.pack()).build())
+        .build();
+    let final_chain = TestChain {
+        outpoint: outpoint.clone(),
+        cell: VerifiedCell {
+            output: derived_source.clone(),
+            data: 400u128.to_le_bytes().to_vec(),
+        },
+        now: 100, // strictly before TLC expiry
+        mature: true,
+        extras: vec![],
+    };
+    let mut final_witness = vec![16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 1];
+    final_witness.extend_from_slice(&body_cp_settled);
+    final_witness.extend_from_slice(&[0xfe, 0]);
+    final_witness.extend_from_slice(&[0; 65]);
+    let final_party_tx = TransactionBuilder::default()
+        .input(CellInput::new(outpoint, 0))
+        .output(
+            CellOutput::new_builder()
+                .capacity(985u64 * CKB_SHANNON)
+                .type_(derived_source.type_())
+                .lock(destination.clone())
+                .build(),
+        )
+        .output_data(400u128.to_le_bytes().to_vec().pack())
+        .witness(final_witness.pack())
+        .build()
+        .data();
+    let final_prepared = f_udt
+        .signer
+        .prepare_onchain(
+            OnchainSigningContent {
+                key_purpose: OnchainKeyPurpose::Settlement,
+                transaction: final_party_tx,
+            },
+            OnchainSpendAuthorization {
+                source: record.reference,
+                destination,
+                fee_sponsor_lock: None,
+                fee: 5 * CKB_SHANNON,
+                additional_inputs: vec![],
+                cell_deps: vec![],
+            },
+            &final_chain,
+        )
+        .await
+        .expect("#5: final_party settlement must succeed even with unexpired remaining TLCs");
+    f_udt
+        .signer
+        .sign_onchain(final_prepared, &final_chain)
+        .await
+        .expect("sign final party settlement");
+}
+
+#[tokio::test]
+async fn rejects_nonterminal_settlement_with_signer_claimable_inbound_tlcs_both_orientations() {
+    let witness_for = |body: &[u8], code: u8| {
+        let mut witness = vec![16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 1];
+        witness.extend_from_slice(body);
+        witness.extend_from_slice(&[code, 0]);
+        witness.extend_from_slice(&[0; 65]);
+        witness
+    };
+
+    let build_setup = |for_remote: bool| async move {
+        let f = Fixture::new_ckb(false).await;
+        let hash = f.terms(true).payment_hash;
+        f.sign(true, 0, f.opening()).await;
+        f.sign(false, 0, f.opening()).await;
+        f.signer
+            .authorize_invoice(f.terms(true), [9; 32].into())
+            .await
+            .unwrap();
+        f.sign(true, 1, f.incoming(true)).await;
+        f.sign(false, 1, f.incoming(false)).await;
+        let (rev_content, rev_context) = f.revocation(true, 1).await;
+        let rev_prepared = f
+            .signer
+            .prepare_revocation(rev_content, rev_context, 100)
+            .await
+            .unwrap();
+        f.signer.sign_revocation(rev_prepared, 100).await.unwrap();
+
+        let record = f
+            .signer
+            .recovery_records()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.reference.for_remote == for_remote && r.reference.version == 2)
+            .unwrap();
+        (f, hash, record)
+    };
+
+    let derived_cell = |source: &CellOutput, body: &[u8], capacity: u64| {
+        let mut args = source.lock().args().raw_data()[..36].to_vec();
+        args.extend_from_slice(&blake2b_hash_with_salt(body, &[])[..20]);
+        args.push(1);
+        args.push(fiber_types::ChannelFeatures::V2.bits());
+        source
+            .clone()
+            .as_builder()
+            .capacity(capacity)
+            .lock(source.lock().as_builder().args(args.pack()).build())
+            .build()
+    };
+
+    let make_chain = |outpoint: OutPoint, output: CellOutput| TestChain {
+        outpoint,
+        cell: VerifiedCell {
+            output,
+            data: vec![],
+        },
+        now: 21_000,
+        mature: true,
+        extras: vec![],
+    };
+
+    let make_content = |outpoint: OutPoint,
+                        since: u64,
+                        successor: Option<CellOutput>,
+                        payout_cap: u64,
+                        destination: &Script,
+                        body: &[u8],
+                        unlock_code: u8| {
+        let mut builder = TransactionBuilder::default().input(CellInput::new(outpoint, since));
+        if let Some(succ) = successor {
+            builder = builder
+                .output(succ)
+                .output_data(ckb_types::packed::Bytes::default());
+        }
+        let tx = builder
+            .output(
+                CellOutput::new_builder()
+                    .capacity(payout_cap)
+                    .lock(destination.clone())
+                    .build(),
+            )
+            .output_data(ckb_types::packed::Bytes::default())
+            .witness(witness_for(body, unlock_code).pack())
+            .build()
+            .data();
+        OnchainSigningContent {
+            key_purpose: OnchainKeyPurpose::Settlement,
+            transaction: tx,
+        }
+    };
+
+    for for_remote in [false, true] {
+        let unlock_code = if for_remote { 0xffu8 } else { 0xfeu8 };
+        let local_offset = if for_remote { 36 } else { 0 };
+        let remote_offset = 36 - local_offset;
+        let destination = Script::new_builder().code_hash([5; 32].pack()).build();
+
+        // 1. Allowed while Pending and after Cancel.
+        for cancel in [false, true] {
+            let (f, hash, record) = build_setup(for_remote).await;
+            if cancel {
+                f.signer.authorize_cancellation(hash).await.unwrap();
+            }
+            let outpoint = OutPoint::new(record.reference.tx_hash.into(), 0);
+            let source = record.transaction.raw().outputs().get(0).unwrap();
+            let body = fiber_types::settlement_data_to_witness(
+                &record.settlement.data,
+                record.reference.for_remote,
+                record.settlement.local_settlement_key,
+                record.settlement.remote_settlement_key,
+            );
+            let mut next = body.clone();
+            let balances_start = body.len() - 72;
+            next[balances_start + local_offset..balances_start + local_offset + 36].fill(0);
+            let content = make_content(
+                outpoint.clone(),
+                u64::from_le_bytes(f.parameters.delay_epoch),
+                Some(derived_cell(&source, &next, 590 * CKB_SHANNON)),
+                395 * CKB_SHANNON,
+                &destination,
+                &body,
+                unlock_code,
+            );
+            let chain = make_chain(outpoint, source);
+            let terms = OnchainSpendAuthorization {
+                source: record.reference,
+                destination: destination.clone(),
+                fee_sponsor_lock: None,
+                fee: 5 * CKB_SHANNON,
+                additional_inputs: vec![],
+                cell_deps: vec![],
+            };
+            let prepared = f
+                .signer
+                .prepare_onchain(content, terms, &chain)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "for_remote={for_remote} cancel={cancel}: expected settlement allowed, got {e}"
+                    )
+                });
+            f.signer.sign_onchain(prepared, &chain).await.unwrap();
+        }
+
+        // 2. Rejected after authorize_fulfillment AND after authorize_preimage_release,
+        //    but allowed once counterparty balance slot is zeroed (terminal sweep) or
+        //    once the inbound TLC is no longer in the derived commitment cell.
+        for release_preimage in [false, true] {
+            let (f, hash, record) = build_setup(for_remote).await;
+            let outpoint = OutPoint::new(record.reference.tx_hash.into(), 0);
+            let source = record.transaction.raw().outputs().get(0).unwrap();
+            let body = fiber_types::settlement_data_to_witness(
+                &record.settlement.data,
+                record.reference.for_remote,
+                record.settlement.local_settlement_key,
+                record.settlement.remote_settlement_key,
+            );
+            let mut next = body.clone();
+            let balances_start = body.len() - 72;
+            next[balances_start + local_offset..balances_start + local_offset + 36].fill(0);
+            let content = make_content(
+                outpoint.clone(),
+                u64::from_le_bytes(f.parameters.delay_epoch),
+                Some(derived_cell(&source, &next, 590 * CKB_SHANNON)),
+                395 * CKB_SHANNON,
+                &destination,
+                &body,
+                unlock_code,
+            );
+            let chain = make_chain(outpoint.clone(), source.clone());
+            let terms = OnchainSpendAuthorization {
+                source: record.reference.clone(),
+                destination: destination.clone(),
+                fee_sponsor_lock: None,
+                fee: 5 * CKB_SHANNON,
+                additional_inputs: vec![],
+                cell_deps: vec![],
+            };
+
+            // Prepare while still Pending so we can also confirm sign_onchain rejects after approval.
+            let prepared_before = f
+                .signer
+                .prepare_onchain(content.clone(), terms.clone(), &chain)
+                .await
+                .unwrap();
+
+            if release_preimage {
+                f.signer
+                    .authorize_preimage_release(hash, [9; 32].into(), 100, &TestChain::funding(&f))
+                    .await
+                    .unwrap();
+            } else {
+                f.signer
+                    .authorize_fulfillment(hash, [9; 32].into())
+                    .await
+                    .unwrap();
+            }
+
+            let err = f
+                .signer
+                .prepare_onchain(content, terms.clone(), &chain)
+                .await
+                .expect_err(&format!(
+                    "for_remote={for_remote} release_preimage={release_preimage}: must reject nonterminal settlement with signer-claimable inbound TLC"
+                ));
+            assert!(
+                err.to_string()
+                    .contains("signer-claimable inbound TLCs while counterparty balance is unsettled"),
+                "for_remote={for_remote} release_preimage={release_preimage}: unexpected error: {err}"
+            );
+            assert!(
+                f.signer
+                    .sign_onchain(prepared_before, &chain)
+                    .await
+                    .is_err(),
+                "for_remote={for_remote} release_preimage={release_preimage}: sign_onchain must reject stale preparation after fulfillment/preimage authorization"
+            );
+
+            // Terminal sweep (counterparty 36B balance slot zeroed) must be allowed.
+            let mut terminal_body = body.clone();
+            terminal_body[balances_start + remote_offset..balances_start + remote_offset + 36]
+                .fill(0);
+            let terminal_chain = make_chain(
+                outpoint.clone(),
+                derived_cell(&source, &terminal_body, 440 * CKB_SHANNON),
+            );
+            let terminal_content = make_content(
+                outpoint.clone(),
+                0,
+                None,
+                435 * CKB_SHANNON,
+                &destination,
+                &terminal_body,
+                unlock_code,
+            );
+            let terminal_prepared = f
+                .signer
+                .prepare_onchain(terminal_content, terms.clone(), &terminal_chain)
+                .await
+                .expect("terminal sweep must be allowed even after fulfillment/preimage release");
+            f.signer
+                .sign_onchain(terminal_prepared, &terminal_chain)
+                .await
+                .unwrap();
+
+            // Derived commitment cell with inbound TLC already removed (counterparty balance still
+            // non-zero) must be allowed.
+            let mut no_tlc_body = vec![0u8];
+            no_tlc_body.extend_from_slice(&body[balances_start..]);
+            let mut no_tlc_next = no_tlc_body.clone();
+            no_tlc_next[1 + local_offset..1 + local_offset + 36].fill(0);
+            let no_tlc_source = derived_cell(&source, &no_tlc_body, 940 * CKB_SHANNON);
+            let no_tlc_chain = make_chain(outpoint.clone(), no_tlc_source.clone());
+            let no_tlc_content = make_content(
+                outpoint,
+                0,
+                Some(derived_cell(
+                    &no_tlc_source,
+                    &no_tlc_next,
+                    540 * CKB_SHANNON,
+                )),
+                395 * CKB_SHANNON,
+                &destination,
+                &no_tlc_body,
+                unlock_code,
+            );
+            let no_tlc_prepared = f
+                .signer
+                .prepare_onchain(no_tlc_content, terms, &no_tlc_chain)
+                .await
+                .expect("settlement without remaining inbound TLC must be allowed");
+            f.signer
+                .sign_onchain(no_tlc_prepared, &no_tlc_chain)
+                .await
+                .unwrap();
+        }
+    }
 }
