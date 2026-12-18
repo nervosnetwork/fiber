@@ -1565,10 +1565,15 @@ fn test_history_amount_zero_failure_recovers_over_time() {
         0.0
     );
 
-    // After 10 seconds, probability is still below DEFAULT_MIN_PROBABILITY (0.01).
-    crate::set_mocked_time(t0 + 10_000);
-    let prob_10s = history.eval_probability(from, target, &channel_outpoint, 1_000_000, u128::MAX);
-    assert!(prob_10s > 0.0 && prob_10s < 0.01);
+    // Throughout min_fail_relax_interval (60s), probability stays 0.0 so the hop cannot be
+    // selected before apply_pair_result will accept a subsequent nonzero failure.
+    for elapsed in [10_000_u64, 30_000, 59_999] {
+        crate::set_mocked_time(t0 + elapsed);
+        assert_eq!(
+            history.eval_probability(from, target, &channel_outpoint, 1_000_000, u128::MAX),
+            0.0
+        );
+    }
 
     // After 1 minute, probability exceeds DEFAULT_MIN_PROBABILITY (0.01) regardless of payment
     // amount or asset decimals (0.01 CKB, 1 CKB, 18-decimal UDT) and capacity (known or u128::MAX).
@@ -1654,4 +1659,49 @@ fn test_history_success_clears_amount_zero_failure() {
     let prob_larger =
         history.eval_probability(from, target, &channel_outpoint, 100_000_000, u128::MAX);
     assert!(prob_larger > 0.5);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_history_nonzero_failure_recorded_after_amount_zero_cooldown() {
+    struct ClearMockedTime;
+    impl Drop for ClearMockedTime {
+        fn drop(&mut self) {
+            crate::clear_mocked_time();
+        }
+    }
+    let _clear_mocked_time = ClearMockedTime;
+
+    let mock = MockHistory::new();
+    let mut history = mock.history;
+    let from = gen_rand_fiber_public_key();
+    let target = gen_rand_fiber_public_key();
+    let channel_outpoint = gen_rand_channel_outpoint();
+    let (direction, _) = output_direction(from, target);
+
+    let t0 = 1_700_000_000_000_u64;
+    crate::set_mocked_time(t0);
+    history.apply_pair_result(channel_outpoint.clone(), direction, 0, false, t0);
+
+    // Once min_fail_relax_interval (60s) has elapsed, the hop becomes eligible for probing again.
+    let t1 = t0 + 60_000;
+    crate::set_mocked_time(t1);
+    assert!(history.eval_probability(from, target, &channel_outpoint, 1_000_000, u128::MAX) > 0.01);
+
+    // If that probe hits a nonzero-amount failure (e.g. TemporaryChannelFailure), apply_pair_result
+    // must record it rather than dropping it, and probability for that amount must drop back to 0.0.
+    history.apply_pair_result(channel_outpoint.clone(), direction, 1_000_000, false, t1);
+    assert_eq!(
+        history.get_result(&channel_outpoint, direction),
+        Some(&TimedResult {
+            fail_time: t1,
+            fail_amount: 1_000_000,
+            success_time: 0,
+            success_amount: 0,
+        })
+    );
+    assert_eq!(
+        history.eval_probability(from, target, &channel_outpoint, 1_000_000, u128::MAX),
+        0.0
+    );
 }

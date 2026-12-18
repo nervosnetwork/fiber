@@ -646,21 +646,26 @@ fn test_graph_private_hop_hint_recovers_after_amount_zero_failure() {
     let fail_ts = now_timestamp_as_millis_u64();
     crate::set_mocked_time(fail_ts);
 
-    // Immediately after failure, pathfinding skips the failed hop hint.
-    let immediate = network.graph.find_path(
-        source.into(),
-        target.into(),
-        Some(1_000_000),
-        Some(100_000),
-        None,
-        FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
-        MAX_PAYMENT_TLC_EXPIRY_LIMIT,
-        false,
-        &hop_hints,
-        &Default::default(),
-        true,
-    );
-    assert!(immediate.is_err());
+    // Immediately after failure and throughout the 60s min_fail_relax_interval cooldown,
+    // pathfinding skips the failed hop hint. Use `t0` (captured before recording the failure, so
+    // `t0 <= fail_time`) to avoid a 1ms wall-clock skew flake at the exact 59_999ms boundary.
+    for elapsed in [0_u64, 30_000, 59_999] {
+        crate::set_mocked_time(t0 + elapsed);
+        let blocked = network.graph.find_path(
+            source.into(),
+            target.into(),
+            Some(1_000_000),
+            Some(100_000),
+            None,
+            FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+            MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+            false,
+            &hop_hints,
+            &Default::default(),
+            true,
+        );
+        assert!(blocked.is_err());
+    }
 
     // After 1 minute (instead of ~7-9 hours), both 0.01 CKB and 1 CKB can probe the hop hint again.
     crate::set_mocked_time(fail_ts + 60_000);

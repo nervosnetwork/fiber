@@ -606,13 +606,19 @@ where
         if let Some(result) = self.get_result(channel, direction) {
             if result.fail_time != 0 {
                 if result.fail_amount == 0 {
-                    if amount > capacity || amount == 0 || capacity == 0 {
+                    if amount > capacity
+                        || amount == 0
+                        || capacity == 0
+                        || self.elapsed_since(result.fail_time) < self.min_fail_relax_interval
+                    {
                         return 0.0;
                     }
                     // An amount-0 failure records a channel/node-level failure (such as
                     // UnknownNextPeer or PermanentChannelFailure), not a 1-shannon liquidity
-                    // bound. Recover probability directly over time so recovery does not scale
-                    // logarithmically with payment amount or asset decimals.
+                    // bound. Recover probability directly over time once `min_fail_relax_interval`
+                    // has elapsed so recovery does not scale logarithmically with payment amount
+                    // or asset decimals, while ensuring any subsequent nonzero failure can be
+                    // recorded instead of dropped by `apply_pair_result`.
                     return (1.0 - self.time_factor(result.fail_time)).clamp(0.0, 1.0);
                 }
                 fail_amount = self.cannot_send(result.fail_amount, result.fail_time, capacity);
@@ -629,14 +635,18 @@ where
         ret
     }
 
-    // This factor approaches from 1 to 0 with time_elapsed getting larger,
-    // is 1 when the success_time is now.
-    fn time_factor(&self, time: u64) -> f64 {
+    fn elapsed_since(&self, time: u64) -> u64 {
         #[cfg(not(test))]
         let cur_time = now_timestamp_as_millis_u64();
         #[cfg(test)]
         let cur_time = mock_timestamp_as_millis_u64();
-        let time_elapsed = cur_time.saturating_sub(time);
+        cur_time.saturating_sub(time)
+    }
+
+    // This factor approaches from 1 to 0 with time_elapsed getting larger,
+    // is 1 when the success_time is now.
+    fn time_factor(&self, time: u64) -> f64 {
+        let time_elapsed = self.elapsed_since(time);
         let exponent = -(time_elapsed as f64) / (DEFAULT_BIMODAL_DECAY_TIME as f64);
         exponent.exp()
     }
