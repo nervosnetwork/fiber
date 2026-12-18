@@ -5,6 +5,11 @@ use fiber_types::ChannelState;
 use std::path::Path;
 use tracing::info;
 
+/// Restores the store at `base_path`, and the key files, from the backup at `restore_path`.
+///
+/// It takes the store's lock (`lock_store`) before it changes anything. So while a node runs on
+/// the store, the restore fails as busy and leaves the keys and the store as they were, and no
+/// node can start on the store until the restore ends.
 #[allow(unused_variables)]
 pub fn restore(
     restore_path: &Path,
@@ -13,12 +18,16 @@ pub fn restore(
     ckb_key_path: &Path,
     tenant_store_root: Option<&Path>,
 ) -> Result<()> {
+    // Declared first, so it's released last, after the restored store below is closed.
     #[cfg(not(target_arch = "wasm32"))]
-    if base_path.exists() {
+    let _lock = lock_store(base_path)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if super::store_marker(base_path).is_file() {
         // Probe the existing store before overwriting keys or moving `base_path`
         // so a running node holding the store lock aborts restore. Drop the
         // handle before `restore_db` swaps the directory so closing it cannot
-        // touch restored SST files.
+        // touch restored SST files. A folder without a store has nothing to
+        // probe: opening it would only create a store for the restore to move aside.
         drop(fiber_store::Store::open_db(base_path).map_err(Error::DBInternalError)?);
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -45,6 +54,55 @@ fn mark_stale_channels(store: &Store) {
         if channel.is_risk_of_penalty() {
             channel.update_state(ChannelState::Stale);
             store.insert_channel_actor_state(channel);
+        }
+    }
+}
+
+/// The lock that a running node and [`restore`] share on a store. See [`lock_store`].
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use = "the store is unlocked as soon as the lock is dropped"]
+#[derive(Debug)]
+pub struct StoreLock {
+    _file: Option<std::fs::File>,
+}
+
+/// Locks the store at `store_path`, so that a running node and [`restore`] exclude each other.
+///
+/// The lock is an exclusive file lock on `<store_path>.lock`, beside the store folder rather than
+/// in it, because a RocksDB restore moves the store folder aside. It's held until the returned
+/// [`StoreLock`] is dropped, or until the process exits, however it exits.
+///
+/// Fails if another process, or another handle in this process, holds the lock. If the lock
+/// can't be taken for any other reason, such as a file system without file locks, this logs a
+/// warning and carries on without it, so a node that works without the lock keeps working.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn lock_store(store_path: &Path) -> Result<StoreLock> {
+    let mut name = store_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    let lock_path = store_path.with_file_name(name);
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!("Running without the store lock, can't open {lock_path:?}: {err}");
+            return Ok(StoreLock { _file: None });
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(StoreLock { _file: Some(file) }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::DBInternalError(format!(
+            "the store at {} is in use by another process (lock file {}); stop the node first",
+            store_path.display(),
+            lock_path.display()
+        ))),
+        Err(std::fs::TryLockError::Error(err)) => {
+            tracing::warn!("Running without the store lock, can't lock {lock_path:?}: {err}");
+            Ok(StoreLock { _file: None })
         }
     }
 }

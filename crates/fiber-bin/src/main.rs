@@ -22,7 +22,7 @@ use fnn::lsp::{BiscuitTokenIssuer, FiberTenantRuntimeFactory, LspService, LspSer
 use fnn::rpc::server::start_rpc;
 use fnn::store::actor::{StoreActor, StoreActorInitializationParameter};
 use fnn::store::open_store_with_migration;
-use fnn::store::restore::restore;
+use fnn::store::restore::{lock_store, restore};
 #[cfg(feature = "lsp")]
 use fnn::store::NodeNamespace;
 use fnn::store::{MigrationPlan, MigrationProgress};
@@ -221,6 +221,9 @@ async fn run() -> Result<(), ExitMessage> {
 
     // Derive store_path: prefer fiber config, fall back to base_dir/fiber/store
     let store_path = parsed_fiber_config.store_path();
+    // Held until the process exits, after the store is closed, so that `fnn --restore` can't
+    // move the store aside while this node may still be using it.
+    std::mem::forget(lock_store(&store_path).map_err(|err| ExitMessage(err.to_string()))?);
     let raw_store = open_store_with_migration(
         store_path,
         parsed_fiber_config.store_sync_writes(),
