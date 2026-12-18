@@ -10254,6 +10254,10 @@ async fn test_abandon_channel_with_peer_accept() {
     let res = node_a.send_abandon_channel(temp_channel_id).await;
     assert!(res.is_err());
 
+    // V2 has durably advertised its bootstrap nonce before collaboration.
+    let node_b_channel_actor_state = node_b.get_channel_actor_state_unchecked(new_channel_id);
+    assert_v2_session_durable(&node_b_channel_actor_state.unwrap());
+
     let channel_actor_state = node_a
         .get_channel_actor_state_unchecked(new_channel_id)
         .expect("channel actor state");
@@ -10263,28 +10267,149 @@ async fn test_abandon_channel_with_peer_accept() {
     assert!(res.is_ok());
 
     // make sure the channel actor is stopped
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
     node_a.expect_debug_event("ChannelActorStopped").await;
+    node_a
+        .expect_event(|event| matches!(event, NetworkServiceEvent::ChannelAbandon(id) if *id == new_channel_id))
+        .await;
 
     // make sure the channel is removed from DB
     let channel = node_a.get_channel_actor_state_unchecked(new_channel_id);
     assert!(channel.is_none());
 
-    // ----------------------------------------------------------------------------
+    // Node_b should receive TxAbort from node_a and automatically abort and clean up the channel.
+    node_b
+        .expect_event(|event| matches!(event, NetworkServiceEvent::ChannelFundingAborted(id) if *id == new_channel_id))
+        .await;
+    let channel_b = node_b.get_channel_actor_state_unchecked(new_channel_id);
+    assert!(channel_b.is_none());
+}
 
-    // Node_b can also abandon channel, node_a's CKB chain actor is stopped,
-    // so node_b will not received `TxCollaborationCommand::TxUpdate` message
-    // V2 has durably advertised its bootstrap nonce before collaboration.
-    let channel_actor_state = node_b.get_channel_actor_state_unchecked(new_channel_id);
-    assert_v2_session_durable(&channel_actor_state.unwrap());
+#[tokio::test]
+async fn test_abandon_external_funding_channel_notifies_peer() {
+    init_tracing();
 
-    let res = node_b.send_abandon_channel(new_channel_id).await;
-    eprintln!("res: {:?}", res);
-    assert!(res.is_ok());
+    let [mut node_a, mut node_b] = new_2_nodes_with_auto_accept().await;
 
-    // make sure the channel actor is stopped
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-    node_b.expect_debug_event("ChannelActorStopped").await;
+    let open_external_funding = |opener: &NetworkNode, acceptor_pubkey: Pubkey| {
+        let opener_actor = opener.network_actor.clone();
+        async move {
+            let message = |rpc_reply| {
+                NetworkActorMessage::new_command(FiberActorCommand::OpenChannelWithExternalFunding(
+                    OpenChannelWithExternalFundingCommand {
+                        external_channel_signer: None,
+                        pubkey: acceptor_pubkey,
+                        funding_amount: 100_000_000_000,
+                        public: false,
+                        shutdown_script: Script::default(),
+                        funding_lock_script: Script::default(),
+                        funding_lock_script_cell_deps: Vec::new(),
+                        funding_udt_type_script: None,
+                        commitment_fee_rate: None,
+                        commitment_delay_epoch: None,
+                        funding_fee_rate: None,
+                        tlc_expiry_delta: None,
+                        tlc_min_value: None,
+                        tlc_fee_proportional_millionths: None,
+                        max_tlc_value_in_flight: None,
+                        max_tlc_number_in_flight: None,
+                    },
+                    rpc_reply,
+                ))
+            };
+            call!(opener_actor, message)
+                .expect("opener alive")
+                .expect("open external funding channel")
+        }
+    };
+
+    // Scenario 1 (issue #1878): Opener abandons an accepted external-funding channel while both
+    // sides are in SigningCommitment before submitting the signed funding tx. Acceptor must
+    // receive TxAbort, abort funding, and clean up its channel state.
+    let open_res_1 = open_external_funding(&node_a, node_b.pubkey).await;
+    let channel_id_1 = open_res_1.channel_id;
+    wait_until_timeout(5_000, || {
+        matches!(
+            node_a
+                .get_channel_actor_state_unchecked(channel_id_1)
+                .map(|s| s.state),
+            Some(ChannelState::SigningCommitment(_))
+        ) && matches!(
+            node_b
+                .get_channel_actor_state_unchecked(channel_id_1)
+                .map(|s| s.state),
+            Some(ChannelState::SigningCommitment(_))
+        )
+    })
+    .await;
+
+    node_a
+        .send_abandon_channel(channel_id_1)
+        .await
+        .expect("opener abandon_channel succeeds");
+    node_a
+        .expect_event(
+            |event| matches!(event, NetworkServiceEvent::ChannelAbandon(id) if *id == channel_id_1),
+        )
+        .await;
+    assert!(node_a
+        .get_channel_actor_state_unchecked(channel_id_1)
+        .is_none());
+
+    node_b
+        .expect_event(|event| {
+            matches!(event, NetworkServiceEvent::ChannelFundingAborted(id) if *id == channel_id_1)
+        })
+        .await;
+    assert!(
+        node_b
+            .get_channel_actor_state_unchecked(channel_id_1)
+            .is_none(),
+        "acceptor must clean up channel state after opener abandons in SigningCommitment"
+    );
+
+    // Scenario 2: Subsequent open succeeds, and when acceptor abandons in SigningCommitment,
+    // opener also receives TxAbort and cleans up its channel state.
+    let open_res_2 = open_external_funding(&node_a, node_b.pubkey).await;
+    let channel_id_2 = open_res_2.channel_id;
+    wait_until_timeout(5_000, || {
+        matches!(
+            node_a
+                .get_channel_actor_state_unchecked(channel_id_2)
+                .map(|s| s.state),
+            Some(ChannelState::SigningCommitment(_))
+        ) && matches!(
+            node_b
+                .get_channel_actor_state_unchecked(channel_id_2)
+                .map(|s| s.state),
+            Some(ChannelState::SigningCommitment(_))
+        )
+    })
+    .await;
+
+    node_b
+        .send_abandon_channel(channel_id_2)
+        .await
+        .expect("acceptor abandon_channel succeeds");
+    node_b
+        .expect_event(
+            |event| matches!(event, NetworkServiceEvent::ChannelAbandon(id) if *id == channel_id_2),
+        )
+        .await;
+    assert!(node_b
+        .get_channel_actor_state_unchecked(channel_id_2)
+        .is_none());
+
+    node_a
+        .expect_event(|event| {
+            matches!(event, NetworkServiceEvent::ChannelFundingAborted(id) if *id == channel_id_2)
+        })
+        .await;
+    assert!(
+        node_a
+            .get_channel_actor_state_unchecked(channel_id_2)
+            .is_none(),
+        "opener must clean up channel state after acceptor abandons in SigningCommitment"
+    );
 }
 
 #[tokio::test]
