@@ -109,30 +109,40 @@ fn compute_next_child_fee_initial_cpfp_and_rbf_and_cap() {
     // Parent: 600B, fee 600 (1000 sh/KB). Child: 300B. Bump +20% -> target 1200 sh/KB.
     // Total pkg size = 900B -> target_total_fee = ceil(1200 * 900 / 1000) = 1080.
     // Needed child fee = 1080 - 600 = 480 (>= min standalone 300).
-    let fee1 = compute_next_child_fee(600, 600, 300, None, None, 1000, 20, 100_000)
+    let fee1 = compute_next_child_fee(600, 600, 300, None, None, 1000, 1500, 20, 100_000)
         .expect("initial CPFP fee");
     assert_eq!(fee1, 480);
 
     // Second bump (RBF): prev child (480, 300B) -> cur_pkg_rate = 1200 sh/KB.
     // +20% -> 1440 sh/KB -> target_total = ceil(1440 * 900 / 1000) = 1296 -> target_child = 696.
-    // Local RBF floor = max(floor(480*300/300)+1, 480 + ceil(1000*300/1000)) = 780.
-    // Unpinned CKB min_replace_fee = 780 is honored.
+    // Local RBF floor = max(floor(480*300/300)+1, 480 + ceil(1500*300/1000)) = 930.
+    // Unpinned CKB min_replace_fee = 930 is honored.
     let fee2 = compute_next_child_fee(
         600,
         600,
         300,
         Some((480, 300)),
-        Some(780),
+        Some(930),
         1000,
+        1500,
         20,
         100_000,
     )
     .expect("RBF fee honoring unpinned min_replace_fee");
-    assert_eq!(fee2, 780);
+    assert_eq!(fee2, 930);
 
     // Cap reached: cur_pkg_rate already at max_fee_rate -> None.
-    let at_cap =
-        compute_next_child_fee(600, 600, 300, Some((89_400, 300)), None, 1000, 20, 100_000);
+    let at_cap = compute_next_child_fee(
+        600,
+        600,
+        300,
+        Some((89_400, 300)),
+        None,
+        1000,
+        1500,
+        20,
+        100_000,
+    );
     assert_eq!(at_cap, None);
 
     // min_replace_fee exceeds max_fee_rate budget -> None (never violate hard cap).
@@ -143,6 +153,7 @@ fn compute_next_child_fee_initial_cpfp_and_rbf_and_cap() {
         Some((480, 300)),
         Some(100_000),
         1000,
+        1500,
         20,
         10_000,
     );
@@ -150,11 +161,130 @@ fn compute_next_child_fee_initial_cpfp_and_rbf_and_cap() {
 }
 
 #[test]
+fn compute_next_child_fee_uses_min_rbf_rate_and_skips_when_rbf_disabled() {
+    use super::{compute_next_child_fee_decision, resolve_pool_fee_rates, ChildFeeDecision};
+
+    // Default CKB pool parameters: min_pool_fee_rate = 1_000, min_rbf_rate = 1_500.
+    // Case 1: Same-size RBF with min_replace_fee = Some(930) (480 + ceil(1500 * 300 / 1000)).
+    // Using min_pool_fee_rate (1_000) would cap step_budget at 781 and falsely classify 930 as Pinned.
+    assert_eq!(
+        compute_next_child_fee_decision(
+            600,
+            600,
+            300,
+            Some((480, 300)),
+            Some(930),
+            1_000,
+            1_500,
+            20,
+            100_000,
+        ),
+        ChildFeeDecision::Fee(930)
+    );
+
+    // Case 2: Size growth 300 -> 344 must scale incremental relay fee by min_rbf_rate (1_500):
+    // extra_relay = ceil(1500 * 44 / 1000) = 66 -> 930 + 66 = 996 (not 930 + 44 = 974).
+    let grown_decision = compute_next_child_fee_decision(
+        600,
+        600,
+        344,
+        Some((480, 300)),
+        Some(930),
+        1_000,
+        1_500,
+        20,
+        100_000,
+    );
+    match grown_decision {
+        ChildFeeDecision::Fee(fee) => assert!(
+            fee >= 996,
+            "expected size-grown RBF fee >= 996 under min_rbf_rate=1500, got {fee}"
+        ),
+        other => panic!("expected ChildFeeDecision::Fee(>= 996), got {other:?}"),
+    }
+
+    // Case 3: Status::Proposed (min_replace_fee = None) still enforces min_rbf_rate floor >= 930.
+    let proposed_decision = compute_next_child_fee_decision(
+        600,
+        600,
+        300,
+        Some((480, 300)),
+        None,
+        1_000,
+        1_500,
+        20,
+        100_000,
+    );
+    match proposed_decision {
+        ChildFeeDecision::Fee(fee) => assert!(
+            fee >= 930,
+            "expected Proposed RBF fee >= 930 under min_rbf_rate=1500, got {fee}"
+        ),
+        other => panic!("expected ChildFeeDecision::Fee(>= 930), got {other:?}"),
+    }
+
+    // Case 4: RBF disabled on CKB node (min_rbf_rate <= min_pool_fee_rate):
+    // replacing prev_child must be skipped as RbfDisabled, while initial CPFP (prev_child = None)
+    // still succeeds using min_pool_fee_rate.
+    for disabled_rbf_rate in [0u64, 500, 1_000] {
+        assert_eq!(
+            compute_next_child_fee_decision(
+                600,
+                600,
+                300,
+                Some((480, 300)),
+                Some(930),
+                1_000,
+                disabled_rbf_rate,
+                20,
+                100_000,
+            ),
+            ChildFeeDecision::RbfDisabled
+        );
+        assert_eq!(
+            compute_next_child_fee(
+                600,
+                600,
+                300,
+                Some((480, 300)),
+                Some(930),
+                1_000,
+                disabled_rbf_rate,
+                20,
+                100_000,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_next_child_fee_decision(
+                600,
+                600,
+                300,
+                None,
+                None,
+                1_000,
+                disabled_rbf_rate,
+                20,
+                100_000,
+            ),
+            ChildFeeDecision::Fee(480)
+        );
+    }
+
+    // Case 5: Pool fee rate resolution handles enabled, disabled, low devnet, and RPC error fallback.
+    assert_eq!(resolve_pool_fee_rates(Some((1_000, 1_500))), (1_000, 1_500));
+    assert_eq!(resolve_pool_fee_rates(Some((1_000, 1_000))), (1_000, 1_000));
+    assert_eq!(resolve_pool_fee_rates(Some((1_000, 0))), (1_000, 1_000));
+    assert_eq!(resolve_pool_fee_rates(Some((0, 500))), (1_000, 1_001));
+    assert_eq!(resolve_pool_fee_rates(None), (1_000, 1_000));
+}
+
+#[test]
 fn compute_next_child_fee_rejects_pinned_min_replace_fee() {
     use super::{compute_next_child_fee_decision, ChildFeeDecision};
 
     // Parent: 600B, fee 600. Prev child: 300B, fee 480. max_fee_rate = 100_000 (max pkg fee 90_000).
-    // Step budget is 781 (local_rbf_floor 780 + 1 shannon rounding slack).
+    // With min_rbf_rate = 1_500, step budget is 931 (local_rbf_floor 930 + 1 shannon rounding slack).
     // An attacker attaches a cell_dep descendant pushing min_replace_fee to 50_000 (< max cap!):
     // sweeper must reject it as Pinned rather than jumping straight toward max_fee_rate.
     let decision = compute_next_child_fee_decision(
@@ -164,6 +294,7 @@ fn compute_next_child_fee_rejects_pinned_min_replace_fee() {
         Some((480, 300)),
         Some(50_000),
         1000,
+        1500,
         20,
         100_000,
     );
@@ -172,7 +303,7 @@ fn compute_next_child_fee_rejects_pinned_min_replace_fee() {
             decision,
             ChildFeeDecision::Pinned {
                 adjusted_min_replace_fee: 50_000,
-                step_budget: 781,
+                step_budget: 931,
             }
         ),
         "expected Pinned decision, got {decision:?}"
@@ -185,6 +316,7 @@ fn compute_next_child_fee_rejects_pinned_min_replace_fee() {
             Some((480, 300)),
             Some(50_000),
             1000,
+            1500,
             20,
             100_000
         ),
@@ -196,25 +328,35 @@ fn compute_next_child_fee_rejects_pinned_min_replace_fee() {
 fn compute_next_child_fee_enforces_local_rbf_floor_on_proposed_none_and_size_growth() {
     // Case 1: Status::Proposed returns min_replace_fee = None.
     // Parent: 600B, fee 600. Prev child: 300B, fee 480. New child: 300B.
-    // target_child_fee = 696, but local RBF floor requires 480 + 300 = 780.
-    let proposed_fee =
-        compute_next_child_fee(600, 600, 300, Some((480, 300)), None, 1000, 20, 100_000)
-            .expect("Status::Proposed RBF must still satisfy local RBF floor");
-    assert_eq!(proposed_fee, 780);
+    // target_child_fee = 696, but local RBF floor under min_rbf_rate = 1500 requires 480 + 450 = 930.
+    let proposed_fee = compute_next_child_fee(
+        600,
+        600,
+        300,
+        Some((480, 300)),
+        None,
+        1000,
+        1500,
+        20,
+        100_000,
+    )
+    .expect("Status::Proposed RBF must still satisfy local RBF floor");
+    assert_eq!(proposed_fee, 930);
     assert!(u128::from(proposed_fee) * 300 > 480u128 * 300);
 
     // Case 2: Size growth S2 (344B) > S1 (300B) with high prev_fee (50_000) so strict feerate
     // increase dominates incremental relay fee:
     // strict_feerate_floor = floor(50_000 * 344 / 300) + 1 = 57_334.
-    // RPC mrf for S1 = 50_300; adjusted_mrf = 50_300 + ceil(1000 * 44 / 1000) = 50_344.
+    // RPC mrf for S1 = 50_450; adjusted_mrf = 50_450 + ceil(1500 * 44 / 1000) = 50_516.
     // New fee MUST be >= 57_334 so new_fee / 344 > 50_000 / 300.
     let high_rate_grown = compute_next_child_fee(
         600,
         600,
         344,
         Some((50_000, 300)),
-        Some(50_300),
+        Some(50_450),
         1000,
+        1500,
         1,
         200_000,
     )
@@ -223,30 +365,31 @@ fn compute_next_child_fee_enforces_local_rbf_floor_on_proposed_none_and_size_gro
     assert!(u128::from(high_rate_grown) * 300 > 50_000u128 * 344);
 
     // Case 3: Size growth S2 (344B) > S1 (300B) where incremental relay fee dominates and
-    // min_pool_fee_rate = 1001 creates a 1-shannon ceil(a) + ceil(b) rounding difference:
-    // RPC mrf for S1 = 480 + ceil(1001 * 300 / 1000) = 480 + 301 = 781.
-    // adjusted_mrf = 781 + ceil(1001 * 44 / 1000) = 781 + 45 = 826.
-    // local_rbf_floor = 480 + ceil(1001 * 344 / 1000) = 480 + 345 = 825.
-    // step_budget = 825 + 1 = 826 -> must succeed and return 826 (>= 825).
+    // min_rbf_rate = 1501 creates a 1-shannon ceil(a) + ceil(b) rounding difference:
+    // RPC mrf for S1 = 480 + ceil(1501 * 300 / 1000) = 480 + 451 = 931.
+    // adjusted_mrf = 931 + ceil(1501 * 44 / 1000) = 931 + 67 = 998.
+    // local_rbf_floor = 480 + ceil(1501 * 344 / 1000) = 480 + 517 = 997.
+    // step_budget = 997 + 1 = 998 -> must succeed and return 998 (>= 997).
     let grown_fee = compute_next_child_fee(
         600,
         600,
         344,
         Some((480, 300)),
-        Some(781),
-        1001,
+        Some(931),
+        1000,
+        1501,
         20,
         100_000,
     )
     .expect("size-grown RBF with 1-shannon ceil rounding must succeed");
-    assert_eq!(grown_fee, 826);
-    assert!(grown_fee >= 480 + (1001u64 * 344).div_ceil(1000));
+    assert_eq!(grown_fee, 998);
+    assert!(grown_fee >= 480 + (1501u64 * 344).div_ceil(1000));
 
     // Case 4: local_rbf_floor exceeds max_fee_rate -> returns None (never underpay or exceed cap).
     // Parent: 600B, fee 600. Prev child: 300B, fee 480 (cur_pkg_rate = 1200).
-    // max_fee_rate = 1400 -> max_total_fee for 900B = 1260 -> max_child_fee = 660 < local_rbf_floor (780).
+    // max_fee_rate = 1400 -> max_total_fee for 900B = 1260 -> max_child_fee = 660 < local_rbf_floor (930).
     let over_cap_floor =
-        compute_next_child_fee(600, 600, 300, Some((480, 300)), None, 1000, 20, 1400);
+        compute_next_child_fee(600, 600, 300, Some((480, 300)), None, 1000, 1500, 20, 1400);
     assert_eq!(over_cap_floor, None);
 }
 
@@ -331,6 +474,7 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
         bump_output_capacity: min_change + 10_000_000,
         tracked_input: None,
         is_revocation: false,
+        suppressed: false,
         registered_at_ms: 1_000,
         bump_count: 0,
         current_child: None,
@@ -343,6 +487,7 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
         600,
         None,
         1000,
+        1500,
         20,
         100_000,
         &lock,
@@ -383,6 +528,7 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
         600,
         None,
         1000,
+        1500,
         20,
         100_000,
         &lock,
@@ -409,12 +555,13 @@ async fn build_cpfp_child_tx_self_funded_and_extra_cell_reuse() {
         extra_fee_inputs: built1.extra_fee_inputs.clone(),
         sent_at_ms: 2_000,
     });
-    let expected_mrf = built1.fee + built1.size;
+    let expected_mrf = built1.fee + (1500u64 * built1.size).div_ceil(1000);
     let built2 = build_cpfp_child_tx(
         &tight_target,
         600,
         Some(expected_mrf),
         1000,
+        1500,
         20,
         100_000,
         &lock,
@@ -450,6 +597,7 @@ fn sweeper_store_persists_and_recovers_bump_targets() {
         bump_output_capacity: 100_0000_0000,
         tracked_input: Some((Hash256::from([0x55; 32]), 0)),
         is_revocation: true,
+        suppressed: false,
         registered_at_ms: 123_456,
         bump_count: 1,
         current_child: Some(ChildBumpState {
@@ -499,6 +647,7 @@ fn sweeper_store_skips_unreadable_bump_target_records_on_load() {
         bump_output_capacity: 100_0000_0000,
         tracked_input: None,
         is_revocation: false,
+        suppressed: false,
         registered_at_ms: 10_000,
         bump_count: 0,
         current_child: None,
@@ -680,6 +829,7 @@ async fn build_cpfp_child_tx_releases_newly_picked_cells_on_insufficient_capacit
         bump_output_capacity: min_change,
         tracked_input: None,
         is_revocation: false,
+        suppressed: false,
         registered_at_ms: 1_000,
         bump_count: 1,
         current_child: Some(ChildBumpState {
@@ -707,6 +857,7 @@ async fn build_cpfp_child_tx_releases_newly_picked_cells_on_insufficient_capacit
         600,
         None,
         1_000,
+        1_500,
         2_000_000_000,
         100_000_000_000_000,
         &lock,
@@ -820,6 +971,7 @@ async fn build_cpfp_child_tx_releases_newly_picked_cells_when_subsequent_round_f
         bump_output_capacity: min_change,
         tracked_input: None,
         is_revocation: false,
+        suppressed: false,
         registered_at_ms: 1_000,
         bump_count: 0,
         current_child: None,
@@ -840,6 +992,7 @@ async fn build_cpfp_child_tx_releases_newly_picked_cells_when_subsequent_round_f
         600,
         None,
         1_000,
+        1_500,
         2_000_000_000,
         100_000_000_000_000,
         &lock,
@@ -915,6 +1068,7 @@ fn reconcile_pending_child_promotes_discards_and_waits_without_corrupting_curren
         bump_output_capacity: 61_0000_0000,
         tracked_input: None,
         is_revocation: false,
+        suppressed: false,
         registered_at_ms: 500,
         bump_count: 1,
         current_child: Some(current.clone()),
@@ -972,13 +1126,19 @@ fn reconcile_pending_child_promotes_discards_and_waits_without_corrupting_curren
 }
 
 #[tokio::test]
-async fn sweeper_holds_are_scoped_by_owner_and_cancel_only_releases_settlement() {
-    use super::{cancel_non_revocation_targets, refresh_target_holds};
+async fn sweeper_holds_are_scoped_by_owner_and_suppress_remove_only_affects_settlement() {
+    use parking_lot::Mutex;
+
+    use super::{
+        refresh_target_holds, remove_suppressed_non_revocation_targets,
+        suppress_non_revocation_targets,
+    };
     use crate::ckb::held_cells::{self, Taker};
 
     let _guard = held_cells::TEST_SERIAL.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let store = crate::store::open_store(dir.path()).expect("open store");
+    let store_lock = Mutex::new(());
 
     let commitment_op = OutPoint::new([0xE0; 32].pack(), 0);
     let settlement_owner = Hash256::from([0xE1; 32]);
@@ -999,7 +1159,7 @@ async fn sweeper_holds_are_scoped_by_owner_and_cancel_only_releases_settlement()
         capacity: 61_0000_0000,
     };
 
-    let settlement_target = BumpTarget {
+    let mut settlement_target = BumpTarget {
         parent_tx_hash: settlement_owner,
         parent_size: 500,
         parent_fee: Some(500),
@@ -1007,6 +1167,7 @@ async fn sweeper_holds_are_scoped_by_owner_and_cancel_only_releases_settlement()
         bump_output_capacity: 61_0000_0000,
         tracked_input: Some((Hash256::from([0xE0; 32]), 0)),
         is_revocation: false,
+        suppressed: false,
         registered_at_ms: 1_000,
         bump_count: 1,
         current_child: Some(ChildBumpState {
@@ -1019,7 +1180,7 @@ async fn sweeper_holds_are_scoped_by_owner_and_cancel_only_releases_settlement()
         pending_child: None,
         unknown_since_ms: None,
     };
-    let revocation_target = BumpTarget {
+    let mut revocation_target = BumpTarget {
         parent_tx_hash: revocation_owner,
         parent_size: 500,
         parent_fee: Some(500),
@@ -1027,6 +1188,7 @@ async fn sweeper_holds_are_scoped_by_owner_and_cancel_only_releases_settlement()
         bump_output_capacity: 61_0000_0000,
         tracked_input: Some((Hash256::from([0xE0; 32]), 0)),
         is_revocation: true,
+        suppressed: false,
         registered_at_ms: 1_500,
         bump_count: 1,
         current_child: Some(ChildBumpState {
@@ -1057,20 +1219,51 @@ async fn sweeper_holds_are_scoped_by_owner_and_cancel_only_releases_settlement()
     let t1 = t0 + 20 * 60 * 1000;
     refresh_target_holds(&revocation_target, t1);
 
-    // Cancelling tracked input removes ONLY the non-revocation settlement target and its holds.
-    assert_eq!(cancel_non_revocation_targets(&store, &commitment_op), 1);
+    // Removing suppressed targets before suppression is a no-op.
+    assert_eq!(
+        remove_suppressed_non_revocation_targets(&store, &store_lock, &commitment_op),
+        0
+    );
+    assert!(store.get_bump_target(&settlement_owner).is_some());
+
+    // Suppressing marks ONLY the non-revocation settlement target as suppressed without
+    // deleting it or releasing its holds yet (so watchtower can still read it for RBF).
+    assert_eq!(
+        suppress_non_revocation_targets(&store, &store_lock, &commitment_op),
+        1
+    );
+    assert!(
+        store
+            .get_bump_target(&settlement_owner)
+            .expect("suppressed settlement stays persisted")
+            .suppressed
+    );
+    assert!(
+        !store
+            .get_bump_target(&revocation_owner)
+            .expect("revocation untouched")
+            .suppressed
+    );
+
+    // Removing suppressed targets deletes ONLY the suppressed non-revocation settlement and its holds.
+    assert_eq!(
+        remove_suppressed_non_revocation_targets(&store, &store_lock, &commitment_op),
+        1
+    );
     assert!(store.get_bump_target(&settlement_owner).is_none());
     assert!(store.get_bump_target(&revocation_owner).is_some());
 
-    // A stale in-tick snapshot of the cancelled settlement must NOT re-hold its cells.
+    // A stale in-tick snapshot of the removed settlement must NOT re-hold its cells.
     assert!(!super::refresh_target_holds_if_tracked(
         &store,
-        &settlement_target,
+        &store_lock,
+        &mut settlement_target,
         t1
     ));
     assert!(super::refresh_target_holds_if_tracked(
         &store,
-        &revocation_target,
+        &store_lock,
+        &mut revocation_target,
         t1
     ));
 
@@ -1110,6 +1303,294 @@ async fn sweeper_holds_are_scoped_by_owner_and_cancel_only_releases_settlement()
 
     held_cells::hold_funding(holder, vec![]);
     held_cells::release_all_for_sweeper(revocation_owner);
+}
+
+#[tokio::test]
+async fn suppression_prevents_new_pending_child_preserves_flag_and_never_resurrects() {
+    use parking_lot::Mutex;
+
+    use super::{
+        is_target_eligible_for_bump, persist_if_still_tracked, refresh_target_holds,
+        remove_suppressed_non_revocation_targets, stage_pending_child_if_eligible,
+        suppress_non_revocation_targets,
+    };
+    use crate::ckb::held_cells::{self, Taker};
+
+    let _guard = held_cells::TEST_SERIAL.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = crate::store::open_store(dir.path()).expect("open store");
+    let store_lock = Mutex::new(());
+
+    let commitment_op = OutPoint::new([0xF5; 32].pack(), 0);
+    let owner = Hash256::from([0xF6; 32]);
+    let existing_extra = ExtraFeeInput {
+        tx_hash: Hash256::from([0xF7; 32]),
+        index: 0,
+        capacity: 61_0000_0000,
+    };
+    let newly_picked_extra = ExtraFeeInput {
+        tx_hash: Hash256::from([0xF8; 32]),
+        index: 1,
+        capacity: 61_0000_0000,
+    };
+
+    let initial_target = BumpTarget {
+        parent_tx_hash: owner,
+        parent_size: 500,
+        parent_fee: Some(500),
+        bump_output_index: 0,
+        bump_output_capacity: 61_0000_0000,
+        tracked_input: Some((Hash256::from([0xF5; 32]), 0)),
+        is_revocation: false,
+        suppressed: false,
+        registered_at_ms: 1_000,
+        bump_count: 1,
+        current_child: Some(ChildBumpState {
+            tx_hash: Hash256::from([0xF9; 32]),
+            fee: 1_000,
+            size: 300,
+            extra_fee_inputs: vec![existing_extra.clone()],
+            sent_at_ms: 2_000,
+        }),
+        pending_child: None,
+        unknown_since_ms: None,
+    };
+    store.insert_bump_target(initial_target.clone());
+
+    let now_ms = 50_000u64;
+    refresh_target_holds(&initial_target, now_ms);
+
+    // Concurrent `SuppressTrackedInput` flips `suppressed = true` while a tick holds a stale
+    // snapshot with `suppressed = false`.
+    let mut stale_tick_target = initial_target.clone();
+    assert_eq!(
+        suppress_non_revocation_targets(&store, &store_lock, &commitment_op),
+        1
+    );
+
+    // Metadata updates (e.g. `unknown_since_ms`) from the stale tick must preserve `suppressed: true`.
+    stale_tick_target.unknown_since_ms = Some(now_ms);
+    assert!(persist_if_still_tracked(
+        &store,
+        &store_lock,
+        &mut stale_tick_target
+    ));
+    assert!(stale_tick_target.suppressed);
+    let stored = store.get_bump_target(&owner).expect("still stored");
+    assert!(stored.suppressed);
+    assert_eq!(stored.unknown_since_ms, Some(now_ms));
+
+    // Bump eligibility must reject a suppressed target even from a stale snapshot.
+    let mut stale_for_bump = initial_target.clone();
+    assert!(!is_target_eligible_for_bump(
+        &store,
+        &store_lock,
+        &mut stale_for_bump
+    ));
+    assert!(stale_for_bump.suppressed);
+
+    // Staging a newly built `pending_child` from a stale tick must abort, keep `pending_child`
+    // `None`, release `newly_picked_extra`, and preserve `existing_extra`'s hold.
+    held_cells::hold_for_sweeper(owner, [newly_picked_extra.out_point()], now_ms);
+    let candidate_pending = ChildBumpState {
+        tx_hash: Hash256::from([0xFA; 32]),
+        fee: 2_000,
+        size: 344,
+        extra_fee_inputs: vec![existing_extra.clone(), newly_picked_extra.clone()],
+        sent_at_ms: now_ms,
+    };
+    let mut stale_for_stage = initial_target.clone();
+    assert!(!stage_pending_child_if_eligible(
+        &store,
+        &store_lock,
+        &mut stale_for_stage,
+        candidate_pending.clone(),
+        vec![newly_picked_extra.out_point()],
+        now_ms,
+    ));
+    let stored_after_stage = store.get_bump_target(&owner).expect("still stored");
+    assert!(stored_after_stage.suppressed);
+    assert!(stored_after_stage.pending_child.is_none());
+
+    // `newly_picked_extra` must be released immediately while `existing_extra` remains held.
+    let holder = held_cells::new_holder();
+    let (taken, refused) = held_cells::take(
+        vec![newly_picked_extra.out_point(), existing_extra.out_point()],
+        &HashSet::new(),
+        Taker::Funding(holder),
+        now_ms,
+    );
+    assert_eq!(taken, vec![newly_picked_extra.out_point()]);
+    assert_eq!(refused, vec![existing_extra.out_point()]);
+    held_cells::hold_funding(holder, vec![]);
+
+    // Now remove the suppressed target; subsequent stale persists/stages must NOT resurrect it.
+    assert_eq!(
+        remove_suppressed_non_revocation_targets(&store, &store_lock, &commitment_op),
+        1
+    );
+    assert!(store.get_bump_target(&owner).is_none());
+
+    let mut stale_after_remove = initial_target.clone();
+    assert!(!persist_if_still_tracked(
+        &store,
+        &store_lock,
+        &mut stale_after_remove
+    ));
+    assert!(store.get_bump_target(&owner).is_none());
+
+    held_cells::hold_for_sweeper(owner, [newly_picked_extra.out_point()], now_ms);
+    assert!(!stage_pending_child_if_eligible(
+        &store,
+        &store_lock,
+        &mut stale_after_remove,
+        candidate_pending,
+        vec![newly_picked_extra.out_point()],
+        now_ms,
+    ));
+    assert!(store.get_bump_target(&owner).is_none());
+    let (taken2, refused2) = held_cells::take(
+        vec![newly_picked_extra.out_point(), existing_extra.out_point()],
+        &HashSet::new(),
+        Taker::Funding(holder),
+        now_ms,
+    );
+    assert_eq!(
+        taken2,
+        vec![newly_picked_extra.out_point(), existing_extra.out_point()]
+    );
+    assert!(refused2.is_empty());
+    held_cells::hold_funding(holder, vec![]);
+}
+
+#[tokio::test]
+async fn cleanup_target_deletes_from_store_before_releasing_holds() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use parking_lot::Mutex;
+
+    use super::{cleanup_target, refresh_target_holds};
+    use crate::ckb::held_cells::{self, Taker};
+
+    struct AssertHeldOnDeleteStore {
+        checked_outpoint: OutPoint,
+        now_ms: u64,
+        deleted_while_held: Arc<AtomicBool>,
+    }
+
+    impl SweeperStore for AssertHeldOnDeleteStore {
+        fn get_bump_target(&self, _parent_tx_hash: &Hash256) -> Option<BumpTarget> {
+            None
+        }
+
+        fn insert_bump_target(&self, _target: BumpTarget) {}
+
+        fn delete_bump_target(&self, _parent_tx_hash: &Hash256) {
+            // At the exact moment the DB record is deleted, the sweeper hold MUST still be active
+            // (delete-before-release ordering).
+            let holder = held_cells::new_holder();
+            let (taken, refused) = held_cells::take(
+                vec![self.checked_outpoint.clone()],
+                &HashSet::new(),
+                Taker::Funding(holder),
+                self.now_ms,
+            );
+            held_cells::hold_funding(holder, vec![]);
+            assert!(
+                taken.is_empty() && refused == vec![self.checked_outpoint.clone()],
+                "sweeper hold was released BEFORE store.delete_bump_target!"
+            );
+            self.deleted_while_held.store(true, Ordering::SeqCst);
+        }
+
+        fn get_all_bump_targets(&self) -> Vec<BumpTarget> {
+            Vec::new()
+        }
+    }
+
+    let _guard = held_cells::TEST_SERIAL.lock().await;
+    let owner = Hash256::from([0xFB; 32]);
+    let extra = ExtraFeeInput {
+        tx_hash: Hash256::from([0xFC; 32]),
+        index: 0,
+        capacity: 61_0000_0000,
+    };
+    let target = BumpTarget {
+        parent_tx_hash: owner,
+        parent_size: 500,
+        parent_fee: Some(500),
+        bump_output_index: 0,
+        bump_output_capacity: 61_0000_0000,
+        tracked_input: None,
+        is_revocation: false,
+        suppressed: true,
+        registered_at_ms: 1_000,
+        bump_count: 1,
+        current_child: Some(ChildBumpState {
+            tx_hash: Hash256::from([0xFD; 32]),
+            fee: 1_000,
+            size: 300,
+            extra_fee_inputs: vec![extra.clone()],
+            sent_at_ms: 2_000,
+        }),
+        pending_child: None,
+        unknown_since_ms: None,
+    };
+
+    let now_ms = 20_000u64;
+    refresh_target_holds(&target, now_ms);
+
+    let deleted_while_held = Arc::new(AtomicBool::new(false));
+    let store = AssertHeldOnDeleteStore {
+        checked_outpoint: extra.out_point(),
+        now_ms,
+        deleted_while_held: deleted_while_held.clone(),
+    };
+    let store_lock = Mutex::new(());
+
+    cleanup_target(&store, &store_lock, &target);
+    assert!(deleted_while_held.load(Ordering::SeqCst));
+
+    // After cleanup_target completes, the hold must be released.
+    let holder = held_cells::new_holder();
+    let (taken, refused) = held_cells::take(
+        vec![extra.out_point()],
+        &HashSet::new(),
+        Taker::Funding(holder),
+        now_ms,
+    );
+    assert_eq!(taken, vec![extra.out_point()]);
+    assert!(refused.is_empty());
+    held_cells::hold_funding(holder, vec![]);
+}
+
+#[tokio::test]
+async fn sweep_tick_cancellation_aborts_await_and_resets_tick_running_guard() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::{await_or_cancel, SweepAwait, SweepTickGuard};
+
+    let running = Arc::new(AtomicBool::new(true));
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    let running_in_task = running.clone();
+
+    let handle = tokio::spawn(async move {
+        let _guard = SweepTickGuard(running_in_task);
+        let res = await_or_cancel(&cancel, std::future::pending::<()>()).await;
+        assert_eq!(res, SweepAwait::Cancelled);
+    });
+
+    cancel_trigger.cancel();
+    handle.await.expect("cancelled task exits cleanly");
+    assert!(
+        !running.load(Ordering::SeqCst),
+        "SweepTickGuard must reset tick_running on cancellation"
+    );
 }
 
 #[test]
@@ -1156,6 +1637,7 @@ fn confirmation_depth_and_late_unknown_grace_protect_against_shallow_reorgs() {
         bump_output_capacity: 61_0000_0000,
         tracked_input: None,
         is_revocation: false,
+        suppressed: false,
         registered_at_ms: 1_000,
         bump_count: 1,
         current_child: None,
@@ -1190,6 +1672,7 @@ fn sort_bump_targets_prioritizes_revocations_first() {
         bump_output_capacity: 61_0000_0000,
         tracked_input: None,
         is_revocation,
+        suppressed: false,
         registered_at_ms,
         bump_count: 0,
         current_child: None,

@@ -10,6 +10,87 @@ use crate::fiber::onchain_tlc_reconcile::OnChainTlcSettlement;
 
 use super::*;
 
+impl WatchtowerFeeParams {
+    pub(crate) fn from_fee_rate(fee_rate: u64) -> Self {
+        Self {
+            fee_rate,
+            min_pool_fee_rate: FALLBACK_MIN_POOL_FEE_RATE,
+            min_rbf_rate: FALLBACK_MIN_POOL_FEE_RATE,
+            max_fee_rate: fee_rate,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_settlement_tx<S: WatchtowerStore>(
+    events: &crate::signing::SigningEvents,
+    commitment_cell: Cell,
+    cell_header_epoch: EpochNumberWithFraction,
+    current_epoch: EpochNumberWithFraction,
+    current_time: u64,
+    self_node_id: &NodeId,
+    for_remote: bool,
+    channel_data: ChannelData,
+    settlement_data: &SettlementData,
+    settlement_witness: Option<SettlementWitness>,
+    tracked_tlcs: &[TrackedSettlementTlc],
+    signer: &LocalSigner,
+    cell_collector: &mut dyn CellCollector,
+    store: &S,
+) -> Result<Option<TransactionView>, Box<dyn std::error::Error>> {
+    build_settlement_tx_with_fee_rate(
+        events,
+        commitment_cell,
+        cell_header_epoch,
+        current_epoch,
+        current_time,
+        self_node_id,
+        for_remote,
+        channel_data,
+        settlement_data,
+        settlement_witness,
+        tracked_tlcs,
+        signer,
+        cell_collector,
+        store,
+        crate::ckb::config::DEFAULT_WATCHTOWER_FEE_RATE,
+    )
+}
+
+#[derive(Default)]
+struct MemSweeperStore(std::sync::Mutex<Vec<crate::ckb::BumpTarget>>);
+
+impl crate::ckb::SweeperStore for MemSweeperStore {
+    fn get_bump_target(&self, parent_tx_hash: &Hash256) -> Option<crate::ckb::BumpTarget> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| &t.parent_tx_hash == parent_tx_hash)
+            .cloned()
+    }
+    fn insert_bump_target(&self, target: crate::ckb::BumpTarget) {
+        let mut guard = self.0.lock().unwrap();
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|t| t.parent_tx_hash == target.parent_tx_hash)
+        {
+            *existing = target;
+        } else {
+            guard.push(target);
+        }
+    }
+    fn delete_bump_target(&self, parent_tx_hash: &Hash256) {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|t| &t.parent_tx_hash != parent_tx_hash);
+    }
+    fn get_all_bump_targets(&self) -> Vec<crate::ckb::BumpTarget> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
 #[derive(Default)]
 struct TestWatchtowerStore {
     channels: Mutex<Vec<(NodeId, ChannelData)>>,
@@ -1309,32 +1390,6 @@ fn test_clamp_watchtower_fee_rate_enforces_ceiling() {
 
 #[test]
 fn test_pending_settlement_does_not_match_revocation_in_flight_check() {
-    #[derive(Default)]
-    struct MemSweeperStore(std::sync::Mutex<Vec<crate::ckb::BumpTarget>>);
-
-    impl crate::ckb::SweeperStore for MemSweeperStore {
-        fn get_bump_target(&self, parent_tx_hash: &Hash256) -> Option<crate::ckb::BumpTarget> {
-            self.0
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|t| &t.parent_tx_hash == parent_tx_hash)
-                .cloned()
-        }
-        fn insert_bump_target(&self, target: crate::ckb::BumpTarget) {
-            self.0.lock().unwrap().push(target);
-        }
-        fn delete_bump_target(&self, parent_tx_hash: &Hash256) {
-            self.0
-                .lock()
-                .unwrap()
-                .retain(|t| &t.parent_tx_hash != parent_tx_hash);
-        }
-        fn get_all_bump_targets(&self) -> Vec<crate::ckb::BumpTarget> {
-            self.0.lock().unwrap().clone()
-        }
-    }
-
     let commitment_outpoint = OutPoint::new([0x11; 32].pack(), 0);
     let tracked = (Hash256::from([0x11; 32]), 0u32);
     let store = MemSweeperStore::default();
@@ -1346,6 +1401,7 @@ fn test_pending_settlement_does_not_match_revocation_in_flight_check() {
         bump_output_capacity: 10_000_000_000,
         tracked_input: Some(tracked),
         is_revocation: false,
+        suppressed: false,
         registered_at_ms: 1_000,
         bump_count: 0,
         current_child: None,
@@ -1362,6 +1418,16 @@ fn test_pending_settlement_does_not_match_revocation_in_flight_check() {
     // Revocation check must NOT be suppressed by a pending settlement.
     assert!(matching_in_flight_watchtower_targets(&store, &commitment_outpoint, true).is_empty());
 
+    // Even when suppressed, settlement check still sees it while revocation check ignores it.
+    let mut suppressed_settlement = store.get_bump_target(&[0x22; 32].into()).unwrap();
+    suppressed_settlement.suppressed = true;
+    store.insert_bump_target(suppressed_settlement);
+    assert_eq!(
+        matching_in_flight_watchtower_targets(&store, &commitment_outpoint, false).len(),
+        1
+    );
+    assert!(matching_in_flight_watchtower_targets(&store, &commitment_outpoint, true).is_empty());
+
     let revocation_target = crate::ckb::BumpTarget {
         parent_tx_hash: [0x33; 32].into(),
         parent_size: 500,
@@ -1370,6 +1436,7 @@ fn test_pending_settlement_does_not_match_revocation_in_flight_check() {
         bump_output_capacity: 10_000_000_000,
         tracked_input: Some(tracked),
         is_revocation: true,
+        suppressed: false,
         registered_at_ms: 2_000,
         bump_count: 0,
         current_child: None,
@@ -1524,6 +1591,7 @@ fn test_build_revocation_tx_rejects_inflated_output_capacity() {
 fn test_compute_revocation_fee_rbf_replaces_settlement_and_child() {
     let rbf = RevocationRbfContext {
         min_pool_fee_rate: 1_000,
+        min_rbf_rate: 1_000,
         max_fee_rate: 15_000,
         conflicts: vec![InFlightConflict {
             parent_fee: 1_000,
@@ -1542,6 +1610,7 @@ fn test_compute_revocation_fee_rbf_replaces_settlement_and_child() {
     // still ensure RBF replacement succeeds.
     let rbf_proposed = RevocationRbfContext {
         min_pool_fee_rate: 1_000,
+        min_rbf_rate: 1_000,
         max_fee_rate: 15_000,
         conflicts: vec![InFlightConflict {
             parent_fee: 1_000,
@@ -1557,6 +1626,7 @@ fn test_compute_revocation_fee_rbf_replaces_settlement_and_child() {
     // If required RBF fee exceeds max_fee_rate ceiling, return an error instead of draining wallet.
     let rbf_capped = RevocationRbfContext {
         min_pool_fee_rate: 1_000,
+        min_rbf_rate: 1_000,
         max_fee_rate: 5_000, // max_fee for 700B = 3500 < 6700
         conflicts: rbf.conflicts.clone(),
     };
@@ -1565,6 +1635,115 @@ fn test_compute_revocation_fee_rbf_replaces_settlement_and_child() {
     assert!(
         err.to_string().contains("exceeds max fee"),
         "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn test_compute_revocation_fee_uses_min_rbf_rate_above_min_pool_fee_rate() {
+    // min_rbf_rate = 1_500 > min_pool_fee_rate = 1_000:
+    // (500 fee, 500 B) settlement -> 700 B revocation.
+    // Using min_pool_fee_rate would underpay at 1_450 (with mrf) / 1_200 (without mrf).
+    // Using min_rbf_rate requires >= 1_550 for both parent_min_replace_fee = Some(1_250) and None.
+    let rbf_with_mrf = RevocationRbfContext {
+        min_pool_fee_rate: 1_000,
+        min_rbf_rate: 1_500,
+        max_fee_rate: 10_000,
+        conflicts: vec![InFlightConflict {
+            parent_fee: 500,
+            parent_size: 500,
+            parent_min_replace_fee: Some(1_250),
+            active_children: vec![],
+        }],
+    };
+    let fee_with_mrf =
+        compute_revocation_fee(1_000, 700, Some(&rbf_with_mrf)).expect("RBF fee with mrf");
+    assert!(
+        fee_with_mrf >= 1_550,
+        "expected fee >= 1_550 using min_rbf_rate, got {fee_with_mrf}"
+    );
+
+    let rbf_without_mrf = RevocationRbfContext {
+        min_pool_fee_rate: 1_000,
+        min_rbf_rate: 1_500,
+        max_fee_rate: 10_000,
+        conflicts: vec![InFlightConflict {
+            parent_fee: 500,
+            parent_size: 500,
+            parent_min_replace_fee: None,
+            active_children: vec![],
+        }],
+    };
+    let fee_without_mrf =
+        compute_revocation_fee(1_000, 700, Some(&rbf_without_mrf)).expect("RBF fee without mrf");
+    assert!(
+        fee_without_mrf >= 1_550,
+        "expected fee >= 1_550 using min_rbf_rate without mrf, got {fee_without_mrf}"
+    );
+}
+
+#[test]
+fn test_compute_revocation_fee_uses_ceiling_division_for_min_rbf_rate() {
+    let parent_fee = 1_000;
+
+    // 501 B -> 502 B at min_rbf_rate = 1_500 with parent_min_replace_fee = Some(parent_fee + 751):
+    // extra_fee = ceil(1_500 * 1 / 1_000) = 2 (floor would give 1 -> parent_fee + 752).
+    let rbf = RevocationRbfContext {
+        min_pool_fee_rate: 1_000,
+        min_rbf_rate: 1_500,
+        max_fee_rate: 10_000,
+        conflicts: vec![InFlightConflict {
+            parent_fee,
+            parent_size: 501,
+            parent_min_replace_fee: Some(parent_fee + 751),
+            active_children: vec![],
+        }],
+    };
+    let fee = compute_revocation_fee(1_000, 502, Some(&rbf)).expect("RBF fee");
+    assert!(
+        fee >= parent_fee + 753,
+        "expected fee >= {} with ceiling division, got {fee}",
+        parent_fee + 753
+    );
+
+    // mrf-dominant case: catches floor division on extra_fee even when pool_increment is smaller.
+    // extra_size = 1 B -> ceil(1_500 * 1 / 1_000) = 2, whereas FeeCalculator::fee floors to 1.
+    let rbf_mrf_dominant = RevocationRbfContext {
+        min_pool_fee_rate: 1_000,
+        min_rbf_rate: 1_500,
+        max_fee_rate: 20_000,
+        conflicts: vec![InFlightConflict {
+            parent_fee,
+            parent_size: 501,
+            parent_min_replace_fee: Some(parent_fee + 5_000),
+            active_children: vec![],
+        }],
+    };
+    let fee_mrf_dominant =
+        compute_revocation_fee(1_000, 502, Some(&rbf_mrf_dominant)).expect("mrf-dominant RBF fee");
+    assert_eq!(
+        fee_mrf_dominant,
+        parent_fee + 5_002,
+        "extra_fee must use ceiling division (ceil(1.5) = 2)"
+    );
+
+    // pool_increment ceiling case: 501 B at 1_500 shannons/KB -> ceil(751.5) = 752 (floor gives 751).
+    let rbf_pool_inc = RevocationRbfContext {
+        min_pool_fee_rate: 1_000,
+        min_rbf_rate: 1_500,
+        max_fee_rate: 10_000,
+        conflicts: vec![InFlightConflict {
+            parent_fee,
+            parent_size: 501,
+            parent_min_replace_fee: None,
+            active_children: vec![],
+        }],
+    };
+    let fee_pool_inc =
+        compute_revocation_fee(1_000, 501, Some(&rbf_pool_inc)).expect("pool_increment RBF fee");
+    assert_eq!(
+        fee_pool_inc,
+        parent_fee + 752,
+        "pool_increment must use ceiling division (ceil(751.5) = 752)"
     );
 }
 
@@ -1579,6 +1758,7 @@ fn test_build_revocation_tx_pays_rbf_fee_for_in_flight_settlement() {
 
     let rbf = RevocationRbfContext {
         min_pool_fee_rate: 1_000,
+        min_rbf_rate: 1_000,
         max_fee_rate: 100_000,
         conflicts: vec![InFlightConflict {
             parent_fee: 2_000,
@@ -1627,6 +1807,7 @@ fn test_collect_revocation_rbf_context_filters_non_mempool_and_handles_rpc_err()
             bump_output_capacity: 10_000_000_000,
             tracked_input: Some(tracked),
             is_revocation: false,
+            suppressed: false,
             registered_at_ms: 1_000,
             bump_count: 1,
             current_child: Some(crate::ckb::sweeper::ChildBumpState {
@@ -1653,6 +1834,7 @@ fn test_collect_revocation_rbf_context_filters_non_mempool_and_handles_rpc_err()
             bump_output_capacity: 10_000_000_000,
             tracked_input: Some(tracked),
             is_revocation: false,
+            suppressed: false,
             registered_at_ms: 1_000,
             bump_count: 0,
             current_child: None,
@@ -1662,28 +1844,30 @@ fn test_collect_revocation_rbf_context_filters_non_mempool_and_handles_rpc_err()
     ];
 
     // Case 1: pending_child replaced current_child in mempool -> picks pending_child.
-    let lookup = collect_revocation_rbf_context_with_lookup(&targets, 1_000, 50_000, |hash| {
-        if *hash == settlement_hash {
-            Ok(Some(TxPoolEntryInfo {
-                status: Status::Pending,
-                fee: Some(1_200),
-                min_replace_fee: Some(7_700),
-            }))
-        } else if *hash == pending_child_hash {
-            Ok(Some(TxPoolEntryInfo {
-                status: Status::Pending,
-                fee: Some(6_000),
-                min_replace_fee: Some(6_320),
-            }))
-        } else {
-            Ok(Some(TxPoolEntryInfo {
-                status: Status::Rejected,
-                fee: None,
-                min_replace_fee: None,
-            }))
-        }
-    });
+    let lookup =
+        collect_revocation_rbf_context_with_lookup(&targets, 1_000, 1_500, 50_000, |hash| {
+            if *hash == settlement_hash {
+                Ok(Some(TxPoolEntryInfo {
+                    status: Status::Pending,
+                    fee: Some(1_200),
+                    min_replace_fee: Some(7_700),
+                }))
+            } else if *hash == pending_child_hash {
+                Ok(Some(TxPoolEntryInfo {
+                    status: Status::Pending,
+                    fee: Some(6_000),
+                    min_replace_fee: Some(6_320),
+                }))
+            } else {
+                Ok(Some(TxPoolEntryInfo {
+                    status: Status::Rejected,
+                    fee: None,
+                    min_replace_fee: None,
+                }))
+            }
+        });
     assert!(!lookup.had_rpc_error);
+    assert_eq!(lookup.context.min_rbf_rate, 1_500);
     assert_eq!(lookup.context.conflicts.len(), 1);
     assert_eq!(lookup.context.conflicts[0].parent_fee, 1_200);
     assert_eq!(
@@ -1697,8 +1881,13 @@ fn test_collect_revocation_rbf_context_filters_non_mempool_and_handles_rpc_err()
 
     // Case 2: Transient RPC error falls back conservatively to the highest-fee tracked child
     // without double-counting current_child + pending_child.
-    let fallback_lookup =
-        collect_revocation_rbf_context_with_lookup(&targets[..1], 1_000, 50_000, |_| Err(()));
+    let fallback_lookup = collect_revocation_rbf_context_with_lookup(
+        &targets[..1],
+        1_000,
+        1_500,
+        50_000,
+        |_| Err(()),
+    );
     assert!(fallback_lookup.had_rpc_error);
     assert_eq!(fallback_lookup.context.conflicts.len(), 1);
     assert_eq!(fallback_lookup.context.conflicts[0].parent_fee, 1_000);
@@ -1709,10 +1898,11 @@ fn test_collect_revocation_rbf_context_filters_non_mempool_and_handles_rpc_err()
 }
 
 #[test]
-fn test_cancelled_settlement_cache_preserves_rbf_across_tick_2_after_store_delete() {
+fn test_suppressed_settlement_in_sweeper_store_preserves_rbf_across_retries_and_restarts() {
     let commitment_outpoint = OutPoint::new(Byte32::from([0x61; 32]), 0);
     let settlement_hash: Hash256 = [0x62; 32].into();
     let tracked = (Hash256::from([0x61; 32]), 0u32);
+    let store = MemSweeperStore::default();
     let settlement_target = crate::ckb::BumpTarget {
         parent_tx_hash: settlement_hash,
         parent_size: 500,
@@ -1721,24 +1911,39 @@ fn test_cancelled_settlement_cache_preserves_rbf_across_tick_2_after_store_delet
         bump_output_capacity: 10_000_000_000,
         tracked_input: Some(tracked),
         is_revocation: false,
+        suppressed: false,
         registered_at_ms: 1_000,
         bump_count: 1,
         current_child: None,
         pending_child: None,
         unknown_since_ms: None,
     };
-    let cache = CancelledSettlementCache::default();
+    store.insert_bump_target(settlement_target);
 
-    // Tick 1: settlement is in sweeper_store; CancelTrackedInput will delete it from store.
-    let tick1_targets = cache.merge_and_record(&commitment_outpoint, vec![settlement_target]);
+    // Tick 1: revocation discovers the settlement and suppresses it persistently instead of deleting it.
+    let tick1_targets = obsolete_settlement_targets(&store, &commitment_outpoint);
     assert_eq!(tick1_targets.len(), 1);
+    suppress_obsolete_settlements(None, Some(&store), &commitment_outpoint, &tick1_targets);
+    assert!(
+        store.get_bump_target(&settlement_hash).unwrap().suppressed,
+        "settlement must remain persisted with suppressed = true"
+    );
 
-    // Tick 2: sweeper_store is now empty (deleted by CancelTrackedInput), but Tick 1 failed
-    // to send revocation. Cache still provides the settlement so RBF fee is computed.
-    let tick2_targets = cache.merge_and_record(&commitment_outpoint, vec![]);
+    // Ambiguous send failure (timeout + status RPC Err(())) must NOT remove the suppressed settlement.
+    assert!(!should_remove_suppressed_settlements_after_send_error(
+        LocalSendTxErrorAction::HoldAndRegisterSweeperAmbiguous
+    ));
+    assert!(!should_remove_suppressed_settlements_after_send_error(
+        LocalSendTxErrorAction::ReleaseHold
+    ));
+
+    // Tick 2 (or after a full node restart reading fresh from sweeper_store):
+    // obsolete_settlement_targets still returns the suppressed settlement so full RBF is computed.
+    let tick2_targets = obsolete_settlement_targets(&store, &commitment_outpoint);
     assert_eq!(tick2_targets.len(), 1);
+    assert!(tick2_targets[0].suppressed);
     let tick2_lookup =
-        collect_revocation_rbf_context_with_lookup(&tick2_targets, 1_000, 50_000, |hash| {
+        collect_revocation_rbf_context_with_lookup(&tick2_targets, 1_000, 1_500, 50_000, |hash| {
             assert_eq!(*hash, settlement_hash);
             Ok(Some(TxPoolEntryInfo {
                 status: Status::Pending,
@@ -1750,15 +1955,19 @@ fn test_cancelled_settlement_cache_preserves_rbf_across_tick_2_after_store_delet
     let tick2_fee =
         compute_revocation_fee(1_000, 700, Some(&tick2_lookup.context)).expect("RBF fee");
     assert!(
-        tick2_fee >= 9_700,
-        "Tick 2 must still pay RBF fee, got {tick2_fee}"
+        tick2_fee >= 9_800,
+        "Tick 2 / post-restart must still pay full min_rbf_rate RBF fee, got {tick2_fee}"
     );
 
-    // Once revocation succeeds (or CKB confirms gone), clear removes the cached entry.
-    cache.clear(&commitment_outpoint);
-    assert!(cache
-        .merge_and_record(&commitment_outpoint, vec![])
-        .is_empty());
+    // Once revocation succeeds or is confirmed in mempool/on-chain, suppressed settlement is removed.
+    assert!(should_remove_suppressed_settlements_after_send_error(
+        LocalSendTxErrorAction::HoldAndRegisterSweeperConfirmed
+    ));
+    assert!(should_remove_suppressed_settlements_after_send_error(
+        LocalSendTxErrorAction::HoldOnly
+    ));
+    remove_suppressed_settlements(None, Some(&store), &commitment_outpoint, true);
+    assert!(obsolete_settlement_targets(&store, &commitment_outpoint).is_empty());
 }
 
 #[test]
@@ -1837,7 +2046,7 @@ fn test_classify_local_send_tx_error_handles_1107_and_ambiguous_errors() {
     });
     assert_eq!(
         classify_local_send_tx_error(&dup_err, || panic!("should not query RPC on -1107")),
-        LocalSendTxErrorAction::HoldAndRegisterSweeper
+        LocalSendTxErrorAction::HoldAndRegisterSweeperConfirmed
     );
 
     let rbf_err = ckb_sdk::RpcError::Rpc(jsonrpc_core::Error {
@@ -1865,16 +2074,21 @@ fn test_classify_local_send_tx_error_handles_1107_and_ambiguous_errors() {
     );
     assert_eq!(
         classify_local_send_tx_error(&timeout_err, || Ok(Some(Status::Pending))),
-        LocalSendTxErrorAction::HoldAndRegisterSweeper
+        LocalSendTxErrorAction::HoldAndRegisterSweeperConfirmed
     );
     assert_eq!(
         classify_local_send_tx_error(&timeout_err, || Ok(Some(Status::Proposed))),
-        LocalSendTxErrorAction::HoldAndRegisterSweeper
+        LocalSendTxErrorAction::HoldAndRegisterSweeperConfirmed
     );
+    // Transient timeout + get_transaction Err(()) must stay ambiguous (distinct from confirmed).
+    let ambiguous_action = classify_local_send_tx_error(&timeout_err, || Err(()));
     assert_eq!(
-        classify_local_send_tx_error(&timeout_err, || Err(())),
-        LocalSendTxErrorAction::HoldAndRegisterSweeper
+        ambiguous_action,
+        LocalSendTxErrorAction::HoldAndRegisterSweeperAmbiguous
     );
+    assert!(!should_remove_suppressed_settlements_after_send_error(
+        ambiguous_action
+    ));
     assert_eq!(
         classify_local_send_tx_error(&timeout_err, || Ok(Some(Status::Committed))),
         LocalSendTxErrorAction::HoldOnly
@@ -1900,7 +2114,7 @@ fn test_handle_local_send_tx_error_holds_on_1107_and_timeout_and_releases_on_abs
         )
         .build();
 
-    // Case 1: -1107 must call hold_sent (locking inputs in collector).
+    // Case 1: -1107 must call hold_sent (locking inputs in collector) and return Confirmed.
     let mut collector = RecordingCellCollector::new(fee_cell.clone());
     let dup_err = ckb_sdk::RpcError::Rpc(jsonrpc_core::Error {
         code: jsonrpc_core::ErrorCode::ServerError(-1107),
@@ -1916,14 +2130,17 @@ fn test_handle_local_send_tx_error_holds_on_1107_and_timeout_and_releases_on_abs
         true,
         || panic!("should not query RPC on -1107"),
     );
-    assert_eq!(action, LocalSendTxErrorAction::HoldAndRegisterSweeper);
+    assert_eq!(
+        action,
+        LocalSendTxErrorAction::HoldAndRegisterSweeperConfirmed
+    );
     assert_eq!(
         collector.locked_cells.lock().unwrap().len(),
         2,
         "-1107 must call hold_sent and lock tx inputs"
     );
 
-    // Case 2: timeout + status check failure must keep hold (call hold_sent).
+    // Case 2: timeout + status check failure must keep hold (call hold_sent) and return Ambiguous.
     let mut collector2 = RecordingCellCollector::new(fee_cell.clone());
     let timeout_err = ckb_sdk::RpcError::Other(anyhow!("timed out"));
     let action2 = handle_local_send_tx_error_with_lookup(
@@ -1935,7 +2152,10 @@ fn test_handle_local_send_tx_error_holds_on_1107_and_timeout_and_releases_on_abs
         false,
         || Err(()),
     );
-    assert_eq!(action2, LocalSendTxErrorAction::HoldAndRegisterSweeper);
+    assert_eq!(
+        action2,
+        LocalSendTxErrorAction::HoldAndRegisterSweeperAmbiguous
+    );
     assert_eq!(
         collector2.locked_cells.lock().unwrap().len(),
         2,

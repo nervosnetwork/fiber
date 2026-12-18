@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cch::{CchOrderStore, CchStoreError};
-use crate::ckb::sweeper::{BumpTarget, SweeperStore};
+use crate::ckb::sweeper::SweeperStore;
 use crate::fiber::gossip::GossipMessageStore;
 use crate::fiber::onchain_tlc_reconcile::OnChainTlcSettlement;
 use crate::fiber::types::HoldTlc;
@@ -39,7 +39,7 @@ use fiber_types::schema::*;
 #[cfg(feature = "watchtower")]
 use fiber_types::ChannelFeatures;
 use fiber_types::{
-    Attempt, AttemptStatus, BroadcastMessage, BroadcastMessageID, ChannelData,
+    Attempt, AttemptStatus, BroadcastMessage, BroadcastMessageID, BumpTarget, ChannelData,
     ChannelImmutableData, ChannelMutableData, ChannelOpenRecord, ChannelState, Cursor, Direction,
     Hash256, PaymentCustomRecords, PaymentSession, PaymentStatus, PersistentNetworkActorState,
     Pubkey, SettlementData, ShutdownSettlementRecord, TLCId, TimedResult, CURSOR_SIZE,
@@ -1024,6 +1024,7 @@ pub enum KeyValue {
     #[cfg(not(target_arch = "wasm32"))]
     CchSendBtcOrderCreation(Hash256, CchSendBtcOrderCreation),
     ChannelOpenRecord(Hash256, ChannelOpenRecord),
+    SweeperBumpTarget(Hash256, BumpTarget),
 }
 
 /// Recorded store changes.
@@ -1196,6 +1197,9 @@ impl StoreKeyValue for KeyValue {
             KeyValue::ChannelOpenRecord(channel_id, _) => {
                 [&[CHANNEL_OPEN_RECORD_PREFIX], channel_id.as_ref()].concat()
             }
+            KeyValue::SweeperBumpTarget(parent_tx_hash, _) => {
+                [&[SWEEPER_BUMP_TARGET_PREFIX], parent_tx_hash.as_ref()].concat()
+            }
         }
     }
 
@@ -1251,6 +1255,7 @@ impl StoreKeyValue for KeyValue {
                 serialize_to_vec(creation, "CchSendBtcOrderCreation")
             }
             KeyValue::ChannelOpenRecord(_, record) => serialize_to_vec(record, "ChannelOpenRecord"),
+            KeyValue::SweeperBumpTarget(_, target) => serialize_to_vec(target, "BumpTarget"),
         }
     }
 }
@@ -3783,17 +3788,13 @@ impl SweeperStore for Store {
     }
 
     fn insert_bump_target(&self, target: BumpTarget) {
-        let key = [
-            &[SWEEPER_BUMP_TARGET_PREFIX],
-            target.parent_tx_hash.as_ref(),
-        ]
-        .concat();
+        let kv = KeyValue::SweeperBumpTarget(target.parent_tx_hash, target);
+        let key = kv.key();
         if let Ok(mut warned) = WARNED_CORRUPT_BUMP_TARGETS.lock() {
             warned.remove(&key);
         }
-        let val = bincode::serialize(&target).expect("serialize BumpTarget should be ok");
         let mut batch = self.batch();
-        batch.put(key, val);
+        batch.put(key, kv.value());
         batch.commit();
     }
 

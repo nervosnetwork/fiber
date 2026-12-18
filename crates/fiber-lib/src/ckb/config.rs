@@ -24,11 +24,17 @@ use {ckb_hash::blake2b_256, secp256k1::SECP256K1};
 
 use std::path::PathBuf;
 
+/// Default subdirectory name under the node base directory for CKB actor files.
 pub const DEFAULT_CKB_BASE_DIR_NAME: &str = "ckb";
+/// Default fee rate (in shannons/KB) used by the watchtower when building revocation and settlement transactions.
 pub const DEFAULT_WATCHTOWER_FEE_RATE: u64 = 1000;
+/// Default setting for whether automatic CPFP fee bumping (sweeper) is enabled.
 pub const DEFAULT_SWEEPER_ENABLED: bool = true;
+/// Default percentage increase in effective package fee rate applied on each CPFP/RBF bump.
 pub const DEFAULT_SWEEPER_FEE_BUMP_PERCENT: u64 = 20;
+/// Default minimum interval (in seconds) between consecutive CPFP fee bumps for the same parent transaction.
 pub const DEFAULT_SWEEPER_BUMP_INTERVAL_SECONDS: u64 = 60;
+/// Default maximum effective package fee rate (in shannons/KB) the sweeper is allowed to pay.
 pub const DEFAULT_SWEEPER_MAX_FEE_RATE: u64 = 20_000;
 const DEFAULT_CKB_NODE_RPC_URL: &str = "http://127.0.0.1:8114";
 #[cfg(not(target_arch = "wasm32"))]

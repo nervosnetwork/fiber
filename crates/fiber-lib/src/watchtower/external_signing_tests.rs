@@ -15,7 +15,7 @@ use crate::{
     watchtower::{sign_onchain_request, verify_onchain_signature},
 };
 
-use super::*;
+use super::{tests::build_settlement_tx, *};
 
 // Only the fee cell source is mocked. Settlement construction, persistent signer
 // state, RPC verification and signature application use the production paths.
@@ -5997,7 +5997,6 @@ fn external_unsigned_requests_expire_on_chain_lookup_errors_without_backoff() {
             WatchtowerFeeParams::from_fee_rate(1000),
             None,
             None,
-            &CancelledSettlementCache::default(),
         );
         server.join().expect("mock rpc server finished");
 
