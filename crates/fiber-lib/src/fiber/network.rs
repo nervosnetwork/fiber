@@ -452,7 +452,7 @@ fn onchain_upstream_relay_already_handled(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn count_active_hosted_tlcs(channel: &ChannelActorState) -> usize {
+pub(crate) fn count_active_hosted_tlcs(channel: &ChannelActorState) -> usize {
     let pending_delivery = usize::from(channel.has_pending_tlc_delivery());
     // Cooperative close cannot settle TLCs on-chain, and any closed channel that is no longer
     // waiting for on-chain settlement has already completed reconciliation (even if a settled TLC
@@ -473,6 +473,82 @@ fn count_active_hosted_tlcs(channel: &ChannelActorState) -> usize {
         })
         .count();
     active_tlcs.max(pending_delivery)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_channel_in_progress_for_hosted_eviction(channel: &ChannelActorState) -> bool {
+    // Terminal closed rows remain in SQLite with historical commitment/TLC fields that are
+    // never cleared once the actor stops; only unfinished on-chain settlement or pending TLC
+    // result deliveries keep a closed channel non-idle.
+    if matches!(channel.state, ChannelState::Closed(_)) {
+        return channel.is_waiting_onchain_settlement() || channel.has_pending_tlc_delivery();
+    }
+    let awaiting_external_sig = channel.signing_context.awaiting_signature().is_some();
+    (is_pending_channel_state(&channel.state) && !awaiting_external_sig)
+        || matches!(channel.state, ChannelState::ShuttingDown(_))
+        || channel.tlc_state.waiting_ack
+        || (!awaiting_external_sig
+            && (channel.session.pending_incoming.is_some()
+                || channel.session.pending_ack.is_some()))
+        || !channel.retryable_tlc_operations.is_empty()
+        || !channel.waiting_forward_tlc_tasks.is_empty()
+        || !channel.pending_replay_updates.is_empty()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const HOSTED_TENANT_IDLE_BARRIER_TIMEOUT_MS: u64 = 200;
+#[cfg(not(target_arch = "wasm32"))]
+const HOSTED_TENANT_CHILD_STOP_TIMEOUT: Duration = Duration::from_millis(200);
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn stop_children_and_wait_all(
+    parent: &ActorCell,
+    reason: Option<String>,
+    timeout: Option<Duration>,
+) {
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    let children = parent.get_children();
+    if children.is_empty() {
+        return;
+    }
+    let deadline = timeout.map(|to| tokio::time::Instant::now() + to);
+    let mut tasks = FuturesUnordered::new();
+    for child in children {
+        let reason = reason.clone();
+        tasks.push(async move {
+            if child.get_status() == ractor::ActorStatus::Stopped {
+                return;
+            }
+            let remaining =
+                deadline.map(|d| d.saturating_duration_since(tokio::time::Instant::now()));
+            if matches!(remaining, Some(rem) if rem.is_zero()) {
+                child.stop(reason);
+                return;
+            }
+            if let Err(ractor::RactorErr::Messaging(_)) =
+                child.stop_and_wait(reason, remaining).await
+            {
+                // `ractor`'s `stop_and_wait` returns `Messaging` without waiting when `stop()` was
+                // already called on the child. Poll briefly until `ActorStatus::Stopped` rather
+                // than calling `wait()` twice on a one-shot notify.
+                while child.get_status() != ractor::ActorStatus::Stopped {
+                    let wait_slice = match deadline {
+                        Some(d) => {
+                            let rem = d.saturating_duration_since(tokio::time::Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            rem.min(Duration::from_millis(5))
+                        }
+                        None => Duration::from_millis(5),
+                    };
+                    tokio::time::sleep(wait_slice).await;
+                }
+            }
+        });
+    }
+    while tasks.next().await.is_some() {}
 }
 
 #[cfg(test)]
@@ -744,7 +820,7 @@ impl PeerChannelIndex {
     }
 }
 
-fn is_pending_channel_state(state: &ChannelState) -> bool {
+pub(crate) fn is_pending_channel_state(state: &ChannelState) -> bool {
     matches!(
         state,
         ChannelState::NegotiatingFunding(_)
@@ -1165,7 +1241,17 @@ pub enum FiberActorCommand {
     #[cfg(not(target_arch = "wasm32"))]
     GetHostedTenantActivity(RpcReplyPort<HostedTenantActivity>),
     #[cfg(not(target_arch = "wasm32"))]
-    TryStopHostedTenantIfIdle(RpcReplyPort<Result<(), String>>),
+    TryStopHostedTenantIfIdle {
+        gate: Arc<HostedTenantEvictionGate>,
+        reply: RpcReplyPort<Result<(), String>>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    FinishTryStopHostedTenantIfIdle {
+        gate: Arc<HostedTenantEvictionGate>,
+        start_epoch: u64,
+        all_channels_idle: bool,
+        reply: RpcReplyPort<Result<(), String>>,
+    },
     InspectBufferedTrampolineUpstream {
         request: TrampolineForwardingRequest,
         reply: RpcReplyPort<BufferedTrampolineUpstreamStatus>,
@@ -1937,6 +2023,8 @@ where
             delivery_port: None,
             #[cfg(not(target_arch = "wasm32"))]
             deferred_hosted_trampoline_settlements: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            hosted_activity_epoch: 0,
             #[cfg(test)]
             test_state: Default::default(),
         }
@@ -3312,21 +3400,8 @@ where
             }
             #[cfg(not(target_arch = "wasm32"))]
             FiberActorCommand::GetHostedTenantActivity(reply) => {
-                let _ = reply.send(state.hosted_tenant_activity());
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            FiberActorCommand::TryStopHostedTenantIfIdle(reply) => {
-                let activity = state.hosted_tenant_activity();
-                if activity.is_idle() {
-                    myself.stop(Some("hosted tenant runtime evicted".to_string()));
-                    let _ = reply.send(Ok(()));
-                } else {
-                    let _ = reply.send(Err(format!(
-                        "hosted tenant runtime is busy: {} in-flight payments, {} active TLCs, {} pending channel operations",
-                        activity.inflight_payments,
-                        activity.active_tlcs,
-                        activity.pending_channel_operations
-                    )));
+                if !reply.is_closed() {
+                    let _ = reply.send(state.hosted_tenant_activity());
                 }
             }
             FiberActorCommand::InspectBufferedTrampolineUpstream { request, reply } => {
@@ -3450,10 +3525,192 @@ where
             | FiberActorCommand::SettleLspPaymentOutcome { .. }) => {
                 Box::pin(self.handle_trampoline_command(myself, state, command))
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            command @ (FiberActorCommand::TryStopHostedTenantIfIdle { .. }
+            | FiberActorCommand::FinishTryStopHostedTenantIfIdle { .. }) => Box::pin(
+                Self::handle_hosted_tenant_eviction_command(myself, state, command),
+            ),
             command => Box::pin(std::future::ready(
                 self.handle_sync_command(myself, state, command),
             )),
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn count_untracked_live_children(
+        myself: &FiberActorRef,
+        state: &FiberActorState<S, C>,
+    ) -> usize {
+        // Full `NetworkActor` instances (used by some integration test fixtures) also link
+        // long-lived P2P/gossip children; only `HostedTenantActor` (`public_network.is_none()`)
+        // exclusively links channel/payment/tx-tracer children.
+        if myself.public_network.is_some() {
+            return 0;
+        }
+        myself
+            .get_cell()
+            .get_children()
+            .into_iter()
+            .filter(|child| {
+                child.get_status() != ractor::ActorStatus::Stopped
+                    && !state
+                        .channels
+                        .values()
+                        .any(|channel| channel.get_id() == child.get_id())
+            })
+            .count()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn format_hosted_tenant_busy(
+        activity: HostedTenantActivity,
+        untracked_children: usize,
+    ) -> String {
+        format!(
+            "hosted tenant runtime is busy: {} in-flight payments, {} active TLCs, {} pending channel operations",
+            activity.inflight_payments,
+            activity.active_tlcs,
+            activity.pending_channel_operations + untracked_children
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn handle_hosted_tenant_eviction_command(
+        myself: FiberActorRef,
+        state: &mut FiberActorState<S, C>,
+        command: FiberActorCommand,
+    ) -> crate::Result<()> {
+        use futures::stream::{FuturesUnordered, StreamExt};
+
+        match command {
+            FiberActorCommand::TryStopHostedTenantIfIdle { gate, reply } => {
+                if gate.is_cancelled() || reply.is_closed() {
+                    return Ok(());
+                }
+                let activity = state.hosted_tenant_activity();
+                let untracked_children = Self::count_untracked_live_children(&myself, state);
+                if !activity.is_idle() || untracked_children > 0 {
+                    let _ = reply.send(Err(Self::format_hosted_tenant_busy(
+                        activity,
+                        untracked_children,
+                    )));
+                    return Ok(());
+                }
+                let start_epoch = state.hosted_activity_epoch;
+                let live_channels: Vec<ActorRef<ChannelActorMessage>> =
+                    state.channels.values().cloned().collect();
+                if live_channels.is_empty() {
+                    // Self-enqueue Phase 2 so any queued notifications/events behind this
+                    // command drain and advance `hosted_activity_epoch` before stopping.
+                    let _ = myself.send_message(FiberActorMessage::new_command(
+                        FiberActorCommand::FinishTryStopHostedTenantIfIdle {
+                            gate,
+                            start_epoch,
+                            all_channels_idle: true,
+                            reply,
+                        },
+                    ));
+                    return Ok(());
+                }
+                let myself_clone = myself.clone();
+                crate::tasks::spawn(async move {
+                    if gate.is_cancelled() || reply.is_closed() {
+                        return;
+                    }
+                    let mut checks = FuturesUnordered::new();
+                    for channel in live_channels {
+                        checks.push(async move {
+                            matches!(
+                                call_t!(
+                                    channel,
+                                    |tx| ChannelActorMessage::Command(
+                                        ChannelCommand::CheckHostedTenantIdle(tx)
+                                    ),
+                                    HOSTED_TENANT_IDLE_BARRIER_TIMEOUT_MS
+                                ),
+                                Ok(true)
+                            )
+                        });
+                    }
+                    let mut all_channels_idle = true;
+                    while let Some(channel_idle) = checks.next().await {
+                        if gate.is_cancelled() || reply.is_closed() {
+                            return;
+                        }
+                        if !channel_idle {
+                            all_channels_idle = false;
+                            break;
+                        }
+                    }
+                    if gate.is_cancelled() || reply.is_closed() {
+                        return;
+                    }
+                    let _ = myself_clone.send_message(FiberActorMessage::new_command(
+                        FiberActorCommand::FinishTryStopHostedTenantIfIdle {
+                            gate,
+                            start_epoch,
+                            all_channels_idle,
+                            reply,
+                        },
+                    ));
+                });
+            }
+            FiberActorCommand::FinishTryStopHostedTenantIfIdle {
+                gate,
+                start_epoch,
+                all_channels_idle,
+                reply,
+            } => {
+                if gate.is_cancelled() || reply.is_closed() {
+                    return Ok(());
+                }
+                if !all_channels_idle {
+                    let _ = reply.send(Err(
+                        "hosted tenant runtime is busy: channel actor has pending work or did not confirm idle"
+                            .to_string(),
+                    ));
+                    return Ok(());
+                }
+                if state.hosted_activity_epoch != start_epoch {
+                    let _ = reply.send(Err(
+                        "hosted tenant runtime became busy during idle confirmation".to_string(),
+                    ));
+                    return Ok(());
+                }
+                let activity = state.hosted_tenant_activity();
+                let untracked_children = Self::count_untracked_live_children(&myself, state);
+                if !activity.is_idle() || untracked_children > 0 {
+                    let _ = reply.send(Err(Self::format_hosted_tenant_busy(
+                        activity,
+                        untracked_children,
+                    )));
+                    return Ok(());
+                }
+                if reply.is_closed() || !gate.try_accept() {
+                    return Ok(());
+                }
+                // Stop linked children while `HostedTenantActor` is still `Running` with an open
+                // mailbox so any final child message send never panics on a closed parent mailbox.
+                stop_children_and_wait_all(
+                    &myself.get_cell(),
+                    Some("hosted tenant runtime evicted".to_string()),
+                    Some(HOSTED_TENANT_CHILD_STOP_TIMEOUT),
+                )
+                .await;
+                if state
+                    .channels
+                    .values()
+                    .all(|actor| actor.get_status() == ractor::ActorStatus::Stopped)
+                {
+                    state.persist_live_channels_offline_for_shutdown();
+                    state.channels.clear();
+                }
+                myself.stop(Some("hosted tenant runtime evicted".to_string()));
+                let _ = reply.send(Ok(()));
+            }
+            _ => unreachable!("unexpected hosted tenant eviction command"),
+        }
+        Ok(())
     }
 
     async fn handle_network_peer_and_message_command(
@@ -7584,6 +7841,10 @@ pub struct FiberActorState<S, C> {
     // Scoped hosted trampoline settlements observed before SetDeliveryPort arrived.
     #[cfg(not(target_arch = "wasm32"))]
     deferred_hosted_trampoline_settlements: HashSet<PaymentSessionKey>,
+    // Monotonic counter incremented on hosted tenant activity so two-phase eviction
+    // aborts if any peer message, event, notification, or command runs mid-check.
+    #[cfg(not(target_arch = "wasm32"))]
+    hosted_activity_epoch: u64,
     #[cfg(test)]
     test_state: tests::TestState,
 }
@@ -7627,6 +7888,63 @@ pub struct HostedTenantActivity {
 impl HostedTenantActivity {
     pub fn is_idle(self) -> bool {
         self.inflight_payments == 0 && self.active_tlcs == 0 && self.pending_channel_operations == 0
+    }
+}
+
+/// Three-state atomic linearization gate coordinating hosted tenant eviction
+/// between `TenantSupervisor` and `HostedTenantActor`.
+///
+/// Exactly one side can win the transition out of `PENDING`:
+/// - `try_cancel()` transitions `PENDING -> CANCELLED` so a timed-out or dropped
+///   eviction request can never stop the actor later (even after a new RPC lease).
+/// - `try_accept()` transitions `PENDING -> ACCEPTED` so if the actor commits to
+///   stopping right at the timeout boundary, the supervisor sees `try_cancel() == false`
+///   and finishes teardown cleanup consistently.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Default)]
+pub struct HostedTenantEvictionGate {
+    state: std::sync::atomic::AtomicU8,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HostedTenantEvictionGate {
+    const PENDING: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const ACCEPTED: u8 = 2;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::CANCELLED
+    }
+
+    /// Transitions `PENDING -> CANCELLED`. Returns `true` if eviction is cancelled
+    /// (including if already cancelled), or `false` if the actor already won `ACCEPTED`.
+    pub fn try_cancel(&self) -> bool {
+        match self.state.compare_exchange(
+            Self::PENDING,
+            Self::CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(current) => current == Self::CANCELLED,
+        }
+    }
+
+    /// Transitions `PENDING -> ACCEPTED`. Returns `true` iff this call won ownership
+    /// to stop the actor.
+    pub fn try_accept(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::PENDING,
+                Self::ACCEPTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 }
 
@@ -8174,11 +8492,12 @@ where
         let active_tlcs = all_channels.iter().map(count_active_hosted_tlcs).sum();
         let in_progress_channels = all_channels
             .iter()
-            .filter(|channel| {
-                (is_pending_channel_state(&channel.state)
-                    && channel.signing_context.awaiting_signature().is_none())
-                    || matches!(channel.state, ChannelState::ShuttingDown(_))
-            })
+            .filter(|channel| is_channel_in_progress_for_hosted_eviction(channel))
+            .count();
+        let pending_tenant_openings = self
+            .pending_tenant_opening_replies
+            .values()
+            .filter(|replies| replies.iter().any(|reply| !reply.is_closed()))
             .count();
         HostedTenantActivity {
             inflight_payments: self.inflight_payments.len(),
@@ -8186,7 +8505,9 @@ where
             pending_channel_operations: self.pending_channels.len()
                 + self.to_be_accepted_channels.map.len()
                 + self.pending_external_funding_replies.len()
+                + pending_tenant_openings
                 + self.pending_remove_tlcs.len()
+                + self.inflight_tracers.len()
                 + in_progress_channels,
         }
     }
@@ -10830,6 +11151,16 @@ where
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        if !matches!(
+            &message,
+            FiberActorMessage::Command(
+                FiberActorCommand::GetHostedTenantActivity(_)
+                    | FiberActorCommand::TryStopHostedTenantIfIdle { .. }
+                    | FiberActorCommand::FinishTryStopHostedTenantIfIdle { .. }
+            )
+        ) {
+            state.hosted_activity_epoch = state.hosted_activity_epoch.wrapping_add(1);
+        }
         match message {
             FiberActorMessage::Event(event) => {
                 if let Err(error) = self
@@ -10863,11 +11194,14 @@ where
         myself: ActorRef<Self::Msg>,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        stop_children_and_wait_all(
+            &myself.get_cell(),
+            Some("Hosted tenant actor stopped".to_string()),
+            None,
+        )
+        .await;
+        // Re-read after channel writers stop to avoid overwriting newer state.
         state.persist_live_channels_offline_for_shutdown();
-        myself
-            .get_cell()
-            .stop_children_and_wait(Some("Hosted tenant actor stopped".to_string()), None)
-            .await;
         Ok(())
     }
 
@@ -10875,7 +11209,7 @@ where
         &self,
         _myself: ActorRef<Self::Msg>,
         message: SupervisionEvent,
-        _state: &mut Self::State,
+        state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         // Channel, payment, and transaction-tracing actors are linked children. A child finishing
         // its work must not stop the tenant data-plane actor that owns all of the other channels.
@@ -10887,6 +11221,15 @@ where
                 );
             }
             SupervisionEvent::ActorFailed(who, error) => {
+                state
+                    .channels
+                    .retain(|_, actor| actor.get_id() != who.get_id());
+                state
+                    .inflight_payments
+                    .retain(|_, actor| actor.get_id() != who.get_id());
+                state
+                    .inflight_tracers
+                    .retain(|_, actor| actor.get_id() != who.get_id());
                 log_actor_failed(who, error);
             }
             _ => {}
