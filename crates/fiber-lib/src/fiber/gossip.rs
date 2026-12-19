@@ -17,6 +17,7 @@ use ckb_types::{
     packed::OutPoint,
     prelude::Unpack,
 };
+use molecule::prelude::Entity;
 use ractor::{
     call, call_t, concurrency::JoinHandle, Actor, ActorCell, ActorProcessingErr, ActorRef,
     ActorRuntime, MessagingErr, OutputPort, RpcReplyPort, SupervisionEvent,
@@ -69,7 +70,7 @@ use super::{
 };
 use fiber_types::{
     BroadcastMessage, BroadcastMessageID, ChannelAnnouncement, ChannelUpdate, Cursor, Hash256,
-    NodeAnnouncement, Pubkey,
+    NodeAnnouncement, Pubkey, MAX_CHANNEL_ANNOUNCEMENT_BYTES, MAX_NODE_ANNOUNCEMENT_BYTES,
 };
 
 // The maximum duration drift between the broadcast message timestamp and latest cursor in store.
@@ -93,6 +94,17 @@ const MAX_BROADCAST_MESSAGE_TIMESTAMP_DRIFT_MILLIS: u64 =
     MAX_BROADCAST_MESSAGE_TIMESTAMP_DRIFT.as_millis() as u64;
 
 pub(crate) const DEFAULT_NUM_OF_BROADCAST_MESSAGE: u16 = 100;
+// Target byte ceiling for outbound batched gossip responses.
+// Kept strictly below both `MAX_SERVICE_PROTOCOAL_DATA_SIZE` (130 KiB) and the default
+// per-peer outbound rate-limit burst (100 KiB) so consecutive batches queue cleanly.
+const MAX_OUTBOUND_GOSSIP_FRAME_BYTES: usize = 64 * 1024;
+// Maximum distinct channel announcement dependencies requested in a single
+// `QueryBroadcastMessages` RPC: 15 * 4 KiB (~60 KiB) always fits inside a single
+// `MAX_OUTBOUND_GOSSIP_FRAME_BYTES` response without omitting available announcements.
+const MAX_DEPENDENCY_QUERIES_PER_REQUEST: usize = 15;
+// Upper bound on consecutive DB pages scanned when skipping legacy oversized records in a
+// single `GetBroadcastMessages` request.
+const MAX_LEGACY_SKIP_PAGES: usize = 4;
 const MAX_INCOMPLETE_GOSSIP_MESSAGES_PER_PEER: usize = 1000;
 const MAX_PENDING_GOSSIP_MESSAGES_PER_PEER: usize = 2000;
 #[cfg(target_arch = "wasm32")]
@@ -416,14 +428,256 @@ impl GossipMessageUpdates {
         Self { messages }
     }
 
-    fn is_empty(&self) -> bool {
-        self.messages.is_empty()
+    /// Split store updates into gossip frames bounded by both byte size and message count.
+    pub fn create_broadcast_messages_filter_results(&self) -> Vec<BroadcastMessagesFilterResult> {
+        self.create_broadcast_messages_filter_results_with_limit(MAX_OUTBOUND_GOSSIP_FRAME_BYTES)
     }
 
-    pub fn create_broadcast_messages_filter_result(&self) -> Option<BroadcastMessagesFilterResult> {
-        (!self.is_empty()).then_some(BroadcastMessagesFilterResult {
-            messages: self.messages.iter().map(|m| m.clone().into()).collect(),
-        })
+    /// Split store updates into gossip frames bounded by the given byte limit (clamped to the
+    /// protocol frame maximum) and message count.
+    pub fn create_broadcast_messages_filter_results_with_limit(
+        &self,
+        frame_limit: usize,
+    ) -> Vec<BroadcastMessagesFilterResult> {
+        let empty_size = GossipMessage::BroadcastMessagesFilterResult(
+            BroadcastMessagesFilterResult::new(Vec::new()),
+        )
+        .to_molecule_bytes()
+        .len();
+        split_broadcast_messages_by_frame(
+            self.messages.iter().cloned().map(Into::into),
+            empty_size,
+            frame_limit,
+        )
+        .into_iter()
+        .map(BroadcastMessagesFilterResult::new)
+        .collect()
+    }
+}
+
+pub(crate) fn broadcast_message_encoded_len(message: &BroadcastMessage) -> usize {
+    let encoded: fiber_types::gen::gossip::BroadcastMessage = message.clone().into();
+    encoded.as_slice().len()
+}
+
+fn broadcast_message_max_bytes(message: &BroadcastMessage) -> Option<usize> {
+    match message {
+        BroadcastMessage::NodeAnnouncement(_) => Some(MAX_NODE_ANNOUNCEMENT_BYTES),
+        BroadcastMessage::ChannelAnnouncement(_) => Some(MAX_CHANNEL_ANNOUNCEMENT_BYTES),
+        BroadcastMessage::ChannelUpdate(_) => None,
+    }
+}
+
+fn check_broadcast_message_size(message: &BroadcastMessage) -> Result<usize, (usize, usize)> {
+    let encoded_len = broadcast_message_encoded_len(message);
+    if let Some(max_len) = broadcast_message_max_bytes(message) {
+        if encoded_len > max_len {
+            return Err((encoded_len, max_len));
+        }
+    }
+    Ok(encoded_len)
+}
+
+fn outbound_frame_byte_limit(policy: &GossipPolicyState) -> usize {
+    let mut limit = MAX_OUTBOUND_GOSSIP_FRAME_BYTES.min(MAX_SERVICE_PROTOCOAL_DATA_SIZE);
+    if let Some(peer_cap) = policy.outbound_peer_delayed_byte_capacity() {
+        limit = limit.min(usize::try_from(peer_cap).unwrap_or(usize::MAX));
+    }
+    if let Some(global_cap) = policy.outbound_global_delayed_byte_capacity() {
+        limit = limit.min(usize::try_from(global_cap).unwrap_or(usize::MAX));
+    }
+    limit
+}
+
+fn split_broadcast_messages_by_frame(
+    messages: impl IntoIterator<Item = BroadcastMessage>,
+    empty_result_size: usize,
+    frame_limit: usize,
+) -> Vec<Vec<BroadcastMessage>> {
+    let effective_limit = frame_limit.min(MAX_SERVICE_PROTOCOAL_DATA_SIZE);
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    let mut batch_size = empty_result_size;
+
+    for message in messages {
+        let encoded_len = match check_broadcast_message_size(&message) {
+            Ok(len) => len,
+            Err((encoded_len, max_len)) => {
+                debug!(
+                    encoded_len,
+                    max_len, "Skipping oversized stored broadcast message"
+                );
+                continue;
+            }
+        };
+        // Molecule's dynamic vector adds one four-byte offset per element.
+        let item_size = encoded_len + std::mem::size_of::<u32>();
+        if empty_result_size + item_size > MAX_SERVICE_PROTOCOAL_DATA_SIZE {
+            debug!(
+                item_size,
+                "Skipping broadcast message larger than protocol gossip frame"
+            );
+            continue;
+        }
+        if !batch.is_empty()
+            && (batch.len() == MAX_NUM_OF_BROADCAST_MESSAGES as usize
+                || batch_size + item_size > effective_limit)
+        {
+            batches.push(std::mem::take(&mut batch));
+            batch_size = empty_result_size;
+        }
+        batch.push(message);
+        batch_size += item_size;
+    }
+
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
+fn bounded_get_broadcast_messages_result<S: GossipMessageStore>(
+    id: u64,
+    store: &S,
+    after_cursor: &Cursor,
+    count: usize,
+    frame_limit: usize,
+) -> GetBroadcastMessagesResult {
+    let max_count = count.min(MAX_NUM_OF_BROADCAST_MESSAGES as usize);
+    if max_count == 0 {
+        return GetBroadcastMessagesResult {
+            id,
+            messages: Vec::new(),
+        };
+    }
+    let scan_limit = max_count
+        .max(DEFAULT_NUM_OF_BROADCAST_MESSAGE as usize)
+        .min(MAX_NUM_OF_BROADCAST_MESSAGES as usize);
+    let empty_size = GossipMessage::GetBroadcastMessagesResult(GetBroadcastMessagesResult {
+        id,
+        messages: Vec::new(),
+    })
+    .to_molecule_bytes()
+    .len();
+    let effective_limit = frame_limit.min(MAX_SERVICE_PROTOCOAL_DATA_SIZE);
+
+    let mut cursor = after_cursor.clone();
+    for _ in 0..MAX_LEGACY_SKIP_PAGES {
+        let stored = store.get_broadcast_messages(&cursor, scan_limit);
+        let Some(last_cursor) = stored.last().map(BroadcastMessageWithTimestamp::cursor) else {
+            return GetBroadcastMessagesResult {
+                id,
+                messages: Vec::new(),
+            };
+        };
+
+        let mut messages = Vec::new();
+        let mut batch_size = empty_size;
+        for stored_msg in stored {
+            let message: BroadcastMessage = stored_msg.into();
+            let encoded_len = match check_broadcast_message_size(&message) {
+                Ok(len) => len,
+                Err((encoded_len, max_len)) => {
+                    debug!(
+                        encoded_len,
+                        max_len,
+                        "Skipping oversized stored broadcast message in GetBroadcastMessages"
+                    );
+                    continue;
+                }
+            };
+            let item_size = encoded_len + std::mem::size_of::<u32>();
+            if empty_size + item_size > MAX_SERVICE_PROTOCOAL_DATA_SIZE {
+                debug!(
+                    item_size,
+                    "Skipping broadcast message larger than protocol gossip frame in GetBroadcastMessages"
+                );
+                continue;
+            }
+            if !messages.is_empty() && batch_size + item_size > effective_limit {
+                break;
+            }
+            messages.push(message);
+            batch_size += item_size;
+            if messages.len() == max_count {
+                break;
+            }
+        }
+
+        if !messages.is_empty() {
+            return GetBroadcastMessagesResult { id, messages };
+        }
+        if last_cursor <= cursor {
+            warn!("Gossip store did not advance while skipping oversized messages");
+            break;
+        }
+        cursor = last_cursor;
+    }
+
+    GetBroadcastMessagesResult {
+        id,
+        messages: Vec::new(),
+    }
+}
+
+fn bounded_query_broadcast_messages_result<S: GossipMessageStore>(
+    id: u64,
+    store: &S,
+    queries: Vec<BroadcastMessageQuery>,
+    frame_limit: usize,
+) -> QueryBroadcastMessagesResult {
+    let empty_size = GossipMessage::QueryBroadcastMessagesResult(QueryBroadcastMessagesResult {
+        id,
+        messages: Vec::new(),
+        missing_queries: Vec::new(),
+    })
+    .to_molecule_bytes()
+    .len();
+    let effective_limit = frame_limit.min(MAX_SERVICE_PROTOCOAL_DATA_SIZE);
+    let total_queries = queries.len();
+    let index_size = std::mem::size_of::<u16>();
+
+    let mut messages = Vec::new();
+    let mut missing_queries = Vec::new();
+    let mut used_msg_bytes = empty_size;
+
+    for (index, query) in queries.into_iter().enumerate() {
+        let remaining_including_current = total_queries - index;
+        if !messages.is_empty()
+            && used_msg_bytes + (missing_queries.len() + remaining_including_current) * index_size
+                >= effective_limit
+        {
+            missing_queries.extend((index as u16)..(total_queries as u16));
+            break;
+        }
+
+        if let Some(stored_msg) = store.query_broadcast_message(query) {
+            let message: BroadcastMessage = stored_msg.into();
+            if let Ok(encoded_len) = check_broadcast_message_size(&message) {
+                let item_size = encoded_len + std::mem::size_of::<u32>();
+                let worst_case_missing_bytes =
+                    (missing_queries.len() + (total_queries - 1 - index)) * index_size;
+                let budget = if messages.is_empty() {
+                    MAX_SERVICE_PROTOCOAL_DATA_SIZE
+                } else {
+                    effective_limit
+                };
+                if used_msg_bytes + item_size + worst_case_missing_bytes <= budget {
+                    messages.push(message);
+                    used_msg_bytes += item_size;
+                    continue;
+                }
+            } else {
+                debug!("Skipping oversized stored broadcast message in QueryBroadcastMessages");
+            }
+        }
+        missing_queries.push(index as u16);
+    }
+
+    QueryBroadcastMessagesResult {
+        id,
+        messages,
+        missing_queries,
     }
 }
 
@@ -705,11 +959,13 @@ where
                     filter_processor.update_filter(after_cursor);
                     return;
                 }
+                let max_frame_bytes = outbound_frame_byte_limit(&state.policy);
                 let filter_processor = match PeerFilterProcessor::new(
                     state.store.clone(),
                     *pubkey,
                     after_cursor.clone(),
                     myself.clone(),
+                    max_frame_bytes,
                 )
                 .await
                 {
@@ -1219,6 +1475,7 @@ impl PeerFilterProcessor {
         peer: Pubkey,
         filter: Cursor,
         gossip_actor: ActorRef<GossipActorMessage>,
+        max_frame_bytes: usize,
     ) -> Result<Self, ActorProcessingErr>
     where
         S: SubscribableGossipMessageStore + Clone + Send + Sync + 'static,
@@ -1235,6 +1492,7 @@ impl PeerFilterProcessor {
                 store,
                 peer,
                 gossip_actor,
+                max_frame_bytes,
             },
             filter.clone(),
             supervisor,
@@ -1272,6 +1530,7 @@ struct PeerFilterActor<S> {
     store: S,
     peer: Pubkey,
     gossip_actor: ActorRef<GossipActorMessage>,
+    max_frame_bytes: usize,
 }
 
 enum PeerFilterProcessorMessage {
@@ -1312,7 +1571,9 @@ where
     ) -> Result<(), ActorProcessingErr> {
         match message {
             PeerFilterProcessorMessage::NewStoreUpdates(updates) => {
-                if let Some(result) = updates.create_broadcast_messages_filter_result() {
+                for result in updates
+                    .create_broadcast_messages_filter_results_with_limit(self.max_frame_bytes)
+                {
                     self.gossip_actor
                         .send_message(GossipActorMessage::SendGossipMessage(
                             GossipMessageWithTarget {
@@ -1633,6 +1894,12 @@ pub enum GossipMessageProcessingError {
     GlobalBacklogFull,
     #[error("A newer message is already saved: {0:?}")]
     NewerMessageSaved(BroadcastMessageWithTimestamp),
+    /// The Molecule-encoded broadcast message exceeds the maximum allowed size in bytes.
+    #[error("Broadcast message size {0} bytes exceeds maximum {1} bytes")]
+    MessageTooLarge(usize, usize),
+    /// A validly signed legacy node announcement exceeds the current size limit and is skipped.
+    #[error("Oversized legacy node announcement ({0} bytes > {1} bytes)")]
+    OversizedLegacyNodeAnnouncement(usize, usize),
 }
 
 impl GossipMessageProcessingError {
@@ -1643,8 +1910,12 @@ impl GossipMessageProcessingError {
             | GossipMessageProcessingError::IncompleteBacklogFull => {
                 Some(GossipViolation::PolicyRejectedMessage)
             }
+            GossipMessageProcessingError::MessageTooLarge(_, _) => {
+                Some(GossipViolation::InvalidBroadcastMessage)
+            }
             GossipMessageProcessingError::GlobalBacklogFull
-            | GossipMessageProcessingError::NewerMessageSaved(_) => None,
+            | GossipMessageProcessingError::NewerMessageSaved(_)
+            | GossipMessageProcessingError::OversizedLegacyNodeAnnouncement(_, _) => None,
         }
     }
 
@@ -1655,6 +1926,10 @@ impl GossipMessageProcessingError {
             GossipMessageProcessingError::IncompleteBacklogFull => "incomplete_backlog_full",
             GossipMessageProcessingError::GlobalBacklogFull => "global_backlog_full",
             GossipMessageProcessingError::NewerMessageSaved(_) => "newer_message_saved",
+            GossipMessageProcessingError::MessageTooLarge(_, _) => "message_too_large",
+            GossipMessageProcessingError::OversizedLegacyNodeAnnouncement(_, _) => {
+                "oversized_legacy_node_announcement"
+            }
         }
     }
 }
@@ -1777,6 +2052,7 @@ pub struct ExtendedGossipMessageStoreState<S, C> {
     // as stale and advance active-sync cursors without penalizing the peer.
     verified_spent_channel_outpoints: VerifiedSpentOutpoints,
     num_query_tasks_running: usize,
+    in_flight_query_peers: HashSet<Pubkey>,
 }
 
 impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
@@ -1804,6 +2080,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             messages_to_be_saved: Default::default(),
             verified_spent_channel_outpoints: Default::default(),
             num_query_tasks_running: 0,
+            in_flight_query_peers: Default::default(),
         }
     }
 
@@ -2119,20 +2396,22 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         if MAX_NUM_CONCURRENT_QUERY_TASKS == self.num_query_tasks_running {
             return;
         }
-        let peers_to_query = self
-            .messages_to_be_saved
-            .keys()
-            .filter(|peer| {
-                self.messages_to_be_saved
-                    .get(peer)
-                    .is_some_and(|messages| messages.iter().any(Self::message_requires_query))
-            })
-            .take(MAX_NUM_CONCURRENT_QUERY_TASKS - self.num_query_tasks_running)
-            .cloned()
-            .collect::<Vec<_>>();
+        let peers_to_query =
+            self.messages_to_be_saved
+                .keys()
+                .filter(|peer| {
+                    !self.in_flight_query_peers.contains(*peer)
+                        && self.messages_to_be_saved.get(peer).is_some_and(|messages| {
+                            messages.iter().any(Self::message_requires_query)
+                        })
+                })
+                .take(MAX_NUM_CONCURRENT_QUERY_TASKS - self.num_query_tasks_running)
+                .cloned()
+                .collect::<Vec<_>>();
         self.num_query_tasks_running += peers_to_query.len();
 
         for peer in peers_to_query {
+            self.in_flight_query_peers.insert(peer);
             // The assumption is that when a peer sends us a message, it should have all the dependencies.
             // So here we will send queries to the peer for the missing messages.
             let incomplete_messages = self
@@ -2154,35 +2433,44 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             ractor::concurrency::spawn(async move {
                 let mut is_success = true;
                 let n_queries = incomplete_messages.len();
-                for messages in
-                    incomplete_messages.chunks(DEFAULT_NUM_OF_BROADCAST_MESSAGE as usize)
-                {
-                    let queries = messages
+                let mut grouped_by_outpoint: HashMap<OutPoint, Vec<BroadcastMessage>> =
+                    HashMap::new();
+                for message in incomplete_messages {
+                    if let BroadcastMessage::ChannelUpdate(ref channel_update) = message {
+                        grouped_by_outpoint
+                            .entry(channel_update.channel_outpoint.clone())
+                            .or_default()
+                            .push(message);
+                    }
+                }
+                let grouped_outpoints: Vec<(OutPoint, Vec<BroadcastMessage>)> =
+                    grouped_by_outpoint.into_iter().collect();
+                for chunk in grouped_outpoints.chunks(MAX_DEPENDENCY_QUERIES_PER_REQUEST) {
+                    let queries = chunk
                         .iter()
-                        .filter_map(|m| match m {
-                            BroadcastMessage::ChannelUpdate(channel_update) => {
-                                Some(BroadcastMessageQuery {
-                                    flags: BroadcastMessageQueryFlags::ChannelAnnouncement,
-                                    channel_outpoint: channel_update.channel_outpoint.clone(),
-                                })
-                            }
-                            _ => None,
+                        .map(|(channel_outpoint, _)| BroadcastMessageQuery {
+                            flags: BroadcastMessageQueryFlags::ChannelAnnouncement,
+                            channel_outpoint: channel_outpoint.clone(),
                         })
                         .collect::<Vec<_>>();
-                    if queries.is_empty() {
-                        continue;
-                    }
+                    let chunk_messages = chunk
+                        .iter()
+                        .flat_map(|(_, messages)| messages.iter().cloned())
+                        .collect::<Vec<_>>();
                     observe_dependency_query_request(queries.len());
                     match call!(
                         gossip_actor,
                         GossipActorMessage::QueryBroadcastMessages,
                         peer,
-                        queries.to_vec()
+                        queries
                     ) {
                         Ok(Ok(result)) => {
                             let mut all_messages = result.messages;
                             let messages_with_dependencies =
-                                filter_messages_with_returned_dependencies(&all_messages, messages);
+                                filter_messages_with_returned_dependencies(
+                                    &all_messages,
+                                    &chunk_messages,
+                                );
                             all_messages.extend(messages_with_dependencies);
                             if !all_messages.is_empty() {
                                 myself
@@ -2196,10 +2484,12 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         Ok(Err(e)) => {
                             error!("Failed to query messages from peer {:?}: {:?}", peer, e);
                             is_success = false;
+                            break;
                         }
                         Err(e) => {
                             error!("Failed to send query to peer {:?}: {:?}", peer, e);
                             is_success = false;
+                            break;
                         }
                     };
                 }
@@ -2327,6 +2617,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         &mut self,
         pubkey: &Pubkey,
         message: &BroadcastMessage,
+        allow_legacy_oversized_skip: bool,
     ) -> Result<InsertMessageStatus, GossipMessageProcessingError> {
         let msg_chain_hash = match message {
             BroadcastMessage::NodeAnnouncement(msg) => msg.chain_hash,
@@ -2403,6 +2694,28 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             }
         }
 
+        if let Err((encoded_len, max_len)) = check_broadcast_message_size(message) {
+            // Only perform inline signature verification for legacy oversized NodeAnnouncements
+            // on requested active-sync pages; unsolicited passive pushes are rejected directly
+            // without running inline verification to prevent unpenalized CPU verification DoS.
+            if allow_legacy_oversized_skip {
+                if let BroadcastMessage::NodeAnnouncement(node_announcement) = message {
+                    if node_announcement.verify() {
+                        return Err(
+                            GossipMessageProcessingError::OversizedLegacyNodeAnnouncement(
+                                encoded_len,
+                                max_len,
+                            ),
+                        );
+                    }
+                }
+            }
+            return Err(GossipMessageProcessingError::MessageTooLarge(
+                encoded_len,
+                max_len,
+            ));
+        }
+
         self.ensure_incomplete_backlog_capacity(pubkey, message)?;
 
         trace!(
@@ -2466,6 +2779,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         let mut no_deps_channel_updates: Vec<ChannelUpdate> = Vec::new();
         let mut newly_confirmed_spent_outpoints: HashSet<OutPoint> = HashSet::new();
         let mut live_cell_cache: HashMap<OutPoint, Option<bool>> = HashMap::new();
+        let mut skipped_legacy_cursors: HashSet<Cursor> = HashSet::new();
 
         for message in messages {
             match self
@@ -2504,7 +2818,16 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                 break;
             }
 
-            match self.insert_message_to_be_saved_list(peer, &message).await {
+            let allow_legacy_skip = match &message {
+                BroadcastMessage::NodeAnnouncement(na) => {
+                    !skipped_legacy_cursors.contains(&na.cursor())
+                }
+                _ => false,
+            };
+            match self
+                .insert_message_to_be_saved_list(peer, &message, allow_legacy_skip)
+                .await
+            {
                 Ok(InsertMessageStatus::Inserted) => {
                     if !self.has_dependencies_available(&message) {
                         skipped_no_deps += 1;
@@ -2571,6 +2894,20 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                     observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
                     trace!("Failed to save message: {:?}, error: {:?}", message, error);
                     if let Some(cursor) = self.cursor_for_known_message(&message) {
+                        advance_cursor(&mut latest_validated_cursor, cursor);
+                    }
+                    continue;
+                }
+                Err(
+                    error @ GossipMessageProcessingError::OversizedLegacyNodeAnnouncement(_, _),
+                ) => {
+                    observe_rejected_broadcast_message(error.rejected_broadcast_metrics_reason());
+                    debug!(
+                        "Skipping oversized legacy node announcement from peer {:?}: {}",
+                        peer, error
+                    );
+                    if let Some(cursor) = self.cursor_for_known_message(&message) {
+                        skipped_legacy_cursors.insert(cursor.clone());
                         advance_cursor(&mut latest_validated_cursor, cursor);
                     }
                     continue;
@@ -3051,7 +3388,10 @@ impl<
                             continue;
                         }
                     }
-                    match state.insert_message_to_be_saved_list(&peer, &message).await {
+                    match state
+                        .insert_message_to_be_saved_list(&peer, &message, false)
+                        .await
+                    {
                         Ok(InsertMessageStatus::Inserted) => {
                             if !state.has_dependencies_available(&message) {
                                 observe_missing_dependency_message(broadcast_message_type(
@@ -3105,6 +3445,7 @@ impl<
                     "Querying task done"
                 );
                 state.num_query_tasks_running -= 1;
+                state.in_flight_query_peers.remove(&peer);
             }
 
             ExtendedGossipMessageStoreMessage::Tick => {
@@ -3605,6 +3946,11 @@ fn reserve_or_delay_outbound_message(
     let Some(bytes) = outbound_gossip_message_cost(&message) else {
         return Ok(Some(message));
     };
+    if bytes as usize > MAX_SERVICE_PROTOCOAL_DATA_SIZE {
+        return Err(Error::InvalidParameter(format!(
+            "Gossip message payload too large: {bytes} bytes (max {MAX_SERVICE_PROTOCOAL_DATA_SIZE})"
+        )));
+    }
 
     if should_bypass_outbound_rate_limit_for_message(policy, pubkey, &message, now_ms) {
         // Preserve protocol progress for the first oversized payload after buckets refill. Once
@@ -3714,6 +4060,11 @@ async fn send_message_to_session(
 ) -> crate::Result<()> {
     let payload = message.to_molecule_bytes();
     let payload_len = payload.len();
+    if payload_len > MAX_SERVICE_PROTOCOAL_DATA_SIZE {
+        return Err(Error::InvalidParameter(format!(
+            "Gossip message payload too large: {payload_len} bytes (max {MAX_SERVICE_PROTOCOAL_DATA_SIZE})"
+        )));
+    }
     control
         .send_message_to(session_id, GOSSIP_PROTOCOL_ID, payload)
         .await?;
@@ -4107,6 +4458,13 @@ async fn verify_channel_announcement<S: GossipMessageStore>(
     on_chain_info: &ChannelOnchainInfo,
     store: &S,
 ) -> Result<bool, VerifyBroadcastMessageError> {
+    if let Err((encoded_len, max_len)) = check_broadcast_message_size(
+        &BroadcastMessage::ChannelAnnouncement(channel_announcement.clone()),
+    ) {
+        return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
+            "Channel announcement is too large: {encoded_len} bytes (max {max_len})"
+        )));
+    }
     if let Some((_, announcement)) =
         store.get_latest_channel_announcement(&channel_announcement.channel_outpoint)
     {
@@ -4258,6 +4616,13 @@ fn verify_node_announcement<S: GossipMessageStore>(
     node_announcement: &NodeAnnouncement,
     store: &S,
 ) -> Result<bool, VerifyBroadcastMessageError> {
+    if let Err((encoded_len, max_len)) = check_broadcast_message_size(
+        &BroadcastMessage::NodeAnnouncement(node_announcement.clone()),
+    ) {
+        return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
+            "Node announcement is too large: {encoded_len} bytes (max {max_len})"
+        )));
+    }
     if let Some(BroadcastMessageWithTimestamp::NodeAnnouncement(announcement)) =
         store.get_broadcast_message_with_cursor(&node_announcement.cursor())
     {
@@ -4582,7 +4947,39 @@ where
                                 }
                             }
                         }
-                        _ => true,
+                        BroadcastMessageWithTimestamp::NodeAnnouncement(node_announcement) => {
+                            if let Err((encoded_len, max_len)) = check_broadcast_message_size(
+                                &BroadcastMessage::NodeAnnouncement(node_announcement.clone()),
+                            ) {
+                                warn!(
+                                    encoded_len,
+                                    max_len,
+                                    "Rejected oversized NodeAnnouncement from TryBroadcastMessages"
+                                );
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                        BroadcastMessageWithTimestamp::ChannelAnnouncement(
+                            _,
+                            channel_announcement,
+                        ) => {
+                            if let Err((encoded_len, max_len)) = check_broadcast_message_size(
+                                &BroadcastMessage::ChannelAnnouncement(
+                                    channel_announcement.clone(),
+                                ),
+                            ) {
+                                warn!(
+                                    encoded_len,
+                                    max_len,
+                                    "Rejected oversized ChannelAnnouncement from TryBroadcastMessages"
+                                );
+                                false
+                            } else {
+                                true
+                            }
+                        }
                     })
                     .collect();
                 if !validated_messages.is_empty() {
@@ -4810,15 +5207,16 @@ where
                             return Ok(());
                         }
                         let id = get_broadcast_messages.id;
-                        let messages = state.get_store().get_broadcast_messages(
-                            &get_broadcast_messages.after_cursor,
-                            get_broadcast_messages.count as usize,
-                        );
-                        let result =
-                            GossipMessage::GetBroadcastMessagesResult(GetBroadcastMessagesResult {
+                        let frame_limit = outbound_frame_byte_limit(&state.policy);
+                        let result = GossipMessage::GetBroadcastMessagesResult(
+                            bounded_get_broadcast_messages_result(
                                 id,
-                                messages: messages.into_iter().map(|m| m.into()).collect(),
-                            });
+                                state.get_store(),
+                                &get_broadcast_messages.after_cursor,
+                                get_broadcast_messages.count as usize,
+                                frame_limit,
+                            ),
+                        );
                         if let Err(error) = state.send_message_to_peer(&pubkey, result).await {
                             error!(
                                 "Failed to send GetBroadcastMessagesResult to peer {:?}: {:?}",
@@ -4881,14 +5279,14 @@ where
                             );
                             return Ok(());
                         }
-                        let (results, missing_queries) =
-                            state.get_store().query_broadcast_messages(queries);
+                        let frame_limit = outbound_frame_byte_limit(&state.policy);
                         let result = GossipMessage::QueryBroadcastMessagesResult(
-                            QueryBroadcastMessagesResult {
+                            bounded_query_broadcast_messages_result(
                                 id,
-                                messages: results.into_iter().map(|m| m.into()).collect(),
-                                missing_queries,
-                            },
+                                state.get_store(),
+                                queries,
+                                frame_limit,
+                            ),
                         );
                         if let Err(error) = state.send_message_to_peer(&pubkey, result).await {
                             error!(

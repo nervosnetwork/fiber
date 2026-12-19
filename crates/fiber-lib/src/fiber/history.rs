@@ -306,8 +306,9 @@ impl InternalResult {
             match error_code {
                 TlcErrorCode::FinalIncorrectExpiryDelta | TlcErrorCode::FinalIncorrectTlcAmount => {
                     if len == 2 {
+                        // Direct-channel refusal reflects this payment's amount or expiry,
+                        // not a broken peer or channel.
                         need_retry = false;
-                        self.fail_node(nodes, len - 1);
                     } else {
                         // The recipient reported a bad final amount or expiry. The previous
                         // hop forwarded that TLC, so penalize its outgoing channel.
@@ -325,15 +326,45 @@ impl InternalResult {
                     need_retry = false;
                     self.succeed_range_pairs(nodes, 0, len - 1);
                 }
-                TlcErrorCode::ExpiryTooSoon | TlcErrorCode::ExpiryTooFar => {
-                    // these two error code will not be reported from last hop in theory
-                    // anyway, don't retry payment anymore
+                TlcErrorCode::TemporaryNodeFailure
+                | TlcErrorCode::ExpiryTooSoon
+                | TlcErrorCode::ExpiryTooFar => {
                     need_retry = false;
                 }
-                _ => {
-                    self.fail_node(nodes, len - 1);
-                    if len > 1 {
-                        self.succeed_range_pairs(nodes, 0, len - 2);
+                TlcErrorCode::TemporaryChannelFailure => {
+                    self.fail_pair_balanced(nodes, index);
+                    if len > 2 {
+                        self.succeed_range_pairs(nodes, 0, index - 1);
+                    }
+                }
+                TlcErrorCode::PermanentChannelFailure | TlcErrorCode::ChannelDisabled => {
+                    self.fail_pair(nodes, index);
+                    if len > 2 {
+                        self.succeed_range_pairs(nodes, 0, index - 1);
+                    }
+                }
+                TlcErrorCode::AmountBelowMinimum => {
+                    if len == 2 {
+                        need_retry = false;
+                    } else {
+                        self.fail_pair_balanced(nodes, index);
+                        self.succeed_range_pairs(nodes, 0, index - 1);
+                    }
+                }
+                TlcErrorCode::InvalidOnionVersion
+                | TlcErrorCode::InvalidOnionHmac
+                | TlcErrorCode::InvalidOnionKey
+                | TlcErrorCode::InvalidOnionPayload
+                | TlcErrorCode::InvalidOnionError
+                | TlcErrorCode::IncorrectTlcDirection
+                | TlcErrorCode::UnknownNextPeer
+                | TlcErrorCode::FeeInsufficient
+                | TlcErrorCode::IncorrectTlcExpiry => {
+                    if len == 2 {
+                        need_retry = false;
+                    } else {
+                        self.fail_pair(nodes, index);
+                        self.succeed_range_pairs(nodes, 0, index - 1);
                     }
                 }
             }
@@ -495,7 +526,11 @@ where
                 if amount > current.success_amount {
                     current.success_amount = amount;
                 }
-                if current.fail_time != 0 && amount >= current.fail_amount {
+                if current.fail_time != 0 && current.fail_amount == 0 {
+                    // An amount-0 failure marks a channel/node-level failure rather than a
+                    // liquidity bound; a subsequent success proves the hop is usable again.
+                    current.fail_time = 0;
+                } else if current.fail_time != 0 && amount >= current.fail_amount {
                     current.fail_amount = amount + 1;
                 }
             } else {
@@ -601,6 +636,22 @@ where
         let (direction, _) = output_direction(from, target);
         if let Some(result) = self.get_result(channel, direction) {
             if result.fail_time != 0 {
+                if result.fail_amount == 0 {
+                    if amount > capacity
+                        || amount == 0
+                        || capacity == 0
+                        || self.elapsed_since(result.fail_time) < self.min_fail_relax_interval
+                    {
+                        return 0.0;
+                    }
+                    // An amount-0 failure records a channel/node-level failure (such as
+                    // UnknownNextPeer or PermanentChannelFailure), not a 1-shannon liquidity
+                    // bound. Recover probability directly over time once `min_fail_relax_interval`
+                    // has elapsed so recovery does not scale logarithmically with payment amount
+                    // or asset decimals, while ensuring any subsequent nonzero failure can be
+                    // recorded instead of dropped by `apply_pair_result`.
+                    return (1.0 - self.time_factor(result.fail_time)).clamp(0.0, 1.0);
+                }
                 fail_amount = self.cannot_send(result.fail_amount, result.fail_time, capacity);
             }
             if result.success_time != 0 {
@@ -615,14 +666,18 @@ where
         ret
     }
 
-    // This factor approaches from 1 to 0 with time_elapsed getting larger,
-    // is 1 when the success_time is now.
-    fn time_factor(&self, time: u64) -> f64 {
+    fn elapsed_since(&self, time: u64) -> u64 {
         #[cfg(not(test))]
         let cur_time = now_timestamp_as_millis_u64();
         #[cfg(test)]
         let cur_time = mock_timestamp_as_millis_u64();
-        let time_elapsed = cur_time.saturating_sub(time);
+        cur_time.saturating_sub(time)
+    }
+
+    // This factor approaches from 1 to 0 with time_elapsed getting larger,
+    // is 1 when the success_time is now.
+    fn time_factor(&self, time: u64) -> f64 {
+        let time_elapsed = self.elapsed_since(time);
         let exponent = -(time_elapsed as f64) / (DEFAULT_BIMODAL_DECAY_TIME as f64);
         exponent.exp()
     }

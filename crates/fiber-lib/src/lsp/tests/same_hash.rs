@@ -89,9 +89,9 @@ async fn hosted_no_path_after_retry_buffers_until_route_recovers() {
         .find(|tlc| tlc.payment_hash == hash)
         .unwrap()
         .clone();
-    // A transient failure permits a PaymentActor retry. This fixture has only
-    // one recipient/path: after that node is penalized, the retry's route search
-    // must terminate cleanly rather than report the initial failure immediately.
+    // A transient channel failure permits a PaymentActor retry. This fixture has only
+    // one channel/path: after that channel is penalized for the attempted amount, the
+    // retry's route search must terminate cleanly rather than report the initial failure immediately.
     let channel = buyer
         .node
         .get_channel_actor(buyer.private_channel_id)
@@ -104,7 +104,7 @@ async fn hosted_no_path_after_retry_buffers_until_route_recovers() {
                 crate::fiber::channel::RemoveTlcCommand {
                     id: u64::from(received.tlc_id),
                     reason: RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                        TlcErr::new(TlcErrorCode::TemporaryNodeFailure),
+                        TlcErr::new(TlcErrorCode::TemporaryChannelFailure),
                         &received.shared_secret,
                     )),
                 },
@@ -1264,5 +1264,87 @@ async fn control_a_tenant_is_paid_while_its_lsp_pays_another_hash_elsewhere() {
         Some(CkbInvoiceStatus::Paid)
     );
     desk.cancel_invoice(&other_hash);
+    network.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosted_invalid_onion_payload_settles_upstream_without_retrying() {
+    init_tracing();
+    let network = create_desk_trade_network(HUGE_CKB_AMOUNT).await;
+    let buyer = network.tenant(0, "buyer");
+    let preimage = gen_rand_sha256_hash();
+    let invoice = new_desk_trade_invoice(buyer, 1_000_000, preimage, true).await;
+    let hash = *invoice.payment_hash();
+    desk_pays_the_buyer(&network, &invoice).await;
+    wait_until_async_timeout(|| async {
+        buyer.node.get_invoice_status(&hash) == Some(CkbInvoiceStatus::Received)
+    })
+    .await;
+    let delivery = wait_for_buyer_delivery(&network, hash).await;
+    let key = delivery.request.hosted_session_key();
+    let received = buyer
+        .node
+        .get_channel_actor_state(buyer.private_channel_id)
+        .tlc_state
+        .received_tlcs
+        .tlcs
+        .iter()
+        .find(|tlc| tlc.payment_hash == hash)
+        .unwrap()
+        .clone();
+
+    let channel = buyer
+        .node
+        .get_channel_actor(buyer.private_channel_id)
+        .await
+        .unwrap();
+    ractor::call_t!(
+        channel,
+        |reply| crate::fiber::channel::ChannelActorMessage::Command(
+            crate::fiber::channel::ChannelCommand::RemoveTlc(
+                crate::fiber::channel::RemoveTlcCommand {
+                    id: u64::from(received.tlc_id),
+                    reason: RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+                        TlcErr::new(TlcErrorCode::InvalidOnionPayload),
+                        &received.shared_secret,
+                    )),
+                },
+                reply
+            )
+        ),
+        5_000
+    )
+    .unwrap()
+    .unwrap();
+
+    // InvalidOnionPayload is deterministic for a buffered delivery: LSP must settle
+    // upstream immediately without deferring into a retry loop.
+    assert_eq!(
+        payment_end(&network.nodes[1], hash).await,
+        PaymentStatus::Failed
+    );
+    wait_until_async_timeout(|| async {
+        hosted_deliveries(&network.nodes[0], hash)
+            .first()
+            .is_some_and(|delivery| matches!(delivery.status, DeliveryStatus::Failed { .. }))
+    })
+    .await;
+    let finished_delivery = &hosted_deliveries(&network.nodes[0], hash)[0];
+    assert_eq!(finished_delivery.attempt_count, 1);
+    let finished_session = network.nodes[0].store.get_payment_session(key).unwrap();
+    assert_eq!(
+        finished_session.last_error_code,
+        Some(TlcErrorCode::InvalidOnionPayload)
+    );
+
+    // And the direct channel must remain usable for unrelated payments to the same tenant.
+    let next_invoice =
+        new_desk_trade_invoice(buyer, 1_000_000, gen_rand_sha256_hash(), false).await;
+    let next_hash = *next_invoice.payment_hash();
+    desk_pays_the_buyer(&network, &next_invoice).await;
+    assert_eq!(
+        payment_end(&network.nodes[1], next_hash).await,
+        PaymentStatus::Success
+    );
     network.stop().await;
 }

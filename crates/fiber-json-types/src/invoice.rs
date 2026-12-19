@@ -31,7 +31,7 @@ pub enum HashAlgorithm {
 }
 
 /// The status of an invoice.
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum CkbInvoiceStatus {
     /// The invoice is open and can be paid.
     Open,
@@ -196,6 +196,42 @@ pub struct GetInvoiceParams {
     /// only omit this field or repeat their own tenant id. Operator tokens need
     /// the additional `read("lsp")` capability to select a tenant explicitly.
     pub tenant_id: Option<String>,
+}
+
+/// Parameters for listing invoices in ascending payment hash order.
+#[serde_as]
+#[derive(Serialize, Deserialize, Debug, Default, JsonSchema)]
+pub struct ListInvoicesParams {
+    /// Match any of these statuses. Omit to include all statuses. Must not be empty.
+    pub statuses: Option<Vec<CkbInvoiceStatus>>,
+    /// Inclusive lower bound on invoice creation time, in Unix milliseconds.
+    #[serde_as(as = "Option<U128Hex>")]
+    #[schemars(schema_with = "schema_as_uint_hex_optional")]
+    pub created_at_start: Option<u128>,
+    /// Inclusive upper bound on invoice creation time, in Unix milliseconds.
+    #[serde_as(as = "Option<U128Hex>")]
+    #[schemars(schema_with = "schema_as_uint_hex_optional")]
+    pub created_at_end: Option<u128>,
+    /// Maximum number of matches to return. Defaults to 15, capped at 500. Must be positive.
+    #[serde_as(as = "Option<U64Hex>")]
+    #[schemars(schema_with = "schema_as_uint_hex_optional")]
+    pub limit: Option<u64>,
+    /// Resume strictly after this payment hash. Use the previous page's `last_cursor`.
+    pub after: Option<Hash256>,
+    /// Hosted tenant to query. Tenant tokens can only select themselves. With
+    /// authentication enabled, operators need both `read("lsp")` and `read("invoices")`
+    /// to select a tenant. Omit to query the caller's own invoices.
+    pub tenant_id: Option<String>,
+}
+
+/// One page of invoices from the selected node or hosted tenant.
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ListInvoicesResult {
+    /// Matching invoices, in the same format as [get_invoice](#invoice-get_invoice).
+    pub invoices: Vec<GetInvoiceResult>,
+    /// Last payment hash examined, or null when the scan is complete. Continue
+    /// while this is non-null, even if filtering produced an empty page.
+    pub last_cursor: Option<Hash256>,
 }
 
 /// Parameters for settling an invoice.

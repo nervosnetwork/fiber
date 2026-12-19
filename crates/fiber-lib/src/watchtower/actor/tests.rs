@@ -168,12 +168,198 @@ fn commitment_lock_prefix() -> Script {
         .build()
 }
 
+fn commitment_lock_with_witness(prefix: &Script, witness_body: &[u8], settled_flag: u8) -> Script {
+    let mut args = prefix.args().raw_data().to_vec();
+    args.extend_from_slice(&blake160(witness_body).0);
+    args.push(settled_flag);
+    args.push(ChannelFeatures::V2.bits());
+    prefix.clone().as_builder().args(args.pack()).build()
+}
+
 fn settlement_lock(prefix: &Script) -> Script {
     let mut args = prefix.args().raw_data().to_vec();
     args.extend_from_slice(&[3u8; 20]);
     args.push(1);
     args.push(ChannelFeatures::V2.bits());
     prefix.clone().as_builder().args(args.pack()).build()
+}
+
+fn build_settlement_witness_parts(
+    payment_hashes: &[[u8; 32]],
+    remote_pubkey_hash: [u8; 20],
+    remote_amount: u128,
+    local_pubkey_hash: [u8; 20],
+    local_amount: u128,
+    unlocks: Vec<Unlock>,
+) -> (SettlementWitness, Vec<u8>) {
+    let sw = SettlementWitness {
+        pending_htlc_count: payment_hashes.len(),
+        pending_htlcs: payment_hashes
+            .iter()
+            .enumerate()
+            .map(|(index, prefix)| {
+                test_htlc(tracked_tlc(*prefix, index as u64).payment_hash.into())
+            })
+            .collect(),
+        settlement_remote_pubkey_hash: remote_pubkey_hash,
+        settlement_remote_amount: remote_amount,
+        settlement_local_pubkey_hash: local_pubkey_hash,
+        settlement_local_amount: local_amount,
+        unlocks: unlocks.clone(),
+    };
+    let mut witness = [
+        XUDT_COMPATIBLE_WITNESS.as_slice(),
+        &[unlocks.len() as u8],
+        sw.to_witness().as_slice(),
+    ]
+    .concat();
+    for unlock in unlocks {
+        witness.extend_from_slice(&unlock.to_witness());
+    }
+    (sw, witness)
+}
+
+fn next_commitment_lock(prefix: &Script, sw: &SettlementWitness) -> Script {
+    let mut next_sw = sw.clone();
+    assert!(next_sw.update(), "valid unlocks for next commitment lock");
+    commitment_lock_with_witness(prefix, &next_sw.to_witness(), 1)
+}
+
+fn watched_ckb_cell(
+    prefix: &Script,
+    sw: &SettlementWitness,
+    capacity: u64,
+    tracked_tlcs: Vec<TrackedSettlementTlc>,
+    settled_flag: u8,
+) -> WatchedCommitmentCell {
+    let output = CellOutput::new_builder()
+        .capacity(capacity)
+        .lock(commitment_lock_with_witness(
+            prefix,
+            &sw.to_witness(),
+            settled_flag,
+        ))
+        .build();
+    WatchedCommitmentCell {
+        output,
+        output_data: Bytes::default(),
+        tracked_tlcs,
+    }
+}
+
+fn watched_udt_cell(
+    prefix: &Script,
+    sw: &SettlementWitness,
+    capacity: u64,
+    udt_type: Script,
+    udt_amount: u128,
+    tracked_tlcs: Vec<TrackedSettlementTlc>,
+    settled_flag: u8,
+) -> WatchedCommitmentCell {
+    let output = CellOutput::new_builder()
+        .capacity(capacity)
+        .lock(commitment_lock_with_witness(
+            prefix,
+            &sw.to_witness(),
+            settled_flag,
+        ))
+        .type_(Some(udt_type).pack())
+        .build();
+    WatchedCommitmentCell {
+        output,
+        output_data: udt_amount.to_le_bytes().to_vec().pack(),
+        tracked_tlcs,
+    }
+}
+
+fn unlock(unlock_type: u8) -> Unlock {
+    Unlock {
+        unlock_type,
+        with_preimage: false,
+        signature: [0u8; 65],
+        preimage: None,
+    }
+}
+
+fn preimage_unlock(unlock_type: u8, preimage: Hash256) -> Unlock {
+    Unlock {
+        unlock_type,
+        with_preimage: true,
+        signature: [0u8; 65],
+        preimage: Some(preimage),
+    }
+}
+
+fn ckb_output(capacity: u64, lock: Script) -> (CellOutput, Vec<u8>) {
+    (
+        CellOutput::new_builder()
+            .capacity(capacity)
+            .lock(lock)
+            .build(),
+        vec![],
+    )
+}
+
+fn udt_output(
+    capacity: u64,
+    lock: Script,
+    udt_type: Script,
+    amount: u128,
+) -> (CellOutput, Vec<u8>) {
+    (
+        CellOutput::new_builder()
+            .capacity(capacity)
+            .lock(lock)
+            .type_(Some(udt_type).pack())
+            .build(),
+        amount.to_le_bytes().to_vec(),
+    )
+}
+
+fn run_single_watched_tx(
+    channel_id: &Hash256,
+    outpoint: OutPoint,
+    cell: WatchedCommitmentCell,
+    tx: &Transaction,
+) -> (
+    Option<usize>,
+    HashMap<OutPoint, WatchedCommitmentCell>,
+    TestWatchtowerStore,
+) {
+    let mut watched_outpoints = HashMap::from([(outpoint, cell)]);
+    let mut processed_tx_hashes = HashSet::new();
+    let store = TestWatchtowerStore::default();
+    let processed = process_watched_settlement_tx(
+        tx,
+        &mut watched_outpoints,
+        &mut processed_tx_hashes,
+        channel_id,
+        &store,
+        &NodeId::local(),
+    );
+    (processed, watched_outpoints, store)
+}
+
+fn tx_with_outputs(
+    input_out_points: Vec<OutPoint>,
+    outputs: Vec<(CellOutput, Vec<u8>)>,
+    witnesses: Vec<Vec<u8>>,
+) -> Transaction {
+    let mut tx_builder = Transaction::default().as_advanced_builder();
+    for input_out_point in input_out_points {
+        tx_builder = tx_builder.input(
+            CellInput::new_builder()
+                .previous_output(input_out_point)
+                .build(),
+        );
+    }
+    for (output, data) in outputs {
+        tx_builder = tx_builder.output(output).output_data(data.pack());
+    }
+    for witness in witnesses {
+        tx_builder = tx_builder.witness(witness.pack());
+    }
+    tx_builder.build().data()
 }
 
 fn settlement_witness(payment_hash: [u8; 32]) -> Vec<u8> {
@@ -210,16 +396,21 @@ fn tracked_tlc(payment_hash: [u8; 32], tlc_id: u64) -> TrackedSettlementTlc {
 }
 
 fn watched_outpoints(
+    prefix: &Script,
     outpoint: OutPoint,
     payment_hashes: &[[u8; 32]],
-) -> HashMap<OutPoint, Vec<TrackedSettlementTlc>> {
+    capacity: u64,
+) -> HashMap<OutPoint, WatchedCommitmentCell> {
+    let (sw, _) =
+        build_settlement_witness_parts(payment_hashes, [6u8; 20], 2_000, [7u8; 20], 3_000, vec![]);
+    let tracked = payment_hashes
+        .iter()
+        .enumerate()
+        .map(|(index, payment_hash)| tracked_tlc(*payment_hash, index as u64))
+        .collect();
     HashMap::from([(
         outpoint,
-        payment_hashes
-            .iter()
-            .enumerate()
-            .map(|(index, payment_hash)| tracked_tlc(*payment_hash, index as u64))
-            .collect(),
+        watched_ckb_cell(prefix, &sw, capacity, tracked, 0),
     )])
 }
 
@@ -298,39 +489,6 @@ fn settlement_witness_with_unlocks(payment_hashes: &[[u8; 32]], unlocks: Vec<Unl
         witness.extend_from_slice(&unlock.to_witness());
     }
     witness
-}
-
-fn settlement_witness_final_party_unlock(
-    payment_hashes: [[u8; 32]; 2],
-    unlock_type: u8,
-) -> Vec<u8> {
-    let settlement_witness = SettlementWitness {
-        pending_htlc_count: 2,
-        pending_htlcs: payment_hashes
-            .into_iter()
-            .enumerate()
-            .map(|(index, prefix)| test_htlc(tracked_tlc(prefix, index as u64).payment_hash.into()))
-            .collect(),
-        settlement_remote_pubkey_hash: [6u8; 20],
-        settlement_remote_amount: 2_000,
-        settlement_local_pubkey_hash: [7u8; 20],
-        settlement_local_amount: 3_000,
-        unlocks: vec![],
-    };
-    let unlock = Unlock {
-        unlock_type,
-        with_preimage: false,
-        signature: [0u8; 65],
-        preimage: None,
-    };
-
-    [
-        XUDT_COMPATIBLE_WITNESS.as_slice(),
-        &[0x01],
-        settlement_witness.to_witness().as_slice(),
-        unlock.to_witness().as_slice(),
-    ]
-    .concat()
 }
 
 fn tx_with_input_output_and_witness(
@@ -610,8 +768,12 @@ fn unrelated_same_prefix_tx_does_not_pollute_store() {
         settlement_lock(&lock_prefix),
         Some(settlement_witness(payment_hash)),
     );
-    let mut watched_outpoints =
-        watched_outpoints(OutPoint::new([7u8; 32].pack(), 0), &[[43u8; 32]]);
+    let mut watched_outpoints = watched_outpoints(
+        &lock_prefix,
+        OutPoint::new([7u8; 32].pack(), 0),
+        &[[43u8; 32]],
+        6_000,
+    );
     let mut processed_tx_hashes = HashSet::new();
     let store = TestWatchtowerStore::default();
     let self_node_id = NodeId::local();
@@ -620,7 +782,6 @@ fn unrelated_same_prefix_tx_does_not_pollute_store() {
         &attacker_tx,
         &mut watched_outpoints,
         &mut processed_tx_hashes,
-        &lock_prefix,
         &channel_id,
         &store,
         &self_node_id,
@@ -643,7 +804,12 @@ fn watched_non_first_input_does_not_parse_unrelated_witness_zero() {
         vec![settlement_lock(&lock_prefix)],
         vec![settlement_witness(malicious_payment_hash), vec![]],
     );
-    let mut watched_outpoints = watched_outpoints(watched_out_point, &[malicious_payment_hash]);
+    let mut watched_outpoints = watched_outpoints(
+        &lock_prefix,
+        watched_out_point,
+        &[malicious_payment_hash],
+        6_000,
+    );
     let mut processed_tx_hashes = HashSet::new();
     let store = TestWatchtowerStore::default();
     let self_node_id = NodeId::local();
@@ -652,7 +818,6 @@ fn watched_non_first_input_does_not_parse_unrelated_witness_zero() {
         &tx,
         &mut watched_outpoints,
         &mut processed_tx_hashes,
-        &lock_prefix,
         &channel_id,
         &store,
         &self_node_id,
@@ -668,26 +833,25 @@ fn watched_settlement_tx_updates_store_and_tracks_next_outpoint() {
     let channel_id: Hash256 = [9u8; 32].into();
     let payment_hash = [42u8; 32];
     let first_commitment_out_point = OutPoint::new([7u8; 32].pack(), 0);
-    let tx = tx_with_input_output_and_witness(
-        first_commitment_out_point.clone(),
-        settlement_lock(&lock_prefix),
-        Some(settlement_witness(payment_hash)),
+    let (sw, witness) = build_settlement_witness_parts(
+        &[payment_hash],
+        [6u8; 20],
+        2_000,
+        [7u8; 20],
+        3_000,
+        vec![unlock(0)],
+    );
+    let tx = tx_with_outputs(
+        vec![first_commitment_out_point.clone()],
+        vec![ckb_output(5_000, next_commitment_lock(&lock_prefix, &sw))],
+        vec![witness],
     );
     let tracked = tracked_tlc(payment_hash, 0);
-    let mut watched_outpoints =
-        HashMap::from([(first_commitment_out_point, vec![tracked.clone()])]);
-    let mut processed_tx_hashes = HashSet::new();
-    let store = TestWatchtowerStore::default();
-    let self_node_id = NodeId::local();
-
-    let processed = process_watched_settlement_tx(
-        &tx,
-        &mut watched_outpoints,
-        &mut processed_tx_hashes,
-        &lock_prefix,
+    let (processed, watched_outpoints, store) = run_single_watched_tx(
         &channel_id,
-        &store,
-        &self_node_id,
+        first_commitment_out_point,
+        watched_ckb_cell(&lock_prefix, &sw, 6_000, vec![tracked.clone()], 0),
+        &tx,
     );
 
     assert_eq!(processed, Some(0));
@@ -721,36 +885,27 @@ fn shared_prefix_unlock_index_maps_to_exact_tlc() {
     assert_ne!(tracked[0].payment_hash, tracked[1].payment_hash);
 
     let first_commitment_out_point = OutPoint::new([7u8; 32].pack(), 0);
-    let tx = tx_with_input_output_and_witness(
-        first_commitment_out_point.clone(),
-        settlement_lock(&lock_prefix),
-        Some(settlement_witness_with_unlocks(
-            &[first_hash, second_hash],
-            vec![Unlock {
-                unlock_type: 1,
-                with_preimage: false,
-                signature: [0u8; 65],
-                preimage: None,
-            }],
-        )),
+    let (sw, witness) = build_settlement_witness_parts(
+        &[first_hash, second_hash],
+        [6u8; 20],
+        2_000,
+        [7u8; 20],
+        3_000,
+        vec![unlock(1)],
     );
-    let mut watched_outpoints = HashMap::from([(first_commitment_out_point, tracked.to_vec())]);
-    let mut processed_tx_hashes = HashSet::new();
-    let store = TestWatchtowerStore::default();
-
-    assert_eq!(
-        process_watched_settlement_tx(
-            &tx,
-            &mut watched_outpoints,
-            &mut processed_tx_hashes,
-            &lock_prefix,
-            &channel_id,
-            &store,
-            &NodeId::local(),
-        ),
-        Some(0)
+    let tx = tx_with_outputs(
+        vec![first_commitment_out_point.clone()],
+        vec![ckb_output(6_000, next_commitment_lock(&lock_prefix, &sw))],
+        vec![witness],
+    );
+    let (processed, watched_outpoints, store) = run_single_watched_tx(
+        &channel_id,
+        first_commitment_out_point,
+        watched_ckb_cell(&lock_prefix, &sw, 7_000, tracked.to_vec(), 0),
+        &tx,
     );
 
+    assert_eq!(processed, Some(0));
     let settlements = store.settlements();
     assert_eq!(settlements.len(), 1);
     assert_eq!(settlements[0].1, TLCId::Offered(1));
@@ -758,7 +913,7 @@ fn shared_prefix_unlock_index_maps_to_exact_tlc() {
     let remaining = watched_outpoints
         .get(&OutPoint::new(tx.calc_tx_hash(), 0))
         .expect("next settlement outpoint tracked");
-    assert_eq!(remaining, &tracked[..1]);
+    assert_eq!(remaining.tracked_tlcs, tracked[..1]);
 }
 
 #[test]
@@ -767,28 +922,28 @@ fn final_party_unlock_keeps_pending_tlcs_tracked() {
     let channel_id: Hash256 = [9u8; 32].into();
     let payment_hashes = [[41u8; 32], [42u8; 32]];
     let first_commitment_out_point = OutPoint::new([7u8; 32].pack(), 0);
-    let tx = tx_with_input_output_and_witness(
-        first_commitment_out_point.clone(),
-        settlement_lock(&lock_prefix),
-        Some(settlement_witness_final_party_unlock(payment_hashes, 0xFE)),
+    let (sw, witness) = build_settlement_witness_parts(
+        &payment_hashes,
+        [6u8; 20],
+        2_000,
+        [7u8; 20],
+        3_000,
+        vec![unlock(0xFE)],
+    );
+    let tx = tx_with_outputs(
+        vec![first_commitment_out_point.clone()],
+        vec![ckb_output(5_000, next_commitment_lock(&lock_prefix, &sw))],
+        vec![witness],
     );
     let tracked = [
         tracked_tlc(payment_hashes[0], 0),
         tracked_tlc(payment_hashes[1], 1),
     ];
-    let mut watched_outpoints = HashMap::from([(first_commitment_out_point, tracked.to_vec())]);
-    let mut processed_tx_hashes = HashSet::new();
-    let store = TestWatchtowerStore::default();
-    let self_node_id = NodeId::local();
-
-    let processed = process_watched_settlement_tx(
-        &tx,
-        &mut watched_outpoints,
-        &mut processed_tx_hashes,
-        &lock_prefix,
+    let (processed, watched_outpoints, store) = run_single_watched_tx(
         &channel_id,
-        &store,
-        &self_node_id,
+        first_commitment_out_point,
+        watched_ckb_cell(&lock_prefix, &sw, 7_000, tracked.to_vec(), 0),
+        &tx,
     );
 
     assert_eq!(processed, Some(0));
@@ -797,7 +952,9 @@ fn final_party_unlock_keeps_pending_tlcs_tracked() {
         "a party-balance unlock is not a settlement proof for any pending TLC"
     );
     assert_eq!(
-        watched_outpoints.get(&OutPoint::new(tx.calc_tx_hash(), 0)),
+        watched_outpoints
+            .get(&OutPoint::new(tx.calc_tx_hash(), 0))
+            .map(|c| &c.tracked_tlcs),
         Some(&tracked.to_vec()),
         "the successor witness still contains every pending TLC"
     );
@@ -806,7 +963,7 @@ fn final_party_unlock_keeps_pending_tlcs_tracked() {
 #[test]
 fn terminal_final_party_unlock_records_settled_without_preimage() {
     // Issue #1611: after #1583 the watchtower skips every final-party unlock. When the
-    // unlock consumes the last commitment cell (no successor commitment output), the
+    // unlock consumes the last commitment cell (two_parties_all_settled), the
     // terminal sweep carries every still-pending TLC off-chain. B (the offering party of
     // the expired TLC) may legally sweep it, but without a settlement record the channel
     // reconciliation stays incomplete forever and `RemoveTlc` is never propagated upstream.
@@ -822,33 +979,29 @@ fn terminal_final_party_unlock_records_settled_without_preimage() {
     // party-balance cell, not a successor commitment cell carrying the pending TLCs.
     let party_balance_lock = Script::new_builder().args([1u8; 8].to_vec().pack()).build();
     for unlock_type in [0xFE, 0xFF] {
-        let tx = tx_with_input_output_and_witness(
-            first_commitment_out_point.clone(),
-            party_balance_lock.clone(),
-            Some(settlement_witness_with_unlocks(
-                &payment_hashes,
-                vec![Unlock {
-                    unlock_type,
-                    with_preimage: false,
-                    signature: [0u8; 65],
-                    preimage: None,
-                }],
-            )),
+        let (remote_pk, remote_amt, local_pk, local_amt) = if unlock_type == 0xFE {
+            ([6u8; 20], 2_000, [0u8; 20], 0)
+        } else {
+            ([0u8; 20], 0, [7u8; 20], 3_000)
+        };
+        let (sw, witness) = build_settlement_witness_parts(
+            &payment_hashes,
+            remote_pk,
+            remote_amt,
+            local_pk,
+            local_amt,
+            vec![unlock(unlock_type)],
         );
-        let mut watched_outpoints =
-            HashMap::from([(first_commitment_out_point.clone(), tracked.to_vec())]);
-        let mut processed_tx_hashes = HashSet::new();
-        let store = TestWatchtowerStore::default();
-        let self_node_id = NodeId::local();
-
-        let processed = process_watched_settlement_tx(
-            &tx,
-            &mut watched_outpoints,
-            &mut processed_tx_hashes,
-            &lock_prefix,
+        let tx = tx_with_outputs(
+            vec![first_commitment_out_point.clone()],
+            vec![ckb_output(5_000, party_balance_lock.clone())],
+            vec![witness],
+        );
+        let (processed, watched_outpoints, store) = run_single_watched_tx(
             &channel_id,
-            &store,
-            &self_node_id,
+            first_commitment_out_point.clone(),
+            watched_ckb_cell(&lock_prefix, &sw, 5_000, tracked.to_vec(), 1),
+            &tx,
         );
 
         assert_eq!(processed, Some(0), "unlock 0x{:02x}", unlock_type);
@@ -885,43 +1038,29 @@ fn final_party_unlock_only_removes_explicitly_unlocked_tlc() {
     let channel_id: Hash256 = [9u8; 32].into();
     let payment_hashes = [[41u8; 32], [42u8; 32]];
     let first_commitment_out_point = OutPoint::new([7u8; 32].pack(), 0);
-    let tx = tx_with_input_output_and_witness(
-        first_commitment_out_point.clone(),
-        settlement_lock(&lock_prefix),
-        Some(settlement_witness_with_unlocks(
-            &payment_hashes,
-            vec![
-                Unlock {
-                    unlock_type: 0xFE,
-                    with_preimage: false,
-                    signature: [0u8; 65],
-                    preimage: None,
-                },
-                Unlock {
-                    unlock_type: 1,
-                    with_preimage: false,
-                    signature: [0u8; 65],
-                    preimage: None,
-                },
-            ],
-        )),
+    // HTLC unlock (1) must precede party unlock (0xFE) per commitment-lock ordering rules.
+    let (sw, witness) = build_settlement_witness_parts(
+        &payment_hashes,
+        [6u8; 20],
+        2_000,
+        [7u8; 20],
+        3_000,
+        vec![unlock(1), unlock(0xFE)],
+    );
+    let tx = tx_with_outputs(
+        vec![first_commitment_out_point.clone()],
+        vec![ckb_output(4_000, next_commitment_lock(&lock_prefix, &sw))],
+        vec![witness],
     );
     let tracked = [
         tracked_tlc(payment_hashes[0], 0),
         tracked_tlc(payment_hashes[1], 1),
     ];
-    let mut watched_outpoints = HashMap::from([(first_commitment_out_point, tracked.to_vec())]);
-    let mut processed_tx_hashes = HashSet::new();
-    let store = TestWatchtowerStore::default();
-
-    let processed = process_watched_settlement_tx(
-        &tx,
-        &mut watched_outpoints,
-        &mut processed_tx_hashes,
-        &lock_prefix,
+    let (processed, watched_outpoints, store) = run_single_watched_tx(
         &channel_id,
-        &store,
-        &NodeId::local(),
+        first_commitment_out_point,
+        watched_ckb_cell(&lock_prefix, &sw, 7_000, tracked.to_vec(), 0),
+        &tx,
     );
 
     assert_eq!(processed, Some(0));
@@ -930,7 +1069,9 @@ fn final_party_unlock_only_removes_explicitly_unlocked_tlc() {
     assert_eq!(settlements[0].1, TLCId::Offered(1));
     assert_eq!(settlements[0].2.payment_hash, tracked[1].payment_hash);
     assert_eq!(
-        watched_outpoints.get(&OutPoint::new(tx.calc_tx_hash(), 0)),
+        watched_outpoints
+            .get(&OutPoint::new(tx.calc_tx_hash(), 0))
+            .map(|c| &c.tracked_tlcs),
         Some(&tracked[..1].to_vec()),
         "only the explicitly index-unlocked TLC leaves the successor witness"
     );
@@ -942,13 +1083,29 @@ fn watched_tx_does_not_track_extra_same_prefix_output() {
     let channel_id: Hash256 = [9u8; 32].into();
     let payment_hash = [42u8; 32];
     let first_commitment_out_point = OutPoint::new([7u8; 32].pack(), 0);
-    let tx = tx_with_inputs_outputs_and_witnesses(
+    let (sw, witness) = build_settlement_witness_parts(
+        &[payment_hash],
+        [6u8; 20],
+        2_000,
+        [7u8; 20],
+        3_000,
+        vec![unlock(0)],
+    );
+    let tx = tx_with_outputs(
         vec![first_commitment_out_point.clone()],
-        vec![settlement_lock(&lock_prefix), settlement_lock(&lock_prefix)],
-        vec![settlement_witness(payment_hash)],
+        vec![
+            ckb_output(5_000, next_commitment_lock(&lock_prefix, &sw)),
+            ckb_output(1_000, settlement_lock(&lock_prefix)),
+        ],
+        vec![witness],
     );
     let extra_same_prefix_out_point = OutPoint::new(tx.calc_tx_hash(), 1);
-    let mut watched_outpoints = watched_outpoints(first_commitment_out_point, &[payment_hash]);
+    let mut watched_outpoints = watched_outpoints(
+        &lock_prefix,
+        first_commitment_out_point,
+        &[payment_hash],
+        6_000,
+    );
     let mut processed_tx_hashes = HashSet::new();
     let store = TestWatchtowerStore::default();
     let self_node_id = NodeId::local();
@@ -957,7 +1114,6 @@ fn watched_tx_does_not_track_extra_same_prefix_output() {
         &tx,
         &mut watched_outpoints,
         &mut processed_tx_hashes,
-        &lock_prefix,
         &channel_id,
         &store,
         &self_node_id,
@@ -974,27 +1130,43 @@ fn asc_processing_handles_parent_before_child_without_candidate_cache() {
     let parent_payment_hash = [42u8; 32];
     let child_payment_hash = [43u8; 32];
     let first_commitment_out_point = OutPoint::new([7u8; 32].pack(), 0);
-    let parent_tx = tx_with_input_output_and_witness(
-        first_commitment_out_point.clone(),
-        settlement_lock(&lock_prefix),
-        Some(settlement_witness_with_unlocks(
-            &[parent_payment_hash, child_payment_hash],
-            vec![Unlock {
-                unlock_type: 0,
-                with_preimage: false,
-                signature: [0u8; 65],
-                preimage: None,
-            }],
-        )),
+    let (parent_sw, parent_witness) = build_settlement_witness_parts(
+        &[parent_payment_hash, child_payment_hash],
+        [6u8; 20],
+        2_000,
+        [7u8; 20],
+        3_000,
+        vec![unlock(0)],
     );
-    let child_tx = tx_with_input_output_and_witness(
-        OutPoint::new(parent_tx.calc_tx_hash(), 0),
-        settlement_lock(&lock_prefix),
-        Some(settlement_witness(child_payment_hash)),
+    let parent_tx = tx_with_outputs(
+        vec![first_commitment_out_point.clone()],
+        vec![ckb_output(
+            6_000,
+            next_commitment_lock(&lock_prefix, &parent_sw),
+        )],
+        vec![parent_witness],
+    );
+    let (child_sw, child_witness) = build_settlement_witness_parts(
+        &[child_payment_hash],
+        [6u8; 20],
+        2_000,
+        [7u8; 20],
+        3_000,
+        vec![unlock(0)],
+    );
+    let child_tx = tx_with_outputs(
+        vec![OutPoint::new(parent_tx.calc_tx_hash(), 0)],
+        vec![ckb_output(
+            5_000,
+            next_commitment_lock(&lock_prefix, &child_sw),
+        )],
+        vec![child_witness],
     );
     let mut watched_outpoints = watched_outpoints(
+        &lock_prefix,
         first_commitment_out_point,
         &[parent_payment_hash, child_payment_hash],
+        7_000,
     );
     let mut processed_tx_hashes = HashSet::new();
     let store = TestWatchtowerStore::default();
@@ -1005,7 +1177,6 @@ fn asc_processing_handles_parent_before_child_without_candidate_cache() {
             &parent_tx,
             &mut watched_outpoints,
             &mut processed_tx_hashes,
-            &lock_prefix,
             &channel_id,
             &store,
             &self_node_id,
@@ -1017,7 +1188,6 @@ fn asc_processing_handles_parent_before_child_without_candidate_cache() {
             &child_tx,
             &mut watched_outpoints,
             &mut processed_tx_hashes,
-            &lock_prefix,
             &channel_id,
             &store,
             &self_node_id,
@@ -1045,27 +1215,43 @@ fn one_pass_processing_misses_child_when_indexer_returns_child_before_parent() {
     let parent_payment_hash = [42u8; 32];
     let child_payment_hash = [43u8; 32];
     let first_commitment_out_point = OutPoint::new([7u8; 32].pack(), 0);
-    let parent_tx = tx_with_input_output_and_witness(
-        first_commitment_out_point.clone(),
-        settlement_lock(&lock_prefix),
-        Some(settlement_witness_with_unlocks(
-            &[parent_payment_hash, child_payment_hash],
-            vec![Unlock {
-                unlock_type: 0,
-                with_preimage: false,
-                signature: [0u8; 65],
-                preimage: None,
-            }],
-        )),
+    let (parent_sw, parent_witness) = build_settlement_witness_parts(
+        &[parent_payment_hash, child_payment_hash],
+        [6u8; 20],
+        2_000,
+        [7u8; 20],
+        3_000,
+        vec![unlock(0)],
     );
-    let child_tx = tx_with_input_output_and_witness(
-        OutPoint::new(parent_tx.calc_tx_hash(), 0),
-        settlement_lock(&lock_prefix),
-        Some(settlement_witness(child_payment_hash)),
+    let parent_tx = tx_with_outputs(
+        vec![first_commitment_out_point.clone()],
+        vec![ckb_output(
+            6_000,
+            next_commitment_lock(&lock_prefix, &parent_sw),
+        )],
+        vec![parent_witness],
+    );
+    let (child_sw, child_witness) = build_settlement_witness_parts(
+        &[child_payment_hash],
+        [6u8; 20],
+        2_000,
+        [7u8; 20],
+        3_000,
+        vec![unlock(0)],
+    );
+    let child_tx = tx_with_outputs(
+        vec![OutPoint::new(parent_tx.calc_tx_hash(), 0)],
+        vec![ckb_output(
+            5_000,
+            next_commitment_lock(&lock_prefix, &child_sw),
+        )],
+        vec![child_witness],
     );
     let mut watched_outpoints = watched_outpoints(
+        &lock_prefix,
         first_commitment_out_point,
         &[parent_payment_hash, child_payment_hash],
+        7_000,
     );
     let mut processed_tx_hashes = HashSet::new();
     let store = TestWatchtowerStore::default();
@@ -1077,7 +1263,6 @@ fn one_pass_processing_misses_child_when_indexer_returns_child_before_parent() {
             &child_tx,
             &mut watched_outpoints,
             &mut processed_tx_hashes,
-            &lock_prefix,
             &channel_id,
             &store,
             &self_node_id,
@@ -1092,7 +1277,6 @@ fn one_pass_processing_misses_child_when_indexer_returns_child_before_parent() {
             &parent_tx,
             &mut watched_outpoints,
             &mut processed_tx_hashes,
-            &lock_prefix,
             &channel_id,
             &store,
             &self_node_id,
@@ -1106,7 +1290,6 @@ fn one_pass_processing_misses_child_when_indexer_returns_child_before_parent() {
             &child_tx,
             &mut watched_outpoints,
             &mut processed_tx_hashes,
-            &lock_prefix,
             &channel_id,
             &store,
             &self_node_id,
@@ -1125,6 +1308,538 @@ fn one_pass_processing_misses_child_when_indexer_returns_child_before_parent() {
     let settlements = store.settlements();
     assert_eq!(settlements[0].1, TLCId::Offered(0));
     assert_eq!(settlements[1].1, TLCId::Offered(1));
+}
+
+#[test]
+fn terminal_two_parties_all_settled_with_spoofed_prefix_output_zero() {
+    let lock_prefix = commitment_lock_prefix();
+    let channel_id: Hash256 = [9u8; 32].into();
+    let payment_hashes = [[41u8; 32], [42u8; 32]];
+    let first_commitment_out_point = OutPoint::new([7u8; 32].pack(), 0);
+    let tracked = [
+        tracked_tlc(payment_hashes[0], 0),
+        tracked_tlc(payment_hashes[1], 1),
+    ];
+    let (sw, witness) = build_settlement_witness_parts(
+        &payment_hashes,
+        [6u8; 20],
+        2_000,
+        [0u8; 20],
+        0,
+        vec![unlock(0xFE)],
+    );
+
+    // Test both a random-hash prefix lock AND an output[0] mimicking exact expected_lock_args.
+    for spoofed_lock in [
+        settlement_lock(&lock_prefix),
+        next_commitment_lock(&lock_prefix, &sw),
+    ] {
+        let tx = tx_with_outputs(
+            vec![first_commitment_out_point.clone()],
+            vec![ckb_output(6_100_000_000, spoofed_lock)],
+            vec![witness.clone()],
+        );
+        let (processed, watched_outpoints, store) = run_single_watched_tx(
+            &channel_id,
+            first_commitment_out_point.clone(),
+            watched_ckb_cell(&lock_prefix, &sw, 10_000, tracked.to_vec(), 1),
+            &tx,
+        );
+
+        assert_eq!(processed, Some(0));
+        let settlements = store.settlements();
+        assert_eq!(settlements.len(), 2);
+        assert!(settlements.iter().all(|(_, _, s)| s.preimage.is_none()));
+        assert!(
+            watched_outpoints.is_empty(),
+            "terminal sweep must never track spoofed output[0]"
+        );
+    }
+}
+
+#[test]
+fn terminal_combined_htlc_preimage_and_final_party_unlock_with_spoofed_output_zero() {
+    let lock_prefix = commitment_lock_prefix();
+    let channel_id: Hash256 = [9u8; 32].into();
+    let preimage: Hash256 = [77u8; 32].into();
+    let fulfilled_hash: [u8; 32] = HashAlgorithm::CkbHash.hash(preimage);
+    let remaining_hash = [42u8; 32];
+    let payment_hashes = [fulfilled_hash, remaining_hash];
+    let first_commitment_out_point = OutPoint::new([7u8; 32].pack(), 0);
+    let tracked = [
+        tracked_tlc(payment_hashes[0], 0),
+        tracked_tlc(payment_hashes[1], 1),
+    ];
+    let (sw, witness) = build_settlement_witness_parts(
+        &payment_hashes,
+        [6u8; 20],
+        2_000,
+        [0u8; 20],
+        0,
+        vec![preimage_unlock(0, preimage), unlock(0xFE)],
+    );
+    let tx = tx_with_outputs(
+        vec![first_commitment_out_point.clone()],
+        vec![ckb_output(
+            6_100_000_000,
+            next_commitment_lock(&lock_prefix, &sw),
+        )],
+        vec![witness],
+    );
+    let (processed, watched_outpoints, store) = run_single_watched_tx(
+        &channel_id,
+        first_commitment_out_point,
+        watched_ckb_cell(&lock_prefix, &sw, 10_000, tracked.to_vec(), 1),
+        &tx,
+    );
+
+    assert_eq!(processed, Some(0));
+    let settlements = store.settlements();
+    assert_eq!(settlements.len(), 2);
+    assert_eq!(settlements[0].1, TLCId::Offered(0));
+    assert_eq!(settlements[0].2.preimage, Some(preimage));
+    assert_eq!(settlements[1].1, TLCId::Offered(1));
+    assert_eq!(settlements[1].2.preimage, None);
+    assert_eq!(
+        store.get_watch_preimage(&NodeId::local(), &tracked[0].payment_hash),
+        Some(preimage)
+    );
+    assert!(watched_outpoints.is_empty());
+}
+
+#[test]
+fn terminal_new_amount_zero_without_party_unlock_ckb_and_udt() {
+    let lock_prefix = commitment_lock_prefix();
+    let channel_id: Hash256 = [9u8; 32].into();
+    let payment_hashes = [[41u8; 32], [42u8; 32]];
+    let first_commitment_out_point = OutPoint::new([7u8; 32].pack(), 0);
+    let tracked = [
+        tracked_tlc(payment_hashes[0], 0),
+        tracked_tlc(payment_hashes[1], 1),
+    ];
+    let (sw, witness) = build_settlement_witness_parts(
+        &payment_hashes,
+        [6u8; 20],
+        0,
+        [7u8; 20],
+        0,
+        vec![unlock(0)],
+    );
+    let party_lock = Script::new_builder().args([9u8; 8].to_vec().pack()).build();
+    let udt_type = Script::new_builder()
+        .code_hash(Byte32::from([8u8; 32]))
+        .hash_type(ScriptHashType::Type)
+        .args([5u8; 32].to_vec().pack())
+        .build();
+
+    // CKB: input capacity == 1_000 (HTLC 0 payment_amount) -> new_amount == 0, with and without spoofed output[0]
+    for output_lock in [party_lock.clone(), next_commitment_lock(&lock_prefix, &sw)] {
+        let tx = tx_with_outputs(
+            vec![first_commitment_out_point.clone()],
+            vec![ckb_output(6_100_000_000, output_lock)],
+            vec![witness.clone()],
+        );
+        let (processed, watched_outpoints, store) = run_single_watched_tx(
+            &channel_id,
+            first_commitment_out_point.clone(),
+            watched_ckb_cell(&lock_prefix, &sw, 1_000, tracked.to_vec(), 0),
+            &tx,
+        );
+        assert_eq!(processed, Some(0));
+        let settlements = store.settlements();
+        assert_eq!(settlements.len(), 2);
+        assert_eq!(settlements[0].1, TLCId::Offered(0));
+        assert_eq!(settlements[1].1, TLCId::Offered(1));
+        assert!(settlements.iter().all(|(_, _, s)| s.preimage.is_none()));
+        assert!(watched_outpoints.is_empty());
+    }
+
+    // UDT: input UDT amount == 1_000 (HTLC 0 payment_amount) -> new_amount == 0, with no successor
+    // and with a spoofed prefix-matching output[0] (wrong witness hash) -> Terminal.
+    for output_lock in [party_lock, settlement_lock(&lock_prefix)] {
+        let tx = tx_with_outputs(
+            vec![first_commitment_out_point.clone()],
+            vec![udt_output(14_200_000_000, output_lock, udt_type.clone(), 0)],
+            vec![witness.clone()],
+        );
+        let (processed, watched_outpoints, store) = run_single_watched_tx(
+            &channel_id,
+            first_commitment_out_point.clone(),
+            watched_udt_cell(
+                &lock_prefix,
+                &sw,
+                14_200_000_000,
+                udt_type.clone(),
+                1_000,
+                tracked.to_vec(),
+                0,
+            ),
+            &tx,
+        );
+        assert_eq!(processed, Some(0));
+        let settlements = store.settlements();
+        assert_eq!(settlements.len(), 2);
+        assert_eq!(settlements[0].1, TLCId::Offered(0));
+        assert_eq!(settlements[1].1, TLCId::Offered(1));
+        assert!(settlements.iter().all(|(_, _, s)| s.preimage.is_none()));
+        assert!(watched_outpoints.is_empty());
+    }
+}
+
+#[test]
+fn terminal_new_amount_zero_single_party_unlock_with_nonzero_other_party_pubkey() {
+    let lock_prefix = commitment_lock_prefix();
+    let channel_id: Hash256 = [9u8; 32].into();
+    let payment_hashes = [[41u8; 32]];
+    let first_commitment_out_point = OutPoint::new([7u8; 32].pack(), 0);
+    let tracked = [tracked_tlc(payment_hashes[0], 0)];
+    // Local pubkey hash is non-zero (`two_parties_all_settled == false`), but remote unlock
+    // drains `new_amount` to 0 (`2_000.saturating_sub(2_000) == 0`).
+    let (sw, witness) = build_settlement_witness_parts(
+        &payment_hashes,
+        [6u8; 20],
+        2_000,
+        [7u8; 20],
+        0,
+        vec![unlock(0xFE)],
+    );
+    let tx = tx_with_outputs(
+        vec![first_commitment_out_point.clone()],
+        vec![ckb_output(
+            6_100_000_000,
+            next_commitment_lock(&lock_prefix, &sw),
+        )],
+        vec![witness],
+    );
+    let (processed, watched_outpoints, store) = run_single_watched_tx(
+        &channel_id,
+        first_commitment_out_point,
+        watched_ckb_cell(&lock_prefix, &sw, 2_000, tracked.to_vec(), 0),
+        &tx,
+    );
+
+    assert_eq!(processed, Some(0));
+    let settlements = store.settlements();
+    assert_eq!(settlements.len(), 1);
+    assert_eq!(settlements[0].1, TLCId::Offered(0));
+    assert_eq!(settlements[0].2.preimage, None);
+    assert!(watched_outpoints.is_empty());
+}
+
+#[test]
+fn non_terminal_successor_validation_rejects_mismatched_hash_flag_type_capacity_udt() {
+    let lock_prefix = commitment_lock_prefix();
+    let payment_hashes = [[41u8; 32], [42u8; 32]];
+    let first_outpoint = OutPoint::new([7u8; 32].pack(), 0);
+    let (sw, witness) = build_settlement_witness_parts(
+        &payment_hashes,
+        [6u8; 20],
+        2_000,
+        [7u8; 20],
+        3_000,
+        vec![unlock(0)],
+    );
+    let expected_lock = next_commitment_lock(&lock_prefix, &sw);
+    let input_lock = commitment_lock_with_witness(&lock_prefix, &sw.to_witness(), 0);
+    let ckb_input = ckb_output(7_000, input_lock.clone()).0;
+    let udt_type = Script::new_builder()
+        .code_hash(Byte32::from([8u8; 32]))
+        .hash_type(ScriptHashType::Type)
+        .args([5u8; 32].to_vec().pack())
+        .build();
+    let other_type = Script::new_builder()
+        .code_hash(Byte32::from([9u8; 32]))
+        .hash_type(ScriptHashType::Type)
+        .args([5u8; 32].to_vec().pack())
+        .build();
+
+    let classify_out = |input: &CellOutput,
+                        in_data: &[u8],
+                        out_cap: u64,
+                        out_lock: Script,
+                        out_type: Option<Script>,
+                        out_data: Vec<u8>,
+                        w: Vec<u8>| {
+        let output = CellOutput::new_builder()
+            .capacity(out_cap)
+            .lock(out_lock)
+            .type_(out_type.pack())
+            .build();
+        let tx = tx_with_outputs(
+            vec![first_outpoint.clone()],
+            vec![(output, out_data)],
+            vec![w],
+        );
+        classify_settlement_transition(input, in_data, &tx, 0)
+    };
+
+    // 1. Mismatched args[36..56] hash
+    assert!(matches!(
+        classify_out(
+            &ckb_input,
+            &[],
+            6_000,
+            settlement_lock(&lock_prefix),
+            None,
+            vec![],
+            witness.clone()
+        ),
+        SettlementTransition::Invalid(_)
+    ));
+
+    // 2. args[56] == 0x00 instead of 0x01
+    let mut bad_flag_args = expected_lock.args().raw_data().to_vec();
+    bad_flag_args[56] = 0x00;
+    let bad_flag_lock = expected_lock
+        .clone()
+        .as_builder()
+        .args(bad_flag_args.pack())
+        .build();
+    assert!(matches!(
+        classify_out(
+            &ckb_input,
+            &[],
+            6_000,
+            bad_flag_lock,
+            None,
+            vec![],
+            witness.clone()
+        ),
+        SettlementTransition::Invalid(_)
+    ));
+
+    // 3. CKB output with a type script is accepted by deployed commitment-lock binaries
+    // that only check capacity equality on CKB successors; watchtower must still track it.
+    assert!(matches!(
+        classify_out(
+            &ckb_input,
+            &[],
+            6_000,
+            expected_lock.clone(),
+            Some(udt_type.clone()),
+            vec![],
+            witness.clone()
+        ),
+        SettlementTransition::Successor { .. }
+    ));
+
+    // 4. CKB output with wrong capacity
+    assert!(matches!(
+        classify_out(
+            &ckb_input,
+            &[],
+            5_999,
+            expected_lock.clone(),
+            None,
+            vec![],
+            witness.clone()
+        ),
+        SettlementTransition::Invalid(_)
+    ));
+
+    // 5. UDT input checks: wrong type, wrong amount, wrong capacity when !is_party_settlement
+    let (udt_input, udt_input_data) =
+        udt_output(14_200_000_000, input_lock, udt_type.clone(), 7_000);
+    assert!(matches!(
+        classify_out(
+            &udt_input,
+            &udt_input_data,
+            14_200_000_000,
+            expected_lock.clone(),
+            Some(other_type),
+            6_000u128.to_le_bytes().to_vec(),
+            witness.clone()
+        ),
+        SettlementTransition::Invalid(_)
+    ));
+    assert!(matches!(
+        classify_out(
+            &udt_input,
+            &udt_input_data,
+            14_200_000_000,
+            expected_lock.clone(),
+            Some(udt_type.clone()),
+            5_999u128.to_le_bytes().to_vec(),
+            witness.clone()
+        ),
+        SettlementTransition::Invalid(_)
+    ));
+    assert!(matches!(
+        classify_out(
+            &udt_input,
+            &udt_input_data,
+            14_199_999_999,
+            expected_lock.clone(),
+            Some(udt_type.clone()),
+            6_000u128.to_le_bytes().to_vec(),
+            witness
+        ),
+        SettlementTransition::Invalid(_)
+    ));
+
+    // 6. UDT capacity IS allowed to change when is_party_settlement == true
+    let (party_sw, party_witness) = build_settlement_witness_parts(
+        &payment_hashes,
+        [6u8; 20],
+        2_000,
+        [7u8; 20],
+        3_000,
+        vec![unlock(0xFE)],
+    );
+    assert!(matches!(
+        classify_out(
+            &udt_input,
+            &udt_input_data,
+            14_000_000_000,
+            next_commitment_lock(&lock_prefix, &party_sw),
+            Some(udt_type),
+            5_000u128.to_le_bytes().to_vec(),
+            party_witness
+        ),
+        SettlementTransition::Successor { .. }
+    ));
+
+    // 7. Revocation witness (witness[16] == 0x00) is classified as Revocation when complete,
+    //    and Invalid when truncated below REVOCATION_WITNESS_LEN.
+    let rev_witness = [XUDT_COMPATIBLE_WITNESS.as_slice(), &[0x00], &[0xAA; 104]].concat();
+    assert!(matches!(
+        classify_out(
+            &ckb_input,
+            &[],
+            6_000,
+            expected_lock.clone(),
+            None,
+            vec![],
+            rev_witness
+        ),
+        SettlementTransition::Revocation
+    ));
+    let short_rev_witness = [XUDT_COMPATIBLE_WITNESS.as_slice(), &[0x00], &[0xAA; 80]].concat();
+    assert!(matches!(
+        classify_out(
+            &ckb_input,
+            &[],
+            6_000,
+            expected_lock.clone(),
+            None,
+            vec![],
+            short_rev_witness
+        ),
+        SettlementTransition::Invalid(_)
+    ));
+
+    // 8. Duplicate HTLC unlocks rejected without underflow in SettlementWitness::update()
+    let (mut dup_sw, dup_witness) = build_settlement_witness_parts(
+        &payment_hashes,
+        [6u8; 20],
+        2_000,
+        [7u8; 20],
+        3_000,
+        vec![unlock(0), unlock(0)],
+    );
+    assert!(!dup_sw.update());
+    assert!(matches!(
+        classify_out(
+            &ckb_input,
+            &[],
+            5_000,
+            expected_lock,
+            None,
+            vec![],
+            dup_witness
+        ),
+        SettlementTransition::Invalid(_)
+    ));
+}
+
+#[test]
+fn non_zero_unlock_count_byte_need_not_match_unlocks_len() {
+    let lock_prefix = commitment_lock_prefix();
+    let channel_id: Hash256 = [9u8; 32].into();
+    let payment_hashes = [[41u8; 32], [42u8; 32]];
+    let first_outpoint = OutPoint::new([7u8; 32].pack(), 0);
+    let tracked = [
+        tracked_tlc(payment_hashes[0], 0),
+        tracked_tlc(payment_hashes[1], 1),
+    ];
+
+    // (a) witness[16] = 0x02 with 1 unlock: commitment-lock accepts any non-zero byte.
+    let (sw_one, mut witness_one) = build_settlement_witness_parts(
+        &payment_hashes,
+        [6u8; 20],
+        2_000,
+        [7u8; 20],
+        3_000,
+        vec![unlock(0)],
+    );
+    witness_one[16] = 0x02;
+    let tx_one = tx_with_outputs(
+        vec![first_outpoint.clone()],
+        vec![ckb_output(
+            6_000,
+            next_commitment_lock(&lock_prefix, &sw_one),
+        )],
+        vec![witness_one.clone()],
+    );
+    let (processed, watched_outpoints, store) = run_single_watched_tx(
+        &channel_id,
+        first_outpoint.clone(),
+        watched_ckb_cell(&lock_prefix, &sw_one, 7_000, tracked.to_vec(), 0),
+        &tx_one,
+    );
+    assert_eq!(processed, Some(0));
+    assert_eq!(store.settlements().len(), 1);
+    assert!(watched_outpoints.contains_key(&OutPoint::new(tx_one.calc_tx_hash(), 0)));
+
+    // (b) witness[16] = 0x01 with 2 unlocks (HTLC + final party unlock -> Terminal).
+    let (sw_two, mut witness_two) = build_settlement_witness_parts(
+        &payment_hashes,
+        [6u8; 20],
+        2_000,
+        [0u8; 20],
+        0,
+        vec![unlock(0), unlock(0xFE)],
+    );
+    witness_two[16] = 0x01;
+    let tx_two = tx_with_outputs(
+        vec![first_outpoint.clone()],
+        vec![ckb_output(
+            6_100_000_000,
+            next_commitment_lock(&lock_prefix, &sw_two),
+        )],
+        vec![witness_two],
+    );
+    let (processed, watched_outpoints, store) = run_single_watched_tx(
+        &channel_id,
+        first_outpoint.clone(),
+        watched_ckb_cell(&lock_prefix, &sw_two, 10_000, tracked.to_vec(), 1),
+        &tx_two,
+    );
+    assert_eq!(processed, Some(0));
+    assert_eq!(store.settlements().len(), 2);
+    assert!(watched_outpoints.is_empty());
+
+    // (c) Non-boolean with_preimage flag (0x02) in unlock is rejected.
+    let mut bad_preimage_flag_witness = witness_one;
+    let unlock_start = 16 + 1 + sw_one.to_witness().len();
+    bad_preimage_flag_witness[unlock_start + 1] = 0x02;
+    let tx_bad_flag = tx_with_outputs(
+        vec![first_outpoint],
+        vec![ckb_output(
+            6_000,
+            next_commitment_lock(&lock_prefix, &sw_one),
+        )],
+        vec![bad_preimage_flag_witness],
+    );
+    let input_cell = ckb_output(
+        7_000,
+        commitment_lock_with_witness(&lock_prefix, &sw_one.to_witness(), 0),
+    )
+    .0;
+    assert!(matches!(
+        classify_settlement_transition(&input_cell, &[], &tx_bad_flag, 0),
+        SettlementTransition::Invalid(_)
+    ));
 }
 #[derive(Clone)]
 struct SettlementFeeCollector(ckb_sdk::traits::LiveCell);
@@ -1271,6 +1986,73 @@ fn test_fresh_channel_pre_tlc_commitment_builds_settlement() {
     assert_eq!(&actual[offset..offset + witness.len()], witness.as_slice());
     let remaining_capacity: u64 = tx.outputs().get(0).unwrap().capacity().unpack();
     assert_eq!(remaining_capacity, 100_000_000_000);
+}
+
+#[test]
+fn udt_zero_remaining_amount_with_valid_successor_tracks_reserved_ckb_cell() {
+    // Reproduces a one-sided UDT channel where remote settles all 1,000 UDT (`new_amount == 0`)
+    // via 0xFE while local still has non-zero pubkey_hash (`!two_parties_all_settled`) and
+    // reserved CKB capacity left in a valid successor `output[0]` carrying 0 UDT.
+    let prefix = commitment_lock_prefix();
+    let channel_id = Hash256::from([0xE0u8; 32]);
+    let udt_type = Script::new_builder()
+        .code_hash([0xAAu8; 32].pack())
+        .args([0xBBu8; 32])
+        .build();
+    let first_outpoint = OutPoint::new(Byte32::from([0xE1u8; 32]), 0);
+    let (sw0, witness) =
+        build_settlement_witness_parts(&[], [0x11; 20], 1_000, [0x22; 20], 0, vec![unlock(0xFE)]);
+    let input_cell = watched_udt_cell(&prefix, &sw0, 30_000, udt_type.clone(), 1_000, vec![], 0x00);
+    let next_lock = next_commitment_lock(&prefix, &sw0);
+
+    // 1. Valid UDT successor `output[0]` carrying 0 UDT and local's reserved CKB -> Successor
+    //    (must be tracked in `watched_outpoints` so local's watchtower can recover its CKB).
+    let valid_successor_tx = tx_with_outputs(
+        vec![first_outpoint.clone()],
+        vec![udt_output(18_000, next_lock, udt_type.clone(), 0)],
+        vec![witness.clone()],
+    );
+    assert!(matches!(
+        classify_settlement_transition(
+            &input_cell.output,
+            input_cell.output_data.raw_data().as_ref(),
+            &valid_successor_tx,
+            0,
+        ),
+        SettlementTransition::Successor { .. }
+    ));
+    let (processed, watched, _store) = run_single_watched_tx(
+        &channel_id,
+        first_outpoint.clone(),
+        input_cell.clone(),
+        &valid_successor_tx,
+    );
+    assert_eq!(processed, Some(0));
+    assert!(
+        watched.contains_key(&OutPoint::new(valid_successor_tx.calc_tx_hash(), 0)),
+        "valid 0-UDT successor carrying unsettled party's reserved CKB must stay tracked"
+    );
+
+    // 2. Spoofed `output[0]` (wrong hash) at `new_amount == 0` -> Terminal (not tracked).
+    let spoofed_lock = commitment_lock_with_witness(&prefix, &[0xFF; 73], 0x01);
+    let spoofed_tx = tx_with_outputs(
+        vec![first_outpoint.clone()],
+        vec![udt_output(18_000, spoofed_lock, udt_type, 0)],
+        vec![witness],
+    );
+    assert!(matches!(
+        classify_settlement_transition(
+            &input_cell.output,
+            input_cell.output_data.raw_data().as_ref(),
+            &spoofed_tx,
+            0,
+        ),
+        SettlementTransition::Terminal { .. }
+    ));
+    let (processed, watched, _store) =
+        run_single_watched_tx(&channel_id, first_outpoint, input_cell, &spoofed_tx);
+    assert_eq!(processed, Some(0));
+    assert!(watched.is_empty());
 }
 
 pub(crate) fn expire_external_signing_requests<S: WatchtowerStore>(

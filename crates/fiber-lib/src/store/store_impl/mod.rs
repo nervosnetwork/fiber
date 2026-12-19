@@ -2094,6 +2094,40 @@ impl InvoiceStore for Store {
         self.get(key).map(|v| deserialize_from(&v, "CkbInvoice"))
     }
 
+    fn get_invoices_with_limit(
+        &self,
+        limit: usize,
+        after: Option<Hash256>,
+    ) -> Result<Vec<(CkbInvoice, CkbInvoiceStatus)>, InvoiceError> {
+        let prefix = [CKB_INVOICE_PREFIX];
+        let iter = match after {
+            Some(hash) => self.prefix_iterator_from(prefix, [&prefix[..], hash.as_ref()].concat()),
+            None => self.prefix_iterator(prefix),
+        };
+        let invoices: Vec<CkbInvoice> = iter
+            .take(limit)
+            .map(|(_, value)| deserialize_from(&value, "CkbInvoice"))
+            .collect();
+        let keys: Vec<_> = invoices
+            .iter()
+            .map(|invoice| {
+                [
+                    &[CKB_INVOICE_STATUS_PREFIX],
+                    invoice.payment_hash().as_ref(),
+                ]
+                .concat()
+            })
+            .collect();
+        invoices
+            .into_iter()
+            .zip(self.multi_get(&keys))
+            .map(|(invoice, status)| {
+                let status = status.ok_or(InvoiceError::InvoiceNotFound)?;
+                Ok((invoice, deserialize_from(&status, "CkbInvoiceStatus")))
+            })
+            .collect()
+    }
+
     fn insert_invoice(
         &self,
         invoice: CkbInvoice,

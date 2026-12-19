@@ -1733,6 +1733,20 @@ impl crate::ckb::client::CkbChainClient for CountingFakeChainClient {
         })
     }
 
+    async fn get_transactions(
+        &self,
+        _: ckb_sdk::rpc::ckb_indexer::SearchKey,
+        _: ckb_sdk::rpc::ckb_indexer::Order,
+        _: u32,
+        _: Option<ckb_jsonrpc_types::JsonBytes>,
+    ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Tx>, anyhow::Error>
+    {
+        Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
+            objects: Vec::new(),
+            last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
+        })
+    }
+
     async fn get_block_timestamp(
         &self,
         _: fiber_types::Hash256,
