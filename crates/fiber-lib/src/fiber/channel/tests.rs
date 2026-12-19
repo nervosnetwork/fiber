@@ -308,6 +308,7 @@ fn channel_state_with_limits(
         recovery_peer_v2: None,
         scheduled_channel_update_handle: None,
         pending_notify_settle_tlcs: vec![],
+        pending_removed_hold_tlcs: vec![],
         ephemeral_config: ChannelEphemeralConfig::default(),
         funding_abort_detail: None,
         private_key: None,
