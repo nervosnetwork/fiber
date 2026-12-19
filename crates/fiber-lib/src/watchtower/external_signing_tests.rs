@@ -5879,6 +5879,61 @@ fn external_send_error_301_rechecks_confirmation_before_evicting_spent_fee_input
     assert_eq!(ext.retry_after_ms, 0);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_drains_watchtower_rpc_without_fetching_another_page() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
+
+    let _serial = crate::ckb::held_cells::TEST_SERIAL.lock().await;
+    let fixture = Fixture::new(true, false, false, false);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let checks = TaskTrackerWithCancellation::new();
+    let actor = WatchtowerActor::new(fixture.store.clone()).with_check_tasks(checks.clone());
+    let state = WatchtowerState {
+        config: CkbConfig {
+            base_dir: None,
+            rpc_url: format!("http://{}", listener.local_addr().unwrap()),
+            udt_whitelist: None,
+            tx_tracing_polling_interval_ms: 4_000,
+            funding_tx_shell_builder: None,
+        },
+        signer: LocalSigner::new(secp256k1::SecretKey::from_slice(&[21; 32]).unwrap()),
+        periodic_check_running: Arc::new(AtomicBool::new(true)),
+    };
+    let worker = actor.spawn_periodic_check(&state);
+    let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut request = Vec::new();
+    let method = b"get_transactions";
+    while !request.windows(method.len()).any(|w| w == method) {
+        assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+    }
+
+    // Closing must wait for the in-flight synchronous SDK call. An output-only
+    // page normally triggers another get_transactions request.
+    let shutdown = checks.close();
+    tokio::pin!(shutdown);
+    assert!(futures::poll!(&mut shutdown).is_pending());
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"result":{{"last_cursor":"0x01","objects":[{{"tx_hash":"{:#x}","block_number":"0x1","tx_index":"0x0","io_index":"0x0","io_type":"output"}}]}}}}"#,
+        Byte32::from([0x44; 32])
+    );
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+    tokio::select! {
+        _ = listener.accept() => panic!("queried another page after shutdown"),
+        result = timeout(Duration::from_secs(5), shutdown) => result.expect("worker exited"),
+    }
+    assert!(!state.periodic_check_running.load(Ordering::SeqCst));
+    worker.await.unwrap();
+}
+
 #[test]
 fn external_unsigned_requests_expire_on_chain_lookup_errors_without_backoff() {
     use crate::signing::notifications::{SigningChange, SigningScope};
@@ -5994,6 +6049,7 @@ fn external_unsigned_requests_expire_on_chain_lookup_errors_without_backoff() {
             fixture.node_id.clone(),
             fixture.channel.clone(),
             after_ttl_ms,
+            &tokio_util::sync::CancellationToken::new(),
         );
         server.join().expect("mock rpc server finished");
 

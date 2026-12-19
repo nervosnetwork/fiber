@@ -28,6 +28,7 @@ use fnn::store::NodeNamespace;
 use fnn::store::{MigrationPlan, MigrationProgress};
 use fnn::tasks::{
     cancel_tasks_and_wait_for_completion, new_tokio_cancellation_token, new_tokio_task_tracker,
+    TaskTrackerWithCancellation,
 };
 use fnn::watchtower::{
     WatchtowerActor, WatchtowerMessage, DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECONDS,
@@ -122,10 +123,35 @@ pub fn main() -> Result<(), ExitMessage> {
         .enable_all()
         .build()
         .map_err(|err| ExitMessage(format!("failed to initialize Tokio runtime: {}", err)))?;
-    runtime.block_on(run())
+    run_with_watchtower(&runtime, run)
 }
 
-async fn run() -> Result<(), ExitMessage> {
+fn run_with_watchtower(
+    runtime: &tokio::runtime::Runtime,
+    start: impl AsyncFnOnce(TaskTrackerWithCancellation) -> Result<(), ExitMessage>,
+) -> Result<(), ExitMessage> {
+    let watchtower = WatchtowerShutdown {
+        runtime,
+        checks: TaskTrackerWithCancellation::new(),
+    };
+    runtime.block_on(start(watchtower.checks.clone()))
+}
+
+// The synchronous CKB client drives RPCs on this runtime. Drain only its watchtower
+// workers outside block_on, even if startup returns early or unwinds before the
+// node can shut down its other services.
+struct WatchtowerShutdown<'a> {
+    runtime: &'a tokio::runtime::Runtime,
+    checks: TaskTrackerWithCancellation,
+}
+
+impl Drop for WatchtowerShutdown<'_> {
+    fn drop(&mut self) {
+        self.runtime.block_on(self.checks.close());
+    }
+}
+
+async fn run(watchtower_checks: TaskTrackerWithCancellation) -> Result<(), ExitMessage> {
     // ractor will set "id" for each actor:
     // https://github.com/slawlor/ractor/blob/67d657e4cdcb8884a9ccc9b758704cbb447ac163/ractor/src/actor/mod.rs#L701
     // here we map it with the node prefix
@@ -236,9 +262,9 @@ async fn run() -> Result<(), ExitMessage> {
         let port_clone = port.clone();
         let mut store = raw_store;
         store.set_watcher(Arc::new(move |change| port_clone.send(change)));
-        run_node(store, Some(port), config).await
+        run_node(store, Some(port), config, watchtower_checks).await
     } else {
-        run_node(raw_store, None, config).await
+        run_node(raw_store, None, config, watchtower_checks).await
     }
 }
 
@@ -246,6 +272,7 @@ async fn run_node(
     store: fnn::store::Store,
     store_change_port: Option<Arc<fnn::store::store_impl::StoreChangePort>>,
     config: Config,
+    watchtower_checks: TaskTrackerWithCancellation,
 ) -> Result<(), ExitMessage> {
     let tracker = new_tokio_task_tracker();
     let token = new_tokio_cancellation_token();
@@ -391,7 +418,9 @@ async fn run_node(
             } else {
                 let watchtower_actor = Actor::spawn_linked(
                     Some("watchtower".to_string()),
-                    WatchtowerActor::new(store.clone()).with_signing_events(signing_events.clone()),
+                    WatchtowerActor::new(store.clone())
+                        .with_check_tasks(watchtower_checks.clone())
+                        .with_signing_events(signing_events.clone()),
                     ckb_config.clone(),
                     root_actor.get_cell(),
                 )
@@ -744,16 +773,21 @@ async fn run_node(
     };
 
     signal_listener().await;
+    let mut result = Ok(());
     if let Some(server) = rpc_server_handle {
-        server
+        result = server
             .handle
             .stop()
-            .map_err(|err| ExitMessage(format!("failed to stop rpc server: {}", err)))?;
-        server.handle.stopped().await;
+            .map_err(|err| ExitMessage(format!("failed to stop rpc server: {}", err)));
+        if result.is_ok() {
+            server.handle.stopped().await;
+        }
     }
-    cancel_tasks_and_wait_for_completion().await;
-
-    Ok(())
+    tokio::join!(
+        watchtower_checks.close(),
+        cancel_tasks_and_wait_for_completion()
+    );
+    result
 }
 
 fn forward_event_to_actor(
