@@ -5,7 +5,10 @@ use crate::fiber::channel::{
 };
 use crate::fiber::onchain_tlc_reconcile::OnChainTlcSettlement;
 use crate::fiber::settle_tlc_set_command::{
-    SettleOnChainFulfilledInvoiceCommand, SettleTlcSetCommand, TlcSettlement,
+    expire_received_invoice_if_unfulfillable_with_options,
+    is_unresolved_onchain_tlc_claimable_with_interval, onchain_tlc_claim_safety_margin_ms,
+    reconcile_received_invoices_expiry_with_options, SettleOnChainFulfilledInvoiceCommand,
+    SettleTlcOptions, SettleTlcSetCommand, TlcSettlement, DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS,
 };
 use crate::fiber::types::{Hash256, HoldTlc, Pubkey, RemoveTlcReason};
 use crate::gen_rand_sha256_hash;
@@ -24,9 +27,86 @@ use fiber_types::{
 use fiber_types::{ChannelConstraints, InboundTlcStatus};
 use fiber_types::{HashAlgorithm, RemoveTlcFulfill, TlcErr, TlcErrorCode};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const TEST_SHARED_SECRET: [u8; 32] = [42u8; 32];
+
+fn default_settle_tlc_options() -> SettleTlcOptions {
+    SettleTlcOptions {
+        in_flight_fails: HashSet::new(),
+        in_flight_fulfills: HashSet::new(),
+        watchtower_check_interval_secs: DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS,
+    }
+}
+
+fn onchain_tlc_claim_safety_margin_default_ms() -> u64 {
+    onchain_tlc_claim_safety_margin_ms(DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS)
+}
+
+fn is_unresolved_onchain_tlc_claimable(tlc_expiry_ms: u64, now_ms: u64) -> bool {
+    is_unresolved_onchain_tlc_claimable_with_interval(
+        tlc_expiry_ms,
+        now_ms,
+        DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECS,
+    )
+}
+
+fn expire_received_invoice_if_unfulfillable<S>(store: &S, payment_hash: Hash256) -> bool
+where
+    S: InvoiceStore + PreimageStore + ChannelActorStateStore,
+{
+    expire_received_invoice_if_unfulfillable_with_options(
+        store,
+        payment_hash,
+        &default_settle_tlc_options(),
+    )
+}
+
+fn reconcile_received_invoices_expiry<S>(store: &S) -> Vec<Hash256>
+where
+    S: InvoiceStore + PreimageStore + ChannelActorStateStore,
+{
+    reconcile_received_invoices_expiry_with_options(store, &default_settle_tlc_options())
+}
+
+impl<'s, S> SettleTlcSetCommand<'s, S>
+where
+    S: PreimageStore + InvoiceStore + ChannelActorStateStore,
+{
+    fn new(payment_hash: Hash256, channel_tlc_ids: Vec<(Hash256, u64)>, store: &'s S) -> Self {
+        if channel_tlc_ids.is_empty() {
+            Self::new_hold_tlc_set(payment_hash, store)
+        } else {
+            Self::new_immediate_tlc_set(payment_hash, channel_tlc_ids, store)
+        }
+    }
+
+    fn new_immediate_tlc_set(
+        payment_hash: Hash256,
+        channel_tlc_ids: Vec<(Hash256, u64)>,
+        store: &'s S,
+    ) -> Self {
+        Self::new_immediate_tlc_set_with_options(
+            payment_hash,
+            channel_tlc_ids,
+            store,
+            default_settle_tlc_options(),
+        )
+    }
+
+    fn new_hold_tlc_set(payment_hash: Hash256, store: &'s S) -> Self {
+        Self::new_hold_tlc_set_with_options(
+            payment_hash,
+            store,
+            false,
+            default_settle_tlc_options(),
+        )
+    }
+
+    fn new_received_hold_tlc_set(payment_hash: Hash256, store: &'s S) -> Self {
+        Self::new_hold_tlc_set_with_options(payment_hash, store, true, default_settle_tlc_options())
+    }
+}
 
 /// Mock store for testing that implements PreimageStore, InvoiceStore, and ChannelActorStateStore
 pub(crate) struct MockStore {
@@ -2191,10 +2271,6 @@ fn test_hold_mpp_counts_closed_awaiting_onchain_part_and_settles_open_part() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn test_partial_mpp_received_invoice_expires_after_sibling_timeout_and_restart() {
-    use crate::fiber::settle_tlc_set_command::{
-        expire_received_invoice_if_unfulfillable, reconcile_received_invoices_expiry,
-    };
-
     let dir = crate::TempDir::new("test-partial-mpp-received-expiry");
     let store = crate::store::open_store(&dir).expect("open store");
     let past_expiry = now_timestamp_as_millis_u64().saturating_sub(1);
@@ -2397,7 +2473,6 @@ fn test_expire_received_invoice_matches_channel_check_interval_cutoff() {
     use crate::fiber::channel::is_received_tlc_claimable_offchain;
     use crate::fiber::config::MILLI_SECONDS_PER_EPOCH;
     use crate::fiber::network::CHECK_CHANNELS_INTERVAL;
-    use crate::fiber::settle_tlc_set_command::expire_received_invoice_if_unfulfillable;
     use ckb_types::core::EpochNumberWithFraction;
 
     // Use a nonzero commitment_delay_epoch (30.5 epochs) and compute the expected off-chain cutoff
@@ -2621,15 +2696,11 @@ fn test_expiring_received_tlc_claim_preimage_toctou_and_negative_controls() {
 
 #[test]
 fn test_onchain_tlc_claimability_enforces_whole_second_safety_margin() {
-    use crate::fiber::settle_tlc_set_command::{
-        expire_received_invoice_if_unfulfillable, is_unresolved_onchain_tlc_claimable,
-        ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS,
-    };
     use fiber_types::CloseFlags;
 
     // Exact whole-second truncation & overflow boundaries.
     let fixed_now = 1_000_500u64;
-    let margin = ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS;
+    let margin = onchain_tlc_claim_safety_margin_default_ms();
     let cutoff_secs = fixed_now.saturating_add(margin).div_ceil(1000);
     assert!(!is_unresolved_onchain_tlc_claimable(
         cutoff_secs * 1000 + 999,
@@ -2645,10 +2716,7 @@ fn test_onchain_tlc_claimability_enforces_whole_second_safety_margin() {
     let now = now_timestamp_as_millis_u64();
     // Sub-second / inside safety margin must never be treated as claimable on-chain.
     assert!(!is_unresolved_onchain_tlc_claimable(now + 500, now));
-    assert!(!is_unresolved_onchain_tlc_claimable(
-        now + ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS,
-        now
-    ));
+    assert!(!is_unresolved_onchain_tlc_claimable(now + margin, now));
 
     // Verify both Open->Received (`onchain_complete`) and `expire_received_invoice_if_unfulfillable`
     // reject a force-closed awaiting-onchain TLC inside the safety margin.
@@ -2693,8 +2761,7 @@ fn test_onchain_tlc_claimability_enforces_whole_second_safety_margin() {
     let ch_safe = gen_rand_sha256_hash();
     let mut safe_state = create_test_channel_state_with_tlc(ch_safe, 1, 1000, safe_hash, None);
     safe_state.state = ChannelState::Closed(CloseFlags::WAITING_ONCHAIN_SETTLEMENT);
-    safe_state.tlc_state.received_tlcs.tlcs[0].expiry =
-        now + ONCHAIN_TLC_CLAIM_SAFETY_MARGIN_MS + 60_000;
+    safe_state.tlc_state.received_tlcs.tlcs[0].expiry = now + margin + 60_000;
     store.insert_channel_actor_state(safe_state);
     let cmd_safe = SettleTlcSetCommand::new(safe_hash, vec![], &store);
     let _ = cmd_safe.run();
@@ -2750,8 +2817,16 @@ fn test_onchain_tlc_claimability_respects_configured_watchtower_interval() {
     store.insert_channel_actor_state(closed_state);
 
     // Open invoice must NOT transition to Received via `onchain_complete`.
-    let cmd = SettleTlcSetCommand::new(payment_hash, vec![], &store)
-        .with_watchtower_check_interval_secs(interval_secs);
+    let options = SettleTlcOptions {
+        watchtower_check_interval_secs: interval_secs,
+        ..default_settle_tlc_options()
+    };
+    let cmd = SettleTlcSetCommand::new_hold_tlc_set_with_options(
+        payment_hash,
+        &store,
+        false,
+        options.clone(),
+    );
     let _ = cmd.run();
     assert_eq!(
         store.get_invoice_status(&payment_hash),
@@ -2762,10 +2837,6 @@ fn test_onchain_tlc_claimability_respects_configured_watchtower_interval() {
     store
         .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
         .unwrap();
-    let options = SettleTlcOptions {
-        watchtower_check_interval_secs: interval_secs,
-        ..Default::default()
-    };
     assert!(expire_received_invoice_if_unfulfillable_with_options(
         &store,
         payment_hash,
@@ -2787,8 +2858,12 @@ fn test_onchain_tlc_claimability_respects_configured_watchtower_interval() {
         now + onchain_tlc_claim_safety_margin_ms(interval_secs) + 60_000;
     store.insert_channel_actor_state(safe_state);
 
-    let cmd_safe = SettleTlcSetCommand::new(safe_hash, vec![], &store)
-        .with_watchtower_check_interval_secs(interval_secs);
+    let cmd_safe = SettleTlcSetCommand::new_hold_tlc_set_with_options(
+        safe_hash,
+        &store,
+        false,
+        options.clone(),
+    );
     let _ = cmd_safe.run();
     assert_eq!(
         store.get_invoice_status(&safe_hash),
@@ -2892,8 +2967,6 @@ fn test_onchain_fulfilled_invoice_reconciles_unapplied_announce_wait_ack_tlc() {
 
 #[test]
 fn test_expire_received_invoice_rejects_inconsistent_mpp_total_amount_and_zero_amount() {
-    use crate::fiber::settle_tlc_set_command::expire_received_invoice_if_unfulfillable;
-
     let now = now_timestamp_as_millis_u64();
     let future_expiry = now + 10_000_000;
     let hold_expire_at = now + 60_000;
@@ -3107,13 +3180,15 @@ fn test_inflight_fulfills_prevent_mpp_over_fulfillment() {
         .with_hold_tlc(payment_hash, ch2, 2);
 
     let in_flight_fulfills = HashSet::from([(ch2, 2)]);
-    let settlements = SettleTlcSetCommand::new_hold_tlc_set_excluding(
+    let settlements = SettleTlcSetCommand::new_hold_tlc_set_with_options(
         payment_hash,
         &store,
         true,
-        &HashSet::new(),
+        SettleTlcOptions {
+            in_flight_fulfills,
+            ..default_settle_tlc_options()
+        },
     )
-    .with_in_flight_fulfills(&in_flight_fulfills)
     .run();
 
     assert_eq!(settlements.len(), 1);
@@ -3127,8 +3202,6 @@ fn test_inflight_fulfills_prevent_mpp_over_fulfillment() {
 
 #[test]
 fn test_expire_received_invoice_rejects_expiring_inconsistent_mpp_shard() {
-    use crate::fiber::settle_tlc_set_command::expire_received_invoice_if_unfulfillable;
-
     let now = now_timestamp_as_millis_u64();
     let future_expiry = now + 10_000_000;
     let expiring_soon = now + 1_000;
