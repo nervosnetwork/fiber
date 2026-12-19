@@ -2049,11 +2049,50 @@ where
         code
     }
 
-    fn can_resplit_mpp_after_failure(session: &PaymentSession, need_to_retry: bool) -> bool {
+    fn remain_amount_after_attempt_failure(
+        session: &PaymentSession,
+        failed_attempt_id: u64,
+    ) -> u128 {
+        let active_amount = session
+            .active_attempts()
+            .into_iter()
+            .filter(|a| a.id != failed_attempt_id)
+            .map(|a| a.route.receiver_amount())
+            .sum::<u128>();
+        session.request.amount.saturating_sub(active_amount)
+    }
+
+    fn can_resplit_mpp_after_failure(
+        session: &PaymentSession,
+        failed_attempt_id: u64,
+        need_to_retry: bool,
+    ) -> bool {
         session.allow_mpp()
             && need_to_retry
             && !session.status.is_final()
+            && Self::remain_amount_after_attempt_failure(session, failed_attempt_id) > 0
             && session.retry_times() < session.try_limit
+    }
+
+    fn is_terminal_attempt_failure(
+        session: &PaymentSession,
+        attempt: &Attempt,
+        need_to_retry: bool,
+    ) -> bool {
+        if session.status.is_final() {
+            return false;
+        }
+        if !need_to_retry {
+            return true;
+        }
+        if !attempt.is_failed() {
+            return false;
+        }
+        if !session.allow_mpp() {
+            return true;
+        }
+        Self::remain_amount_after_attempt_failure(session, attempt.id) > 0
+            && session.retry_times() >= session.try_limit
     }
 
     fn decode_remove_tlc_fail(
@@ -2116,9 +2155,7 @@ where
         // persist `Failed` with `last_error` / `last_error_code` before updating the attempt.
         // `effective_status()` still reports `Inflight` while sibling channel work is live, and
         // `calc_payment_status()` still resolves to `Success` if a sibling fulfills.
-        let can_resplit_mpp = Self::can_resplit_mpp_after_failure(session, retryable);
-        let terminal_session =
-            (!retryable || (attempt.is_failed() && !can_resplit_mpp)) && !session.status.is_final();
+        let terminal_session = Self::is_terminal_attempt_failure(session, attempt, retryable);
         // Persist the terminal session decision before updating the attempt so a crash between
         // writes cannot restore a terminal failure as `Created` with 0 active attempts.
         if terminal_session {
@@ -2499,7 +2536,7 @@ where
 
                 if attempt.is_retrying() {
                     self.register_payment_retry(myself.clone(), state, Some(attempt.id));
-                } else if Self::can_resplit_mpp_after_failure(&session, need_to_retry) {
+                } else if Self::can_resplit_mpp_after_failure(&session, attempt.id, need_to_retry) {
                     self.register_payment_retry(myself.clone(), state, None);
                 }
             }
@@ -2569,6 +2606,7 @@ where
             already_processed = attempt.is_success();
         }
         let mut failed_error_code = local_error.map(|error| error.error_code);
+        let mut terminal_fail = false;
         let mut retry = if already_processed {
             if attempt.is_retrying() {
                 true
@@ -2584,7 +2622,9 @@ where
                             tlc_error,
                             route_index,
                         );
-                        Self::can_resplit_mpp_after_failure(&session, need_to_retry)
+                        terminal_fail =
+                            Self::is_terminal_attempt_failure(&session, &attempt, need_to_retry);
+                        Self::can_resplit_mpp_after_failure(&session, attempt.id, need_to_retry)
                     }
                     RemoveTlcReason::RemoveTlcFulfill(_) => false,
                 }
@@ -2648,8 +2688,11 @@ where
                         need_to_retry,
                     );
 
+                    // Terminal session persistence is already handled inside
+                    // `set_attempt_fail_with_error` via `is_terminal_attempt_failure`, so
+                    // `terminal_fail` stays false on the `!already_processed` path.
                     retry = attempt.is_retrying()
-                        || Self::can_resplit_mpp_after_failure(&session, need_to_retry);
+                        || Self::can_resplit_mpp_after_failure(&session, attempt.id, need_to_retry);
                 }
             }
         }
@@ -2667,16 +2710,19 @@ where
             }
         }
         if let Some(completion) = completion {
-            // Persist stop intent before acknowledging an exhausted or replayed failure.
+            // Persist stop intent before acknowledging a replayed terminal failure.
             // Reuse the existing session API without applying another attempt failure.
-            if let Some(attempt) = attempt_id.and_then(|id| self.store.get_attempt(session_key, id))
-            {
-                if attempt.is_failed() && !retry && !session.status.is_final() {
-                    self.set_payment_fail_with_error(
-                        &mut session,
-                        attempt.last_error.as_deref().unwrap_or_default(),
-                        failed_error_code,
-                    );
+            if terminal_fail {
+                if let Some(attempt) =
+                    attempt_id.and_then(|id| self.store.get_attempt(session_key, id))
+                {
+                    if attempt.is_failed() && !session.status.is_final() {
+                        self.set_payment_fail_with_error(
+                            &mut session,
+                            attempt.last_error.as_deref().unwrap_or_default(),
+                            failed_error_code,
+                        );
+                    }
                 }
             }
             // Record only after persistence; duplicates still receive the completion receipt.
