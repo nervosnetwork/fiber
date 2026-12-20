@@ -169,6 +169,10 @@ impl TryFrom<molecule_fiber::JitChannelRegister> for JitChannelRegister {
 /// Flag in `JitChannelRegisterV2::flags` requesting or acknowledging self-funded
 /// reserve carve-out with pre-broadcast preimage reveal.
 pub const JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE: u8 = 0x01;
+/// Flag in `JitChannelRegisterV2::flags` requesting or acknowledging that the
+/// JIT open fee is deducted from the receiver's first incoming payment rather
+/// than quoted to the payer via `Attribute::JitOpenFee`.
+pub const JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE: u8 = 0x02;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JitChannelRegisterV2 {
@@ -182,6 +186,10 @@ pub struct JitChannelRegisterV2 {
 impl JitChannelRegisterV2 {
     pub fn self_funded_reserve(&self) -> bool {
         (self.flags & JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE) != 0
+    }
+
+    pub fn receiver_pays_open_fee(&self) -> bool {
+        (self.flags & JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE) != 0
     }
 }
 

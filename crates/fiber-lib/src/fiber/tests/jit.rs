@@ -4061,12 +4061,13 @@ async fn test_jit_self_funded_reserve_open_without_allowlist_and_exact_accountin
     wait_jit_registration(&mut receiver, &mut lsp).await;
 
     let invoice = new_receiver_jit_invoice(&receiver, amount).await;
-    assert_eq!(invoice.jit_open_fee(), Some(open_fee));
+    assert_eq!(invoice.jit_open_fee(), None);
 
+    let max_fee = 20_000_000u128; // 0.2 CKB: satisfies trampoline min (0.15 CKB) while 10x below open_fee (2 CKB).
     let res = payer
         .send_payment(SendPaymentCommand {
             invoice: Some(invoice.to_string()),
-            max_fee_amount: Some(500_000_000),
+            max_fee_amount: Some(max_fee),
             ..Default::default()
         })
         .await
@@ -4088,13 +4089,18 @@ async fn test_jit_self_funded_reserve_open_without_allowlist_and_exact_accountin
     );
     assert_eq!(
         receiver.get_local_balance_from_channel(channel_id),
-        amount - reserve
+        amount - reserve - open_fee
     );
     assert_eq!(receiver_state.jit_reserve_credit_remaining, 0);
     assert_eq!(fund_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     let lsp_upstream_after = lsp.get_local_balance_from_channel(payer_lsp_chan);
-    assert_eq!(lsp_upstream_after - lsp_upstream_before, amount + open_fee);
+    let lsp_upstream_delta = lsp_upstream_after - lsp_upstream_before;
+    assert!(
+        lsp_upstream_delta >= amount && lsp_upstream_delta <= amount + max_fee,
+        "payer must NOT pay open_fee on top; expected [{amount}, {}], got {lsp_upstream_delta}",
+        amount + max_fee
+    );
 
     let sent_after = sent_txs.lock().expect("sent_txs lock").len();
     assert_eq!(
@@ -4239,10 +4245,11 @@ async fn test_jit_self_funded_reserve_falls_back_to_unsponsored_when_receiver_ha
     wait_jit_registration(&mut receiver, &mut lsp).await;
 
     let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    assert_eq!(invoice.jit_open_fee(), None);
     let res = payer
         .send_payment(SendPaymentCommand {
             invoice: Some(invoice.to_string()),
-            max_fee_amount: Some(500_000_000),
+            max_fee_amount: Some(20_000_000),
             ..Default::default()
         })
         .await
@@ -4254,8 +4261,8 @@ async fn test_jit_self_funded_reserve_falls_back_to_unsponsored_when_receiver_ha
     let channel_id = channels[0];
     assert_eq!(
         receiver.get_local_balance_from_channel(channel_id),
-        amount,
-        "funded receiver must receive 100% of invoice amount spendable in-channel"
+        amount - open_fee,
+        "funded receiver must fund its own reserve and pay open_fee via carve-out"
     );
     assert!(lsp.store.iter_pre_broadcast_jits().is_empty());
 }
@@ -4345,7 +4352,7 @@ async fn test_jit_self_funded_reserve_rejects_below_min_amount_and_hold_invoices
 
     // Verify one-time credit check helper: credit applies only once (0 after fulfill).
     let inv = new_receiver_jit_invoice(&receiver, 15_000_000_000).await;
-    assert_eq!(inv.jit_open_fee(), Some(open_fee));
+    assert_eq!(inv.jit_open_fee(), None);
     let tlc_info = fiber_types::TlcInfo {
         status: fiber_types::TlcStatus::Inbound(fiber_types::InboundTlcStatus::Committed),
         tlc_id: fiber_types::TLCId::Received(0),
@@ -4422,7 +4429,8 @@ async fn test_jit_reserve_carve_out_legacy_wire_compat() {
         max_amount: 50_000_000_000,
         open_fee: 200_000_000,
         min_amount: 11_000_000_000,
-        flags: crate::fiber::types::JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE,
+        flags: crate::fiber::types::JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE
+            | crate::fiber::types::JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE,
     };
     let encoded_v2 = crate::fiber::types::FiberMessage::jit_channel_register_v2(reg_v2.clone())
         .to_molecule_bytes();
@@ -4433,6 +4441,7 @@ async fn test_jit_reserve_carve_out_legacy_wire_compat() {
         crate::fiber::types::FiberMessage::JitChannelRegisterV2(ref inner) if inner == &reg_v2
     ));
     assert!(reg_v2.self_funded_reserve());
+    assert!(reg_v2.receiver_pays_open_fee());
 
     let _ = (&mut lsp, legacy_peer);
 }

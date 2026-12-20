@@ -502,3 +502,32 @@ fn classify_open_aborts_unregistered_peer_forging_reserve_carve_out() {
         JitInboundOpen::Abort(_)
     ));
 }
+
+#[test]
+fn self_funded_funding_amount_deducts_reserve_and_open_fee() {
+    let reserve = 10_000_000_000u128;
+    let open_fee = 200_000_000u128;
+    let max_funding = 100_000_000_000u128;
+
+    assert!(crate::fiber::jit::jit_self_funded_channel_funding_amount(
+        reserve + open_fee,
+        reserve,
+        reserve,
+        open_fee,
+        0,
+        max_funding,
+    )
+    .is_err());
+
+    let (funding_amount, tlc_amount) = crate::fiber::jit::jit_self_funded_channel_funding_amount(
+        15_000_000_000,
+        reserve,
+        reserve,
+        open_fee,
+        0,
+        max_funding,
+    )
+    .expect("valid carve-out");
+    assert_eq!(tlc_amount, 4_800_000_000);
+    assert_eq!(funding_amount, reserve + tlc_amount);
+}

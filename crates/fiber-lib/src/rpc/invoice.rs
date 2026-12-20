@@ -492,24 +492,41 @@ where
                         }
                         None => return error("network actor not initialized"),
                     };
-                    if invoice_udt.is_none() && terms.self_funded_reserve && !terms.has_ckb_channel
-                    {
-                        if params.payment_preimage.is_none() && params.payment_hash.is_some() {
-                            return error(
-                                "Self-funded reserve JIT invoices do not support hold invoices",
-                            );
-                        }
-                        if terms.min_amount > 0 && params.amount < terms.min_amount {
-                            return error(&format!(
-                                "Invoice amount is below the JIT minimum of {} shannons",
-                                terms.min_amount
-                            ));
+                    if invoice_udt.is_none() && !terms.has_ckb_channel {
+                        if terms.self_funded_reserve {
+                            if params.payment_preimage.is_none() && params.payment_hash.is_some() {
+                                return error(
+                                    "Self-funded reserve JIT invoices do not support hold invoices",
+                                );
+                            }
+                            if terms.min_amount > 0 && params.amount < terms.min_amount {
+                                return error(&format!(
+                                    "Invoice amount is below the JIT minimum of {} shannons",
+                                    terms.min_amount
+                                ));
+                            }
+                        } else if terms.receiver_pays_open_fee && terms.open_fee > 0 {
+                            if params.payment_preimage.is_none() && params.payment_hash.is_some() {
+                                return error(
+                                    "Receiver-paid open fee JIT invoices do not support hold invoices",
+                                );
+                            }
+                            let min_required =
+                                terms.min_amount.max(terms.open_fee.saturating_add(1));
+                            if params.amount < min_required {
+                                return error(&format!(
+                                    "Invoice amount is below the JIT minimum of {} shannons",
+                                    min_required
+                                ));
+                            }
                         }
                     }
-                    // A UDT invoice quotes 0. The CKB open fee is not added to the token amount.
+                    // A UDT invoice quotes 0. A receiver-paid V2 invoice also omits
+                    // JitOpenFee because the open fee is deducted from the receiver's
+                    // first incoming payment instead of added on the payer side.
                     // Omit JitOpenFee when open_fee == 0 so standard upstream v0.11.0-rc3 nodes
-                    // can decode and pay zero-fee JIT invoices via standard TrampolineRouteHint.
-                    let open_fee = if invoice_udt.is_some() {
+                    // can decode and pay via standard TrampolineRouteHint.
+                    let open_fee = if invoice_udt.is_some() || terms.receiver_pays_open_fee {
                         0
                     } else {
                         terms.open_fee

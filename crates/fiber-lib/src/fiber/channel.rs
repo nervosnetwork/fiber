@@ -501,6 +501,9 @@ pub struct ChannelEphemeralConfig {
     /// When true, this inbound channel was authorized as a JIT reserve-carve-out open
     /// from the registered LSP. Set only on the `JitInboundOpen::Accept` path.
     pub accept_jit_reserve_carve_out: bool,
+    /// One-time receiver-paid JIT open fee (in shannons) authorized on an inbound
+    /// `JitInboundOpen::Accept` CKB channel.
+    pub jit_open_fee_credit: u64,
 }
 
 impl Default for ChannelEphemeralConfig {
@@ -515,6 +518,7 @@ impl Default for ChannelEphemeralConfig {
             sponsor_remote_reserve_max_ckb: None,
             pre_broadcast_jit: false,
             accept_jit_reserve_carve_out: false,
+            jit_open_fee_credit: 0,
         }
     }
 }
@@ -2483,13 +2487,13 @@ where
             self.store_preimage(payment_hash, *payment_preimage);
             if state.jit_reserve_credit_remaining > 0 {
                 state.jit_reserve_credit_remaining = 0;
-                self.store
-                    .insert_jit_reserve_credit(PersistedJitReserveCredit {
-                        channel_id: state.id,
-                        reserve_credit_remaining: 0,
-                        awaiting_funding_confirmation: state.awaiting_funding_confirmation,
-                    });
                 if state.awaiting_funding_confirmation {
+                    self.store
+                        .insert_jit_reserve_credit(PersistedJitReserveCredit {
+                            channel_id: state.id,
+                            reserve_credit_remaining: 0,
+                            awaiting_funding_confirmation: true,
+                        });
                     if let Some(outpoint) = state.get_funding_transaction_outpoint() {
                         self.network
                             .send_message(FiberActorMessage::new_event(
@@ -2500,6 +2504,8 @@ where
                             ))
                             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
                     }
+                } else {
+                    self.store.delete_jit_reserve_credit(&state.id);
                 }
             }
         }
@@ -5248,6 +5254,7 @@ where
         param: AcceptChannelParameter,
         private_key: Privkey,
         accept_jit_reserve_carve_out: bool,
+        jit_open_fee_credit: u64,
     ) -> Result<Box<ChannelActorState>, ActorProcessingErr> {
         let AcceptChannelParameter {
             funding_amount: local_funding_amount,
@@ -5407,19 +5414,32 @@ where
         };
 
         let accept_message = FiberMessage::accept_channel_v2(accept_channel);
-        if open_channel.is_jit_reserve_carve_out() {
-            if !accept_jit_reserve_carve_out {
-                return Err(Box::new(ProcessingChannelError::InvalidParameter(
-                    "Unexpected JIT reserve carve-out flag on non-JIT channel".to_string(),
-                )));
-            }
-            state.jit_reserve_credit_remaining = local_reserved_ckb_amount;
-            state.awaiting_funding_confirmation = true;
+        if open_channel.is_jit_reserve_carve_out() && !accept_jit_reserve_carve_out {
+            return Err(Box::new(ProcessingChannelError::InvalidParameter(
+                "Unexpected JIT reserve carve-out flag on non-JIT channel".to_string(),
+            )));
+        }
+        let reserve_credit = if open_channel.is_jit_reserve_carve_out() {
+            local_reserved_ckb_amount
+        } else {
+            0
+        };
+        let total_credit = reserve_credit
+            .checked_add(jit_open_fee_credit)
+            .ok_or_else(|| {
+                ProcessingChannelError::InvalidParameter(
+                    "JIT reserve and open fee credit overflow".to_string(),
+                )
+            })?;
+        if total_credit > 0 || open_channel.is_jit_reserve_carve_out() {
+            let awaiting_conf = open_channel.is_jit_reserve_carve_out();
+            state.jit_reserve_credit_remaining = total_credit;
+            state.awaiting_funding_confirmation = awaiting_conf;
             self.store
                 .insert_jit_reserve_credit(PersistedJitReserveCredit {
                     channel_id: state.get_id(),
-                    reserve_credit_remaining: local_reserved_ckb_amount,
-                    awaiting_funding_confirmation: true,
+                    reserve_credit_remaining: total_credit,
+                    awaiting_funding_confirmation: awaiting_conf,
                 });
         }
         self.store.insert_channel_actor_state((*state).clone());
@@ -5807,6 +5827,7 @@ where
                 param,
                 args.private_key,
                 args.ephemeral_config.accept_jit_reserve_carve_out,
+                args.ephemeral_config.jit_open_fee_credit,
             )?,
             ChannelInitializationOperation::OpenChannel(param) => self.pre_start_open_channel(
                 param,

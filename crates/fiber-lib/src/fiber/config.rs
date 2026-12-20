@@ -895,11 +895,12 @@ impl FiberConfig {
                 return Err("jit_self_funded_reserve requires explicit jit_open_fee".to_string());
             }
             let min_reserve = u128::from(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT);
-            if self.jit_min_amount() <= min_reserve {
+            let min_required = min_reserve.saturating_add(self.jit_open_fee.unwrap_or(0));
+            if self.jit_min_amount() <= min_required {
                 return Err(format!(
-                    "jit_self_funded_reserve requires jit_min_amount ({}) > channel reserve ({})",
+                    "jit_self_funded_reserve requires jit_min_amount ({}) > channel reserve + jit_open_fee ({})",
                     self.jit_min_amount(),
-                    min_reserve
+                    min_required
                 ));
             }
             if self.jit_max_funding() > 0 && self.jit_max_funding() <= min_reserve * 2 {
