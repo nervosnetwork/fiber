@@ -13,8 +13,9 @@ use crate::fiber::network::{
 use crate::fiber::payment::{SendPaymentCommand, SendPaymentDataExt};
 use crate::fiber::types::Privkey;
 use crate::fiber::NetworkActorMessage;
+use crate::gen_rand_fiber_public_key;
 use crate::gen_rand_sha256_hash;
-use crate::invoice::{CkbInvoice, Currency, InvoiceBuilder};
+use crate::invoice::{CkbInvoice, Currency, InvoiceBuilder, PreimageStore};
 use crate::rpc::invoice::{InvoiceBackend, InvoiceRpcServerImpl, NewInvoiceParams};
 use crate::test_utils::{
     establish_channel_between_nodes, init_tracing, wait_for_network_graph_update,
@@ -2326,11 +2327,18 @@ impl crate::ckb::tests::test_utils::MockChainActorMiddleware for ZeroBalanceWall
         message: crate::ckb::CkbChainMessage,
         _state: &mut crate::ckb::tests::test_utils::MockChainActorState,
     ) -> Result<Option<crate::ckb::CkbChainMessage>, ractor::ActorProcessingErr> {
-        if let crate::ckb::CkbChainMessage::Fund(_tx, _request, reply) = message {
-            self.fund_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let _ = reply.send(Err(crate::ckb::FundingError::DeadCell));
-            return Ok(None);
+        match message {
+            crate::ckb::CkbChainMessage::Fund(_tx, _request, reply) => {
+                self.fund_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = reply.send(Err(crate::ckb::FundingError::DeadCell));
+                return Ok(None);
+            }
+            crate::ckb::CkbChainMessage::GetSpendableCkbBalance { reply, .. } => {
+                let _ = reply.send(Ok(0));
+                return Ok(None);
+            }
+            _ => {}
         }
         Ok(Some(message))
     }
@@ -3947,4 +3955,792 @@ async fn test_jit_queued_payment_drains_after_restart_when_orphan_open_becomes_r
         "P2 must reuse orphaned C1 instead of opening a second channel"
     );
     assert_eq!(receiver.get_local_balance_from_channel(channels[0]), 1_000);
+}
+
+#[derive(Clone, Debug)]
+struct SendTxRecorderMiddleware {
+    sent_tx_hashes: std::sync::Arc<std::sync::Mutex<Vec<Hash256>>>,
+}
+
+impl SendTxRecorderMiddleware {
+    fn new() -> (Self, std::sync::Arc<std::sync::Mutex<Vec<Hash256>>>) {
+        let sent_tx_hashes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Self {
+                sent_tx_hashes: sent_tx_hashes.clone(),
+            },
+            sent_tx_hashes,
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::ckb::tests::test_utils::MockChainActorMiddleware for SendTxRecorderMiddleware {
+    async fn handle(
+        &mut self,
+        _inner_self: ractor::ActorRef<crate::ckb::CkbChainMessage>,
+        message: crate::ckb::CkbChainMessage,
+        _state: &mut crate::ckb::tests::test_utils::MockChainActorState,
+    ) -> Result<Option<crate::ckb::CkbChainMessage>, ractor::ActorProcessingErr> {
+        if let crate::ckb::CkbChainMessage::SendTx(ref tx, _) = message {
+            self.sent_tx_hashes
+                .lock()
+                .expect("sent_tx_hashes lock")
+                .push(tx.hash().into());
+        }
+        Ok(Some(message))
+    }
+
+    fn clone_box(&self) -> Box<dyn crate::ckb::tests::test_utils::MockChainActorMiddleware> {
+        Box::new(self.clone())
+    }
+}
+
+#[tokio::test]
+async fn test_jit_self_funded_reserve_open_without_allowlist_and_exact_accounting() {
+    init_tracing();
+
+    let open_fee = 200_000_000u128; // 2 CKB
+    let min_amount = 11_000_000_000u128; // 110 CKB
+    let amount = 15_000_000_000u128; // 150 CKB
+    let (tx_recorder, sent_txs) = SendTxRecorderMiddleware::new();
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-carve-out-lsp".to_string()))
+            .mock_chain_actor_middleware(Box::new(tx_recorder))
+            .fiber_config_updater(move |config| {
+                config.jit_service_enabled = Some(true);
+                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit_open_fee = Some(open_fee);
+                config.jit_min_amount = Some(min_amount);
+                config.jit_self_funded_reserve = Some(true);
+                config.jit_preimage_timeout_seconds = Some(15);
+                config.jit_max_inflight_opens_per_ip = Some(2);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+    assert!(lsp.fiber_config.jit_sponsor_allowed_peers().is_none());
+
+    let mut payer = NetworkNode::new_with_node_name("jit-carve-out-payer").await;
+    let (middleware, fund_calls) = ZeroBalanceWalletMiddleware::new();
+    let hex_pk = hex::encode(lsp.pubkey.serialize());
+    let mut receiver = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-carve-out-receiver".to_string()))
+            .mock_chain_actor_middleware(Box::new(middleware))
+            .fiber_config_updater(move |config| {
+                config.jit_lsp_pubkey = Some(hex_pk);
+                config.jit_max_amount = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u128::MAX);
+            })
+            .build(),
+    )
+    .await;
+
+    payer.connect_to(&mut lsp).await;
+    let (payer_lsp_chan, _) = establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    let lsp_upstream_before = lsp.get_local_balance_from_channel(payer_lsp_chan);
+    let sent_before = sent_txs.lock().expect("sent_txs lock").len();
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    assert_eq!(invoice.jit_open_fee(), Some(open_fee));
+
+    let res = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(500_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send payment");
+    let payment_hash = res.payment_hash;
+    payer.wait_until_success(payment_hash).await;
+
+    let channels = channel_ids_with_peer(&receiver, lsp.pubkey);
+    assert_eq!(channels.len(), 1);
+    let channel_id = channels[0];
+
+    let receiver_state = receiver.get_channel_actor_state(channel_id);
+    let lsp_state = lsp.get_channel_actor_state(channel_id);
+    let reserve = u128::from(receiver_state.local_reserved_ckb_amount);
+    assert!(reserve > 0);
+    assert_eq!(
+        receiver_state.local_reserved_ckb_amount,
+        lsp_state.remote_reserved_ckb_amount
+    );
+    assert_eq!(
+        receiver.get_local_balance_from_channel(channel_id),
+        amount - reserve
+    );
+    assert_eq!(receiver_state.jit_reserve_credit_remaining, 0);
+    assert_eq!(fund_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let lsp_upstream_after = lsp.get_local_balance_from_channel(payer_lsp_chan);
+    assert_eq!(lsp_upstream_after - lsp_upstream_before, amount + open_fee);
+
+    let sent_after = sent_txs.lock().expect("sent_txs lock").len();
+    assert_eq!(
+        sent_after,
+        sent_before + 1,
+        "funding tx must be broadcast once after preimage"
+    );
+}
+
+#[tokio::test]
+async fn test_jit_self_funded_reserve_aborts_without_broadcast_on_preimage_refusal_or_timeout() {
+    init_tracing();
+
+    let open_fee = 200_000_000u128;
+    let min_amount = 11_000_000_000u128;
+    let amount = 15_000_000_000u128;
+    let (tx_recorder, sent_txs) = SendTxRecorderMiddleware::new();
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-abort-lsp".to_string()))
+            .mock_chain_actor_middleware(Box::new(tx_recorder))
+            .fiber_config_updater(move |config| {
+                config.jit_service_enabled = Some(true);
+                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit_open_fee = Some(open_fee);
+                config.jit_min_amount = Some(min_amount);
+                config.jit_self_funded_reserve = Some(true);
+                config.jit_preimage_timeout_seconds = Some(15);
+                config.jit_open_failure_cooldown_seconds = Some(30);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+
+    let mut payer = NetworkNode::new_with_node_name("jit-abort-payer").await;
+    let (middleware, _) = ZeroBalanceWalletMiddleware::new();
+    let hex_pk = hex::encode(lsp.pubkey.serialize());
+    let mut receiver = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-abort-receiver".to_string()))
+            .mock_chain_actor_middleware(Box::new(middleware))
+            .fiber_config_updater(move |config| {
+                config.jit_lsp_pubkey = Some(hex_pk);
+                config.jit_max_amount = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u128::MAX);
+            })
+            .build(),
+    )
+    .await;
+
+    payer.connect_to(&mut lsp).await;
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    let payment_hash = *invoice.payment_hash();
+    // Simulate a receiver refusing to reveal the preimage.
+    receiver.store.remove_preimage(&payment_hash);
+    let sent_before = sent_txs.lock().expect("sent_txs lock").len();
+
+    let res = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(500_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send payment");
+    payer.wait_until_failed(res.payment_hash).await;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let sent_after = sent_txs.lock().expect("sent_txs lock").len();
+    assert_eq!(
+        sent_after, sent_before,
+        "LSP must NOT broadcast funding tx when receiver refuses preimage"
+    );
+    assert!(
+        lsp.store.iter_pre_broadcast_jits().is_empty(),
+        "pre-broadcast JIT record must be cleaned up on abort"
+    );
+    assert!(
+        channel_ids_with_peer(&lsp, receiver.pubkey).is_empty(),
+        "aborted pre-broadcast channel must be removed"
+    );
+}
+
+#[tokio::test]
+async fn test_jit_self_funded_reserve_falls_back_to_unsponsored_when_receiver_has_ckb() {
+    init_tracing();
+
+    let open_fee = 200_000_000u128;
+    let min_amount = 11_000_000_000u128;
+    let amount = 15_000_000_000u128;
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-fallback-lsp".to_string()))
+            .fiber_config_updater(move |config| {
+                config.jit_service_enabled = Some(true);
+                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit_open_fee = Some(open_fee);
+                config.jit_min_amount = Some(min_amount);
+                config.jit_self_funded_reserve = Some(true);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+    let mut payer = NetworkNode::new_with_node_name("jit-fallback-payer").await;
+    let mut receiver = start_jit_receiver(lsp.pubkey).await;
+
+    payer.connect_to(&mut lsp).await;
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    let res = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(500_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send payment");
+    payer.wait_until_success(res.payment_hash).await;
+
+    let channels = channel_ids_with_peer(&receiver, lsp.pubkey);
+    assert_eq!(channels.len(), 1);
+    let channel_id = channels[0];
+    assert_eq!(
+        receiver.get_local_balance_from_channel(channel_id),
+        amount,
+        "funded receiver must receive 100% of invoice amount spendable in-channel"
+    );
+    assert!(lsp.store.iter_pre_broadcast_jits().is_empty());
+}
+
+#[tokio::test]
+async fn test_jit_self_funded_reserve_rejects_below_min_amount_and_hold_invoices() {
+    init_tracing();
+
+    let open_fee = 200_000_000u128;
+    let min_amount = 11_000_000_000u128;
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-invoice-rules-lsp".to_string()))
+            .fiber_config_updater(move |config| {
+                config.jit_service_enabled = Some(true);
+                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit_open_fee = Some(open_fee);
+                config.jit_min_amount = Some(min_amount);
+                config.jit_self_funded_reserve = Some(true);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+    let (middleware, _) = ZeroBalanceWalletMiddleware::new();
+    let hex_pk = hex::encode(lsp.pubkey.serialize());
+    let mut receiver = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-invoice-rules-receiver".to_string()))
+            .mock_chain_actor_middleware(Box::new(middleware))
+            .fiber_config_updater(move |config| {
+                config.jit_lsp_pubkey = Some(hex_pk);
+                config.jit_max_amount = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u128::MAX);
+            })
+            .build(),
+    )
+    .await;
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let rpc = InvoiceBackend::new_fiber(
+        receiver.store.clone(),
+        Some(FiberActorRef::from_network(&receiver.network_actor)),
+        Some(receiver.fiber_config.clone()),
+    );
+
+    let below_min = rpc
+        .new_invoice(NewInvoiceParams {
+            amount: min_amount - 1,
+            description: Some("too small".to_string()),
+            currency: fiber_json_types::Currency::Fibd,
+            payment_preimage: Some(gen_rand_sha256_hash().into()),
+            payment_hash: None,
+            expiry: None,
+            fallback_address: None,
+            final_expiry_delta: None,
+            udt_type_script: None,
+            hash_algorithm: None,
+            allow_mpp: None,
+            allow_trampoline_routing: None,
+        })
+        .await;
+    assert!(below_min.is_err(), "below jit_min_amount must be rejected");
+
+    let hold_inv = rpc
+        .new_invoice(NewInvoiceParams {
+            amount: min_amount,
+            description: Some("hold".to_string()),
+            currency: fiber_json_types::Currency::Fibd,
+            payment_preimage: None,
+            payment_hash: Some(gen_rand_sha256_hash().into()),
+            expiry: None,
+            fallback_address: None,
+            final_expiry_delta: None,
+            udt_type_script: None,
+            hash_algorithm: None,
+            allow_mpp: None,
+            allow_trampoline_routing: None,
+        })
+        .await;
+    assert!(
+        hold_inv.is_err(),
+        "hold invoice must be rejected for self-funded reserve JIT"
+    );
+
+    // Verify one-time credit check helper: credit applies only once (0 after fulfill).
+    let inv = new_receiver_jit_invoice(&receiver, 15_000_000_000).await;
+    assert_eq!(inv.jit_open_fee(), Some(open_fee));
+    let tlc_info = fiber_types::TlcInfo {
+        status: fiber_types::TlcStatus::Inbound(fiber_types::InboundTlcStatus::Committed),
+        tlc_id: fiber_types::TLCId::Received(0),
+        amount: 5_000_000_000,
+        payment_hash: *inv.payment_hash(),
+        total_amount: None,
+        payment_secret: None,
+        attempt_id: None,
+        expiry: 0,
+        hash_algorithm: fiber_types::HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: [0u8; 32],
+        is_trampoline_hop: false,
+        created_at: fiber_types::CommitmentNumbers::default(),
+        removed_reason: None,
+        forwarding_tlc: None,
+        upstream_tlc_key: None,
+        removed_confirmed_at: None,
+        applied_flags: fiber_types::AppliedFlags::empty(),
+    };
+    assert!(crate::utils::payment::is_invoice_fulfilled_with_jit_credit(
+        &inv,
+        std::iter::once(&tlc_info),
+        10_000_000_000,
+    ));
+    assert!(
+        !crate::utils::payment::is_invoice_fulfilled_with_jit_credit(
+            &inv,
+            std::iter::once(&tlc_info),
+            0,
+        )
+    );
+}
+
+#[tokio::test]
+async fn test_jit_reserve_carve_out_legacy_wire_compat() {
+    init_tracing();
+
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-legacy-lsp".to_string()))
+            .fiber_config_updater(|config| {
+                config.jit_service_enabled = Some(true);
+                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit_open_fee = Some(200_000_000);
+                config.jit_min_amount = Some(11_000_000_000);
+                config.jit_self_funded_reserve = Some(true);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+    let legacy_peer = gen_rand_fiber_public_key();
+    let mut legacy_features = fiber_types::FeatureVector::default();
+    legacy_features.set_jit_channel_optional();
+    assert!(!legacy_features.supports_jit_reserve_carve_out());
+
+    let reg = crate::fiber::types::JitChannelRegister {
+        funding_udt_type_script: None,
+        max_amount: 50_000_000_000,
+        open_fee: 0,
+    };
+    let encoded =
+        crate::fiber::types::FiberMessage::jit_channel_register(reg.clone()).to_molecule_bytes();
+    let decoded = crate::fiber::types::FiberMessage::from_molecule_slice(&encoded)
+        .expect("decode legacy JitChannelRegister");
+    assert!(matches!(
+        decoded,
+        crate::fiber::types::FiberMessage::JitChannelRegister(ref inner) if inner == &reg
+    ));
+
+    let reg_v2 = crate::fiber::types::JitChannelRegisterV2 {
+        funding_udt_type_script: None,
+        max_amount: 50_000_000_000,
+        open_fee: 200_000_000,
+        min_amount: 11_000_000_000,
+        flags: crate::fiber::types::JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE,
+    };
+    let encoded_v2 = crate::fiber::types::FiberMessage::jit_channel_register_v2(reg_v2.clone())
+        .to_molecule_bytes();
+    let decoded_v2 = crate::fiber::types::FiberMessage::from_molecule_slice(&encoded_v2)
+        .expect("decode JitChannelRegisterV2");
+    assert!(matches!(
+        decoded_v2,
+        crate::fiber::types::FiberMessage::JitChannelRegisterV2(ref inner) if inner == &reg_v2
+    ));
+    assert!(reg_v2.self_funded_reserve());
+
+    let _ = (&mut lsp, legacy_peer);
+}
+
+#[tokio::test]
+async fn test_jit_pre_broadcast_crash_recovery() {
+    init_tracing();
+
+    let (tx_recorder, sent_txs) = SendTxRecorderMiddleware::new();
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-crash-recovery-lsp".to_string()))
+            .mock_chain_actor_middleware(Box::new(tx_recorder))
+            .fiber_config_updater(|config| {
+                config.jit_service_enabled = Some(true);
+                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit_open_fee = Some(200_000_000);
+                config.jit_min_amount = Some(11_000_000_000);
+                config.jit_self_funded_reserve = Some(true);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+
+    let peer_unauth = gen_rand_fiber_public_key();
+    let unauth_ch = gen_rand_sha256_hash();
+    let unauth_pay = gen_rand_sha256_hash();
+    lsp.store
+        .insert_pre_broadcast_jit(fiber_types::PersistedPreBroadcastJit {
+            channel_id: unauth_ch,
+            peer: peer_unauth,
+            payment_hash: unauth_pay,
+            reserve_ckb: 10_000_000_000,
+            broadcast_authorized: false,
+            preimage: None,
+        });
+
+    let peer_auth = gen_rand_fiber_public_key();
+    let auth_ch = gen_rand_sha256_hash();
+    let auth_pay = gen_rand_sha256_hash();
+    let auth_tx = ckb_types::core::TransactionBuilder::default()
+        .output(
+            ckb_types::packed::CellOutput::new_builder()
+                .capacity(ckb_types::core::Capacity::shannons(10_000_000_000).pack())
+                .build(),
+        )
+        .output_data(ckb_types::packed::Bytes::default())
+        .build()
+        .data();
+    let auth_tx_hash: Hash256 = auth_tx.calc_tx_hash().into();
+    let mut auth_state =
+        <crate::fiber::channel::ChannelActorState as crate::store::sample::StoreSample>::samples(1)
+            .into_iter()
+            .next()
+            .expect("sample channel state");
+    auth_state.id = auth_ch;
+    auth_state.state = ChannelState::AwaitingChannelReady(
+        fiber_types::AwaitingChannelReadyFlags::OUR_CHANNEL_READY,
+    );
+    auth_state.funding_tx = Some(auth_tx);
+    auth_state.funding_tx_confirmed_at = None;
+    lsp.store.insert_channel_actor_state(auth_state.clone());
+    auth_state.state = ChannelState::ChannelReady;
+    lsp.store.insert_channel_actor_state(auth_state);
+    lsp.store
+        .insert_pre_broadcast_jit(fiber_types::PersistedPreBroadcastJit {
+            channel_id: auth_ch,
+            peer: peer_auth,
+            payment_hash: auth_pay,
+            reserve_ckb: 10_000_000_000,
+            broadcast_authorized: true,
+            preimage: Some(gen_rand_sha256_hash()),
+        });
+
+    lsp.restart().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert!(
+        lsp.store.get_pre_broadcast_jit(&unauth_ch).is_none(),
+        "unauthorized pre-broadcast record must be deleted on restart"
+    );
+    let sent = sent_txs.lock().expect("sent_txs lock").clone();
+    assert!(
+        sent.contains(&auth_tx_hash),
+        "authorized pre-broadcast funding tx must be re-broadcast on restart"
+    );
+}
+
+#[tokio::test]
+async fn test_jit_non_lsp_peer_cannot_forge_reserve_carve_out() {
+    init_tracing();
+
+    let mut victim = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-carve-out-victim".to_string()))
+            .fiber_config_updater(|config| {
+                config.auto_accept_channel_ckb_funding_amount = Some(10_000_000_000);
+                config.open_channel_auto_accept_min_ckb_funding_amount = Some(10_000_000_000);
+            })
+            .build(),
+    )
+    .await;
+    let mut attacker = NetworkNode::new_with_node_name("jit-carve-out-attacker").await;
+    attacker.connect_to(&mut victim).await;
+
+    let temp_channel_id = gen_rand_sha256_hash();
+    let nonce = musig2::SecNonce::build(crate::gen_rand_fiber_private_key().as_ref())
+        .build()
+        .public_nonce();
+    let forged_open = crate::fiber::types::OpenChannelV2 {
+        chain_hash: crate::fiber::network::get_chain_hash(),
+        channel_id: temp_channel_id,
+        funding_udt_type_script: None,
+        funding_amount: 20_000_000_000,
+        shutdown_script: ckb_types::packed::Script::default(),
+        reserved_ckb_amount: 10_000_000_000,
+        funding_fee_rate: crate::fiber::channel::DEFAULT_FEE_RATE,
+        commitment_fee_rate: crate::fiber::channel::DEFAULT_COMMITMENT_FEE_RATE,
+        commitment_delay_epoch: ckb_types::core::EpochNumberWithFraction::new(1, 0, 1).full_value(),
+        max_tlc_value_in_flight: u128::MAX,
+        max_tlc_number_in_flight: 10,
+        funding_pubkey: gen_rand_fiber_public_key(),
+        tlc_basepoint: gen_rand_fiber_public_key(),
+        first_per_commitment_point: gen_rand_fiber_public_key(),
+        second_per_commitment_point: gen_rand_fiber_public_key(),
+        channel_announcement_nonce: None,
+        initial_commitment_nonce: nonce,
+        channel_flags: crate::fiber::types::ChannelFlags::JIT_RESERVE_CARVE_OUT,
+        channel_features: 1,
+    };
+
+    attacker
+        .network_actor
+        .send_message(NetworkActorMessage::new_command(
+            FiberActorCommand::SendFiberMessage(
+                crate::fiber::network::FiberMessageWithTarget::new(
+                    victim.pubkey,
+                    crate::fiber::types::FiberMessage::open_channel_v2(forged_open),
+                ),
+            ),
+        ))
+        .expect("send forged OpenChannelV2");
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(
+        channel_ids_with_peer(&victim, attacker.pubkey).is_empty(),
+        "victim must not accept a forged JIT_RESERVE_CARVE_OUT channel from a non-LSP peer"
+    );
+    assert!(
+        victim
+            .store
+            .get_jit_reserve_credit(&temp_channel_id)
+            .is_none(),
+        "victim must not persist reserve credit for a forged open"
+    );
+    assert!(
+        victim
+            .store
+            .get_channel_states(Some(attacker.pubkey))
+            .is_empty(),
+        "victim must not persist any channel state for a forged open"
+    );
+}
+
+#[tokio::test]
+async fn test_jit_self_funded_receiver_recovers_confirmation_after_restart_without_tx_signatures() {
+    init_tracing();
+
+    let open_fee = 200_000_000u128;
+    let min_amount = 11_000_000_000u128;
+    let amount = 15_000_000_000u128;
+    let mut lsp = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-restart-lsp".to_string()))
+            .fiber_config_updater(move |config| {
+                config.jit_service_enabled = Some(true);
+                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
+                config.jit_open_fee = Some(open_fee);
+                config.jit_min_amount = Some(min_amount);
+                config.jit_self_funded_reserve = Some(true);
+                config.jit_preimage_timeout_seconds = Some(15);
+                config.jit_max_inflight_opens_per_ip = Some(2);
+                config.tlc_min_value = Some(500);
+            })
+            .build(),
+    )
+    .await;
+    let mut payer = NetworkNode::new_with_node_name("jit-restart-payer").await;
+    let (middleware, _) = ZeroBalanceWalletMiddleware::new();
+    let hex_pk = hex::encode(lsp.pubkey.serialize());
+    let mut receiver = NetworkNode::new_with_config(
+        NetworkNodeConfigBuilder::new()
+            .node_name(Some("jit-restart-receiver".to_string()))
+            .mock_chain_actor_middleware(Box::new(middleware))
+            .fiber_config_updater(move |config| {
+                config.jit_lsp_pubkey = Some(hex_pk);
+                config.jit_max_amount = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u128::MAX);
+            })
+            .build(),
+    )
+    .await;
+
+    payer.connect_to(&mut lsp).await;
+    establish_channel_between_nodes(
+        &mut payer,
+        &mut lsp,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: HUGE_CKB_AMOUNT,
+            node_b_funding_amount: HUGE_CKB_AMOUNT,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 1).await;
+    wait_until_node_supports_trampoline_routing(&payer, &lsp).await;
+
+    receiver.connect_to(&mut lsp).await;
+    wait_jit_registration(&mut receiver, &mut lsp).await;
+
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    let res = payer
+        .send_payment(SendPaymentCommand {
+            invoice: Some(invoice.to_string()),
+            max_fee_amount: Some(500_000_000),
+            ..Default::default()
+        })
+        .await
+        .expect("send payment");
+    payer.wait_until_success(res.payment_hash).await;
+
+    let channels = channel_ids_with_peer(&receiver, lsp.pubkey);
+    assert_eq!(channels.len(), 1);
+    let channel_id = channels[0];
+
+    // Wait for the initial funding tx to commit on the shared mock chain.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if receiver
+            .get_channel_actor_state(channel_id)
+            .funding_tx_confirmed_at
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "initial funding tx did not confirm on receiver"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Simulate a crash where the receiver revealed the preimage (credit = 0),
+    // missed `TxSignatures` (empty witnesses), and restarted before seeing confirmation.
+    receiver.stop().await;
+    let mut channel_state = receiver.get_channel_actor_state(channel_id);
+    let funding_tx = channel_state
+        .funding_tx
+        .clone()
+        .expect("real JIT channel must have funding_tx");
+    let unsigned_tx = funding_tx
+        .clone()
+        .as_builder()
+        .witnesses(ckb_types::packed::BytesVec::default())
+        .build();
+    channel_state.funding_tx = Some(unsigned_tx);
+    channel_state.funding_tx_confirmed_at = None;
+    receiver.store.insert_channel_actor_state(channel_state);
+    receiver
+        .store
+        .insert_jit_reserve_credit(fiber_types::PersistedJitReserveCredit {
+            channel_id,
+            reserve_credit_remaining: 0,
+            awaiting_funding_confirmation: true,
+        });
+
+    receiver.start().await;
+
+    // `NetworkNode::start` creates a fresh in-memory `MockChainState`, so re-commit
+    // the exact funding tx on the restarted node's mock chain to simulate it confirming
+    // while the receiver never stored `TxSignatures` witnesses.
+    let tx_status = receiver
+        .submit_tx(ckb_types::prelude::IntoTransactionView::into_view(
+            funding_tx,
+        ))
+        .await;
+    assert!(
+        matches!(tx_status, ckb_types::core::tx_pool::TxStatus::Committed(..)),
+        "funding tx must commit on restarted mock chain, got {tx_status:?}"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let credit = receiver.store.get_jit_reserve_credit(&channel_id);
+        let confirmed = receiver
+            .store
+            .get_channel_actor_state(&channel_id)
+            .and_then(|state| state.funding_tx_confirmed_at.clone());
+        if credit.is_none() && confirmed.is_some() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "receiver did not confirm pre-broadcast JIT channel after restart (credit={credit:?}, confirmed={confirmed:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

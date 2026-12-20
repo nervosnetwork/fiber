@@ -41,8 +41,8 @@ use fiber_types::{
     Attempt, AttemptStatus, BroadcastMessage, BroadcastMessageID, ChannelData,
     ChannelImmutableData, ChannelMutableData, ChannelOpenRecord, ChannelState, Cursor, Direction,
     Hash256, PaymentCustomRecords, PaymentSession, PaymentStatus, PersistedJit,
-    PersistentNetworkActorState, Pubkey, SettlementData, ShutdownSettlementRecord, TLCId,
-    TimedResult, CURSOR_SIZE,
+    PersistedJitReserveCredit, PersistedPreBroadcastJit, PersistentNetworkActorState, Pubkey,
+    SettlementData, ShutdownSettlementRecord, TLCId, TimedResult, CURSOR_SIZE,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use fiber_types::{CchOrder, CchReceiveBtcOrderCreation, CchSendBtcOrderCreation};
@@ -838,6 +838,20 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
             JIT_TRACKING_PREFIX => {
                 check_deserialization::<PersistedJit>(&value, "JIT_TRACKING_PREFIX", &mut errors);
             }
+            JIT_PRE_BROADCAST_PREFIX => {
+                check_deserialization::<PersistedPreBroadcastJit>(
+                    &value,
+                    "JIT_PRE_BROADCAST_PREFIX",
+                    &mut errors,
+                );
+            }
+            JIT_RESERVE_CREDIT_PREFIX => {
+                check_deserialization::<PersistedJitReserveCredit>(
+                    &value,
+                    "JIT_RESERVE_CREDIT_PREFIX",
+                    &mut errors,
+                );
+            }
             PUBLIC_KEY_NETWORK_ACTOR_STATE_PREFIX => {
                 check_deserialization::<PersistentNetworkActorState>(
                     &value,
@@ -1021,6 +1035,8 @@ pub enum KeyValue {
     CchSendBtcOrderCreation(Hash256, CchSendBtcOrderCreation),
     ChannelOpenRecord(Hash256, ChannelOpenRecord),
     JitTracking(PersistedJit),
+    PreBroadcastJit(PersistedPreBroadcastJit),
+    JitReserveCredit(PersistedJitReserveCredit),
 }
 
 /// Recorded store changes.
@@ -1194,6 +1210,12 @@ impl StoreKeyValue for KeyValue {
                 [&[CHANNEL_OPEN_RECORD_PREFIX], channel_id.as_ref()].concat()
             }
             KeyValue::JitTracking(_) => vec![JIT_TRACKING_PREFIX],
+            KeyValue::PreBroadcastJit(record) => {
+                [&[JIT_PRE_BROADCAST_PREFIX], record.channel_id.as_ref()].concat()
+            }
+            KeyValue::JitReserveCredit(record) => {
+                [&[JIT_RESERVE_CREDIT_PREFIX], record.channel_id.as_ref()].concat()
+            }
         }
     }
 
@@ -1250,6 +1272,8 @@ impl StoreKeyValue for KeyValue {
             }
             KeyValue::ChannelOpenRecord(_, record) => serialize_to_vec(record, "ChannelOpenRecord"),
             KeyValue::JitTracking(tracking) => serialize_to_vec(tracking, "JitTracking"),
+            KeyValue::PreBroadcastJit(record) => serialize_to_vec(record, "PreBroadcastJit"),
+            KeyValue::JitReserveCredit(record) => serialize_to_vec(record, "JitReserveCredit"),
         }
     }
 }
@@ -1747,6 +1771,55 @@ impl ChannelActorStateStore for Store {
 
     fn delete_channel_actor_state(&self, id: &Hash256) {
         self.channel_states().delete(id)
+    }
+
+    fn get_pre_broadcast_jit(&self, channel_id: &Hash256) -> Option<PersistedPreBroadcastJit> {
+        let key = [&[JIT_PRE_BROADCAST_PREFIX], channel_id.as_ref()].concat();
+        self.get(key)
+            .map(|value| deserialize_from(value.as_ref(), "PreBroadcastJit"))
+    }
+
+    fn insert_pre_broadcast_jit(&self, record: PersistedPreBroadcastJit) {
+        let mut batch = self.batch();
+        let kv = KeyValue::PreBroadcastJit(record);
+        batch.put(kv.key(), kv.value());
+        batch.commit();
+    }
+
+    fn delete_pre_broadcast_jit(&self, channel_id: &Hash256) {
+        let key = [&[JIT_PRE_BROADCAST_PREFIX], channel_id.as_ref()].concat();
+        let mut batch = self.batch();
+        batch.delete(key);
+        batch.commit();
+    }
+
+    fn iter_pre_broadcast_jits(&self) -> Vec<PersistedPreBroadcastJit> {
+        self.prefix_iterator(vec![JIT_PRE_BROADCAST_PREFIX])
+            .filter_map(|(key, value)| {
+                (key.first() == Some(&JIT_PRE_BROADCAST_PREFIX))
+                    .then(|| deserialize_from(value.as_ref(), "PreBroadcastJit"))
+            })
+            .collect()
+    }
+
+    fn get_jit_reserve_credit(&self, channel_id: &Hash256) -> Option<PersistedJitReserveCredit> {
+        let key = [&[JIT_RESERVE_CREDIT_PREFIX], channel_id.as_ref()].concat();
+        self.get(key)
+            .map(|value| deserialize_from(value.as_ref(), "JitReserveCredit"))
+    }
+
+    fn insert_jit_reserve_credit(&self, record: PersistedJitReserveCredit) {
+        let mut batch = self.batch();
+        let kv = KeyValue::JitReserveCredit(record);
+        batch.put(kv.key(), kv.value());
+        batch.commit();
+    }
+
+    fn delete_jit_reserve_credit(&self, channel_id: &Hash256) {
+        let key = [&[JIT_RESERVE_CREDIT_PREFIX], channel_id.as_ref()].concat();
+        let mut batch = self.batch();
+        batch.delete(key);
+        batch.commit();
     }
 
     fn get_channel_ids_by_pubkey(&self, pubkey: &Pubkey) -> Vec<Hash256> {

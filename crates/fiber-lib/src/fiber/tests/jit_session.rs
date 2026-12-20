@@ -53,7 +53,8 @@ fn inbound_cushion_stays_inside_the_registered_maximum() {
             funding_udt_type_script: None,
             max_amount: 100,
             open_fee: 0,
-        },
+        }
+        .into(),
     );
     assert_eq!(session.inbound_cushion_within_registration(&peer, 100), 0);
     assert_eq!(session.inbound_cushion_within_registration(&peer, 80), 20);
@@ -73,7 +74,8 @@ fn inbound_cushion_stays_inside_the_registered_maximum() {
             funding_udt_type_script: Some(Script::default()),
             max_amount: 100,
             open_fee: 0,
-        },
+        }
+        .into(),
     );
     assert_eq!(
         session.inbound_cushion_within_registration(&udt_peer, 40),
@@ -480,4 +482,23 @@ fn sponsor_state_persists_reconciles_and_restores() {
     assert!(!restored.has_sponsored_channel(&channel2));
     assert!(restored.peer_eligible_for_sponsor(&peer3, 15_000, false));
     assert!(!restored.peer_eligible_for_sponsor(&peer3, 15_001, false));
+}
+
+#[test]
+fn classify_open_aborts_unregistered_peer_forging_reserve_carve_out() {
+    let other_lsp = gen_rand_fiber_public_key();
+    let attacker = gen_rand_fiber_public_key();
+    let forged = inbound_open(50, ChannelFlags::JIT_RESERVE_CARVE_OUT, false);
+
+    let no_jit = JitSession::new(JitChannelConfig::default());
+    assert!(matches!(
+        no_jit.classify_open(attacker, &forged, false),
+        JitInboundOpen::Abort(_)
+    ));
+
+    let with_other_lsp = capped_session(other_lsp);
+    assert!(matches!(
+        with_other_lsp.classify_open(attacker, &forged, false),
+        JitInboundOpen::Abort(_)
+    ));
 }

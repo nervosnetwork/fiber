@@ -235,6 +235,17 @@ table JitChannelRegister {
     open_fee: Uint128,
 }
 
+// Extended JIT registration when both peers advertise `JIT_RESERVE_CARVE_OUT`.
+// `min_amount` is the liquidity node's minimum payment for first JIT open (receiver sends 0).
+// `flags` bit 0 (0x01) requests/acknowledges self-funded reserve carve-out with pre-broadcast reveal.
+table JitChannelRegisterV2 {
+    funding_udt_type_script: ScriptOpt,
+    max_amount: Uint128,
+    open_fee: Uint128,
+    min_amount: Uint128,
+    flags: byte,
+}
+
 // Removed V1 message IDs remain reserved; never renumber the wire protocol.
 union FiberMessage {
     Init: 0,
@@ -257,6 +268,7 @@ union FiberMessage {
     ClosingSignedV2: 26,
     TxCompleteV2: 27,
     JitChannelRegister: 28,
+    JitChannelRegisterV2: 29,
 }
 
 option PaymentPreimageOpt (Byte32);

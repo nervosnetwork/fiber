@@ -601,6 +601,12 @@ impl Actor for MockChainActor {
             GetFundingSourceLockScript(reply) => {
                 let _ = reply.send(None);
             }
+            GetSpendableCkbBalance {
+                min_capacity,
+                reply,
+            } => {
+                let _ = reply.send(Ok(min_capacity));
+            }
             AddFundingTx(_) | RemoveFundingTx(_) | CommitFundingTx(..) => {
                 // ignore
             }

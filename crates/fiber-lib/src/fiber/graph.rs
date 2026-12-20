@@ -198,7 +198,11 @@ impl TryFrom<&ChannelActorState> for ChannelInfo {
             return Err("Channel outpoint is not set".to_string());
         };
 
-        let timestamp = state.must_get_funding_transaction_timestamp();
+        let timestamp = state
+            .funding_tx_confirmed_at
+            .as_ref()
+            .map(|(_, _, ts)| *ts)
+            .unwrap_or_else(|| state.local_tlc_info.timestamp);
         let capacity = state
             .checked_liquid_capacity()
             .map_err(|err| err.to_string())?;

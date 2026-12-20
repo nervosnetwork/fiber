@@ -246,6 +246,7 @@ pub mod feature_bits {
         // more features, please note that base bit must be defined as increasing odd numbers
         CHANNEL_V2, 7;
         JIT_CHANNEL, 9;
+        JIT_RESERVE_CARVE_OUT, 11;
     }
 }
 

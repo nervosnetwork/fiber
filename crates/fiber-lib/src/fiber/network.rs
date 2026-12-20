@@ -23,6 +23,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display};
+use std::net::IpAddr;
 #[cfg(test)]
 use std::num::NonZeroUsize;
 use std::str::FromStr;
@@ -70,11 +71,12 @@ use super::gossip::{
 };
 use super::graph::{ChannelInfo, NetworkGraph, NetworkGraphStateStore, OwnedChannelUpdateEvent};
 use super::jit::{
-    channel_confirmation_slack_ms, jit_channel_funding_amount, JitInboundOpen, JitSession,
+    channel_confirmation_slack_ms, jit_channel_funding_amount,
+    jit_self_funded_channel_funding_amount, JitInboundOpen, JitRegistration, JitSession,
 };
 use super::types::{
     BroadcastMessageWithTimestamp, FiberMessage, ForwardTlcResult, GossipMessage, Init,
-    JitChannelRegister, OpenChannelV2,
+    JitChannelRegister, JitChannelRegisterV2, OpenChannelV2, JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE,
 };
 use super::{
     FiberConfig, InFlightCkbTxActor, InFlightCkbTxActorArguments, InFlightCkbTxActorMessage,
@@ -86,7 +88,10 @@ use crate::ckb::config::UdtCfgInfosExt;
 use crate::ckb::contracts::{
     check_udt_script, get_udt_info, get_udt_whitelist, is_udt_type_auto_accept,
 };
-use crate::ckb::{CkbChainMessage, FundingError, FundingRequest, FundingTx, GetShutdownTxResponse};
+use crate::ckb::{
+    is_secp_sighash_placeholder_witness, CkbChainMessage, FundingError, FundingRequest, FundingTx,
+    GetShutdownTxResponse,
+};
 use crate::fiber::channel::{
     derive_temp_channel_id_from_tlc_key, tlc_expiry_delay, AddTlcResponse, ChannelActorState,
     ChannelEphemeralConfig, ChannelInitializationOperation, OfflineChannelRestoreMode,
@@ -140,10 +145,10 @@ use fiber_types::{
     ChannelOpenSignerMaterial, ChannelOpeningStatus, ChannelState, ChannelTlcInfo, CloseFlags,
     EcdsaSignature, EntityHex, FeatureVector, Hash256, InMemorySigner, NegotiatingFundingFlags,
     NodeAnnouncement, PaymentCustomRecords, PaymentSession, PaymentStatus,
-    PeeledPaymentOnionPacket, PersistentNetworkActorState, PrevTlcInfo, Privkey, Pubkey,
-    PublicChannelInfo, RemoveTlcFulfill, RemoveTlcReason, RetryableTlcOperation, RevocationData,
-    RouterHop, SettlementData, ShutdownSettlementRecord, ShuttingDownFlags, TLCId, TlcErr,
-    TlcErrPacket, TlcErrorCode, UdtCfgInfos, WatchChannelKeys, NO_SHARED_SECRET,
+    PeeledPaymentOnionPacket, PersistedPreBroadcastJit, PersistentNetworkActorState, PrevTlcInfo,
+    Privkey, Pubkey, PublicChannelInfo, RemoveTlcFulfill, RemoveTlcReason, RetryableTlcOperation,
+    RevocationData, RouterHop, SettlementData, ShutdownSettlementRecord, ShuttingDownFlags, TLCId,
+    TlcErr, TlcErrPacket, TlcErrorCode, UdtCfgInfos, WatchChannelKeys, NO_SHARED_SECRET,
 };
 
 pub const FIBER_PROTOCOL_ID: ProtocolId = ProtocolId::new(42);
@@ -977,6 +982,23 @@ pub enum OnChainTlcRemoveCompletion {
     },
 }
 
+/// Terms returned by the network actor when building a JIT invoice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JitInvoiceTerms {
+    pub open_fee: u128,
+    pub min_amount: u128,
+    pub self_funded_reserve: bool,
+    pub has_ckb_channel: bool,
+}
+
+fn extract_ip_from_multiaddr(addr: &Multiaddr) -> Option<IpAddr> {
+    addr.iter().find_map(|proto| match proto {
+        Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
+        Protocol::Ip6(ip) => Some(IpAddr::V6(ip)),
+        _ => None,
+    })
+}
+
 /// Commands owned by the public P2P runtime.
 ///
 /// A hosted tenant actor never accepts this type, which prevents public peer,
@@ -1123,9 +1145,13 @@ pub enum FiberActorCommand {
     /// Open a JIT channel for a trampoline payment that has no route.
     MaybeOpenJitChannel(Hash256, Pubkey),
     /// Funding transaction for an open planned by `MaybeOpenJitChannel`.
-    OpenPlannedJitChannel(Hash256, OpenChannelCommand),
-    /// Open fee confirmed by the liquidity node, for a JIT invoice.
-    GetJitInvoiceTerms(RpcReplyPort<Result<u128, String>>),
+    /// The third field carries the carved-out receiver reserve (shannons) for
+    /// self-funded reserve pre-broadcast JIT channels.
+    OpenPlannedJitChannel(Hash256, OpenChannelCommand, Option<u64>),
+    /// Timeout waiting for receiver preimage on a pre-broadcast JIT channel.
+    PreBroadcastJitTimeout(Hash256, Hash256),
+    /// Open fee and carve-out policy confirmed by the liquidity node, for a JIT invoice.
+    GetJitInvoiceTerms(RpcReplyPort<Result<JitInvoiceTerms, String>>),
     /// A received TLC was removed. Drop a JIT open that was waiting on it.
     JitUpstreamTlcRemoved(Hash256),
     // Open a channel to a peer.
@@ -1538,6 +1564,10 @@ pub enum FiberActorEvent {
     /// for confirmation or input double-spends without broadcasting it before signatures are complete.
     ExternalFundingTransactionSubmitted(OutPoint, Hash256, Vec<OutPoint>),
 
+    /// Watch a post-preimage pre-broadcast JIT funding transaction for confirmation
+    /// without broadcasting it (e.g. when the receiver has not yet received `TxSignatures`).
+    WatchPreBroadcastJitFunding(OutPoint, Hash256),
+
     /// A funding transaction has been confirmed. The transaction was included in the
     /// block with the given transaction index, and the timestamp in the block header.
     FundingTransactionConfirmed(OutPoint, H256, u32, u64),
@@ -1909,6 +1939,7 @@ where
             network,
             p2p_peers: Default::default(),
             p2p_peer_features: Default::default(),
+            p2p_peer_ips: Default::default(),
             in_process_peers: Default::default(),
             peer_channel_index,
             channels: Default::default(),
@@ -1937,6 +1968,8 @@ where
                 paused_ack_peer_response_wait_ms: 0,
                 paused_close_peer_response_wait_ms: 0,
                 sponsor_remote_reserve_max_ckb: None,
+                pre_broadcast_jit: false,
+                accept_jit_reserve_carve_out: false,
             },
             inflight_payments: Default::default(),
             pending_trampoline_settlements: Default::default(),
@@ -2163,7 +2196,15 @@ where
                 return Err(Error::InvalidPeerMessage("unexpected Init".to_string()));
             }
             FiberMessage::JitChannelRegister(register) => {
-                if state.on_jit_channel_register(peer_pubkey, register) {
+                if state.on_jit_channel_register(peer_pubkey, JitRegistration::from(register)) {
+                    let network_graph = self.network_graph.clone();
+                    state
+                        .resume_waiting_jit_payments(&myself, peer_pubkey, network_graph)
+                        .await;
+                }
+            }
+            FiberMessage::JitChannelRegisterV2(register) => {
+                if state.on_jit_channel_register(peer_pubkey, JitRegistration::from(register)) {
                     let network_graph = self.network_graph.clone();
                     state
                         .resume_waiting_jit_payments(&myself, peer_pubkey, network_graph)
@@ -2214,7 +2255,13 @@ where
                                             tlc_fee_proportional_millionths: None,
                                             tlc_expiry_delta: None,
                                         };
-                                        match state.create_inbound_channel(accept_channel).await {
+                                        match state
+                                            .create_inbound_channel_with_jit_carve_out(
+                                                accept_channel,
+                                                open_channel.is_jit_reserve_carve_out(),
+                                            )
+                                            .await
+                                        {
                                             Ok(_) => {}
                                             Err(
                                                 err @ ProcessingChannelError::InvalidParameter(_),
@@ -2379,6 +2426,7 @@ where
             }
             event @ (FiberActorEvent::FundingTransactionPending(..)
             | FiberActorEvent::ExternalFundingTransactionSubmitted(..)
+            | FiberActorEvent::WatchPreBroadcastJitFunding(..)
             | FiberActorEvent::FundingTransactionConfirmed(..)
             | FiberActorEvent::FundingTransactionFailed { .. }
             | FiberActorEvent::ClosingTransactionPending(..)
@@ -2652,6 +2700,11 @@ where
                             _ => {}
                         }
                     }
+                    if session.as_ref().map(|s| s.status) == Some(PaymentStatus::Failed) {
+                        state
+                            .abort_unbroadcast_pre_broadcast_jits_for_payment(payment_hash)
+                            .await;
+                    }
                     state.finish_jit_payment(payment_hash).await;
                     state
                         .drain_jit_pumps(&myself, self.network_graph.clone())
@@ -2894,6 +2947,9 @@ where
                 {
                     error!("Failed to watch external funding transaction: {}", err);
                 }
+            }
+            FiberActorEvent::WatchPreBroadcastJitFunding(outpoint, channel_id) => {
+                Box::pin(state.watch_pre_broadcast_jit_funding(channel_id, outpoint)).await;
             }
             FiberActorEvent::FundingTransactionConfirmed(
                 outpoint,
@@ -3618,6 +3674,7 @@ where
             | FiberActorCommand::BuildPaymentRouter(..)
             | FiberActorCommand::MaybeOpenJitChannel(..)
             | FiberActorCommand::OpenPlannedJitChannel(..)
+            | FiberActorCommand::PreBroadcastJitTimeout(..)
             | FiberActorCommand::GetJitInvoiceTerms(..)
             | FiberActorCommand::JitUpstreamTlcRemoved(..)) => {
                 Box::pin(self.handle_payment_command(myself, state, command))
@@ -4189,10 +4246,28 @@ where
                     .maybe_open_jit_channel(&myself, payment_hash, target, network_graph)
                     .await;
             }
-            FiberActorCommand::OpenPlannedJitChannel(payment_hash, open_channel) => {
+            FiberActorCommand::OpenPlannedJitChannel(
+                payment_hash,
+                open_channel,
+                pre_broadcast_reserve_ckb,
+            ) => {
                 let network_graph = self.network_graph.clone();
                 state
-                    .open_planned_jit_channel(&myself, payment_hash, open_channel, network_graph)
+                    .open_planned_jit_channel(
+                        &myself,
+                        payment_hash,
+                        open_channel,
+                        pre_broadcast_reserve_ckb,
+                        network_graph,
+                    )
+                    .await;
+            }
+            FiberActorCommand::PreBroadcastJitTimeout(channel_id, payment_hash) => {
+                state
+                    .handle_pre_broadcast_jit_timeout(channel_id, payment_hash)
+                    .await;
+                state
+                    .drain_jit_pumps(&myself, self.network_graph.clone())
                     .await;
             }
             FiberActorCommand::GetJitInvoiceTerms(reply) => {
@@ -4201,7 +4276,29 @@ where
                 } else {
                     "JIT liquidity node has not confirmed the open fee"
                 };
-                let _ = reply.send(state.jit.lsp_open_fee().ok_or_else(|| err.to_string()));
+                let has_ckb_channel = state.jit.lsp_pubkey().is_some_and(|lsp| {
+                    state
+                        .peer_channel_index
+                        .get_channels(&lsp)
+                        .into_iter()
+                        .flatten()
+                        .any(|channel_id| {
+                            state
+                                .store
+                                .get_channel_actor_state(&channel_id)
+                                .is_some_and(|ch| {
+                                    ch.funding_udt_type_script.is_none()
+                                        && ch.state == ChannelState::ChannelReady
+                                })
+                        })
+                });
+                let terms = state.jit.lsp_open_fee().map(|open_fee| JitInvoiceTerms {
+                    open_fee,
+                    min_amount: state.jit.lsp_min_amount().unwrap_or(0),
+                    self_funded_reserve: state.jit.lsp_self_funded_reserve(),
+                    has_ckb_channel,
+                });
+                let _ = reply.send(terms.ok_or_else(|| err.to_string()));
             }
             FiberActorCommand::JitUpstreamTlcRemoved(payment_hash) => {
                 if state.jit_payment_depends_on_upstream(payment_hash)
@@ -7233,6 +7330,58 @@ where
             }
         }
 
+        if has_partial_witnesses && state.jit.is_pre_broadcast_channel(&channel_id) {
+            let Some(peer) = state.peer_channel_index.get_peer_by_channel_id(&channel_id) else {
+                warn!("Pre-broadcast JIT channel {channel_id:?} missing peer mapping");
+                return Ok(());
+            };
+            let Some(payment_hash) = state.jit.open_payment(&peer) else {
+                warn!("Pre-broadcast JIT channel {channel_id:?} missing payment hash");
+                return Ok(());
+            };
+            let Some(reserve_ckb) = state.jit.reserve_ckb_for_payment(&payment_hash) else {
+                warn!("Pre-broadcast JIT channel {channel_id:?} missing reserve_ckb");
+                return Ok(());
+            };
+            match call_t!(
+                channel_actor,
+                |reply| ChannelActorMessage::Command(ChannelCommand::EnterPreBroadcastJitReady {
+                    payment_hash,
+                    reserve_ckb,
+                    reply,
+                }),
+                PEER_CHANNEL_RESPONSE_TIMEOUT
+            ) {
+                Ok(Ok(())) => {
+                    let timeout_secs = state.jit.config().preimage_timeout_seconds;
+                    debug!(
+                        channel_id = ?channel_id,
+                        payment_hash = ?payment_hash,
+                        reserve_ckb,
+                        timeout_secs,
+                        "Entered pre-broadcast JIT ready state; withholding funding tx until preimage"
+                    );
+                    myself.send_after(Duration::from_secs(timeout_secs), move || {
+                        FiberActorMessage::new_command(FiberActorCommand::PreBroadcastJitTimeout(
+                            channel_id,
+                            payment_hash,
+                        ))
+                    });
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        "Failed to enter pre-broadcast JIT ready for channel {channel_id:?}: {err}"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        "Failed to send EnterPreBroadcastJitReady to channel {channel_id:?}: {err}"
+                    );
+                }
+            }
+            return Ok(());
+        }
+
         if has_partial_witnesses {
             let outpoint = funding_tx
                 .output_pts_iter()
@@ -7824,6 +7973,7 @@ pub struct FiberActorState<S, C> {
     // admission policy and reconnect state remain in `PublicNetworkRuntimeState`.
     p2p_peers: HashMap<Pubkey, P2pFiberPeer>,
     p2p_peer_features: HashMap<Pubkey, FeatureVector>,
+    p2p_peer_ips: HashMap<Pubkey, IpAddr>,
     in_process_peers: HashMap<Pubkey, InProcessPeer>,
     peer_channel_index: PeerChannelIndex,
     channels: HashMap<Hash256, ActorRef<ChannelActorMessage>>,
@@ -8286,6 +8436,7 @@ where
         self.public.peer_session_map.remove(&pubkey);
         self.fiber.p2p_peers.remove(&pubkey);
         self.fiber.p2p_peer_features.remove(&pubkey);
+        self.fiber.p2p_peer_ips.remove(&pubkey);
         self.public
             .peer_message_policy
             .lock()
@@ -8425,6 +8576,9 @@ where
         self.fiber
             .p2p_peer_features
             .insert(peer_pubkey, init_msg.features.clone());
+        if let Some(ip) = extract_ip_from_multiaddr(&info.address) {
+            self.fiber.p2p_peer_ips.insert(peer_pubkey, ip);
+        }
         info.features = Some(init_msg.features);
         debug_event!(FiberActorRef::from_network(&myself), "PeerInit");
         self.fiber
@@ -8474,6 +8628,8 @@ where
                     .expect(ASSUME_NETWORK_ACTOR_ALIVE);
             }
         }
+        self.fiber
+            .replay_authorized_pre_broadcast_tx_signatures(peer_pubkey);
         Ok(())
     }
 }
@@ -8916,7 +9072,7 @@ where
         open_channel: OpenChannelCommand,
         network_graph: Arc<RwLock<NetworkGraph<S>>>,
     ) -> Result<(ActorRef<ChannelActorMessage>, Hash256), ProcessingChannelError> {
-        self.create_outbound_channel_with_sponsor(open_channel, network_graph, None, None)
+        self.create_outbound_channel_with_sponsor(open_channel, network_graph, None, None, false)
             .await
     }
 
@@ -8926,6 +9082,7 @@ where
         network_graph: Arc<RwLock<NetworkGraph<S>>>,
         sponsor_remote_reserve_max_ckb: Option<u64>,
         funding_timeout_override: Option<u64>,
+        pre_broadcast_jit: bool,
     ) -> Result<(ActorRef<ChannelActorMessage>, Hash256), ProcessingChannelError> {
         // Enforce the signing boundary here as internal actor calls bypass the RPC allowlist.
         if self.network.public_network.is_none() {
@@ -9044,6 +9201,7 @@ where
                     funding_timeout_seconds: funding_timeout_override
                         .unwrap_or(self.channel_ephemeral_config.funding_timeout_seconds),
                     sponsor_remote_reserve_max_ckb,
+                    pre_broadcast_jit,
                     ..self.channel_ephemeral_config.clone()
                 },
                 private_key: self.private_key.clone(),
@@ -9223,6 +9381,15 @@ where
         &mut self,
         accept_channel: AcceptChannelCommand,
     ) -> Result<(ActorRef<ChannelActorMessage>, Hash256, Hash256), ProcessingChannelError> {
+        self.create_inbound_channel_with_jit_carve_out(accept_channel, false)
+            .await
+    }
+
+    async fn create_inbound_channel_with_jit_carve_out(
+        &mut self,
+        accept_channel: AcceptChannelCommand,
+        accept_jit_reserve_carve_out: bool,
+    ) -> Result<(ActorRef<ChannelActorMessage>, Hash256, Hash256), ProcessingChannelError> {
         if self.network.public_network.is_none() {
             return Err(ProcessingChannelError::InvalidParameter(
                 "hosted tenants do not accept inbound channels".into(),
@@ -9319,7 +9486,10 @@ where
                         .unwrap_or(MAX_TLC_NUMBER_IN_FLIGHT),
                     max_tlc_value_in_flight: max_tlc_value_in_flight.unwrap_or(u128::MAX),
                 }),
-                ephemeral_config: self.channel_ephemeral_config.clone(),
+                ephemeral_config: ChannelEphemeralConfig {
+                    accept_jit_reserve_carve_out,
+                    ..self.channel_ephemeral_config.clone()
+                },
                 private_key: self.private_key.clone(),
             },
             network.clone().get_cell(),
@@ -9442,10 +9612,20 @@ where
         self.store
             .get_channel_actor_state(channel_id)
             .is_some_and(|channel_state| {
-                channel_state.has_submitted_local_external_funding()
+                (channel_state.has_submitted_local_external_funding()
                     && channel_state.funding_tx_confirmed_at.is_none()
                     && !channel_state.is_ready()
-                    && !channel_state.is_closed()
+                    && !channel_state.is_closed())
+                    || (channel_state.state == ChannelState::ChannelReady
+                        && channel_state.funding_tx_confirmed_at.is_none()
+                        && (self
+                            .store
+                            .get_jit_reserve_credit(channel_id)
+                            .is_some_and(|c| c.awaiting_funding_confirmation)
+                            || self
+                                .store
+                                .get_pre_broadcast_jit(channel_id)
+                                .is_some_and(|p| p.broadcast_authorized)))
             })
     }
 
@@ -10051,7 +10231,32 @@ where
             self.channels.insert(channel_id, channel.clone());
         }
         if let Some(outpoint) = channel_actor_state.get_funding_transaction_outpoint() {
-            self.outpoint_channel_map.insert(outpoint, channel_id);
+            self.outpoint_channel_map
+                .insert(outpoint.clone(), channel_id);
+            if channel_actor_state.state == ChannelState::ChannelReady
+                && channel_actor_state.funding_tx_confirmed_at.is_none()
+                && self
+                    .store
+                    .get_jit_reserve_credit(&channel_id)
+                    .is_some_and(|credit| {
+                        credit.awaiting_funding_confirmation && credit.reserve_credit_remaining == 0
+                    })
+            {
+                let complete_funding_tx = channel_actor_state.funding_tx.clone().filter(|tx| {
+                    let witnesses = tx.witnesses();
+                    !witnesses.is_empty()
+                        && !witnesses
+                            .into_iter()
+                            .any(|w| is_secp_sighash_placeholder_witness(&w.raw_data()))
+                });
+                if let Some(funding_tx) = complete_funding_tx {
+                    self.on_funding_transaction_pending(channel_id, funding_tx, outpoint)
+                        .await;
+                } else {
+                    self.watch_pre_broadcast_jit_funding(channel_id, outpoint)
+                        .await;
+                }
+            }
         }
         if is_pending_channel_state(&channel_actor_state.state) {
             self.peer_channel_index.mark_channel_opening(channel_id);
@@ -10949,6 +11154,13 @@ where
         session: &PaymentSession,
         last_error_packet: Option<&TlcErrPacket>,
     ) {
+        // Pre-broadcast self-funded reserve JIT: durably authorize and broadcast
+        // the withheld funding tx ONLY after we have the receiver's valid preimage,
+        // and BEFORE settling upstream so both direct and hosted settlement paths
+        // secure preimage-backed channel funding on chain first.
+        if session.status == PaymentStatus::Success {
+            self.maybe_broadcast_pre_broadcast_jit(session).await;
+        }
         let payment_hash = session.request.payment_hash;
         let settlement = self
             .settle_trampoline_payment(session, last_error_packet, None)
@@ -11309,6 +11521,7 @@ where
     ) -> Result<(), ActorProcessingErr> {
         let payment_hashes = state.restore_persisted_offline_channels().await;
         state.restore_persisted_jit();
+        state.recover_pre_broadcast_jits().await;
         myself.send_interval(CHECK_CHANNELS_INTERVAL, || {
             FiberActorMessage::new_command(FiberActorCommand::CheckChannels)
         });
@@ -11768,6 +11981,7 @@ where
     ) -> Result<(), ActorProcessingErr> {
         let payment_hashes = state.fiber.restore_persisted_offline_channels().await;
         state.fiber.restore_persisted_jit();
+        state.fiber.recover_pre_broadcast_jits().await;
 
         // MAINTAINING_CONNECTIONS_INTERVAL is long, we need to trigger when start
         myself
@@ -12560,6 +12774,21 @@ where
                 }
                 return;
             };
+            // Carve the receiver's refundable cell reserve out of the initial
+            // forwarded TLC amount exactly once. The inner trampoline onion keeps
+            // the full invoice amount so the receiver verifies
+            // `add_tlc.amount + jit_reserve_credit_remaining == final_amount`.
+            if let Some(pb) = self.store.get_pre_broadcast_jit(&channel_id) {
+                if pb.payment_hash == payment_hash && !pb.broadcast_authorized {
+                    if let Some(mut session) = self.store.get_payment_session(payment_hash) {
+                        session.request.amount = session
+                            .request
+                            .amount
+                            .saturating_sub(u128::from(pb.reserve_ckb));
+                        self.store.insert_payment_session(session);
+                    }
+                }
+            }
             self.jit.reserve_channel(*peer, channel_id, payment_hash);
             self.dispatch_ready_jit_payment(myself, *peer, payment_hash, network_graph)
                 .await;
@@ -13046,16 +13275,17 @@ where
         target: Pubkey,
         network_graph: Arc<RwLock<NetworkGraph<S>>>,
     ) {
-        if let Some(open_channel) = Box::pin(self.start_jit_channel_for_payment(
-            myself,
-            payment_hash,
-            target,
-            network_graph.clone(),
-        ))
+        if let Some((open_channel, pre_broadcast_reserve_ckb)) = Box::pin(
+            self.start_jit_channel_for_payment(myself, payment_hash, target, network_graph.clone()),
+        )
         .await
         {
             let _ = myself.send_message(FiberActorMessage::new_command(
-                FiberActorCommand::OpenPlannedJitChannel(payment_hash, open_channel),
+                FiberActorCommand::OpenPlannedJitChannel(
+                    payment_hash,
+                    open_channel,
+                    pre_broadcast_reserve_ckb,
+                ),
             ));
         }
         self.drain_jit_pumps(myself, network_graph).await;
@@ -13080,16 +13310,21 @@ where
             let Some(payment_hash) = self.jit.front_queued(&peer) else {
                 continue;
             };
-            if let Some(open_channel) = Box::pin(self.start_jit_channel_for_payment(
-                myself,
-                payment_hash,
-                peer,
-                network_graph.clone(),
-            ))
-            .await
+            if let Some((open_channel, pre_broadcast_reserve_ckb)) =
+                Box::pin(self.start_jit_channel_for_payment(
+                    myself,
+                    payment_hash,
+                    peer,
+                    network_graph.clone(),
+                ))
+                .await
             {
                 let _ = myself.send_message(FiberActorMessage::new_command(
-                    FiberActorCommand::OpenPlannedJitChannel(payment_hash, open_channel),
+                    FiberActorCommand::OpenPlannedJitChannel(
+                        payment_hash,
+                        open_channel,
+                        pre_broadcast_reserve_ckb,
+                    ),
                 ));
             }
         }
@@ -13105,7 +13340,7 @@ where
         payment_hash: Hash256,
         target: Pubkey,
         network_graph: Arc<RwLock<NetworkGraph<S>>>,
-    ) -> Option<OpenChannelCommand> {
+    ) -> Option<(OpenChannelCommand, Option<u64>)> {
         let Some(session) = self.store.get_payment_session(payment_hash) else {
             self.finish_jit_payment(payment_hash).await;
             return None;
@@ -13266,27 +13501,55 @@ where
             }
         }
 
-        let (funding_amount, funding_udt_type_script) = if let Some(script) = asset.clone() {
-            if self.jit.config().udt_type_script.as_ref() != Some(&script) {
-                self.fail_jit_payment(payment_hash, "JIT UDT script is not configured")
+        let (funding_amount, funding_udt_type_script, pre_broadcast_reserve_ckb) =
+            if let Some(script) = asset.clone() {
+                if self.jit.config().udt_type_script.as_ref() != Some(&script) {
+                    self.fail_jit_payment(payment_hash, "JIT UDT script is not configured")
+                        .await;
+                    return None;
+                }
+                if !check_udt_script(&script) {
+                    self.fail_jit_payment(payment_hash, "JIT UDT script is not in udt_whitelist")
+                        .await;
+                    return None;
+                }
+                if amount > self.jit.config().udt_max_funding {
+                    self.fail_jit_payment(payment_hash, "JIT funding amount exceeds maximum")
+                        .await;
+                    return None;
+                }
+                // funding_amount is the token count. The CKB locked for the cell is
+                // the protocol reserved capacity, checked against the configured budget.
+                let reserved =
+                    match reserved_capacity(&self.default_shutdown_script, &Some(script.clone())) {
+                        Ok(capacity) => capacity.as_u64(),
+                        Err(err) => {
+                            self.fail_jit_payment(
+                                payment_hash,
+                                &format!("failed to compute JIT reserved capacity: {err}"),
+                            )
+                            .await;
+                            return None;
+                        }
+                    };
+                let required_ckb_capacity =
+                    if self.peer_will_be_sponsored_for_reserve(&target, reserved) {
+                        reserved.saturating_mul(2)
+                    } else {
+                        reserved
+                    };
+                if required_ckb_capacity > self.jit.config().udt_ckb_capacity {
+                    self.fail_jit_payment(
+                        payment_hash,
+                        "JIT UDT cell capacity exceeds configured CKB capacity",
+                    )
                     .await;
-                return None;
-            }
-            if !check_udt_script(&script) {
-                self.fail_jit_payment(payment_hash, "JIT UDT script is not in udt_whitelist")
-                    .await;
-                return None;
-            }
-            if amount > self.jit.config().udt_max_funding {
-                self.fail_jit_payment(payment_hash, "JIT funding amount exceeds maximum")
-                    .await;
-                return None;
-            }
-            // funding_amount is the token count. The CKB locked for the cell is
-            // the protocol reserved capacity, checked against the configured budget.
-            let reserved =
-                match reserved_capacity(&self.default_shutdown_script, &Some(script.clone())) {
-                    Ok(capacity) => capacity.as_u64(),
+                    return None;
+                }
+                (amount, Some(script), None)
+            } else {
+                let reserved = match reserved_capacity(&self.default_shutdown_script, &None) {
+                    Ok(capacity) => capacity.as_u64() as u128,
                     Err(err) => {
                         self.fail_jit_payment(
                             payment_hash,
@@ -13296,57 +13559,67 @@ where
                         return None;
                     }
                 };
-            let required_ckb_capacity =
-                if self.peer_will_be_sponsored_for_reserve(&target, reserved) {
-                    reserved.saturating_mul(2)
+                if self.jit.peer_requests_self_funded_reserve(&target) {
+                    let cushion = self
+                        .jit
+                        .inbound_cushion_within_registration(&target, amount);
+                    match jit_self_funded_channel_funding_amount(
+                        amount,
+                        reserved,
+                        reserved,
+                        cushion,
+                        self.jit.config().max_funding,
+                    ) {
+                        Ok((funding_amount, tlc_amount)) => {
+                            if tlc_amount < self.tlc_min_value {
+                                self.fail_jit_payment(
+                                    payment_hash,
+                                    "amount after JIT reserve carve-out is below tlc_min_value",
+                                )
+                                .await;
+                                return None;
+                            }
+                            (funding_amount, None, Some(reserved as u64))
+                        }
+                        Err(reason) => {
+                            self.fail_jit_payment(payment_hash, reason).await;
+                            return None;
+                        }
+                    }
                 } else {
-                    reserved
-                };
-            if required_ckb_capacity > self.jit.config().udt_ckb_capacity {
-                self.fail_jit_payment(
-                    payment_hash,
-                    "JIT UDT cell capacity exceeds configured CKB capacity",
-                )
-                .await;
-                return None;
-            }
-            (amount, Some(script))
-        } else {
-            let reserved = match reserved_capacity(&self.default_shutdown_script, &None) {
-                Ok(capacity) => capacity.as_u64() as u128,
-                Err(err) => {
-                    self.fail_jit_payment(
-                        payment_hash,
-                        &format!("failed to compute JIT reserved capacity: {err}"),
-                    )
-                    .await;
-                    return None;
+                    let max_funding =
+                        if self.peer_will_be_sponsored_for_reserve(&target, reserved as u64) {
+                            self.jit.config().max_funding.saturating_sub(reserved)
+                        } else {
+                            self.jit.config().max_funding
+                        };
+                    let funding_amount = match jit_channel_funding_amount(
+                        amount,
+                        reserved,
+                        self.jit
+                            .inbound_cushion_within_registration(&target, amount),
+                        max_funding,
+                    ) {
+                        Ok(total) => total,
+                        Err(reason) => {
+                            self.fail_jit_payment(payment_hash, reason).await;
+                            return None;
+                        }
+                    };
+                    (funding_amount, None, None)
                 }
             };
-            let max_funding = if self.peer_will_be_sponsored_for_reserve(&target, reserved as u64) {
-                self.jit.config().max_funding.saturating_sub(reserved)
-            } else {
-                self.jit.config().max_funding
-            };
-            let funding_amount = match jit_channel_funding_amount(
-                amount,
-                reserved,
-                self.jit
-                    .inbound_cushion_within_registration(&target, amount),
-                max_funding,
-            ) {
-                Ok(total) => total,
-                Err(reason) => {
-                    self.fail_jit_payment(payment_hash, reason).await;
-                    return None;
-                }
-            };
-            (funding_amount, None)
-        };
         if self.jit.opens_in_flight_count() >= self.jit.config().max_inflight_opens {
             self.fail_jit_payment(payment_hash, "JIT pending channel limit reached")
                 .await;
             return None;
+        }
+        if let Some(ip) = self.p2p_peer_ips.get(&target).copied() {
+            if self.jit.inflight_opens_for_ip(ip) >= self.jit.config().max_inflight_opens_per_ip {
+                self.fail_jit_payment(payment_hash, "JIT per-IP pending channel limit reached")
+                    .await;
+                return None;
+            }
         }
 
         let open_channel = OpenChannelCommand {
@@ -13372,7 +13645,10 @@ where
         // Placeholder until OpenPlannedJitChannel replaces it with the real channel id.
         self.jit
             .record_open(target, Hash256::default(), payment_hash);
-        Some(open_channel)
+        if let Some(ip) = self.p2p_peer_ips.get(&target).copied() {
+            self.jit.record_open_ip(target, ip);
+        }
+        Some((open_channel, pre_broadcast_reserve_ckb))
     }
 
     async fn open_planned_jit_channel(
@@ -13380,6 +13656,7 @@ where
         myself: &FiberActorRef,
         payment_hash: Hash256,
         open_channel: OpenChannelCommand,
+        pre_broadcast_reserve_ckb: Option<u64>,
         network_graph: Arc<RwLock<NetworkGraph<S>>>,
     ) {
         let target = open_channel.pubkey;
@@ -13407,7 +13684,10 @@ where
                 .funding_timeout_seconds
                 .min(self.jit.config().funding_timeout_seconds),
         );
-        let sponsor_remote_reserve_max_ckb = if self.jit.config().sponsor_receiver_reserve {
+        let pre_broadcast_jit = pre_broadcast_reserve_ckb.is_some();
+        let sponsor_remote_reserve_max_ckb = if let Some(reserve_ckb) = pre_broadcast_reserve_ckb {
+            Some(reserve_ckb)
+        } else if self.jit.config().sponsor_receiver_reserve {
             match reserved_capacity(
                 &self.default_shutdown_script,
                 &open_channel.funding_udt_type_script,
@@ -13454,11 +13734,15 @@ where
             network_graph.clone(),
             sponsor_remote_reserve_max_ckb,
             jit_timeout,
+            pre_broadcast_jit,
         ))
         .await
         {
             Ok((_, channel_id)) => {
-                if let Some(sponsored_cap) = sponsor_remote_reserve_max_ckb {
+                if let Some(reserve_ckb) = pre_broadcast_reserve_ckb {
+                    self.jit
+                        .record_pre_broadcast(channel_id, payment_hash, reserve_ckb);
+                } else if let Some(sponsored_cap) = sponsor_remote_reserve_max_ckb {
                     self.jit
                         .reserve_sponsored_open(target, channel_id, sponsored_cap);
                 }
@@ -13507,11 +13791,7 @@ where
             && self.jit_upstream_still_held(payment_hash)
     }
 
-    fn on_jit_channel_register(
-        &mut self,
-        peer_pubkey: Pubkey,
-        register: JitChannelRegister,
-    ) -> bool {
+    fn on_jit_channel_register(&mut self, peer_pubkey: Pubkey, register: JitRegistration) -> bool {
         if self.jit.lsp_pubkey() == Some(peer_pubkey) {
             // Init carries the peer's features. An acknowledgement that arrives
             // before that is held and applied after this node sends its own register.
@@ -13545,8 +13825,33 @@ where
                 .is_some_and(|features| features.supports_jit_channel())
     }
 
-    fn note_jit_lsp_ack(&mut self, peer_pubkey: Pubkey, register: &JitChannelRegister) {
-        if !self.jit.accept_lsp(peer_pubkey, register) {
+    fn note_jit_lsp_ack(&mut self, peer_pubkey: Pubkey, register: &JitRegistration) {
+        let accepted = if register.is_v2 {
+            self.jit.accept_lsp_v2(
+                peer_pubkey,
+                &JitChannelRegisterV2 {
+                    funding_udt_type_script: register.funding_udt_type_script.clone(),
+                    max_amount: register.max_amount,
+                    open_fee: register.open_fee,
+                    min_amount: register.min_amount,
+                    flags: if register.self_funded_reserve {
+                        JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE
+                    } else {
+                        0
+                    },
+                },
+            )
+        } else {
+            self.jit.accept_lsp(
+                peer_pubkey,
+                &JitChannelRegister {
+                    funding_udt_type_script: register.funding_udt_type_script.clone(),
+                    max_amount: register.max_amount,
+                    open_fee: register.open_fee,
+                },
+            )
+        };
+        if !accepted {
             debug!(
                 peer = format!("{peer_pubkey:?}"),
                 "Ignoring JIT registration acknowledgement with unexpected terms"
@@ -13560,7 +13865,7 @@ where
     fn apply_jit_channel_register(
         &mut self,
         peer_pubkey: Pubkey,
-        register: JitChannelRegister,
+        register: JitRegistration,
     ) -> bool {
         if !self.jit.service_enabled() {
             debug!(
@@ -13668,10 +13973,42 @@ where
         };
         let mut register = register;
         register.open_fee = open_fee;
+        let is_ckb = register.funding_udt_type_script.is_none();
+        if register.is_v2 {
+            let allow_carve_out =
+                self.jit.config().self_funded_reserve && is_ckb && register.self_funded_reserve;
+            register.self_funded_reserve = allow_carve_out;
+            register.min_amount = if is_ckb {
+                self.jit.config().min_amount
+            } else {
+                self.jit.config().udt_min_amount
+            };
+        } else {
+            register.self_funded_reserve = false;
+            register.min_amount = 0;
+        }
         self.jit.insert_registration(peer_pubkey, register.clone());
         debug_event!(self.network, "JitChannelRegistered");
-        let ack =
-            FiberMessageWithTarget::new(peer_pubkey, FiberMessage::jit_channel_register(register));
+        let ack_message = if register.is_v2 {
+            FiberMessage::jit_channel_register_v2(JitChannelRegisterV2 {
+                funding_udt_type_script: register.funding_udt_type_script,
+                max_amount: register.max_amount,
+                open_fee: register.open_fee,
+                min_amount: register.min_amount,
+                flags: if register.self_funded_reserve {
+                    JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE
+                } else {
+                    0
+                },
+            })
+        } else {
+            FiberMessage::jit_channel_register(JitChannelRegister {
+                funding_udt_type_script: register.funding_udt_type_script,
+                max_amount: register.max_amount,
+                open_fee: register.open_fee,
+            })
+        };
+        let ack = FiberMessageWithTarget::new(peer_pubkey, ack_message);
         self.network
             .send_message(FiberActorMessage::new_command(
                 FiberActorCommand::SendFiberMessage(ack),
@@ -13739,13 +14076,50 @@ where
             );
             return;
         }
-        match self
-            .send_fiber_message(
-                &peer_pubkey,
-                FiberMessage::jit_channel_register(self.jit.outbound_register()),
+        let use_v2 = self.features.supports_jit_reserve_carve_out()
+            && features.supports_jit_reserve_carve_out()
+            && self.jit.config().udt_type_script.is_none();
+        let message = if use_v2 {
+            let local_reserved = reserved_capacity(&self.default_shutdown_script, &None)
+                .map(|c| c.as_u64())
+                .unwrap_or(0);
+            let self_funded_reserve = if local_reserved == 0 {
+                false
+            } else {
+                match call_t!(
+                    self.chain_actor,
+                    |reply| CkbChainMessage::GetSpendableCkbBalance {
+                        min_capacity: local_reserved,
+                        reply,
+                    },
+                    DEFAULT_CHAIN_ACTOR_TIMEOUT
+                ) {
+                    Ok(Ok(spendable)) => spendable < local_reserved,
+                    Ok(Err(err)) => {
+                        debug!(
+                            peer = format!("{peer_pubkey:?}"),
+                            %err,
+                            "Unable to query spendable CKB balance for JIT register; requesting self-funded reserve carve-out"
+                        );
+                        true
+                    }
+                    Err(err) => {
+                        warn!(
+                            peer = format!("{peer_pubkey:?}"),
+                            %err,
+                            "Failed to reach chain actor for JIT spendable balance; requesting self-funded reserve carve-out"
+                        );
+                        true
+                    }
+                }
+            };
+            FiberMessage::jit_channel_register_v2(
+                self.jit.outbound_register_v2(self_funded_reserve),
             )
-            .await
-        {
+        } else {
+            FiberMessage::jit_channel_register(self.jit.outbound_register())
+        };
+        match self.send_fiber_message(&peer_pubkey, message).await {
             Ok(()) => {
                 debug_event!(self.network, "JitChannelRegisterSent");
             }
@@ -13755,6 +14129,263 @@ where
                     %err,
                     "Failed to send JitChannelRegister"
                 );
+            }
+        }
+    }
+
+    async fn maybe_broadcast_pre_broadcast_jit(&mut self, session: &PaymentSession) {
+        let Some(preimage) = session.payment_preimage() else {
+            return;
+        };
+        let payment_hash = session.request.payment_hash;
+        let records: Vec<PersistedPreBroadcastJit> = self
+            .store
+            .iter_pre_broadcast_jits()
+            .into_iter()
+            .filter(|record| record.payment_hash == payment_hash && !record.broadcast_authorized)
+            .collect();
+        for mut record in records {
+            // Durably authorize broadcast with the valid preimage BEFORE touching
+            // the network or settling upstream.
+            record.broadcast_authorized = true;
+            record.preimage = Some(preimage);
+            self.store.insert_pre_broadcast_jit(record.clone());
+            self.broadcast_pre_broadcast_jit_record(&record).await;
+        }
+    }
+
+    async fn broadcast_pre_broadcast_jit_record(&mut self, record: &PersistedPreBroadcastJit) {
+        let channel_id = record.channel_id;
+        let Some(channel) = self.store.get_channel_actor_state(&channel_id) else {
+            warn!(
+                channel_id = ?channel_id,
+                "Cannot broadcast authorized pre-broadcast JIT funding tx: channel missing"
+            );
+            return;
+        };
+        if channel.funding_tx_confirmed_at.is_some()
+            || matches!(channel.state, ChannelState::Closed(_))
+        {
+            self.store.delete_pre_broadcast_jit(&channel_id);
+            self.jit.remove_pre_broadcast(&channel_id);
+            return;
+        }
+        let Some(funding_tx) = channel.funding_tx.clone() else {
+            warn!(
+                channel_id = ?channel_id,
+                "Cannot broadcast authorized pre-broadcast JIT funding tx: funding_tx missing"
+            );
+            return;
+        };
+        let tx_view = funding_tx.clone().into_view();
+        let tx_hash: Hash256 = tx_view.hash().into();
+        let Some(outpoint) = tx_view.output_pts_iter().next() else {
+            warn!(
+                channel_id = ?channel_id,
+                "Cannot broadcast authorized pre-broadcast JIT funding tx: no outputs"
+            );
+            return;
+        };
+        let witnesses: Vec<_> = tx_view
+            .witnesses()
+            .into_iter()
+            .map(|w| w.unpack())
+            .collect();
+        let watched_inputs: Vec<OutPoint> = tx_view.input_pts_iter().collect();
+        let only_abort_on_input_spent = self.only_abort_funding_on_input_spent(&channel_id);
+        if let Err(err) = self
+            .trace_tx(
+                tx_hash,
+                InFlightCkbTxKind::Funding(channel_id),
+                watched_inputs,
+                only_abort_on_input_spent,
+            )
+            .await
+        {
+            warn!(
+                channel_id = ?channel_id,
+                %err,
+                "Failed to trace authorized pre-broadcast JIT funding tx"
+            );
+        }
+        self.on_funding_transaction_pending(channel_id, funding_tx, outpoint)
+            .await;
+        let msg = FiberMessageWithTarget::new(
+            record.peer,
+            FiberMessage::ChannelNormalOperation(FiberChannelMessage::TxSignatures(TxSignatures {
+                channel_id,
+                witnesses,
+            })),
+        );
+        let _ = self.network.send_message(FiberActorMessage::new_command(
+            FiberActorCommand::SendFiberMessage(msg),
+        ));
+    }
+
+    async fn abandon_pre_broadcast_jit_channel(&mut self, channel_id: Hash256) {
+        if let Some(channel) = self.channels.get(&channel_id) {
+            let _ = channel.send_message(ChannelActorMessage::Event(ChannelEvent::Stop(
+                StopReason::Abandon,
+            )));
+        } else if let Some(channel_actor_state) = self.store.get_channel_actor_state(&channel_id) {
+            if let Some(funding_tx) = channel_actor_state.funding_tx.as_ref() {
+                let _ = self
+                    .chain_actor
+                    .send_message(CkbChainMessage::RemoveFundingTx(
+                        funding_tx.calc_tx_hash().into(),
+                    ));
+            }
+            let signing_update = self.signing_events.prepare_removed(channel_id);
+            self.store.delete_channel_actor_state(&channel_id);
+            signing_update.publish();
+            let _ = self
+                .network
+                .send_message(FiberActorMessage::new_notification(
+                    NetworkServiceEvent::ChannelAbandon(channel_id),
+                ));
+        }
+    }
+
+    async fn abort_pre_broadcast_jit_record(
+        &mut self,
+        record: &PersistedPreBroadcastJit,
+        reason: &str,
+    ) {
+        let abort = FiberMessageWithTarget::new(
+            record.peer,
+            FiberMessage::ChannelNormalOperation(FiberChannelMessage::TxAbort(TxAbort {
+                channel_id: record.channel_id,
+                message: reason.as_bytes().to_vec(),
+            })),
+        );
+        let _ = self.network.send_message(FiberActorMessage::new_command(
+            FiberActorCommand::SendFiberMessage(abort),
+        ));
+        self.abandon_pre_broadcast_jit_channel(record.channel_id)
+            .await;
+        self.store.delete_pre_broadcast_jit(&record.channel_id);
+        self.jit.remove_pre_broadcast(&record.channel_id);
+        self.jit
+            .record_open_failure(record.peer, now_timestamp_as_millis_u64());
+    }
+
+    async fn abort_unbroadcast_pre_broadcast_jits_for_payment(&mut self, payment_hash: Hash256) {
+        let records: Vec<PersistedPreBroadcastJit> = self
+            .store
+            .iter_pre_broadcast_jits()
+            .into_iter()
+            .filter(|record| record.payment_hash == payment_hash && !record.broadcast_authorized)
+            .collect();
+        for record in records {
+            self.abort_pre_broadcast_jit_record(&record, "payment failed before preimage")
+                .await;
+        }
+    }
+
+    async fn handle_pre_broadcast_jit_timeout(
+        &mut self,
+        channel_id: Hash256,
+        payment_hash: Hash256,
+    ) {
+        let Some(record) = self.store.get_pre_broadcast_jit(&channel_id) else {
+            return;
+        };
+        if record.payment_hash != payment_hash || record.broadcast_authorized {
+            return;
+        }
+        info!(
+            channel_id = ?channel_id,
+            payment_hash = ?payment_hash,
+            "Pre-broadcast JIT timed out waiting for receiver preimage; abandoning without broadcasting funding tx"
+        );
+        self.abort_pre_broadcast_jit_record(&record, "preimage timeout")
+            .await;
+        self.fail_jit_payment(payment_hash, "JIT preimage timeout")
+            .await;
+    }
+
+    async fn watch_pre_broadcast_jit_funding(&mut self, channel_id: Hash256, outpoint: OutPoint) {
+        if let Some(old) = self.pending_channels.remove(&outpoint) {
+            if old != channel_id {
+                panic!(
+                    "Trying to associate a new channel id {:?} with the same outpoint {:?} when old channel id is {:?}. Rejecting.",
+                    channel_id, outpoint, old
+                );
+            }
+        }
+        self.pending_channels.insert(outpoint.clone(), channel_id);
+        if let Err(err) = self
+            .trace_tx(
+                outpoint.tx_hash().into(),
+                InFlightCkbTxKind::Funding(channel_id),
+                Vec::new(),
+                true,
+            )
+            .await
+        {
+            error!(
+                "Failed to watch pre-broadcast JIT funding transaction for channel {}: {}",
+                channel_id, err
+            );
+        }
+    }
+
+    fn replay_authorized_pre_broadcast_tx_signatures(&self, peer_pubkey: Pubkey) {
+        for record in self.store.iter_pre_broadcast_jits() {
+            if record.peer != peer_pubkey || !record.broadcast_authorized {
+                continue;
+            }
+            let Some(channel) = self.store.get_channel_actor_state(&record.channel_id) else {
+                continue;
+            };
+            if channel.funding_tx_confirmed_at.is_some()
+                || matches!(channel.state, ChannelState::Closed(_))
+            {
+                continue;
+            }
+            let Some(ref funding_tx) = channel.funding_tx else {
+                continue;
+            };
+            let witnesses: Vec<Vec<u8>> = funding_tx
+                .witnesses()
+                .into_iter()
+                .map(|w| w.unpack())
+                .collect();
+            let msg = FiberMessageWithTarget::new(
+                peer_pubkey,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::TxSignatures(
+                    TxSignatures {
+                        channel_id: record.channel_id,
+                        witnesses,
+                    },
+                )),
+            );
+            let _ = self.network.send_message(FiberActorMessage::new_command(
+                FiberActorCommand::SendFiberMessage(msg),
+            ));
+        }
+    }
+
+    async fn recover_pre_broadcast_jits(&mut self) {
+        let records = self.store.iter_pre_broadcast_jits();
+        for record in records {
+            if record.broadcast_authorized {
+                info!(
+                    channel_id = ?record.channel_id,
+                    payment_hash = ?record.payment_hash,
+                    "Recovering authorized pre-broadcast JIT channel by re-broadcasting funding tx"
+                );
+                self.broadcast_pre_broadcast_jit_record(&record).await;
+            } else {
+                info!(
+                    channel_id = ?record.channel_id,
+                    payment_hash = ?record.payment_hash,
+                    "Recovering unauthorized pre-broadcast JIT channel by abandoning without broadcast"
+                );
+                self.abort_pre_broadcast_jit_record(&record, "node restarted before preimage")
+                    .await;
+                self.fail_jit_payment(record.payment_hash, "JIT pre-broadcast aborted on restart")
+                    .await;
             }
         }
     }

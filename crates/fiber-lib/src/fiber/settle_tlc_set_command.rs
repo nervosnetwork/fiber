@@ -8,7 +8,7 @@ use crate::{
         },
     },
     invoice::{CkbInvoice, CkbInvoiceStatus, InvoiceStore, PreimageStore},
-    utils::payment::is_invoice_fulfilled,
+    utils::payment::is_invoice_fulfilled_with_jit_credit,
 };
 use fiber_types::{
     ChannelState, CloseFlags, Hash256, InboundTlcStatus, RemoveTlcFulfill, RemoveTlcReason,
@@ -227,6 +227,11 @@ where
                     continue;
                 }
                 let is_fulfilling = include_already_fulfilled && is_tlc_fulfilling(&state, tlc);
+                let jit_credit = self
+                    .store
+                    .get_jit_reserve_credit(&channel_id)
+                    .map(|record| u128::from(record.reserve_credit_remaining))
+                    .unwrap_or(0);
                 let is_closed_claimable = if awaiting_onchain
                     && matches!(
                         tlc.status,
@@ -234,7 +239,8 @@ where
                             InboundTlcStatus::Committed | InboundTlcStatus::LocalRemoved
                         )
                     )
-                    && (invoice.allow_mpp() || tlc.amount >= required_amount)
+                    && (invoice.allow_mpp()
+                        || tlc.amount.saturating_add(jit_credit) >= required_amount)
                 {
                     match resolve_onchain_tlc(
                         &channel_id,
@@ -331,11 +337,14 @@ where
         }
         let required_amount = invoice.amount.unwrap_or_default();
 
-        let Some(index) = self
-            .tlcs
-            .iter()
-            .position(|tlc| tlc.amount >= required_amount)
-        else {
+        let Some(index) = self.tlcs.iter().position(|tlc| {
+            let jit_credit = self
+                .store
+                .get_jit_reserve_credit(&tlc.channel_id)
+                .map(|record| u128::from(record.reserve_credit_remaining))
+                .unwrap_or(0);
+            tlc.amount.saturating_add(jit_credit) >= required_amount
+        }) else {
             // No one fulfilled, reject all
             return self.reject_all(TlcErrorCode::IncorrectOrUnknownPaymentDetails);
         };
@@ -490,7 +499,7 @@ where
             && fulfilled_received_tlcs.len() > 1
             && !fulfilled_received_tlcs
                 .windows(2)
-                .all(|w| w[0].total_amount == w[1].total_amount)
+                .all(|w| w[0].1.total_amount == w[1].1.total_amount)
         {
             tracing::error!(
                 "On-chain fulfilled TLCs have inconsistent total_amount for payment hash {}",
@@ -499,7 +508,17 @@ where
             return false;
         }
 
-        if is_invoice_fulfilled(&invoice, fulfilled_received_tlcs.iter()) {
+        let jit_credit = fulfilled_received_tlcs
+            .iter()
+            .filter_map(|(channel_id, _)| {
+                self.store
+                    .get_jit_reserve_credit(channel_id)
+                    .map(|record| record.reserve_credit_remaining)
+            })
+            .next()
+            .unwrap_or(0);
+        let tlc_infos: Vec<&TlcInfo> = fulfilled_received_tlcs.iter().map(|(_, tlc)| tlc).collect();
+        if is_invoice_fulfilled_with_jit_credit(&invoice, tlc_infos, jit_credit) {
             self.store
                 .update_invoice_status(&self.payment_hash, CkbInvoiceStatus::Paid)
                 .expect("update invoice status failed");
@@ -513,7 +532,7 @@ where
 fn collect_onchain_fulfilled_received_tlcs(
     store: &impl ChannelActorStateStore,
     payment_hash: Hash256,
-) -> Vec<TlcInfo> {
+) -> Vec<(Hash256, TlcInfo)> {
     store
         .get_channel_states(None)
         .into_iter()
@@ -541,7 +560,7 @@ fn collect_onchain_fulfilled_received_tlcs(
                 return None;
             };
             let preimage = onchain_fulfilled_preimage(&channel_id, store, &tlc)?;
-            (preimage == fulfill.payment_preimage).then_some(tlc)
+            (preimage == fulfill.payment_preimage).then_some((channel_id, tlc))
         })
         .collect()
 }

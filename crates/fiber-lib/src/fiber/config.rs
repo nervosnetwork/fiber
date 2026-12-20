@@ -46,6 +46,12 @@ pub const DEFAULT_JIT_FUNDING_TIMEOUT_SECONDS: u64 = 180;
 /// Default per-peer cooldown after a failed or aborted JIT channel open, in seconds.
 pub const DEFAULT_JIT_OPEN_FAILURE_COOLDOWN_SECONDS: u64 = 30;
 
+/// Default timeout waiting for a receiver to reveal the payment preimage on a pre-broadcast JIT open, in seconds.
+pub const DEFAULT_JIT_PREIMAGE_TIMEOUT_SECONDS: u64 = 15;
+
+/// Default maximum number of concurrent in-flight JIT opens allowed from the same peer IP address.
+pub const DEFAULT_JIT_MAX_INFLIGHT_OPENS_PER_IP: usize = 2;
+
 // The default commitment delay is 1 epochs.
 pub const DEFAULT_COMMITMENT_DELAY_EPOCHS: u64 = 1;
 
@@ -395,6 +401,33 @@ pub struct FiberConfig {
         help = "Base cooldown in seconds before reopening a JIT channel to a peer after open failure (0 disables) [default: 30]"
     )]
     pub jit_open_failure_cooldown_seconds: Option<u64>,
+
+    /// Enable permissionless preimage-first JIT opens where the receiver's first CKB payment funds its own refundable reserve.
+    #[arg(
+        name = "FIBER_JIT_SELF_FUNDED_RESERVE",
+        long = "fiber-jit-self-funded-reserve",
+        env,
+        help = "Carve a 0-CKB receiver's refundable channel reserve out of its first incoming CKB payment after preimage reveal (no allowlist required) [default: false]"
+    )]
+    pub jit_self_funded_reserve: Option<bool>,
+
+    /// Timeout in seconds to wait for a pre-broadcast JIT receiver to fulfill with the payment preimage.
+    #[arg(
+        name = "FIBER_JIT_PREIMAGE_TIMEOUT_SECONDS",
+        long = "fiber-jit-preimage-timeout-seconds",
+        env,
+        help = "Seconds to wait for a preimage reveal on a pre-broadcast JIT channel before aborting without broadcast [default: 15]"
+    )]
+    pub jit_preimage_timeout_seconds: Option<u64>,
+
+    /// Maximum concurrent in-flight JIT opens allowed per peer IP address.
+    #[arg(
+        name = "FIBER_JIT_MAX_INFLIGHT_OPENS_PER_IP",
+        long = "fiber-jit-max-inflight-opens-per-ip",
+        env,
+        help = "Maximum concurrent in-flight JIT opens allowed from one IP address [default: 2]"
+    )]
+    pub jit_max_inflight_opens_per_ip: Option<usize>,
 
     /// The expiry delta to forward a tlc, in milliseconds. [default: 86400000 (1 day)]
     #[arg(
@@ -852,6 +885,37 @@ impl FiberConfig {
                 ));
             }
         }
+        if self.jit_self_funded_reserve() {
+            if !self.jit_service_enabled() {
+                return Err(
+                    "jit_self_funded_reserve requires jit_service_enabled = true".to_string(),
+                );
+            }
+            if self.jit_open_fee.is_none() {
+                return Err("jit_self_funded_reserve requires explicit jit_open_fee".to_string());
+            }
+            let min_reserve = u128::from(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT);
+            if self.jit_min_amount() <= min_reserve {
+                return Err(format!(
+                    "jit_self_funded_reserve requires jit_min_amount ({}) > channel reserve ({})",
+                    self.jit_min_amount(),
+                    min_reserve
+                ));
+            }
+            if self.jit_max_funding() > 0 && self.jit_max_funding() <= min_reserve * 2 {
+                return Err(format!(
+                    "jit_self_funded_reserve requires jit_max_funding ({}) > 2x channel reserve ({})",
+                    self.jit_max_funding(),
+                    min_reserve * 2
+                ));
+            }
+            if self.jit_preimage_timeout_seconds() == 0 {
+                return Err("jit_preimage_timeout_seconds must be > 0".to_string());
+            }
+            if self.jit_max_inflight_opens_per_ip() == 0 {
+                return Err("jit_max_inflight_opens_per_ip must be > 0".to_string());
+            }
+        }
         Ok(())
     }
 
@@ -941,6 +1005,20 @@ impl FiberConfig {
             .unwrap_or(DEFAULT_JIT_OPEN_FAILURE_COOLDOWN_SECONDS)
     }
 
+    pub fn jit_self_funded_reserve(&self) -> bool {
+        self.jit_self_funded_reserve.unwrap_or(false)
+    }
+
+    pub fn jit_preimage_timeout_seconds(&self) -> u64 {
+        self.jit_preimage_timeout_seconds
+            .unwrap_or(DEFAULT_JIT_PREIMAGE_TIMEOUT_SECONDS)
+    }
+
+    pub fn jit_max_inflight_opens_per_ip(&self) -> usize {
+        self.jit_max_inflight_opens_per_ip
+            .unwrap_or(DEFAULT_JIT_MAX_INFLIGHT_OPENS_PER_IP)
+    }
+
     /// Receiver cap advertised in `JitChannelRegister`. `None` refuses JIT opens.
     ///
     /// Shannons above the cell reserve for CKB. The UDT's own units when
@@ -979,6 +1057,9 @@ impl FiberConfig {
             sponsor_max_total_ckb: self.jit_sponsor_max_total_ckb(),
             funding_timeout_seconds: self.jit_funding_timeout_seconds(),
             open_failure_cooldown_seconds: self.jit_open_failure_cooldown_seconds(),
+            self_funded_reserve: self.jit_self_funded_reserve(),
+            preimage_timeout_seconds: self.jit_preimage_timeout_seconds(),
+            max_inflight_opens_per_ip: self.jit_max_inflight_opens_per_ip(),
         }
     }
 
@@ -1061,6 +1142,9 @@ impl FiberConfig {
         fv.set_channel_v2_required();
         if self.jit_channel_advertised() {
             fv.set_jit_channel_optional();
+            if self.jit_self_funded_reserve() || self.jit_lsp_pubkey().is_some() {
+                fv.set_jit_reserve_carve_out_optional();
+            }
         }
         fv
     }
@@ -1090,6 +1174,9 @@ pub struct JitChannelConfig {
     pub sponsor_max_total_ckb: Option<u64>,
     pub funding_timeout_seconds: u64,
     pub open_failure_cooldown_seconds: u64,
+    pub self_funded_reserve: bool,
+    pub preimage_timeout_seconds: u64,
+    pub max_inflight_opens_per_ip: usize,
 }
 
 impl JitChannelConfig {

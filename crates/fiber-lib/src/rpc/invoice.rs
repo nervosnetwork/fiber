@@ -481,7 +481,7 @@ where
                     {
                         return error("Node does not support trampoline routing, please enable trampoline routing feature");
                     }
-                    let acked_fee = match &self.fiber_actor {
+                    let terms = match &self.fiber_actor {
                         Some(fiber_actor) => {
                             let message = |rpc_reply| {
                                 FiberActorMessage::new_command(
@@ -492,10 +492,28 @@ where
                         }
                         None => return error("network actor not initialized"),
                     };
+                    if invoice_udt.is_none() && terms.self_funded_reserve && !terms.has_ckb_channel
+                    {
+                        if params.payment_preimage.is_none() && params.payment_hash.is_some() {
+                            return error(
+                                "Self-funded reserve JIT invoices do not support hold invoices",
+                            );
+                        }
+                        if terms.min_amount > 0 && params.amount < terms.min_amount {
+                            return error(&format!(
+                                "Invoice amount is below the JIT minimum of {} shannons",
+                                terms.min_amount
+                            ));
+                        }
+                    }
                     // A UDT invoice quotes 0. The CKB open fee is not added to the token amount.
                     // Omit JitOpenFee when open_fee == 0 so standard upstream v0.11.0-rc3 nodes
                     // can decode and pay zero-fee JIT invoices via standard TrampolineRouteHint.
-                    let open_fee = if invoice_udt.is_some() { 0 } else { acked_fee };
+                    let open_fee = if invoice_udt.is_some() {
+                        0
+                    } else {
+                        terms.open_fee
+                    };
                     invoice_builder = invoice_builder
                         .trampoline_route_hint(lsp_pubkey)
                         .allow_trampoline_routing(true);

@@ -23,6 +23,8 @@
 //! | 201          | Hash256              | ChannelOpenRecord           |
 //! | 202          | (singleton)          | TenantChannelOpening        |
 //! | 203          | (singleton)          | PersistedJit                |
+//! | 204          | Hash256              | PersistedPreBroadcastJit    |
+//! | 205          | Hash256              | PersistedJitReserveCredit   |
 //! | 232          | Payment_hash         | CchOrder                    |
 //! | 233          | Payment_hash         | CchReceiveBtcOrderCreation  |
 //! | 234          | Payment_hash         | CchSendBtcOrderCreation    |
@@ -62,6 +64,10 @@ pub const CHANNEL_OPEN_RECORD_PREFIX: u8 = 201;
 pub const TENANT_CHANNEL_OPENING_PREFIX: u8 = 202;
 /// One blob of in-flight JIT opens, queues, and channel reservations.
 pub const JIT_TRACKING_PREFIX: u8 = 203;
+/// LSP-side pre-broadcast JIT reserve-carve-out state keyed by channel id.
+pub const JIT_PRE_BROADCAST_PREFIX: u8 = 204;
+/// Receiver-side JIT reserve credit and 0-conf confirmation gate keyed by channel id.
+pub const JIT_RESERVE_CREDIT_PREFIX: u8 = 205;
 /// Original keys and bytes of safely retired V1 records; never loaded by the V2 runtime.
 pub const ARCHIVED_V1_PREFIX: u8 = 240;
 #[cfg(feature = "watchtower")]

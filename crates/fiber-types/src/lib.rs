@@ -46,7 +46,7 @@ pub use hosted_lsp::*;
 pub use invoice::*;
 pub use jit::{
     PersistedJit, PersistedJitOpen, PersistedJitQueue, PersistedJitReservation,
-    PersistedJitSponsoredOpen,
+    PersistedJitReserveCredit, PersistedJitSponsoredOpen, PersistedPreBroadcastJit,
 };
 pub use network::{HopRequire, PersistentNetworkActorState};
 pub use onion::*;

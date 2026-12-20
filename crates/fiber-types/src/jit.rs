@@ -42,3 +42,22 @@ pub struct PersistedJitReservation {
     pub channel_id: Hash256,
     pub payment_hash: Hash256,
 }
+
+/// LSP-side crash-recovery record for a pre-broadcast JIT reserve-carve-out open.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedPreBroadcastJit {
+    pub channel_id: Hash256,
+    pub peer: Pubkey,
+    pub payment_hash: Hash256,
+    pub reserve_ckb: u64,
+    pub broadcast_authorized: bool,
+    pub preimage: Option<Hash256>,
+}
+
+/// Receiver-side crash-recovery record for a JIT reserve-carve-out channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedJitReserveCredit {
+    pub channel_id: Hash256,
+    pub reserve_credit_remaining: u64,
+    pub awaiting_funding_confirmation: bool,
+}
