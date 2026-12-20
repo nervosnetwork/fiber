@@ -385,7 +385,7 @@ async fn test_jit_new_invoice_embeds_liquidity_provider() {
         invoice.trampoline_route_hint().copied().map(Into::into),
         Some(lsp.pubkey)
     );
-    assert_eq!(invoice.jit_open_fee(), Some(0));
+    assert_eq!(invoice.jit_open_fee(), None);
     assert!(invoice.allow_trampoline_routing());
 
     let opted_out = rpc
@@ -1794,7 +1794,7 @@ async fn test_udt_jit_invoice_quotes_liquidity_node_and_zero_fee() {
         invoice.trampoline_route_hint().copied().map(Into::into),
         Some(lsp.pubkey)
     );
-    assert_eq!(invoice.jit_open_fee(), Some(0));
+    assert_eq!(invoice.jit_open_fee(), None);
     assert!(invoice.allow_trampoline_routing());
 
     let ckb_invoice = new_receiver_invoice(&receiver, 1000, None).await;
@@ -1821,7 +1821,7 @@ async fn test_udt_jit_payment_opens_private_channel_and_pays_the_token_amount() 
     let (payer, mut lsp, mut receiver) = start_udt_jit_payment_nodes().await;
     let amount = 1000;
     let invoice = new_receiver_invoice(&receiver, amount, Some(jit_udt_script())).await;
-    assert_eq!(invoice.jit_open_fee(), Some(0));
+    assert_eq!(invoice.jit_open_fee(), None);
 
     let res = payer
         .send_payment(SendPaymentCommand {
@@ -2034,7 +2034,7 @@ async fn test_udt_jit_existing_channel_forwards_with_routing_fee_without_opening
 
     let amount = 10_000;
     let invoice = new_receiver_invoice(&receiver, amount, Some(jit_udt_script())).await;
-    assert_eq!(invoice.jit_open_fee(), Some(0));
+    assert_eq!(invoice.jit_open_fee(), None);
 
     let res = payer
         .send_payment(SendPaymentCommand {
@@ -2048,10 +2048,8 @@ async fn test_udt_jit_existing_channel_forwards_with_routing_fee_without_opening
 
     let session = payer.get_payment_session(res.payment_hash).unwrap();
     assert!(
-        session
-            .attempts()
-            .any(|attempt| attempt.is_success() && attempt.tried_times >= 2),
-        "first attempt sends 0 trampoline fee and retry attaches bounded routing fee"
+        session.attempts().any(|attempt| attempt.is_success()),
+        "zero-fee JIT invoice omits JitOpenFee and routes with standard trampoline fee"
     );
     let channel_ids = channel_ids_with_peer(&receiver, lsp.pubkey);
     assert_eq!(channel_ids.len(), 1);
@@ -2275,7 +2273,7 @@ async fn test_dual_asset_lsp_isolates_ckb_settings_and_tlc_min_value_from_udt_ji
 
     let amount = 1_000;
     let invoice = new_receiver_invoice(&receiver, amount, Some(jit_udt_script())).await;
-    assert_eq!(invoice.jit_open_fee(), Some(0));
+    assert_eq!(invoice.jit_open_fee(), None);
 
     let res = payer
         .send_payment(SendPaymentCommand {
@@ -2567,12 +2565,20 @@ async fn test_jit_sponsor_receiver_reserve_enforces_max_funding_budget() {
     let res = payer
         .send_payment(SendPaymentCommand {
             invoice: Some(invoice.to_string()),
-            max_fee_amount: Some(10_000),
+            max_fee_amount: Some(50_000_000),
             ..Default::default()
         })
         .await
         .expect("send payment");
     payer.wait_until_failed(res.payment_hash).await;
+    let session = payer
+        .get_payment_session(res.payment_hash)
+        .expect("failed payment session");
+    let last_error = session.last_error.as_deref().unwrap_or_default();
+    assert!(
+        !last_error.contains("max_fee_amount"),
+        "expected LSP max_funding rejection rather than fee cap error, got: {last_error}"
+    );
     assert!(channel_ids_with_peer(&receiver, lsp.pubkey).is_empty());
     assert!(channel_ids_with_peer(&lsp, receiver.pubkey).is_empty());
 }
@@ -2755,7 +2761,7 @@ async fn test_udt_jit_zero_ckb_receiver_succeeds_when_lsp_sponsors_reserve() {
 
     let amount = 1_000;
     let invoice = new_receiver_invoice(&receiver, amount, Some(jit_udt_script())).await;
-    assert_eq!(invoice.jit_open_fee(), Some(0));
+    assert_eq!(invoice.jit_open_fee(), None);
 
     let res = payer
         .send_payment(SendPaymentCommand {

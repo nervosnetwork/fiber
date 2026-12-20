@@ -493,11 +493,15 @@ where
                         None => return error("network actor not initialized"),
                     };
                     // A UDT invoice quotes 0. The CKB open fee is not added to the token amount.
+                    // Omit JitOpenFee when open_fee == 0 so standard upstream v0.11.0-rc3 nodes
+                    // can decode and pay zero-fee JIT invoices via standard TrampolineRouteHint.
                     let open_fee = if invoice_udt.is_some() { 0 } else { acked_fee };
                     invoice_builder = invoice_builder
                         .trampoline_route_hint(lsp_pubkey)
-                        .jit_open_fee(open_fee)
                         .allow_trampoline_routing(true);
+                    if open_fee > 0 {
+                        invoice_builder = invoice_builder.jit_open_fee(open_fee);
+                    }
                 }
             }
         }
