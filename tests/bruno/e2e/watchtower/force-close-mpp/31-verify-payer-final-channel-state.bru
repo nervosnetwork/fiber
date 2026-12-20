@@ -43,15 +43,21 @@ script:post-response {
   const offchainChannel = res.body.result.channels.find(
     channel => channel.channel_id === offchainChannelId
   );
-  const closedTlc = closedChannel?.pending_tlcs.find(
+  if (closedChannel?.state?.state_name !== "Closed" || !offchainChannel) {
+    throw new Error("Expected both payer channels, with the force-closed channel marked Closed");
+  }
+  const closedTlc = closedChannel.pending_tlcs.find(
     tlc => tlc.payment_hash === paymentHash
   );
-  const offchainTlc = offchainChannel?.pending_tlcs.find(
+  const offchainTlc = offchainChannel.pending_tlcs.find(
     tlc => tlc.payment_hash === paymentHash
   );
 
-  if (closedTlc?.status?.Outbound !== "RemoteRemoved") {
-    throw new Error(`closed payer part status=${JSON.stringify(closedTlc?.status)}`);
+  // Step 22 observed RemoteRemoved. The payer may have applied the on-chain
+  // result by now, in which case this part is no longer pending.
+  const settling = closedChannel.state.state_flags.includes("WAITING_ONCHAIN_SETTLEMENT");
+  if (closedTlc && (!settling || closedTlc.status?.Outbound !== "RemoteRemoved")) {
+    throw new Error(`unexpected pending payer part: ${JSON.stringify(closedTlc)}`);
   }
   if (offchainTlc) {
     throw new Error(`off-chain payer part still pending: ${JSON.stringify(offchainTlc)}`);

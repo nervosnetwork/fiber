@@ -705,8 +705,7 @@ where
                 offered_tlc_balance,
                 received_tlc_balance,
                 pending_tlcs: state
-                    .tlc_state
-                    .all_tlcs()
+                    .pending_tlcs()
                     .map(|tlc| {
                         let id = match tlc.tlc_id {
                             TLCId::Offered(id) => id,

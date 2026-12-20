@@ -593,6 +593,25 @@ fn onchain_received_fulfill_can_mark_announce_wait_ack_tlc() {
 }
 
 #[test]
+fn pending_tlcs_include_confirmed_removals_until_applied() {
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state
+        .tlc_state
+        .add_received_tlc(failed_remove_ack_confirmed_tlc(TLCId::Received(0), 10));
+    assert!(!state.any_tlc_pending());
+
+    // The peer has acknowledged the removal, but the payer may still need to
+    // retry binding the payment effect before applying it locally.
+    let mut unapplied = failed_remove_ack_confirmed_tlc(TLCId::Offered(0), 20);
+    unapplied.applied_flags.remove(AppliedFlags::REMOVE);
+    state.tlc_state.add_offered_tlc(unapplied);
+    assert!(state.any_tlc_pending());
+    let pending: Vec<_> = state.pending_tlcs().map(|tlc| tlc.tlc_id).collect();
+    assert_eq!(pending, [TLCId::Offered(0)]);
+}
+
+#[test]
 fn failed_remove_ack_confirmed_tlcs_do_not_consume_number_limits() {
     let mut state = channel_state_with_limits(
         ChannelConstraints::new(1_000_000, 1),
