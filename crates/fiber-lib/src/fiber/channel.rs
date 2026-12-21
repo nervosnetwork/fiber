@@ -1281,8 +1281,8 @@ where
                 TlcErrorCode::FinalIncorrectExpiryDelta
             }
             ProcessingChannelError::TlcAmountIsTooLow => TlcErrorCode::AmountBelowMinimum,
-            ProcessingChannelError::TlcNumberExceedLimit
-            | ProcessingChannelError::TlcAmountExceedLimit
+            ProcessingChannelError::TlcNumberExceedLimit => TlcErrorCode::TlcNumberExceedLimit,
+            ProcessingChannelError::TlcAmountExceedLimit
             | ProcessingChannelError::TlcValueInflightExceedLimit => {
                 TlcErrorCode::TemporaryChannelFailure
             }

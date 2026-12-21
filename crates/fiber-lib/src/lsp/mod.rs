@@ -29,6 +29,7 @@ pub fn is_permanent_hosted_payment_failure(error_code: crate::fiber_types::TlcEr
         // runtime or channel state comes back online.
         TlcErrorCode::TemporaryNodeFailure
         | TlcErrorCode::TemporaryChannelFailure
+        | TlcErrorCode::TlcNumberExceedLimit
         | TlcErrorCode::PermanentChannelFailure
         | TlcErrorCode::ChannelDisabled
         | TlcErrorCode::UnknownNextPeer => false,

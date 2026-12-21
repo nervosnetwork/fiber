@@ -918,6 +918,7 @@ pub enum TlcErrorCode {
     HoldTlcTimeout = PERM | 23,
     InvalidOnionError = BADONION | PERM | 25,
     IncorrectTlcDirection = PERM | 26,
+    TlcNumberExceedLimit = UPDATE | 27,
 }
 
 impl TlcErrorCode {
