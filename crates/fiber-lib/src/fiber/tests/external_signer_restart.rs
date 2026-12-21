@@ -2170,7 +2170,8 @@ async fn test_external_signer_buffer_overflow_disconnects_and_recovers() {
         .status;
     let submission = prepare_hosted_signature(&signer, channel_id, status).await;
     let actor = tenant.get_channel_actor(channel_id).await.unwrap();
-    for _ in 0..514 {
+    // The 257th message exceeds the 256-entry pending peer-message buffer.
+    for _ in 0..257 {
         actor
             .send_message(ChannelActorMessage::PeerMessage(
                 FiberChannelMessage::TxAbort(TxAbort {
@@ -2180,6 +2181,13 @@ async fn test_external_signer_buffer_overflow_disconnects_and_recovers() {
             ))
             .unwrap();
     }
+    // Wait for the channel actor to process the overflow before starting the
+    // peer-disconnect timeout. Coverage builds can take over five seconds to
+    // drain the injected messages.
+    let _ = call!(actor, |tx| ChannelActorMessage::Test(
+        TestChannelMessage::GetPendingMessages(tx)
+    ))
+    .unwrap();
     // This exercises the production Channel -> Fiber actor -> P2P disconnect path.
     tenant
         .expect_event(|event| {
