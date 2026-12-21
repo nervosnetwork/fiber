@@ -4,6 +4,7 @@ mod funding;
 pub(crate) mod held_cells;
 pub mod invariants;
 mod jsonrpc_types_convert;
+pub(crate) mod settlement;
 pub mod signer;
 mod tx_tracing_actor;
 

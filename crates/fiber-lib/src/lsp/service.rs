@@ -31,6 +31,17 @@ use super::{
     TenantRuntimeStatus, TenantSupervisor,
 };
 
+const INITIAL_DELIVERY_RETRY_DELAY_MS: u64 = 1_000;
+const MAX_DELIVERY_RETRY_DELAY_MS: u64 = 60_000;
+
+/// Compute capped exponential backoff for deferred hosted payment delivery retries.
+pub(super) fn delivery_retry_delay_ms(retry_count: u32) -> u64 {
+    let shift = retry_count.min(6);
+    INITIAL_DELIVERY_RETRY_DELAY_MS
+        .saturating_mul(1u64 << shift)
+        .min(MAX_DELIVERY_RETRY_DELAY_MS)
+}
+
 /// Runtime dependencies of the LSP service container.
 pub struct LspServiceArgs {
     pub config: LspConfig,
@@ -193,6 +204,8 @@ pub struct LspServiceState {
     // Deduplicates pending delivery retry timers so overlapping failure paths
     // (e.g., temporary dispatch failure and PaymentOutcomeReady) arm only one timer.
     scheduled_delivery_retries: HashMap<LspPaymentDeliveryKey, AbortHandle>,
+    // Tracks consecutive retry scheduling counts per delivery for capped exponential backoff.
+    delivery_retry_attempts: HashMap<LspPaymentDeliveryKey, u32>,
     // Cached per-tenant effective pending unwatched channel counts (persisted openings
     // unioned with in-flight reservations), keeping global quota checks O(1) across tenants.
     #[cfg(feature = "watchtower")]
@@ -612,6 +625,11 @@ impl LspServiceState {
         }
     }
 
+    fn clear_delivery_retry_state(&mut self, key: &LspPaymentDeliveryKey) {
+        self.cancel_scheduled_delivery_retry(key);
+        self.delivery_retry_attempts.remove(key);
+    }
+
     fn schedule_delivery_retry(
         &mut self,
         myself: &ActorRef<LspServiceMessage>,
@@ -620,11 +638,14 @@ impl LspServiceState {
     ) {
         let remaining = deadline.saturating_sub(crate::now_timestamp_as_millis_u64());
         if remaining == 0 {
-            self.cancel_scheduled_delivery_retry(&key);
+            self.clear_delivery_retry_state(&key);
             let _ = myself.send_message(LspServiceMessage::ExpireDelivery(key));
         } else if let Entry::Vacant(entry) = self.scheduled_delivery_retries.entry(key) {
+            let retry_count = self.delivery_retry_attempts.entry(key).or_insert(0);
+            let delay_ms = delivery_retry_delay_ms(*retry_count);
+            *retry_count = retry_count.saturating_add(1);
             let handle = myself
-                .send_after(Duration::from_millis(remaining.min(1_000)), move || {
+                .send_after(Duration::from_millis(remaining.min(delay_ms)), move || {
                     LspServiceMessage::ResumeDelivery(key)
                 });
             entry.insert(handle.abort_handle());
@@ -721,7 +742,7 @@ impl LspServiceState {
             delivery_status,
             crate::now_timestamp_as_millis_u64(),
         )?;
-        self.cancel_scheduled_delivery_retry(key);
+        self.clear_delivery_retry_state(key);
         self.cancel_reconciliation_retry(key);
         Ok(())
     }
@@ -794,6 +815,7 @@ impl Actor for LspService {
             token_epochs,
             reconciling_deliveries: HashMap::new(),
             scheduled_delivery_retries: HashMap::new(),
+            delivery_retry_attempts: HashMap::new(),
             #[cfg(feature = "watchtower")]
             pending_unwatched_by_tenant: HashMap::new(),
             #[cfg(feature = "watchtower")]
@@ -1193,8 +1215,9 @@ impl Actor for LspService {
                             && (delivery.private_channel_id == channel_id
                                 || delivery.can_reselect_channel())
                         {
-                            let _ = myself
-                                .send_message(LspServiceMessage::ResumeDelivery(delivery.key()));
+                            let key = delivery.key();
+                            state.clear_delivery_retry_state(&key);
+                            let _ = myself.send_message(LspServiceMessage::ResumeDelivery(key));
                         }
                     }
                 }
@@ -1238,7 +1261,7 @@ impl Actor for LspService {
                                 state.schedule_delivery_retry(&myself, key, deadline);
                             }
                             Ok(PaymentOutcomeDecision::SettleUpstream) => {
-                                state.cancel_scheduled_delivery_retry(&key);
+                                state.clear_delivery_retry_state(&key);
                             }
                             Err(_) => {}
                         }
@@ -1341,7 +1364,7 @@ impl LspService {
             },
             crate::now_timestamp_as_millis_u64(),
         )?;
-        state.cancel_scheduled_delivery_retry(key);
+        state.clear_delivery_retry_state(key);
         state.cancel_reconciliation_retry(key);
         Ok(())
     }
@@ -1648,7 +1671,7 @@ impl LspService {
             return Ok(());
         }
         if delivery.status.is_final() {
-            state.cancel_scheduled_delivery_retry(&key);
+            state.clear_delivery_retry_state(&key);
             state.cancel_reconciliation_retry(&key);
             return Ok(());
         }
@@ -1656,7 +1679,7 @@ impl LspService {
             delivery.status,
             LspPaymentDeliveryStatus::SettlingUpstream { .. }
         ) {
-            state.cancel_scheduled_delivery_retry(&key);
+            state.clear_delivery_retry_state(&key);
             state.schedule_reconciliation_retry(&myself, key);
             return Ok(());
         }
@@ -1690,7 +1713,7 @@ impl LspService {
             }
         }
         let reason = Self::EXPIRATION_REASON.to_string();
-        state.cancel_scheduled_delivery_retry(&key);
+        state.clear_delivery_retry_state(&key);
         state.cancel_reconciliation_retry(&key);
         let delivery = state.delivery_manager.transition_with_error(
             &key,

@@ -140,6 +140,7 @@ fn build_rules() -> HashMap<&'static str, AuthRule> {
     b.rule("new_invoice", r#"allow if write("invoices");"#);
     b.rule("parse_invoice", r#"allow if read("invoices");"#);
     b.rule("get_invoice", r#"allow if read("invoices");"#);
+    b.rule("list_invoices", r#"allow if read("invoices");"#);
     b.rule("cancel_invoice", r#"allow if write("invoices");"#);
     b.rule("settle_invoice", r#"allow if write("invoices");"#);
     b.rule("backup", r#"allow if write("node");"#);

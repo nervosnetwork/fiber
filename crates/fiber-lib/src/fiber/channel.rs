@@ -11,7 +11,8 @@ use super::{
 use crate::fiber::config::{CKB_SHANNONS, MILLI_SECONDS_PER_EPOCH};
 pub(crate) use crate::fiber::fee::MAX_TLC_FEE_PROPORTIONAL_MILLIONTHS;
 use crate::fiber::fee::{
-    check_commitment_reserved_fee, check_open_channel_parameters, check_tlc_delta_with_epochs,
+    check_commitment_reserved_fee, check_open_channel_parameters,
+    check_public_channel_udt_type_script_size, check_tlc_delta_with_epochs,
     check_tlc_fee_proportional_millionths, checked_calculate_commitment_tx_fee,
     checked_calculate_shutdown_tx_fee,
 };
@@ -637,7 +638,8 @@ where
             && !matches!(message, FiberChannelMessage::ReestablishChannelV2(_))
             && !(matches!(message, FiberChannelMessage::TxAbort(_))
                 && state.state.can_abort_funding()
-                && !state.has_submitted_local_external_funding())
+                && !state.has_submitted_local_external_funding()
+                && state.funding_tx_confirmed_at.is_none())
         {
             return state.queue_pending_peer_message(message);
         }
@@ -1212,7 +1214,9 @@ where
             }
 
             FiberChannelMessage::TxAbort(tx_abort) => {
-                if state.state.can_abort_funding() && !state.has_submitted_local_external_funding()
+                if state.state.can_abort_funding()
+                    && !state.has_submitted_local_external_funding()
+                    && state.funding_tx_confirmed_at.is_none()
                 {
                     let peer_msg = String::from_utf8_lossy(&tx_abort.message);
                     let detail = if !tx_abort.message.is_empty() {
@@ -4431,7 +4435,30 @@ where
                     return Ok(());
                 }
                 if reason == StopReason::Abandon {
+                    if !state.state.can_abort_funding() || state.funding_tx_confirmed_at.is_some() {
+                        warn!(
+                            "Skip abandon channel: channel {} state {:?} is no longer abandonable",
+                            state.get_id(),
+                            state.state
+                        );
+                        return Ok(());
+                    }
                     state.update_state(ChannelState::Closed(CloseFlags::ABANDONED));
+                    let abort_message = FiberMessageWithTarget {
+                        target: state.get_remote_pubkey(),
+                        message: FiberMessage::ChannelNormalOperation(
+                            FiberChannelMessage::TxAbort(TxAbort {
+                                channel_id: state.get_id(),
+                                message: b"Channel abandoned".to_vec(),
+                            }),
+                        ),
+                    };
+                    state
+                        .network()
+                        .send_message(FiberActorMessage::new_command(
+                            FiberActorCommand::SendFiberMessage(abort_message),
+                        ))
+                        .expect(ASSUME_NETWORK_ACTOR_ALIVE);
                 } else if reason.is_abort_funding() {
                     // For timeout-based aborts: re-verify that the channel
                     // hasn't advanced past the abortable state. FundingFailed
@@ -5066,6 +5093,8 @@ where
             )));
         }
 
+        check_tlc_fee_proportional_millionths(tlc_info.tlc_fee_proportional_millionths)?;
+        check_public_channel_udt_type_script_size(public, funding_udt_type_script)?;
         ChannelActorState::check_accept_channel_parameters_for_values(
             local_funding_amount,
             *funding_amount,
@@ -5236,6 +5265,7 @@ where
             private_key,
         )?;
 
+        check_public_channel_udt_type_script_size(public, &channel.funding_udt_type_script)?;
         check_open_channel_parameters(
             &channel.funding_udt_type_script,
             &channel.local_shutdown_script,
@@ -5430,6 +5460,7 @@ where
             .external_funding
             .funding_lock_script_cell_deps = funding_lock_script_cell_deps;
 
+        check_public_channel_udt_type_script_size(public, &channel.funding_udt_type_script)?;
         check_open_channel_parameters(
             &channel.funding_udt_type_script,
             &channel.local_shutdown_script,
@@ -7825,6 +7856,7 @@ impl ChannelActorState {
     }
 
     fn check_accept_channel_parameters(&self) -> ProcessingChannelResult {
+        check_public_channel_udt_type_script_size(self.is_public(), &self.funding_udt_type_script)?;
         Self::check_accept_channel_parameters_for_values(
             self.to_local_amount,
             self.to_remote_amount,
@@ -9250,6 +9282,7 @@ impl ChannelActorState {
             )));
         }
 
+        check_public_channel_udt_type_script_size(self.is_public(), &self.funding_udt_type_script)?;
         ChannelActorState::check_accept_channel_parameters_for_values(
             self.to_local_amount,
             accept_channel.funding_amount,

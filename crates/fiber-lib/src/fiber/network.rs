@@ -1,11 +1,10 @@
 use crate::fiber_types::{PaymentSessionKey, UpstreamTlcKey};
 use crate::store::actor::StoreActorMessage;
 use ckb_hash::blake2b_256;
-use ckb_sdk::rpc::ckb_indexer::{Order, ScriptType, SearchKey, SearchMode};
 use ckb_types::core::tx_pool::TxStatus;
 use ckb_types::core::{EpochNumberWithFraction, TransactionView};
 use ckb_types::packed::{self, Byte32, OutPoint, Script, Transaction};
-use ckb_types::prelude::{Builder, Entity, IntoTransactionView, Pack, Unpack};
+use ckb_types::prelude::{IntoTransactionView, Pack, Unpack};
 use ckb_types::H256;
 use either::Either;
 use once_cell::sync::OnceCell;
@@ -97,7 +96,10 @@ use crate::fiber::delivery::{
     SettledPaymentOutcome,
 };
 use crate::fiber::delivery::{DeliveryDispatchError, TrampolineForwardingRequest};
-use crate::fiber::fee::{check_open_channel_parameters, check_tlc_delta_with_epochs};
+use crate::fiber::fee::{
+    check_open_channel_parameters, check_public_channel_udt_type_script_size,
+    check_tlc_delta_with_epochs, check_tlc_fee_proportional_millionths,
+};
 use crate::fiber::gossip::{GossipConfig, GossipService, SubscribableGossipMessageStore};
 use crate::fiber::onchain_tlc_reconcile::{
     collect_onchain_confirmed_payer_tlcs, collect_onchain_excluded_fulfilled_tlcs,
@@ -132,15 +134,15 @@ pub use fiber_types::HopRequire;
 #[cfg(any(debug_assertions, test, feature = "bench"))]
 use fiber_types::SessionRoute;
 use fiber_types::{
-    blake2b_hash_with_salt, AddTlcCommand, AppliedFlags, AwaitingChannelReadyFlags,
-    AwaitingTxSignaturesFlags, ChannelFeatures, ChannelOpenRecord, ChannelOpenSignerMaterial,
-    ChannelOpeningStatus, ChannelState, ChannelTlcInfo, CloseFlags, EcdsaSignature, EntityHex,
-    FeatureVector, Hash256, InMemorySigner, NegotiatingFundingFlags, NodeAnnouncement,
-    PaymentCustomRecords, PaymentSession, PaymentStatus, PeeledPaymentOnionPacket,
-    PersistentNetworkActorState, PrevTlcInfo, Privkey, Pubkey, PublicChannelInfo, RemoveTlcFulfill,
-    RemoveTlcReason, RetryableTlcOperation, RevocationData, RouterHop, SettlementData,
-    ShutdownSettlementRecord, ShuttingDownFlags, TLCId, TlcErr, TlcErrPacket, TlcErrorCode,
-    UdtCfgInfos, WatchChannelKeys, NO_SHARED_SECRET,
+    blake2b_hash_with_salt, is_tlc_key_derivation_safe, AddTlcCommand, AppliedFlags,
+    AwaitingChannelReadyFlags, AwaitingTxSignaturesFlags, ChannelFeatures, ChannelOpenRecord,
+    ChannelOpenSignerMaterial, ChannelOpeningStatus, ChannelState, ChannelTlcInfo, CloseFlags,
+    EcdsaSignature, EntityHex, FeatureVector, Hash256, InMemorySigner, NegotiatingFundingFlags,
+    NodeAnnouncement, PaymentCustomRecords, PaymentSession, PaymentStatus,
+    PeeledPaymentOnionPacket, PersistentNetworkActorState, PrevTlcInfo, Privkey, Pubkey,
+    PublicChannelInfo, RemoveTlcFulfill, RemoveTlcReason, RetryableTlcOperation, RevocationData,
+    RouterHop, SettlementData, ShutdownSettlementRecord, ShuttingDownFlags, TLCId, TlcErr,
+    TlcErrPacket, TlcErrorCode, UdtCfgInfos, WatchChannelKeys, NO_SHARED_SECRET,
 };
 
 pub const FIBER_PROTOCOL_ID: ProtocolId = ProtocolId::new(42);
@@ -1784,6 +1786,91 @@ impl GossipMessageWithTarget {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ShutdownSettlementCheckTracker {
+    in_flight: Arc<StdMutex<HashSet<Hash256>>>,
+    cursors: Arc<StdMutex<HashMap<Hash256, crate::ckb::settlement::SettlementWalkCursor>>>,
+}
+
+pub(crate) struct ShutdownSettlementInFlightGuard {
+    in_flight: Arc<StdMutex<HashSet<Hash256>>>,
+    channel_id: Hash256,
+}
+
+impl Drop for ShutdownSettlementInFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&self.channel_id);
+    }
+}
+
+impl ShutdownSettlementCheckTracker {
+    pub(crate) fn try_acquire(
+        &self,
+        channel_id: Hash256,
+    ) -> Option<ShutdownSettlementInFlightGuard> {
+        let mut guard = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.insert(channel_id) {
+            Some(ShutdownSettlementInFlightGuard {
+                in_flight: Arc::clone(&self.in_flight),
+                channel_id,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn get_cursor(
+        &self,
+        channel_id: &Hash256,
+    ) -> Option<crate::ckb::settlement::SettlementWalkCursor> {
+        self.cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(channel_id)
+            .cloned()
+    }
+
+    pub(crate) fn set_cursor(
+        &self,
+        channel_id: Hash256,
+        cursor: Option<crate::ckb::settlement::SettlementWalkCursor>,
+    ) {
+        let mut guard = self
+            .cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match cursor {
+            Some(cursor) => {
+                guard.insert(channel_id, cursor);
+            }
+            None => {
+                guard.remove(&channel_id);
+            }
+        }
+    }
+
+    pub(crate) fn remove_cursor(&self, channel_id: &Hash256) {
+        self.cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(channel_id);
+    }
+
+    pub(crate) fn retain_cursors(&self, active_channels: &HashSet<Hash256>) {
+        self.cursors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|channel_id, _| active_channels.contains(channel_id));
+    }
+}
+
 /// Shared Fiber channel/payment data plane.
 ///
 /// This core deliberately has no P2P actor identity of its own. Both
@@ -1798,6 +1885,7 @@ pub(crate) struct FiberActorCore<S, C> {
     store_actor: Option<ActorRef<StoreActorMessage>>,
     network_graph: Arc<RwLock<NetworkGraph<S>>>,
     chain_client: C,
+    shutdown_settlement_tracker: ShutdownSettlementCheckTracker,
 }
 
 struct PublicNetworkRuntimeState {
@@ -1864,6 +1952,7 @@ where
             store_actor,
             network_graph,
             chain_client,
+            shutdown_settlement_tracker: ShutdownSettlementCheckTracker::default(),
         }
     }
 
@@ -2168,11 +2257,7 @@ where
                         if auto_accept {
                             let accept_channel = AcceptChannelCommand {
                                 temp_channel_id,
-                                funding_amount: if open_channel.funding_udt_type_script.is_some() {
-                                    0
-                                } else {
-                                    state.auto_accept_channel_ckb_funding_amount as u128
-                                },
+                                funding_amount: state.auto_accept_funding_amount(&open_channel),
                                 shutdown_script: None,
                                 max_tlc_number_in_flight: None,
                                 max_tlc_value_in_flight: None,
@@ -2182,14 +2267,39 @@ where
                             };
                             match state.create_inbound_channel(accept_channel).await {
                                 Ok(_) => {}
-                                Err(err @ ProcessingChannelError::InvalidParameter(_)) => {
-                                    warn!(
-                                        "Failed to auto-accept channel {:?} from peer {:?}: {}",
-                                        temp_channel_id, peer_pubkey_for_logging, err
-                                    );
-                                    debug_event!(myself, "ChannelAutoAcceptFailed");
+                                Err(err) => {
+                                    // Defense-in-depth: an auto-accept offer bypassed
+                                    // `unaccepted_channel_global_limit` on admission. If
+                                    // auto-accept still fails, ensure the offer cannot remain
+                                    // above `unaccepted_channel_global_limit`.
+                                    if state.to_be_accepted_channels.map.len()
+                                        > state.unaccepted_channel_global_limit()
+                                        && state
+                                            .to_be_accepted_channels
+                                            .remove(&temp_channel_id)
+                                            .is_some()
+                                    {
+                                        state.store.delete_channel_open_record(&temp_channel_id);
+                                        state.orphaned_inbound_offers.remove(&temp_channel_id);
+                                        let _ = state.network.send_message(
+                                            FiberActorMessage::new_notification(
+                                                NetworkServiceEvent::PendingChannelOfferExpired(
+                                                    temp_channel_id,
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                    match err {
+                                        ProcessingChannelError::InvalidParameter(_) => {
+                                            warn!(
+                                                "Failed to auto-accept channel {:?} from peer {:?}: {}",
+                                                temp_channel_id, peer_pubkey_for_logging, err
+                                            );
+                                            debug_event!(myself, "ChannelAutoAcceptFailed");
+                                        }
+                                        err => return Err(err.into()),
+                                    }
                                 }
-                                Err(err) => return Err(err.into()),
                             }
                         } else {
                             // Log warning when auto-accept fails
@@ -2624,6 +2734,7 @@ where
                 Box::pin(state.on_channel_actor_stopped(channel_id, reason)).await;
             }
             FiberActorEvent::ChannelSettlementCompleted(channel_id) => {
+                self.shutdown_settlement_tracker.remove_cursor(&channel_id);
                 if let Some(channel_actor) = state.channels.get(&channel_id) {
                     if let Err(err) = channel_actor.send_message(ChannelActorMessage::Event(
                         ChannelEvent::OnChainSettlementCompleted,
@@ -3118,6 +3229,7 @@ where
                 state.disconnect_in_process_peer(pubkey);
             }
             FiberActorCommand::CheckChannelsShutdown => {
+                let mut waiting_settlement_channels = HashSet::new();
                 for (_pubkey, channel_id, channel_state) in self.store.get_channel_states(None) {
                     if matches!(
                         channel_state,
@@ -3151,23 +3263,39 @@ where
                                     .load_shutdown_settlement_record(&self.store)
                                     .is_some()
                             {
+                                self.shutdown_settlement_tracker.remove_cursor(&channel_id);
                                 continue;
                             }
+                            waiting_settlement_channels.insert(channel_id);
+                            let Some(in_flight_guard) =
+                                self.shutdown_settlement_tracker.try_acquire(channel_id)
+                            else {
+                                debug!(
+                                    "Skipping overlapping shutdown settlement check for channel {:?}",
+                                    channel_id
+                                );
+                                continue;
+                            };
                             let chain_client = self.chain_client.clone();
                             let myself_clone = myself.clone();
                             let store = self.store.clone();
+                            let tracker = self.shutdown_settlement_tracker.clone();
                             crate::tasks::spawn(async move {
+                                let _guard = in_flight_guard;
                                 Self::check_channel_shutdown_settlement(
                                     chain_client,
                                     myself_clone,
                                     actor_state,
                                     store,
+                                    tracker,
                                 )
                                 .await;
                             });
                         }
                     }
                 }
+                self.shutdown_settlement_tracker
+                    .retain_cursors(&waiting_settlement_channels);
             }
             FiberActorCommand::SettleHoldTlcSet(payment_hash) => {
                 self.settle_hold_tlc_set(myself, state, payment_hash);
@@ -5499,6 +5627,7 @@ where
         myself: FiberActorRef,
         state: ChannelActorState,
         store: S,
+        tracker: ShutdownSettlementCheckTracker,
     ) {
         let channel_id = state.get_id();
         let ChannelState::Closed(flags) = state.state else {
@@ -5599,48 +5728,43 @@ where
         if is_confirmed {
             return;
         }
-        let lock_args = lock.args().raw_data();
-        if lock_args.len() < 36 {
-            warn!(
-                "Commitment tx {:?} lock args too short: {:?}",
-                tx_hash, lock_args
-            );
-            return;
-        }
-        let prefix_lock = lock
-            .as_builder()
-            .args(lock_args[0..36].to_vec().pack())
-            .build();
 
-        let search_key = SearchKey {
-            script: prefix_lock.into(),
-            script_type: ScriptType::Lock,
-            script_search_mode: Some(SearchMode::Prefix),
-            with_data: Some(false),
-            filter: None,
-            group_by_transaction: None,
+        let first_created_block = match tx_response.tx_status {
+            ckb_types::core::tx_pool::TxStatus::Committed(block_number, _, _) => Some(block_number),
+            _ => None,
         };
-
-        match chain_client
-            .get_cells(search_key, Order::Desc, 1, None)
-            .await
-        {
-            Ok(response) => {
-                let response = crate::ckb::GetCellsResponse::from(response);
-                if response.objects.is_empty() {
-                    // Notify actor that settlement is complete
-                    let _ = myself.send_message(FiberActorMessage::new_event(
-                        FiberActorEvent::ChannelSettlementCompleted(channel_id),
-                    ));
-                }
-            }
+        let first_outpoint = OutPoint::new(tx_hash.pack(), 0);
+        let first_output_data = tx.outputs_data().get(0).unwrap_or_default();
+        let mut cursor = tracker.get_cursor(&channel_id);
+        let outcome = crate::ckb::settlement::check_settlement_liveness(
+            &chain_client,
+            &first_outpoint,
+            &output,
+            first_output_data.raw_data(),
+            first_created_block,
+            &mut cursor,
+        )
+        .await;
+        tracker.set_cursor(channel_id, cursor);
+        match outcome {
+            Ok(
+                crate::ckb::settlement::SettlementCheckOutcome::Live(_)
+                | crate::ckb::settlement::SettlementCheckOutcome::InProgress(_),
+            ) => return,
+            Ok(crate::ckb::settlement::SettlementCheckOutcome::Completed) => {}
             Err(err) => {
                 error!(
-                    "Failed to check commitment cells for {:?}: {:?}",
+                    "Failed to check commitment settlement status for {:?}: {:?}",
                     channel_id, err
                 );
+                return;
             }
         }
+
+        // Notify actor that settlement is complete
+        let _ = myself.send_message(FiberActorMessage::new_event(
+            FiberActorEvent::ChannelSettlementCompleted(channel_id),
+        ));
     }
 }
 
@@ -5659,6 +5783,7 @@ pub(crate) async fn check_channel_shutdown_settlement<S, C>(
         FiberActorRef::from_network(&myself),
         state,
         store,
+        ShutdownSettlementCheckTracker::default(),
     )
     .await
 }
@@ -7686,6 +7811,18 @@ where
                     get_udt_whitelist(),
                     env!("CARGO_PKG_VERSION").to_string(),
                 );
+                let encoded_len = super::gossip::broadcast_message_encoded_len(
+                    &fiber_types::BroadcastMessage::NodeAnnouncement(announcement.clone()),
+                );
+                if encoded_len > fiber_types::MAX_NODE_ANNOUNCEMENT_BYTES {
+                    error!(
+                        encoded_len,
+                        max_encoded_len = fiber_types::MAX_NODE_ANNOUNCEMENT_BYTES,
+                        "Cannot publish node announcement: configured addresses or UDT list is too large"
+                    );
+                    self.public.last_node_announcement_message = None;
+                    return None;
+                }
                 debug!(
                     "Created new node announcement message: {:?}, previous {:?}",
                     &announcement, self.public.last_node_announcement_message
@@ -8474,6 +8611,22 @@ where
         if !tracing::enabled!(tracing::Level::WARN) {
             return;
         }
+        if self.meets_auto_accept_funding_threshold(open_channel) {
+            if let Err(err) = self.validate_inbound_accept_parameters(
+                open_channel,
+                self.auto_accept_funding_amount(open_channel),
+                None,
+                None,
+                None,
+                None,
+            ) {
+                warn!(
+                    "Failed to auto-accept channel {:?} from peer {:?}: {}",
+                    temp_channel_id, pubkey, err
+                );
+                return;
+            }
+        }
         if let Some(udt_type_script) = open_channel.funding_udt_type_script.as_ref() {
             Self::log_receiver_udt_auto_accept_failure(
                 pubkey,
@@ -8869,41 +9022,38 @@ where
             tlc_expiry_delta,
         } = accept_channel;
 
-        let selected_tlc_expiry_delta = tlc_expiry_delta.unwrap_or(self.tlc_expiry_delta);
-        let pending_open = self
+        let (remote_pubkey, pending_open) = self
             .to_be_accepted_channels
             .map
             .get(&temp_channel_id)
+            .cloned()
             .ok_or_else(|| {
                 ProcessingChannelError::InvalidParameter(format!(
                     "No channel with temp id {:?} found",
                     temp_channel_id
                 ))
             })?;
-        check_tlc_delta_with_epochs(
-            selected_tlc_expiry_delta,
-            pending_open.1.open_channel.commitment_delay_epoch,
-        )?;
-
-        let shutdown_script =
-            shutdown_script.unwrap_or_else(|| self.default_shutdown_script.clone());
-        let (funding_amount, reserved_ckb_amount) = get_funding_and_reserved_amount(
+        let ValidatedInboundAcceptParameters {
             funding_amount,
-            &shutdown_script,
-            &pending_open.1.open_channel.funding_udt_type_script,
+            reserved_ckb_amount,
+            shutdown_script,
+            tlc_expiry_delta: selected_tlc_expiry_delta,
+            tlc_fee_proportional_millionths: selected_tlc_fee_proportional_millionths,
+            max_tlc_number_in_flight: selected_max_tlc_number_in_flight,
+        } = self.validate_inbound_accept_parameters(
+            &pending_open.open_channel,
+            funding_amount,
+            shutdown_script,
+            max_tlc_number_in_flight,
+            tlc_fee_proportional_millionths,
+            tlc_expiry_delta,
         )?;
-
-        let (remote_pubkey, pending_open) = self
-            .to_be_accepted_channels
-            .remove(&temp_channel_id)
-            .ok_or(ProcessingChannelError::InvalidParameter(
-            format!("No channel with temp id {:?} found", &temp_channel_id),
-        ))?;
 
         let network = self.network.clone();
         let id = pending_open.open_channel.channel_id;
         if let Some(channel) = self.channels.get(&id) {
             warn!("A channel of id {:?} is already created, returning it", &id);
+            self.to_be_accepted_channels.remove(&temp_channel_id);
             return Ok((channel.clone(), temp_channel_id, id));
         }
 
@@ -8931,8 +9081,7 @@ where
                     tlc_info: ChannelTlcInfo::new(
                         min_tlc_value.unwrap_or(self.tlc_min_value),
                         selected_tlc_expiry_delta,
-                        tlc_fee_proportional_millionths
-                            .unwrap_or(self.tlc_fee_proportional_millionths),
+                        selected_tlc_fee_proportional_millionths,
                         now_timestamp_as_millis_u64(),
                     ),
                     public_channel_info: pending_open
@@ -8943,8 +9092,7 @@ where
                     open_channel: pending_open.open_channel,
                     shutdown_script,
                     channel_id_sender: Some(tx),
-                    max_tlc_number_in_flight: max_tlc_number_in_flight
-                        .unwrap_or(MAX_TLC_NUMBER_IN_FLIGHT),
+                    max_tlc_number_in_flight: selected_max_tlc_number_in_flight,
                     max_tlc_value_in_flight: max_tlc_value_in_flight.unwrap_or(u128::MAX),
                 }),
                 ephemeral_config: self.channel_ephemeral_config.clone(),
@@ -8955,6 +9103,7 @@ where
         .await
         .map_err(|e| ProcessingChannelError::SpawnErr(e.to_string()))?
         .0;
+        self.to_be_accepted_channels.remove(&temp_channel_id);
         let new_id = rx.await.expect("msg received");
         self.on_channel_created(new_id, remote_pubkey, channel.clone());
 
@@ -8973,7 +9122,15 @@ where
         self.p2p_peers.contains_key(pubkey) || self.in_process_peers.contains_key(pubkey)
     }
 
-    fn will_auto_accept_open_channel(&self, open_channel: &OpenChannelV2) -> bool {
+    fn auto_accept_funding_amount(&self, open_channel: &OpenChannelV2) -> u128 {
+        if open_channel.funding_udt_type_script.is_some() {
+            0
+        } else {
+            self.auto_accept_channel_ckb_funding_amount as u128
+        }
+    }
+
+    fn meets_auto_accept_funding_threshold(&self, open_channel: &OpenChannelV2) -> bool {
         if let Some(udt_type_script) = open_channel.funding_udt_type_script.as_ref() {
             is_udt_type_auto_accept(udt_type_script, open_channel.funding_amount)
         } else {
@@ -8981,6 +9138,106 @@ where
                 && open_channel.funding_amount
                     >= self.open_channel_auto_accept_min_ckb_funding_amount as u128
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_inbound_accept_parameters(
+        &self,
+        open_channel: &OpenChannelV2,
+        funding_amount: u128,
+        shutdown_script: Option<Script>,
+        max_tlc_number_in_flight: Option<u64>,
+        tlc_fee_proportional_millionths: Option<u128>,
+        tlc_expiry_delta: Option<u64>,
+    ) -> Result<ValidatedInboundAcceptParameters, ProcessingChannelError> {
+        let selected_tlc_expiry_delta = tlc_expiry_delta.unwrap_or(self.tlc_expiry_delta);
+        check_tlc_delta_with_epochs(
+            selected_tlc_expiry_delta,
+            open_channel.commitment_delay_epoch,
+        )?;
+
+        let selected_tlc_fee_proportional_millionths =
+            tlc_fee_proportional_millionths.unwrap_or(self.tlc_fee_proportional_millionths);
+        check_tlc_fee_proportional_millionths(selected_tlc_fee_proportional_millionths)?;
+
+        let shutdown_script =
+            shutdown_script.unwrap_or_else(|| self.default_shutdown_script.clone());
+        let (funding_amount, reserved_ckb_amount) = get_funding_and_reserved_amount(
+            funding_amount,
+            &shutdown_script,
+            &open_channel.funding_udt_type_script,
+        )?;
+
+        let public = open_channel.is_public();
+        let is_one_way = open_channel.is_one_way();
+        if public && is_one_way {
+            return Err(ProcessingChannelError::InvalidParameter(
+                "An one-way channel cannot be public".to_string(),
+            ));
+        }
+        if public && open_channel.channel_announcement_nonce.is_none() {
+            return Err(ProcessingChannelError::InvalidParameter(
+                "Public channel should have channel announcement nonce and public channel info"
+                    .to_string(),
+            ));
+        }
+        if !public && open_channel.channel_announcement_nonce.is_some() {
+            return Err(ProcessingChannelError::InvalidParameter(
+                "Non-public channel should not have channel announcement nonce and public channel info"
+                    .to_string(),
+            ));
+        }
+        check_public_channel_udt_type_script_size(public, &open_channel.funding_udt_type_script)?;
+
+        let selected_max_tlc_number_in_flight =
+            max_tlc_number_in_flight.unwrap_or(MAX_TLC_NUMBER_IN_FLIGHT);
+        ChannelActorState::check_accept_channel_parameters_for_values(
+            funding_amount,
+            open_channel.funding_amount,
+            reserved_ckb_amount,
+            open_channel.reserved_ckb_amount,
+            open_channel.commitment_fee_rate,
+            &open_channel.funding_udt_type_script,
+            &shutdown_script,
+            &open_channel.shutdown_script,
+            selected_max_tlc_number_in_flight,
+            open_channel.max_tlc_number_in_flight,
+        )?;
+
+        if !is_tlc_key_derivation_safe(
+            &open_channel.tlc_basepoint,
+            &open_channel.first_per_commitment_point,
+        ) || !is_tlc_key_derivation_safe(
+            &open_channel.tlc_basepoint,
+            &open_channel.second_per_commitment_point,
+        ) {
+            return Err(ProcessingChannelError::InvalidParameter(
+                "peer tlc_basepoint and per_commitment_point derive to invalid key".to_string(),
+            ));
+        }
+
+        Ok(ValidatedInboundAcceptParameters {
+            funding_amount,
+            reserved_ckb_amount,
+            shutdown_script,
+            tlc_expiry_delta: selected_tlc_expiry_delta,
+            tlc_fee_proportional_millionths: selected_tlc_fee_proportional_millionths,
+            max_tlc_number_in_flight: selected_max_tlc_number_in_flight,
+        })
+    }
+
+    fn will_auto_accept_open_channel(&self, open_channel: &OpenChannelV2) -> bool {
+        self.meets_auto_accept_funding_threshold(open_channel)
+            && self
+                .validate_inbound_accept_parameters(
+                    open_channel,
+                    self.auto_accept_funding_amount(open_channel),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .is_ok()
     }
 
     fn unaccepted_channel_global_limit(&self) -> usize {
@@ -9297,7 +9554,8 @@ where
                 ChannelState::ChannelReady
                 | ChannelState::ShuttingDown(_)
                 | ChannelState::Closed(_)
-                | ChannelState::AwaitingChannelReady(_) => {
+                | ChannelState::AwaitingChannelReady(_)
+                | ChannelState::Stale => {
                     return Err(ProcessingChannelError::InvalidParameter(format!(
                         "Channel {} is in state {:?}, cannot be abandoned, please shutdown the channel instead",
                         channel_id, channel_actor_state.state
@@ -10226,6 +10484,10 @@ where
         let result = self
             .check_feature_compatibility(&peer_pubkey)
             .and_then(|_| {
+                check_public_channel_udt_type_script_size(
+                    open_channel.is_public(),
+                    &open_channel.funding_udt_type_script,
+                )?;
                 check_open_channel_parameters(
                     &open_channel.funding_udt_type_script,
                     &open_channel.shutdown_script,
@@ -11872,10 +12134,19 @@ struct ToBeAcceptedChannels {
     map: HashMap<Hash256, (Pubkey, PendingOpenChannel)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PendingOpenChannel {
     open_channel: OpenChannelV2,
     created_at: u64,
+}
+
+struct ValidatedInboundAcceptParameters {
+    funding_amount: u128,
+    reserved_ckb_amount: u64,
+    shutdown_script: Script,
+    tlc_expiry_delta: u64,
+    tlc_fee_proportional_millionths: u128,
+    max_tlc_number_in_flight: u64,
 }
 
 impl Default for ToBeAcceptedChannels {

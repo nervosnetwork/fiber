@@ -9,10 +9,7 @@ use crate::fiber::{FiberActorCommand, FiberActorMessage, FiberActorRef, NetworkA
 use crate::invoice::{
     CkbInvoice as InternalCkbInvoice, CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore,
 };
-use crate::rpc::utils::rpc_error;
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(feature = "lsp")]
-use crate::rpc::utils::RpcResultExt;
+use crate::rpc::utils::{rpc_error, RpcResultExt};
 use crate::{gen_rand_sha256_hash, handle_actor_call, log_and_error, FiberConfig};
 use fiber_types::{FeatureVector, Privkey};
 
@@ -24,13 +21,17 @@ use jsonrpsee::Extensions;
 use ractor::{call, ActorRef};
 use rand::Rng;
 use secp256k1::{PublicKey, SecretKey, SECP256K1};
+use std::collections::HashSet;
 use std::time::Duration;
 use tentacle::secio::SecioKeyPair;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
+
 pub use fiber_json_types::{
     Attribute, CkbInvoice, GetInvoiceParams, GetInvoiceResult, InvoiceData, InvoiceParams,
-    InvoiceResult, NewInvoiceParams, ParseInvoiceParams, ParseInvoiceResult, SettleInvoiceParams,
-    SettleInvoiceResult,
+    InvoiceResult, ListInvoicesParams, ListInvoicesResult, NewInvoiceParams, ParseInvoiceParams,
+    ParseInvoiceResult, SettleInvoiceParams, SettleInvoiceResult,
 };
 
 /// RPC module for invoice management.
@@ -57,6 +58,19 @@ trait InvoiceRpc {
         &self,
         params: GetInvoiceParams,
     ) -> Result<GetInvoiceResult, ErrorObjectOwned>;
+
+    /// Lists locally issued invoices, including hold invoices without a live TLC.
+    /// To recover pending invoices, use `{"statuses":["Open","Received"],"limit":"0x32"}`.
+    /// Results are ordered by payment hash, not creation time. Each call examines
+    /// at most 1,000 invoices. Keep the same filters and pass `last_cursor` as
+    /// `after` until the cursor is null, even when a page has no matches. The
+    /// cursor is not a creation watermark: start a fresh scan to find new invoices.
+    /// Reduce `limit` if large invoices exceed the RPC response size limit.
+    #[method(name = "list_invoices", with_extensions)]
+    async fn list_invoices(
+        &self,
+        params: ListInvoicesParams,
+    ) -> Result<ListInvoicesResult, ErrorObjectOwned>;
 
     /// Cancels an `Open` or `Expired` invoice. A `Received` invoice can also be cancelled
     /// if the node has not stored its payment preimage. `Paid` and `Cancelled` invoices
@@ -321,6 +335,16 @@ where
         backend.get_invoice(params).await
     }
 
+    async fn list_invoices(
+        &self,
+        extensions: &Extensions,
+        params: ListInvoicesParams,
+    ) -> Result<ListInvoicesResult, ErrorObjectOwned> {
+        self.backend_for_query(extensions, params.tenant_id.as_deref())
+            .await?
+            .list_invoices(params)
+    }
+
     /// Cancels an `Open` or `Expired` invoice. A `Received` invoice can also be cancelled
     /// if the node has not stored its payment preimage. `Paid` and `Cancelled` invoices
     /// cannot be cancelled. On success, the invoice status is `Cancelled`. Pending TLCs
@@ -362,6 +386,28 @@ where
             .await?
             .settle_invoice(settle_invoice)
             .await
+    }
+}
+
+fn effective_invoice_status(
+    invoice: &InternalCkbInvoice,
+    status: CkbInvoiceStatus,
+) -> fiber_json_types::CkbInvoiceStatus {
+    match status {
+        CkbInvoiceStatus::Open if invoice.is_expired() => CkbInvoiceStatus::Expired,
+        status => status,
+    }
+    .into()
+}
+
+fn invoice_result(
+    invoice: InternalCkbInvoice,
+    status: fiber_json_types::CkbInvoiceStatus,
+) -> GetInvoiceResult {
+    GetInvoiceResult {
+        invoice_address: invoice.to_string(),
+        invoice: invoice.into(),
+        status,
     }
 }
 
@@ -531,26 +577,92 @@ where
         &self,
         params: InvoiceParams,
     ) -> Result<GetInvoiceResult, ErrorObjectOwned> {
-        let payment_hash = params.payment_hash.into();
-        match self.store.get_invoice(&payment_hash) {
-            Some(invoice) => {
-                let status = match self
-                    .store
-                    .get_invoice_status(&payment_hash)
-                    .expect("no invoice status found")
-                {
-                    CkbInvoiceStatus::Open if invoice.is_expired() => CkbInvoiceStatus::Expired,
-                    status => status,
-                };
+        let invoice = self
+            .store
+            .get_invoice(&params.payment_hash.into())
+            .ok_or_else(|| rpc_error("invoice not found"))?;
+        self.invoice_with_status(invoice)
+    }
 
-                Ok(GetInvoiceResult {
-                    invoice_address: invoice.to_string(),
-                    invoice: invoice.into(),
-                    status: status.into(),
-                })
-            }
-            None => Err(rpc_error("invoice not found")),
+    fn invoice_with_status(
+        &self,
+        invoice: InternalCkbInvoice,
+    ) -> Result<GetInvoiceResult, ErrorObjectOwned> {
+        let status = self
+            .store
+            .get_invoice_status(invoice.payment_hash())
+            .ok_or_else(|| rpc_error("invoice status not found"))?;
+        let status = effective_invoice_status(&invoice, status);
+        Ok(invoice_result(invoice, status))
+    }
+
+    /// Scan a bounded range of the existing payment-hash index, without reading preimages.
+    pub fn list_invoices(
+        &self,
+        params: ListInvoicesParams,
+    ) -> Result<ListInvoicesResult, ErrorObjectOwned> {
+        const BATCH_SIZE: usize = 100;
+        const MAX_SCAN: usize = 1_000;
+        let limit = params.limit.unwrap_or(15).min(500) as usize;
+        if limit == 0 {
+            return Err(rpc_error("limit must be positive"));
         }
+        let start = params.created_at_start.unwrap_or_default();
+        let end = params.created_at_end.unwrap_or(u128::MAX);
+        if start > end {
+            return Err(rpc_error("created_at_start must not exceed created_at_end"));
+        }
+        let statuses = params
+            .statuses
+            .map(|values| values.into_iter().collect::<HashSet<_>>());
+        if statuses.as_ref().is_some_and(HashSet::is_empty) {
+            return Err(rpc_error("statuses must not be empty"));
+        }
+
+        let filtered = statuses.is_some()
+            || params.created_at_start.is_some()
+            || params.created_at_end.is_some();
+        let mut after = params.after.map(Into::into);
+        let mut invoices = Vec::with_capacity(limit);
+        'scan: for _ in 0..MAX_SCAN / BATCH_SIZE {
+            let batch_size = if filtered {
+                BATCH_SIZE
+            } else {
+                BATCH_SIZE.min(limit - invoices.len())
+            };
+            let batch = self
+                .store
+                .get_invoices_with_limit(batch_size, after)
+                .rpc_err()?;
+            let exhausted = batch.len() < batch_size;
+            for (invoice, stored_status) in batch {
+                // Sparse filters can exhaust the scan budget without a match. Advance
+                // past rejected rows too, so the next request always makes progress.
+                after = Some(*invoice.payment_hash());
+                if !(start..=end).contains(&invoice.data.timestamp) {
+                    continue;
+                }
+                let status = effective_invoice_status(&invoice, stored_status);
+                if statuses
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.contains(&status))
+                {
+                    continue;
+                }
+                invoices.push(invoice_result(invoice, status));
+                if invoices.len() == limit {
+                    break 'scan;
+                }
+            }
+            if exhausted {
+                after = None;
+                break;
+            }
+        }
+        Ok(ListInvoicesResult {
+            invoices,
+            last_cursor: after.map(Into::into),
+        })
     }
 
     pub async fn cancel_invoice(
@@ -573,20 +685,7 @@ where
                 };
                 handle_actor_call!(fiber_actor, message, params)?;
 
-                let status = match self
-                    .store
-                    .get_invoice_status(&payment_hash)
-                    .expect("no invoice status found")
-                {
-                    CkbInvoiceStatus::Open if invoice.is_expired() => CkbInvoiceStatus::Expired,
-                    status => status,
-                };
-
-                Ok(GetInvoiceResult {
-                    invoice_address: invoice.to_string(),
-                    invoice: invoice.into(),
-                    status: status.into(),
-                })
+                self.invoice_with_status(invoice)
             }
             None => Err(rpc_error("invoice not found")),
         }

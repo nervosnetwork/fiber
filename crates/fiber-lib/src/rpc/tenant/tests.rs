@@ -307,7 +307,7 @@ fn tenant_token_cannot_call_public_rpc_without_lsp() {
     let tenant_token = tenant.to_base64().unwrap();
     let operator_token = operator.to_base64().unwrap();
 
-    for method in ["send_payment", "get_invoice"] {
+    for method in ["send_payment", "get_invoice", "list_invoices"] {
         let err = auth
             .check_permission(method, &tenant_token)
             .err()

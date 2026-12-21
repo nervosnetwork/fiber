@@ -35,6 +35,10 @@ use crate::{
             mul_epoch_fraction, verify_settlement_template, CheckedTx,
             SettlementTxInvariantContext, TxInvariantViolation,
         },
+        settlement::{
+            classify_settlement_transition, valid_v2_commitment_args, Htlc, SettlementTransition,
+            SettlementWitness, Unlock,
+        },
         signer::LocalSigner,
         CkbConfig,
     },
@@ -432,6 +436,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                         if tx.raw().outputs().len() == 1 {
                             let first_commitment_tx_out_point = OutPoint::new(tx.calc_tx_hash(), 0);
                             let output = tx.raw().outputs().get(0).expect("get output 0 of tx");
+                            let output_data = tx.raw().outputs_data().get(0).unwrap_or_default();
                             let commitment_lock = output.lock();
                             let lock_args = commitment_lock.args().raw_data();
                             if !valid_v2_commitment_args(&lock_args)
@@ -529,7 +534,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                     _ => {
                                         try_settle_commitment_tx(
                                             events,
-                                            commitment_lock,
+                                            (output, output_data),
                                             first_commitment_tx_out_point,
                                             ckb_client,
                                             channel_data,
@@ -545,7 +550,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                             } else {
                                 try_settle_commitment_tx(
                                     events,
-                                    commitment_lock,
+                                    (output, output_data),
                                     first_commitment_tx_out_point,
                                     ckb_client,
                                     channel_data,
@@ -1133,7 +1138,7 @@ fn build_revocation_tx(
 #[allow(clippy::too_many_arguments)]
 fn try_settle_commitment_tx<S: WatchtowerStore>(
     events: &crate::signing::SigningEvents,
-    commitment_lock: Script,
+    first_commitment_cell: (CellOutput, Bytes),
     first_commitment_tx_out_point: OutPoint,
     ckb_client: &CkbRpcClient,
     channel_data: ChannelData,
@@ -1144,6 +1149,7 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
     self_node_id: NodeId,
     first_commitment_block_number: u64,
 ) {
+    let commitment_lock = first_commitment_cell.0.lock();
     // Keep the snapshot verified against the original commitment lock throughout
     // settlement. Successor cells have different witness hashes after each unlock.
     let superseded =
@@ -1240,8 +1246,8 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
     let settlement_scan = scan_watched_settlement_txs(
         search_key.clone(),
         ckb_client,
-        &script,
         first_commitment_tx_out_point.clone(),
+        first_commitment_cell,
         initial_tlcs,
         &channel_data.channel_id,
         store,
@@ -1527,6 +1533,13 @@ impl TrackedSettlementTlc {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WatchedCommitmentCell {
+    output: CellOutput,
+    output_data: Bytes,
+    tracked_tlcs: Vec<TrackedSettlementTlc>,
+}
+
 struct WatchedSettlementScan {
     witness_input_indices: HashMap<ckb_types::packed::Byte32, usize>,
     tracked_tlcs_by_outpoint: HashMap<OutPoint, Vec<TrackedSettlementTlc>>,
@@ -1537,14 +1550,21 @@ struct WatchedSettlementScan {
 fn scan_watched_settlement_txs<S: WatchtowerStore>(
     search_key: SearchKey,
     ckb_client: &CkbRpcClient,
-    commitment_lock_prefix: &Script,
     first_commitment_tx_out_point: OutPoint,
+    first_commitment_cell: (CellOutput, Bytes),
     initial_tlcs: Vec<TrackedSettlementTlc>,
     channel_id: &Hash256,
     store: &S,
     self_node_id: &NodeId,
 ) -> WatchedSettlementScan {
-    let mut watched_outpoints = HashMap::from([(first_commitment_tx_out_point, initial_tlcs)]);
+    let mut watched_outpoints = HashMap::from([(
+        first_commitment_tx_out_point,
+        WatchedCommitmentCell {
+            output: first_commitment_cell.0,
+            output_data: first_commitment_cell.1,
+            tracked_tlcs: initial_tlcs,
+        },
+    )]);
     let mut settlement_witness_input_indices = HashMap::new();
 
     let mut candidates: Vec<Transaction> = Vec::new();
@@ -1623,7 +1643,6 @@ fn scan_watched_settlement_txs<S: WatchtowerStore>(
                 tx,
                 &mut watched_outpoints,
                 &mut processed_tx_hashes,
-                commitment_lock_prefix,
                 channel_id,
                 store,
                 self_node_id,
@@ -1638,21 +1657,12 @@ fn scan_watched_settlement_txs<S: WatchtowerStore>(
     }
     WatchedSettlementScan {
         witness_input_indices: settlement_witness_input_indices,
-        tracked_tlcs_by_outpoint: watched_outpoints,
+        tracked_tlcs_by_outpoint: watched_outpoints
+            .into_iter()
+            .map(|(outpoint, cell)| (outpoint, cell.tracked_tlcs))
+            .collect(),
         spent_inputs,
     }
-}
-
-fn valid_v2_commitment_args(args: &[u8]) -> bool {
-    args.len() == ChannelFeatures::LOCK_ARGS_LEN && ChannelFeatures::from_bits(args[57]).is_ok()
-}
-
-fn lock_matches_commitment_prefix(lock: &Script, commitment_lock_prefix: &Script) -> bool {
-    let lock_args = lock.args().raw_data();
-    valid_v2_commitment_args(&lock_args)
-        && lock.code_hash() == commitment_lock_prefix.code_hash()
-        && lock.hash_type() == commitment_lock_prefix.hash_type()
-        && lock_args.starts_with(commitment_lock_prefix.args().raw_data().as_ref())
 }
 
 fn evict_failed_signed_settlement_tx<S: WatchtowerStore>(
@@ -2300,9 +2310,8 @@ fn prune_spent_signing_requests<S: WatchtowerStore>(
 #[allow(clippy::too_many_arguments)]
 fn process_watched_settlement_tx<S: WatchtowerStore>(
     tx: &Transaction,
-    watched_outpoints: &mut HashMap<OutPoint, Vec<TrackedSettlementTlc>>,
+    watched_outpoints: &mut HashMap<OutPoint, WatchedCommitmentCell>,
     processed_tx_hashes: &mut HashSet<ckb_types::packed::Byte32>,
-    commitment_lock_prefix: &Script,
     channel_id: &Hash256,
     store: &S,
     self_node_id: &NodeId,
@@ -2326,38 +2335,66 @@ fn process_watched_settlement_tx<S: WatchtowerStore>(
             .then_some((index, previous_output))
     })?;
 
-    let tracked_tlcs = watched_outpoints.get(&watched_outpoint)?.clone();
-    // A terminal settlement consumes the last commitment cell: when the transaction does
-    // not produce a successor commitment output, every still-pending TLC is carried
-    // off-chain by the final-party sweep and needs an explicit settlement record.
-    let terminal = !has_successor_commitment_output(tx, commitment_lock_prefix);
-    let remaining_tlcs = reconcile_settlement_witness(
+    let watched_cell = watched_outpoints.get(&watched_outpoint)?.clone();
+    // Classify the transition using the exact commitment-lock rules rather than checking
+    // only whether `output[0]` has a matching commitment lock prefix. When `two_parties_all_settled`
+    // or a CKB cell reaches `new_amount == 0`, any `output[0]` is unconditionally ignored; for a
+    // UDT cell reaching `new_amount == 0` with `!two_parties_all_settled`, `output[0]` is tracked
+    // only if it satisfies the full successor invariants (carrying the unsettled party's reserved CKB).
+    let (settlement_witness, terminal) = match classify_settlement_transition(
+        &watched_cell.output,
+        watched_cell.output_data.raw_data().as_ref(),
         tx,
         watched_input_index,
+    ) {
+        SettlementTransition::Terminal { witness } => (witness, true),
+        SettlementTransition::Successor { witness } => (witness, false),
+        SettlementTransition::Revocation => {
+            debug!(
+                "Ignoring revocation transaction for channel {:?}, tx {:?}",
+                channel_id, tx_hash
+            );
+            return None;
+        }
+        SettlementTransition::Invalid(reason) => {
+            warn!(
+                "Ignoring invalid settlement transition for channel {:?}, tx {:?}: {}",
+                channel_id, tx_hash, reason
+            );
+            return None;
+        }
+    };
+
+    let remaining_tlcs = reconcile_settlement_witness(
+        tx,
+        &settlement_witness,
         channel_id,
         store,
         self_node_id,
-        &tracked_tlcs,
+        &watched_cell.tracked_tlcs,
         terminal,
     )?;
     processed_tx_hashes.insert(tx_hash.clone());
     watched_outpoints.remove(&watched_outpoint);
 
-    if has_successor_commitment_output(tx, commitment_lock_prefix) {
-        watched_outpoints.insert(OutPoint::new(tx_hash, 0), remaining_tlcs);
+    if !terminal {
+        let output = tx
+            .raw()
+            .outputs()
+            .get(0)
+            .expect("verified successor output[0]");
+        let output_data = tx.raw().outputs_data().get(0).unwrap_or_default();
+        watched_outpoints.insert(
+            OutPoint::new(tx_hash, 0),
+            WatchedCommitmentCell {
+                output,
+                output_data,
+                tracked_tlcs: remaining_tlcs,
+            },
+        );
     }
 
     Some(watched_input_index)
-}
-
-/// Whether a settlement transaction produces a successor commitment cell carrying the
-/// still-pending TLCs. The commitment lock contract always emits that cell as the first
-/// output; when it is absent, the transaction is a terminal sweep that consumes the last
-/// commitment cell and settles every remaining TLC.
-fn has_successor_commitment_output(tx: &Transaction, commitment_lock_prefix: &Script) -> bool {
-    tx.raw().outputs().get(0).is_some_and(|output| {
-        lock_matches_commitment_prefix(&output.lock(), commitment_lock_prefix)
-    })
 }
 
 /// Validate a settlement witness against the tracked snapshot, persist exact TLC proofs, and
@@ -2365,35 +2402,13 @@ fn has_successor_commitment_output(tx: &Transaction, commitment_lock_prefix: &Sc
 #[allow(clippy::too_many_arguments)]
 fn reconcile_settlement_witness<S: WatchtowerStore>(
     tx: &Transaction,
-    witness_index: usize,
+    settlement_witness: &SettlementWitness,
     channel_id: &Hash256,
     store: &S,
     self_node_id: &NodeId,
     tracked_tlcs: &[TrackedSettlementTlc],
     terminal: bool,
 ) -> Option<Vec<TrackedSettlementTlc>> {
-    let Some(witness) = tx.witnesses().get(witness_index) else {
-        warn!(
-            "Found a commitment tx, but the witnesses are empty: {:?}",
-            tx.calc_tx_hash()
-        );
-        return None;
-    };
-    let witness = witness.raw_data();
-    if witness.len() <= 18 || witness[0..16] != XUDT_COMPATIBLE_WITNESS {
-        warn!(
-            "Found a commitment tx with an invalid settlement witness: {:?}",
-            tx.calc_tx_hash()
-        );
-        return None;
-    }
-    let Some(settlement_witness) = SettlementWitness::build_from_witness(&witness[16..]) else {
-        warn!(
-            "Cannot decode settlement witness for tx {:?}",
-            tx.calc_tx_hash()
-        );
-        return None;
-    };
     if settlement_witness.pending_htlcs.len() != tracked_tlcs.len()
         || settlement_witness
             .pending_htlcs
@@ -2411,8 +2426,7 @@ fn reconcile_settlement_witness<S: WatchtowerStore>(
 
     let tx_hash: Hash256 = tx.calc_tx_hash().into();
     let mut settled_indices = HashSet::new();
-    let mut saw_final_party_unlock = false;
-    for unlock in settlement_witness.unlocks {
+    for unlock in &settlement_witness.unlocks {
         if unlock.unlock_type >= 0xFE {
             debug!(
                 "watchtower observed final party unlock 0x{:02x} for channel {:?} with {} pending TLCs tx {:?}",
@@ -2421,7 +2435,6 @@ fn reconcile_settlement_witness<S: WatchtowerStore>(
                 tracked_tlcs.len(),
                 tx.calc_tx_hash(),
             );
-            saw_final_party_unlock = true;
             continue;
         }
 
@@ -2470,12 +2483,10 @@ fn reconcile_settlement_witness<S: WatchtowerStore>(
         );
     }
 
-    if terminal && saw_final_party_unlock {
-        // The unlock consumes the last commitment cell (`two_parties_all_settled`), so no
-        // successor commitment cell remains on-chain for any still-pending TLCs. Record
-        // `preimage: None` only for TLCs that were NOT already explicitly unlocked in this
-        // transaction so combined terminal witnesses never drop or overwrite preimage proofs
-        // (issue #1611).
+    if terminal {
+        // The unlock consumes the last commitment cell (no valid successor commitment cell exists).
+        // Record `preimage: None` only for TLCs that were NOT already explicitly unlocked in this
+        // transaction so combined terminal witnesses never drop or overwrite preimage proofs (issue #1611).
         for (index, tlc) in tracked_tlcs.iter().enumerate() {
             if settled_indices.contains(&index) {
                 continue;
@@ -3453,7 +3464,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
         let settlement_output_data = if two_parties_all_settled {
             amount
         } else {
-            unlock_amount
+            amount.saturating_sub(new_amount)
         }
         .to_le_bytes()
         .to_vec()
@@ -4317,252 +4328,6 @@ fn sign_tx(
     ];
 
     Ok(tx.as_advanced_builder().set_witnesses(witnesses).build())
-}
-
-#[derive(Clone, Debug)]
-struct SettlementWitness {
-    pending_htlc_count: usize,
-    pending_htlcs: Vec<Htlc>,
-    settlement_remote_pubkey_hash: [u8; 20],
-    settlement_remote_amount: u128,
-    settlement_local_pubkey_hash: [u8; 20],
-    settlement_local_amount: u128,
-    unlocks: Vec<Unlock>,
-}
-
-struct WitnessReader<'a> {
-    remaining: &'a [u8],
-}
-
-impl<'a> WitnessReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { remaining: bytes }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.remaining.is_empty()
-    }
-
-    fn remaining(&self) -> &'a [u8] {
-        self.remaining
-    }
-
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        if self.remaining.len() < len {
-            return None;
-        }
-        let (value, remaining) = self.remaining.split_at(len);
-        self.remaining = remaining;
-        Some(value)
-    }
-
-    fn take_u8(&mut self) -> Option<u8> {
-        self.take(1).map(|bytes| bytes[0])
-    }
-
-    fn take_array<const N: usize>(&mut self) -> Option<[u8; N]> {
-        self.take(N)?.try_into().ok()
-    }
-
-    fn take_u128_le(&mut self) -> Option<u128> {
-        Some(u128::from_le_bytes(self.take_array()?))
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Htlc {
-    htlc_type: u8,
-    payment_amount: u128,
-    payment_hash: Vec<u8>,
-    remote_htlc_pubkey_hash: [u8; 20],
-    local_htlc_pubkey_hash: [u8; 20],
-    htlc_expiry: u64,
-}
-
-impl Htlc {
-    pub fn build_from_witness(witness: &[u8]) -> Self {
-        let payment_hash_len = ChannelFeatures::PAYMENT_HASH_LEN;
-        let htlc_type = witness[0];
-        let payment_amount = u128::from_le_bytes(witness[1..17].try_into().unwrap());
-        let payment_hash = witness[17..17 + payment_hash_len].to_vec();
-        let remote_start = 17 + payment_hash_len;
-        let remote_htlc_pubkey_hash = witness[remote_start..remote_start + 20].try_into().unwrap();
-        let local_start = remote_start + 20;
-        let local_htlc_pubkey_hash = witness[local_start..local_start + 20].try_into().unwrap();
-        let expiry_start = local_start + 20;
-        let htlc_expiry = u64::from_le_bytes(witness[expiry_start..].try_into().unwrap());
-        Self {
-            htlc_type,
-            payment_amount,
-            payment_hash,
-            remote_htlc_pubkey_hash,
-            local_htlc_pubkey_hash,
-            htlc_expiry,
-        }
-    }
-
-    pub fn to_witness(&self) -> Vec<u8> {
-        let mut vec = Vec::new();
-        vec.push(self.htlc_type);
-        vec.extend_from_slice(&self.payment_amount.to_le_bytes());
-        vec.extend_from_slice(&self.payment_hash);
-        vec.extend_from_slice(&self.remote_htlc_pubkey_hash);
-        vec.extend_from_slice(&self.local_htlc_pubkey_hash);
-        vec.extend_from_slice(&self.htlc_expiry.to_le_bytes());
-        vec
-    }
-
-    pub fn is_offered(&self) -> bool {
-        self.htlc_type & 0b0000001 == 0
-    }
-
-    pub fn absolute_expiry(&self) -> Option<u64> {
-        let since = Since::from_raw_value(self.htlc_expiry);
-        if since.is_absolute() {
-            match since.extract_metric() {
-                Some((SinceType::Timestamp, expiry)) => {
-                    checked_mul_u64(expiry, 1000, "HTLC timestamp expiry").ok()
-                }
-                _ => None,
-            }
-        } else {
-            None
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct Unlock {
-    unlock_type: u8,
-    with_preimage: bool,
-    signature: [u8; 65],
-    preimage: Option<Hash256>,
-}
-
-impl Unlock {
-    pub fn build_from_witness(witness: &[u8]) -> Option<Self> {
-        if witness.len() < 67 {
-            return None;
-        }
-        let unlock_type = witness[0];
-        let with_preimage = witness[1] == 1;
-        if with_preimage && witness.len() < 99 {
-            return None;
-        }
-        let signature = witness[2..67].try_into().unwrap();
-        let preimage = if with_preimage {
-            let preimage: [u8; 32] = witness[67..99].try_into().unwrap();
-            Some(preimage.into())
-        } else {
-            None
-        };
-        Some(Self {
-            unlock_type,
-            with_preimage,
-            signature,
-            preimage,
-        })
-    }
-
-    pub fn to_witness(&self) -> Vec<u8> {
-        let mut vec = Vec::new();
-        vec.push(self.unlock_type);
-        vec.push(if self.with_preimage { 1 } else { 0 });
-        vec.extend_from_slice(&self.signature);
-        if self.with_preimage {
-            vec.extend_from_slice(self.preimage.unwrap().as_ref());
-        }
-        vec
-    }
-
-    fn witness_len(&self) -> usize {
-        if self.with_preimage {
-            99
-        } else {
-            67
-        }
-    }
-}
-
-impl SettlementWitness {
-    pub fn build_from_witness(witness: &[u8]) -> Option<Self> {
-        let payment_hash_len = ChannelFeatures::PAYMENT_HASH_LEN;
-        let htlc_script_len = 65 + payment_hash_len;
-        let mut reader = WitnessReader::new(witness);
-        let _unlock_count = reader.take_u8()?;
-        let pending_htlc_count = reader.take_u8()? as usize;
-
-        let mut pending_htlcs = Vec::with_capacity(pending_htlc_count);
-        for _ in 0..pending_htlc_count {
-            pending_htlcs.push(Htlc::build_from_witness(reader.take(htlc_script_len)?));
-        }
-
-        let settlement_remote_pubkey_hash = reader.take_array::<20>()?;
-        let settlement_remote_amount = reader.take_u128_le()?;
-        let settlement_local_pubkey_hash = reader.take_array::<20>()?;
-        let settlement_local_amount = reader.take_u128_le()?;
-
-        let mut unlocks = Vec::new();
-        while !reader.is_empty() {
-            let unlock = Unlock::build_from_witness(reader.remaining())?;
-            reader.take(unlock.witness_len())?;
-            unlocks.push(unlock);
-        }
-
-        Some(Self {
-            pending_htlc_count,
-            pending_htlcs,
-            settlement_remote_pubkey_hash,
-            settlement_remote_amount,
-            settlement_local_pubkey_hash,
-            settlement_local_amount,
-            unlocks,
-        })
-    }
-
-    // update for next settlement, return false if the unlocks are not valid
-    pub fn update(&mut self) -> bool {
-        let mut settled_htlcs = Vec::new();
-        for unlock in self.unlocks.drain(0..) {
-            match unlock.unlock_type {
-                0xFF => {
-                    self.settlement_local_amount = 0;
-                    self.settlement_local_pubkey_hash = [0; 20];
-                }
-                0xFE => {
-                    self.settlement_remote_amount = 0;
-                    self.settlement_remote_pubkey_hash = [0; 20];
-                }
-                i if i < self.pending_htlc_count as u8 => {
-                    settled_htlcs.push(i);
-                }
-                _ => return false,
-            }
-        }
-        if !settled_htlcs.is_empty() {
-            self.pending_htlc_count -= settled_htlcs.len();
-            let mut current_index = 0;
-            self.pending_htlcs.retain(|_| {
-                let is_settled = settled_htlcs.contains(&current_index);
-                current_index += 1;
-                !is_settled
-            });
-        }
-        true
-    }
-
-    pub fn to_witness(&self) -> Vec<u8> {
-        let mut vec = Vec::new();
-        vec.push(self.pending_htlc_count as u8);
-        for htlc in &self.pending_htlcs {
-            vec.extend_from_slice(&htlc.to_witness());
-        }
-        vec.extend_from_slice(&self.settlement_remote_pubkey_hash);
-        vec.extend_from_slice(&self.settlement_remote_amount.to_le_bytes());
-        vec.extend_from_slice(&self.settlement_local_pubkey_hash);
-        vec.extend_from_slice(&self.settlement_local_amount.to_le_bytes());
-        vec
-    }
 }
 
 #[cfg(test)]

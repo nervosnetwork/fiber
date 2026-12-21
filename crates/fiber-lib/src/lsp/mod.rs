@@ -2,15 +2,37 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub fn is_permanent_hosted_payment_failure(error_code: crate::fiber_types::TlcErrorCode) -> bool {
     use crate::fiber_types::TlcErrorCode;
-    matches!(
-        error_code,
+    match error_code {
+        // Deterministic payment, invoice, feature, onion, or parameter failures for an
+        // immutable buffered delivery cannot self-heal on retry.
         TlcErrorCode::IncorrectOrUnknownPaymentDetails
-            | TlcErrorCode::InvoiceExpired
-            | TlcErrorCode::InvoiceCancelled
-            | TlcErrorCode::FinalIncorrectExpiryDelta
-            | TlcErrorCode::FinalIncorrectTlcAmount
-            | TlcErrorCode::HoldTlcTimeout
-    )
+        | TlcErrorCode::InvoiceExpired
+        | TlcErrorCode::InvoiceCancelled
+        | TlcErrorCode::FinalIncorrectExpiryDelta
+        | TlcErrorCode::FinalIncorrectTlcAmount
+        | TlcErrorCode::HoldTlcTimeout
+        | TlcErrorCode::PermanentNodeFailure
+        | TlcErrorCode::RequiredNodeFeatureMissing
+        | TlcErrorCode::RequiredChannelFeatureMissing
+        | TlcErrorCode::InvalidOnionVersion
+        | TlcErrorCode::InvalidOnionHmac
+        | TlcErrorCode::InvalidOnionKey
+        | TlcErrorCode::InvalidOnionPayload
+        | TlcErrorCode::InvalidOnionError
+        | TlcErrorCode::IncorrectTlcDirection
+        | TlcErrorCode::ExpiryTooSoon
+        | TlcErrorCode::ExpiryTooFar
+        | TlcErrorCode::FeeInsufficient
+        | TlcErrorCode::IncorrectTlcExpiry
+        | TlcErrorCode::AmountBelowMinimum => true,
+        // Transient node or channel availability failures may recover once the tenant
+        // runtime or channel state comes back online.
+        TlcErrorCode::TemporaryNodeFailure
+        | TlcErrorCode::TemporaryChannelFailure
+        | TlcErrorCode::PermanentChannelFailure
+        | TlcErrorCode::ChannelDisabled
+        | TlcErrorCode::UnknownNextPeer => false,
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

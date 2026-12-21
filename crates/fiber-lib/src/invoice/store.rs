@@ -6,6 +6,13 @@ use fiber_types::Hash256;
 
 pub trait InvoiceStore {
     fn get_invoice(&self, id: &Hash256) -> Option<CkbInvoice>;
+    /// Read at most `limit` invoices and their stored statuses in ascending
+    /// payment hash order, excluding `after`. Does not apply time-based expiry.
+    fn get_invoices_with_limit(
+        &self,
+        limit: usize,
+        after: Option<Hash256>,
+    ) -> Result<Vec<(CkbInvoice, CkbInvoiceStatus)>, InvoiceError>;
     fn insert_invoice(
         &self,
         invoice: CkbInvoice,

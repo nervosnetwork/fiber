@@ -64,6 +64,7 @@ rule("node_info", r#"allow if read("node");"#);
 rule("new_invoice", r#"allow if write("invoices");"#); 
 rule("parse_invoice", r#"allow if read("invoices");"#); 
 rule("get_invoice", r#"allow if read("invoices");"#); 
+rule("list_invoices", r#"allow if read("invoices");"#);
 rule("cancel_invoice", r#"allow if write("invoices");"#); 
 rule("settle_invoice", r#"allow if write("invoices");"#); 
 
