@@ -1534,3 +1534,75 @@ fn record_payment_fail_with_index_does_not_panic_on_single_node_route() {
     let need_retry = result.record_payment_fail(&nodes, tlc_err);
     assert!(!need_retry);
 }
+
+#[test]
+fn intermediate_hop_spoofing_trampoline_failed_is_penalized() {
+    let node_a = gen_rand_fiber_public_key();
+    let node_b = gen_rand_fiber_public_key();
+    let node_c = gen_rand_fiber_public_key();
+    let channel_ab = gen_rand_channel_outpoint();
+    let channel_bc = gen_rand_channel_outpoint();
+    let route = vec![
+        SessionRouteNode {
+            pubkey: node_a,
+            amount: 1000,
+            channel_outpoint: channel_ab.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node_b,
+            amount: 900,
+            channel_outpoint: channel_bc.clone(),
+        },
+        SessionRouteNode {
+            pubkey: node_c,
+            amount: 800,
+            channel_outpoint: OutPoint::default(),
+        },
+    ];
+    let spoofed = TlcErr {
+        error_code: TlcErrorCode::FeeInsufficient,
+        extra_data: Some(fiber_types::TlcErrData::TrampolineFailed {
+            node_id: node_c,
+            inner_error_packet: vec![],
+        }),
+    };
+
+    // Intermediate hop (index 1 != last hop 2) spoofing TrampolineFailed on a trampoline payment
+    // must NOT short-circuit; it must incur InvalidOnionError penalty on node_b's incoming/outgoing pair.
+    let mut result = InternalResult::default();
+    let need_retry =
+        result.record_payment_fail_at_hop_with_trampoline(&route, 1, spoofed.clone(), true);
+    assert!(need_retry);
+    assert!(
+        result
+            .pairs
+            .iter()
+            .any(|((outpoint, _), pair)| outpoint == &channel_ab && !pair.success),
+        "expected spoofed intermediate hop to be penalized, got pairs={:?} fail_node={:?}",
+        result.pairs,
+        result.fail_node
+    );
+
+    // Non-trampoline payment final hop spoofing TrampolineFailed must also be penalized.
+    let mut non_tramp = InternalResult::default();
+    let _need_retry_non_tramp =
+        non_tramp.record_payment_fail_at_hop_with_trampoline(&route, 2, spoofed.clone(), false);
+    assert!(
+        non_tramp
+            .pairs
+            .iter()
+            .any(|((outpoint, _), pair)| outpoint == &channel_bc && !pair.success)
+            || non_tramp.fail_node == Some(node_c),
+        "expected non-trampoline spoofed final hop to be penalized, got pairs={:?} fail_node={:?}",
+        non_tramp.pairs,
+        non_tramp.fail_node
+    );
+
+    // Authenticated final hop on a trampoline payment short-circuits without penalizing visible hops.
+    let mut valid_tramp = InternalResult::default();
+    let need_retry_valid =
+        valid_tramp.record_payment_fail_at_hop_with_trampoline(&route, 2, spoofed, true);
+    assert!(!need_retry_valid);
+    assert!(valid_tramp.fail_node.is_none());
+    assert!(valid_tramp.pairs.is_empty());
+}

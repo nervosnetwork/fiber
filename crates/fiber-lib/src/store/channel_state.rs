@@ -13,9 +13,9 @@ use ckb_types::prelude::Entity;
 use fiber_store::backend::{BatchWriter, StorageBackend};
 use fiber_types::schema::{
     channel_payment_hashes_key, payment_hash_channel_id_key, CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX,
-    CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX, PUBKEY_CHANNEL_ID_PREFIX,
+    CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX, JIT_RESERVE_CREDIT_PREFIX, PUBKEY_CHANNEL_ID_PREFIX,
 };
-use fiber_types::{ChannelOpeningStatus, ChannelState, Hash256};
+use fiber_types::{ChannelOpeningStatus, ChannelState, Hash256, PersistedJitReserveCredit};
 
 use crate::fiber::channel::{ChannelActorState, ChannelOpenRecordStore};
 
@@ -135,11 +135,28 @@ impl<'a> ChannelStates<'a> {
     }
 
     /// Write the channel records without touching the cache.
-    fn write(&self, state: ChannelActorState, write_immutable: bool) {
-        let _index_guard = CHANNEL_INDEX_LOCKS.lock(&state.id);
+    fn write(
+        &self,
+        state: ChannelActorState,
+        write_immutable: bool,
+        credit_update: Option<Option<PersistedJitReserveCredit>>,
+    ) {
+        let channel_id = state.id;
+        let _index_guard = CHANNEL_INDEX_LOCKS.lock(&channel_id);
         let mut batch = self.store.batch();
-        self.stage_payment_hash_index(&mut batch, &state.id, &state.pending_payment_hashes());
+        self.stage_payment_hash_index(&mut batch, &channel_id, &state.pending_payment_hashes());
         stage_channel_actor_state(self.store, &mut batch, state, write_immutable);
+        if let Some(credit_opt) = credit_update {
+            let key = [&[JIT_RESERVE_CREDIT_PREFIX], channel_id.as_ref()].concat();
+            match credit_opt {
+                Some(record) => {
+                    batch.put(key, serialize_to_vec(&record, "JitReserveCredit"));
+                }
+                None => {
+                    batch.delete(key);
+                }
+            }
+        }
         batch.commit();
     }
 
@@ -186,21 +203,36 @@ impl<'a> ChannelStates<'a> {
     /// with one already there: a channel whose first write is already established (a fixture, or a
     /// caller that lost the opening write) would leave a record that cannot be read back.
     pub(super) fn insert(&self, state: ChannelActorState) {
-        self.insert_with(state, false)
+        self.insert_with(state, false, None)
+    }
+
+    /// Persist a channel state and optionally update/delete its JIT reserve credit
+    /// record atomically in the same batch.
+    pub(super) fn insert_with_jit_credit(
+        &self,
+        state: ChannelActorState,
+        credit_update: Option<Option<PersistedJitReserveCredit>>,
+    ) {
+        self.insert_with(state, false, credit_update)
     }
 
     /// Test-only write that always refreshes the fixed record, in the same batch as the mutable
     /// one, so a fixture may inject a fixed field of an established channel.
     #[cfg(any(test, feature = "sample", feature = "bench"))]
     pub(super) fn insert_for_test(&self, state: ChannelActorState) {
-        self.insert_with(state, true)
+        self.insert_with(state, true, None)
     }
 
-    fn insert_with(&self, mut state: ChannelActorState, force_immutable: bool) {
+    fn insert_with(
+        &self,
+        mut state: ChannelActorState,
+        force_immutable: bool,
+        credit_update: Option<Option<PersistedJitReserveCredit>>,
+    ) {
         state.clear_local_signer_material();
         let write_immutable = force_immutable || !state.state.is_established();
         let Some(cache) = self.cache else {
-            return self.write(state, write_immutable);
+            return self.write(state, write_immutable, credit_update);
         };
         // Only a ready channel is cached: its id is final (a channel id changes once, during the
         // opening handshake) and its record is what the message path reads back.
@@ -218,13 +250,13 @@ impl<'a> ChannelStates<'a> {
                 let cached = cache
                     .has_room(&slot)
                     .then(|| channel_cache_snapshot(&state));
-                self.write(state, write_immutable);
+                self.write(state, write_immutable, credit_update);
                 if let Some(cached) = cached {
                     cache.install(&mut slot, cached);
                 }
             } else {
                 cache.unpublish(&mut slot);
-                self.write(state, write_immutable);
+                self.write(state, write_immutable, credit_update);
             }
         }
         cache.discard_if_empty(&key);

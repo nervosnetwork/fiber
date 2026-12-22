@@ -35,8 +35,11 @@ fiber:
   # jit_max_funding: 100000000000
   # jit_inbound_cushion: 0
   # jit_max_inflight_opens: 8
+  # jit_max_inflight_opens_per_ip: 2
   # jit_funding_timeout_seconds: 180
   # jit_open_failure_cooldown_seconds: 30
+  # jit_self_funded_reserve: false
+  # jit_preimage_timeout_seconds: 15
   # jit_sponsor_receiver_reserve: false
   # jit_sponsor_allowed_peers: []
   # jit_sponsor_max_total_ckb: 100000000000

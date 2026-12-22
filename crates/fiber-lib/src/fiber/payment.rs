@@ -1219,10 +1219,21 @@ fn probe_jit_routing_fee_at_cap_on_route(
     !session.is_dry_run() && state.probe_jit_routing_fee_at_cap
 }
 
-fn jit_provider_fee_refusal(session: &PaymentSession, error: &TlcErr) -> bool {
+fn jit_provider_fee_refusal(
+    session: &PaymentSession,
+    error: &TlcErr,
+    route_index: Option<usize>,
+    nodes: &[fiber_types::SessionRouteNode],
+) -> bool {
     if error.error_code != TlcErrorCode::FeeInsufficient {
         return false;
     }
+    let Some(idx) = route_index else {
+        return false;
+    };
+    let Some(auth_node) = nodes.get(idx).map(|node| node.pubkey) else {
+        return false;
+    };
     let Some(provider) = session
         .request
         .payment_invoice()
@@ -1231,14 +1242,21 @@ fn jit_provider_fee_refusal(session: &PaymentSession, error: &TlcErr) -> bool {
         return false;
     };
     if error.error_node_id() == Some(provider) {
-        return true;
+        return auth_node == provider;
     }
     match &error.extra_data {
-        Some(TlcErrData::TrampolineFailed { node_id, .. }) => session
-            .request
-            .trampoline_hops
-            .as_ref()
-            .is_some_and(|hops| hops.last() == Some(&provider) && hops.contains(node_id)),
+        Some(TlcErrData::TrampolineFailed { node_id, .. }) => {
+            idx + 1 == nodes.len()
+                && session
+                    .request
+                    .trampoline_hops
+                    .as_ref()
+                    .is_some_and(|hops| {
+                        hops.last() == Some(&provider)
+                            && hops.contains(&auth_node)
+                            && (*node_id == provider || *node_id == auth_node)
+                    })
+        }
         _ => false,
     }
 }
@@ -2801,7 +2819,12 @@ where
                             }
                         }
                     };
-                    let provider_fee_refusal = jit_provider_fee_refusal(&session, &tlc_error);
+                    let provider_fee_refusal = jit_provider_fee_refusal(
+                        &session,
+                        &tlc_error,
+                        route_index,
+                        &attempt.route.nodes,
+                    );
                     let open_fee = invoice_jit_open_fee(&session);
                     let has_jit_quote = session
                         .request

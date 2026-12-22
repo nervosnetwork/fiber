@@ -13166,6 +13166,8 @@ impl ::core::fmt::Display for JitChannelRegister {
         )?;
         write!(f, ", {}: {}", "max_amount", self.max_amount())?;
         write!(f, ", {}: {}", "open_fee", self.open_fee())?;
+        write!(f, ", {}: {}", "min_amount", self.min_amount())?;
+        write!(f, ", {}: {}", "flags", self.flags())?;
         let extra_count = self.count_extra_fields();
         if extra_count != 0 {
             write!(f, ", .. ({} fields)", extra_count)?;
@@ -13180,306 +13182,6 @@ impl ::core::default::Default for JitChannelRegister {
     }
 }
 impl JitChannelRegister {
-    const DEFAULT_VALUE: [u8; 48] = [
-        48, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    pub const FIELD_COUNT: usize = 3;
-    pub fn total_size(&self) -> usize {
-        molecule::unpack_number(self.as_slice()) as usize
-    }
-    pub fn field_count(&self) -> usize {
-        if self.total_size() == molecule::NUMBER_SIZE {
-            0
-        } else {
-            (molecule::unpack_number(&self.as_slice()[molecule::NUMBER_SIZE..]) as usize / 4) - 1
-        }
-    }
-    pub fn count_extra_fields(&self) -> usize {
-        self.field_count() - Self::FIELD_COUNT
-    }
-    pub fn has_extra_fields(&self) -> bool {
-        Self::FIELD_COUNT != self.field_count()
-    }
-    pub fn funding_udt_type_script(&self) -> ScriptOpt {
-        let slice = self.as_slice();
-        let start = molecule::unpack_number(&slice[4..]) as usize;
-        let end = molecule::unpack_number(&slice[8..]) as usize;
-        ScriptOpt::new_unchecked(self.0.slice(start..end))
-    }
-    pub fn max_amount(&self) -> Uint128 {
-        let slice = self.as_slice();
-        let start = molecule::unpack_number(&slice[8..]) as usize;
-        let end = molecule::unpack_number(&slice[12..]) as usize;
-        Uint128::new_unchecked(self.0.slice(start..end))
-    }
-    pub fn open_fee(&self) -> Uint128 {
-        let slice = self.as_slice();
-        let start = molecule::unpack_number(&slice[12..]) as usize;
-        if self.has_extra_fields() {
-            let end = molecule::unpack_number(&slice[16..]) as usize;
-            Uint128::new_unchecked(self.0.slice(start..end))
-        } else {
-            Uint128::new_unchecked(self.0.slice(start..))
-        }
-    }
-    pub fn as_reader<'r>(&'r self) -> JitChannelRegisterReader<'r> {
-        JitChannelRegisterReader::new_unchecked(self.as_slice())
-    }
-}
-impl molecule::prelude::Entity for JitChannelRegister {
-    type Builder = JitChannelRegisterBuilder;
-    const NAME: &'static str = "JitChannelRegister";
-    fn new_unchecked(data: molecule::bytes::Bytes) -> Self {
-        JitChannelRegister(data)
-    }
-    fn as_bytes(&self) -> molecule::bytes::Bytes {
-        self.0.clone()
-    }
-    fn as_slice(&self) -> &[u8] {
-        &self.0[..]
-    }
-    fn from_slice(slice: &[u8]) -> molecule::error::VerificationResult<Self> {
-        JitChannelRegisterReader::from_slice(slice).map(|reader| reader.to_entity())
-    }
-    fn from_compatible_slice(slice: &[u8]) -> molecule::error::VerificationResult<Self> {
-        JitChannelRegisterReader::from_compatible_slice(slice).map(|reader| reader.to_entity())
-    }
-    fn new_builder() -> Self::Builder {
-        ::core::default::Default::default()
-    }
-    fn as_builder(self) -> Self::Builder {
-        Self::new_builder()
-            .funding_udt_type_script(self.funding_udt_type_script())
-            .max_amount(self.max_amount())
-            .open_fee(self.open_fee())
-    }
-}
-#[derive(Clone, Copy)]
-pub struct JitChannelRegisterReader<'r>(&'r [u8]);
-impl<'r> ::core::fmt::LowerHex for JitChannelRegisterReader<'r> {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-        use molecule::hex_string;
-        if f.alternate() {
-            write!(f, "0x")?;
-        }
-        write!(f, "{}", hex_string(self.as_slice()))
-    }
-}
-impl<'r> ::core::fmt::Debug for JitChannelRegisterReader<'r> {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-        write!(f, "{}({:#x})", Self::NAME, self)
-    }
-}
-impl<'r> ::core::fmt::Display for JitChannelRegisterReader<'r> {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-        write!(f, "{} {{ ", Self::NAME)?;
-        write!(
-            f,
-            "{}: {}",
-            "funding_udt_type_script",
-            self.funding_udt_type_script()
-        )?;
-        write!(f, ", {}: {}", "max_amount", self.max_amount())?;
-        write!(f, ", {}: {}", "open_fee", self.open_fee())?;
-        let extra_count = self.count_extra_fields();
-        if extra_count != 0 {
-            write!(f, ", .. ({} fields)", extra_count)?;
-        }
-        write!(f, " }}")
-    }
-}
-impl<'r> JitChannelRegisterReader<'r> {
-    pub const FIELD_COUNT: usize = 3;
-    pub fn total_size(&self) -> usize {
-        molecule::unpack_number(self.as_slice()) as usize
-    }
-    pub fn field_count(&self) -> usize {
-        if self.total_size() == molecule::NUMBER_SIZE {
-            0
-        } else {
-            (molecule::unpack_number(&self.as_slice()[molecule::NUMBER_SIZE..]) as usize / 4) - 1
-        }
-    }
-    pub fn count_extra_fields(&self) -> usize {
-        self.field_count() - Self::FIELD_COUNT
-    }
-    pub fn has_extra_fields(&self) -> bool {
-        Self::FIELD_COUNT != self.field_count()
-    }
-    pub fn funding_udt_type_script(&self) -> ScriptOptReader<'r> {
-        let slice = self.as_slice();
-        let start = molecule::unpack_number(&slice[4..]) as usize;
-        let end = molecule::unpack_number(&slice[8..]) as usize;
-        ScriptOptReader::new_unchecked(&self.as_slice()[start..end])
-    }
-    pub fn max_amount(&self) -> Uint128Reader<'r> {
-        let slice = self.as_slice();
-        let start = molecule::unpack_number(&slice[8..]) as usize;
-        let end = molecule::unpack_number(&slice[12..]) as usize;
-        Uint128Reader::new_unchecked(&self.as_slice()[start..end])
-    }
-    pub fn open_fee(&self) -> Uint128Reader<'r> {
-        let slice = self.as_slice();
-        let start = molecule::unpack_number(&slice[12..]) as usize;
-        if self.has_extra_fields() {
-            let end = molecule::unpack_number(&slice[16..]) as usize;
-            Uint128Reader::new_unchecked(&self.as_slice()[start..end])
-        } else {
-            Uint128Reader::new_unchecked(&self.as_slice()[start..])
-        }
-    }
-}
-impl<'r> molecule::prelude::Reader<'r> for JitChannelRegisterReader<'r> {
-    type Entity = JitChannelRegister;
-    const NAME: &'static str = "JitChannelRegisterReader";
-    fn to_entity(&self) -> Self::Entity {
-        Self::Entity::new_unchecked(self.as_slice().to_owned().into())
-    }
-    fn new_unchecked(slice: &'r [u8]) -> Self {
-        JitChannelRegisterReader(slice)
-    }
-    fn as_slice(&self) -> &'r [u8] {
-        self.0
-    }
-    fn verify(slice: &[u8], compatible: bool) -> molecule::error::VerificationResult<()> {
-        use molecule::verification_error as ve;
-        let slice_len = slice.len();
-        if slice_len < molecule::NUMBER_SIZE {
-            return ve!(Self, HeaderIsBroken, molecule::NUMBER_SIZE, slice_len);
-        }
-        let total_size = molecule::unpack_number(slice) as usize;
-        if slice_len != total_size {
-            return ve!(Self, TotalSizeNotMatch, total_size, slice_len);
-        }
-        if slice_len < molecule::NUMBER_SIZE * 2 {
-            return ve!(Self, HeaderIsBroken, molecule::NUMBER_SIZE * 2, slice_len);
-        }
-        let offset_first = molecule::unpack_number(&slice[molecule::NUMBER_SIZE..]) as usize;
-        if offset_first % molecule::NUMBER_SIZE != 0 || offset_first < molecule::NUMBER_SIZE * 2 {
-            return ve!(Self, OffsetsNotMatch);
-        }
-        if slice_len < offset_first {
-            return ve!(Self, HeaderIsBroken, offset_first, slice_len);
-        }
-        let field_count = offset_first / molecule::NUMBER_SIZE - 1;
-        if field_count < Self::FIELD_COUNT {
-            return ve!(Self, FieldCountNotMatch, Self::FIELD_COUNT, field_count);
-        } else if !compatible && field_count > Self::FIELD_COUNT {
-            return ve!(Self, FieldCountNotMatch, Self::FIELD_COUNT, field_count);
-        };
-        let mut offsets: Vec<usize> = slice[molecule::NUMBER_SIZE..offset_first]
-            .chunks_exact(molecule::NUMBER_SIZE)
-            .map(|x| molecule::unpack_number(x) as usize)
-            .collect();
-        offsets.push(total_size);
-        if offsets.windows(2).any(|i| i[0] > i[1]) {
-            return ve!(Self, OffsetsNotMatch);
-        }
-        ScriptOptReader::verify(&slice[offsets[0]..offsets[1]], compatible)?;
-        Uint128Reader::verify(&slice[offsets[1]..offsets[2]], compatible)?;
-        Uint128Reader::verify(&slice[offsets[2]..offsets[3]], compatible)?;
-        Ok(())
-    }
-}
-#[derive(Clone, Debug, Default)]
-pub struct JitChannelRegisterBuilder {
-    pub(crate) funding_udt_type_script: ScriptOpt,
-    pub(crate) max_amount: Uint128,
-    pub(crate) open_fee: Uint128,
-}
-impl JitChannelRegisterBuilder {
-    pub const FIELD_COUNT: usize = 3;
-    pub fn funding_udt_type_script(mut self, v: ScriptOpt) -> Self {
-        self.funding_udt_type_script = v;
-        self
-    }
-    pub fn max_amount(mut self, v: Uint128) -> Self {
-        self.max_amount = v;
-        self
-    }
-    pub fn open_fee(mut self, v: Uint128) -> Self {
-        self.open_fee = v;
-        self
-    }
-}
-impl molecule::prelude::Builder for JitChannelRegisterBuilder {
-    type Entity = JitChannelRegister;
-    const NAME: &'static str = "JitChannelRegisterBuilder";
-    fn expected_length(&self) -> usize {
-        molecule::NUMBER_SIZE * (Self::FIELD_COUNT + 1)
-            + self.funding_udt_type_script.as_slice().len()
-            + self.max_amount.as_slice().len()
-            + self.open_fee.as_slice().len()
-    }
-    fn write<W: molecule::io::Write>(&self, writer: &mut W) -> molecule::io::Result<()> {
-        let mut total_size = molecule::NUMBER_SIZE * (Self::FIELD_COUNT + 1);
-        let mut offsets = Vec::with_capacity(Self::FIELD_COUNT);
-        offsets.push(total_size);
-        total_size += self.funding_udt_type_script.as_slice().len();
-        offsets.push(total_size);
-        total_size += self.max_amount.as_slice().len();
-        offsets.push(total_size);
-        total_size += self.open_fee.as_slice().len();
-        writer.write_all(&molecule::pack_number(total_size as molecule::Number))?;
-        for offset in offsets.into_iter() {
-            writer.write_all(&molecule::pack_number(offset as molecule::Number))?;
-        }
-        writer.write_all(self.funding_udt_type_script.as_slice())?;
-        writer.write_all(self.max_amount.as_slice())?;
-        writer.write_all(self.open_fee.as_slice())?;
-        Ok(())
-    }
-    fn build(&self) -> Self::Entity {
-        let mut inner = Vec::with_capacity(self.expected_length());
-        self.write(&mut inner)
-            .unwrap_or_else(|_| panic!("{} build should be ok", Self::NAME));
-        JitChannelRegister::new_unchecked(inner.into())
-    }
-}
-#[derive(Clone)]
-pub struct JitChannelRegisterV2(molecule::bytes::Bytes);
-impl ::core::fmt::LowerHex for JitChannelRegisterV2 {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-        use molecule::hex_string;
-        if f.alternate() {
-            write!(f, "0x")?;
-        }
-        write!(f, "{}", hex_string(self.as_slice()))
-    }
-}
-impl ::core::fmt::Debug for JitChannelRegisterV2 {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-        write!(f, "{}({:#x})", Self::NAME, self)
-    }
-}
-impl ::core::fmt::Display for JitChannelRegisterV2 {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
-        write!(f, "{} {{ ", Self::NAME)?;
-        write!(
-            f,
-            "{}: {}",
-            "funding_udt_type_script",
-            self.funding_udt_type_script()
-        )?;
-        write!(f, ", {}: {}", "max_amount", self.max_amount())?;
-        write!(f, ", {}: {}", "open_fee", self.open_fee())?;
-        write!(f, ", {}: {}", "min_amount", self.min_amount())?;
-        write!(f, ", {}: {}", "flags", self.flags())?;
-        let extra_count = self.count_extra_fields();
-        if extra_count != 0 {
-            write!(f, ", .. ({} fields)", extra_count)?;
-        }
-        write!(f, " }}")
-    }
-}
-impl ::core::default::Default for JitChannelRegisterV2 {
-    fn default() -> Self {
-        let v = molecule::bytes::Bytes::from_static(&Self::DEFAULT_VALUE);
-        JitChannelRegisterV2::new_unchecked(v)
-    }
-}
-impl JitChannelRegisterV2 {
     const DEFAULT_VALUE: [u8; 73] = [
         73, 0, 0, 0, 24, 0, 0, 0, 24, 0, 0, 0, 40, 0, 0, 0, 56, 0, 0, 0, 72, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -13536,15 +13238,15 @@ impl JitChannelRegisterV2 {
             Byte::new_unchecked(self.0.slice(start..))
         }
     }
-    pub fn as_reader<'r>(&'r self) -> JitChannelRegisterV2Reader<'r> {
-        JitChannelRegisterV2Reader::new_unchecked(self.as_slice())
+    pub fn as_reader<'r>(&'r self) -> JitChannelRegisterReader<'r> {
+        JitChannelRegisterReader::new_unchecked(self.as_slice())
     }
 }
-impl molecule::prelude::Entity for JitChannelRegisterV2 {
-    type Builder = JitChannelRegisterV2Builder;
-    const NAME: &'static str = "JitChannelRegisterV2";
+impl molecule::prelude::Entity for JitChannelRegister {
+    type Builder = JitChannelRegisterBuilder;
+    const NAME: &'static str = "JitChannelRegister";
     fn new_unchecked(data: molecule::bytes::Bytes) -> Self {
-        JitChannelRegisterV2(data)
+        JitChannelRegister(data)
     }
     fn as_bytes(&self) -> molecule::bytes::Bytes {
         self.0.clone()
@@ -13553,10 +13255,10 @@ impl molecule::prelude::Entity for JitChannelRegisterV2 {
         &self.0[..]
     }
     fn from_slice(slice: &[u8]) -> molecule::error::VerificationResult<Self> {
-        JitChannelRegisterV2Reader::from_slice(slice).map(|reader| reader.to_entity())
+        JitChannelRegisterReader::from_slice(slice).map(|reader| reader.to_entity())
     }
     fn from_compatible_slice(slice: &[u8]) -> molecule::error::VerificationResult<Self> {
-        JitChannelRegisterV2Reader::from_compatible_slice(slice).map(|reader| reader.to_entity())
+        JitChannelRegisterReader::from_compatible_slice(slice).map(|reader| reader.to_entity())
     }
     fn new_builder() -> Self::Builder {
         ::core::default::Default::default()
@@ -13571,8 +13273,8 @@ impl molecule::prelude::Entity for JitChannelRegisterV2 {
     }
 }
 #[derive(Clone, Copy)]
-pub struct JitChannelRegisterV2Reader<'r>(&'r [u8]);
-impl<'r> ::core::fmt::LowerHex for JitChannelRegisterV2Reader<'r> {
+pub struct JitChannelRegisterReader<'r>(&'r [u8]);
+impl<'r> ::core::fmt::LowerHex for JitChannelRegisterReader<'r> {
     fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
         use molecule::hex_string;
         if f.alternate() {
@@ -13581,12 +13283,12 @@ impl<'r> ::core::fmt::LowerHex for JitChannelRegisterV2Reader<'r> {
         write!(f, "{}", hex_string(self.as_slice()))
     }
 }
-impl<'r> ::core::fmt::Debug for JitChannelRegisterV2Reader<'r> {
+impl<'r> ::core::fmt::Debug for JitChannelRegisterReader<'r> {
     fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
         write!(f, "{}({:#x})", Self::NAME, self)
     }
 }
-impl<'r> ::core::fmt::Display for JitChannelRegisterV2Reader<'r> {
+impl<'r> ::core::fmt::Display for JitChannelRegisterReader<'r> {
     fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
         write!(f, "{} {{ ", Self::NAME)?;
         write!(
@@ -13606,7 +13308,7 @@ impl<'r> ::core::fmt::Display for JitChannelRegisterV2Reader<'r> {
         write!(f, " }}")
     }
 }
-impl<'r> JitChannelRegisterV2Reader<'r> {
+impl<'r> JitChannelRegisterReader<'r> {
     pub const FIELD_COUNT: usize = 5;
     pub fn total_size(&self) -> usize {
         molecule::unpack_number(self.as_slice()) as usize
@@ -13659,14 +13361,14 @@ impl<'r> JitChannelRegisterV2Reader<'r> {
         }
     }
 }
-impl<'r> molecule::prelude::Reader<'r> for JitChannelRegisterV2Reader<'r> {
-    type Entity = JitChannelRegisterV2;
-    const NAME: &'static str = "JitChannelRegisterV2Reader";
+impl<'r> molecule::prelude::Reader<'r> for JitChannelRegisterReader<'r> {
+    type Entity = JitChannelRegister;
+    const NAME: &'static str = "JitChannelRegisterReader";
     fn to_entity(&self) -> Self::Entity {
         Self::Entity::new_unchecked(self.as_slice().to_owned().into())
     }
     fn new_unchecked(slice: &'r [u8]) -> Self {
-        JitChannelRegisterV2Reader(slice)
+        JitChannelRegisterReader(slice)
     }
     fn as_slice(&self) -> &'r [u8] {
         self.0
@@ -13714,14 +13416,14 @@ impl<'r> molecule::prelude::Reader<'r> for JitChannelRegisterV2Reader<'r> {
     }
 }
 #[derive(Clone, Debug, Default)]
-pub struct JitChannelRegisterV2Builder {
+pub struct JitChannelRegisterBuilder {
     pub(crate) funding_udt_type_script: ScriptOpt,
     pub(crate) max_amount: Uint128,
     pub(crate) open_fee: Uint128,
     pub(crate) min_amount: Uint128,
     pub(crate) flags: Byte,
 }
-impl JitChannelRegisterV2Builder {
+impl JitChannelRegisterBuilder {
     pub const FIELD_COUNT: usize = 5;
     pub fn funding_udt_type_script(mut self, v: ScriptOpt) -> Self {
         self.funding_udt_type_script = v;
@@ -13744,9 +13446,9 @@ impl JitChannelRegisterV2Builder {
         self
     }
 }
-impl molecule::prelude::Builder for JitChannelRegisterV2Builder {
-    type Entity = JitChannelRegisterV2;
-    const NAME: &'static str = "JitChannelRegisterV2Builder";
+impl molecule::prelude::Builder for JitChannelRegisterBuilder {
+    type Entity = JitChannelRegister;
+    const NAME: &'static str = "JitChannelRegisterBuilder";
     fn expected_length(&self) -> usize {
         molecule::NUMBER_SIZE * (Self::FIELD_COUNT + 1)
             + self.funding_udt_type_script.as_slice().len()
@@ -13783,7 +13485,7 @@ impl molecule::prelude::Builder for JitChannelRegisterV2Builder {
         let mut inner = Vec::with_capacity(self.expected_length());
         self.write(&mut inner)
             .unwrap_or_else(|_| panic!("{} build should be ok", Self::NAME));
-        JitChannelRegisterV2::new_unchecked(inner.into())
+        JitChannelRegister::new_unchecked(inner.into())
     }
 }
 #[derive(Clone)]
@@ -13820,7 +13522,7 @@ impl FiberMessage {
         0, 0, 0, 0, 48, 0, 0, 0, 12, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
-    pub const ITEMS_COUNT: usize = 21;
+    pub const ITEMS_COUNT: usize = 20;
     pub fn item_id(&self) -> molecule::Number {
         molecule::unpack_number(self.as_slice())
     }
@@ -13847,7 +13549,6 @@ impl FiberMessage {
             26 => ClosingSignedV2::new_unchecked(inner).into(),
             27 => TxCompleteV2::new_unchecked(inner).into(),
             28 => JitChannelRegister::new_unchecked(inner).into(),
-            29 => JitChannelRegisterV2::new_unchecked(inner).into(),
             _ => panic!("{}: invalid data", Self::NAME),
         }
     }
@@ -13904,7 +13605,7 @@ impl<'r> ::core::fmt::Display for FiberMessageReader<'r> {
     }
 }
 impl<'r> FiberMessageReader<'r> {
-    pub const ITEMS_COUNT: usize = 21;
+    pub const ITEMS_COUNT: usize = 20;
     pub fn item_id(&self) -> molecule::Number {
         molecule::unpack_number(self.as_slice())
     }
@@ -13931,7 +13632,6 @@ impl<'r> FiberMessageReader<'r> {
             26 => ClosingSignedV2Reader::new_unchecked(inner).into(),
             27 => TxCompleteV2Reader::new_unchecked(inner).into(),
             28 => JitChannelRegisterReader::new_unchecked(inner).into(),
-            29 => JitChannelRegisterV2Reader::new_unchecked(inner).into(),
             _ => panic!("{}: invalid data", Self::NAME),
         }
     }
@@ -13977,7 +13677,6 @@ impl<'r> molecule::prelude::Reader<'r> for FiberMessageReader<'r> {
             26 => ClosingSignedV2Reader::verify(inner_slice, compatible),
             27 => TxCompleteV2Reader::verify(inner_slice, compatible),
             28 => JitChannelRegisterReader::verify(inner_slice, compatible),
-            29 => JitChannelRegisterV2Reader::verify(inner_slice, compatible),
             _ => ve!(Self, UnknownItem, Self::ITEMS_COUNT, item_id),
         }?;
         Ok(())
@@ -13986,7 +13685,7 @@ impl<'r> molecule::prelude::Reader<'r> for FiberMessageReader<'r> {
 #[derive(Clone, Debug, Default)]
 pub struct FiberMessageBuilder(pub(crate) FiberMessageUnion);
 impl FiberMessageBuilder {
-    pub const ITEMS_COUNT: usize = 21;
+    pub const ITEMS_COUNT: usize = 20;
     pub fn set<I>(mut self, v: I) -> Self
     where
         I: ::core::convert::Into<FiberMessageUnion>,
@@ -14034,7 +13733,6 @@ pub enum FiberMessageUnion {
     ClosingSignedV2(ClosingSignedV2),
     TxCompleteV2(TxCompleteV2),
     JitChannelRegister(JitChannelRegister),
-    JitChannelRegisterV2(JitChannelRegisterV2),
 }
 #[derive(Debug, Clone, Copy)]
 pub enum FiberMessageUnionReader<'r> {
@@ -14058,7 +13756,6 @@ pub enum FiberMessageUnionReader<'r> {
     ClosingSignedV2(ClosingSignedV2Reader<'r>),
     TxCompleteV2(TxCompleteV2Reader<'r>),
     JitChannelRegister(JitChannelRegisterReader<'r>),
-    JitChannelRegisterV2(JitChannelRegisterV2Reader<'r>),
 }
 impl ::core::default::Default for FiberMessageUnion {
     fn default() -> Self {
@@ -14140,15 +13837,6 @@ impl ::core::fmt::Display for FiberMessageUnion {
             FiberMessageUnion::JitChannelRegister(ref item) => {
                 write!(f, "{}::{}({})", Self::NAME, JitChannelRegister::NAME, item)
             }
-            FiberMessageUnion::JitChannelRegisterV2(ref item) => {
-                write!(
-                    f,
-                    "{}::{}({})",
-                    Self::NAME,
-                    JitChannelRegisterV2::NAME,
-                    item
-                )
-            }
         }
     }
 }
@@ -14227,15 +13915,6 @@ impl<'r> ::core::fmt::Display for FiberMessageUnionReader<'r> {
             FiberMessageUnionReader::JitChannelRegister(ref item) => {
                 write!(f, "{}::{}({})", Self::NAME, JitChannelRegister::NAME, item)
             }
-            FiberMessageUnionReader::JitChannelRegisterV2(ref item) => {
-                write!(
-                    f,
-                    "{}::{}({})",
-                    Self::NAME,
-                    JitChannelRegisterV2::NAME,
-                    item
-                )
-            }
         }
     }
 }
@@ -14262,7 +13941,6 @@ impl FiberMessageUnion {
             FiberMessageUnion::ClosingSignedV2(ref item) => write!(f, "{}", item),
             FiberMessageUnion::TxCompleteV2(ref item) => write!(f, "{}", item),
             FiberMessageUnion::JitChannelRegister(ref item) => write!(f, "{}", item),
-            FiberMessageUnion::JitChannelRegisterV2(ref item) => write!(f, "{}", item),
         }
     }
 }
@@ -14289,7 +13967,6 @@ impl<'r> FiberMessageUnionReader<'r> {
             FiberMessageUnionReader::ClosingSignedV2(ref item) => write!(f, "{}", item),
             FiberMessageUnionReader::TxCompleteV2(ref item) => write!(f, "{}", item),
             FiberMessageUnionReader::JitChannelRegister(ref item) => write!(f, "{}", item),
-            FiberMessageUnionReader::JitChannelRegisterV2(ref item) => write!(f, "{}", item),
         }
     }
 }
@@ -14393,11 +14070,6 @@ impl ::core::convert::From<JitChannelRegister> for FiberMessageUnion {
         FiberMessageUnion::JitChannelRegister(item)
     }
 }
-impl ::core::convert::From<JitChannelRegisterV2> for FiberMessageUnion {
-    fn from(item: JitChannelRegisterV2) -> Self {
-        FiberMessageUnion::JitChannelRegisterV2(item)
-    }
-}
 impl<'r> ::core::convert::From<InitReader<'r>> for FiberMessageUnionReader<'r> {
     fn from(item: InitReader<'r>) -> Self {
         FiberMessageUnionReader::Init(item)
@@ -14498,11 +14170,6 @@ impl<'r> ::core::convert::From<JitChannelRegisterReader<'r>> for FiberMessageUni
         FiberMessageUnionReader::JitChannelRegister(item)
     }
 }
-impl<'r> ::core::convert::From<JitChannelRegisterV2Reader<'r>> for FiberMessageUnionReader<'r> {
-    fn from(item: JitChannelRegisterV2Reader<'r>) -> Self {
-        FiberMessageUnionReader::JitChannelRegisterV2(item)
-    }
-}
 impl FiberMessageUnion {
     pub const NAME: &'static str = "FiberMessageUnion";
     pub fn as_bytes(&self) -> molecule::bytes::Bytes {
@@ -14527,7 +14194,6 @@ impl FiberMessageUnion {
             FiberMessageUnion::ClosingSignedV2(item) => item.as_bytes(),
             FiberMessageUnion::TxCompleteV2(item) => item.as_bytes(),
             FiberMessageUnion::JitChannelRegister(item) => item.as_bytes(),
-            FiberMessageUnion::JitChannelRegisterV2(item) => item.as_bytes(),
         }
     }
     pub fn as_slice(&self) -> &[u8] {
@@ -14552,7 +14218,6 @@ impl FiberMessageUnion {
             FiberMessageUnion::ClosingSignedV2(item) => item.as_slice(),
             FiberMessageUnion::TxCompleteV2(item) => item.as_slice(),
             FiberMessageUnion::JitChannelRegister(item) => item.as_slice(),
-            FiberMessageUnion::JitChannelRegisterV2(item) => item.as_slice(),
         }
     }
     pub fn item_id(&self) -> molecule::Number {
@@ -14577,7 +14242,6 @@ impl FiberMessageUnion {
             FiberMessageUnion::ClosingSignedV2(_) => 26,
             FiberMessageUnion::TxCompleteV2(_) => 27,
             FiberMessageUnion::JitChannelRegister(_) => 28,
-            FiberMessageUnion::JitChannelRegisterV2(_) => 29,
         }
     }
     pub fn item_name(&self) -> &str {
@@ -14602,7 +14266,6 @@ impl FiberMessageUnion {
             FiberMessageUnion::ClosingSignedV2(_) => "ClosingSignedV2",
             FiberMessageUnion::TxCompleteV2(_) => "TxCompleteV2",
             FiberMessageUnion::JitChannelRegister(_) => "JitChannelRegister",
-            FiberMessageUnion::JitChannelRegisterV2(_) => "JitChannelRegisterV2",
         }
     }
     pub fn as_reader<'r>(&'r self) -> FiberMessageUnionReader<'r> {
@@ -14627,7 +14290,6 @@ impl FiberMessageUnion {
             FiberMessageUnion::ClosingSignedV2(item) => item.as_reader().into(),
             FiberMessageUnion::TxCompleteV2(item) => item.as_reader().into(),
             FiberMessageUnion::JitChannelRegister(item) => item.as_reader().into(),
-            FiberMessageUnion::JitChannelRegisterV2(item) => item.as_reader().into(),
         }
     }
 }
@@ -14655,7 +14317,6 @@ impl<'r> FiberMessageUnionReader<'r> {
             FiberMessageUnionReader::ClosingSignedV2(item) => item.as_slice(),
             FiberMessageUnionReader::TxCompleteV2(item) => item.as_slice(),
             FiberMessageUnionReader::JitChannelRegister(item) => item.as_slice(),
-            FiberMessageUnionReader::JitChannelRegisterV2(item) => item.as_slice(),
         }
     }
     pub fn item_id(&self) -> molecule::Number {
@@ -14680,7 +14341,6 @@ impl<'r> FiberMessageUnionReader<'r> {
             FiberMessageUnionReader::ClosingSignedV2(_) => 26,
             FiberMessageUnionReader::TxCompleteV2(_) => 27,
             FiberMessageUnionReader::JitChannelRegister(_) => 28,
-            FiberMessageUnionReader::JitChannelRegisterV2(_) => 29,
         }
     }
     pub fn item_name(&self) -> &str {
@@ -14705,7 +14365,6 @@ impl<'r> FiberMessageUnionReader<'r> {
             FiberMessageUnionReader::ClosingSignedV2(_) => "ClosingSignedV2",
             FiberMessageUnionReader::TxCompleteV2(_) => "TxCompleteV2",
             FiberMessageUnionReader::JitChannelRegister(_) => "JitChannelRegister",
-            FiberMessageUnionReader::JitChannelRegisterV2(_) => "JitChannelRegisterV2",
         }
     }
 }
@@ -14806,11 +14465,6 @@ impl From<TxCompleteV2> for FiberMessage {
 }
 impl From<JitChannelRegister> for FiberMessage {
     fn from(value: JitChannelRegister) -> Self {
-        Self::new_builder().set(value).build()
-    }
-}
-impl From<JitChannelRegisterV2> for FiberMessage {
-    fn from(value: JitChannelRegisterV2) -> Self {
         Self::new_builder().set(value).build()
     }
 }

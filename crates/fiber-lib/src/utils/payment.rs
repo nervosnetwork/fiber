@@ -58,7 +58,7 @@ pub fn is_invoice_fulfilled_with_jit_credit<'a, I>(
 where
     I: IntoIterator<Item = &'a TlcInfo>,
 {
-    if jit_reserve_credit == 0 {
+    if jit_reserve_credit == 0 || invoice.allow_mpp() {
         return is_invoice_fulfilled(invoice, tlcs);
     }
     let mut it = tlcs.into_iter();

@@ -9,7 +9,8 @@ use musig2::{PartialSignature, PubNonce};
 use super::{
     AcceptChannelV2, ChannelReadyV2, ClosingSignedV2, CommitmentSignedV2, FiberChannelMessage,
     FiberMessage, JitChannelRegister, OpenChannelV2, ReestablishChannelV2, RevokeAndAckV2,
-    ShutdownV2, TxCompleteV2,
+    ShutdownV2, TxCompleteV2, JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE,
+    JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE,
 };
 
 fn nonce(seed: u8) -> PubNonce {
@@ -330,18 +331,25 @@ fn test_wire_shared_discriminants_stable() {
 #[test]
 fn test_wire_jit_channel_register() {
     for funding_udt_type_script in [None, Some(Script::default())] {
-        let value = JitChannelRegister {
-            funding_udt_type_script,
-            max_amount: 42,
-            open_fee: 7,
-        };
-        let bytes = FiberMessage::jit_channel_register(value.clone()).to_molecule_bytes();
-        assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), 28);
-        let FiberMessage::JitChannelRegister(actual) =
-            FiberMessage::from_molecule_slice(&bytes).unwrap()
-        else {
-            panic!("wrong decoded variant");
-        };
-        assert_eq!(actual, value);
+        for flags in [
+            0,
+            JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE | JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE,
+        ] {
+            let value = JitChannelRegister {
+                funding_udt_type_script: funding_udt_type_script.clone(),
+                max_amount: 42,
+                open_fee: 7,
+                min_amount: 10,
+                flags,
+            };
+            let bytes = FiberMessage::jit_channel_register(value.clone()).to_molecule_bytes();
+            assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), 28);
+            let FiberMessage::JitChannelRegister(actual) =
+                FiberMessage::from_molecule_slice(&bytes).unwrap()
+            else {
+                panic!("wrong decoded variant");
+            };
+            assert_eq!(actual, value);
+        }
     }
 }

@@ -2,7 +2,7 @@ use thiserror::Error;
 
 use super::{CkbInvoiceStatus, InvoiceError};
 use crate::invoice::CkbInvoice;
-use fiber_types::Hash256;
+use fiber_types::{Hash256, Pubkey};
 
 pub trait InvoiceStore {
     fn get_invoice(&self, id: &Hash256) -> Option<CkbInvoice>;
@@ -22,6 +22,16 @@ pub trait InvoiceStore {
     fn has_invoice_preimage(&self, id: &Hash256) -> bool {
         let _ = id;
         false
+    }
+
+    /// Whether there is an active (open, unexpired) JIT invoice naming `lsp_pubkey`
+    /// as its trampoline route hint for `udt_type_script`.
+    fn has_active_jit_invoice(
+        &self,
+        _lsp_pubkey: &Pubkey,
+        _udt_type_script: &Option<ckb_types::packed::Script>,
+    ) -> bool {
+        true
     }
 }
 

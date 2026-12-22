@@ -1765,6 +1765,14 @@ impl ChannelActorStateStore for Store {
         self.channel_states().insert(state)
     }
 
+    fn insert_channel_actor_state_with_jit_credit(
+        &self,
+        state: ChannelActorState,
+        credit: Option<Option<PersistedJitReserveCredit>>,
+    ) {
+        self.channel_states().insert_with_jit_credit(state, credit)
+    }
+
     fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState) {
         self.channel_states().move_to(old_id, state)
     }
@@ -2237,6 +2245,25 @@ impl InvoiceStore for Store {
     fn has_invoice_preimage(&self, id: &Hash256) -> bool {
         let key = [&[INVOICE_PREIMAGE_PREFIX], id.as_ref()].concat();
         self.get(key).is_some()
+    }
+
+    fn has_active_jit_invoice(
+        &self,
+        lsp_pubkey: &Pubkey,
+        udt_type_script: &Option<ckb_types::packed::Script>,
+    ) -> bool {
+        self.prefix_iterator(vec![CKB_INVOICE_PREFIX])
+            .filter_map(|(key, value)| {
+                (key.first() == Some(&CKB_INVOICE_PREFIX))
+                    .then(|| deserialize_from::<CkbInvoice>(value.as_ref(), "CkbInvoice"))
+            })
+            .any(|invoice| {
+                self.get_invoice_status(invoice.payment_hash()) == Some(CkbInvoiceStatus::Open)
+                    && !invoice.is_expired()
+                    && invoice.trampoline_route_hint().copied().map(Pubkey::from)
+                        == Some(*lsp_pubkey)
+                    && invoice.udt_type_script() == udt_type_script.as_ref()
+            })
     }
 }
 

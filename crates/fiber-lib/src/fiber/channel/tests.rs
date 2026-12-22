@@ -311,8 +311,14 @@ fn channel_state_with_limits(
         ephemeral_config: ChannelEphemeralConfig::default(),
         pre_broadcast_jit_payment_hash: None,
         pre_broadcast_jit_reserve_ckb: 0,
+        pre_broadcast_jit_authorized: false,
+        funding_tx_broadcast: false,
+        local_funding_inputs_added: false,
         awaiting_funding_confirmation: false,
         jit_reserve_credit_remaining: 0,
+        jit_credit_reserved_tlc: None,
+        jit_applied_credit: None,
+        jit_reserve_credit_dirty: false,
         funding_abort_detail: None,
         private_key: None,
         needs_backup: false,
@@ -953,4 +959,41 @@ fn test_udt_reserve_exposure_with_long_shutdown_script() {
         3 * CKB_SHANNONS
     );
     assert_eq!(exposure(99), 42 * CKB_SHANNONS);
+}
+
+#[test]
+fn test_jit_channel_rejects_nonzero_accept_funding_amount() {
+    use crate::fiber::types::AcceptChannelV2;
+    use crate::gen_rand_fiber_public_key;
+
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state.state = ChannelState::NegotiatingFunding(NegotiatingFundingFlags::OUR_INIT_SENT);
+    state.ephemeral_config.require_zero_remote_funding = true;
+    let reserved = reserved_capacity(&Script::default(), &None)
+        .expect("reserved capacity")
+        .as_u64();
+    state.local_reserved_ckb_amount = reserved;
+    let accept = AcceptChannelV2 {
+        channel_id: state.id,
+        funding_amount: 1,
+        shutdown_script: Script::default(),
+        reserved_ckb_amount: reserved,
+        max_tlc_value_in_flight: 1000,
+        max_tlc_number_in_flight: 10,
+        funding_pubkey: gen_rand_fiber_public_key(),
+        tlc_basepoint: gen_rand_fiber_public_key(),
+        first_per_commitment_point: gen_rand_fiber_public_key(),
+        second_per_commitment_point: gen_rand_fiber_public_key(),
+        channel_announcement_nonce: None,
+        initial_commitment_nonce: state.session.own.public_nonce.clone(),
+        channel_features: 1,
+    };
+    let err = state
+        .handle_accept_channel_message(accept)
+        .expect_err("JIT open must reject AcceptChannelV2.funding_amount > 0");
+    assert!(
+        err.to_string().contains("funding_amount == 0"),
+        "unexpected error: {err}"
+    );
 }

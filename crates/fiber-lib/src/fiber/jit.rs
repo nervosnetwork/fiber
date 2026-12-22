@@ -1,17 +1,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use ckb_types::packed::Script;
 
 use fiber_types::{
-    Hash256, PersistedJit, PersistedJitOpen, PersistedJitQueue, PersistedJitReservation,
-    PersistedJitSponsoredOpen, Pubkey,
+    Hash256, PersistedJit, PersistedJitCarveOut, PersistedJitOpen, PersistedJitQueue,
+    PersistedJitReservation, PersistedJitSponsoredOpen, Pubkey,
 };
 
 use super::config::JitChannelConfig;
 use super::types::{
-    JitChannelRegister, JitChannelRegisterV2, OpenChannelV2,
-    JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE, JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE,
+    JitChannelRegister, OpenChannelV2, JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE,
+    JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE,
 };
 
 /// Upper bound for one CKB block when budgeting JIT funding confirmation.
@@ -24,6 +24,48 @@ const POST_READY_SLACK_MS: u64 = 2 * 60 * 1000;
 const MAX_TRACKED_COOLDOWN_PEERS: usize = 4_096;
 /// Maximum exponential backoff cooldown after repeated JIT open failures, in milliseconds.
 const MAX_JIT_OPEN_FAILURE_COOLDOWN_MS: u64 = 600_000;
+/// Maximum pending pre-Init JIT registrations buffered in memory.
+pub(crate) const MAX_PENDING_JIT_REGISTERS: usize = 1_024;
+/// Maximum queued JIT payments waiting on one peer.
+pub(crate) const MAX_JIT_QUEUED_PER_PEER: usize = 16;
+/// Maximum queued JIT payments waiting across all peers.
+pub(crate) const MAX_JIT_QUEUED_TOTAL: usize = 256;
+/// Tight concurrency cap shared by peers without a known IP (e.g., Tor).
+const MAX_UNKNOWN_IP_INFLIGHT_OPENS: usize = 2;
+
+/// IP aggregation bucket for JIT concurrency caps, cooldowns, and eviction protection.
+///
+/// IPv4 addresses are bucketed per `/32`, IPv6 addresses (excluding IPv4-mapped IPv6)
+/// are bucketed per `/48`, and peers without an IP (e.g., Tor) share `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum IpBucket {
+    V4(Ipv4Addr),
+    V6Prefix([u8; 6]),
+    Unknown,
+}
+
+impl IpBucket {
+    pub(crate) fn from_opt(ip: Option<IpAddr>) -> Self {
+        match ip {
+            Some(IpAddr::V4(v4)) => Self::V4(v4),
+            Some(IpAddr::V6(v6)) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    Self::V4(v4)
+                } else {
+                    let octets = v6.octets();
+                    Self::V6Prefix([
+                        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5],
+                    ])
+                }
+            }
+            None => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn supports_cross_peer_cooldown(self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+}
 
 /// CKB funding total, in shannons: payment plus reserved cell capacity, plus the cushion when it fits.
 ///
@@ -93,10 +135,17 @@ pub(crate) enum JitInboundOpen {
 struct InFlightOpen {
     payment_hash: Hash256,
     channel_id: Option<Hash256>,
+    ip_bucket: IpBucket,
 }
 
-/// Unified per-peer registration record for both legacy `JitChannelRegister` and
-/// extended `JitChannelRegisterV2`.
+/// Outbound registration flags sent to the configured LSP for this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutboundJitRegister {
+    self_funded_reserve: bool,
+    receiver_pays_open_fee: bool,
+}
+
+/// Per-peer registration record for `JitChannelRegister`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JitRegistration {
     pub funding_udt_type_script: Option<Script>,
@@ -105,25 +154,10 @@ pub(crate) struct JitRegistration {
     pub min_amount: u128,
     pub self_funded_reserve: bool,
     pub receiver_pays_open_fee: bool,
-    pub is_v2: bool,
 }
 
 impl From<JitChannelRegister> for JitRegistration {
     fn from(reg: JitChannelRegister) -> Self {
-        Self {
-            funding_udt_type_script: reg.funding_udt_type_script,
-            max_amount: reg.max_amount,
-            open_fee: reg.open_fee,
-            min_amount: 0,
-            self_funded_reserve: false,
-            receiver_pays_open_fee: false,
-            is_v2: false,
-        }
-    }
-}
-
-impl From<JitChannelRegisterV2> for JitRegistration {
-    fn from(reg: JitChannelRegisterV2) -> Self {
         let self_funded_reserve = reg.self_funded_reserve();
         let receiver_pays_open_fee = reg.receiver_pays_open_fee();
         Self {
@@ -133,7 +167,6 @@ impl From<JitChannelRegisterV2> for JitRegistration {
             min_amount: reg.min_amount,
             self_funded_reserve,
             receiver_pays_open_fee,
-            is_v2: true,
         }
     }
 }
@@ -142,20 +175,23 @@ impl From<JitChannelRegisterV2> for JitRegistration {
 #[derive(Debug, Clone)]
 struct PreBroadcastJitOpen {
     payment_hash: Hash256,
+    peer: Pubkey,
+    ip_bucket: IpBucket,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct JitSession {
     config: JitChannelConfig,
     registrations: HashMap<Pubkey, JitRegistration>,
+    registration_ips: HashMap<Pubkey, IpBucket>,
     pending_registers: HashMap<Pubkey, JitRegistration>,
+    outbound_register_sent: Option<OutboundJitRegister>,
     registered_lsp: Option<Pubkey>,
     lsp_open_fee: Option<u128>,
     lsp_min_amount: Option<u128>,
     lsp_self_funded_reserve: bool,
     lsp_receiver_pays_open_fee: bool,
     opens: HashMap<Pubkey, InFlightOpen>,
-    open_ips: HashMap<Pubkey, IpAddr>,
     queued: HashMap<Pubkey, VecDeque<Hash256>>,
     routing_peer: HashMap<Hash256, Pubkey>,
     pending_pumps: VecDeque<Pubkey>,
@@ -169,7 +205,9 @@ pub(crate) struct JitSession {
     sponsored_total_ckb: u64,
     pre_broadcast_by_channel: HashMap<Hash256, PreBroadcastJitOpen>,
     pre_broadcast_reserve_by_payment: HashMap<Hash256, u64>,
+    carve_outs: HashMap<Hash256, PersistedJitCarveOut>,
     open_failure_cooldowns: HashMap<Pubkey, (u32, u64)>,
+    ip_open_failure_cooldowns: HashMap<IpBucket, (u32, u64)>,
 }
 
 impl JitSession {
@@ -177,14 +215,15 @@ impl JitSession {
         Self {
             config,
             registrations: HashMap::new(),
+            registration_ips: HashMap::new(),
             pending_registers: HashMap::new(),
+            outbound_register_sent: None,
             registered_lsp: None,
             lsp_open_fee: None,
             lsp_min_amount: None,
             lsp_self_funded_reserve: false,
             lsp_receiver_pays_open_fee: false,
             opens: HashMap::new(),
-            open_ips: HashMap::new(),
             queued: HashMap::new(),
             routing_peer: HashMap::new(),
             pending_pumps: VecDeque::new(),
@@ -198,7 +237,9 @@ impl JitSession {
             sponsored_total_ckb: 0,
             pre_broadcast_by_channel: HashMap::new(),
             pre_broadcast_reserve_by_payment: HashMap::new(),
+            carve_outs: HashMap::new(),
             open_failure_cooldowns: HashMap::new(),
+            ip_open_failure_cooldowns: HashMap::new(),
         }
     }
 
@@ -214,15 +255,7 @@ impl JitSession {
         self.config.service_enabled
     }
 
-    pub(crate) fn outbound_register(&self) -> JitChannelRegister {
-        JitChannelRegister {
-            funding_udt_type_script: self.config.udt_type_script.clone(),
-            max_amount: self.config.max_amount.unwrap_or(0),
-            open_fee: 0,
-        }
-    }
-
-    pub(crate) fn outbound_register_v2(&self, self_funded_reserve: bool) -> JitChannelRegisterV2 {
+    pub(crate) fn outbound_register(&self, self_funded_reserve: bool) -> JitChannelRegister {
         let mut flags = 0;
         if self.config.udt_type_script.is_none() {
             flags |= JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE;
@@ -230,7 +263,7 @@ impl JitSession {
                 flags |= JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE;
             }
         }
-        JitChannelRegisterV2 {
+        JitChannelRegister {
             funding_udt_type_script: self.config.udt_type_script.clone(),
             max_amount: self.config.max_amount.unwrap_or(0),
             open_fee: 0,
@@ -263,8 +296,26 @@ impl JitSession {
         self.lsp_receiver_pays_open_fee
     }
 
-    pub(crate) fn queue_register(&mut self, peer: Pubkey, register: JitRegistration) {
+    pub(crate) fn record_outbound_register(
+        &mut self,
+        self_funded_reserve: bool,
+        receiver_pays_open_fee: bool,
+    ) {
+        self.outbound_register_sent = Some(OutboundJitRegister {
+            self_funded_reserve,
+            receiver_pays_open_fee,
+        });
+    }
+
+    pub(crate) fn queue_register(&mut self, peer: Pubkey, register: JitRegistration) -> bool {
+        if !self.pending_registers.contains_key(&peer)
+            && self.pending_registers.len() >= MAX_PENDING_JIT_REGISTERS
+            && self.config.lsp_pubkey != Some(peer)
+        {
+            return false;
+        }
         self.pending_registers.insert(peer, register);
+        true
     }
 
     pub(crate) fn take_pending_register(&mut self, peer: &Pubkey) -> Option<JitRegistration> {
@@ -276,15 +327,19 @@ impl JitSession {
         self.accept_lsp_registration(peer, &reg)
     }
 
-    pub(crate) fn accept_lsp_v2(&mut self, peer: Pubkey, register: &JitChannelRegisterV2) -> bool {
-        let reg = JitRegistration::from(register.clone());
-        self.accept_lsp_registration(peer, &reg)
-    }
-
     fn accept_lsp_registration(&mut self, peer: Pubkey, register: &JitRegistration) -> bool {
         let Some(expected) = self.config.max_amount.filter(|&max| max > 0) else {
             return false;
         };
+        let Some(outbound) = self.outbound_register_sent else {
+            return false;
+        };
+        // Reject any LSP acknowledgement whose flags exceed what we sent.
+        if (register.self_funded_reserve && !outbound.self_funded_reserve)
+            || (register.receiver_pays_open_fee && !outbound.receiver_pays_open_fee)
+        {
+            return false;
+        }
         // A UDT acknowledgement must echo the registered script and charge no open fee.
         // The CKB fee is not a token amount and must not be quoted on a UDT invoice.
         if register.funding_udt_type_script != self.config.udt_type_script
@@ -296,23 +351,19 @@ impl JitSession {
         {
             return false;
         }
-        // The first acknowledgement sets the fee quoted on invoices. A later
-        // message can repeat that fee (and may toggle self_funded_reserve when
-        // the receiver's on-chain balance crosses the reserve threshold).
-        // A different fee or fee-payer mode waits until the session is cleared,
-        // so a live session cannot reprice invoices already being built.
-        let receiver_pays_open_fee = register.is_v2 && register.receiver_pays_open_fee;
+        // The first acknowledgement sets the terms quoted on invoices and accepted on opens.
+        // A later message may only repeat those exact terms; flipping open_fee,
+        // receiver_pays_open_fee, or self_funded_reserve mid-session is rejected.
+        let receiver_pays_open_fee = register.receiver_pays_open_fee;
         if let Some(registered) = self.registered_lsp {
             if registered != peer
                 || self.lsp_open_fee != Some(register.open_fee)
                 || self.lsp_receiver_pays_open_fee != receiver_pays_open_fee
+                || self.lsp_self_funded_reserve != register.self_funded_reserve
             {
                 return false;
             }
-            if register.is_v2 {
-                self.lsp_min_amount = (register.min_amount > 0).then_some(register.min_amount);
-                self.lsp_self_funded_reserve = register.self_funded_reserve;
-            }
+            self.lsp_min_amount = (register.min_amount > 0).then_some(register.min_amount);
             return true;
         }
         self.registered_lsp = Some(peer);
@@ -323,8 +374,30 @@ impl JitSession {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_registration(&mut self, peer: Pubkey, register: JitRegistration) {
+        self.insert_registration_with_bucket(peer, register, IpBucket::Unknown);
+    }
+
+    pub(crate) fn insert_registration_with_bucket(
+        &mut self,
+        peer: Pubkey,
+        register: JitRegistration,
+        bucket: IpBucket,
+    ) {
         self.registrations.insert(peer, register);
+        self.registration_ips.insert(peer, bucket);
+    }
+
+    pub(crate) fn registration_count_for_bucket(&self, bucket: IpBucket) -> usize {
+        self.registration_ips
+            .values()
+            .filter(|entry| **entry == bucket)
+            .count()
+    }
+
+    pub(crate) fn registration_bucket(&self, peer: &Pubkey) -> Option<IpBucket> {
+        self.registration_ips.get(peer).copied()
     }
 
     pub(crate) fn peer_requests_self_funded_reserve(&self, peer: &Pubkey) -> bool {
@@ -383,6 +456,10 @@ impl JitSession {
 
     pub(crate) fn clear_session(&mut self, peer: Pubkey) -> bool {
         self.pending_registers.remove(&peer);
+        self.registration_ips.remove(&peer);
+        if self.config.lsp_pubkey == Some(peer) || self.registered_lsp == Some(peer) {
+            self.outbound_register_sent = None;
+        }
         if self.registered_lsp == Some(peer) {
             self.registered_lsp = None;
             self.lsp_open_fee = None;
@@ -398,6 +475,8 @@ impl JitSession {
         peer: Pubkey,
         open_channel: &OpenChannelV2,
         another_open_in_progress: bool,
+        min_funding_floor: u128,
+        has_active_jit_invoice: bool,
     ) -> JitInboundOpen {
         if self.config.lsp_pubkey != Some(peer) || self.registered_lsp != Some(peer) {
             if open_channel.is_jit_reserve_carve_out() {
@@ -430,14 +509,25 @@ impl JitSession {
                 "JIT receiver already has a channel opening with its liquidity node",
             );
         }
+        if open_channel.max_tlc_number_in_flight == 0 || open_channel.max_tlc_value_in_flight == 0 {
+            return JitInboundOpen::Abort(
+                "JIT channel open must allow at least one TLC with positive value",
+            );
+        }
         let Some(max_amount) = self.config.max_amount else {
             return JitInboundOpen::Abort("JIT receiver has no funding maximum");
         };
         if open_channel.funding_amount == 0 {
             return JitInboundOpen::Abort("JIT channel funding amount must be positive");
         }
+        if open_channel.funding_amount < min_funding_floor.max(1) {
+            return JitInboundOpen::Abort("JIT channel funding amount is below receiver minimum");
+        }
         if open_channel.funding_amount > max_amount {
             return JitInboundOpen::Abort("JIT channel funding exceeds receiver maximum");
+        }
+        if !has_active_jit_invoice {
+            return JitInboundOpen::Abort("JIT receiver has no active unpaid JIT invoice");
         }
         JitInboundOpen::Accept
     }
@@ -450,35 +540,84 @@ impl JitSession {
         self.opens.get(peer).map(|open| open.payment_hash)
     }
 
+    pub(crate) fn open_ip_bucket(&self, peer: &Pubkey) -> Option<IpBucket> {
+        self.opens.get(peer).map(|open| open.ip_bucket)
+    }
+
     pub(crate) fn has_open(&self, peer: &Pubkey) -> bool {
         self.opens.contains_key(peer)
     }
 
     pub(crate) fn opens_in_flight_count(&self) -> usize {
-        self.opens.len()
+        let extra_pre_broadcast = self
+            .pre_broadcast_by_channel
+            .keys()
+            .filter(|cid| {
+                !self
+                    .opens
+                    .values()
+                    .any(|open| open.channel_id == Some(**cid))
+            })
+            .count();
+        self.opens.len() + extra_pre_broadcast
     }
 
-    pub(crate) fn inflight_opens_for_ip(&self, ip: IpAddr) -> usize {
-        self.open_ips
+    pub(crate) fn effective_ip_open_limit(&self, bucket: IpBucket) -> usize {
+        let configured = self.config.max_inflight_opens_per_ip;
+        if configured == 0 {
+            return 0;
+        }
+        match bucket {
+            IpBucket::Unknown => configured.min(MAX_UNKNOWN_IP_INFLIGHT_OPENS),
+            IpBucket::V4(_) | IpBucket::V6Prefix(_) => configured,
+        }
+    }
+
+    pub(crate) fn inflight_opens_for_ip(&self, bucket: IpBucket) -> usize {
+        let from_opens = self
+            .opens
             .values()
-            .filter(|peer_ip| **peer_ip == ip)
-            .count()
-    }
-
-    pub(crate) fn record_open_ip(&mut self, peer: Pubkey, ip: IpAddr) {
-        self.open_ips.insert(peer, ip);
+            .filter(|open| open.ip_bucket == bucket)
+            .count();
+        let from_pre_broadcast = self
+            .pre_broadcast_by_channel
+            .iter()
+            .filter(|(cid, pb)| {
+                pb.ip_bucket == bucket
+                    && !self
+                        .opens
+                        .values()
+                        .any(|open| open.channel_id == Some(**cid))
+            })
+            .count();
+        from_opens + from_pre_broadcast
     }
 
     pub(crate) fn record_pre_broadcast(
         &mut self,
         channel_id: Hash256,
+        peer: Pubkey,
         payment_hash: Hash256,
         reserve_ckb: u64,
+        ip_bucket: IpBucket,
     ) {
-        self.pre_broadcast_by_channel
-            .insert(channel_id, PreBroadcastJitOpen { payment_hash });
+        self.pre_broadcast_by_channel.insert(
+            channel_id,
+            PreBroadcastJitOpen {
+                payment_hash,
+                peer,
+                ip_bucket,
+            },
+        );
         self.pre_broadcast_reserve_by_payment
             .insert(payment_hash, reserve_ckb);
+    }
+
+    pub(crate) fn update_pre_broadcast_reserve(&mut self, channel_id: &Hash256, reserve_ckb: u64) {
+        if let Some(entry) = self.pre_broadcast_by_channel.get(channel_id) {
+            self.pre_broadcast_reserve_by_payment
+                .insert(entry.payment_hash, reserve_ckb);
+        }
     }
 
     pub(crate) fn reserve_ckb_for_payment(&self, payment_hash: &Hash256) -> Option<u64> {
@@ -491,11 +630,46 @@ impl JitSession {
         self.pre_broadcast_by_channel.contains_key(channel_id)
     }
 
+    pub(crate) fn pre_broadcast_peer(&self, channel_id: &Hash256) -> Option<Pubkey> {
+        self.pre_broadcast_by_channel
+            .get(channel_id)
+            .map(|entry| entry.peer)
+    }
+
     pub(crate) fn remove_pre_broadcast(&mut self, channel_id: &Hash256) {
         if let Some(entry) = self.pre_broadcast_by_channel.remove(channel_id) {
             self.pre_broadcast_reserve_by_payment
                 .remove(&entry.payment_hash);
         }
+    }
+
+    pub(crate) fn record_carve_out(&mut self, carve_out: PersistedJitCarveOut) {
+        self.carve_outs.insert(carve_out.channel_id, carve_out);
+    }
+
+    pub(crate) fn carve_out_for_channel(
+        &self,
+        channel_id: &Hash256,
+    ) -> Option<&PersistedJitCarveOut> {
+        self.carve_outs.get(channel_id)
+    }
+
+    pub(crate) fn update_carve_out_reserve(&mut self, channel_id: &Hash256, reserve_ckb: u64) {
+        if let Some(entry) = self.carve_outs.get_mut(channel_id) {
+            entry.reserve_carve_out = reserve_ckb;
+        }
+    }
+
+    pub(crate) fn remove_carve_out(
+        &mut self,
+        channel_id: &Hash256,
+    ) -> Option<PersistedJitCarveOut> {
+        self.carve_outs.remove(channel_id)
+    }
+
+    pub(crate) fn remove_carve_outs_for_payment(&mut self, payment_hash: Hash256) {
+        self.carve_outs
+            .retain(|_, entry| entry.payment_hash != payment_hash);
     }
 
     pub(crate) fn replace_open_id(&mut self, old: Hash256, new: Hash256) {
@@ -514,6 +688,10 @@ impl JitSession {
         }
         if let Some(pre_broadcast) = self.pre_broadcast_by_channel.remove(&old) {
             self.pre_broadcast_by_channel.insert(new, pre_broadcast);
+        }
+        if let Some(mut carve_out) = self.carve_outs.remove(&old) {
+            carve_out.channel_id = new;
+            self.carve_outs.insert(new, carve_out);
         }
     }
 
@@ -617,30 +795,47 @@ impl JitSession {
         self.sponsored_channels.remove(channel_id).is_some()
     }
 
-    pub(crate) fn record_open_failure(&mut self, peer: Pubkey, now_ms: u64) {
+    pub(crate) fn record_open_failure_for_bucket(
+        &mut self,
+        peer: Pubkey,
+        bucket: IpBucket,
+        now_ms: u64,
+    ) {
         let base_seconds = self.config.open_failure_cooldown_seconds;
         if base_seconds == 0 {
             return;
         }
-        if !self.open_failure_cooldowns.contains_key(&peer)
-            && self.open_failure_cooldowns.len() >= MAX_TRACKED_COOLDOWN_PEERS
-        {
-            self.open_failure_cooldowns
-                .retain(|_, &mut (_, until)| until > now_ms);
-            if self.open_failure_cooldowns.len() >= MAX_TRACKED_COOLDOWN_PEERS {
-                if let Some(evict_peer) = self
-                    .open_failure_cooldowns
+        Self::bump_cooldown(&mut self.open_failure_cooldowns, peer, base_seconds, now_ms);
+        if bucket.supports_cross_peer_cooldown() {
+            Self::bump_cooldown(
+                &mut self.ip_open_failure_cooldowns,
+                bucket,
+                base_seconds,
+                now_ms,
+            );
+        }
+    }
+
+    fn bump_cooldown<K: Eq + std::hash::Hash + Copy>(
+        map: &mut HashMap<K, (u32, u64)>,
+        key: K,
+        base_seconds: u64,
+        now_ms: u64,
+    ) {
+        if !map.contains_key(&key) && map.len() >= MAX_TRACKED_COOLDOWN_PEERS {
+            map.retain(|_, &mut (_, until)| until > now_ms);
+            if map.len() >= MAX_TRACKED_COOLDOWN_PEERS {
+                if let Some(evict_key) = map
                     .iter()
                     .min_by_key(|(_, (_, until))| *until)
                     .map(|(k, _)| *k)
                 {
-                    self.open_failure_cooldowns.remove(&evict_peer);
+                    map.remove(&evict_key);
                 }
             }
         }
-        let failures = self
-            .open_failure_cooldowns
-            .get(&peer)
+        let failures = map
+            .get(&key)
             .map(|(count, _)| count.saturating_add(1))
             .unwrap_or(1);
         let shift = failures.saturating_sub(1).min(5);
@@ -648,8 +843,7 @@ impl JitSession {
             .saturating_mul(1_000)
             .saturating_mul(1u64 << shift)
             .min(MAX_JIT_OPEN_FAILURE_COOLDOWN_MS);
-        self.open_failure_cooldowns
-            .insert(peer, (failures, now_ms.saturating_add(cooldown_ms)));
+        map.insert(key, (failures, now_ms.saturating_add(cooldown_ms)));
     }
 
     pub(crate) fn clear_open_failure_cooldown(&mut self, peer: &Pubkey) {
@@ -660,6 +854,20 @@ impl JitSession {
         self.open_failure_cooldowns
             .get(peer)
             .is_some_and(|(_, until)| *until > now_ms)
+    }
+
+    pub(crate) fn is_in_open_cooldown_for_bucket(
+        &self,
+        peer: &Pubkey,
+        bucket: IpBucket,
+        now_ms: u64,
+    ) -> bool {
+        self.is_in_open_cooldown(peer, now_ms)
+            || (bucket.supports_cross_peer_cooldown()
+                && self
+                    .ip_open_failure_cooldowns
+                    .get(&bucket)
+                    .is_some_and(|(_, until)| *until > now_ms))
     }
 
     pub(crate) fn reserve_channel(
@@ -721,9 +929,15 @@ impl JitSession {
         channel_id: Hash256,
         payment_hash: Hash256,
     ) -> bool {
-        self.reserved
+        let reserved_ok = self
+            .reserved
             .get(&channel_id)
-            .is_none_or(|(_, owner)| *owner == payment_hash)
+            .is_none_or(|(_, owner)| *owner == payment_hash);
+        let open_ok = !self
+            .opens
+            .values()
+            .any(|open| open.channel_id == Some(channel_id) && open.payment_hash != payment_hash);
+        reserved_ok && open_ok
     }
 
     pub(crate) fn snapshot(&self) -> PersistedJit {
@@ -778,41 +992,79 @@ impl JitSession {
             .collect();
         sponsored_opens
             .sort_by(|left, right| left.channel_id.as_ref().cmp(right.channel_id.as_ref()));
+        let mut carve_outs: Vec<_> = self
+            .carve_outs
+            .values()
+            .filter(|entry| entry.channel_id != Hash256::default())
+            .cloned()
+            .collect();
+        carve_outs.sort_by(|left, right| left.channel_id.as_ref().cmp(right.channel_id.as_ref()));
         PersistedJit {
             opens,
             queued,
             reserved,
             sponsored_opens,
             sponsored_total_ckb: self.sponsored_total_ckb,
+            carve_outs,
         }
     }
 
     pub(crate) fn record_open(&mut self, peer: Pubkey, channel_id: Hash256, payment_hash: Hash256) {
+        let ip_bucket = self
+            .opens
+            .get(&peer)
+            .map(|open| open.ip_bucket)
+            .or_else(|| self.registration_ips.get(&peer).copied())
+            .unwrap_or(IpBucket::Unknown);
+        self.record_open_with_bucket(peer, channel_id, payment_hash, ip_bucket);
+    }
+
+    pub(crate) fn record_open_with_bucket(
+        &mut self,
+        peer: Pubkey,
+        channel_id: Hash256,
+        payment_hash: Hash256,
+        ip_bucket: IpBucket,
+    ) {
         self.opens.insert(
             peer,
             InFlightOpen {
                 payment_hash,
                 channel_id: Some(channel_id),
+                ip_bucket,
             },
         );
         self.routing_peer.insert(payment_hash, peer);
         self.remove_queued(peer, payment_hash);
     }
 
-    pub(crate) fn enqueue(&mut self, peer: Pubkey, payment_hash: Hash256) {
+    pub(crate) fn enqueue(&mut self, peer: Pubkey, payment_hash: Hash256) -> bool {
         if self
             .opens
             .get(&peer)
             .is_some_and(|open| open.payment_hash == payment_hash)
         {
-            return;
+            return true;
+        }
+        if self
+            .queued
+            .get(&peer)
+            .is_some_and(|queue| queue.contains(&payment_hash))
+        {
+            return true;
+        }
+        let peer_len = self.queued.get(&peer).map_or(0, VecDeque::len);
+        if peer_len >= MAX_JIT_QUEUED_PER_PEER {
+            return false;
+        }
+        let total_len: usize = self.queued.values().map(VecDeque::len).sum();
+        if total_len >= MAX_JIT_QUEUED_TOTAL {
+            return false;
         }
         let queue = self.queued.entry(peer).or_default();
-        if queue.contains(&payment_hash) {
-            return;
-        }
         queue.push_back(payment_hash);
         self.routing_peer.insert(payment_hash, peer);
+        true
     }
 
     pub(crate) fn front_queued(&self, peer: &Pubkey) -> Option<Hash256> {
@@ -833,7 +1085,6 @@ impl JitSession {
     }
 
     pub(crate) fn take_funded_payment(&mut self, peer: &Pubkey) -> Option<Hash256> {
-        self.open_ips.remove(peer);
         self.opens.remove(peer).map(|open| open.payment_hash)
     }
 
@@ -859,6 +1110,7 @@ impl JitSession {
                 .any(|(_, owner)| *owner == payment_hash)
     }
 
+    #[cfg(test)]
     pub(crate) fn detach(&mut self, payment_hash: Hash256) -> (Option<Pubkey>, Vec<Hash256>) {
         let Some(peer) = self.routing_peer.remove(&payment_hash) else {
             return (None, Vec::new());
@@ -870,7 +1122,6 @@ impl JitSession {
             .get(&peer)
             .is_some_and(|open| open.payment_hash == payment_hash)
         {
-            self.open_ips.remove(&peer);
             if let Some(channel_id) = self.opens.remove(&peer).and_then(|open| open.channel_id) {
                 abandon.push(channel_id);
             }
@@ -878,28 +1129,58 @@ impl JitSession {
         (Some(peer), abandon)
     }
 
+    pub(crate) fn detach_with_bucket(
+        &mut self,
+        payment_hash: Hash256,
+    ) -> (Option<Pubkey>, IpBucket, Vec<Hash256>) {
+        let Some(peer) = self.routing_peer.remove(&payment_hash) else {
+            return (None, IpBucket::Unknown, Vec::new());
+        };
+        self.remove_queued(peer, payment_hash);
+        let mut abandon = Vec::new();
+        let mut ip_bucket = self
+            .registration_ips
+            .get(&peer)
+            .copied()
+            .unwrap_or(IpBucket::Unknown);
+        if self
+            .opens
+            .get(&peer)
+            .is_some_and(|open| open.payment_hash == payment_hash)
+        {
+            if let Some(open) = self.opens.remove(&peer) {
+                ip_bucket = open.ip_bucket;
+                if let Some(channel_id) = open.channel_id {
+                    abandon.push(channel_id);
+                }
+            }
+        }
+        (Some(peer), ip_bucket, abandon)
+    }
+
     pub(crate) fn take_failed_open(&mut self, channel_id: Hash256) -> Option<Hash256> {
         let peer = self
             .opens
             .iter()
             .find_map(|(peer, open)| (open.channel_id == Some(channel_id)).then_some(*peer))?;
-        self.open_ips.remove(&peer);
         self.opens.remove(&peer).map(|open| open.payment_hash)
     }
 
     pub(crate) fn take_peer(&mut self, peer: &Pubkey) -> (Option<Hash256>, Vec<Hash256>) {
-        self.open_ips.remove(peer);
         let open = self.opens.remove(peer);
         let channel_id = open.as_ref().and_then(|open| open.channel_id);
+        let mut seen = HashSet::new();
         let mut payments = Vec::new();
         if let Some(open) = open {
             self.routing_peer.remove(&open.payment_hash);
-            payments.push(open.payment_hash);
+            if seen.insert(open.payment_hash) {
+                payments.push(open.payment_hash);
+            }
         }
         if let Some(queue) = self.queued.remove(peer) {
             for payment in queue {
                 self.routing_peer.remove(&payment);
-                if !payments.contains(&payment) {
+                if seen.insert(payment) {
                     payments.push(payment);
                 }
             }

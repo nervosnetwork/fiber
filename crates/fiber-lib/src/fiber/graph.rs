@@ -1318,12 +1318,21 @@ where
         self.untrack_attempt_router(attempt);
         let mut internal_result = InternalResult::default();
         let nodes = &attempt.route.nodes;
-        let need_to_retry = internal_result.record_payment_fail_at_hop(nodes, route_index, tlc_err);
+        let session = self.store.get_payment_session(attempt.session_key());
+        let is_trampoline = session.as_ref().is_some_and(|p| {
+            p.request
+                .trampoline_hops
+                .as_ref()
+                .is_some_and(|hops| !hops.is_empty())
+        });
+        let need_to_retry = internal_result.record_payment_fail_at_hop_with_trampoline(
+            nodes,
+            route_index,
+            tlc_err,
+            is_trampoline,
+        );
         self.history.apply_internal_result(internal_result);
-        let is_send_payment_with_router = self
-            .store
-            .get_payment_session(attempt.session_key())
-            .is_some_and(|p| p.is_payment_with_router());
+        let is_send_payment_with_router = session.is_some_and(|p| p.is_payment_with_router());
         return need_to_retry && !is_send_payment_with_router;
     }
 

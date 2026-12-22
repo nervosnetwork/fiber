@@ -336,37 +336,51 @@ impl Actor for CkbChainActor {
                 min_capacity,
                 reply,
             } => {
-                let mut collector =
-                    super::config::new_default_cell_collector(&state.config.rpc_url);
-                let result = async {
-                    if let Err(err) = state.live_cells_exclusion_map.apply(&mut collector) {
-                        return Err(FundingError::CkbTxBuilderError(
-                            ckb_sdk::tx_builder::TxBuilderError::Other(err.into()),
-                        ));
-                    }
-                    let mut query = ckb_sdk::traits::CellQueryOptions::new_lock(
-                        state.funding_source_lock_script.clone(),
-                    );
-                    query.secondary_script_len_range =
-                        Some(ckb_sdk::traits::ValueRangeOption::new_exact(0));
-                    query.data_len_range = Some(ckb_sdk::traits::ValueRangeOption::new_exact(0));
-                    query.min_total_capacity = min_capacity;
-                    let (_cells, total_capacity) =
-                        ckb_sdk::traits::CellCollector::collect_live_cells_async(
-                            &mut collector,
-                            &query,
-                            false,
-                        )
-                        .await
-                        .map_err(|err| {
-                            FundingError::CkbTxBuilderError(
+                // Offload the RPC balance scan off the actor loop so slow indexers
+                // cannot stall funding/signing requests, and account for both
+                // LiveCellsExclusionMap and watchtower/funding held_cells.
+                let rpc_url = state.config.rpc_url.clone();
+                let lock_script = state.funding_source_lock_script.clone();
+                let exclusion_map = state.live_cells_exclusion_map.clone();
+                tokio::spawn(async move {
+                    let mut collector = super::config::new_default_cell_collector(&rpc_url);
+                    let result = async {
+                        if let Err(err) = exclusion_map.apply(&mut collector) {
+                            return Err(FundingError::CkbTxBuilderError(
                                 ckb_sdk::tx_builder::TxBuilderError::Other(err.into()),
+                            ));
+                        }
+                        if let Err(err) = super::held_cells::lock_held(
+                            &mut collector,
+                            crate::now_timestamp_as_millis_u64(),
+                        ) {
+                            return Err(FundingError::CkbTxBuilderError(
+                                ckb_sdk::tx_builder::TxBuilderError::Other(err.into()),
+                            ));
+                        }
+                        let mut query = ckb_sdk::traits::CellQueryOptions::new_lock(lock_script);
+                        query.secondary_script_len_range =
+                            Some(ckb_sdk::traits::ValueRangeOption::new_exact(0));
+                        query.data_len_range =
+                            Some(ckb_sdk::traits::ValueRangeOption::new_exact(0));
+                        query.min_total_capacity = min_capacity;
+                        let (_cells, total_capacity) =
+                            ckb_sdk::traits::CellCollector::collect_live_cells_async(
+                                &mut collector,
+                                &query,
+                                false,
                             )
-                        })?;
-                    Ok(total_capacity)
-                }
-                .await;
-                let _ = reply.send(result);
+                            .await
+                            .map_err(|err| {
+                                FundingError::CkbTxBuilderError(
+                                    ckb_sdk::tx_builder::TxBuilderError::Other(err.into()),
+                                )
+                            })?;
+                        Ok(total_capacity)
+                    }
+                    .await;
+                    let _ = reply.send(result);
+                });
             }
             CkbChainMessage::AddFundingTx(tx) => {
                 state.live_cells_exclusion_map.add_funding_tx(&tx);

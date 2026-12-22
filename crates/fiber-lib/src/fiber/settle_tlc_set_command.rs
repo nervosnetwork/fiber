@@ -336,11 +336,35 @@ where
             return self.reject_all(TlcErrorCode::HoldTlcTimeout);
         }
         let required_amount = invoice.amount.unwrap_or_default();
+        let invoice_hint = invoice
+            .trampoline_route_hint()
+            .copied()
+            .map(fiber_types::Pubkey::from);
+        let invoice_is_ckb = invoice.udt_type_script().is_none();
 
         let Some(index) = self.tlcs.iter().position(|tlc| {
+            if tlc.amount >= required_amount {
+                return true;
+            }
+            if invoice.allow_mpp() || !invoice_is_ckb {
+                return false;
+            }
+            let Some(hint) = invoice_hint else {
+                return false;
+            };
+            let Some(channel_state) = self.store.get_channel_actor_state(&tlc.channel_id) else {
+                return false;
+            };
+            if channel_state.get_remote_pubkey() != hint {
+                return false;
+            }
             let jit_credit = self
                 .store
                 .get_jit_reserve_credit(&tlc.channel_id)
+                .filter(|record| {
+                    record.reserved_tlc.is_none()
+                        || record.reserved_tlc == Some((tlc.id, self.payment_hash))
+                })
                 .map(|record| u128::from(record.reserve_credit_remaining))
                 .unwrap_or(0);
             tlc.amount.saturating_add(jit_credit) >= required_amount
@@ -508,20 +532,59 @@ where
             return false;
         }
 
-        let jit_credit = fulfilled_received_tlcs
-            .iter()
-            .filter_map(|(channel_id, _)| {
-                self.store
-                    .get_jit_reserve_credit(channel_id)
-                    .map(|record| record.reserve_credit_remaining)
-            })
-            .next()
-            .unwrap_or(0);
+        let jit_credit = if invoice.allow_mpp() || invoice.udt_type_script().is_some() {
+            0
+        } else {
+            let invoice_hint = invoice
+                .trampoline_route_hint()
+                .copied()
+                .map(fiber_types::Pubkey::from);
+            fulfilled_received_tlcs
+                .iter()
+                .filter_map(|(channel_id, tlc)| {
+                    let record = self.store.get_jit_reserve_credit(channel_id)?;
+                    if let Some((applied_id, applied_hash, applied_amount)) = record.applied_credit
+                    {
+                        if applied_id == tlc.id() && applied_hash == self.payment_hash {
+                            return Some(applied_amount);
+                        }
+                    }
+                    let channel_state = self.store.get_channel_actor_state(channel_id)?;
+                    if invoice_hint != Some(channel_state.get_remote_pubkey()) {
+                        return None;
+                    }
+                    if record.reserved_tlc.is_some()
+                        && record.reserved_tlc != Some((tlc.id(), self.payment_hash))
+                    {
+                        return None;
+                    }
+                    (record.reserve_credit_remaining > 0).then_some(record.reserve_credit_remaining)
+                })
+                .next()
+                .unwrap_or(0)
+        };
         let tlc_infos: Vec<&TlcInfo> = fulfilled_received_tlcs.iter().map(|(_, tlc)| tlc).collect();
         if is_invoice_fulfilled_with_jit_credit(&invoice, tlc_infos, jit_credit) {
             self.store
                 .update_invoice_status(&self.payment_hash, CkbInvoiceStatus::Paid)
                 .expect("update invoice status failed");
+            for (channel_id, tlc) in &fulfilled_received_tlcs {
+                if let Some(mut record) = self.store.get_jit_reserve_credit(channel_id) {
+                    if record
+                        .applied_credit
+                        .is_some_and(|(id, hash, _)| id == tlc.id() && hash == self.payment_hash)
+                    {
+                        record.applied_credit = None;
+                        if record.reserve_credit_remaining == 0
+                            && !record.awaiting_funding_confirmation
+                        {
+                            self.store.delete_jit_reserve_credit(channel_id);
+                        } else {
+                            self.store.insert_jit_reserve_credit(record);
+                        }
+                    }
+                }
+            }
             true
         } else {
             false

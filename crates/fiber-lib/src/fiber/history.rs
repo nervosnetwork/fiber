@@ -188,11 +188,22 @@ impl InternalResult {
         true
     }
 
+    #[cfg(test)]
     pub fn record_payment_fail_at_hop(
         &mut self,
         nodes: &[SessionRouteNode],
         route_index: usize,
         tlc_err: TlcErr,
+    ) -> bool {
+        self.record_payment_fail_at_hop_with_trampoline(nodes, route_index, tlc_err, false)
+    }
+
+    pub fn record_payment_fail_at_hop_with_trampoline(
+        &mut self,
+        nodes: &[SessionRouteNode],
+        route_index: usize,
+        tlc_err: TlcErr,
+        is_trampoline: bool,
     ) -> bool {
         if route_index >= nodes.len() {
             error!(
@@ -202,18 +213,34 @@ impl InternalResult {
             return false;
         }
 
-        if let Some(TlcErrData::TrampolineFailed { node_id, .. }) = &tlc_err.extra_data {
-            // The wrapper node may be the hop that built this error, or the node
-            // that originally refused the fee. Either way the inner route is not
-            // part of this payment route, so do not penalize the visible hops.
-            error!(
-                "Payment failed beyond trampoline node: error_code={:?} trampoline_node={:?} route={:?}",
-                tlc_err.error_code, node_id, nodes
-            );
-            return false;
+        if is_trampoline && route_index + 1 == nodes.len() {
+            if let Some(TlcErrData::TrampolineFailed { node_id, .. }) = &tlc_err.extra_data {
+                // Only accept the trampoline failure wrapper from the authenticated
+                // final trampoline hop; intermediate hops spoofing TrampolineFailed
+                // fall through to `error_attribution_matches_hop` and receive an
+                // `InvalidOnionError` penalty. On multi-hop trampolines, the outer
+                // trampoline hop may wrap the inner provider's node_id.
+                error!(
+                    "Payment failed beyond trampoline node: error_code={:?} trampoline_node={:?} route={:?}",
+                    tlc_err.error_code, node_id, nodes
+                );
+                return false;
+            }
         }
 
-        let tlc_err = if Self::error_attribution_matches_hop(nodes, route_index, &tlc_err) {
+        let tlc_err = if matches!(
+            tlc_err.extra_data,
+            Some(TlcErrData::TrampolineFailed { .. })
+        ) {
+            error!(
+                "Unexpected TrampolineFailed wrapper from authenticated hop: is_trampoline={} authenticated_index={} route_len={} authenticated_node={:?}",
+                is_trampoline,
+                route_index,
+                nodes.len(),
+                nodes[route_index].pubkey,
+            );
+            TlcErr::new_node_fail(TlcErrorCode::InvalidOnionError, nodes[route_index].pubkey)
+        } else if Self::error_attribution_matches_hop(nodes, route_index, &tlc_err) {
             tlc_err
         } else {
             error!(

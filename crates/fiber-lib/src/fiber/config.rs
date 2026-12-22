@@ -885,25 +885,53 @@ impl FiberConfig {
                 ));
             }
         }
+        if self
+            .jit_max_open_fee
+            .is_some_and(|fee| fee > u128::from(u64::MAX))
+        {
+            return Err("jit_max_open_fee must fit in u64".to_string());
+        }
+        if self
+            .jit_open_fee
+            .is_some_and(|fee| fee > u128::from(u64::MAX))
+        {
+            return Err("jit_open_fee must fit in u64".to_string());
+        }
+        if self.jit_service_enabled() {
+            if self.jit_max_inflight_opens() == 0 {
+                return Err("jit_max_inflight_opens must be > 0".to_string());
+            }
+            if self.jit_max_inflight_opens_per_ip() == 0 {
+                return Err("jit_max_inflight_opens_per_ip must be > 0".to_string());
+            }
+        }
         if self.jit_self_funded_reserve() {
             if !self.jit_service_enabled() {
                 return Err(
                     "jit_self_funded_reserve requires jit_service_enabled = true".to_string(),
                 );
             }
+            if self.jit_sponsor_receiver_reserve() {
+                return Err(
+                    "jit_self_funded_reserve conflicts with jit_sponsor_receiver_reserve"
+                        .to_string(),
+                );
+            }
             if self.jit_open_fee.is_none() {
                 return Err("jit_self_funded_reserve requires explicit jit_open_fee".to_string());
             }
             let min_reserve = u128::from(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT);
-            let min_required = min_reserve.saturating_add(self.jit_open_fee.unwrap_or(0));
-            if self.jit_min_amount() <= min_required {
+            let min_required = min_reserve
+                .saturating_add(self.jit_open_fee.unwrap_or(0))
+                .saturating_add(self.tlc_min_value().max(1));
+            if self.jit_min_amount() < min_required {
                 return Err(format!(
-                    "jit_self_funded_reserve requires jit_min_amount ({}) > channel reserve + jit_open_fee ({})",
+                    "jit_self_funded_reserve requires jit_min_amount ({}) >= channel reserve + jit_open_fee + tlc_min_value ({})",
                     self.jit_min_amount(),
                     min_required
                 ));
             }
-            if self.jit_max_funding() > 0 && self.jit_max_funding() <= min_reserve * 2 {
+            if self.jit_max_funding() <= min_reserve * 2 {
                 return Err(format!(
                     "jit_self_funded_reserve requires jit_max_funding ({}) > 2x channel reserve ({})",
                     self.jit_max_funding(),
@@ -1143,9 +1171,6 @@ impl FiberConfig {
         fv.set_channel_v2_required();
         if self.jit_channel_advertised() {
             fv.set_jit_channel_optional();
-            if self.jit_self_funded_reserve() || self.jit_lsp_pubkey().is_some() {
-                fv.set_jit_reserve_carve_out_optional();
-            }
         }
         fv
     }

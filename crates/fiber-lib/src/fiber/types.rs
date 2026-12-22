@@ -137,45 +137,16 @@ impl TryFrom<molecule_fiber::Init> for Init {
 /// for CKB and in the UDT's units for a UDT. The receiver sends `open_fee` as 0.
 /// The acknowledgement echoes the script. Its `open_fee` is the liquidity node's
 /// CKB fee, in shannons, or 0 for a UDT. The CKB fee is not added to a UDT amount.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JitChannelRegister {
-    pub funding_udt_type_script: Option<Script>,
-    pub max_amount: u128,
-    pub open_fee: u128,
-}
-
-impl From<JitChannelRegister> for molecule_fiber::JitChannelRegister {
-    fn from(m: JitChannelRegister) -> Self {
-        Self::new_builder()
-            .funding_udt_type_script(m.funding_udt_type_script.pack())
-            .max_amount(m.max_amount.pack())
-            .open_fee(m.open_fee.pack())
-            .build()
-    }
-}
-
-impl TryFrom<molecule_fiber::JitChannelRegister> for JitChannelRegister {
-    type Error = Error;
-
-    fn try_from(m: molecule_fiber::JitChannelRegister) -> Result<Self, Self::Error> {
-        Ok(Self {
-            funding_udt_type_script: m.funding_udt_type_script().to_opt(),
-            max_amount: m.max_amount().unpack(),
-            open_fee: m.open_fee().unpack(),
-        })
-    }
-}
-
-/// Flag in `JitChannelRegisterV2::flags` requesting or acknowledging self-funded
+/// Flag in `JitChannelRegister::flags` requesting or acknowledging self-funded
 /// reserve carve-out with pre-broadcast preimage reveal.
 pub const JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE: u8 = 0x01;
-/// Flag in `JitChannelRegisterV2::flags` requesting or acknowledging that the
+/// Flag in `JitChannelRegister::flags` requesting or acknowledging that the
 /// JIT open fee is deducted from the receiver's first incoming payment rather
 /// than quoted to the payer via `Attribute::JitOpenFee`.
 pub const JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE: u8 = 0x02;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JitChannelRegisterV2 {
+pub struct JitChannelRegister {
     pub funding_udt_type_script: Option<Script>,
     pub max_amount: u128,
     pub open_fee: u128,
@@ -183,7 +154,7 @@ pub struct JitChannelRegisterV2 {
     pub flags: u8,
 }
 
-impl JitChannelRegisterV2 {
+impl JitChannelRegister {
     pub fn self_funded_reserve(&self) -> bool {
         (self.flags & JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE) != 0
     }
@@ -193,8 +164,8 @@ impl JitChannelRegisterV2 {
     }
 }
 
-impl From<JitChannelRegisterV2> for molecule_fiber::JitChannelRegisterV2 {
-    fn from(m: JitChannelRegisterV2) -> Self {
+impl From<JitChannelRegister> for molecule_fiber::JitChannelRegister {
+    fn from(m: JitChannelRegister) -> Self {
         Self::new_builder()
             .funding_udt_type_script(m.funding_udt_type_script.pack())
             .max_amount(m.max_amount.pack())
@@ -205,16 +176,25 @@ impl From<JitChannelRegisterV2> for molecule_fiber::JitChannelRegisterV2 {
     }
 }
 
-impl TryFrom<molecule_fiber::JitChannelRegisterV2> for JitChannelRegisterV2 {
+impl TryFrom<molecule_fiber::JitChannelRegister> for JitChannelRegister {
     type Error = Error;
 
-    fn try_from(m: molecule_fiber::JitChannelRegisterV2) -> Result<Self, Self::Error> {
+    fn try_from(m: molecule_fiber::JitChannelRegister) -> Result<Self, Self::Error> {
+        let flags: u8 = m.flags().into();
+        if (flags
+            & !(JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE | JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE))
+            != 0
+        {
+            return Err(Error::AnyHow(anyhow::anyhow!(
+                "Unknown JitChannelRegister flags: 0x{flags:02x}"
+            )));
+        }
         Ok(Self {
             funding_udt_type_script: m.funding_udt_type_script().to_opt(),
             max_amount: m.max_amount().unpack(),
             open_fee: m.open_fee().unpack(),
             min_amount: m.min_amount().unpack(),
-            flags: m.flags().into(),
+            flags,
         })
     }
 }
@@ -980,7 +960,6 @@ pub enum FiberMessage {
     ChannelNormalOperation(FiberChannelMessage),
     ChannelInitializationV2(OpenChannelV2),
     JitChannelRegister(JitChannelRegister),
-    JitChannelRegisterV2(JitChannelRegisterV2),
 }
 
 impl FiberMessage {
@@ -1035,10 +1014,6 @@ impl FiberMessage {
 
     pub fn jit_channel_register(message: JitChannelRegister) -> Self {
         Self::JitChannelRegister(message)
-    }
-
-    pub fn jit_channel_register_v2(message: JitChannelRegisterV2) -> Self {
-        Self::JitChannelRegisterV2(message)
     }
 
     pub fn tx_signatures(tx_signatures: TxSignatures) -> Self {
@@ -1760,7 +1735,6 @@ impl From<FiberMessage> for molecule_fiber::FiberMessageUnion {
             FiberMessage::ChannelInitializationV2(m) => Self::OpenChannelV2(m.into()),
             FiberMessage::Init(init) => molecule_fiber::FiberMessageUnion::Init(init.into()),
             FiberMessage::JitChannelRegister(m) => Self::JitChannelRegister(m.into()),
-            FiberMessage::JitChannelRegisterV2(m) => Self::JitChannelRegisterV2(m.into()),
 
             FiberMessage::ChannelNormalOperation(m) => match m {
                 FiberChannelMessage::AcceptChannelV2(m) => Self::AcceptChannelV2(m.into()),
@@ -1845,9 +1819,6 @@ impl TryFrom<molecule_fiber::FiberMessageUnion> for FiberMessage {
             molecule_fiber::FiberMessageUnion::Init(init) => FiberMessage::Init(init.try_into()?),
             molecule_fiber::FiberMessageUnion::JitChannelRegister(m) => {
                 FiberMessage::JitChannelRegister(m.try_into()?)
-            }
-            molecule_fiber::FiberMessageUnion::JitChannelRegisterV2(m) => {
-                FiberMessage::JitChannelRegisterV2(m.try_into()?)
             }
 
             molecule_fiber::FiberMessageUnion::TxSignatures(tx_signatures) => {

@@ -13,6 +13,8 @@ fn register(open_fee: u128) -> JitChannelRegister {
         funding_udt_type_script: None,
         max_amount: u128::MAX,
         open_fee,
+        min_amount: 0,
+        flags: 0,
     }
 }
 
@@ -53,6 +55,8 @@ fn inbound_cushion_stays_inside_the_registered_maximum() {
             funding_udt_type_script: None,
             max_amount: 100,
             open_fee: 0,
+            min_amount: 0,
+            flags: 0,
         }
         .into(),
     );
@@ -74,6 +78,8 @@ fn inbound_cushion_stays_inside_the_registered_maximum() {
             funding_udt_type_script: Some(Script::default()),
             max_amount: 100,
             open_fee: 0,
+            min_amount: 0,
+            flags: 0,
         }
         .into(),
     );
@@ -87,6 +93,7 @@ fn inbound_cushion_stays_inside_the_registered_maximum() {
 fn lsp_ack_keeps_the_first_open_fee() {
     let peer = gen_rand_fiber_public_key();
     let mut session = capped_session(peer);
+    session.record_outbound_register(false, false);
     assert!(session.accept_lsp(peer, &register(100)));
     assert_eq!(session.lsp_open_fee(), Some(100));
     assert!(!session.accept_lsp(peer, &register(500)));
@@ -94,6 +101,7 @@ fn lsp_ack_keeps_the_first_open_fee() {
     assert!(session.accept_lsp(peer, &register(100)));
     session.clear_session(peer);
     assert!(session.lsp_open_fee().is_none());
+    session.record_outbound_register(false, false);
     assert!(session.accept_lsp(peer, &register(500)));
     assert_eq!(session.lsp_open_fee(), Some(500));
 }
@@ -107,6 +115,7 @@ fn lsp_ack_rejects_an_open_fee_above_the_receiver_maximum() {
         max_open_fee: Some(100),
         ..JitChannelConfig::default()
     });
+    session.record_outbound_register(false, false);
     assert!(!session.accept_lsp(peer, &register(101)));
     assert!(session.lsp_open_fee().is_none());
     assert!(session.accept_lsp(peer, &register(100)));
@@ -127,8 +136,8 @@ fn inbound_open(amount: u128, flags: ChannelFlags, udt: bool) -> OpenChannelV2 {
         funding_fee_rate: 0,
         commitment_fee_rate: 0,
         commitment_delay_epoch: 0,
-        max_tlc_value_in_flight: 0,
-        max_tlc_number_in_flight: 0,
+        max_tlc_value_in_flight: 100,
+        max_tlc_number_in_flight: 1,
         funding_pubkey: gen_rand_fiber_public_key(),
         tlc_basepoint: gen_rand_fiber_public_key(),
         first_per_commitment_point: gen_rand_fiber_public_key(),
@@ -144,36 +153,37 @@ fn inbound_open(amount: u128, flags: ChannelFlags, udt: bool) -> OpenChannelV2 {
 fn classify_open_aborts_public_udt_and_uncapped_opens() {
     let peer = gen_rand_fiber_public_key();
     let mut session = capped_session(peer);
+    session.record_outbound_register(false, false);
     assert!(session.accept_lsp(peer, &register(0)));
     let private = inbound_open(50, ChannelFlags::empty(), false);
     assert!(matches!(
-        session.classify_open(peer, &private, false),
+        session.classify_open(peer, &private, false, 1, true),
         JitInboundOpen::Accept
     ));
 
     let public = inbound_open(50, ChannelFlags::PUBLIC, false);
     assert!(matches!(
-        session.classify_open(peer, &public, false),
+        session.classify_open(peer, &public, false, 1, true),
         JitInboundOpen::Abort(_)
     ));
     let udt = inbound_open(50, ChannelFlags::empty(), true);
     assert!(matches!(
-        session.classify_open(peer, &udt, false),
+        session.classify_open(peer, &udt, false, 1, true),
         JitInboundOpen::Abort(_)
     ));
     let one_way = inbound_open(50, ChannelFlags::ONE_WAY, false);
     assert!(matches!(
-        session.classify_open(peer, &one_way, false),
+        session.classify_open(peer, &one_way, false, 1, true),
         JitInboundOpen::Abort(_)
     ));
     let external = inbound_open(50, ChannelFlags::EXTERNAL_FUNDING, false);
     assert!(matches!(
-        session.classify_open(peer, &external, false),
+        session.classify_open(peer, &external, false, 1, true),
         JitInboundOpen::Abort(_)
     ));
     let zero = inbound_open(0, ChannelFlags::empty(), false);
     assert!(matches!(
-        session.classify_open(peer, &zero, false),
+        session.classify_open(peer, &zero, false, 1, true),
         JitInboundOpen::Abort(_)
     ));
 
@@ -182,16 +192,19 @@ fn classify_open_aborts_public_udt_and_uncapped_opens() {
         max_open_fee: Some(0),
         ..JitChannelConfig::default()
     });
+    uncapped.record_outbound_register(false, false);
     assert!(!uncapped.accept_lsp(
         peer,
         &JitChannelRegister {
             funding_udt_type_script: None,
             max_amount: 0,
             open_fee: 0,
+            min_amount: 0,
+            flags: 0,
         }
     ));
     assert!(matches!(
-        uncapped.classify_open(peer, &private, false),
+        uncapped.classify_open(peer, &private, false, 1, true),
         JitInboundOpen::Pass
     ));
 
@@ -201,12 +214,15 @@ fn classify_open_aborts_public_udt_and_uncapped_opens() {
         max_open_fee: Some(0),
         ..JitChannelConfig::default()
     });
+    zero_capped.record_outbound_register(false, false);
     assert!(!zero_capped.accept_lsp(
         peer,
         &JitChannelRegister {
             funding_udt_type_script: None,
             max_amount: 0,
             open_fee: 0,
+            min_amount: 0,
+            flags: 0,
         }
     ));
 }
@@ -226,20 +242,25 @@ fn udt_ack_requires_the_registered_script_and_zero_fee() {
         funding_udt_type_script: Some(script),
         max_amount: 1_000,
         open_fee: 0,
+        min_amount: 0,
+        flags: 0,
     };
     let mut session = JitSession::new(config.clone());
+    session.record_outbound_register(false, false);
     assert!(session.accept_lsp(peer, &ack));
     assert_eq!(session.lsp_open_fee(), Some(0));
 
     let mut priced = ack.clone();
     priced.open_fee = 1;
     let mut session = JitSession::new(config.clone());
+    session.record_outbound_register(false, false);
     assert!(!session.accept_lsp(peer, &priced));
     assert!(session.lsp_open_fee().is_none());
 
     let mut ckb = ack.clone();
     ckb.funding_udt_type_script = None;
     let mut session = JitSession::new(config);
+    session.record_outbound_register(false, false);
     assert!(!session.accept_lsp(peer, &ckb));
     assert!(session.lsp_open_fee().is_none());
 }
@@ -255,52 +276,87 @@ fn classify_open_accepts_only_the_registered_udt() {
         udt_type_script: Some(script.clone()),
         ..JitChannelConfig::default()
     });
+    session.record_outbound_register(false, false);
     assert!(session.accept_lsp(
         peer,
         &JitChannelRegister {
             funding_udt_type_script: Some(script),
             max_amount: 100,
             open_fee: 0,
+            min_amount: 0,
+            flags: 0,
         }
     ));
 
     let matching = inbound_open(50, ChannelFlags::empty(), true);
     assert!(matches!(
-        session.classify_open(peer, &matching, false),
+        session.classify_open(peer, &matching, false, 1, true),
         JitInboundOpen::Accept
     ));
     assert!(matches!(
-        session.classify_open(peer, &inbound_open(50, ChannelFlags::empty(), false), false),
+        session.classify_open(
+            peer,
+            &inbound_open(50, ChannelFlags::empty(), false),
+            false,
+            1,
+            true
+        ),
         JitInboundOpen::Abort(_)
     ));
     let mut other_script = inbound_open(50, ChannelFlags::empty(), true);
     other_script.funding_udt_type_script = Some(Script::new_builder().args([1u8].pack()).build());
     assert!(matches!(
-        session.classify_open(peer, &other_script, false),
+        session.classify_open(peer, &other_script, false, 1, true),
         JitInboundOpen::Abort(_)
     ));
     assert!(matches!(
-        session.classify_open(peer, &inbound_open(50, ChannelFlags::PUBLIC, true), false),
+        session.classify_open(
+            peer,
+            &inbound_open(50, ChannelFlags::PUBLIC, true),
+            false,
+            1,
+            true
+        ),
         JitInboundOpen::Abort(_)
     ));
     assert!(matches!(
-        session.classify_open(peer, &inbound_open(50, ChannelFlags::ONE_WAY, true), false),
+        session.classify_open(
+            peer,
+            &inbound_open(50, ChannelFlags::ONE_WAY, true),
+            false,
+            1,
+            true
+        ),
         JitInboundOpen::Abort(_)
     ));
     assert!(matches!(
         session.classify_open(
             peer,
             &inbound_open(50, ChannelFlags::EXTERNAL_FUNDING, true),
-            false
+            false,
+            1,
+            true
         ),
         JitInboundOpen::Abort(_)
     ));
     assert!(matches!(
-        session.classify_open(peer, &inbound_open(101, ChannelFlags::empty(), true), false),
+        session.classify_open(
+            peer,
+            &inbound_open(101, ChannelFlags::empty(), true),
+            false,
+            1,
+            true
+        ),
         JitInboundOpen::Abort(_)
     ));
     assert!(matches!(
-        session.classify_open(peer, &inbound_open(0, ChannelFlags::empty(), true), false),
+        session.classify_open(
+            peer,
+            &inbound_open(0, ChannelFlags::empty(), true),
+            false,
+            1,
+            true
+        ),
         JitInboundOpen::Abort(_)
     ));
 }
@@ -492,13 +548,13 @@ fn classify_open_aborts_unregistered_peer_forging_reserve_carve_out() {
 
     let no_jit = JitSession::new(JitChannelConfig::default());
     assert!(matches!(
-        no_jit.classify_open(attacker, &forged, false),
+        no_jit.classify_open(attacker, &forged, false, 1, true),
         JitInboundOpen::Abort(_)
     ));
 
     let with_other_lsp = capped_session(other_lsp);
     assert!(matches!(
-        with_other_lsp.classify_open(attacker, &forged, false),
+        with_other_lsp.classify_open(attacker, &forged, false, 1, true),
         JitInboundOpen::Abort(_)
     ));
 }
@@ -530,4 +586,157 @@ fn self_funded_funding_amount_deducts_reserve_and_open_fee() {
     .expect("valid carve-out");
     assert_eq!(tlc_amount, 4_800_000_000);
     assert_eq!(funding_amount, reserve + tlc_amount);
+}
+
+#[test]
+fn lsp_ack_rejects_flag_upgrades_and_mid_session_self_funded_flip() {
+    use crate::fiber::types::{
+        JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE, JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE,
+    };
+
+    let peer = gen_rand_fiber_public_key();
+    let mut session = capped_session(peer);
+
+    // Without outbound register recorded, ack must be rejected.
+    let flagged_ack = JitChannelRegister {
+        funding_udt_type_script: None,
+        max_amount: u128::MAX,
+        open_fee: 0,
+        min_amount: 10,
+        flags: JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE | JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE,
+    };
+    assert!(!session.accept_lsp(peer, &flagged_ack));
+
+    // Outbound register without flags must reject flagged ack.
+    session.record_outbound_register(false, false);
+    assert!(!session.accept_lsp(peer, &flagged_ack));
+
+    // Outbound without self_funded_reserve must reject ack asserting self_funded_reserve.
+    session.record_outbound_register(false, true);
+    assert!(!session.accept_lsp(peer, &flagged_ack));
+
+    // Outbound with both flags accepts matching ack, then rejects mid-session flip.
+    session.record_outbound_register(true, true);
+    assert!(session.accept_lsp(peer, &flagged_ack));
+    assert!(session.lsp_self_funded_reserve());
+
+    let mut flipped = flagged_ack.clone();
+    flipped.flags = JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE;
+    assert!(!session.accept_lsp(peer, &flipped));
+    assert!(session.lsp_self_funded_reserve());
+}
+
+#[test]
+fn classify_open_enforces_tlc_floors_and_active_invoice() {
+    let peer = gen_rand_fiber_public_key();
+    let mut session = capped_session(peer);
+    session.record_outbound_register(false, false);
+    assert!(session.accept_lsp(peer, &register(0)));
+
+    let mut zero_tlc_num = inbound_open(50, ChannelFlags::empty(), false);
+    zero_tlc_num.max_tlc_number_in_flight = 0;
+    assert!(matches!(
+        session.classify_open(peer, &zero_tlc_num, false, 10, true),
+        JitInboundOpen::Abort(_)
+    ));
+
+    let mut zero_tlc_val = inbound_open(50, ChannelFlags::empty(), false);
+    zero_tlc_val.max_tlc_value_in_flight = 0;
+    assert!(matches!(
+        session.classify_open(peer, &zero_tlc_val, false, 10, true),
+        JitInboundOpen::Abort(_)
+    ));
+
+    let below_floor = inbound_open(9, ChannelFlags::empty(), false);
+    assert!(matches!(
+        session.classify_open(peer, &below_floor, false, 10, true),
+        JitInboundOpen::Abort(_)
+    ));
+
+    let valid = inbound_open(50, ChannelFlags::empty(), false);
+    assert!(matches!(
+        session.classify_open(peer, &valid, false, 10, false),
+        JitInboundOpen::Abort(_)
+    ));
+    assert!(matches!(
+        session.classify_open(peer, &valid, false, 10, true),
+        JitInboundOpen::Accept
+    ));
+}
+
+#[test]
+fn enqueue_caps_and_ip_bucket_pre_broadcast_accounting() {
+    use crate::fiber::jit::{IpBucket, MAX_JIT_QUEUED_PER_PEER, MAX_JIT_QUEUED_TOTAL};
+    use std::net::{IpAddr, Ipv6Addr};
+
+    let config = JitChannelConfig {
+        max_inflight_opens_per_ip: 4,
+        open_failure_cooldown_seconds: 30,
+        ..JitChannelConfig::default()
+    };
+    let mut session = JitSession::new(config);
+
+    // Per-peer queue cap.
+    let peer = gen_rand_fiber_public_key();
+    for i in 0..MAX_JIT_QUEUED_PER_PEER {
+        let mut h = [0u8; 32];
+        h[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        assert!(session.enqueue(peer, Hash256::from(h)));
+    }
+    assert!(!session.enqueue(peer, Hash256::from([0xffu8; 32])));
+
+    // Global queue cap.
+    let mut inserted = MAX_JIT_QUEUED_PER_PEER;
+    let mut p_idx = 0usize;
+    while inserted < MAX_JIT_QUEUED_TOTAL {
+        let p = gen_rand_fiber_public_key();
+        for j in 0..MAX_JIT_QUEUED_PER_PEER {
+            if inserted >= MAX_JIT_QUEUED_TOTAL {
+                break;
+            }
+            let mut h = [0u8; 32];
+            h[0] = (p_idx & 0xff) as u8;
+            h[1] = (j & 0xff) as u8;
+            h[2] = 0x55;
+            assert!(session.enqueue(p, Hash256::from(h)));
+            inserted += 1;
+        }
+        p_idx += 1;
+    }
+    assert!(!session.enqueue(gen_rand_fiber_public_key(), Hash256::from([0xeeu8; 32])));
+
+    // IPv6 /48 bucketing and Unknown (Tor) cap.
+    let v6_a = IpBucket::from_opt(Some(IpAddr::V6(
+        "2001:db8:abcd:0001::1".parse::<Ipv6Addr>().unwrap(),
+    )));
+    let v6_b = IpBucket::from_opt(Some(IpAddr::V6(
+        "2001:db8:abcd:0002::99".parse::<Ipv6Addr>().unwrap(),
+    )));
+    assert_eq!(v6_a, v6_b);
+    let unknown = IpBucket::from_opt(None);
+    assert_eq!(session.effective_ip_open_limit(unknown), 2);
+    assert_eq!(session.effective_ip_open_limit(v6_a), 4);
+
+    // Pre-broadcast channel keeps slot & IP accounting after take_funded_payment.
+    let pb_peer = gen_rand_fiber_public_key();
+    let pb_ch = Hash256::from([0x11u8; 32]);
+    let pb_pay = Hash256::from([0x22u8; 32]);
+    session.record_open_with_bucket(pb_peer, pb_ch, pb_pay, v6_a);
+    assert!(!session.allows_channel_for_payment(pb_ch, Hash256::from([0x33u8; 32])));
+    session.record_pre_broadcast(pb_ch, pb_peer, pb_pay, 1000, v6_a);
+    assert_eq!(session.opens_in_flight_count(), 1);
+    assert_eq!(session.inflight_opens_for_ip(v6_b), 1);
+    let _ = session.take_funded_payment(&pb_peer);
+    assert_eq!(session.opens_in_flight_count(), 1);
+    assert_eq!(session.inflight_opens_for_ip(v6_b), 1);
+    session.remove_pre_broadcast(&pb_ch);
+    assert_eq!(session.opens_in_flight_count(), 0);
+    assert_eq!(session.inflight_opens_for_ip(v6_b), 0);
+
+    // Cooldown aggregates across IPv6 /48, not across Unknown.
+    session.record_open_failure_for_bucket(pb_peer, v6_a, 1_000);
+    let other_v6_peer = gen_rand_fiber_public_key();
+    assert!(session.is_in_open_cooldown_for_bucket(&other_v6_peer, v6_b, 2_000));
+    session.record_open_failure_for_bucket(pb_peer, unknown, 1_000);
+    assert!(!session.is_in_open_cooldown_for_bucket(&other_v6_peer, unknown, 2_000));
 }

@@ -499,10 +499,12 @@ where
                                     "Self-funded reserve JIT invoices do not support hold invoices",
                                 );
                             }
-                            if terms.min_amount > 0 && params.amount < terms.min_amount {
+                            let min_required =
+                                terms.min_amount.max(terms.open_fee.saturating_add(1));
+                            if params.amount < min_required {
                                 return error(&format!(
                                     "Invoice amount is below the JIT minimum of {} shannons",
-                                    terms.min_amount
+                                    min_required
                                 ));
                             }
                         } else if terms.receiver_pays_open_fee && terms.open_fee > 0 {

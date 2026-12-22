@@ -229,16 +229,11 @@ struct TxCompleteV2 {
 
 // Session-scoped JIT registration. Empty `funding_udt_type_script` means CKB.
 // `open_fee` is the liquidity node's fee. The receiver sends 0; the acknowledgement carries the real fee.
-table JitChannelRegister {
-    funding_udt_type_script: ScriptOpt,
-    max_amount: Uint128,
-    open_fee: Uint128,
-}
-
-// Extended JIT registration when both peers advertise `JIT_RESERVE_CARVE_OUT`.
 // `min_amount` is the liquidity node's minimum payment for first JIT open (receiver sends 0).
 // `flags` bit 0 (0x01) requests/acknowledges self-funded reserve carve-out with pre-broadcast reveal.
-table JitChannelRegisterV2 {
+// `flags` bit 1 (0x02) requests/acknowledges receiver-paid open fee carve-out.
+// Unknown flag bits (`flags & !0x03 != 0`) are rejected.
+table JitChannelRegister {
     funding_udt_type_script: ScriptOpt,
     max_amount: Uint128,
     open_fee: Uint128,
@@ -268,7 +263,6 @@ union FiberMessage {
     ClosingSignedV2: 26,
     TxCompleteV2: 27,
     JitChannelRegister: 28,
-    JitChannelRegisterV2: 29,
 }
 
 option PaymentPreimageOpt (Byte32);

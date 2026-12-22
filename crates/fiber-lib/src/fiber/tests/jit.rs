@@ -253,7 +253,7 @@ async fn start_jit_receiver_with_cap(
             .fiber_config_updater(move |config| {
                 config.jit_lsp_pubkey = Some(hex_pk);
                 config.jit_max_amount = max_amount;
-                config.jit_max_open_fee = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -266,6 +266,7 @@ async fn test_jit_register_on_connect() {
     let mut receiver = start_jit_receiver(lsp.pubkey).await;
     receiver.connect_to(&mut lsp).await;
     wait_jit_registration(&mut receiver, &mut lsp).await;
+    let _ = new_receiver_jit_invoice(&receiver, 10_000_000_000).await;
 }
 
 #[tokio::test]
@@ -338,6 +339,7 @@ async fn test_jit_unregister_on_disconnect() {
     let mut receiver = start_jit_receiver(lsp.pubkey).await;
     receiver.connect_to(&mut lsp).await;
     wait_jit_registration(&mut receiver, &mut lsp).await;
+    let _ = new_receiver_jit_invoice(&receiver, 10_000_000_000).await;
 
     lsp.network_actor
         .send_message(NetworkActorMessage::new_command(
@@ -357,6 +359,7 @@ async fn test_jit_new_invoice_embeds_liquidity_provider() {
     let mut receiver = start_jit_receiver(lsp.pubkey).await;
     receiver.connect_to(&mut lsp).await;
     wait_jit_registration(&mut receiver, &mut lsp).await;
+    let _ = new_receiver_jit_invoice(&receiver, 10_000_000_000).await;
     let rpc = InvoiceRpcServerImpl::new(
         receiver.store.clone(),
         Some(receiver.network_actor.clone()),
@@ -807,6 +810,7 @@ async fn test_jit_receiver_auto_accepts_reserve_only_channel_from_lsp() {
     let mut receiver = start_jit_receiver(lsp.pubkey).await;
     receiver.connect_to(&mut lsp).await;
     wait_jit_registration(&mut receiver, &mut lsp).await;
+    let _ = new_receiver_jit_invoice(&receiver, 10_000_000_000).await;
 
     let message = |rpc_reply| {
         NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
@@ -877,6 +881,7 @@ async fn test_jit_receiver_rejects_one_way_open_from_lsp() {
     let mut receiver = start_jit_receiver(lsp.pubkey).await;
     receiver.connect_to(&mut lsp).await;
     wait_jit_registration(&mut receiver, &mut lsp).await;
+    let _ = new_receiver_jit_invoice(&receiver, 10_000_000_000).await;
 
     let message = |rpc_reply| {
         NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
@@ -911,6 +916,7 @@ async fn test_jit_receiver_does_not_auto_accept_open_from_other_peer() {
     let mut receiver = start_jit_receiver(lsp.pubkey).await;
     receiver.connect_to(&mut lsp).await;
     wait_jit_registration(&mut receiver, &mut lsp).await;
+    let _ = new_receiver_jit_invoice(&receiver, 10_000_000_000).await;
 
     let mut other = NetworkNode::new_with_node_name("other").await;
     other.connect_to(&mut receiver).await;
@@ -958,6 +964,7 @@ async fn test_jit_receiver_does_not_auto_accept_public_open_from_lsp() {
     let mut receiver = start_jit_receiver(lsp.pubkey).await;
     receiver.connect_to(&mut lsp).await;
     wait_jit_registration(&mut receiver, &mut lsp).await;
+    let _ = new_receiver_jit_invoice(&receiver, 10_000_000_000).await;
 
     let message = |rpc_reply| {
         NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
@@ -1209,7 +1216,7 @@ async fn test_jit_payment_retries_after_open_fee_refusal() {
         })
         .await;
 
-    payer.wait_until_success(payment_hash).await;
+    payer.wait_until_payment_finished(payment_hash).await;
 
     let session = payer.get_payment_session(payment_hash).unwrap();
     assert!(
@@ -1710,7 +1717,7 @@ async fn start_udt_jit_receiver(lsp_pubkey: crate::fiber::types::Pubkey) -> Netw
                 config.jit_lsp_pubkey = Some(hex_pk.clone());
                 config.jit_udt_type_script = Some(script_json.clone());
                 config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -1929,6 +1936,7 @@ async fn test_ckb_jit_registration_does_not_accept_udt_open() {
     let mut receiver = start_jit_receiver(lsp.pubkey).await;
     receiver.connect_to(&mut lsp).await;
     wait_jit_registration(&mut receiver, &mut lsp).await;
+    let _ = new_receiver_jit_invoice(&receiver, 10_000_000_000).await;
 
     let message = |rpc_reply| {
         NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
@@ -1982,6 +1990,9 @@ async fn test_udt_jit_existing_channel_forwards_with_routing_fee_without_opening
     let (payer, mut lsp, mut receiver) = start_udt_jit_payment_nodes().await;
     // Open an existing private UDT channel between LSP and receiver with default fee rate (1000 ppm).
     // Receiver is already JIT-registered and auto-accepts this private UDT open.
+    let amount = 10_000;
+    let invoice = new_receiver_invoice(&receiver, amount, Some(jit_udt_script())).await;
+    assert_eq!(invoice.jit_open_fee(), None);
     let message = |rpc_reply| {
         NetworkActorMessage::new_command(FiberActorCommand::OpenChannel(
             OpenChannelCommand {
@@ -2032,10 +2043,6 @@ async fn test_udt_jit_existing_channel_forwards_with_routing_fee_without_opening
     })
     .await;
     assert_eq!(channel_ids_with_peer(&receiver, lsp.pubkey).len(), 1);
-
-    let amount = 10_000;
-    let invoice = new_receiver_invoice(&receiver, amount, Some(jit_udt_script())).await;
-    assert_eq!(invoice.jit_open_fee(), None);
 
     let res = payer
         .send_payment(SendPaymentCommand {
@@ -2378,7 +2385,7 @@ async fn test_jit_zero_ckb_receiver_succeeds_when_lsp_sponsors_reserve() {
                 .fiber_config_updater(move |config| {
                     config.jit_lsp_pubkey = Some(hex_pk);
                     config.jit_max_amount = Some(u128::MAX);
-                    config.jit_max_open_fee = Some(u128::MAX);
+                    config.jit_max_open_fee = Some(u64::MAX as u128);
                 })
                 .build(),
         )
@@ -2442,7 +2449,7 @@ async fn test_jit_zero_ckb_receiver_succeeds_when_lsp_sponsors_reserve() {
             .fiber_config_updater(move |config| {
                 config.jit_lsp_pubkey = Some(hex_pk);
                 config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -2545,7 +2552,7 @@ async fn test_jit_sponsor_receiver_reserve_enforces_max_funding_budget() {
             .fiber_config_updater(move |config| {
                 config.jit_lsp_pubkey = Some(hex_pk);
                 config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -2742,7 +2749,7 @@ async fn test_udt_jit_zero_ckb_receiver_succeeds_when_lsp_sponsors_reserve() {
                 config.jit_lsp_pubkey = Some(hex_pk);
                 config.jit_udt_type_script = Some(udt_json);
                 config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -2890,7 +2897,7 @@ async fn test_jit_sponsor_allowlist_one_time_per_peer_and_global_budget() {
                 .fiber_config_updater(move |config| {
                     config.jit_lsp_pubkey = Some(lsp_pk);
                     config.jit_max_amount = Some(max_amount);
-                    config.jit_max_open_fee = Some(u128::MAX);
+                    config.jit_max_open_fee = Some(u64::MAX as u128);
                 })
                 .build(),
         )
@@ -2921,6 +2928,7 @@ async fn test_jit_sponsor_allowlist_one_time_per_peer_and_global_budget() {
                 config.jit_open_fee = Some(0);
                 config.jit_sponsor_receiver_reserve = Some(true);
                 config.jit_sponsor_allowed_peers = Some(allowed);
+                config.jit_open_failure_cooldown_seconds = Some(0);
                 // Budget enough for strictly ONE sponsored channel.
                 config.jit_sponsor_max_total_ckb = Some(reserved);
                 config.tlc_min_value = Some(500);
@@ -3122,7 +3130,7 @@ async fn test_jit_open_failure_triggers_per_peer_cooldown_and_caps_timeout() {
             .fiber_config_updater(move |config| {
                 config.jit_lsp_pubkey = Some(hex_pk);
                 config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -3190,7 +3198,7 @@ async fn test_jit_receiver_aborts_cleanly_on_invalid_open_channel_params() {
             .fiber_config_updater(move |config| {
                 config.jit_lsp_pubkey = Some(hex_pk);
                 config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u64::MAX as u128);
                 // Larger than MIN_TLC_EXPIRY_DELTA (1.33s in debug) but smaller than
                 // 2/3 * 80 epochs (~106.6s in debug) so create_inbound_channel fails validation.
                 config.tlc_expiry_delta = Some(5_000);
@@ -3200,6 +3208,7 @@ async fn test_jit_receiver_aborts_cleanly_on_invalid_open_channel_params() {
     .await;
     receiver.connect_to(&mut lsp).await;
     wait_jit_registration(&mut receiver, &mut lsp).await;
+    let _ = new_receiver_jit_invoice(&receiver, 10_000_000_000).await;
 
     // Pass LSP validation (80 epochs, default 4h tlc_expiry_delta), while failing receiver's
     // check_tlc_delta_with_epochs inside create_inbound_channel.
@@ -3272,7 +3281,7 @@ async fn test_jit_restore_rehydrates_sponsor_cap_and_timeout() {
             .fiber_config_updater(move |config| {
                 config.jit_lsp_pubkey = Some(hex_pk);
                 config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -3396,7 +3405,7 @@ async fn test_jit_two_hop_trampoline_retries_after_open_fee_refusal() {
         })
         .await
         .expect("send 2-hop payment");
-    payer.wait_until_success(res.payment_hash).await;
+    payer.wait_until_payment_finished(res.payment_hash).await;
 
     let channel_ids = channel_ids_with_peer(&receiver, lsp.pubkey);
     assert_eq!(channel_ids.len(), 1);
@@ -3419,6 +3428,9 @@ async fn test_jit_existing_nonzero_fee_channel_exceeding_nonzero_open_fee_succee
 
     let open_fee = 1_000;
     let (payer, lsp, mut receiver) = start_jit_payment_nodes_with_fee(open_fee).await;
+    let amount = 100_000_000u128;
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    assert_eq!(invoice.jit_open_fee(), Some(open_fee));
 
     // Existing private channel charges 1000 ppm: forwarding 100_000_000 requires 100_000 > open_fee (1_000).
     let message = |rpc_reply| {
@@ -3455,10 +3467,6 @@ async fn test_jit_existing_nonzero_fee_channel_exceeding_nonzero_open_fee_succee
         .await;
     wait_channel_ready(&receiver, channel_id).await;
     wait_channel_ready(&lsp, channel_id).await;
-
-    let amount = 100_000_000u128;
-    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
-    assert_eq!(invoice.jit_open_fee(), Some(open_fee));
 
     let res = payer
         .send_payment(SendPaymentCommand {
@@ -3504,7 +3512,7 @@ async fn test_jit_sponsor_global_budget_persists_across_lsp_restart() {
                 .fiber_config_updater(move |config| {
                     config.jit_lsp_pubkey = Some(lsp_pk);
                     config.jit_max_amount = Some(u128::MAX);
-                    config.jit_max_open_fee = Some(u128::MAX);
+                    config.jit_max_open_fee = Some(u64::MAX as u128);
                 })
                 .build(),
         )
@@ -3653,6 +3661,9 @@ async fn test_jit_lsp_can_pay_own_receiver_invoice() {
     let mut receiver = start_jit_receiver(lsp.pubkey).await;
     receiver.connect_to(&mut lsp).await;
     wait_jit_registration(&mut receiver, &mut lsp).await;
+    let amount = 10_000;
+    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
+    assert_eq!(invoice.jit_open_fee(), Some(open_fee));
 
     // Establish a direct channel from LSP to receiver.
     let message = |rpc_reply| {
@@ -3689,10 +3700,6 @@ async fn test_jit_lsp_can_pay_own_receiver_invoice() {
         .await;
     wait_channel_ready(&receiver, channel_id).await;
     wait_channel_ready(&lsp, channel_id).await;
-
-    let amount = 10_000;
-    let invoice = new_receiver_jit_invoice(&receiver, amount).await;
-    assert_eq!(invoice.jit_open_fee(), Some(open_fee));
 
     let res = lsp
         .send_payment(SendPaymentCommand {
@@ -3757,6 +3764,8 @@ async fn test_jit_receiver_without_max_amount_does_not_register_or_quote() {
                             funding_udt_type_script: None,
                             max_amount: 0,
                             open_fee: 0,
+                            min_amount: 0,
+                            flags: 0,
                         },
                     ),
                 ),
@@ -4033,7 +4042,7 @@ async fn test_jit_self_funded_reserve_open_without_allowlist_and_exact_accountin
             .fiber_config_updater(move |config| {
                 config.jit_lsp_pubkey = Some(hex_pk);
                 config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -4146,7 +4155,7 @@ async fn test_jit_self_funded_reserve_aborts_without_broadcast_on_preimage_refus
             .fiber_config_updater(move |config| {
                 config.jit_lsp_pubkey = Some(hex_pk);
                 config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -4296,7 +4305,7 @@ async fn test_jit_self_funded_reserve_rejects_below_min_amount_and_hold_invoices
             .fiber_config_updater(move |config| {
                 config.jit_lsp_pubkey = Some(hex_pk);
                 config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -4387,63 +4396,51 @@ async fn test_jit_self_funded_reserve_rejects_below_min_amount_and_hold_invoices
     );
 }
 
-#[tokio::test]
-async fn test_jit_reserve_carve_out_legacy_wire_compat() {
-    init_tracing();
+#[test]
+fn test_jit_channel_register_wire_roundtrip() {
+    use crate::fiber::types::{
+        FiberMessage, JitChannelRegister, JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE,
+        JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE,
+    };
 
-    let mut lsp = NetworkNode::new_with_config(
-        NetworkNodeConfigBuilder::new()
-            .node_name(Some("jit-legacy-lsp".to_string()))
-            .fiber_config_updater(|config| {
-                config.jit_service_enabled = Some(true);
-                config.jit_max_funding = Some(HUGE_CKB_AMOUNT);
-                config.jit_open_fee = Some(200_000_000);
-                config.jit_min_amount = Some(11_000_000_000);
-                config.jit_self_funded_reserve = Some(true);
-                config.tlc_min_value = Some(500);
-            })
-            .build(),
-    )
-    .await;
-    let legacy_peer = gen_rand_fiber_public_key();
-    let mut legacy_features = fiber_types::FeatureVector::default();
-    legacy_features.set_jit_channel_optional();
-    assert!(!legacy_features.supports_jit_reserve_carve_out());
-
-    let reg = crate::fiber::types::JitChannelRegister {
+    let reg = JitChannelRegister {
         funding_udt_type_script: None,
         max_amount: 50_000_000_000,
         open_fee: 0,
+        min_amount: 0,
+        flags: 0,
     };
-    let encoded =
-        crate::fiber::types::FiberMessage::jit_channel_register(reg.clone()).to_molecule_bytes();
-    let decoded = crate::fiber::types::FiberMessage::from_molecule_slice(&encoded)
-        .expect("decode legacy JitChannelRegister");
+    let encoded = FiberMessage::jit_channel_register(reg.clone()).to_molecule_bytes();
+    assert_eq!(u32::from_le_bytes(encoded[..4].try_into().unwrap()), 28);
+    let decoded = FiberMessage::from_molecule_slice(&encoded).expect("decode JitChannelRegister");
     assert!(matches!(
         decoded,
-        crate::fiber::types::FiberMessage::JitChannelRegister(ref inner) if inner == &reg
+        FiberMessage::JitChannelRegister(ref inner) if inner == &reg
     ));
+    assert!(!reg.self_funded_reserve());
+    assert!(!reg.receiver_pays_open_fee());
 
-    let reg_v2 = crate::fiber::types::JitChannelRegisterV2 {
+    let reg_flagged = JitChannelRegister {
         funding_udt_type_script: None,
         max_amount: 50_000_000_000,
         open_fee: 200_000_000,
         min_amount: 11_000_000_000,
-        flags: crate::fiber::types::JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE
-            | crate::fiber::types::JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE,
+        flags: JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE | JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE,
     };
-    let encoded_v2 = crate::fiber::types::FiberMessage::jit_channel_register_v2(reg_v2.clone())
-        .to_molecule_bytes();
-    let decoded_v2 = crate::fiber::types::FiberMessage::from_molecule_slice(&encoded_v2)
-        .expect("decode JitChannelRegisterV2");
+    let encoded_flagged =
+        FiberMessage::jit_channel_register(reg_flagged.clone()).to_molecule_bytes();
+    assert_eq!(
+        u32::from_le_bytes(encoded_flagged[..4].try_into().unwrap()),
+        28
+    );
+    let decoded_flagged = FiberMessage::from_molecule_slice(&encoded_flagged)
+        .expect("decode flagged JitChannelRegister");
     assert!(matches!(
-        decoded_v2,
-        crate::fiber::types::FiberMessage::JitChannelRegisterV2(ref inner) if inner == &reg_v2
+        decoded_flagged,
+        FiberMessage::JitChannelRegister(ref inner) if inner == &reg_flagged
     ));
-    assert!(reg_v2.self_funded_reserve());
-    assert!(reg_v2.receiver_pays_open_fee());
-
-    let _ = (&mut lsp, legacy_peer);
+    assert!(reg_flagged.self_funded_reserve());
+    assert!(reg_flagged.receiver_pays_open_fee());
 }
 
 #[tokio::test]
@@ -4477,19 +4474,25 @@ async fn test_jit_pre_broadcast_crash_recovery() {
             payment_hash: unauth_pay,
             reserve_ckb: 10_000_000_000,
             broadcast_authorized: false,
-            preimage: None,
+            broadcast_started: false,
         });
 
     let peer_auth = gen_rand_fiber_public_key();
     let auth_ch = gen_rand_sha256_hash();
     let auth_pay = gen_rand_sha256_hash();
     let auth_tx = ckb_types::core::TransactionBuilder::default()
+        .input(
+            ckb_types::packed::CellInput::new_builder()
+                .previous_output(ckb_types::packed::OutPoint::default())
+                .build(),
+        )
         .output(
             ckb_types::packed::CellOutput::new_builder()
                 .capacity(ckb_types::core::Capacity::shannons(10_000_000_000).pack())
                 .build(),
         )
         .output_data(ckb_types::packed::Bytes::default())
+        .witness([0x55u8; 85].pack())
         .build()
         .data();
     let auth_tx_hash: Hash256 = auth_tx.calc_tx_hash().into();
@@ -4514,7 +4517,7 @@ async fn test_jit_pre_broadcast_crash_recovery() {
             payment_hash: auth_pay,
             reserve_ckb: 10_000_000_000,
             broadcast_authorized: true,
-            preimage: Some(gen_rand_sha256_hash()),
+            broadcast_started: false,
         });
 
     lsp.restart().await;
@@ -4641,7 +4644,7 @@ async fn test_jit_self_funded_receiver_recovers_confirmation_after_restart_witho
             .fiber_config_updater(move |config| {
                 config.jit_lsp_pubkey = Some(hex_pk);
                 config.jit_max_amount = Some(u128::MAX);
-                config.jit_max_open_fee = Some(u128::MAX);
+                config.jit_max_open_fee = Some(u64::MAX as u128);
             })
             .build(),
     )
@@ -4719,6 +4722,8 @@ async fn test_jit_self_funded_receiver_recovers_confirmation_after_restart_witho
             channel_id,
             reserve_credit_remaining: 0,
             awaiting_funding_confirmation: true,
+            reserved_tlc: None,
+            applied_credit: None,
         });
 
     receiver.start().await;
@@ -4752,4 +4757,108 @@ async fn test_jit_self_funded_receiver_recovers_confirmation_after_restart_witho
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[test]
+fn test_jit_register_rejects_unknown_flag_bits() {
+    use crate::fiber::types::{FiberMessage, JitChannelRegister};
+    use std::convert::TryFrom;
+
+    let raw = JitChannelRegister {
+        funding_udt_type_script: None,
+        max_amount: 1000,
+        open_fee: 10,
+        min_amount: 100,
+        flags: 0x04,
+    };
+    let packed: fiber_types::gen::fiber::JitChannelRegister = raw.into();
+    assert!(JitChannelRegister::try_from(packed.clone()).is_err());
+    let msg: fiber_types::gen::fiber::FiberMessage =
+        fiber_types::gen::fiber::FiberMessage::new_builder()
+            .set(packed)
+            .build();
+    assert!(FiberMessage::try_from(msg).is_err());
+}
+
+#[test]
+fn test_jit_config_validate_rejects_invalid_combinations() {
+    use crate::fiber::config::{FiberConfig, DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT};
+
+    let reserve = u128::from(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT);
+    let base = || FiberConfig {
+        chain: "devnet".to_string(),
+        jit_service_enabled: Some(true),
+        jit_self_funded_reserve: Some(true),
+        jit_open_fee: Some(1_000),
+        jit_min_amount: Some(reserve + 2_000),
+        jit_max_funding: Some(reserve * 3),
+        jit_preimage_timeout_seconds: Some(15),
+        jit_max_inflight_opens_per_ip: Some(2),
+        tlc_min_value: Some(500),
+        ..Default::default()
+    };
+    assert!(base().validate().is_ok());
+
+    let mut zero_max = base();
+    zero_max.jit_max_funding = Some(0);
+    assert!(zero_max.validate().is_err());
+
+    let mut low_min = base();
+    low_min.jit_min_amount = Some(reserve + 1_499);
+    assert!(low_min.validate().is_err());
+
+    let mut conflict = base();
+    conflict.jit_sponsor_receiver_reserve = Some(true);
+    assert!(conflict.validate().is_err());
+
+    let mut zero_ip = base();
+    zero_ip.jit_max_inflight_opens_per_ip = Some(0);
+    assert!(zero_ip.validate().is_err());
+
+    let mut huge_fee = base();
+    huge_fee.jit_max_open_fee = Some(u128::from(u64::MAX) + 1);
+    assert!(huge_fee.validate().is_err());
+}
+
+#[test]
+fn test_jit_mpp_invoice_ignores_reserve_credit() {
+    use crate::invoice::{Currency, InvoiceBuilder};
+    use crate::utils::payment::is_invoice_fulfilled_with_jit_credit;
+    use fiber_types::{
+        AppliedFlags, CommitmentNumbers, HashAlgorithm, InboundTlcStatus, TLCId, TlcInfo,
+        TlcStatus, NO_SHARED_SECRET,
+    };
+
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1_000))
+        .allow_mpp(true)
+        .payment_hash(gen_rand_sha256_hash())
+        .payment_secret(gen_rand_sha256_hash())
+        .build()
+        .expect("mpp invoice");
+    let tlc = TlcInfo {
+        status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+        tlc_id: TLCId::Received(0),
+        amount: 600,
+        payment_hash: *invoice.payment_hash(),
+        total_amount: Some(1_000),
+        payment_secret: invoice.payment_secret().copied(),
+        attempt_id: None,
+        expiry: u64::MAX,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: NO_SHARED_SECRET,
+        is_trampoline_hop: false,
+        created_at: CommitmentNumbers::default(),
+        removed_reason: None,
+        forwarding_tlc: None,
+        removed_confirmed_at: None,
+        applied_flags: AppliedFlags::empty(),
+        upstream_tlc_key: None,
+    };
+    assert!(!is_invoice_fulfilled_with_jit_credit(
+        &invoice,
+        std::iter::once(&tlc),
+        500
+    ));
 }

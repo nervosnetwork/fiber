@@ -47,14 +47,21 @@ not reassigned to other messages. Remaining messages retain their existing IDs:
 Malformed messages, including removed wire IDs, are rejected before dispatch.
 The onion/trampoline packet version is independent of the channel protocol.
 
-`JitChannelRegister` is a session-scoped message, not a channel operation. A
+`JitChannelRegister` (wire ID 28) is a session-scoped message, not a channel operation. A
 receiver sends it after `Init` to a peer that advertised the optional
 `JIT_CHANNEL` feature (bit 9). `funding_udt_type_script` is empty for CKB and
 set to one UDT type script for a UDT registration. A receiver registers one
 asset for the session. `jit_udt_type_script` must also match an entry in
 `ckb.udt_whitelist`. `max_amount` is the largest inbound payment the receiver
 wants (must be positive), in shannons for CKB and in that UDT's units for a UDT. The receiver
-sends `open_fee` as 0. The liquidity node ignores the message unless JIT
+sends `open_fee` and `min_amount` as 0. In the acknowledgement, `min_amount` is
+the liquidity node's minimum CKB/UDT payment for the first JIT open. `flags` is
+a bitfield byte:
+- bit 0 (`0x01`): self-funded reserve carve-out with deferred signing and pre-broadcast reveal;
+- bit 1 (`0x02`): receiver-paid open fee carve-out deducted from the initial payment.
+Unknown flag bits (`flags & !0x03 != 0`) are rejected. A receiver binds the LSP
+acknowledgement to the flags it sent and rejects any flag upgrade or mid-session flip.
+The liquidity node ignores the message unless JIT
 service is enabled. A UDT registration is accepted only when the script is the
 UDT that node is configured to fund, is whitelisted in `ckb.udt_whitelist`,
 `jit_udt_max_funding` is positive, and `jit_udt_ckb_capacity` covers the
