@@ -616,6 +616,8 @@ fn sweeper_store_persists_and_recovers_bump_targets() {
     };
 
     store.insert_bump_target(target.clone());
+    drop(store);
+    let store = crate::store::open_store(dir.path()).expect("reopen store");
     assert_eq!(store.get_bump_target(&parent_hash), Some(target.clone()));
     assert_eq!(
         store.find_bump_targets_by_tracked_input(&tracked_op),
@@ -623,8 +625,10 @@ fn sweeper_store_persists_and_recovers_bump_targets() {
     );
     assert_eq!(store.get_all_bump_targets(), vec![target]);
 
-    // Ensure deletion cleans up completely.
+    // Ensure deletion persists across close/reopen.
     store.delete_bump_target(&parent_hash);
+    drop(store);
+    let store = crate::store::open_store(dir.path()).expect("reopen store after delete");
     assert_eq!(store.get_bump_target(&parent_hash), None);
     assert!(store
         .find_bump_targets_by_tracked_input(&tracked_op)
@@ -892,6 +896,171 @@ async fn build_cpfp_child_tx_releases_newly_picked_cells_on_insufficient_capacit
 
     held_cells::hold_funding(holder, vec![]);
     held_cells::release_for_sweeper(owner, [reusable_outpoint]);
+}
+
+#[tokio::test]
+async fn build_cpfp_child_tx_releases_newly_picked_cells_on_ok_none_and_max_rounds() {
+    use super::MAX_EXTRA_FEE_COLLECT_ROUNDS;
+    use crate::ckb::held_cells::{self, PoolCheck, Taker, TakingCollector};
+    use ckb_sdk::traits::PrimaryScriptType;
+
+    let _guard = held_cells::TEST_SERIAL.lock().await;
+    let (signer, lock) = test_signer_and_lock();
+    let min_change = CellOutput::new_builder()
+        .lock(lock.clone())
+        .build()
+        .occupied_capacity(Capacity::shannons(0))
+        .unwrap()
+        .as_u64();
+    let make_cell = |op: &OutPoint, cap: u64| LiveCell {
+        output: CellOutput::new_builder()
+            .lock(lock.clone())
+            .capacity(cap)
+            .build(),
+        output_data: Bytes::default(),
+        out_point: op.clone(),
+        block_number: 1,
+        tx_index: 0,
+    };
+    let now_ms = crate::now_timestamp_as_millis_u64();
+    let holder = held_cells::new_holder();
+    let mut query = CellQueryOptions::new(lock.clone(), PrimaryScriptType::Lock);
+    query.min_total_capacity = 1;
+    let base_target = BumpTarget {
+        parent_tx_hash: Hash256::from([0xC0; 32]),
+        parent_size: 1_000,
+        parent_fee: Some(0),
+        bump_output_index: 0,
+        bump_output_capacity: min_change + 10_000_000,
+        tracked_input: None,
+        is_revocation: false,
+        suppressed: false,
+        registered_at_ms: 1_000,
+        bump_count: 0,
+        current_child: None,
+        pending_child: None,
+        unknown_since_ms: None,
+    };
+
+    // Probe 1-input child size dynamically to avoid brittle magic constants.
+    let s0 = build_cpfp_child_tx(
+        &base_target,
+        0,
+        None,
+        1_000,
+        1_500,
+        20,
+        10_000,
+        &lock,
+        vec![CellDep::default()],
+        &signer,
+        &mut MockCellCollector::new(vec![]),
+        &[],
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .size;
+
+    // Case 1: Round 0 picks 1 extra cell, enlarging tx by 44B so round 1 hits MaxFeeRateReached -> Ok(None).
+    let ok_none_op = OutPoint::new([0xC1; 32].pack(), 0);
+    let mut ok_none_target = base_target.clone();
+    ok_none_target.bump_output_capacity = min_change;
+    let max_fee_rate = (10_000 * s0).div_ceil(1_000 + s0);
+    let mut ok_none_collector = TakingCollector::with_pool(
+        MockCellCollector::new(vec![make_cell(&ok_none_op, min_change)]),
+        Taker::Sweeper(ok_none_target.parent_tx_hash),
+        PoolCheck::Spent(HashSet::new()),
+    );
+    let res = build_cpfp_child_tx(
+        &ok_none_target,
+        0,
+        None,
+        10_000,
+        15_000,
+        20,
+        max_fee_rate,
+        &lock,
+        vec![CellDep::default()],
+        &signer,
+        &mut ok_none_collector,
+        &[],
+        None,
+    )
+    .await
+    .expect("MaxFeeRateReached returns Ok(None)");
+    assert!(res.is_none());
+    // Prove the extra cell was actually consumed from the collector in round 0, then released from held_cells.
+    assert!(ok_none_collector
+        .collect_live_cells_async(&query, false)
+        .await
+        .unwrap()
+        .0
+        .is_empty());
+    let (taken, refused) = held_cells::take(
+        vec![ok_none_op.clone()],
+        &HashSet::new(),
+        Taker::Funding(holder),
+        now_ms,
+    );
+    assert_eq!(taken, vec![ok_none_op]);
+    assert!(refused.is_empty());
+    held_cells::hold_funding(holder, vec![]);
+
+    // Case 2: Each 44B extra input adds 44_000 shannons of fee at 1_000_000 sh/KB while contributing
+    // 43_000 shannons, so 1 cell is picked per round until MAX_EXTRA_FEE_COLLECT_ROUNDS is exceeded.
+    let round_ops: Vec<OutPoint> = (0..=MAX_EXTRA_FEE_COLLECT_ROUNDS)
+        .map(|i| OutPoint::new([0xD0 + i as u8; 32].pack(), 0))
+        .collect();
+    let round_cells = round_ops.iter().map(|op| make_cell(op, 43_000)).collect();
+    let mut max_rounds_target = base_target;
+    max_rounds_target.parent_tx_hash = Hash256::from([0xC2; 32]);
+    max_rounds_target.bump_output_capacity = min_change + (1_000_000 * s0).div_ceil(1_000) - 1;
+    let mut max_rounds_collector = TakingCollector::with_pool(
+        MockCellCollector::new(round_cells),
+        Taker::Sweeper(max_rounds_target.parent_tx_hash),
+        PoolCheck::Spent(HashSet::new()),
+    );
+    let err = build_cpfp_child_tx(
+        &max_rounds_target,
+        0,
+        None,
+        1_000_000,
+        1_500_000,
+        20,
+        10_000_000,
+        &lock,
+        vec![CellDep::default()],
+        &signer,
+        &mut max_rounds_collector,
+        &[],
+        None,
+    )
+    .await
+    .err()
+    .expect("exceeding max rounds should fail");
+    assert!(
+        err.to_string()
+            .contains("exceeded max extra fee collection rounds"),
+        "unexpected error: {err:#}"
+    );
+    // Prove all 9 cells were picked across the rounds, then released from held_cells.
+    assert!(max_rounds_collector
+        .collect_live_cells_async(&query, false)
+        .await
+        .unwrap()
+        .0
+        .is_empty());
+    let (taken, refused) = held_cells::take(
+        round_ops.clone(),
+        &HashSet::new(),
+        Taker::Funding(holder),
+        now_ms,
+    );
+    assert_eq!(taken, round_ops);
+    assert!(refused.is_empty());
+    held_cells::hold_funding(holder, vec![]);
 }
 
 #[tokio::test]
