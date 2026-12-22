@@ -155,6 +155,7 @@ impl Driver {
             &mut funding_txs,
             None,
         )?;
+        self.runtime.sync_gossip()?;
         if self.chaos.is_none() {
             simulation::observe_tlc_settlements();
             let mut ledger = Ledger::new(&edges);

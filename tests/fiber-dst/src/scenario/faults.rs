@@ -1173,6 +1173,20 @@ impl Driver {
             .request(a, |reply| FiberActorCommand::AbandonChannel(channel, reply))?;
         self.reply("funding unconfirmed abandon channel", abandon_reply)?;
         self.until(
+            "funding unconfirmed channel aborted cleanly on opener",
+            |s| {
+                let aborted = s.runtime.funding_record_absent(a, temporary)?
+                    && s.runtime.funding_record_absent(a, channel)?;
+                Ok(aborted.then_some(()))
+            },
+        )?;
+        if !self.runtime.funding_record_absent(b, channel)? {
+            let abandon_b = self
+                .runtime
+                .request(b, |reply| FiberActorCommand::AbandonChannel(channel, reply))?;
+            let _ = self.reply("funding unconfirmed abandon channel on peer", abandon_b);
+        }
+        self.until(
             "funding unconfirmed channel aborted cleanly on both endpoints",
             |s| {
                 let aborted = s.runtime.funding_record_absent(a, temporary)?

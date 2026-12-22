@@ -1132,6 +1132,7 @@ impl Driver {
                 Ok((chain_settled && lsp_done && tenant_done).then_some(()))
             },
         )?;
+        drop(tenant1_ctx);
         closed_channels.push((
             Endpoint::Public(lsp_node),
             Endpoint::Tenant(tenant_1.clone()),
@@ -1368,10 +1369,13 @@ impl Driver {
     fn exhaustion_evict_tenant_when_idle(&mut self, tenant_id: &TenantId) -> Result<()> {
         self.wait_tenant_idle(tenant_id)?;
         for _ in 0..50 {
-            let status =
-                self.lsp_call(|reply| LspServiceMessage::EvictTenant(tenant_id.clone(), reply))?;
-            if status.runtime_status == TenantRuntimeStatus::Cold {
-                return Ok(());
+            match self.exhaustion_lsp_call_raw(|reply| {
+                LspServiceMessage::EvictTenant(tenant_id.clone(), reply)
+            })? {
+                Ok(status) if status.runtime_status == TenantRuntimeStatus::Cold => return Ok(()),
+                Ok(_) => {}
+                Err(err) if err.contains("busy") => {}
+                Err(err) => bail!("{err}"),
             }
             self.step()?;
         }

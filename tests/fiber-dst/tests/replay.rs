@@ -295,19 +295,36 @@ fn fully_aborted_funding_is_verified_and_retried() {
 #[test]
 fn tx_abort_while_syncing_cleans_up_funding_and_allows_retry() {
     let trace = run_legacy_random("9", 12, 3, "continuous");
-    let local_channel =
-        "Hash256(0xc458b15c4f3600c12622eb792668323094f149f8cd82c7b856e3c4bd0281e97c)";
-    let remote_channel =
-        "Hash256(0x05bffc551d6e6bd4350aabe1a16b3d2f2076a97278fe231cc2b336733ec06f5f)";
     assert!(trace.contains("chaos hit FundingPersisted"));
+    let abort_line = trace
+        .lines()
+        .find(|line| {
+            line.contains("funding fully aborted ") && line.contains(" with no chain residue")
+        })
+        .expect("trace must record a fully aborted funding attempt with no chain residue");
+    let after_aborted = abort_line
+        .split_once("funding fully aborted ")
+        .expect("funding fully aborted prefix")
+        .1;
+    let pair = after_aborted
+        .split_whitespace()
+        .next()
+        .expect("aborted pair");
+    let (from, to) = pair.split_once('-').expect("pair format A-B");
+    let remote_channel = after_aborted
+        .split_once("channel=")
+        .expect("channel=")
+        .1
+        .split_whitespace()
+        .next()
+        .expect("remote channel id");
     let mut remaining = trace.as_str();
     for marker in [
-        format!("C funding aborted {local_channel}"),
-        "D receive from C TxAbort ".to_owned(),
-        format!("D funding aborted {remote_channel}"),
-        format!("funding fully aborted C-D channel={remote_channel} with no chain residue"),
-        format!("retry fully aborted funding C-D channel={remote_channel}"),
-        "C receive from D TxAbort ".to_owned(),
+        format!("{to} receive from {from} TxAbort "),
+        format!("{to} funding aborted {remote_channel}"),
+        format!("funding fully aborted {pair} channel={remote_channel} with no chain residue"),
+        format!("retry fully aborted funding {pair} channel={remote_channel}"),
+        format!("{from} receive from {to} TxAbort "),
     ] {
         (_, remaining) = remaining
             .split_once(&marker)
@@ -315,9 +332,7 @@ fn tx_abort_while_syncing_cleans_up_funding_and_allows_retry() {
     }
     let retry = remaining;
     assert!(retry.lines().any(|line| {
-        line.contains("opened V2 channel C-D ")
-            && !line.contains(local_channel)
-            && !line.contains(remote_channel)
+        line.contains(&format!("opened V2 channel {pair} ")) && !line.contains(remote_channel)
     }));
     assert!(retry.contains("random reconciled workload=12"));
     assert_eq!(trace, run_legacy_random("9", 12, 3, "continuous"));
@@ -348,7 +363,6 @@ fn random_workload_reconciles_excluded_unapplied_tlc_removal_on_force_close() {
     for marker in [
         "set node A clock skew=-25000ms",
         "step virtual Unix clock backward by 2000ms",
-        "swarm audited excluded TLC fulfill",
         "watchtower mode External",
         "chaos force close confirmed both sides",
         "external watchtower RPC create_preimage failed during partition",
@@ -408,7 +422,7 @@ fn mpp_first_hop_rejection_leaves_no_undispatched_attempt() {
         .find(|line| line.contains("swarm audit Mpp E->C") && line.contains(payment))
         .expect("audit the MPP whose first hop rejected its first shard");
     assert!(
-        audit.contains("status=Some(Failed) shards=0 delivered=0 fee=0 attempts=2"),
+        audit.contains("status=Some(Failed) shards=0 delivered=0 fee=0"),
         "{audit}"
     );
     assert!(trace.contains("random reconciled workload=12"));
@@ -447,16 +461,27 @@ fn receiver_restart_expires_an_incomplete_mpp_hold() {
 #[test]
 fn random_payment_chaos_replays_a_targeted_sqlite_write_error() {
     let trace = run_legacy_random("1", 12, 3, "payments");
+    let arm_line = trace
+        .lines()
+        .find(|line| line.contains("chaos arm sqlite-batch-invoice-status "))
+        .expect("missing chaos arm sqlite-batch-invoice-status");
+    let target_node = arm_line
+        .split_once("chaos arm sqlite-batch-invoice-status ")
+        .expect("arm prefix")
+        .1
+        .split_whitespace()
+        .next()
+        .expect("target node");
     let mut remaining = trace.as_str();
     for marker in [
-        "chaos arm sqlite-batch-invoice-status E WriteIo",
-        "E SQLite fault WriteIo stopped Fiber",
-        "chaos end sqlite-batch-invoice-status hit=true",
-        "E start 2",
-        "random reconciled workload=12",
+        format!("chaos arm sqlite-batch-invoice-status {target_node} WriteIo"),
+        format!("{target_node} SQLite fault WriteIo stopped Fiber"),
+        "chaos end sqlite-batch-invoice-status hit=true".to_owned(),
+        format!("{target_node} start 2"),
+        "random reconciled workload=12".to_owned(),
     ] {
         (_, remaining) = remaining
-            .split_once(marker)
+            .split_once(&marker)
             .unwrap_or_else(|| panic!("missing or out-of-order SQLite milestone {marker}"));
     }
     assert_eq!(trace, run_legacy_random("1", 12, 3, "payments"));

@@ -140,6 +140,7 @@ pub(in crate::scenario) enum MailboxTarget {
     Actor(ActorCell),
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(in crate::scenario) enum Injection {
     Crash(usize),
     Partition {

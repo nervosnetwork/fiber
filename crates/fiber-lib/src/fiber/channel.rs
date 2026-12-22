@@ -13061,13 +13061,14 @@ where
             }
             Ok(())
         };
-        if state.last_was_revoke {
+        let updates_before_ack = state.last_was_revoke && !resign_outstanding_cs;
+        if updates_before_ack {
             send_updates()?;
         }
         if let Some(ack) = ack {
             state.send_message_to_peer(FiberMessage::revoke_and_ack_v2(ack));
         }
-        if !state.last_was_revoke {
+        if !updates_before_ack {
             send_updates()?;
         }
         if replay_outstanding_cs {

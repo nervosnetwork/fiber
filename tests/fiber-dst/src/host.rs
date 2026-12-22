@@ -137,7 +137,7 @@ impl P2pServiceControl for SimulatedP2pControl {
 }
 
 const PORT: u16 = 7100;
-const GOSSIP_PORT: u16 = 7300;
+const GOSSIP_PORT: u16 = 7400;
 const RECONNECT_DELAY: Duration = Duration::from_millis(25);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_FRAME_SIZE: usize = fnn::fiber::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE;
@@ -421,12 +421,22 @@ pub(crate) enum InjectedWireAction {
     SendRawFrame { declared_len: u32, payload: Vec<u8> },
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GossipLinkFault {
+    DropFrame,
+    DelayFrame(Duration),
+    PartialFrameEof,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct LinkControl {
     reset: watch::Sender<()>,
     paused: watch::Sender<bool>,
     fault: Rc<RefCell<Option<TcpFault>>>,
     hits: Rc<RefCell<Vec<TcpFault>>>,
+    gossip_fault: Rc<Cell<Option<GossipLinkFault>>>,
+    gossip_fault_hits: Rc<Cell<u64>>,
     blocked: Arc<AtomicU64>,
     frame_loss: Rc<Cell<Option<FrameLoss>>>,
     dropped_frames: Rc<Cell<u64>>,
@@ -451,6 +461,23 @@ pub(crate) struct LinkControl {
 }
 
 impl LinkControl {
+    #[allow(dead_code)]
+    pub fn set_gossip_fault(&self, fault: Option<GossipLinkFault>) {
+        self.gossip_fault.set(fault);
+    }
+
+    #[allow(dead_code)]
+    pub fn gossip_fault_hits(&self) -> u64 {
+        self.gossip_fault_hits.get()
+    }
+
+    fn take_gossip_fault(&self) -> Option<GossipLinkFault> {
+        let fault = self.gossip_fault.take()?;
+        self.gossip_fault_hits
+            .set(self.gossip_fault_hits.get().saturating_add(1));
+        Some(fault)
+    }
+
     pub fn reset(&self) {
         self.reset.send_modify(|_| ());
     }
@@ -761,7 +788,10 @@ impl Host {
             config.funding_timeout_seconds = timeout;
         }
         if self.lsp.is_some() {
-            config.set_simulation_announced_addr("/ip4/127.0.0.1/tcp/8228".to_string(), 1);
+            config.set_simulation_announced_addr(
+                format!("/ip4/1.2.3.{}/tcp/8228", self.index + 1),
+                1,
+            );
         }
         let generation = {
             let mut nodes = self.nodes.borrow_mut();
@@ -1089,6 +1119,45 @@ impl Host {
             };
             let write_loop = async {
                 while let Some(payload) = outgoing.recv().await {
+                    match peer.control.take_gossip_fault() {
+                        Some(GossipLinkFault::DropFrame) => {
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} dropped gossip frame to {}",
+                                    NAMES[self.index], NAMES[peer.index]
+                                ),
+                            );
+                            continue;
+                        }
+                        Some(GossipLinkFault::DelayFrame(dur)) => {
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} delayed gossip frame to {} {}ms",
+                                    NAMES[self.index],
+                                    NAMES[peer.index],
+                                    dur.as_millis()
+                                ),
+                            );
+                            tokio::time::sleep(dur).await;
+                        }
+                        Some(GossipLinkFault::PartialFrameEof) => {
+                            let len = payload.len() as u32;
+                            let _ = writer.write_all(&len.to_be_bytes()).await;
+                            let half = payload.len() / 2;
+                            let _ = writer.write_all(&payload[..half]).await;
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} truncated gossip frame EOF to {}",
+                                    NAMES[self.index], NAMES[peer.index]
+                                ),
+                            );
+                            break;
+                        }
+                        None => {}
+                    }
                     let len = payload.len() as u32;
                     if writer.write_all(&len.to_be_bytes()).await.is_err() {
                         break;
