@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::Rng;
@@ -108,6 +108,9 @@ impl FaultWindow {
         coverage: &crate::oracle::CoverageTracker,
     ) -> Result<()> {
         if tick == self.start {
+            if !crate::shrink::next_fault_event_allowed() {
+                return Ok(());
+            }
             match self.fault {
                 Fault::Partition { from, to, .. } => harness.note(format_args!(
                     "swarm partition {}-{}",
@@ -131,7 +134,9 @@ impl FaultWindow {
             self.active = Some(self.fault.inject(harness)?);
         }
         if tick == self.end {
-            let active = self.active.take().context("fault window was never armed")?;
+            let Some(active) = self.active.take() else {
+                return Ok(());
+            };
             let hit = active.hit(harness);
             if hit {
                 coverage.record_fired(format!("window:{}", self.label()), 1);

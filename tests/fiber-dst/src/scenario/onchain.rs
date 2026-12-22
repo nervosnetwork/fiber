@@ -1364,6 +1364,222 @@ impl Driver {
         Ok(tx_hash)
     }
 
+    /// Construct and submit a structurally mutated, contract-valid combined terminal
+    /// settlement transaction (re-signed with the counterparty's keys and gated through
+    /// real CKB `commitment-lock` + `secp256k1` RISC-V script verification).
+    ///
+    /// Applies probabilistic non-standard mutations that honest Fiber nodes never emit:
+    /// - `shift_input`: prepends a funded adversary `Secp256k1Lock` input at `input[0]`
+    ///   so the watched commitment cell moves to `input[1]` and its witness to `witnesses[1]`;
+    /// - `extra_output_data`: attaches non-empty `outputs_data` to CKB payout outputs;
+    /// - `balance_first`: permutes both `SettlementWitness.unlocks` and payout output order;
+    /// - `extra_trailing_witness`: appends an extra witness beyond `inputs.len()`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn submit_mutated_combined_terminal_settlement(
+        &mut self,
+        channel: Hash256,
+        payee: usize,
+        parent_tx_hash: Hash256,
+        parent_witness_body: &[u8],
+        preimage: Hash256,
+        rng: &mut rand::rngs::StdRng,
+    ) -> Result<Hash256> {
+        use ckb_types::bytes::Bytes as CkbBytes;
+        use ckb_types::core::{Capacity, TransactionBuilder};
+        use ckb_types::packed::{Bytes, CellInput, CellOutput, OutPoint, WitnessArgs};
+        use ckb_types::prelude::*;
+        use fnn::ckb::contracts::{get_cell_deps_sync, get_script_by_contract, Contract};
+        use fnn::fiber::channel::XUDT_COMPATIBLE_WITNESS;
+        use fnn::utils::tx::compute_tx_message;
+        use rand::Rng as _;
+
+        let parent_tx = self
+            .runtime
+            .chain
+            .confirmed_transaction(parent_tx_hash)
+            .context("confirmed parent settlement tx missing")?;
+        let parent_output = parent_tx
+            .output(0)
+            .context("parent settlement tx missing successor commitment output 0")?;
+        let parent_outpoint = OutPoint::new(parent_tx_hash.into(), 0);
+        let old_capacity: u64 = parent_output.capacity().unpack();
+
+        let payee_store = self
+            .tower(payee)?
+            .store
+            .borrow()
+            .clone()
+            .context("payee watchtower store")?;
+        let ch_data = payee_store
+            .get_watch_channel(&NodeId::local(), &channel)
+            .context("payee watch channel missing")?;
+        let balance_key = ch_data
+            .local_settlement_key
+            .clone()
+            .context("payee local_settlement_key missing")?;
+        let htlc_key = ch_data
+            .remote_settlement_data
+            .tlcs
+            .first()
+            .and_then(|tlc| tlc.local_key.clone())
+            .context("payee HTLC 0 local_key missing")?;
+        let htlc_pkh = HashAlgorithm::CkbHash.hash(htlc_key.pubkey().serialize());
+
+        let fee: u64 = 100_000;
+        let htlc_amount = u128::from_le_bytes(parent_witness_body[2..18].try_into().unwrap());
+        let htlc_amount_u64 = u64::try_from(htlc_amount).context("htlc_amount u64")?;
+        let balance_payout_u64 = old_capacity
+            .checked_sub(htlc_amount_u64 + fee)
+            .context("terminal balance payout underflow")?;
+
+        let shift_input = rng.random_bool(0.7);
+        let extra_output_data = rng.random_bool(0.7);
+        let balance_first = rng.random_bool(0.5);
+        let extra_trailing_witness = rng.random_bool(0.5);
+
+        let payout_lock = get_script_by_contract(
+            Contract::Secp256k1Lock,
+            &HashAlgorithm::CkbHash.hash(ch_data.local_settlement_pubkey().serialize())[0..20],
+        );
+        let htlc_payout_lock = get_script_by_contract(Contract::Secp256k1Lock, &htlc_pkh[0..20]);
+        let balance_output = CellOutput::new_builder()
+            .lock(payout_lock)
+            .capacity(Capacity::shannons(balance_payout_u64).pack())
+            .build();
+        let htlc_output = CellOutput::new_builder()
+            .lock(htlc_payout_lock)
+            .capacity(Capacity::shannons(htlc_amount_u64).pack())
+            .build();
+        let data0: Bytes = if extra_output_data {
+            CkbBytes::from_static(b"mutator-payout-0").pack()
+        } else {
+            Bytes::default()
+        };
+        let data1: Bytes = if extra_output_data {
+            CkbBytes::from_static(b"mutator-payout-1").pack()
+        } else {
+            Bytes::default()
+        };
+        let (out0, out1) = if balance_first {
+            (balance_output, htlc_output)
+        } else {
+            (htlc_output, balance_output)
+        };
+
+        let mut contracts = vec![Contract::CommitmentLock];
+        let mut builder = TransactionBuilder::default();
+        let mut adv_change_output = None;
+        if shift_input {
+            contracts.push(Contract::Secp256k1Lock);
+            let (adv_outpoint, adv_cap) = self
+                .runtime
+                .chain
+                .take_or_mint_adversary_cell(100 * 100_000_000);
+            let change_cap = adv_cap.saturating_sub(fee);
+            adv_change_output = Some(
+                CellOutput::new_builder()
+                    .lock(crate::tx_mutator::adversary_lock_script())
+                    .capacity(Capacity::shannons(change_cap).pack())
+                    .build(),
+            );
+            builder = builder.input(
+                CellInput::new_builder()
+                    .previous_output(adv_outpoint)
+                    .since(0u64)
+                    .build(),
+            );
+        }
+        builder = builder
+            .cell_deps(get_cell_deps_sync(contracts, &None)?)
+            .input(
+                CellInput::new_builder()
+                    .previous_output(parent_outpoint)
+                    .since(0u64)
+                    .build(),
+            )
+            .output(out0)
+            .output_data(data0)
+            .output(out1)
+            .output_data(data1);
+        if let Some(change) = adv_change_output {
+            builder = builder.output(change).output_data(Bytes::default());
+        }
+        let unsigned_tx = builder.build();
+
+        let sign = |key: &fnn::fiber::Privkey| -> [u8; 65] {
+            let msg = secp256k1::Message::from_digest(compute_tx_message(&unsigned_tx));
+            let (rec_id, sig_data) = secp256k1::SECP256K1
+                .sign_ecdsa_recoverable(&msg, &key.0)
+                .serialize_compact();
+            let mut sig = [0u8; 65];
+            sig[0..64].copy_from_slice(&sig_data);
+            sig[64] = i32::from(rec_id) as u8;
+            sig
+        };
+        let balance_sig = sign(&balance_key);
+        let htlc_sig = sign(&htlc_key);
+
+        let mut balance_unlock = Vec::with_capacity(67);
+        balance_unlock.push(0xFFu8);
+        balance_unlock.push(0u8);
+        balance_unlock.extend_from_slice(&balance_sig);
+
+        let mut htlc_unlock = Vec::with_capacity(99);
+        htlc_unlock.push(0x00u8);
+        htlc_unlock.push(1u8);
+        htlc_unlock.extend_from_slice(&htlc_sig);
+        htlc_unlock.extend_from_slice(preimage.as_ref());
+
+        let mut witness_bytes = Vec::new();
+        witness_bytes.extend_from_slice(&XUDT_COMPATIBLE_WITNESS);
+        witness_bytes.push(2u8);
+        witness_bytes.extend_from_slice(parent_witness_body);
+        if balance_first {
+            witness_bytes.extend_from_slice(&balance_unlock);
+            witness_bytes.extend_from_slice(&htlc_unlock);
+        } else {
+            witness_bytes.extend_from_slice(&htlc_unlock);
+            witness_bytes.extend_from_slice(&balance_unlock);
+        }
+
+        let mut witnesses = Vec::new();
+        if shift_input {
+            let placeholder = WitnessArgs::new_builder()
+                .lock(Some(CkbBytes::from(vec![0u8; 65])).pack())
+                .build();
+            witnesses.push(placeholder.as_bytes().pack());
+        }
+        witnesses.push(witness_bytes.pack());
+        if extra_trailing_witness {
+            witnesses.push(CkbBytes::from_static(b"mutator-trailing-witness").pack());
+        }
+
+        let mut signed_tx = unsigned_tx
+            .as_advanced_builder()
+            .set_witnesses(witnesses)
+            .build();
+        if shift_input {
+            let adv_key = crate::tx_mutator::adversary_privkey();
+            signed_tx = crate::tx_mutator::sign_secp256k1_group(signed_tx, &[0], &adv_key)
+                .context("sign prepended adversary input[0]")?;
+        }
+        let tx_hash: Hash256 = signed_tx.hash().into();
+        let res = self.runtime.chain.submit_tx_raw(signed_tx);
+        self.runtime.chain.tx_mutator().record_external_mutation(
+            if shift_input {
+                "mutated_terminal_shifted_input1"
+            } else {
+                "mutated_terminal_nonstandard_outputs"
+            },
+            res.is_ok(),
+        );
+        res.map_err(|err| anyhow::anyhow!("submit mutated combined terminal tx: {err}"))?;
+        self.runtime.note(format_args!(
+            "chaos mutated combined terminal settlement tx={tx_hash} shift_input={shift_input} extra_data={extra_output_data} balance_first={balance_first} extra_witness={extra_trailing_witness}"
+        ));
+        Ok(tx_hash)
+    }
+
     /// Helper: open a channel, commit a held HTLC from node 0 to node 1, and force-close from 0.
     fn setup_held_force_close_channel(
         &mut self,

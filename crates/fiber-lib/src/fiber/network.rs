@@ -7724,8 +7724,10 @@ where
             PublicNetworkCommand::BroadcastMessages(message) => {
                 #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
                 if let Some(simulation) = &self.core.simulation {
-                    let _ = simulation.broadcast.send(message);
-                    return Ok(());
+                    let _ = simulation.broadcast.send(message.clone());
+                    if state.public.gossip_actor.is_none() {
+                        return Ok(());
+                    }
                 }
                 if let Some(gossip_actor) = state.public.gossip_actor.as_ref() {
                     gossip_actor
@@ -11604,11 +11606,12 @@ where
         if let Some(simulation) = &self.core.simulation {
             let policy = simulation.policy.clone();
             let private_key = simulation.key.clone();
+            let pubkey = private_key.pubkey();
             let features = config.gen_node_features();
             let state_to_be_persisted = self
                 .core
                 .store
-                .get_network_actor_state(&private_key.pubkey())
+                .get_network_actor_state(&pubkey)
                 .unwrap_or_default();
             let fiber = self.core.build_actor_state(
                 &config,
@@ -11629,6 +11632,49 @@ where
                         .expect("valid announced multiaddr")
                 })
                 .collect::<Vec<_>>();
+            let gossip_actor = if let Some(transport) = simulation.gossip_transport.clone() {
+                let mut gossip_config = GossipConfig::from(&config);
+                gossip_config.pubkey = Some(pubkey);
+                gossip_config.gossip_network_maintenance_interval = Duration::from_millis(50);
+                gossip_config.gossip_store_maintenance_interval = Duration::from_millis(50);
+                gossip_config.num_targeted_active_syncing_peers = 8;
+                gossip_config.num_targeted_outbound_passive_syncing_peers = 8;
+                let (gossip_service, gossip_handle) = GossipService::start_simulated(
+                    gossip_config,
+                    self.core.store.clone(),
+                    self.core.chain_actor.clone(),
+                    self.core.chain_client.clone(),
+                    Some(myself.clone()),
+                    myself.get_cell(),
+                    transport,
+                )
+                .await;
+                let graph_subscribing_cursor =
+                    get_latest_startup_broadcast_message_cursor(&self.core.store, Some(&pubkey))
+                        .go_back_for_some_time(MAX_GRAPH_MISSING_BROADCAST_MESSAGE_TIMESTAMP_DRIFT);
+                gossip_service
+                    .get_subscriber()
+                    .subscribe(graph_subscribing_cursor, myself.clone(), |m| {
+                        Some(NetworkActorMessage::new_event(
+                            PublicNetworkEvent::GossipMessageUpdates(m),
+                        ))
+                    })
+                    .await
+                    .expect("subscribe to gossip store updates");
+                let actor = gossip_handle.actor().clone();
+                if let Some(tx) = simulation
+                    .gossip_handle_tx
+                    .lock()
+                    .expect("gossip handle tx lock")
+                    .take()
+                {
+                    let _ = tx.send(gossip_handle);
+                }
+                Some(actor)
+            } else {
+                None
+            };
+            let synced_to_graph = gossip_actor.as_ref().map(|_| false);
             let public = PublicNetworkRuntimeState {
                 state_to_be_persisted,
                 node_name: config.announced_node_name,
@@ -11641,8 +11687,8 @@ where
                 onion_service_token: None,
                 peer_session_map: Default::default(),
                 pending_save_peer_addresses: Default::default(),
-                gossip_actor: None,
-                synced_to_graph: None,
+                gossip_actor,
+                synced_to_graph,
                 max_inbound_peers: config.max_inbound_peers(),
                 min_outbound_peers: config.min_outbound_peers(),
                 enable_peer_reconnect_backoff: false,

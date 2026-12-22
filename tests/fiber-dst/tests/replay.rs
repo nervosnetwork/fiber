@@ -2,7 +2,7 @@
 
 use std::process::{Command, Output};
 
-use fiber_dst::{HardeningProbe, RandomFaultPolicy, Scenario};
+use fiber_dst::{find_scenario_spec, RandomFaultPolicy, Scenario};
 
 fn check_output(output: &Output, case: &str, seed: &str) {
     assert!(
@@ -28,80 +28,27 @@ fn emit_fixture_trace() {
         .parse()
         .expect("numeric seed");
     let path = env::var_os("FIBER_DST_TRACE").expect("trace path");
-    let scenario = match case.as_str() {
-        "watchtower-settlement" => Scenario::WatchtowerSettlement,
-        "watchtower-superseded" => Scenario::WatchtowerSuperseded,
-        "crash-before-ack" => Scenario::CrashBeforeAck,
-        "two-node-faults" => Scenario::TwoNodeFaults,
-        "swarm" => Scenario::Swarm,
-        "faults" => Scenario::Faults,
-        "multihop" => Scenario::Multihop,
-        "mpp" => Scenario::Mpp,
-        "funding-abort-recovery" => Scenario::FundingAbortRecovery,
-        "funding-signature-replay" => Scenario::FundingSignatureReplay,
-        "parallel-funding" => Scenario::ParallelFunding { mixed: false },
-        "channel-id-rewrite-sync" => Scenario::ChannelIdRewrite {
-            after_commit: false,
-        },
-        "channel-id-rewrite-crash" => Scenario::ChannelIdRewrite { after_commit: true },
-        "parallel-funding-cleanup" => Scenario::ParallelFundingCleanup,
-        "parallel-funding-abort" => Scenario::ParallelFunding { mixed: true },
-        "lsp-offline-delivery" => Scenario::LspOfflineDelivery,
-        "lsp-signer-faults" => Scenario::LspSignerFaults,
-        "single-path-double-pay" => Scenario::SinglePathDoublePay,
-        "lsp-signer-adversarial" => Scenario::LspSignerAdversarial,
-        "force-close-adversarial" => Scenario::ForceCloseAdversarial,
-        "udt-multihop" => Scenario::UdtMultihop,
-        "liveness-hang-auto-force-close" => Scenario::LivenessHangAndAutoForceClose,
-        "sdk-permanent-refusal-escape" => Scenario::SdkPermanentRefusalAndEscape,
-        "shutdown-escalation-race" => Scenario::ShutdownEscalationAndRace,
-        "peer-protocol-dos-flood" => Scenario::PeerProtocolDosAndFlood,
-        "lsp-rpc-buffer-dos" => Scenario::LspRpcAndBufferDos,
-        "byzantine-stale-tamper" => Scenario::ByzantineStaleAndTamper,
-        "adversarial-exhaustion-races" => Scenario::AdversarialExhaustionAndRaces,
-        "lsp-adversarial-exhaustion" => Scenario::LspAdversarialExhaustion,
-        "protocol-state-machine-fuzz" => Scenario::ProtocolStateMachineFuzz,
-        "hardening-split-write-hold-crash" => {
-            Scenario::HardeningProbe(HardeningProbe::SplitWriteHoldCrash)
+    let scenario = if let Some(spec) = find_scenario_spec(&case) {
+        spec.scenario
+    } else if let Some(rest) = case.strip_prefix("legacy-random:") {
+        let parts: Vec<_> = rest.split(':').collect();
+        assert_eq!(parts.len(), 3, "invalid legacy-random fixture {case}");
+        let payments = parts[0].parse().expect("legacy-random payments");
+        let phases = parts[1].parse().expect("legacy-random phases");
+        let fault_policy = match parts[2] {
+            "windows" => RandomFaultPolicy::Windows,
+            "continuous" => RandomFaultPolicy::Continuous,
+            "payments" => RandomFaultPolicy::Payments,
+            p => panic!("unknown fault policy {p}"),
+        };
+        Scenario::Random {
+            payments,
+            phases,
+            fault_policy,
+            lsp: false,
         }
-        "hardening-offer-collision-watchtower" => {
-            Scenario::HardeningProbe(HardeningProbe::OfferCollisionWatchtower)
-        }
-        "hardening-manual-accept-default-ttl" => {
-            Scenario::HardeningProbe(HardeningProbe::ManualAcceptDefaultTtl)
-        }
-        "hardening-offline-syncing-no-false-close" => {
-            Scenario::HardeningProbe(HardeningProbe::OfflineSyncingDisconnectNoFalseForceClose)
-        }
-        "hardening-same-number-resign-deadline" => {
-            Scenario::HardeningProbe(HardeningProbe::SameNumberResignPreservesDeadline)
-        }
-        "hardening-finalized-hosted-tenant-idle" => {
-            Scenario::HardeningProbe(HardeningProbe::FinalizedForceCloseHostedTenantIdle)
-        }
-        "subsystem-suite" => Scenario::SubsystemSuite,
-        "lsp-cross-tenant-delivery-isolation" => Scenario::LspCrossTenantDeliveryIsolation,
-        "lsp-active-tenant-lru-eviction" => Scenario::LspActiveTenantLruEviction,
-        "rpc-watchtower-notify-spoofing" => Scenario::RpcWatchtowerNotifySpoofing,
-        other if other.starts_with("legacy-random:") => {
-            let parts: Vec<_> = other.split(':').collect();
-            assert_eq!(parts.len(), 4, "invalid legacy-random fixture {other}");
-            let payments = parts[1].parse().expect("legacy-random payments");
-            let phases = parts[2].parse().expect("legacy-random phases");
-            let fault_policy = match parts[3] {
-                "windows" => RandomFaultPolicy::Windows,
-                "continuous" => RandomFaultPolicy::Continuous,
-                "payments" => RandomFaultPolicy::Payments,
-                p => panic!("unknown fault policy {p}"),
-            };
-            Scenario::Random {
-                payments,
-                phases,
-                fault_policy,
-                lsp: false,
-            }
-        }
-        _ => panic!("unknown replay fixture {case}"),
+    } else {
+        panic!("unknown replay fixture {case}");
     };
     let trace = fiber_dst::run(scenario, seed).expect("run replay fixture");
     fs::write(path, trace.join("\n")).expect("write fixture trace");

@@ -3,22 +3,38 @@ fn main() -> anyhow::Result<()> {
     use anyhow::{bail, Context};
     use fiber_dst::{
         load_corpus, parse_fixture_scenario, run_coverage_fixture, run_with_report,
-        shrink_random_seed, RandomFaultPolicy, Scenario,
+        shrink_random_seed, shrink_random_seed_ddmin, with_fault_profile_override,
+        with_schedule_filter, FaultProfile, RandomFaultPolicy, Scenario, ScheduleFilter,
     };
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     const USAGE: &str = "\
 usage:
-  fiber-dst random [seed] [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--report-json PATH] [--assert-coverage]
+  fiber-dst random [seed] [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--fault-profile P] [--only-payments CSV] [--only-faults CSV] [--report-json PATH] [--assert-coverage]
   fiber-dst fixture <name> [seed] [--report-json PATH] [--assert-coverage]
-  fiber-dst shrink <seed> [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp]
+  fiber-dst shrink <seed> [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--ddmin]
+  fiber-dst sweep <runs> [start-seed] [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp]
   fiber-dst corpus [PATH] [--fixtures-only] [--assert-coverage]";
+
+    fn parse_csv_indices(raw: &str) -> anyhow::Result<BTreeSet<usize>> {
+        let mut set = BTreeSet::new();
+        for part in raw.split(',').filter(|s| !s.trim().is_empty()) {
+            set.insert(
+                part.trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("invalid index {part} in {raw}"))?,
+            );
+        }
+        Ok(set)
+    }
 
     let mut args = std::env::args().skip(1);
     let subcommand = match args.next().as_deref() {
         Some("random") => "random",
         Some("fixture") => "fixture",
         Some("shrink") => "shrink",
+        Some("sweep") => "sweep",
         Some("corpus") => "corpus",
         Some("--help" | "-h") => {
             println!("{USAGE}");
@@ -129,10 +145,15 @@ usage:
     }
 
     let mut seed = None;
+    let mut sweep_runs: Option<usize> = None;
     let mut payments = 128;
     let mut phases = 8;
     let mut fault_policy = RandomFaultPolicy::Windows;
     let mut lsp = true;
+    let mut ddmin = false;
+    let mut fault_profile_override: Option<FaultProfile> = None;
+    let mut only_payments: Option<BTreeSet<usize>> = None;
+    let mut only_faults: Option<BTreeSet<usize>> = None;
     let mut report_json: Option<PathBuf> = None;
     let mut assert_coverage = false;
     while let Some(arg) = args.next() {
@@ -160,6 +181,25 @@ usage:
             "--no-lsp" => {
                 lsp = false;
             }
+            "--ddmin" => {
+                ddmin = true;
+            }
+            "--fault-profile" => {
+                let raw = args.next().context("provide a value for --fault-profile")?;
+                fault_profile_override = Some(FaultProfile::parse(&raw)?);
+            }
+            "--only-payments" => {
+                let raw = args
+                    .next()
+                    .context("provide CSV indices for --only-payments")?;
+                only_payments = Some(parse_csv_indices(&raw)?);
+            }
+            "--only-faults" => {
+                let raw = args
+                    .next()
+                    .context("provide CSV indices for --only-faults")?;
+                only_faults = Some(parse_csv_indices(&raw)?);
+            }
             "--report-json" => {
                 report_json = Some(PathBuf::from(
                     args.next().context("provide a path for --report-json")?,
@@ -172,6 +212,12 @@ usage:
                 println!("{USAGE}");
                 return Ok(());
             }
+            _ if !arg.starts_with('-') && subcommand == "sweep" && sweep_runs.is_none() => {
+                sweep_runs = Some(
+                    arg.parse::<usize>()
+                        .with_context(|| format!("invalid sweep run count {arg}"))?,
+                );
+            }
             _ if !arg.starts_with('-') && seed.is_none() => {
                 seed = Some(
                     arg.parse::<u64>()
@@ -182,12 +228,80 @@ usage:
         }
     }
 
+    if subcommand == "sweep" {
+        let runs = sweep_runs.context("sweep requires <runs>")?;
+        let start_seed = seed.unwrap_or(1);
+        let policy_flag = match fault_policy {
+            RandomFaultPolicy::Windows => "",
+            RandomFaultPolicy::Continuous => " --chaos",
+            RandomFaultPolicy::Payments => " --chaos-payments",
+        };
+        let lsp_flag = if lsp { "" } else { " --no-lsp" };
+        let mut carried_zero_hits: Vec<String> = Vec::new();
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+        for idx in 0..runs {
+            let cur_seed = start_seed.wrapping_add(idx as u64);
+            let chosen_profile = FaultProfile::choose_coverage_guided(cur_seed, &carried_zero_hits);
+            let cmd = format!(
+                "fiber-dst random {cur_seed} --payments {payments} --phases {phases}{policy_flag}{lsp_flag} --fault-profile {}",
+                chosen_profile.as_str()
+            );
+            let res = with_fault_profile_override(Some(chosen_profile), || {
+                run_with_report(
+                    Scenario::Random {
+                        payments,
+                        phases,
+                        fault_policy,
+                        lsp,
+                    },
+                    cur_seed,
+                )
+            });
+            match res {
+                Ok(output) => {
+                    passed += 1;
+                    carried_zero_hits = output
+                        .report
+                        .zero_hit_probes()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    println!(
+                        "PASS seed={cur_seed} profile={} zero_hits={} state_digest={}",
+                        chosen_profile.as_str(),
+                        carried_zero_hits.len(),
+                        output.report.state_digest
+                    );
+                }
+                Err(err) => {
+                    failed += 1;
+                    eprintln!("FAIL {cmd}\n  error: {}", err.root_cause());
+                }
+            }
+        }
+        println!("SWEEP summary: passed={passed} failed={failed} total={runs}");
+        if failed > 0 {
+            bail!("sweep finished with {failed} failing seed(s)");
+        }
+        return Ok(());
+    }
+
     if subcommand == "shrink" {
         let seed = seed.context("shrink requires an explicit numeric <seed>")?;
-        let shrunk = shrink_random_seed(seed, payments, phases, fault_policy, lsp)?;
-        println!("minimal_command: {}", shrunk.cli_command());
-        println!("attempts: {}", shrunk.attempts);
-        println!("error: {}", shrunk.error);
+        if ddmin {
+            let shrunk = shrink_random_seed_ddmin(seed, payments, phases, fault_policy, lsp)?;
+            println!("minimal_command: {}", shrunk.cli_command());
+            println!("attempts: {}", shrunk.base.attempts + shrunk.ddmin_attempts);
+            println!("payment_indices: {:?}", shrunk.payment_indices);
+            println!("fault_indices: {:?}", shrunk.fault_indices);
+            println!("error: {}", shrunk.base.error);
+        } else {
+            let shrunk = shrink_random_seed(seed, payments, phases, fault_policy, lsp)?;
+            println!("minimal_command: {}", shrunk.cli_command());
+            println!("attempts: {}", shrunk.attempts);
+            println!("error: {}", shrunk.error);
+        }
         return Ok(());
     }
 
@@ -204,16 +318,31 @@ usage:
         RandomFaultPolicy::Payments => " --chaos-payments",
     };
     let lsp_flag = if lsp { "" } else { " --no-lsp" };
-    eprintln!("fiber-dst random {seed} --payments {payments} --phases {phases}{policy}{lsp_flag}");
-    let output = run_with_report(
-        Scenario::Random {
-            payments,
-            phases,
-            fault_policy,
-            lsp,
-        },
-        seed,
-    )?;
+    let profile_flag = fault_profile_override
+        .map(|p| format!(" --fault-profile {}", p.as_str()))
+        .unwrap_or_default();
+    eprintln!(
+        "fiber-dst random {seed} --payments {payments} --phases {phases}{policy}{lsp_flag}{profile_flag}"
+    );
+    let schedule_filter =
+        (only_payments.is_some() || only_faults.is_some()).then_some(ScheduleFilter {
+            allowed_payment_indices: only_payments,
+            allowed_fault_indices: only_faults,
+        });
+    let (output, _) = with_schedule_filter(schedule_filter, || {
+        with_fault_profile_override(fault_profile_override, || {
+            run_with_report(
+                Scenario::Random {
+                    payments,
+                    phases,
+                    fault_policy,
+                    lsp,
+                },
+                seed,
+            )
+        })
+    });
+    let output = output?;
     for event in &output.trace {
         println!("{event}");
     }

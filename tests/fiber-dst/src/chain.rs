@@ -31,6 +31,7 @@ use fnn::watchtower::{WatchtowerActor, WatchtowerChain, WatchtowerMessage, Watch
 use ractor::{Actor, ActorRef};
 
 use crate::chain_fault::{ChainEndpoint, SimulatedChainAccess};
+use crate::tx_mutator::{OnChainTxMutator, TxMutatorStats};
 use crate::watchtower_chain::{live_cells, SimulatedChainClock, SimulatedWatchtowerChain};
 
 /// Chain state shared by all simulated nodes and retained across host crashes.
@@ -41,6 +42,7 @@ pub struct SimulatedChain {
     mempool_delay_steps: Arc<AtomicUsize>,
     watchtower_rbf_probe_enabled: bool,
     watchtower_rbf_rejection: Arc<Mutex<Option<WatchtowerRbfRejection>>>,
+    tx_mutator: OnChainTxMutator,
 }
 
 impl Default for SimulatedChain {
@@ -54,12 +56,36 @@ impl Default for SimulatedChain {
             mempool_delay_steps: Arc::new(AtomicUsize::new(0)),
             watchtower_rbf_probe_enabled: false,
             watchtower_rbf_rejection: Arc::default(),
+            tx_mutator: OnChainTxMutator::default(),
         }
     }
 }
 
 impl SimulatedChain {
+    /// Enable probabilistic, contract-gated on-chain transaction mutation for this run.
+    pub fn enable_tx_mutator(&self, seed: u64) {
+        self.tx_mutator.enable(seed);
+    }
+
+    pub fn tx_mutator(&self) -> &OnChainTxMutator {
+        &self.tx_mutator
+    }
+
+    pub fn tx_mutator_stats(&self) -> TxMutatorStats {
+        self.tx_mutator.stats()
+    }
+
+    /// Take or mint a spendable adversary wallet cell on the simulated chain.
+    pub fn take_or_mint_adversary_cell(&self, min_shannons: u64) -> (OutPoint, u64) {
+        self.clock.activate();
+        crate::tx_mutator::take_or_mint_adversary_cell(
+            &mut self.state.write().unwrap(),
+            min_shannons,
+        )
+    }
+
     /// Start a Fiber node connected to this shared simulated chain.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_node(
         &self,
         config: FiberConfig,
@@ -68,7 +94,9 @@ impl SimulatedChain {
         store: Store,
         access: SimulatedChainAccess,
         control: Arc<dyn fnn::fiber::network::P2pServiceControl>,
+        gossip_transport: Option<Arc<dyn fnn::fiber::gossip::SimulatedGossipTransport>>,
     ) -> anyhow::Result<SimulatedNode> {
+        access.attach_tx_mutator(self.state.clone(), self.tx_mutator.clone());
         fnn::simulation::start_node(
             config,
             private_key,
@@ -78,6 +106,7 @@ impl SimulatedChain {
             Box::new(access.clone()),
             Arc::new(access),
             control,
+            gossip_transport,
         )
         .await
     }
@@ -97,6 +126,7 @@ impl SimulatedChain {
             self.clock.clone(),
             access.clone(),
             signer,
+            self.tx_mutator.clone(),
             can_submit,
         )?;
         let signer = chain.signer();
@@ -256,8 +286,17 @@ impl SimulatedChain {
         self.state.write().unwrap().arm_tx_pool_conflict(hash);
     }
 
-    /// Submit a transaction directly through `MockChainState::submit_transaction`.
+    /// Submit a transaction directly through `MockChainState::submit_transaction`
+    /// (passing through the probabilistic contract-gated tx mutator when enabled).
     pub fn submit_tx(&self, tx: TransactionView) -> Result<(), ckb_sdk::RpcError> {
+        let mut state = self.state.write().unwrap();
+        self.tx_mutator.submit_with_mutation(&mut state, tx, None)?;
+        Ok(())
+    }
+
+    /// Submit a transaction directly without further mutator wrapping (used by
+    /// already-mutated adversarial settlement builders that record their own telemetry).
+    pub fn submit_tx_raw(&self, tx: TransactionView) -> Result<(), ckb_sdk::RpcError> {
         self.state.write().unwrap().submit_transaction(tx)
     }
 
@@ -406,6 +445,9 @@ impl SimulatedChain {
             return false;
         };
         !live_cells(&state).into_iter().any(|cell| {
+            if self.tx_mutator.is_spam_outpoint(&cell.out_point) {
+                return false;
+            }
             let lock = cell.output.lock();
             lock.code_hash() == commitment_lock.code_hash()
                 && lock.hash_type() == commitment_lock.hash_type()
@@ -439,9 +481,12 @@ impl SimulatedChain {
             .iter()
             .filter(|(_, response)| {
                 response.transaction.as_ref().is_some_and(|tx| {
-                    tx.outputs()
-                        .into_iter()
-                        .any(|output| output.lock() == *lock)
+                    tx.outputs().into_iter().enumerate().any(|(idx, output)| {
+                        output.lock() == *lock
+                            && !self
+                                .tx_mutator
+                                .is_spam_outpoint(&OutPoint::new(tx.hash(), idx as u32))
+                    })
                 })
             })
             .map(|(hash, response)| (*hash, matches!(response.tx_status, TxStatus::Committed(..))))
@@ -583,14 +628,13 @@ impl SimulatedChain {
     /// Submit a raw signed transaction directly to the shared simulated chain.
     #[allow(dead_code)]
     pub fn submit_raw_transaction(&self, tx: TransactionView) -> anyhow::Result<Hash256> {
-        let hash: Hash256 = tx.hash().into();
+        let orig_hash: Hash256 = tx.hash().into();
         self.clock.activate();
-        self.state
-            .write()
-            .unwrap()
-            .submit_transaction(tx)
-            .map_err(|error| anyhow::anyhow!("submit_raw_transaction({hash}): {error}"))?;
-        Ok(hash)
+        let committed = self
+            .tx_mutator
+            .submit_with_mutation(&mut self.state.write().unwrap(), tx, None)
+            .map_err(|error| anyhow::anyhow!("submit_raw_transaction({orig_hash}): {error}"))?;
+        Ok(committed.hash().into())
     }
 
     /// Consume a live `Secp256k1Lock` cell in a competing confirmed transaction (for testing

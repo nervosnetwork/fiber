@@ -13,7 +13,7 @@ use crate::harness::{Harness, HarnessOptions, LspSetup, EPOCH, TICK};
 use crate::host::Trace;
 use crate::tower::TowerMode;
 
-use self::faults::FaultProfile;
+pub use self::faults::{with_fault_profile_override, FaultProfile};
 
 mod adversarial;
 mod byzantine;
@@ -32,6 +32,7 @@ mod onchain;
 mod real_funding;
 mod review_repros;
 mod routes;
+pub mod spec;
 mod subsystems;
 mod swarm;
 mod two_node;
@@ -115,13 +116,14 @@ impl InWaveChainFaultScheduler {
                 1 => InWaveChainFaultTarget::Tower(tower),
                 _ => InWaveChainFaultTarget::Both { node, tower },
             };
-            let fault = match idx % 3 {
+            let fault = match idx % 4 {
                 0 => crate::chain_fault::ChainFault::Slow(Duration::from_millis(
                     rng.random_range(15..=40),
                 )),
                 1 => crate::chain_fault::ChainFault::Timeout(Duration::from_millis(
                     rng.random_range(15..=30),
                 )),
+                2 => crate::chain_fault::ChainFault::IndexerLag(rng.random_range(1..=6)),
                 _ => crate::chain_fault::ChainFault::Offline,
             };
             bursts.push(InWaveChainFaultBurst {
@@ -775,6 +777,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     },
                     store_channel_cache_capacity: matches!(scenario, Scenario::SubsystemSuite)
                         .then_some(0),
+                    disk_backed_storage: matches!(scenario, Scenario::SubsystemSuite),
                     lsp,
                 };
                 let mut runtime = if shared_watchtower.is_some() {

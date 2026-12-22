@@ -34,6 +34,7 @@ use fnn::fiber_types::{Hash256, Privkey};
 use fnn::watchtower::WatchtowerChain;
 
 use crate::chain_fault::{ChainEndpoint, SimulatedChainAccess};
+use crate::tx_mutator::OnChainTxMutator;
 
 const BLOCK_MS: u64 = 5;
 const BLOCKS_PER_EPOCH: u64 = 10;
@@ -213,6 +214,8 @@ pub(crate) struct SimulatedWatchtowerChain {
     clock: Arc<SimulatedChainClock>,
     access: SimulatedChainAccess,
     signer: LocalSigner,
+    signer_privkey: Privkey,
+    tx_mutator: OnChainTxMutator,
     can_submit: bool,
 }
 
@@ -222,8 +225,10 @@ impl SimulatedWatchtowerChain {
         clock: Arc<SimulatedChainClock>,
         access: SimulatedChainAccess,
         key: Privkey,
+        tx_mutator: OnChainTxMutator,
         can_submit: bool,
     ) -> anyhow::Result<Self> {
+        let signer_privkey = key.clone();
         let signer = LocalSigner::new(key.into());
         if can_submit {
             let lock = get_script_by_contract(Contract::Secp256k1Lock, signer.pubkey_hash());
@@ -245,6 +250,8 @@ impl SimulatedWatchtowerChain {
             clock,
             access,
             signer,
+            signer_privkey,
+            tx_mutator,
             can_submit,
         })
     }
@@ -450,6 +457,8 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
         hash: H256,
     ) -> Result<Option<TransactionWithStatusResponse>, RpcError> {
         self.before("get_transaction").await?;
+        let lag = self.access.indexer_lag_blocks();
+        let visible_tip = (lag > 0).then(|| self.clock.tip().number().saturating_sub(lag));
         Ok(self
             .state
             .read()
@@ -460,6 +469,9 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
                 let TxStatus::Committed(block, ref hash, index) = record.tx_status else {
                     return None;
                 };
+                if visible_tip.is_some_and(|tip_num| block > tip_num) {
+                    return None;
+                }
                 Some(TransactionWithStatusResponse {
                     transaction: record.transaction.clone().map(|tx| {
                         ckb_jsonrpc_types::ResponseFormat::json(
@@ -481,7 +493,13 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
 
     async fn get_tip_header(&self) -> Result<HeaderView, RpcError> {
         self.before("get_tip_header").await?;
-        let tip = self.clock.tip();
+        let lag = self.access.indexer_lag_blocks();
+        let tip = if lag > 0 {
+            let current_num = self.clock.tip().number();
+            self.clock.header(current_num.saturating_sub(lag))
+        } else {
+            self.clock.tip()
+        };
         self.clock
             .watchtower_headers
             .write()
@@ -569,13 +587,22 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
             // pagination loop and hits the targeted mid-pagination RPC fault (a1550c68).
             effective_limit = 1;
         }
-        Ok(simulated_transactions(
+        let mut page = simulated_transactions(
             &self.state.read().unwrap(),
             &key,
             order,
             effective_limit,
             after,
-        ))
+        );
+        let lag = self.access.indexer_lag_blocks();
+        if lag > 0 {
+            let visible_tip = self.clock.tip().number().saturating_sub(lag);
+            page.objects.retain(|tx| match tx {
+                Tx::Ungrouped(u) => u.block_number.value() <= visible_tip,
+                Tx::Grouped(g) => g.block_number.value() <= visible_tip,
+            });
+        }
+        Ok(page)
     }
 
     async fn send_transaction(
@@ -591,9 +618,12 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
         self.before("send_transaction").await?;
         let tx: Transaction = tx.into();
         let tx = tx.into_view();
-        let hash = tx.hash().into();
-        self.state.write().unwrap().submit_transaction(tx)?;
-        Ok(hash)
+        let committed = self.tx_mutator.submit_with_mutation(
+            &mut self.state.write().unwrap(),
+            tx,
+            Some(&self.signer_privkey),
+        )?;
+        Ok(committed.hash().into())
     }
 }
 

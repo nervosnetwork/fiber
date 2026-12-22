@@ -1,11 +1,211 @@
 //! Deterministic random-seed shrinker and regression corpus loader for `fiber-dst`.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 
-use crate::{run_with_report, HardeningProbe, RandomFaultPolicy, Scenario};
+use crate::{run_with_report, RandomFaultPolicy, Scenario};
+
+/// Optional event-level subset filter used by `ddmin` shrinking and `--only-payments` /
+/// `--only-faults` CLI flags to isolate minimal failing payment orders and fault slots.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScheduleFilter {
+    pub allowed_payment_indices: Option<BTreeSet<usize>>,
+    pub allowed_fault_indices: Option<BTreeSet<usize>>,
+}
+
+#[derive(Default)]
+struct ScheduleFilterState {
+    filter: Option<ScheduleFilter>,
+    fault_events_seen: usize,
+}
+
+thread_local! {
+    static SCHEDULE_FILTER: RefCell<ScheduleFilterState> = RefCell::default();
+}
+
+/// Run `f` under an active [`ScheduleFilter`], returning both `f`'s result and the number of
+/// fault injection slots encountered during the run.
+pub fn with_schedule_filter<R>(
+    filter: Option<ScheduleFilter>,
+    f: impl FnOnce() -> R,
+) -> (R, usize) {
+    struct Guard(ScheduleFilterState);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SCHEDULE_FILTER.with(|slot| *slot.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let prev = SCHEDULE_FILTER.with(|slot| {
+        std::mem::replace(
+            &mut *slot.borrow_mut(),
+            ScheduleFilterState {
+                filter,
+                fault_events_seen: 0,
+            },
+        )
+    });
+    let _guard = Guard(prev);
+    let result = f();
+    let seen = SCHEDULE_FILTER.with(|slot| slot.borrow().fault_events_seen);
+    (result, seen)
+}
+
+/// Filter a payment order sequence against the active [`ScheduleFilter::allowed_payment_indices`].
+pub(crate) fn filter_payment_orders<T>(orders: impl IntoIterator<Item = T>) -> Vec<T> {
+    let orders: Vec<T> = orders.into_iter().collect();
+    SCHEDULE_FILTER.with(|slot| {
+        let state = slot.borrow();
+        let Some(allowed) = state
+            .filter
+            .as_ref()
+            .and_then(|f| f.allowed_payment_indices.as_ref())
+        else {
+            return orders;
+        };
+        orders
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, order)| allowed.contains(&idx).then_some(order))
+            .collect()
+    })
+}
+
+/// Record one fault-window slot and return whether it is allowed to fire under the active
+/// [`ScheduleFilter::allowed_fault_indices`].
+pub(crate) fn next_fault_event_allowed() -> bool {
+    SCHEDULE_FILTER.with(|slot| {
+        let mut state = slot.borrow_mut();
+        let idx = state.fault_events_seen;
+        state.fault_events_seen = state.fault_events_seen.saturating_add(1);
+        state
+            .filter
+            .as_ref()
+            .and_then(|f| f.allowed_fault_indices.as_ref())
+            .is_none_or(|allowed| allowed.contains(&idx))
+    })
+}
+
+/// Event-level `ddmin` shrink result minimizing both coarse parameters and exact payment/fault
+/// index subsets while preserving the original failure signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DdminShrinkResult {
+    pub base: ShrinkResult,
+    pub payment_indices: Vec<usize>,
+    pub fault_indices: Vec<usize>,
+    pub ddmin_attempts: usize,
+}
+
+impl DdminShrinkResult {
+    /// Emit a copy-pasteable `fiber-dst random ...` reproduction command including any
+    /// narrowed `--only-payments` / `--only-faults` subsets.
+    pub fn cli_command(&self) -> String {
+        let mut cmd = self.base.cli_command();
+        if !self.payment_indices.is_empty() && self.payment_indices.len() < self.base.payments {
+            let csv = self
+                .payment_indices
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            cmd.push_str(&format!(" --only-payments {csv}"));
+        }
+        if !self.fault_indices.is_empty() {
+            let csv = self
+                .fault_indices
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            cmd.push_str(&format!(" --only-faults {csv}"));
+        }
+        cmd
+    }
+}
+
+/// Run coarse parameter shrinking followed by event-level Zeller `ddmin` over payment order
+/// indices and fault-window slots.
+pub fn shrink_random_seed_ddmin(
+    seed: u64,
+    initial_payments: usize,
+    initial_phases: usize,
+    initial_policy: RandomFaultPolicy,
+    initial_lsp: bool,
+) -> Result<DdminShrinkResult> {
+    let base = shrink_random_seed(
+        seed,
+        initial_payments,
+        initial_phases,
+        initial_policy,
+        initial_lsp,
+    )?;
+    let scenario = Scenario::Random {
+        payments: base.payments,
+        phases: base.phases,
+        fault_policy: base.fault_policy,
+        lsp: base.lsp,
+    };
+    let mut ddmin_attempts = 0usize;
+
+    // 1. Shrink payment order indices via ddmin.
+    let all_payments: Vec<usize> = (0..base.payments).collect();
+    let payment_indices = if all_payments.len() >= 2 {
+        match shrink_sequence_ddmin(&all_payments, |subset| {
+            let filter = ScheduleFilter {
+                allowed_payment_indices: Some(subset.iter().copied().collect()),
+                allowed_fault_indices: None,
+            };
+            let (res, _) = with_schedule_filter(Some(filter), || run_with_report(scenario, seed));
+            res.map(|_| ())
+        }) {
+            Ok(dd) => {
+                ddmin_attempts += dd.attempts;
+                dd.minimal
+            }
+            Err(_) => all_payments,
+        }
+    } else {
+        all_payments
+    };
+
+    // 2. Measure fault-window count under the shrunk payment set, then ddmin fault slots.
+    let payment_filter: BTreeSet<usize> = payment_indices.iter().copied().collect();
+    let (_, fault_count) = with_schedule_filter(
+        Some(ScheduleFilter {
+            allowed_payment_indices: Some(payment_filter.clone()),
+            allowed_fault_indices: None,
+        }),
+        || run_with_report(scenario, seed),
+    );
+    let fault_indices = if fault_count >= 2 {
+        let all_faults: Vec<usize> = (0..fault_count).collect();
+        match shrink_sequence_ddmin(&all_faults, |subset| {
+            let filter = ScheduleFilter {
+                allowed_payment_indices: Some(payment_filter.clone()),
+                allowed_fault_indices: Some(subset.iter().copied().collect()),
+            };
+            let (res, _) = with_schedule_filter(Some(filter), || run_with_report(scenario, seed));
+            res.map(|_| ())
+        }) {
+            Ok(dd) => {
+                ddmin_attempts += dd.attempts;
+                dd.minimal
+            }
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    Ok(DdminShrinkResult {
+        base,
+        payment_indices,
+        fault_indices,
+        ddmin_attempts,
+    })
+}
 
 /// Minimized reproduction parameters produced by [`shrink_random_seed`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -444,155 +644,12 @@ pub struct CorpusEntry {
 }
 
 /// Resolve a named DST fixture string (matching `tests/replay.rs`) into a [`Scenario`].
+/// Parse a fixture scenario name into a [`Scenario`] via the canonical [`crate::SCENARIO_SPECS`]
+/// registry.
 pub fn parse_fixture_scenario(name: &str) -> Result<Scenario> {
-    Ok(match name {
-        "watchtower-settlement" => Scenario::WatchtowerSettlement,
-        "watchtower-superseded" => Scenario::WatchtowerSuperseded,
-        "crash-before-ack" => Scenario::CrashBeforeAck,
-        "two-node-faults" => Scenario::TwoNodeFaults,
-        "swarm" => Scenario::Swarm,
-        "faults" => Scenario::Faults,
-        "multihop" => Scenario::Multihop,
-        "mpp" => Scenario::Mpp,
-        "funding-abort-recovery" => Scenario::FundingAbortRecovery,
-        "funding-signature-replay" => Scenario::FundingSignatureReplay,
-        "parallel-funding" => Scenario::ParallelFunding { mixed: false },
-        "channel-id-rewrite-sync" => Scenario::ChannelIdRewrite {
-            after_commit: false,
-        },
-        "channel-id-rewrite-crash" => Scenario::ChannelIdRewrite { after_commit: true },
-        "parallel-funding-cleanup" => Scenario::ParallelFundingCleanup,
-        "parallel-funding-abort" => Scenario::ParallelFunding { mixed: true },
-        "lsp-offline-delivery" => Scenario::LspOfflineDelivery,
-        "lsp-signer-faults" => Scenario::LspSignerFaults,
-        "single-path-double-pay" => Scenario::SinglePathDoublePay,
-        "lsp-signer-adversarial" => Scenario::LspSignerAdversarial,
-        "force-close-adversarial" => Scenario::ForceCloseAdversarial,
-        "udt-multihop" => Scenario::UdtMultihop,
-        "liveness-hang-auto-force-close" => Scenario::LivenessHangAndAutoForceClose,
-        "sdk-permanent-refusal-escape" => Scenario::SdkPermanentRefusalAndEscape,
-        "shutdown-escalation-race" => Scenario::ShutdownEscalationAndRace,
-        "peer-protocol-dos-flood" => Scenario::PeerProtocolDosAndFlood,
-        "gossip-net-security-regressions" => Scenario::GossipNetSecurityRegressions,
-        "network-types-security-regressions" => Scenario::NetworkTypesSecurityRegressions,
-        "lsp-rpc-buffer-dos" => Scenario::LspRpcAndBufferDos,
-        "byzantine-stale-tamper" => Scenario::ByzantineStaleAndTamper,
-        "adversarial-exhaustion-races" => Scenario::AdversarialExhaustionAndRaces,
-        "lsp-adversarial-exhaustion" => Scenario::LspAdversarialExhaustion,
-        "protocol-state-machine-fuzz" => Scenario::ProtocolStateMachineFuzz,
-        "subsystem-suite" => Scenario::SubsystemSuite,
-        "historical-p0" => Scenario::HistoricalP0Regressions,
-        "lsp-cross-tenant-delivery-isolation" => Scenario::LspCrossTenantDeliveryIsolation,
-        "lsp-active-tenant-lru-eviction" => Scenario::LspActiveTenantLruEviction,
-        "rpc-watchtower-notify-spoofing" => Scenario::RpcWatchtowerNotifySpoofing,
-        "watchtower-terminal-sweep-pending-htlc" => Scenario::WatchtowerTerminalSweepPendingHtlc,
-        "watchtower-combined-terminal-witness" => Scenario::WatchtowerCombinedTerminalWitness,
-        "cch-zero-cltv-limit" => Scenario::CchZeroCltvLimit,
-        "cch-payment-source-isolation" => Scenario::CchPaymentSourceIsolation,
-        "cch-tracker-starvation-and-receive-nonblocking" => {
-            Scenario::CchTrackerStarvationAndReceiveNonblocking
-        }
-        "amountless-mpp-partial-onchain" => Scenario::AmountlessMppPartialOnchain,
-        "hold-expiry-split-write-crash" => Scenario::HoldExpirySplitWriteCrash,
-        "cch-restart-accepted-eviction" => Scenario::CchRestartAcceptedEviction,
-        "cch-send-btc-force-close-reorg" => Scenario::CchSendBtcForceCloseReorg,
-        "gossip-stale-spent-announcement" => Scenario::GossipStaleSpentAnnouncement,
-        "lsp-eviction-start-failure" => Scenario::LspEvictionStartFailure,
-        "onchain-watchtower-reorg-resweep" => Scenario::OnchainWatchtowerReorgResweep,
-        "onchain-timeout-preimage-race" => Scenario::OnchainTimeoutPreimageRace,
-        "write-boundary-sweep" => Scenario::WriteBoundarySweep,
-        "hardening-split-write-hold-crash" => {
-            Scenario::HardeningProbe(HardeningProbe::SplitWriteHoldCrash)
-        }
-        "hardening-offer-collision-watchtower" => {
-            Scenario::HardeningProbe(HardeningProbe::OfferCollisionWatchtower)
-        }
-        "hardening-manual-accept-default-ttl" => {
-            Scenario::HardeningProbe(HardeningProbe::ManualAcceptDefaultTtl)
-        }
-        "hardening-offline-syncing-no-false-close" => {
-            Scenario::HardeningProbe(HardeningProbe::OfflineSyncingDisconnectNoFalseForceClose)
-        }
-        "hardening-same-number-resign-deadline" => {
-            Scenario::HardeningProbe(HardeningProbe::SameNumberResignPreservesDeadline)
-        }
-        "hardening-finalized-hosted-tenant-idle" => {
-            Scenario::HardeningProbe(HardeningProbe::FinalizedForceCloseHostedTenantIdle)
-        }
-        "hardening-upstream-force-close-preimage-relay" => {
-            Scenario::HardeningProbe(HardeningProbe::UpstreamForceClosePreimageRelay)
-        }
-        "hardening-coop-close-reorg-preserves-watch" => {
-            Scenario::HardeningProbe(HardeningProbe::CoopCloseReorgPreservesWatch)
-        }
-        "hardening-mpp-split-write-hold-recovery" => {
-            Scenario::HardeningProbe(HardeningProbe::MppSplitWriteHoldRecovery)
-        }
-        "hardening-independent-commit-shutdown-deadlines" => {
-            Scenario::HardeningProbe(HardeningProbe::IndependentCommitAndShutdownDeadlines)
-        }
-        "hardening-external-signer-resign-deadline" => {
-            Scenario::HardeningProbe(HardeningProbe::ExternalSignerResignPreservesDeadline)
-        }
-        "hardening-hosted-tenant-pending-delivery-eviction" => {
-            Scenario::HardeningProbe(HardeningProbe::HostedTenantPendingDeliveryBlocksEviction)
-        }
-        "hardening-orphan-hold-row-cleaned-restart" => {
-            Scenario::HardeningProbe(HardeningProbe::OrphanHoldRowCleanedAfterRestart)
-        }
-        "hardening-single-close-notification" => {
-            Scenario::HardeningProbe(HardeningProbe::SingleCloseNotificationOnDualObservation)
-        }
-        "hardening-expired-offer-direct-accept" => {
-            Scenario::HardeningProbe(HardeningProbe::ExpiredOfferRejectedOnDirectAccept)
-        }
-        "hardening-sdk-oversized-snapshot-refund" => {
-            Scenario::HardeningProbe(HardeningProbe::SdkOversizedSnapshotBoundedBeforeRefundScan)
-        }
-        "hardening-cross-asset-force-close-mpp-settlement" => {
-            Scenario::HardeningProbe(HardeningProbe::CrossAssetForceCloseMppSettlement)
-        }
-        "hardening-shutdown-hold-invoice-expired-settle" => {
-            Scenario::HardeningProbe(HardeningProbe::ShutdownHoldInvoiceExpiredSettle)
-        }
-        "hardening-pre-validation-store-writes-hold-preimage" => {
-            Scenario::HardeningProbe(HardeningProbe::PreValidationStoreWritesAndHoldPreimage)
-        }
-        "hardening-unbounded-commitment-fee-rate-blocks-shutdown" => {
-            Scenario::HardeningProbe(HardeningProbe::UnboundedCommitmentFeeRateBlocksShutdown)
-        }
-        "hardening-oversized-peer-close-script-inflates-fee" => {
-            Scenario::HardeningProbe(HardeningProbe::OversizedPeerCloseScriptInflatesFee)
-        }
-        "hardening-stale-channel-hold-recovery" => {
-            Scenario::HardeningProbe(HardeningProbe::StaleChannelHoldRecovery)
-        }
-        "hardening-partial-mpp-preimage-leak" => {
-            Scenario::HardeningProbe(HardeningProbe::PartialMppPreimageLeak)
-        }
-        "hardening-single-path-queued-fail-winner-recovery" => {
-            Scenario::HardeningProbe(HardeningProbe::SinglePathQueuedFailWinnerRecovery)
-        }
-        "hardening-lsp-evict-during-coop-close" => {
-            Scenario::HardeningProbe(HardeningProbe::LspEvictDuringCoopClose)
-        }
-        "hardening-stopped-channel-hold-expiry-loop" => {
-            Scenario::HardeningProbe(HardeningProbe::StoppedChannelHoldExpiryLoop)
-        }
-        "hardening-actorless-close-watchtower-leak" => {
-            Scenario::HardeningProbe(HardeningProbe::ActorlessCloseWatchtowerLeak)
-        }
-        "hardening-rpc-notification-silent" => {
-            Scenario::HardeningProbe(HardeningProbe::RpcNotificationSilent)
-        }
-        "hardening-gossip-reorg-spent-funding-cell" => {
-            Scenario::HardeningProbe(HardeningProbe::GossipReorgSpentFundingCell)
-        }
-        "hardening-cch-lnd-capacity-eviction" => {
-            Scenario::HardeningProbe(HardeningProbe::CchLndCapacityEviction)
-        }
-        other => bail!("unknown corpus fixture scenario: {other}"),
-    })
+    crate::find_scenario_spec(name)
+        .map(|spec| spec.scenario)
+        .ok_or_else(|| anyhow::anyhow!("unknown corpus fixture scenario: {name}"))
 }
 
 /// Parse a regression corpus file (`<kind> <args...> [# note]`).
@@ -853,5 +910,55 @@ mod tests {
         // Only the initial 128-payment run plus the single 1-payment probe (no 64/32/16/8/4/2).
         assert_eq!(simulated_payments, vec![128, 1]);
         assert_eq!(shrunk.attempts, 2);
+    }
+
+    #[test]
+    fn schedule_filter_scopes_payment_and_fault_subsets_cleanly() {
+        use super::{
+            filter_payment_orders, next_fault_event_allowed, with_schedule_filter, ScheduleFilter,
+        };
+
+        let filter = ScheduleFilter {
+            allowed_payment_indices: Some([1, 3].into_iter().collect()),
+            allowed_fault_indices: Some([0, 2].into_iter().collect()),
+        };
+        let ((filtered, flags), seen) = with_schedule_filter(Some(filter), || {
+            let orders = filter_payment_orders(vec!["p0", "p1", "p2", "p3", "p4"]);
+            let flags = (0..4)
+                .map(|_| next_fault_event_allowed())
+                .collect::<Vec<_>>();
+            (orders, flags)
+        });
+        assert_eq!(filtered, vec!["p1", "p3"]);
+        assert_eq!(flags, vec![true, false, true, false]);
+        assert_eq!(seen, 4);
+        // Outside scope, filter is cleared cleanly.
+        assert_eq!(filter_payment_orders(vec![10, 20]), vec![10, 20]);
+        assert!(next_fault_event_allowed());
+    }
+
+    #[test]
+    fn coverage_guided_profile_biases_toward_zero_hit_probe_families() {
+        use crate::{with_fault_profile_override, FaultProfile};
+
+        assert_eq!(
+            FaultProfile::choose_coverage_guided(42, &["watchtower_breach_probe".to_owned()]),
+            FaultProfile::WatchtowerHostile
+        );
+        assert_eq!(
+            FaultProfile::choose_coverage_guided(42, &["ckb_chain_reorg_probe".to_owned()]),
+            FaultProfile::ChainReorgStress
+        );
+        assert_eq!(
+            FaultProfile::choose_coverage_guided(42, &["pause:ForwardFulfill".to_owned()]),
+            FaultProfile::RelayCrashStorm
+        );
+        with_fault_profile_override(Some(FaultProfile::WatchtowerHostile), || {
+            assert_eq!(FaultProfile::from_seed(1), FaultProfile::WatchtowerHostile);
+            assert_eq!(
+                FaultProfile::from_seed(999),
+                FaultProfile::WatchtowerHostile
+            );
+        });
     }
 }

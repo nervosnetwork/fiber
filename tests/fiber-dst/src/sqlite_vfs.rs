@@ -23,11 +23,14 @@ use rusqlite::ffi::{
 };
 
 const VFS_NAME: &str = "fiber-dst";
+const VFS_MEM_NAME: &str = "fiber-dst-mem";
 const UNIX_EPOCH_JULIAN_MS: i64 = 210_866_760_000_000;
 type DiskRegistry = HashMap<PathBuf, Weak<Mutex<DiskState>>>;
 static DISKS: LazyLock<Mutex<DiskRegistry>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static VFS: OnceLock<Result<Vfs, String>> = OnceLock::new();
+static MEM_VFS: OnceLock<Result<(), String>> = OnceLock::new();
 static FALLBACK_RNG: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(1);
 
 struct Vfs {
     parent: usize,
@@ -78,8 +81,63 @@ struct NthFault {
     fault: DiskFault,
 }
 
+enum MemDirtyOp {
+    Write { offset: usize, end: usize },
+    Truncate(usize),
+}
+
+#[derive(Default)]
+struct MemFile {
+    is_wal: bool,
+    data: Vec<u8>,
+    synced: Option<Vec<u8>>,
+    dirty: Vec<MemDirtyOp>,
+    /// Heap-boxed 32KiB WAL-index (`-shm`) regions so raw pointers handed to SQLite
+    /// remain valid even as new regions are appended.
+    shm_regions: Vec<Box<[u8]>>,
+    /// WAL-index lock table (`SQLITE_SHM_NLOCK = 8` slots):
+    /// `0` = unlocked, `> 0` = shared lock count, `-1` = exclusive lock.
+    shm_locks: [i32; 8],
+    /// Main DB POSIX-style lock state.
+    shared_locks: u32,
+    reserved_locked: bool,
+    pending_locked: bool,
+    exclusive_locked: bool,
+}
+
+impl MemFile {
+    fn sync_incremental(&mut self) {
+        if let Some(synced) = self.synced.as_mut() {
+            for op in self.dirty.drain(..) {
+                match op {
+                    MemDirtyOp::Write { offset, end } => {
+                        let clamped_end = end.min(self.data.len());
+                        if offset < clamped_end {
+                            if synced.len() < clamped_end {
+                                synced.resize(clamped_end, 0);
+                            }
+                            synced[offset..clamped_end]
+                                .copy_from_slice(&self.data[offset..clamped_end]);
+                        }
+                    }
+                    MemDirtyOp::Truncate(size) => {
+                        synced.resize(size, 0);
+                    }
+                }
+            }
+            if synced.len() != self.data.len() {
+                synced.resize(self.data.len(), 0);
+            }
+        } else {
+            self.synced = Some(self.data.clone());
+            self.dirty.clear();
+        }
+    }
+}
+
 #[derive(Default)]
 struct DiskState {
+    in_memory: bool,
     armed: Option<DiskFault>,
     batch: Option<BatchTarget>,
     skip_batches: u64,
@@ -98,6 +156,7 @@ struct DiskState {
     sync_counter: u64,
     wal_path: Option<PathBuf>,
     images: HashMap<PathBuf, FileImage>,
+    mem_files: HashMap<PathBuf, MemFile>,
     power_loss_active: bool,
     pending_power_loss: Option<(bool, u64)>,
 }
@@ -344,12 +403,25 @@ struct DiskRegistration {
 }
 
 impl SimulatedDisk {
-    /// Register a directory before opening its SQLite databases.
+    /// Register a disk-backed directory before opening its SQLite databases.
     pub fn new(path: &Path) -> Result<Self, String> {
+        Self::new_with_mode(path, false)
+    }
+
+    /// Register a pure in-memory SQLite VFS directory (zero OS disk I/O for SQLite files)
+    /// while preserving full WAL, fault injection, and power-loss rollback semantics.
+    pub fn new_in_memory(path: &Path) -> Result<Self, String> {
+        Self::new_with_mode(path, true)
+    }
+
+    fn new_with_mode(path: &Path, in_memory: bool) -> Result<Self, String> {
         register_vfs_resolver(Arc::new(vfs_for));
         std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
         let path = path.canonicalize().map_err(|e| e.to_string())?;
-        let state = Arc::new(Mutex::new(DiskState::default()));
+        let state = Arc::new(Mutex::new(DiskState {
+            in_memory,
+            ..DiskState::default()
+        }));
         let mut disks = lock(&DISKS);
         if disks.get(&path).and_then(Weak::upgrade).is_some() {
             return Err(format!(
@@ -542,8 +614,18 @@ impl SimulatedDisk {
             .wal_path
             .clone()
             .unwrap_or_else(|| self.0.path.join("data.sqlite-wal"));
-        let wal_existed = wal_path.exists();
-        let dirty_bytes = compute_unsynced_bytes(&state.images, &wal_path)?;
+        let (wal_existed, dirty_bytes) = if state.in_memory {
+            let wal_existed = state
+                .mem_files
+                .get(&wal_path)
+                .is_some_and(|f| !f.data.is_empty());
+            let dirty_bytes = compute_unsynced_mem_bytes(&state.mem_files, &wal_path);
+            (wal_existed, dirty_bytes)
+        } else {
+            let wal_existed = wal_path.exists();
+            let dirty_bytes = compute_unsynced_bytes(&state.images, &wal_path)?;
+            (wal_existed, dirty_bytes)
+        };
         state.power_loss_active = true;
         state.pending_power_loss = Some((wal_existed, dirty_bytes));
         Ok((wal_existed, dirty_bytes))
@@ -558,6 +640,22 @@ impl SimulatedDisk {
             .wal_path
             .clone()
             .unwrap_or_else(|| self.0.path.join("data.sqlite-wal"));
+        if state.in_memory {
+            let summary = match state.pending_power_loss {
+                Some(s) => s,
+                None => (
+                    state
+                        .mem_files
+                        .get(&wal_path)
+                        .is_some_and(|f| !f.data.is_empty()),
+                    compute_unsynced_mem_bytes(&state.mem_files, &wal_path),
+                ),
+            };
+            restore_synced_mem_files(&mut state.mem_files, &wal_path);
+            state.power_loss_active = false;
+            state.pending_power_loss = None;
+            return Ok(summary);
+        }
         let summary = match state.pending_power_loss {
             Some(s) => s,
             None => (
@@ -599,6 +697,43 @@ fn diff_bytes(current: &[u8], synced: &[u8]) -> u64 {
         .count();
     let tail = current.len().abs_diff(synced.len());
     (changed + tail) as u64
+}
+
+fn compute_unsynced_mem_bytes(mem_files: &HashMap<PathBuf, MemFile>, wal_path: &Path) -> u64 {
+    let mut total = 0u64;
+    for file in mem_files.values() {
+        let synced = match &file.synced {
+            Some(synced) => synced.as_slice(),
+            None if file.is_wal => &[],
+            None => continue,
+        };
+        total = total.saturating_add(diff_bytes(&file.data, synced));
+    }
+    if let Some(wal) = mem_files.get(wal_path) {
+        if !wal.is_wal && wal.synced.is_none() {
+            total = total.saturating_add(wal.data.len() as u64);
+        }
+    }
+    total
+}
+
+fn restore_synced_mem_files(mem_files: &mut HashMap<PathBuf, MemFile>, wal_path: &Path) {
+    mem_files.retain(|path, file| {
+        file.shm_regions.clear();
+        file.shm_locks = [0; 8];
+        file.shared_locks = 0;
+        file.reserved_locked = false;
+        file.pending_locked = false;
+        file.exclusive_locked = false;
+        if (file.is_wal || path == wal_path) && file.synced.as_ref().is_none_or(Vec::is_empty) {
+            return false;
+        }
+        if let Some(synced) = &file.synced {
+            file.data = synced.clone();
+        }
+        file.dirty.clear();
+        true
+    });
 }
 
 fn compute_unsynced_bytes(
@@ -674,18 +809,70 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// Return whether a SQLite database file exists either in an in-memory `SimulatedDisk`
+/// or on the host filesystem.
+pub fn db_exists(db_path: &Path) -> bool {
+    if let Some(disk) = lookup_disk_for_path(db_path) {
+        let state = lock(&disk);
+        if state.in_memory {
+            return state.mem_files.contains_key(db_path)
+                || canonicalize_file_path(db_path)
+                    .is_some_and(|p| state.mem_files.contains_key(&p));
+        }
+    }
+    db_path.exists()
+}
+
+/// Open a read-only SQLite connection to `db_path`, routing through `VFS_MEM_NAME` when
+/// `db_path` resides in an in-memory `SimulatedDisk` and falling back to the default VFS
+/// otherwise.
+pub fn open_readonly_connection(db_path: &Path) -> rusqlite::Result<rusqlite::Connection> {
+    if let Some(disk) = lookup_disk_for_path(db_path) {
+        let is_mem = lock(&disk).in_memory;
+        if is_mem {
+            let _ = MEM_VFS.get_or_init(register_mem_vfs);
+            let canonical =
+                canonicalize_file_path(db_path).unwrap_or_else(|| db_path.to_path_buf());
+            return rusqlite::Connection::open_with_flags_and_vfs(
+                canonical,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                VFS_MEM_NAME,
+            );
+        }
+    }
+    rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+fn canonicalize_file_path(file_path: &Path) -> Option<PathBuf> {
+    let parent = file_path.parent()?;
+    let file_name = file_path.file_name()?;
+    Some(parent.canonicalize().ok()?.join(file_name))
+}
+
 fn vfs_for(path: &Path) -> Result<Option<VfsBinding>, String> {
     let disks = lock(&DISKS);
     if disks.is_empty() {
         return Ok(None);
     }
-    let path = path.canonicalize().map_err(|e| e.to_string())?;
-    let Some(disk) = disks.get(&path).and_then(Weak::upgrade) else {
+    let disk = disks.get(path).and_then(Weak::upgrade).or_else(|| {
+        let canonical = path.canonicalize().ok()?;
+        disks.get(&canonical).and_then(Weak::upgrade)
+    });
+    let Some(disk) = disk else {
         return Ok(None);
     };
     drop(disks);
-    VFS.get_or_init(register).as_ref().map_err(Clone::clone)?;
-    Ok(Some((VFS_NAME, Arc::new(BatchFaults(disk)))))
+    let in_memory = lock(&disk).in_memory;
+    if in_memory {
+        MEM_VFS
+            .get_or_init(register_mem_vfs)
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok(Some((VFS_MEM_NAME, Arc::new(BatchFaults(disk)))))
+    } else {
+        VFS.get_or_init(register).as_ref().map_err(Clone::clone)?;
+        Ok(Some((VFS_NAME, Arc::new(BatchFaults(disk)))))
+    }
 }
 
 // The parent owns the first szOsFile bytes and receives its original file pointer
@@ -740,7 +927,17 @@ fn register() -> Result<Vfs, String> {
 }
 
 fn lookup_disk_for_path(file_path: &Path) -> Option<Arc<Mutex<DiskState>>> {
-    let canonical_dir = file_path.parent().and_then(|dir| dir.canonicalize().ok())?;
+    let parent = file_path.parent()?;
+    {
+        let disks = lock(&DISKS);
+        if let Some(found) = parent
+            .ancestors()
+            .find_map(|ancestor| disks.get(ancestor).and_then(Weak::upgrade))
+        {
+            return Some(found);
+        }
+    }
+    let canonical_dir = parent.canonicalize().ok()?;
     let disks = lock(&DISKS);
     canonical_dir
         .ancestors()
@@ -1291,6 +1488,756 @@ unsafe extern "C" fn shm_lock(
     }
 }
 
+#[repr(C)]
+struct MemFileHandle {
+    base: sqlite3_file,
+    disk: Arc<Mutex<DiskState>>,
+    path: PathBuf,
+    is_wal: bool,
+    is_main_db: bool,
+    delete_on_close: bool,
+    lock_level: c_int,
+    shm_shared_mask: u8,
+    shm_excl_mask: u8,
+}
+
+static MEM_IO_METHODS: sqlite3_io_methods = sqlite3_io_methods {
+    iVersion: 2,
+    xClose: Some(mem_close),
+    xRead: Some(mem_read),
+    xWrite: Some(mem_write),
+    xTruncate: Some(mem_truncate),
+    xSync: Some(mem_sync),
+    xFileSize: Some(mem_file_size),
+    xLock: Some(mem_lock),
+    xUnlock: Some(mem_unlock),
+    xCheckReservedLock: Some(mem_check_reserved_lock),
+    xFileControl: Some(mem_file_control),
+    xSectorSize: Some(mem_sector_size),
+    xDeviceCharacteristics: Some(mem_device_characteristics),
+    xShmMap: Some(mem_shm_map),
+    xShmLock: Some(mem_shm_lock),
+    xShmBarrier: Some(mem_shm_barrier),
+    xShmUnmap: Some(mem_shm_unmap),
+    xFetch: None,
+    xUnfetch: None,
+};
+
+fn register_mem_vfs() -> Result<(), String> {
+    unsafe {
+        let mut vfs = Box::new(sqlite3_vfs {
+            iVersion: 2,
+            szOsFile: c_int::try_from(size_of::<MemFileHandle>()).map_err(|e| e.to_string())?,
+            mxPathname: 1024,
+            pNext: ptr::null_mut(),
+            zName: c"fiber-dst-mem".as_ptr(),
+            pAppData: ptr::null_mut(),
+            xOpen: Some(mem_open),
+            xDelete: Some(mem_delete),
+            xAccess: Some(mem_access),
+            xFullPathname: Some(mem_full_pathname),
+            xDlOpen: None,
+            xDlError: None,
+            xDlSym: None,
+            xDlClose: None,
+            xRandomness: Some(randomness),
+            xSleep: Some(sleep_virtual),
+            xCurrentTime: Some(current_time),
+            xGetLastError: Some(mem_get_last_error),
+            xCurrentTimeInt64: Some(current_time_int64),
+            xSetSystemCall: None,
+            xGetSystemCall: None,
+            xNextSystemCall: None,
+        });
+        let result = ffi::sqlite3_vfs_register(&mut *vfs, 0);
+        if result != ffi::SQLITE_OK {
+            return Err(format!(
+                "SQLite in-memory VFS registration failed ({result})"
+            ));
+        }
+        Box::leak(vfs);
+        Ok(())
+    }
+}
+
+unsafe extern "C" fn mem_get_last_error(_: *mut sqlite3_vfs, _: c_int, _: *mut c_char) -> c_int {
+    0
+}
+
+unsafe extern "C" fn mem_full_pathname(
+    _: *mut sqlite3_vfs,
+    filename: *const c_char,
+    n_out: c_int,
+    out: *mut c_char,
+) -> c_int {
+    if filename.is_null() || out.is_null() || n_out <= 0 {
+        return ffi::SQLITE_CANTOPEN;
+    }
+    let name = unsafe { CStr::from_ptr(filename) }.to_bytes();
+    let path = Path::new(std::str::from_utf8(name).unwrap_or(""));
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let bytes = resolved.to_string_lossy().as_bytes().to_vec();
+    if bytes.len() + 1 > n_out as usize {
+        return ffi::SQLITE_CANTOPEN;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast::<u8>(), bytes.len());
+        *out.add(bytes.len()) = 0;
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_access(
+    _: *mut sqlite3_vfs,
+    filename: *const c_char,
+    _flags: c_int,
+    res_out: *mut c_int,
+) -> c_int {
+    if res_out.is_null() {
+        return ffi::SQLITE_IOERR_ACCESS;
+    }
+    unsafe {
+        *res_out = 0;
+    }
+    if filename.is_null() {
+        return ffi::SQLITE_OK;
+    }
+    let name = unsafe { CStr::from_ptr(filename) }.to_string_lossy();
+    if name.is_empty() {
+        return ffi::SQLITE_OK;
+    }
+    let file_path = PathBuf::from(name.as_ref());
+    if let Some(disk) = lookup_disk_for_path(&file_path) {
+        let state = lock(&disk);
+        let exists = state.mem_files.contains_key(&file_path);
+        unsafe {
+            *res_out = c_int::from(exists);
+        }
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_delete(
+    _: *mut sqlite3_vfs,
+    filename: *const c_char,
+    _sync_dir: c_int,
+) -> c_int {
+    if filename.is_null() {
+        return ffi::SQLITE_OK;
+    }
+    let name = unsafe { CStr::from_ptr(filename) }.to_string_lossy();
+    if name.is_empty() {
+        return ffi::SQLITE_OK;
+    }
+    let file_path = PathBuf::from(name.as_ref());
+    if let Some(disk) = lookup_disk_for_path(&file_path) {
+        let mut state = lock(&disk);
+        if state.power_loss_active {
+            return ffi::SQLITE_OK;
+        }
+        state.mem_files.remove(&file_path);
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_open(
+    _: *mut sqlite3_vfs,
+    filename: sqlite3_filename,
+    file: *mut sqlite3_file,
+    flags: c_int,
+    out_flags: *mut c_int,
+) -> c_int {
+    let is_persistent_file = (flags
+        & (ffi::SQLITE_OPEN_MAIN_DB | ffi::SQLITE_OPEN_WAL | ffi::SQLITE_OPEN_MAIN_JOURNAL))
+        != 0;
+    let is_main_db = (flags & ffi::SQLITE_OPEN_MAIN_DB) != 0;
+    let delete_on_close = (flags & ffi::SQLITE_OPEN_DELETEONCLOSE) != 0;
+
+    let name = if filename.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(filename) }
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    let (disk, file_path, is_wal, delete_on_close) = if name.is_empty() {
+        let id = NEXT_TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let temp_disk = Arc::new(Mutex::new(DiskState {
+            in_memory: true,
+            ..DiskState::default()
+        }));
+        (
+            temp_disk,
+            PathBuf::from(format!("/__fiber_dst_mem_tmp_{id}")),
+            false,
+            true,
+        )
+    } else {
+        let file_path = PathBuf::from(&name);
+        let Some(disk) = lookup_disk_for_path(&file_path) else {
+            if is_persistent_file {
+                return ffi::SQLITE_CANTOPEN;
+            }
+            let id = NEXT_TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
+            let temp_disk = Arc::new(Mutex::new(DiskState {
+                in_memory: true,
+                ..DiskState::default()
+            }));
+            let is_wal = (flags & ffi::SQLITE_OPEN_WAL) != 0 || name.ends_with("-wal");
+            let mut state = lock(&temp_disk);
+            state.mem_files.insert(
+                PathBuf::from(format!("/__fiber_dst_mem_tmp_{id}")),
+                MemFile {
+                    is_wal,
+                    synced: (!is_wal).then(Vec::new),
+                    ..MemFile::default()
+                },
+            );
+            drop(state);
+            unsafe {
+                let handle = file.cast::<MemFileHandle>();
+                handle.write(MemFileHandle {
+                    base: sqlite3_file {
+                        pMethods: &MEM_IO_METHODS,
+                    },
+                    disk: temp_disk,
+                    path: PathBuf::from(format!("/__fiber_dst_mem_tmp_{id}")),
+                    is_wal,
+                    is_main_db,
+                    delete_on_close: true,
+                    lock_level: ffi::SQLITE_LOCK_NONE,
+                    shm_shared_mask: 0,
+                    shm_excl_mask: 0,
+                });
+                if !out_flags.is_null() {
+                    *out_flags = flags;
+                }
+            }
+            return ffi::SQLITE_OK;
+        };
+        let is_wal = (flags & ffi::SQLITE_OPEN_WAL) != 0 || name.ends_with("-wal");
+        (disk, file_path, is_wal, delete_on_close)
+    };
+
+    {
+        let mut state = lock(&disk);
+        let create = (flags & ffi::SQLITE_OPEN_CREATE) != 0;
+        if !state.mem_files.contains_key(&file_path) {
+            if !create {
+                return ffi::SQLITE_CANTOPEN;
+            }
+            state.mem_files.insert(
+                file_path.clone(),
+                MemFile {
+                    is_wal,
+                    synced: (!is_wal).then(Vec::new),
+                    ..MemFile::default()
+                },
+            );
+        }
+        if is_wal {
+            state.wal_path = Some(file_path.clone());
+        }
+    }
+
+    unsafe {
+        let handle = file.cast::<MemFileHandle>();
+        handle.write(MemFileHandle {
+            base: sqlite3_file {
+                pMethods: &MEM_IO_METHODS,
+            },
+            disk,
+            path: file_path,
+            is_wal,
+            is_main_db,
+            delete_on_close,
+            lock_level: ffi::SQLITE_LOCK_NONE,
+            shm_shared_mask: 0,
+            shm_excl_mask: 0,
+        });
+        if !out_flags.is_null() {
+            *out_flags = flags;
+        }
+    }
+    ffi::SQLITE_OK
+}
+
+fn release_handle_locks(
+    lock_level: &mut c_int,
+    shm_shared_mask: &mut u8,
+    shm_excl_mask: &mut u8,
+    file: &mut MemFile,
+) {
+    if *lock_level >= ffi::SQLITE_LOCK_SHARED {
+        file.shared_locks = file.shared_locks.saturating_sub(1);
+    }
+    if *lock_level >= ffi::SQLITE_LOCK_RESERVED {
+        file.reserved_locked = false;
+    }
+    if *lock_level >= ffi::SQLITE_LOCK_PENDING {
+        file.pending_locked = false;
+    }
+    if *lock_level >= ffi::SQLITE_LOCK_EXCLUSIVE {
+        file.exclusive_locked = false;
+    }
+    *lock_level = ffi::SQLITE_LOCK_NONE;
+
+    for slot in 0..8usize {
+        let bit = 1u8 << slot;
+        if (*shm_excl_mask & bit) != 0 {
+            if file.shm_locks[slot] == -1 {
+                file.shm_locks[slot] = 0;
+            }
+            *shm_excl_mask &= !bit;
+        }
+        if (*shm_shared_mask & bit) != 0 {
+            if file.shm_locks[slot] > 0 {
+                file.shm_locks[slot] -= 1;
+            }
+            *shm_shared_mask &= !bit;
+        }
+    }
+}
+
+unsafe extern "C" fn mem_close(file: *mut sqlite3_file) -> c_int {
+    unsafe {
+        let handle = &mut *file.cast::<MemFileHandle>();
+        {
+            let mut state = lock(&handle.disk);
+            if let Some(mem_file) = state.mem_files.get_mut(&handle.path) {
+                release_handle_locks(
+                    &mut handle.lock_level,
+                    &mut handle.shm_shared_mask,
+                    &mut handle.shm_excl_mask,
+                    mem_file,
+                );
+            }
+            if handle.delete_on_close && !state.power_loss_active {
+                state.mem_files.remove(&handle.path);
+            }
+        }
+        ptr::drop_in_place(file.cast::<MemFileHandle>());
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_read(
+    file: *mut sqlite3_file,
+    data: *mut c_void,
+    bytes: c_int,
+    offset: sqlite3_int64,
+) -> c_int {
+    if bytes <= 0 {
+        return ffi::SQLITE_OK;
+    }
+    if offset < 0 || data.is_null() {
+        return ffi::SQLITE_IOERR_READ;
+    }
+    let handle = unsafe { &*file.cast::<MemFileHandle>() };
+    let mut state = lock(&handle.disk);
+    if let Some((_, code)) = fault(&handle.disk, &mut state, VfsOp::Read) {
+        return code;
+    }
+    let amt = bytes as usize;
+    let start = offset as usize;
+    let dst = unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), amt) };
+    let Some(mem_file) = state.mem_files.get(&handle.path) else {
+        dst.fill(0);
+        return ffi::SQLITE_IOERR_SHORT_READ;
+    };
+    if start >= mem_file.data.len() {
+        dst.fill(0);
+        return ffi::SQLITE_IOERR_SHORT_READ;
+    }
+    let available = mem_file.data.len() - start;
+    if available >= amt {
+        dst.copy_from_slice(&mem_file.data[start..start + amt]);
+        ffi::SQLITE_OK
+    } else {
+        dst[..available].copy_from_slice(&mem_file.data[start..start + available]);
+        dst[available..].fill(0);
+        ffi::SQLITE_IOERR_SHORT_READ
+    }
+}
+
+unsafe extern "C" fn mem_write(
+    file: *mut sqlite3_file,
+    data: *const c_void,
+    bytes: c_int,
+    offset: sqlite3_int64,
+) -> c_int {
+    if bytes <= 0 {
+        return ffi::SQLITE_OK;
+    }
+    if offset < 0 || data.is_null() {
+        return ffi::SQLITE_IOERR_WRITE;
+    }
+    let handle = unsafe { &*file.cast::<MemFileHandle>() };
+    let mut state = lock(&handle.disk);
+    if state.power_loss_active {
+        return ffi::SQLITE_OK;
+    }
+    let (write_len, injected_error) = match fault(&handle.disk, &mut state, VfsOp::Write) {
+        Some((DiskFault::TornWrite, code)) if bytes > 1 => ((bytes / 2) as usize, Some(code)),
+        Some((_, code)) => return code,
+        None => (bytes as usize, None),
+    };
+    let start = offset as usize;
+    let end = start + write_len;
+    let src = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), write_len) };
+    let is_wal = handle.is_wal;
+    let mem_file = state
+        .mem_files
+        .entry(handle.path.clone())
+        .or_insert_with(|| MemFile {
+            is_wal,
+            synced: (!is_wal).then(Vec::new),
+            ..MemFile::default()
+        });
+    if mem_file.data.len() < end {
+        mem_file.data.resize(end, 0);
+    }
+    mem_file.data[start..end].copy_from_slice(src);
+    mem_file
+        .dirty
+        .push(MemDirtyOp::Write { offset: start, end });
+    injected_error.unwrap_or(ffi::SQLITE_OK)
+}
+
+unsafe extern "C" fn mem_truncate(file: *mut sqlite3_file, size: sqlite3_int64) -> c_int {
+    if size < 0 {
+        return ffi::SQLITE_IOERR_TRUNCATE;
+    }
+    let handle = unsafe { &*file.cast::<MemFileHandle>() };
+    let mut state = lock(&handle.disk);
+    if state.power_loss_active {
+        return ffi::SQLITE_OK;
+    }
+    if let Some(mem_file) = state.mem_files.get_mut(&handle.path) {
+        let new_len = size as usize;
+        mem_file.data.resize(new_len, 0);
+        mem_file.dirty.push(MemDirtyOp::Truncate(new_len));
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_sync(file: *mut sqlite3_file, _flags: c_int) -> c_int {
+    let handle = unsafe { &*file.cast::<MemFileHandle>() };
+    let mut state = lock(&handle.disk);
+    if state.power_loss_active {
+        return ffi::SQLITE_OK;
+    }
+    if let Some((_, code)) = fault(&handle.disk, &mut state, VfsOp::Sync) {
+        return code;
+    }
+    if let Some(mem_file) = state.mem_files.get_mut(&handle.path) {
+        mem_file.sync_incremental();
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_file_size(file: *mut sqlite3_file, out_size: *mut sqlite3_int64) -> c_int {
+    if out_size.is_null() {
+        return ffi::SQLITE_IOERR_FSTAT;
+    }
+    let handle = unsafe { &*file.cast::<MemFileHandle>() };
+    let state = lock(&handle.disk);
+    let len = state
+        .mem_files
+        .get(&handle.path)
+        .map_or(0, |f| f.data.len() as sqlite3_int64);
+    unsafe {
+        *out_size = len;
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_lock(file: *mut sqlite3_file, level: c_int) -> c_int {
+    let handle = unsafe { &mut *file.cast::<MemFileHandle>() };
+    let mut state = lock(&handle.disk);
+    if level > ffi::SQLITE_LOCK_NONE {
+        if let Some((_, code)) = fault(&handle.disk, &mut state, VfsOp::Lock) {
+            return code;
+        }
+    }
+    if handle.lock_level >= level {
+        return ffi::SQLITE_OK;
+    }
+    let Some(mem_file) = state.mem_files.get_mut(&handle.path) else {
+        return ffi::SQLITE_IOERR_LOCK;
+    };
+    if level == ffi::SQLITE_LOCK_SHARED {
+        if mem_file.pending_locked || mem_file.exclusive_locked {
+            return ffi::SQLITE_BUSY;
+        }
+        mem_file.shared_locks = mem_file.shared_locks.saturating_add(1);
+        handle.lock_level = ffi::SQLITE_LOCK_SHARED;
+        return ffi::SQLITE_OK;
+    }
+    if level == ffi::SQLITE_LOCK_RESERVED {
+        if mem_file.reserved_locked || mem_file.exclusive_locked {
+            return ffi::SQLITE_BUSY;
+        }
+        mem_file.reserved_locked = true;
+        handle.lock_level = ffi::SQLITE_LOCK_RESERVED;
+        return ffi::SQLITE_OK;
+    }
+    if level == ffi::SQLITE_LOCK_PENDING {
+        if mem_file.pending_locked && handle.lock_level < ffi::SQLITE_LOCK_PENDING {
+            return ffi::SQLITE_BUSY;
+        }
+        mem_file.pending_locked = true;
+        handle.lock_level = ffi::SQLITE_LOCK_PENDING;
+        return ffi::SQLITE_OK;
+    }
+    if level == ffi::SQLITE_LOCK_EXCLUSIVE {
+        let other_readers = mem_file
+            .shared_locks
+            .saturating_sub(u32::from(handle.lock_level >= ffi::SQLITE_LOCK_SHARED));
+        if other_readers > 0
+            || (mem_file.exclusive_locked && handle.lock_level < ffi::SQLITE_LOCK_EXCLUSIVE)
+        {
+            if handle.lock_level < ffi::SQLITE_LOCK_PENDING {
+                mem_file.pending_locked = true;
+                handle.lock_level = ffi::SQLITE_LOCK_PENDING;
+            }
+            return ffi::SQLITE_BUSY;
+        }
+        mem_file.pending_locked = true;
+        mem_file.exclusive_locked = true;
+        handle.lock_level = ffi::SQLITE_LOCK_EXCLUSIVE;
+        return ffi::SQLITE_OK;
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_unlock(file: *mut sqlite3_file, level: c_int) -> c_int {
+    let handle = unsafe { &mut *file.cast::<MemFileHandle>() };
+    if handle.lock_level <= level {
+        return ffi::SQLITE_OK;
+    }
+    let mut state = lock(&handle.disk);
+    if let Some(mem_file) = state.mem_files.get_mut(&handle.path) {
+        if handle.lock_level >= ffi::SQLITE_LOCK_EXCLUSIVE && level < ffi::SQLITE_LOCK_EXCLUSIVE {
+            mem_file.exclusive_locked = false;
+        }
+        if handle.lock_level >= ffi::SQLITE_LOCK_PENDING && level < ffi::SQLITE_LOCK_PENDING {
+            mem_file.pending_locked = false;
+        }
+        if handle.lock_level >= ffi::SQLITE_LOCK_RESERVED && level < ffi::SQLITE_LOCK_RESERVED {
+            mem_file.reserved_locked = false;
+        }
+        if handle.lock_level >= ffi::SQLITE_LOCK_SHARED && level < ffi::SQLITE_LOCK_SHARED {
+            mem_file.shared_locks = mem_file.shared_locks.saturating_sub(1);
+        }
+    }
+    handle.lock_level = level;
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_check_reserved_lock(
+    file: *mut sqlite3_file,
+    out_res: *mut c_int,
+) -> c_int {
+    if out_res.is_null() {
+        return ffi::SQLITE_IOERR_CHECKRESERVEDLOCK;
+    }
+    let handle = unsafe { &*file.cast::<MemFileHandle>() };
+    let state = lock(&handle.disk);
+    let reserved = state
+        .mem_files
+        .get(&handle.path)
+        .is_some_and(|f| f.reserved_locked || f.pending_locked || f.exclusive_locked);
+    unsafe {
+        *out_res = c_int::from(reserved);
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_file_control(
+    file: *mut sqlite3_file,
+    op: c_int,
+    arg: *mut c_void,
+) -> c_int {
+    match op {
+        ffi::SQLITE_FCNTL_SIZE_HINT => {
+            if !arg.is_null() {
+                let hint = unsafe { *(arg.cast::<sqlite3_int64>()) };
+                if hint > 0 {
+                    let handle = unsafe { &*file.cast::<MemFileHandle>() };
+                    let mut state = lock(&handle.disk);
+                    if !state.power_loss_active {
+                        if let Some(mem_file) = state.mem_files.get_mut(&handle.path) {
+                            let target = hint as usize;
+                            if mem_file.data.capacity() < target {
+                                mem_file.data.reserve(target - mem_file.data.len());
+                            }
+                        }
+                    }
+                }
+            }
+            ffi::SQLITE_OK
+        }
+        ffi::SQLITE_FCNTL_CHUNK_SIZE | ffi::SQLITE_FCNTL_PERSIST_WAL => ffi::SQLITE_OK,
+        ffi::SQLITE_FCNTL_POWERSAFE_OVERWRITE => {
+            if !arg.is_null() {
+                let val = unsafe { &mut *(arg.cast::<c_int>()) };
+                if *val < 0 {
+                    *val = 1;
+                }
+            }
+            ffi::SQLITE_OK
+        }
+        _ => ffi::SQLITE_NOTFOUND,
+    }
+}
+
+unsafe extern "C" fn mem_sector_size(_: *mut sqlite3_file) -> c_int {
+    4096
+}
+
+unsafe extern "C" fn mem_device_characteristics(_: *mut sqlite3_file) -> c_int {
+    ffi::SQLITE_IOCAP_POWERSAFE_OVERWRITE | ffi::SQLITE_IOCAP_UNDELETABLE_WHEN_OPEN
+}
+
+unsafe extern "C" fn mem_shm_map(
+    file: *mut sqlite3_file,
+    i_pg: c_int,
+    pgsz: c_int,
+    is_write: c_int,
+    pp: *mut *mut c_void,
+) -> c_int {
+    if pp.is_null() || i_pg < 0 || pgsz <= 0 {
+        return ffi::SQLITE_IOERR_SHMMAP;
+    }
+    let handle = unsafe { &*file.cast::<MemFileHandle>() };
+    let mut state = lock(&handle.disk);
+    let Some(mem_file) = state.mem_files.get_mut(&handle.path) else {
+        unsafe {
+            *pp = ptr::null_mut();
+        }
+        return ffi::SQLITE_IOERR_SHMMAP;
+    };
+    let idx = i_pg as usize;
+    if idx >= mem_file.shm_regions.len() {
+        if is_write == 0 {
+            unsafe {
+                *pp = ptr::null_mut();
+            }
+            return ffi::SQLITE_OK;
+        }
+        let region_size = pgsz as usize;
+        while mem_file.shm_regions.len() <= idx {
+            mem_file
+                .shm_regions
+                .push(vec![0u8; region_size].into_boxed_slice());
+        }
+    }
+    unsafe {
+        *pp = mem_file.shm_regions[idx].as_mut_ptr().cast::<c_void>();
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_shm_lock(
+    file: *mut sqlite3_file,
+    offset: c_int,
+    n: c_int,
+    flags: c_int,
+) -> c_int {
+    if offset < 0 || n <= 0 || (offset + n) as usize > 8 {
+        return ffi::SQLITE_IOERR_SHMLOCK;
+    }
+    let handle = unsafe { &mut *file.cast::<MemFileHandle>() };
+    let mut state = lock(&handle.disk);
+    if (flags & ffi::SQLITE_SHM_LOCK) != 0 && (flags & ffi::SQLITE_SHM_EXCLUSIVE) != 0 {
+        if let Some((_, code)) = fault(&handle.disk, &mut state, VfsOp::Lock) {
+            return code;
+        }
+    }
+    let Some(mem_file) = state.mem_files.get_mut(&handle.path) else {
+        return ffi::SQLITE_IOERR_SHMLOCK;
+    };
+    let start = offset as usize;
+    let end = (offset + n) as usize;
+    if (flags & ffi::SQLITE_SHM_UNLOCK) != 0 {
+        for slot in start..end {
+            let bit = 1u8 << slot;
+            if (flags & ffi::SQLITE_SHM_EXCLUSIVE) != 0 {
+                if (handle.shm_excl_mask & bit) != 0 {
+                    mem_file.shm_locks[slot] = 0;
+                    handle.shm_excl_mask &= !bit;
+                }
+            } else if (handle.shm_shared_mask & bit) != 0 {
+                mem_file.shm_locks[slot] = mem_file.shm_locks[slot].saturating_sub(1);
+                handle.shm_shared_mask &= !bit;
+            }
+        }
+        return ffi::SQLITE_OK;
+    }
+    if (flags & ffi::SQLITE_SHM_EXCLUSIVE) != 0 {
+        for slot in start..end {
+            if mem_file.shm_locks[slot] != 0 {
+                return ffi::SQLITE_BUSY;
+            }
+        }
+        for slot in start..end {
+            mem_file.shm_locks[slot] = -1;
+            handle.shm_excl_mask |= 1u8 << slot;
+        }
+    } else {
+        for slot in start..end {
+            if mem_file.shm_locks[slot] < 0 {
+                return ffi::SQLITE_BUSY;
+            }
+        }
+        for slot in start..end {
+            mem_file.shm_locks[slot] += 1;
+            handle.shm_shared_mask |= 1u8 << slot;
+        }
+    }
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn mem_shm_barrier(_: *mut sqlite3_file) {
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+unsafe extern "C" fn mem_shm_unmap(file: *mut sqlite3_file, delete_flag: c_int) -> c_int {
+    let handle = unsafe { &mut *file.cast::<MemFileHandle>() };
+    let mut state = lock(&handle.disk);
+    let power_loss_active = state.power_loss_active;
+    if let Some(mem_file) = state.mem_files.get_mut(&handle.path) {
+        for slot in 0..8usize {
+            let bit = 1u8 << slot;
+            if (handle.shm_excl_mask & bit) != 0 {
+                if mem_file.shm_locks[slot] == -1 {
+                    mem_file.shm_locks[slot] = 0;
+                }
+                handle.shm_excl_mask &= !bit;
+            }
+            if (handle.shm_shared_mask & bit) != 0 {
+                if mem_file.shm_locks[slot] > 0 {
+                    mem_file.shm_locks[slot] -= 1;
+                }
+                handle.shm_shared_mask &= !bit;
+            }
+        }
+        if delete_flag != 0 && !power_loss_active {
+            mem_file.shm_regions.clear();
+            mem_file.shm_locks = [0; 8];
+        }
+    }
+    ffi::SQLITE_OK
+}
+
 #[cfg(test)]
 mod tests {
     use fiber_store::{BatchWriter, StorageBackend, Store};
@@ -1711,5 +2658,78 @@ mod tests {
         );
         assert_eq!(reopened.get(b"nth_write/2"), None);
         assert_eq!(reopened.get(b"\x03"), None);
+    }
+
+    #[test]
+    fn in_memory_vfs_preserves_wal_faults_power_loss_and_zero_os_db_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = SimulatedDisk::new_in_memory(temp.path()).unwrap();
+        assert_eq!(
+            super::vfs_for(temp.path()).unwrap().unwrap().0,
+            super::VFS_MEM_NAME
+        );
+
+        let mut store = Store::open_db(temp.path()).unwrap();
+        store.set_sync_writes(true);
+        store.put(b"mem/k1", b"v1");
+
+        // Zero OS SQLite files should be created on host disk.
+        let db_path = temp.path().join("data.sqlite");
+        assert!(
+            !db_path.exists(),
+            "in-memory VFS must not create data.sqlite on host OS disk"
+        );
+        assert!(super::db_exists(&db_path));
+
+        // Read-only connection helper reads live committed data from in-memory VFS.
+        {
+            let ro = super::open_readonly_connection(&db_path).unwrap();
+            let count: i64 = ro
+                .query_row("SELECT count(*) FROM kv_store", [], |r| r.get(0))
+                .unwrap();
+            assert!(count >= 1);
+        }
+
+        // TornWrite preserves atomicity in RAM.
+        disk.arm(DiskFault::TornWrite);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut batch = store.batch();
+            batch.put(b"mem/k1", b"v2");
+            batch.put(b"mem/k2", b"v2");
+            batch.commit();
+        }))
+        .is_err());
+        assert_eq!(disk.hit(), Some(DiskFault::TornWrite));
+        drop(store);
+        disk.clear();
+
+        let reopened = Store::open_db(temp.path()).unwrap();
+        assert_eq!(reopened.get(b"mem/k1").as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(reopened.get(b"mem/k2"), None);
+
+        // Power loss under synchronous=NORMAL discards unsynced WAL frames in RAM.
+        assert!(!reopened.sync_writes());
+        for i in 0..6u8 {
+            reopened.put([b'm', i], [i; 256]);
+        }
+        let (wal_existed, dirty) = disk.begin_power_loss().unwrap();
+        assert!(
+            wal_existed,
+            "expected active in-memory WAL before power loss"
+        );
+        assert!(
+            dirty > 0,
+            "expected unsynced in-memory bytes before power loss"
+        );
+        drop(reopened);
+        let (_, discarded) = disk.complete_power_loss().unwrap();
+        assert!(discarded > 0);
+
+        let after_crash = Store::open_db(temp.path()).unwrap();
+        assert_eq!(
+            after_crash.get(b"mem/k1").as_deref(),
+            Some(b"v1".as_slice())
+        );
+        assert_eq!(after_crash.get([b'm', 5]), None);
     }
 }

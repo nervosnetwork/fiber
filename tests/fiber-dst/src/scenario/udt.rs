@@ -860,6 +860,7 @@ impl Driver {
             "opened UDT V2 channel {}-{} {channel} amount={amount}",
             NAMES[a], NAMES[b]
         ));
+        self.runtime.sync_gossip()?;
         Ok(UdtChannel {
             sender: a,
             receiver: b,

@@ -1,12 +1,13 @@
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
 use ractor::{Actor, ActorRef};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock};
 
 use crate::ckb::tests::test_utils::{
     MockChainActor, MockChainActorMiddleware, MockChainState, MockCkbChainClient,
 };
 use crate::ckb::CkbChainMessage;
+use crate::fiber::gossip::{SimulatedGossipHandle, SimulatedGossipTransport};
 use crate::fiber::graph::NetworkGraph;
 use crate::fiber::peer_message_policy::PeerMessagePolicy;
 use crate::fiber::types::BroadcastMessageWithTimestamp;
@@ -95,6 +96,8 @@ pub struct SimulatedNode {
     pub chain_client: MockCkbChainClient,
     /// Shared production `PeerMessagePolicy` enforcing rate limits, bans, and ingress permits.
     pub peer_policy: SimulatedPeerPolicy,
+    /// Live production `GossipActor` handle when wired to a simulated gossip transport.
+    pub gossip: Option<SimulatedGossipHandle>,
 }
 
 impl Drop for SimulatedNode {
@@ -108,6 +111,9 @@ impl Drop for SimulatedNode {
         // Runtime cancellation skips Ractor's supervision cleanup.
         unlink_children(self.actor.get_cell());
         unlink_children(self.chain_actor.get_cell());
+        if let Some(gossip) = &self.gossip {
+            unlink_children(gossip.actor().get_cell());
+        }
     }
 }
 
@@ -123,6 +129,7 @@ pub async fn start_node(
     chain_middleware: Box<dyn MockChainActorMiddleware>,
     client_hook: Arc<dyn SimulatedChainClientHook>,
     control: Arc<dyn super::P2pServiceControl>,
+    gossip_transport: Option<Arc<dyn SimulatedGossipTransport>>,
 ) -> anyhow::Result<SimulatedNode> {
     anyhow::ensure!(
         crate::simulation::is_running(),
@@ -139,6 +146,8 @@ pub async fn start_node(
     let graph = NetworkGraph::new(store.clone(), private_key.pubkey(), true);
     let (sender, events) = mpsc::channel(512);
     let (broadcast, broadcasts) = mpsc::unbounded_channel();
+    let (gossip_handle_tx, gossip_handle_rx) = oneshot::channel();
+    let has_gossip = gossip_transport.is_some();
     let policy = Arc::new(StdMutex::new(PeerMessagePolicy::new(
         config.peer_message_policy,
     )));
@@ -158,6 +167,8 @@ pub async fn start_node(
         broadcast,
         policy: policy.clone(),
         control,
+        gossip_transport,
+        gossip_handle_tx: StdMutex::new(Some(gossip_handle_tx)),
     });
     let (actor, task) = Actor::spawn(
         None,
@@ -169,6 +180,11 @@ pub async fn start_node(
         },
     )
     .await?;
+    let gossip = if has_gossip {
+        gossip_handle_rx.await.ok()
+    } else {
+        None
+    };
     Ok(SimulatedNode {
         actor,
         task,
@@ -178,6 +194,7 @@ pub async fn start_node(
         signing_events,
         chain_client,
         peer_policy: SimulatedPeerPolicy { policy },
+        gossip,
     })
 }
 
@@ -187,4 +204,6 @@ pub(super) struct SimulatedTransport {
     pub broadcast: mpsc::UnboundedSender<Vec<BroadcastMessageWithTimestamp>>,
     pub policy: Arc<StdMutex<PeerMessagePolicy>>,
     pub control: Arc<dyn super::P2pServiceControl>,
+    pub gossip_transport: Option<Arc<dyn SimulatedGossipTransport>>,
+    pub gossip_handle_tx: StdMutex<Option<oneshot::Sender<SimulatedGossipHandle>>>,
 }

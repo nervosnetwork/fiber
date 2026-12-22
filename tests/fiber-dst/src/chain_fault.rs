@@ -1,13 +1,15 @@
 //! Per-node chain fault injection for simulated CKB actor, client, and watchtower calls.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 use std::time::Duration;
 
-use fnn::ckb::tests::test_utils::{MockChainActorMiddleware, MockChainActorState};
+use fnn::ckb::tests::test_utils::{MockChainActorMiddleware, MockChainActorState, MockChainState};
 use fnn::ckb::CkbChainMessage;
 use fnn::simulation::SimulatedChainClientHook;
 use ractor::{ActorProcessingErr, ActorRef};
 use tokio::sync::watch;
+
+use crate::tx_mutator::OnChainTxMutator;
 
 /// Faults affecting one node's access to the simulated chain.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,6 +23,8 @@ pub enum ChainFault {
     Timeout(Duration),
     /// Requests remain pending until the test restores access.
     Offline,
+    /// Caller observes a stale CKB tip / indexer view lagging behind by `blocks`.
+    IndexerLag(u64),
 }
 
 /// A caller of the shared chain.
@@ -47,12 +51,15 @@ pub struct ChainFaultHit {
 
 type ExternalFundingInput = (ckb_types::packed::OutPoint, ckb_types::packed::CellDepVec);
 
+type TxMutatorHook = (Arc<StdRwLock<MockChainState>>, OnChainTxMutator);
+
 /// Per-node fault control for a chain shared by multiple nodes.
 #[derive(Clone, Debug)]
 pub struct SimulatedChainAccess {
     fault: watch::Sender<ChainRule>,
     hits: Arc<Mutex<Vec<ChainFaultHit>>>,
     external_funding_input: Arc<Mutex<Option<ExternalFundingInput>>>,
+    tx_mutator: Arc<Mutex<Option<TxMutatorHook>>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -80,6 +87,7 @@ impl Default for SimulatedChainAccess {
             fault: watch::Sender::new(ChainRule::default()),
             hits: Arc::default(),
             external_funding_input: Arc::default(),
+            tx_mutator: Arc::default(),
         }
     }
 }
@@ -105,6 +113,24 @@ impl SimulatedChainAccess {
     pub fn has_targeted_fault(&self, endpoint: ChainEndpoint, request: &'static str) -> bool {
         let rule = *self.fault.borrow();
         rule.fault != ChainFault::Healthy && rule.target == Some((endpoint, request))
+    }
+
+    /// Return the active per-caller CKB indexer/tip lag in blocks (`0` when caught up).
+    pub fn indexer_lag_blocks(&self) -> u64 {
+        match self.fault.borrow().fault {
+            ChainFault::IndexerLag(blocks) => blocks,
+            _ => 0,
+        }
+    }
+
+    /// Attach the shared on-chain tx mutator so node `SendTx` messages undergo
+    /// probabilistic hash-preserving witness mutation and companion lock-prefix spam.
+    pub fn attach_tx_mutator(
+        &self,
+        state: Arc<StdRwLock<MockChainState>>,
+        mutator: OnChainTxMutator,
+    ) {
+        *self.tx_mutator.lock().expect("tx mutator attach lock") = Some((state, mutator));
     }
 
     /// Configure an optional live input and cell deps to inject into `BuildUnsignedFundingTx`
@@ -150,6 +176,9 @@ impl SimulatedChainAccess {
                 tokio::time::sleep(duration).await;
                 self.record(endpoint, request, active);
                 anyhow::bail!("simulated CKB {request} timed out");
+            }
+            ChainFault::IndexerLag(_) => {
+                self.record(endpoint, request, active);
             }
             _ => {}
         }
@@ -227,6 +256,20 @@ impl MockChainActorMiddleware for SimulatedChainAccess {
                     funding_cell_lock_script,
                     reply,
                 }
+            }
+            CkbChainMessage::SendTx(tx, reply) => {
+                let tx = if let Some((state, mutator)) = self
+                    .tx_mutator
+                    .lock()
+                    .expect("tx mutator attach lock")
+                    .clone()
+                {
+                    let mut guard = state.write().unwrap();
+                    mutator.mutate_send_tx_preserving_hash(&mut guard, tx)
+                } else {
+                    tx
+                };
+                CkbChainMessage::SendTx(tx, reply)
             }
             other => other,
         };

@@ -1,0 +1,451 @@
+//! Tracing `ERROR` capture and secret-hygiene scanning for `fiber-dst`.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fmt::{self, Write as _};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{bail, Result};
+use fnn::fiber::graph::NetworkGraphStateStore;
+use fnn::simulation;
+use fnn::store::Store;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::filter::EnvFilter;
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::Layer;
+
+use super::CoverageTracker;
+use crate::harness::Harness;
+use crate::host::NAMES;
+
+/// Patterns of `ERROR`-level logs emitted by production Fiber actors that indicate a real
+/// protocol or state-machine defect rather than an expected injected transport/disk fault.
+const FORBIDDEN_ERROR_PATTERNS: &[(&str, &str)] = &[
+    (
+        "Unable to build and sign funding tx in state AwaitingChannelReady",
+        "non-idempotent TxSignatures replay rejected as InvalidState",
+    ),
+    (
+        "lock poisoned",
+        "unexpected poisoned mutex in production store or registry",
+    ),
+];
+
+/// Collected `ERROR` event captured during a single deterministic simulation run.
+#[derive(Clone, Debug)]
+pub(crate) struct CapturedError {
+    pub(crate) target: String,
+    pub(crate) message: String,
+}
+
+#[derive(Default)]
+struct MessageVisitor {
+    message: String,
+    fields: String,
+    has_message: bool,
+}
+
+impl MessageVisitor {
+    fn render(&mut self, event: &Event<'_>) -> &str {
+        self.message.clear();
+        self.fields.clear();
+        self.has_message = false;
+        event.record(self);
+        if self.has_message {
+            if !self.fields.is_empty() {
+                self.message.push(' ');
+                self.message.push_str(&self.fields);
+            }
+            &self.message
+        } else {
+            &self.fields
+        }
+    }
+
+    fn field_output(&mut self, field: &Field) -> &mut String {
+        if field.name() == "message" {
+            self.has_message = true;
+            self.message.clear();
+            &mut self.message
+        } else {
+            if !self.fields.is_empty() {
+                self.fields.push(' ');
+            }
+            self.fields.push_str(field.name());
+            self.fields.push('=');
+            &mut self.fields
+        }
+    }
+}
+
+impl Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        write!(self.field_output(field), "{value:?}").expect("format tracing field");
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.field_output(field).push_str(value);
+    }
+}
+
+thread_local! {
+    static LOG_BUFFER: RefCell<MessageVisitor> = RefCell::default();
+}
+
+#[derive(Default)]
+pub(super) struct LogSecrets {
+    registered: Vec<(String, String)>,
+    registered_hex: HashMap<[u8; 32], Vec<usize>>,
+    other: Vec<usize>,
+    pub(super) logged_hex: HashSet<[u8; 32]>,
+}
+
+pub(super) fn decode_64_hex(hex: &[u8]) -> Option<[u8; 32]> {
+    let mut bytes = [0; 32];
+    (hex.len() == 64 && hex::decode_to_slice(hex, &mut bytes).is_ok()).then_some(bytes)
+}
+
+impl LogSecrets {
+    pub(super) fn register(&mut self, secrets: &[(String, String)]) {
+        for (label, secret) in secrets {
+            if secret.is_empty() {
+                continue;
+            }
+            let index = self.registered.len();
+            if let Some(bytes) = decode_64_hex(secret.as_bytes()) {
+                self.registered_hex.entry(bytes).or_default().push(index);
+            } else {
+                self.other.push(index);
+            }
+            self.registered.push((label.clone(), secret.clone()));
+        }
+    }
+
+    pub(super) fn scan(&mut self, rendered: &str) -> Option<&str> {
+        let mut first = None;
+        let mut has_long_hex_run = false;
+        if rendered.len() >= 64 {
+            for token in rendered.as_bytes().split(|byte| !byte.is_ascii_hexdigit()) {
+                has_long_hex_run |= token.len() > 64;
+                if let Some(bytes) = decode_64_hex(token) {
+                    self.logged_hex.insert(bytes);
+                    if let Some(indices) = self.registered_hex.get(&bytes) {
+                        let matching = indices
+                            .iter()
+                            .copied()
+                            .find(|&index| self.registered[index].1.as_bytes() == token);
+                        first = first.into_iter().chain(matching).min();
+                    }
+                }
+            }
+        }
+        // A registered secret can appear as a substring of a longer hexadecimal run.
+        if has_long_hex_run {
+            let matching = self
+                .registered
+                .iter()
+                .position(|(_, secret)| rendered.contains(secret));
+            first = first.into_iter().chain(matching).min();
+        } else {
+            let matching = self
+                .other
+                .iter()
+                .copied()
+                .find(|&index| rendered.contains(&self.registered[index].1));
+            first = first.into_iter().chain(matching).min();
+        }
+        first.map(|index| self.registered[index].0.as_str())
+    }
+}
+
+/// Collects all `tracing::Level::ERROR` events and scans retained tracing events for leaked secrets.
+#[derive(Clone, Default)]
+pub(crate) struct ErrorOracle {
+    errors: Arc<Mutex<Vec<CapturedError>>>,
+    secrets: Arc<Mutex<LogSecrets>>,
+    secret_leaks: Arc<Mutex<Vec<String>>>,
+}
+
+impl ErrorOracle {
+    fn layer(&self) -> ErrorOracleLayer {
+        ErrorOracleLayer {
+            errors: self.errors.clone(),
+            secrets: self.secrets.clone(),
+            secret_leaks: self.secret_leaks.clone(),
+        }
+    }
+
+    /// Register secret hex strings (node private keys, SDK root/funding keys, Biscuit root seed)
+    /// to detect leaks in retained tracing events.
+    pub(crate) fn register_secrets(&self, secrets: &[(String, String)]) {
+        self.secrets
+            .lock()
+            .expect("log secrets lock")
+            .register(secrets);
+    }
+
+    /// Check captured `ERROR` events against forbidden protocol-violation patterns and verify zero
+    /// secret leaks across all tracing logs, logical traces, wallet session files, and unpaid
+    /// hold-invoice preimages.
+    /// Any `Actor unexpectedly panicked` fails unless a fatal injected SQLite disk fault actually
+    /// fired during the run AND the panic message reflects an injected SQLite I/O or disk-full error.
+    pub(crate) fn check(
+        &self,
+        disk_fault_actually_hit: bool,
+        coverage: &CoverageTracker,
+    ) -> Result<()> {
+        let leaks = self.secret_leaks.lock().expect("secret leak lock");
+        if let Some(first) = leaks.first() {
+            coverage.record_never_violation("never:secret_hygiene_violation");
+            bail!("SecretHygieneOracle caught secret leak in tracing logs: {first}");
+        }
+        drop(leaks);
+        let errors = self.errors.lock().expect("error oracle lock");
+        for entry in errors.iter() {
+            let is_injected_sqlite_poison_cascade = disk_fault_actually_hit
+                && entry.target.starts_with("fnn::actors")
+                && entry.message.contains("Actor unexpectedly panicked")
+                && entry.message.contains("lock poisoned");
+            for &(pattern, reason) in FORBIDDEN_ERROR_PATTERNS {
+                if entry.message.contains(pattern)
+                    && !(pattern == "lock poisoned" && is_injected_sqlite_poison_cascade)
+                {
+                    coverage.record_never_violation("never:forbidden_error_log");
+                    bail!(
+                        "ErrorOracle caught forbidden error ({reason}): [{}] {}",
+                        entry.target,
+                        entry.message
+                    );
+                }
+            }
+            if entry.message.contains("Actor unexpectedly panicked") {
+                let is_injected_disk_error = entry.message.contains("disk I/O error")
+                    || entry.message.contains("database or disk is full")
+                    || entry.message.contains("database is locked")
+                    || entry.message.contains("database table is locked")
+                    || entry.message.contains("SQLITE_IOERR")
+                    || entry.message.contains("SQLITE_FULL")
+                    || entry.message.contains("SQLITE_LOCKED")
+                    || is_injected_sqlite_poison_cascade;
+                if !(disk_fault_actually_hit && is_injected_disk_error) {
+                    coverage.record_never_violation("never:unexpected_actor_panic");
+                    bail!(
+                        "ErrorOracle caught unexpected actor panic (disk_fault_hit={disk_fault_actually_hit}): [{}] {}",
+                        entry.target,
+                        entry.message
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Post-run secret hygiene audit over logical trace lines, persisted `session_state.json`
+    /// wallet files, `PaymentSession.last_error` strings, and unrevealed hold-invoice preimages.
+    pub(crate) fn audit_secret_hygiene(
+        &self,
+        harness: &Harness,
+        trace_lines: &[String],
+        coverage: &CoverageTracker,
+    ) -> Result<()> {
+        let mut secrets = harness.secrets.clone();
+        // Also collect preimages for any invoice not in `Paid` state (must never leak in trace or
+        // error logs before settlement).
+        for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
+            if !harness.node_available(node) {
+                continue;
+            }
+            if let Ok(store) = harness.store(node) {
+                for (hash, preimage) in simulation::unpaid_invoice_preimages(&store) {
+                    secrets.push((
+                        format!("unpaid_preimage_{name}_{hash}"),
+                        hex::encode(preimage.as_ref()),
+                    ));
+                }
+            }
+        }
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                if let Ok(store) = harness.store(lsp_node) {
+                    for ns in store.hosted_tenant_namespaces() {
+                        let tstore = store.namespaced(ns.clone());
+                        for (hash, preimage) in simulation::unpaid_invoice_preimages(&tstore) {
+                            secrets.push((
+                                format!("unpaid_preimage_{ns:?}_{hash}"),
+                                hex::encode(preimage.as_ref()),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        for line in trace_lines {
+            for (label, secret_hex) in &secrets {
+                if !secret_hex.is_empty() && line.contains(secret_hex.as_str()) {
+                    coverage.record_never_violation("never:secret_hygiene_violation");
+                    bail!("SecretHygieneOracle: secret {label} leaked into trace line");
+                }
+            }
+        }
+        // Scan captured ERROR entries and retained 64-hex tokens for unrevealed preimages.
+        {
+            let errors = self.errors.lock().expect("error oracle lock");
+            for entry in errors.iter() {
+                for (label, secret_hex) in &secrets {
+                    if !secret_hex.is_empty() && entry.message.contains(secret_hex.as_str()) {
+                        coverage.record_never_violation("never:secret_hygiene_violation");
+                        bail!(
+                            "SecretHygieneOracle: secret {label} leaked into ERROR log [{}]",
+                            entry.target
+                        );
+                    }
+                }
+            }
+        }
+        {
+            let logged = self.secrets.lock().expect("log secrets lock");
+            for (label, secret_hex) in &secrets {
+                if secret_hex.bytes().all(|byte| !byte.is_ascii_uppercase())
+                    && decode_64_hex(secret_hex.as_bytes())
+                        .is_some_and(|bytes| logged.logged_hex.contains(&bytes))
+                {
+                    coverage.record_never_violation("never:secret_hygiene_violation");
+                    bail!(
+                        "SecretHygieneOracle: secret {label} leaked into tracing logs across levels"
+                    );
+                }
+            }
+        }
+        // Scan persisted `PaymentSession.last_error` and `Attempt.last_error` across all public
+        // nodes and hosted tenant namespaces.
+        let scan_store_errors = |scope: &str, store: &Store| -> Result<()> {
+            for session in store.get_all_payment_sessions() {
+                if let Some(err) = session.last_error.as_deref() {
+                    for (label, secret_hex) in &secrets {
+                        if !secret_hex.is_empty() && err.contains(secret_hex.as_str()) {
+                            coverage.record_never_violation("never:secret_hygiene_violation");
+                            bail!(
+                                "SecretHygieneOracle: secret {label} leaked into {scope} PaymentSession.last_error"
+                            );
+                        }
+                    }
+                }
+                for attempt in store.get_attempts(session.payment_hash()) {
+                    if let Some(err) = attempt.last_error.as_deref() {
+                        for (label, secret_hex) in &secrets {
+                            if !secret_hex.is_empty() && err.contains(secret_hex.as_str()) {
+                                coverage.record_never_violation("never:secret_hygiene_violation");
+                                bail!(
+                                    "SecretHygieneOracle: secret {label} leaked into {scope} Attempt.last_error"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {
+            if !harness.node_available(node) {
+                continue;
+            }
+            if let Ok(store) = harness.store(node) {
+                scan_store_errors(name, &store)?;
+            }
+        }
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                if let Ok(store) = harness.store(lsp_node) {
+                    for ns in store.hosted_tenant_namespaces() {
+                        let tstore = store.namespaced(ns.clone());
+                        scan_store_errors(&format!("tenant:{ns:?}"), &tstore)?;
+                    }
+                }
+            }
+        }
+        for wallet_dir in &harness.wallet_dirs {
+            let session_path = wallet_dir.join("session_state.json");
+            if let Ok(contents) = std::fs::read_to_string(&session_path) {
+                for (label, secret_hex) in &secrets {
+                    if !secret_hex.is_empty() && contents.contains(secret_hex.as_str()) {
+                        coverage.record_never_violation("never:secret_hygiene_violation");
+                        bail!(
+                            "SecretHygieneOracle: secret {label} leaked into {}",
+                            session_path.display()
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Snapshot all captured error messages for diagnostics or targeted assertions.
+    #[allow(dead_code)]
+    pub(crate) fn snapshot(&self) -> Vec<CapturedError> {
+        self.errors.lock().expect("error oracle lock").clone()
+    }
+}
+
+struct ErrorOracleLayer {
+    errors: Arc<Mutex<Vec<CapturedError>>>,
+    secrets: Arc<Mutex<LogSecrets>>,
+    secret_leaks: Arc<Mutex<Vec<String>>>,
+}
+
+impl ErrorOracleLayer {
+    fn record_event(&self, event: &Event<'_>, visitor: &mut MessageVisitor) {
+        let level = *event.metadata().level();
+        let target = event.metadata().target();
+        let rendered = visitor.render(event);
+        let mut secrets = self.secrets.lock().expect("log secrets lock");
+        if let Some(label) = secrets.scan(rendered) {
+            self.secret_leaks
+                .lock()
+                .expect("secret leak lock")
+                .push(format!("secret {label} appeared in [{level}] {target}"));
+        }
+        drop(secrets);
+        if level == Level::ERROR {
+            self.errors
+                .lock()
+                .expect("error oracle lock")
+                .push(CapturedError {
+                    target: target.to_owned(),
+                    message: rendered.to_owned(),
+                });
+        }
+    }
+}
+
+impl<S: Subscriber> Layer<S> for ErrorOracleLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        LOG_BUFFER.with(|buffer| {
+            if let Ok(mut visitor) = buffer.try_borrow_mut() {
+                self.record_event(event, &mut visitor);
+            } else {
+                self.record_event(event, &mut MessageVisitor::default());
+            }
+        });
+    }
+}
+
+/// Install a scoped thread-local subscriber carrying `ErrorOracleLayer` (plus an optional
+/// `RUST_LOG` stderr fmt layer when `RUST_LOG` is set) for the duration of `f`. The oracle
+/// scans every event regardless of the formatter's filter.
+pub(crate) fn with_error_oracle<T>(f: impl FnOnce(ErrorOracle) -> T) -> T {
+    let oracle = ErrorOracle::default();
+    let subscriber = tracing_subscriber::registry().with(oracle.layer());
+    if let Ok(filter) = EnvFilter::try_from_default_env() {
+        let subscriber = subscriber.with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(filter),
+        );
+        tracing::subscriber::with_default(subscriber, || f(oracle))
+    } else {
+        tracing::subscriber::with_default(subscriber, || f(oracle))
+    }
+}

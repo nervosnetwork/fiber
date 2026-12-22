@@ -494,7 +494,9 @@ impl Driver {
         capacity: u128,
         fee: u128,
     ) -> Result<Edge> {
-        self.open_between(sender, receiver, capacity, fee, true, OpeningFault::None)
+        let edge = self.open_between(sender, receiver, capacity, fee, true, OpeningFault::None)?;
+        self.runtime.sync_gossip()?;
+        Ok(edge)
     }
 
     fn payer_session(&self, hash: Hash256) -> Option<PaymentSession> {

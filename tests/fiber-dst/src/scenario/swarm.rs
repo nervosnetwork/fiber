@@ -36,6 +36,7 @@ use super::{
 
 mod ledger;
 pub(super) mod random;
+mod random_probes;
 #[cfg(test)]
 mod random_tests;
 use ledger::Ledger;

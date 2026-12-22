@@ -24,7 +24,7 @@ mod window;
 #[cfg(test)]
 pub(super) use chaos::metadata_batch_write;
 pub(super) use chaos::Chaos;
-pub(crate) use chaos::FaultProfile;
+pub use chaos::{with_fault_profile_override, FaultProfile};
 pub(super) use injection::{Fault, Injection, MailboxTarget, ProtocolPoint};
 pub(super) use window::{schedule_fault_windows, FaultWindow};
 

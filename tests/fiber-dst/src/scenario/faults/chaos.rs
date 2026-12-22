@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -81,15 +82,87 @@ const CLOSE_POINTS: [ProtocolPoint; 5] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FaultProfile {
+pub enum FaultProfile {
     Balanced,
     WatchtowerHostile,
     RelayCrashStorm,
     ChainReorgStress,
 }
 
+thread_local! {
+    static FAULT_PROFILE_OVERRIDE: Cell<Option<FaultProfile>> = const { Cell::new(None) };
+}
+
+/// Run `f` with an optional explicit [`FaultProfile`] override (used by coverage-guided sweeps
+/// and CLI `--fault-profile`). Always restores the previous override on exit.
+pub fn with_fault_profile_override<R>(profile: Option<FaultProfile>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<FaultProfile>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FAULT_PROFILE_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = FAULT_PROFILE_OVERRIDE.with(|slot| slot.replace(profile));
+    let _guard = Guard(prev);
+    f()
+}
+
 impl FaultProfile {
-    pub(crate) fn from_seed(seed: u64) -> Self {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::WatchtowerHostile => "watchtower-hostile",
+            Self::RelayCrashStorm => "relay-crash-storm",
+            Self::ChainReorgStress => "chain-reorg-stress",
+        }
+    }
+
+    pub fn parse(name: &str) -> anyhow::Result<Self> {
+        match name {
+            "balanced" => Ok(Self::Balanced),
+            "watchtower-hostile" => Ok(Self::WatchtowerHostile),
+            "relay-crash-storm" => Ok(Self::RelayCrashStorm),
+            "chain-reorg-stress" => Ok(Self::ChainReorgStress),
+            other => anyhow::bail!(
+                "unknown fault profile {other} (expected balanced|watchtower-hostile|relay-crash-storm|chain-reorg-stress)"
+            ),
+        }
+    }
+
+    /// Deterministically bias the next seed's profile toward any under-covered probe families
+    /// observed in prior runs' `zero_hit_probes`.
+    pub fn choose_coverage_guided(seed: u64, zero_hit_probes: &[String]) -> Self {
+        let mut wt_score = 0usize;
+        let mut reorg_score = 0usize;
+        let mut relay_score = 0usize;
+        for probe in zero_hit_probes {
+            let p = probe.to_ascii_lowercase();
+            if p.contains("watchtower") || p.contains("breach") || p.contains("rbf") {
+                wt_score += 1;
+            } else if p.contains("reorg") || p.contains("chain") || p.contains("ckb") {
+                reorg_score += 1;
+            } else if p.contains("relay") || p.contains("pause") || p.contains("crash") {
+                relay_score += 1;
+            }
+        }
+        let max_score = wt_score.max(reorg_score).max(relay_score);
+        if max_score == 0 {
+            return Self::from_seed_unoverridden(seed);
+        }
+        let mut candidates = Vec::with_capacity(3);
+        if wt_score == max_score {
+            candidates.push(Self::WatchtowerHostile);
+        }
+        if reorg_score == max_score {
+            candidates.push(Self::ChainReorgStress);
+        }
+        if relay_score == max_score {
+            candidates.push(Self::RelayCrashStorm);
+        }
+        candidates[domain_rng(seed, b"covguide").random_range(0..candidates.len())]
+    }
+
+    fn from_seed_unoverridden(seed: u64) -> Self {
         const ALL: [FaultProfile; 4] = [
             FaultProfile::Balanced,
             FaultProfile::WatchtowerHostile,
@@ -97,6 +170,13 @@ impl FaultProfile {
             FaultProfile::ChainReorgStress,
         ];
         ALL[domain_rng(seed, b"faultpro").random_range(0..ALL.len())]
+    }
+
+    pub fn from_seed(seed: u64) -> Self {
+        if let Some(override_profile) = FAULT_PROFILE_OVERRIDE.with(Cell::get) {
+            return override_profile;
+        }
+        Self::from_seed_unoverridden(seed)
     }
 }
 

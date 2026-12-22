@@ -9,11 +9,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use fnn::fiber::gossip::{SimulatedGossipHandle, SimulatedGossipTransport};
 use fnn::fiber::network::{
     P2pMultiaddr, P2pProtocolId, P2pServiceControl, P2pSessionId, P2pTargetProtocol,
     PeerFrameBytes, PeerSession,
 };
-use fnn::fiber::types::{BroadcastMessageWithTimestamp, FiberChannelMessage, FiberMessage};
+use fnn::fiber::types::{
+    BroadcastMessageWithTimestamp, FiberChannelMessage, FiberMessage, GossipMessage,
+};
 use fnn::fiber::{
     FiberActorCommand, FiberConfig, NetworkActorMessage, NetworkServiceEvent, Privkey, Pubkey,
     PublicNetworkEvent,
@@ -134,10 +137,51 @@ impl P2pServiceControl for SimulatedP2pControl {
 }
 
 const PORT: u16 = 7100;
+const GOSSIP_PORT: u16 = 7300;
 const RECONNECT_DELAY: Duration = Duration::from_millis(25);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_FRAME_SIZE: usize = fnn::fiber::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE;
 const QUEUE_FRAMES: usize = 1;
+
+#[derive(Default)]
+struct SimulatedGossipLinkTransport {
+    next_session_id: AtomicU64,
+    sessions: Mutex<HashMap<usize, mpsc::UnboundedSender<Vec<u8>>>>,
+}
+
+impl SimulatedGossipLinkTransport {
+    fn register_session(&self, sender: mpsc::UnboundedSender<Vec<u8>>) -> usize {
+        let id = self.next_session_id.fetch_add(1, Ordering::Relaxed) as usize + 1;
+        self.sessions
+            .lock()
+            .expect("simulated gossip sessions lock")
+            .insert(id, sender);
+        id
+    }
+
+    fn unregister_session(&self, id: usize) {
+        self.sessions
+            .lock()
+            .expect("simulated gossip sessions lock")
+            .remove(&id);
+    }
+}
+
+impl SimulatedGossipTransport for SimulatedGossipLinkTransport {
+    fn send_gossip(&self, session_id: P2pSessionId, message: GossipMessage) -> fnn::Result<()> {
+        let sender = self
+            .sessions
+            .lock()
+            .expect("simulated gossip sessions lock")
+            .get(&session_id.value())
+            .cloned();
+        if let Some(sender) = sender {
+            let bytes = message.to_molecule_bytes().to_vec();
+            let _ = sender.send(bytes);
+        }
+        Ok(())
+    }
+}
 
 pub(crate) type Trace = Rc<RefCell<Vec<String>>>;
 pub(crate) type Nodes = Rc<RefCell<Vec<Slot>>>;
@@ -176,6 +220,7 @@ pub(crate) struct Node {
     pub chain_actor: ActorRef<fnn::ckb::CkbChainMessage>,
     pub chain_client: fnn::ckb::tests::test_utils::MockCkbChainClient,
     pub signing_events: fnn::simulation::SigningEvents,
+    pub gossip: Option<SimulatedGossipHandle>,
 }
 
 pub(crate) const NAMES: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
@@ -728,6 +773,7 @@ impl Host {
             *byte ^= generation_byte;
         }
         let p2p_control = Arc::new(SimulatedP2pControl::default());
+        let gossip_transport = Arc::new(SimulatedGossipLinkTransport::default());
         let mut runtime = self
             .chain
             .start_node(
@@ -737,6 +783,7 @@ impl Host {
                 store.clone(),
                 self.access.clone(),
                 p2p_control.clone(),
+                Some(gossip_transport.clone()),
             )
             .await?;
         {
@@ -750,6 +797,7 @@ impl Host {
                 chain_actor: runtime.chain_actor.clone(),
                 chain_client: runtime.chain_client.clone(),
                 signing_events: runtime.signing_events.clone(),
+                gossip: runtime.gossip.clone(),
             });
         }
         record(
@@ -828,13 +876,22 @@ impl Host {
         for peer in &self.peers {
             let host = self.clone();
             let actor = runtime.actor.clone();
-            let peer = peer.clone();
+            let conn_peer = peer.clone();
             let peer_policy = runtime.peer_policy.clone();
             let p2p_control = p2p_control.clone();
             tasks.spawn_local(async move {
-                host.connection(&actor, peer, peer_policy, p2p_control)
+                host.connection(&actor, conn_peer, peer_policy, p2p_control)
                     .await
             });
+            if let Some(gossip) = runtime.gossip.clone() {
+                let host = self.clone();
+                let gossip_peer = peer.clone();
+                let gossip_transport = gossip_transport.clone();
+                tasks.spawn_local(async move {
+                    host.gossip_connection(gossip_peer, gossip, gossip_transport)
+                        .await
+                });
+            }
         }
         macro_rules! stop_on_sqlite_fault {
             ($fault:expr) => {{
@@ -976,6 +1033,83 @@ impl Host {
                 }
 
             }
+        }
+    }
+
+    async fn gossip_connection(
+        &self,
+        peer: Peer,
+        gossip: SimulatedGossipHandle,
+        transport: Arc<SimulatedGossipLinkTransport>,
+    ) -> Result<()> {
+        let port = GOSSIP_PORT + self.index.min(peer.index) as u16;
+        let listener = if self.index > peer.index {
+            Some(TcpListener::bind(("0.0.0.0", port)).await?)
+        } else {
+            None
+        };
+        let mut reset = peer.control.reset.subscribe();
+        loop {
+            let socket = if let Some(listener) = &listener {
+                listener.accept().await?.0
+            } else {
+                let dial = TcpStream::connect((NAMES[peer.index], port));
+                match tokio::time::timeout(CONNECT_TIMEOUT, dial).await {
+                    Ok(Ok(socket)) => socket,
+                    _ => {
+                        tokio::time::sleep(RECONNECT_DELAY).await;
+                        continue;
+                    }
+                }
+            };
+            reset.borrow_and_update();
+            let outbound = listener.is_none();
+            let (outbox, mut outgoing) = mpsc::unbounded_channel::<Vec<u8>>();
+            let session_id = transport.register_session(outbox);
+            let _ = gossip.peer_connected(peer.key, session_id.into(), outbound);
+            let (mut reader, mut writer) = socket.into_split();
+            let read_loop = async {
+                loop {
+                    let mut hdr = [0u8; 4];
+                    if reader.read_exact(&mut hdr).await.is_err() {
+                        break;
+                    }
+                    let len = u32::from_be_bytes(hdr) as usize;
+                    if len > MAX_FRAME_SIZE {
+                        break;
+                    }
+                    let mut payload = vec![0u8; len];
+                    if reader.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    if let Ok(msg) = GossipMessage::from_molecule_slice(&payload) {
+                        let _ = gossip.receive_message(peer.key, msg);
+                    }
+                }
+            };
+            let write_loop = async {
+                while let Some(payload) = outgoing.recv().await {
+                    let len = payload.len() as u32;
+                    if writer.write_all(&len.to_be_bytes()).await.is_err() {
+                        break;
+                    }
+                    if writer.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = reset.changed() => {}
+                _ = read_loop => {}
+                _ = write_loop => {}
+            }
+            transport.unregister_session(session_id);
+            let _ = gossip.peer_disconnected(peer.key);
+            if self.disk.fatal_hit().is_some() {
+                return std::future::pending().await;
+            }
+            tokio::time::sleep(RECONNECT_DELAY).await;
         }
     }
 

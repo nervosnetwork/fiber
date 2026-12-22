@@ -496,6 +496,10 @@ pub struct SimulatedGossipHandle {
 
 #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
 impl SimulatedGossipHandle {
+    pub(crate) fn actor(&self) -> &ActorRef<GossipActorMessage> {
+        &self.actor
+    }
+
     pub fn set_transport(&self, transport: Arc<dyn SimulatedGossipTransport>) -> crate::Result<()> {
         self.actor
             .send_message(GossipActorMessage::SetSimulatedTransport(transport))
