@@ -350,7 +350,7 @@ pub struct FiberConfig {
         name = "FIBER_JIT_MAX_INFLIGHT_OPENS",
         long = "fiber-jit-max-inflight-opens",
         env,
-        help = "Maximum number of JIT channels this node will open at the same time. 0 opens none [default: 8]"
+        help = "Maximum number of JIT channels this node will open at the same time (> 0 when jit_service_enabled is true) [default: 8]"
     )]
     pub jit_max_inflight_opens: Option<usize>,
 
@@ -368,9 +368,7 @@ pub struct FiberConfig {
         name = "FIBER_JIT_SPONSOR_ALLOWED_PEERS",
         long = "fiber-jit-sponsor-allowed-peers",
         env,
-        value_parser = clap::value_parser!(String),
-        num_args = 0..,
-        value_delimiter = ',',
+        value_parser = parse_comma_separated_strings,
         help = "Comma-separated receiver hex pubkeys allowed to receive sponsored channel reserves (required non-empty on mainnet and testnet when jit_sponsor_receiver_reserve is true)"
     )]
     pub jit_sponsor_allowed_peers: Option<Vec<String>>,
@@ -815,6 +813,28 @@ impl FiberConfig {
         config.sync_network_graph = Some(false);
         config.min_outbound_peers = Some(0);
         config.reuse_port_for_websocket = false;
+        // Isolate hosted tenants from host JIT service settings.
+        config.jit_lsp_pubkey = None;
+        config.jit_service_enabled = None;
+        config.jit_open_fee = None;
+        config.jit_min_amount = None;
+        config.jit_max_funding = None;
+        config.jit_inbound_cushion = None;
+        config.jit_udt_type_script = None;
+        config.jit_udt_min_amount = None;
+        config.jit_udt_max_funding = None;
+        config.jit_udt_ckb_capacity = None;
+        config.jit_max_amount = None;
+        config.jit_max_open_fee = None;
+        config.jit_max_inflight_opens = None;
+        config.jit_sponsor_receiver_reserve = None;
+        config.jit_sponsor_allowed_peers = None;
+        config.jit_sponsor_max_total_ckb = None;
+        config.jit_funding_timeout_seconds = None;
+        config.jit_open_failure_cooldown_seconds = None;
+        config.jit_self_funded_reserve = None;
+        config.jit_preimage_timeout_seconds = None;
+        config.jit_max_inflight_opens_per_ip = None;
         config
     }
 
@@ -897,12 +917,31 @@ impl FiberConfig {
         {
             return Err("jit_open_fee must fit in u64".to_string());
         }
+        if self.jit_udt_type_script.is_none()
+            && self
+                .jit_max_amount
+                .is_some_and(|max| max > u128::from(u64::MAX))
+        {
+            return Err("jit_max_amount for CKB must fit in u64".to_string());
+        }
         if self.jit_service_enabled() {
             if self.jit_max_inflight_opens() == 0 {
                 return Err("jit_max_inflight_opens must be > 0".to_string());
             }
             if self.jit_max_inflight_opens_per_ip() == 0 {
                 return Err("jit_max_inflight_opens_per_ip must be > 0".to_string());
+            }
+            if self.jit_funding_timeout_seconds() == 0 {
+                return Err("jit_funding_timeout_seconds must be > 0".to_string());
+            }
+            if self.jit_max_funding() > u128::from(u64::MAX) {
+                return Err("jit_max_funding must fit in u64".to_string());
+            }
+            if self.jit_min_amount() > u128::from(u64::MAX) {
+                return Err("jit_min_amount must fit in u64".to_string());
+            }
+            if self.jit_inbound_cushion() > u128::from(u64::MAX) {
+                return Err("jit_inbound_cushion must fit in u64".to_string());
             }
         }
         if self.jit_self_funded_reserve() {
@@ -921,8 +960,15 @@ impl FiberConfig {
                 return Err("jit_self_funded_reserve requires explicit jit_open_fee".to_string());
             }
             let min_reserve = u128::from(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT);
+            let open_fee = self.jit_open_fee.unwrap_or(0);
+            if open_fee.saturating_add(min_reserve) > u128::from(u64::MAX) {
+                return Err(
+                    "jit_self_funded_reserve requires jit_open_fee + channel reserve to fit in u64"
+                        .to_string(),
+                );
+            }
             let min_required = min_reserve
-                .saturating_add(self.jit_open_fee.unwrap_or(0))
+                .saturating_add(open_fee)
                 .saturating_add(self.tlc_min_value().max(1));
             if self.jit_min_amount() < min_required {
                 return Err(format!(
@@ -931,6 +977,9 @@ impl FiberConfig {
                     min_required
                 ));
             }
+            let min_max_funding = min_reserve
+                .saturating_add(self.jit_min_amount())
+                .saturating_sub(open_fee);
             if self.jit_max_funding() <= min_reserve * 2 {
                 return Err(format!(
                     "jit_self_funded_reserve requires jit_max_funding ({}) > 2x channel reserve ({})",
@@ -938,11 +987,15 @@ impl FiberConfig {
                     min_reserve * 2
                 ));
             }
+            if self.jit_max_funding() < min_max_funding {
+                return Err(format!(
+                    "jit_self_funded_reserve requires jit_max_funding ({}) >= channel reserve + jit_min_amount - jit_open_fee ({})",
+                    self.jit_max_funding(),
+                    min_max_funding
+                ));
+            }
             if self.jit_preimage_timeout_seconds() == 0 {
                 return Err("jit_preimage_timeout_seconds must be > 0".to_string());
-            }
-            if self.jit_max_inflight_opens_per_ip() == 0 {
-                return Err("jit_max_inflight_opens_per_ip must be > 0".to_string());
             }
         }
         Ok(())
@@ -1214,6 +1267,17 @@ impl JitChannelConfig {
     pub fn open_fee_required(&self) -> bool {
         self.service_enabled && self.max_funding > 0 && self.open_fee.is_none()
     }
+}
+
+fn parse_comma_separated_strings(
+    raw: &str,
+) -> std::result::Result<Vec<String>, std::convert::Infallible> {
+    Ok(raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 fn parse_jit_udt_script(raw: &str) -> Result<PackedScript> {

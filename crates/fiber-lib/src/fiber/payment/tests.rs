@@ -595,3 +595,73 @@ async fn test_retrying_add_respects_live_owner_but_not_closed_failure_queue() {
     mailbox.stop(None);
     task.await.unwrap();
 }
+
+#[test]
+fn test_jit_provider_fee_refusal_multihop_and_channel_failed() {
+    use super::{SendPaymentCommand, SendPaymentData, SendPaymentDataExt};
+    use crate::invoice::{Currency, InvoiceBuilder};
+    use ckb_types::packed::OutPoint;
+    use fiber_types::{PaymentSession, SessionRouteNode, TlcErr, TlcErrData, TlcErrorCode};
+    use secp256k1::Secp256k1;
+
+    let (payee_sk, payee_pk) = crate::gen_rand_secp256k1_keypair_tuple();
+    let local_lsp = crate::gen_rand_fiber_public_key();
+    let provider = crate::gen_rand_fiber_public_key();
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1_000))
+        .payment_preimage(crate::gen_rand_sha256_hash())
+        .payee_pub_key(payee_pk)
+        .trampoline_route_hint(provider.into())
+        .allow_trampoline_routing(true)
+        .jit_open_fee(100)
+        .build_with_sign(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &payee_sk))
+        .expect("build invoice");
+    let command = SendPaymentCommand {
+        invoice: Some(invoice.to_string()),
+        trampoline_hops: Some(vec![local_lsp, provider]),
+        max_fee_amount: Some(500),
+        ..Default::default()
+    };
+    let data = SendPaymentData::new(command, Currency::Fibb).expect("send data");
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let session = PaymentSession::new_session(&store, data, 5);
+    let nodes = vec![SessionRouteNode {
+        pubkey: local_lsp,
+        amount: 1_000,
+        channel_outpoint: OutPoint::default(),
+    }];
+    let wrapped_provider_err = TlcErr {
+        error_code: TlcErrorCode::FeeInsufficient,
+        extra_data: Some(TlcErrData::TrampolineFailed {
+            node_id: provider,
+            inner_error_packet: vec![],
+        }),
+    };
+    assert!(
+        super::jit_provider_fee_refusal(&session, &wrapped_provider_err, Some(0), &nodes),
+        "2-hop TrampolineFailed wrapping provider must be recognized"
+    );
+
+    let channel_err = TlcErr::new_channel_fail(
+        TlcErrorCode::FeeInsufficient,
+        provider,
+        OutPoint::default(),
+        None,
+    );
+    let two_nodes = vec![
+        SessionRouteNode {
+            pubkey: provider,
+            amount: 1_000,
+            channel_outpoint: OutPoint::default(),
+        },
+        SessionRouteNode {
+            pubkey: local_lsp,
+            amount: 1_000,
+            channel_outpoint: OutPoint::default(),
+        },
+    ];
+    assert!(
+        !super::jit_provider_fee_refusal(&session, &channel_err, Some(0), &two_nodes),
+        "intermediate ChannelFailed must not be treated as provider fee refusal"
+    );
+}

@@ -342,7 +342,7 @@ impl Actor for CkbChainActor {
                 let rpc_url = state.config.rpc_url.clone();
                 let lock_script = state.funding_source_lock_script.clone();
                 let exclusion_map = state.live_cells_exclusion_map.clone();
-                tokio::spawn(async move {
+                crate::tasks::spawn(async move {
                     let mut collector = super::config::new_default_cell_collector(&rpc_url);
                     let result = async {
                         if let Err(err) = exclusion_map.apply(&mut collector) {
@@ -359,6 +359,8 @@ impl Actor for CkbChainActor {
                             ));
                         }
                         let mut query = ckb_sdk::traits::CellQueryOptions::new_lock(lock_script);
+                        query.script_search_mode =
+                            Some(ckb_sdk::rpc::ckb_indexer::SearchMode::Exact);
                         query.secondary_script_len_range =
                             Some(ckb_sdk::traits::ValueRangeOption::new_exact(0));
                         query.data_len_range =

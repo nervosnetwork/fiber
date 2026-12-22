@@ -259,6 +259,9 @@ pub enum ChannelCommand {
         peer_witnesses: Option<Vec<Vec<u8>>>,
         reply: RpcReplyPort<Result<(), String>>,
     },
+    /// Synchronously abandon an unauthorized pre-broadcast JIT channel, or return `Ok(false)`
+    /// if a valid preimage already authorized broadcast (preventing timeout/fulfill races).
+    AbandonPreBroadcastJit(RpcReplyPort<Result<bool, ProcessingChannelError>>),
     CommitmentSigned(Option<RpcReplyPort<Result<(), String>>>),
     GetSigningStatus(RpcReplyPort<ChannelSigningStatus>),
     /// Reply with the Add result after persisting any accepted TLC or queued Add.
@@ -297,6 +300,9 @@ impl Display for ChannelCommand {
             ChannelCommand::FundingTxSigned(_, _) => write!(f, "FundingTxSigned"),
             ChannelCommand::EnterPreBroadcastJitReady { .. } => {
                 write!(f, "EnterPreBroadcastJitReady")
+            }
+            ChannelCommand::AbandonPreBroadcastJit(_) => {
+                write!(f, "AbandonPreBroadcastJit")
             }
             ChannelCommand::CommitmentSigned(_) => write!(f, "CommitmentSigned"),
             ChannelCommand::GetSigningStatus(_) => write!(f, "GetSigningStatus"),
@@ -1957,6 +1963,12 @@ where
                 last_hop_inner_onion,
             )?;
         } else {
+            if state.awaiting_funding_confirmation || state.jit_reserve_credit_remaining > 0 {
+                return Err(ProcessingChannelError::InvalidState(
+                    "Pre-confirmation or reserve-credit JIT channel cannot forward TLCs"
+                        .to_string(),
+                ));
+            }
             let min_forward_expiry = peeled_onion_packet
                 .current
                 .expiry
@@ -2324,7 +2336,12 @@ where
         }
         if state.is_acceptor
             && state.jit_reserve_credit_remaining > 0
-            && !state.tlc_state.received_tlcs.tlcs.is_empty()
+            && state
+                .tlc_state
+                .received_tlcs
+                .tlcs
+                .iter()
+                .any(|tlc| tlc.removed_confirmed_at.is_none())
         {
             return Err(ProcessingChannelError::InvalidState(
                 "JIT channel with unconsumed reserve credit only accepts a single active incoming TLC"
@@ -2390,15 +2407,18 @@ where
                     .is_some_and(|record| record.payment_hash == payment_hash);
             if matches_pb {
                 state.pre_broadcast_jit_authorized = true;
+                let needs_persist = persisted_pb
+                    .as_ref()
+                    .is_none_or(|r| !r.broadcast_authorized);
                 let mut record = persisted_pb.unwrap_or(PersistedPreBroadcastJit {
                     channel_id: state.get_id(),
                     peer: state.get_remote_pubkey(),
                     payment_hash,
                     reserve_ckb: state.pre_broadcast_jit_reserve_ckb,
-                    broadcast_authorized: true,
+                    broadcast_authorized: false,
                     broadcast_started: false,
                 });
-                if !record.broadcast_authorized {
+                if needs_persist {
                     record.broadcast_authorized = true;
                     self.store.insert_pre_broadcast_jit(record);
                 }
@@ -3452,6 +3472,14 @@ where
                 self.handle_tx_collaboration_command(state, tx_collaboration_command)
             }
             ChannelCommand::FundingTxSigned(tx, reply) => {
+                if !state.pre_broadcast_jit_authorized
+                    && self
+                        .store
+                        .get_pre_broadcast_jit(&state.id)
+                        .is_some_and(|r| r.broadcast_authorized || r.broadcast_started)
+                {
+                    state.pre_broadcast_jit_authorized = true;
+                }
                 let result = state.apply_funding_tx_signed(tx);
                 let _ = reply.send(result.clone().map_err(|err| err.to_string()));
                 result
@@ -3483,20 +3511,9 @@ where
                             state.remote_reserved_ckb_amount, reserve_ckb
                         )));
                     }
-                    // Preserve peer-submitted partial witnesses on `state.funding_tx` while
-                    // withholding local signing until a valid preimage authorizes broadcast.
-                    if let (Some(peer_wits), Some(funding_tx)) =
-                        (peer_witnesses, state.funding_tx.clone())
-                    {
-                        if !peer_wits.is_empty() {
-                            let updated = funding_tx
-                                .as_advanced_builder()
-                                .set_witnesses(peer_wits.into_iter().map(|w| w.pack()).collect())
-                                .build()
-                                .data();
-                            state.funding_tx = Some(updated);
-                        }
-                    }
+                    // Pre-broadcast JIT channels have zero remote funding inputs (`to_remote_amount == 0`),
+                    // so never overwrite local placeholder witnesses with peer-supplied bytes.
+                    let _ = peer_witnesses;
                     let actual_reserve = state.remote_reserved_ckb_amount;
                     state.pre_broadcast_jit_payment_hash = Some(payment_hash);
                     state.pre_broadcast_jit_reserve_ckb = actual_reserve;
@@ -3529,6 +3546,45 @@ where
                 })();
                 let _ = reply.send(result.clone().map_err(|err| err.to_string()));
                 result
+            }
+            ChannelCommand::AbandonPreBroadcastJit(reply) => {
+                let pb_committed = self
+                    .store
+                    .get_pre_broadcast_jit(&state.get_id())
+                    .is_some_and(|r| r.broadcast_authorized || r.broadcast_started);
+                let forbids_abandon = pb_committed
+                    || state.pre_broadcast_jit_authorized
+                    || state.funding_tx_broadcast
+                    || state.funding_tx_confirmed_at.is_some()
+                    || (!state.is_unauthorized_pre_broadcast_jit()
+                        && (matches!(
+                            state.state,
+                            ChannelState::ChannelReady
+                                | ChannelState::AwaitingChannelReady(_)
+                                | ChannelState::ShuttingDown(_)
+                                | ChannelState::Closed(_)
+                        ) || matches!(
+                            state.state,
+                            ChannelState::AwaitingTxSignatures(flags)
+                                if flags.contains(AwaitingTxSignaturesFlags::OUR_TX_SIGNATURES_SENT)
+                        )));
+                if forbids_abandon {
+                    warn!(
+                        "Refusing AbandonPreBroadcastJit for channel {} in state {:?} (confirmed={}, broadcast={}, authorized={}, pb_committed={})",
+                        state.get_id(),
+                        state.state,
+                        state.funding_tx_confirmed_at.is_some(),
+                        state.funding_tx_broadcast,
+                        state.pre_broadcast_jit_authorized,
+                        pb_committed
+                    );
+                    let _ = reply.send(Ok(false));
+                    return Ok(());
+                }
+                state.update_state(ChannelState::Closed(CloseFlags::ABANDONED));
+                let _ = reply.send(Ok(true));
+                myself.stop(Some(format!("ChannelStopped: {:?}", StopReason::Abandon)));
+                Ok(())
             }
             ChannelCommand::CommitmentSigned(rpc_reply) => {
                 let result = self.handle_commitment_signed_command(myself, state).await;
@@ -5200,6 +5256,17 @@ where
                         state.get_id(),
                         state.state
                     );
+                    if state.can_abort_funding_on_timeout() {
+                        if state.is_waiting_for_external_funding_submission() {
+                            self.schedule_external_funding_timeout_check(myself, state);
+                        } else {
+                            self.schedule_timeout_event(
+                                myself,
+                                state.created_at,
+                                state.effective_funding_timeout_seconds(),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -6332,7 +6399,7 @@ where
                 self.schedule_timeout_event(
                     &myself,
                     state.created_at,
-                    state.ephemeral_config.funding_timeout_seconds,
+                    state.effective_funding_timeout_seconds(),
                 );
             }
         }
@@ -7228,6 +7295,9 @@ impl ChannelActorState {
             && invoice.udt_type_script().is_none()
             && invoice.trampoline_route_hint().copied().map(Pubkey::from)
                 == Some(self.get_remote_pubkey())
+            && invoice
+                .amount
+                .is_some_and(|amt| amt > u128::from(self.jit_reserve_credit_remaining))
     }
 
     pub(crate) fn available_jit_credit_for_tlc(
@@ -7287,7 +7357,9 @@ impl ChannelActorState {
                 self.funding_tx = Some(tx);
                 Ok(())
             }
-            ChannelState::ChannelReady | ChannelState::AwaitingChannelReady(_)
+            ChannelState::ChannelReady
+            | ChannelState::AwaitingChannelReady(_)
+            | ChannelState::ShuttingDown(_)
                 if self.pre_broadcast_jit_authorized && self.funding_tx_confirmed_at.is_none() =>
             {
                 self.funding_tx = Some(tx);
@@ -10634,7 +10706,10 @@ impl ChannelActorState {
                     .map(|x| x.unpack())
                     .collect();
 
-                if !flags.is_empty() {
+                if !(flags.is_empty()
+                    || self.is_unauthorized_pre_broadcast_jit()
+                    || self.is_acceptor && self.awaiting_funding_confirmation)
+                {
                     // In the old code, signatures are not saved. Reset the state and resign the
                     // funding tx if signatures does not match the flags.
                     if witnesses
@@ -11602,6 +11677,21 @@ impl ChannelActorState {
             && !self.ephemeral_config.external_funding.signed_submitted
     }
 
+    pub(crate) fn effective_funding_timeout_seconds(&self) -> u64 {
+        let base = self.ephemeral_config.funding_timeout_seconds;
+        if self.ephemeral_config.jit_setup_phase_timeouts {
+            match self.state {
+                ChannelState::NegotiatingFunding(_) => base.min(30),
+                ChannelState::CollaboratingFundingTx(_) | ChannelState::SigningCommitment(_) => {
+                    base.min(60)
+                }
+                _ => base,
+            }
+        } else {
+            base
+        }
+    }
+
     fn has_funding_timeout_elapsed(&self) -> bool {
         if !self.can_abort_funding_on_timeout() {
             return false;
@@ -11615,18 +11705,7 @@ impl ChannelActorState {
                 self.ephemeral_config.external_funding_timeout_seconds,
             )
         } else {
-            let base = self.ephemeral_config.funding_timeout_seconds;
-            let effective = if self.ephemeral_config.jit_setup_phase_timeouts {
-                match self.state {
-                    ChannelState::NegotiatingFunding(_) => base.min(30),
-                    ChannelState::CollaboratingFundingTx(_)
-                    | ChannelState::SigningCommitment(_) => base.min(60),
-                    _ => base,
-                }
-            } else {
-                base
-            };
-            (self.created_at, effective)
+            (self.created_at, self.effective_funding_timeout_seconds())
         };
         started_at.elapsed().unwrap_or_default() >= Duration::from_secs(timeout_seconds)
     }

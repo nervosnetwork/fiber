@@ -129,14 +129,6 @@ impl TryFrom<molecule_fiber::Init> for Init {
     }
 }
 
-/// Session-scoped JIT registration sent after `Init`.
-///
-/// An empty `funding_udt_type_script` requests a CKB channel. A set script
-/// requests that UDT. A receiver registers one asset for the session.
-/// `max_amount` is the largest inbound amount the receiver wants, in shannons
-/// for CKB and in the UDT's units for a UDT. The receiver sends `open_fee` as 0.
-/// The acknowledgement echoes the script. Its `open_fee` is the liquidity node's
-/// CKB fee, in shannons, or 0 for a UDT. The CKB fee is not added to a UDT amount.
 /// Flag in `JitChannelRegister::flags` requesting or acknowledging self-funded
 /// reserve carve-out with pre-broadcast preimage reveal.
 pub const JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE: u8 = 0x01;
@@ -145,6 +137,16 @@ pub const JIT_REGISTER_FLAG_SELF_FUNDED_RESERVE: u8 = 0x01;
 /// than quoted to the payer via `Attribute::JitOpenFee`.
 pub const JIT_REGISTER_FLAG_RECEIVER_PAYS_OPEN_FEE: u8 = 0x02;
 
+/// Session-scoped JIT registration sent after `Init`.
+///
+/// An empty `funding_udt_type_script` requests a CKB channel. A set script
+/// requests that UDT. A receiver registers one asset for the session.
+/// `max_amount` is the largest inbound amount the receiver wants, in shannons
+/// for CKB and in the UDT's units for a UDT. The receiver sends `open_fee` and
+/// `min_amount` as 0. The acknowledgement echoes the script; its `open_fee` is
+/// the liquidity node's CKB fee in shannons (or 0 for UDT), and `min_amount`
+/// is the liquidity node's minimum payment for the first JIT open. `flags`
+/// encodes `JIT_REGISTER_FLAG_*` bits; unknown bits are rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JitChannelRegister {
     pub funding_udt_type_script: Option<Script>,

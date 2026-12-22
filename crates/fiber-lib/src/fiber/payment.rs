@@ -464,6 +464,7 @@ impl SendPaymentCommand {
         currency: Currency,
         source: Option<Pubkey>,
         hosted_lsp: Option<Pubkey>,
+        explicit_router: bool,
     ) -> Result<SendPaymentData, String> {
         // `from_str` requires the invoice to carry a valid signature, so parsing
         // here also guarantees the invoice is signed.
@@ -540,9 +541,18 @@ impl SendPaymentCommand {
         if udt_type_script.is_some() && open_fee != 0 {
             return Err("JIT open fee is only valid for CKB payments".to_string());
         }
+        // Skip JIT open fee cap enforcement when paying via an explicit router
+        // or when the hinted provider itself is the payment source (no trampoline).
+        let skip_open_fee_cap = explicit_router
+            || (command.trampoline_hops.is_none()
+                && source.is_some()
+                && invoice
+                    .as_ref()
+                    .and_then(|inv| inv.trampoline_route_hint().copied().map(Pubkey::from))
+                    == source);
         let max_fee_amount = Some(payment_max_fee(
             amount,
-            open_fee,
+            if skip_open_fee_cap { 0 } else { open_fee },
             command.max_fee_amount,
             command.max_fee_rate,
         )?);
@@ -713,7 +723,7 @@ impl SendPaymentCommand {
 
 impl SendPaymentDataExt for SendPaymentData {
     fn new(command: SendPaymentCommand, currency: Currency) -> Result<SendPaymentData, String> {
-        SendPaymentCommand::build_data_impl(command, currency, None, None)
+        SendPaymentCommand::build_data_impl(command, currency, None, None, false)
     }
 
     fn trampoline_hops(&self) -> Option<&[Pubkey]> {
@@ -951,7 +961,7 @@ impl SendPaymentCommand {
         source: Pubkey,
         hosted_lsp: Option<Pubkey>,
     ) -> Result<SendPaymentData, Error> {
-        Self::build_data_impl(self, currency, Some(source), hosted_lsp).map_err(|e| {
+        Self::build_data_impl(self, currency, Some(source), hosted_lsp, false).map_err(|e| {
             error!("Failed to validate payment request: {:?}", e);
             Error::InvalidParameter(format!("Failed to validate payment request: {:?}", e))
         })
@@ -1013,7 +1023,8 @@ impl SendPaymentWithRouterCommand {
         let target = last_edge.target;
         let amount = last_edge.amount_received;
 
-        // Create payment command with defaults from the last hop
+        // Create payment command with defaults from the last hop.
+        // Explicit router payments bypass trampoline hops, so skip JIT open fee enforcement.
         let payment_command = SendPaymentCommand {
             target_pubkey: Some(target),
             payment_hash: self.payment_hash,
@@ -1027,7 +1038,14 @@ impl SendPaymentWithRouterCommand {
             ..Default::default()
         };
 
-        let mut payment_data = SendPaymentData::new(payment_command, currency).map_err(|e| {
+        let mut payment_data = SendPaymentCommand::build_data_impl(
+            payment_command,
+            currency,
+            Some(source),
+            None,
+            true,
+        )
+        .map_err(|e| {
             error!("Failed to validate payment request: {:?}", e);
             Error::InvalidParameter(format!("Failed to validate payment request: {:?}", e))
         })?;
@@ -1231,6 +1249,9 @@ fn jit_provider_fee_refusal(
     let Some(idx) = route_index else {
         return false;
     };
+    if idx + 1 != nodes.len() {
+        return false;
+    }
     let Some(auth_node) = nodes.get(idx).map(|node| node.pubkey) else {
         return false;
     };
@@ -1241,22 +1262,17 @@ fn jit_provider_fee_refusal(
     else {
         return false;
     };
-    if error.error_node_id() == Some(provider) {
-        return auth_node == provider;
-    }
     match &error.extra_data {
-        Some(TlcErrData::TrampolineFailed { node_id, .. }) => {
-            idx + 1 == nodes.len()
-                && session
-                    .request
-                    .trampoline_hops
-                    .as_ref()
-                    .is_some_and(|hops| {
-                        hops.last() == Some(&provider)
-                            && hops.contains(&auth_node)
-                            && (*node_id == provider || *node_id == auth_node)
-                    })
-        }
+        Some(TlcErrData::TrampolineFailed { node_id, .. }) => session
+            .request
+            .trampoline_hops
+            .as_ref()
+            .is_some_and(|hops| {
+                hops.last() == Some(&provider)
+                    && hops.contains(&auth_node)
+                    && (*node_id == provider || *node_id == auth_node)
+            }),
+        Some(TlcErrData::NodeFailed { node_id }) => *node_id == provider && auth_node == provider,
         _ => false,
     }
 }
@@ -1826,7 +1842,7 @@ where
             };
 
             let mut channel_stats = GraphChannelStat::new(Some(channel_stats));
-            self.exclude_reserved_jit_channels(&mut channel_stats, session.payment_hash());
+            self.exclude_reserved_jit_channels(&mut channel_stats, session.session_key());
             let mut payment_state =
                 SendPaymentState::with_channel_stats(session.request.clone(), channel_stats);
             payment_state.charge_jit_open_fee = charge_jit_open_fee_on_route(session, state);
@@ -1872,13 +1888,15 @@ where
     fn exclude_reserved_jit_channels(
         &self,
         channel_stats: &mut GraphChannelStat,
-        payment_hash: Hash256,
+        session_key: PaymentSessionKey,
     ) {
         let Some(saved) = self.store.get_jit_tracking() else {
             return;
         };
         for reservation in saved.reserved {
-            if reservation.payment_hash == payment_hash {
+            if session_key.upstream_tlc_key.is_none()
+                && reservation.payment_hash == session_key.payment_hash
+            {
                 continue;
             }
             let Some(outpoint) = self
@@ -1915,7 +1933,7 @@ where
         }
 
         let mut channel_stats = GraphChannelStat::new(Some(channel_stats));
-        self.exclude_reserved_jit_channels(&mut channel_stats, session.payment_hash());
+        self.exclude_reserved_jit_channels(&mut channel_stats, session.session_key());
         let amount_low_bound = Some(1);
         // Derive the next id from the highest retained id: a retried session can
         // keep settled attempts, so ids may not be contiguous and `attempts_count`
@@ -2009,6 +2027,9 @@ where
                         PathFindError::NoPathFound | PathFindError::InsufficientBalance(_)
                     ) && session.request.trampoline_context.is_some()
                         && session.request.upstream_tlc_key.is_none()
+                        && !session.allow_mpp()
+                        && session.max_parts() <= 1
+                        && !session.is_dry_run()
                     {
                         return Err(Error::NeedJitChannel);
                     }
@@ -2466,7 +2487,7 @@ where
                 if state.pending_add_results.contains(&attempt_id) {
                     continue;
                 }
-                let Some(mut attempt) = self.store.get_attempt(session.payment_hash(), attempt_id)
+                let Some(mut attempt) = self.store.get_attempt(session.session_key(), attempt_id)
                 else {
                     continue;
                 };
@@ -2839,39 +2860,47 @@ where
                         && has_jit_quote
                         && state.probe_jit_routing_fee
                         && !state.probe_jit_routing_fee_at_cap;
-                    let need_to_retry =
-                        if attach_open_fee || attach_routing_fee || raise_routing_fee_to_cap {
-                            // Skip record_attempt_fail so this node is not blacklisted.
-                            if attach_open_fee {
-                                state.charge_jit_open_fee = true;
-                                if crate::fiber::graph::jit_probe_hop_fee(session.request.amount)
-                                    .is_ok_and(|probe| probe >= open_fee)
-                                {
-                                    state.probe_jit_routing_fee = true;
-                                }
-                            } else if attach_routing_fee {
+                    let need_to_retry = if attach_open_fee
+                        || attach_routing_fee
+                        || raise_routing_fee_to_cap
+                    {
+                        // Skip record_attempt_fail so this node is not blacklisted.
+                        if attach_open_fee {
+                            state.charge_jit_open_fee = true;
+                            if crate::fiber::graph::jit_probe_hop_fee(session.request.amount)
+                                .is_ok_and(|probe| probe >= open_fee)
+                            {
                                 state.probe_jit_routing_fee = true;
-                            } else {
+                            }
+                        } else if attach_routing_fee {
+                            state.probe_jit_routing_fee = true;
+                            if open_fee > 0
+                                && crate::fiber::graph::jit_probe_hop_fee(session.request.amount)
+                                    .is_ok_and(|probe| probe <= open_fee)
+                            {
                                 state.probe_jit_routing_fee_at_cap = true;
                             }
-                            self.network_graph
-                                .write()
-                                .await
-                                .untrack_attempt_router(&attempt);
-                            true
-                        } else if let Some(route_index) = route_index {
-                            self.network_graph.write().await.record_attempt_fail_at_hop(
-                                &attempt,
-                                tlc_error.clone(),
-                                route_index,
-                            )
                         } else {
-                            self.network_graph.write().await.record_attempt_fail(
-                                &attempt,
-                                tlc_error.clone(),
-                                false,
-                            )
-                        };
+                            state.probe_jit_routing_fee_at_cap = true;
+                        }
+                        self.network_graph
+                            .write()
+                            .await
+                            .untrack_attempt_router(&attempt);
+                        true
+                    } else if let Some(route_index) = route_index {
+                        self.network_graph.write().await.record_attempt_fail_at_hop(
+                            &attempt,
+                            tlc_error.clone(),
+                            route_index,
+                        )
+                    } else {
+                        self.network_graph.write().await.record_attempt_fail(
+                            &attempt,
+                            tlc_error.clone(),
+                            false,
+                        )
+                    };
                     debug!(
                         "payment_hash: {:?} set attempt failed with: {:?} need_to_retry: {:?}",
                         session_key,

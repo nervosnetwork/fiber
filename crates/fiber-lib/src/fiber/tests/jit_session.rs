@@ -739,4 +739,45 @@ fn enqueue_caps_and_ip_bucket_pre_broadcast_accounting() {
     assert!(session.is_in_open_cooldown_for_bucket(&other_v6_peer, v6_b, 2_000));
     session.record_open_failure_for_bucket(pb_peer, unknown, 1_000);
     assert!(!session.is_in_open_cooldown_for_bucket(&other_v6_peer, unknown, 2_000));
+
+    // Cooldown backoff resets after staying expired for 2x base_seconds (60s).
+    let decay_peer = gen_rand_fiber_public_key();
+    let decay_ip = IpBucket::from_opt(Some(IpAddr::V4("198.51.100.7".parse().unwrap())));
+    session.record_open_failure_for_bucket(decay_peer, decay_ip, 1_000); // until 31_000
+    session.record_open_failure_for_bucket(decay_peer, decay_ip, 2_000); // backoff 60s -> until 62_000
+    assert!(session.is_in_open_cooldown_for_bucket(&decay_peer, decay_ip, 61_999));
+    // After 62_000 + 60_000 = 122_000, failure count resets to 1 (30s cooldown, not 120s).
+    session.record_open_failure_for_bucket(decay_peer, decay_ip, 123_000);
+    assert!(session.is_in_open_cooldown_for_bucket(&decay_peer, decay_ip, 152_999));
+    assert!(!session.is_in_open_cooldown_for_bucket(&decay_peer, decay_ip, 153_001));
+
+    // take_failed_open preserves the recorded IpBucket.
+    let fail_peer = gen_rand_fiber_public_key();
+    let fail_ch = Hash256::from([0x44u8; 32]);
+    let fail_pay = Hash256::from([0x55u8; 32]);
+    session.record_open_with_bucket(fail_peer, fail_ch, fail_pay, v6_a);
+    assert_eq!(
+        session.take_failed_open(fail_ch),
+        Some((fail_peer, v6_a, fail_pay))
+    );
+}
+
+#[test]
+fn lsp_ack_rejects_mid_session_min_amount_mutation() {
+    let peer = gen_rand_fiber_public_key();
+    let mut session = capped_session(peer);
+    session.record_outbound_register(false, false);
+    let mut ack = register(0);
+    ack.min_amount = 500;
+    assert!(session.accept_lsp(peer, &ack));
+    assert_eq!(session.lsp_min_amount(), Some(500));
+
+    let mut mutated = ack.clone();
+    mutated.min_amount = 999;
+    assert!(!session.accept_lsp(peer, &mutated));
+    assert_eq!(session.lsp_min_amount(), Some(500));
+
+    mutated.min_amount = 0;
+    assert!(!session.accept_lsp(peer, &mutated));
+    assert_eq!(session.lsp_min_amount(), Some(500));
 }

@@ -24,14 +24,16 @@ pub trait InvoiceStore {
         false
     }
 
-    /// Whether there is an active (open, unexpired) JIT invoice naming `lsp_pubkey`
-    /// as its trampoline route hint for `udt_type_script`.
+    /// Whether there is an active (open, unexpired, non-MPP, non-hold) JIT invoice naming
+    /// `lsp_pubkey` as its trampoline route hint for `udt_type_script` with amount at least
+    /// `min_invoice_amount`.
     fn has_active_jit_invoice(
         &self,
         _lsp_pubkey: &Pubkey,
         _udt_type_script: &Option<ckb_types::packed::Script>,
+        _min_invoice_amount: u128,
     ) -> bool {
-        true
+        false
     }
 }
 

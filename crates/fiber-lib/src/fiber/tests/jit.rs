@@ -2210,7 +2210,42 @@ async fn test_udt_jit_min_and_max_funding_limits_refuse_open() {
     receiver.connect_to(&mut lsp).await;
     wait_jit_registration(&mut receiver, &mut lsp).await;
 
-    let too_small = new_receiver_invoice(&receiver, 499, Some(jit_udt_script())).await;
+    let receiver_rpc = InvoiceRpcServerImpl::new(
+        receiver.store.clone(),
+        Some(receiver.network_actor.clone()),
+        Some(receiver.fiber_config.clone()),
+    );
+    assert!(
+        receiver_rpc
+            .public_handler()
+            .new_invoice(NewInvoiceParams {
+                amount: 499,
+                description: Some("too small".to_string()),
+                currency: fiber_json_types::Currency::Fibd,
+                payment_preimage: Some(gen_rand_sha256_hash().into()),
+                payment_hash: None,
+                expiry: None,
+                fallback_address: None,
+                final_expiry_delta: None,
+                udt_type_script: Some(jit_udt_script().into()),
+                hash_algorithm: None,
+                allow_mpp: None,
+                allow_trampoline_routing: None,
+            })
+            .await
+            .is_err(),
+        "receiver RPC must reject UDT JIT invoice below lsp min_amount"
+    );
+    // Also verify the LSP independently rejects a hand-crafted under-minimum invoice.
+    let too_small = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(499))
+        .udt_type_script(jit_udt_script())
+        .payment_preimage(gen_rand_sha256_hash())
+        .payee_pub_key(receiver.pubkey.into())
+        .trampoline_route_hint(lsp.pubkey.into())
+        .allow_trampoline_routing(true)
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &receiver.private_key.0))
+        .expect("build hand-crafted small udt invoice");
     let small_res = payer
         .send_payment(SendPaymentCommand {
             invoice: Some(too_small.to_string()),
@@ -3639,7 +3674,41 @@ async fn test_jit_ckb_below_tlc_min_value_refuses_open() {
     receiver.connect_to(&mut lsp).await;
     wait_jit_registration(&mut receiver, &mut lsp).await;
 
-    let invoice = new_receiver_jit_invoice(&receiver, 1_000).await;
+    let receiver_rpc = InvoiceRpcServerImpl::new(
+        receiver.store.clone(),
+        Some(receiver.network_actor.clone()),
+        Some(receiver.fiber_config.clone()),
+    );
+    assert!(
+        receiver_rpc
+            .public_handler()
+            .new_invoice(NewInvoiceParams {
+                amount: 1_000,
+                description: Some("below tlc min".to_string()),
+                currency: fiber_json_types::Currency::Fibd,
+                payment_preimage: Some(gen_rand_sha256_hash().into()),
+                payment_hash: None,
+                expiry: None,
+                fallback_address: None,
+                final_expiry_delta: None,
+                udt_type_script: None,
+                hash_algorithm: None,
+                allow_mpp: None,
+                allow_trampoline_routing: None,
+            })
+            .await
+            .is_err(),
+        "receiver RPC must reject CKB JIT invoice below LSP tlc_min_value"
+    );
+    // Also verify the LSP independently rejects a hand-crafted under-minimum invoice.
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(1_000))
+        .payment_preimage(gen_rand_sha256_hash())
+        .payee_pub_key(receiver.pubkey.into())
+        .trampoline_route_hint(lsp.pubkey.into())
+        .allow_trampoline_routing(true)
+        .build_with_sign(|hash| SECP256K1.sign_ecdsa_recoverable(hash, &receiver.private_key.0))
+        .expect("build hand-crafted small ckb invoice");
     let res = payer
         .send_payment(SendPaymentCommand {
             invoice: Some(invoice.to_string()),
@@ -4861,4 +4930,163 @@ fn test_jit_mpp_invoice_ignores_reserve_credit() {
         std::iter::once(&tlc),
         500
     ));
+}
+
+#[test]
+fn test_jit_credit_rejected_when_invoice_amount_not_above_credit() {
+    use crate::invoice::{Currency, InvoiceBuilder};
+    use crate::utils::payment::is_invoice_fulfilled_with_jit_credit;
+    use fiber_types::{
+        AppliedFlags, CommitmentNumbers, HashAlgorithm, InboundTlcStatus, TLCId, TlcInfo,
+        TlcStatus, NO_SHARED_SECRET,
+    };
+
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1_000))
+        .payment_preimage(gen_rand_sha256_hash())
+        .build()
+        .expect("ckb invoice");
+    let underpaid_tlc = TlcInfo {
+        status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+        tlc_id: TLCId::Received(0),
+        amount: 1,
+        payment_hash: *invoice.payment_hash(),
+        total_amount: None,
+        payment_secret: None,
+        attempt_id: None,
+        expiry: u64::MAX,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: NO_SHARED_SECRET,
+        is_trampoline_hop: false,
+        created_at: CommitmentNumbers::default(),
+        removed_reason: None,
+        forwarding_tlc: None,
+        removed_confirmed_at: None,
+        applied_flags: AppliedFlags::empty(),
+        upstream_tlc_key: None,
+    };
+    assert!(!is_invoice_fulfilled_with_jit_credit(
+        &invoice,
+        std::iter::once(&underpaid_tlc),
+        1_000
+    ));
+    assert!(!is_invoice_fulfilled_with_jit_credit(
+        &invoice,
+        std::iter::once(&underpaid_tlc),
+        2_000
+    ));
+}
+
+#[test]
+fn test_jit_sponsor_allowed_peers_cli_parse() {
+    use crate::fiber::config::{ClapSerdeOptionalFiberConfig, FiberConfig};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        fiber: ClapSerdeOptionalFiberConfig,
+    }
+
+    let pk1 = hex::encode(gen_rand_fiber_public_key().serialize());
+    let pk2 = hex::encode(gen_rand_fiber_public_key().serialize());
+    let arg = format!("{pk1},{pk2}");
+    let mut parsed = TestCli::try_parse_from(["fnn", "--fiber-jit-sponsor-allowed-peers", &arg])
+        .expect("CLI parsing must not panic");
+    let config = FiberConfig::from(&mut parsed.fiber);
+    assert_eq!(config.jit_sponsor_allowed_peers, Some(vec![pk1, pk2]));
+    assert!(config.validate().is_ok());
+}
+
+#[test]
+fn test_jit_config_validate_rejects_new_audit_gaps() {
+    use crate::fiber::config::{FiberConfig, DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT};
+
+    let reserve = u128::from(DEFAULT_AUTO_ACCEPT_CHANNEL_CKB_FUNDING_AMOUNT);
+    let base = || FiberConfig {
+        chain: "devnet".to_string(),
+        jit_service_enabled: Some(true),
+        jit_self_funded_reserve: Some(true),
+        jit_open_fee: Some(1_000),
+        jit_min_amount: Some(reserve + 2_000),
+        jit_max_funding: Some(reserve * 3),
+        jit_preimage_timeout_seconds: Some(15),
+        jit_funding_timeout_seconds: Some(180),
+        jit_max_inflight_opens_per_ip: Some(2),
+        tlc_min_value: Some(500),
+        ..Default::default()
+    };
+    assert!(base().validate().is_ok());
+
+    let mut zero_funding_timeout = base();
+    zero_funding_timeout.jit_funding_timeout_seconds = Some(0);
+    assert!(zero_funding_timeout.validate().is_err());
+
+    let mut dead_self_funded = base();
+    dead_self_funded.jit_min_amount = Some(reserve + 1_000_000);
+    dead_self_funded.jit_max_funding = Some(reserve * 2 + 1);
+    assert!(dead_self_funded.validate().is_err());
+
+    let mut credit_overflow = base();
+    credit_overflow.jit_open_fee = Some(u128::from(u64::MAX));
+    credit_overflow.jit_min_amount = Some(u128::from(u64::MAX) + reserve + 1_000);
+    assert!(credit_overflow.validate().is_err());
+
+    let mut huge_ckb_max = base();
+    huge_ckb_max.jit_max_funding = Some(u128::from(u64::MAX) + 1);
+    assert!(huge_ckb_max.validate().is_err());
+}
+
+#[test]
+fn test_jit_hosted_tenant_config_clears_jit_fields() {
+    use crate::fiber::config::FiberConfig;
+
+    let host = FiberConfig {
+        jit_lsp_pubkey: Some(hex::encode(gen_rand_fiber_public_key().serialize())),
+        jit_service_enabled: Some(true),
+        jit_open_fee: Some(100),
+        jit_min_amount: Some(1_000),
+        jit_max_funding: Some(10_000),
+        jit_inbound_cushion: Some(500),
+        jit_udt_type_script: Some("{}".to_string()),
+        jit_udt_min_amount: Some(10),
+        jit_udt_max_funding: Some(100),
+        jit_udt_ckb_capacity: Some(1000),
+        jit_max_amount: Some(10_000),
+        jit_max_open_fee: Some(500),
+        jit_max_inflight_opens: Some(4),
+        jit_sponsor_receiver_reserve: Some(true),
+        jit_sponsor_allowed_peers: Some(vec!["deadbeef".to_string()]),
+        jit_sponsor_max_total_ckb: Some(5_000),
+        jit_funding_timeout_seconds: Some(60),
+        jit_open_failure_cooldown_seconds: Some(10),
+        jit_self_funded_reserve: Some(true),
+        jit_preimage_timeout_seconds: Some(15),
+        jit_max_inflight_opens_per_ip: Some(2),
+        ..Default::default()
+    };
+    let tenant = host.hosted_tenant_config(std::path::PathBuf::from("/tmp/tenant"));
+    assert!(tenant.jit_lsp_pubkey.is_none());
+    assert!(!tenant.jit_service_enabled());
+    assert!(tenant.jit_open_fee.is_none());
+    assert!(tenant.jit_min_amount.is_none());
+    assert!(tenant.jit_max_funding.is_none());
+    assert!(tenant.jit_inbound_cushion.is_none());
+    assert!(tenant.jit_udt_type_script.is_none());
+    assert!(tenant.jit_udt_min_amount.is_none());
+    assert!(tenant.jit_udt_max_funding.is_none());
+    assert!(tenant.jit_udt_ckb_capacity.is_none());
+    assert!(tenant.jit_max_amount.is_none());
+    assert!(tenant.jit_max_open_fee.is_none());
+    assert!(tenant.jit_max_inflight_opens.is_none());
+    assert!(tenant.jit_sponsor_receiver_reserve.is_none());
+    assert!(tenant.jit_sponsor_allowed_peers.is_none());
+    assert!(tenant.jit_sponsor_max_total_ckb.is_none());
+    assert!(tenant.jit_funding_timeout_seconds.is_none());
+    assert!(tenant.jit_open_failure_cooldown_seconds.is_none());
+    assert!(tenant.jit_self_funded_reserve.is_none());
+    assert!(tenant.jit_preimage_timeout_seconds.is_none());
+    assert!(tenant.jit_max_inflight_opens_per_ip.is_none());
+    assert!(!tenant.gen_node_features().supports_jit_channel());
 }

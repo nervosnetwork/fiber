@@ -355,20 +355,21 @@ impl JitSession {
         // A later message may only repeat those exact terms; flipping open_fee,
         // receiver_pays_open_fee, or self_funded_reserve mid-session is rejected.
         let receiver_pays_open_fee = register.receiver_pays_open_fee;
+        let expected_min = (register.min_amount > 0).then_some(register.min_amount);
         if let Some(registered) = self.registered_lsp {
             if registered != peer
                 || self.lsp_open_fee != Some(register.open_fee)
+                || self.lsp_min_amount != expected_min
                 || self.lsp_receiver_pays_open_fee != receiver_pays_open_fee
                 || self.lsp_self_funded_reserve != register.self_funded_reserve
             {
                 return false;
             }
-            self.lsp_min_amount = (register.min_amount > 0).then_some(register.min_amount);
             return true;
         }
         self.registered_lsp = Some(peer);
         self.lsp_open_fee = Some(register.open_fee);
-        self.lsp_min_amount = (register.min_amount > 0).then_some(register.min_amount);
+        self.lsp_min_amount = expected_min;
         self.lsp_self_funded_reserve = register.self_funded_reserve;
         self.lsp_receiver_pays_open_fee = receiver_pays_open_fee;
         true
@@ -425,6 +426,10 @@ impl JitSession {
 
     pub(crate) fn has_registration(&self, peer: &Pubkey) -> bool {
         self.registrations.contains_key(peer)
+    }
+
+    pub(crate) fn registration(&self, peer: &Pubkey) -> Option<&JitRegistration> {
+        self.registrations.get(peer)
     }
 
     pub(crate) fn allows_zero_open_fee(&self, next: &Pubkey) -> bool {
@@ -636,6 +641,12 @@ impl JitSession {
             .map(|entry| entry.peer)
     }
 
+    pub(crate) fn pre_broadcast_ip_bucket(&self, channel_id: &Hash256) -> Option<IpBucket> {
+        self.pre_broadcast_by_channel
+            .get(channel_id)
+            .map(|entry| entry.ip_bucket)
+    }
+
     pub(crate) fn remove_pre_broadcast(&mut self, channel_id: &Hash256) {
         if let Some(entry) = self.pre_broadcast_by_channel.remove(channel_id) {
             self.pre_broadcast_reserve_by_payment
@@ -834,10 +845,18 @@ impl JitSession {
                 }
             }
         }
-        let failures = map
-            .get(&key)
-            .map(|(count, _)| count.saturating_add(1))
-            .unwrap_or(1);
+        let failures = match map.get(&key) {
+            Some(&(count, until)) => {
+                // Reset backoff once the cooldown window has stayed expired for 2x base_seconds.
+                let reset_after = until.saturating_add(base_seconds.saturating_mul(2_000));
+                if now_ms >= reset_after {
+                    1
+                } else {
+                    count.saturating_add(1)
+                }
+            }
+            None => 1,
+        };
         let shift = failures.saturating_sub(1).min(5);
         let cooldown_ms = base_seconds
             .saturating_mul(1_000)
@@ -1158,12 +1177,17 @@ impl JitSession {
         (Some(peer), ip_bucket, abandon)
     }
 
-    pub(crate) fn take_failed_open(&mut self, channel_id: Hash256) -> Option<Hash256> {
+    pub(crate) fn take_failed_open(
+        &mut self,
+        channel_id: Hash256,
+    ) -> Option<(Pubkey, IpBucket, Hash256)> {
         let peer = self
             .opens
             .iter()
             .find_map(|(peer, open)| (open.channel_id == Some(channel_id)).then_some(*peer))?;
-        self.opens.remove(&peer).map(|open| open.payment_hash)
+        self.opens
+            .remove(&peer)
+            .map(|open| (peer, open.ip_bucket, open.payment_hash))
     }
 
     pub(crate) fn take_peer(&mut self, peer: &Pubkey) -> (Option<Hash256>, Vec<Hash256>) {

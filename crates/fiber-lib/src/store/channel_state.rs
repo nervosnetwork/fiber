@@ -13,9 +13,13 @@ use ckb_types::prelude::Entity;
 use fiber_store::backend::{BatchWriter, StorageBackend};
 use fiber_types::schema::{
     channel_payment_hashes_key, payment_hash_channel_id_key, CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX,
-    CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX, JIT_RESERVE_CREDIT_PREFIX, PUBKEY_CHANNEL_ID_PREFIX,
+    CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX, JIT_PRE_BROADCAST_PREFIX, JIT_RESERVE_CREDIT_PREFIX,
+    PUBKEY_CHANNEL_ID_PREFIX,
 };
-use fiber_types::{ChannelOpeningStatus, ChannelState, Hash256, PersistedJitReserveCredit};
+use fiber_types::{
+    ChannelOpeningStatus, ChannelState, Hash256, PersistedJitReserveCredit,
+    PersistedPreBroadcastJit,
+};
 
 use crate::fiber::channel::{ChannelActorState, ChannelOpenRecordStore};
 
@@ -183,6 +187,7 @@ impl<'a> ChannelStates<'a> {
             batch.delete([&[CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX], outpoint.as_slice()].concat());
         }
         batch.delete([&[CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX], id.as_ref()].concat());
+        batch.delete([&[JIT_RESERVE_CREDIT_PREFIX], id.as_ref()].concat());
         batch.commit();
     }
 
@@ -334,6 +339,7 @@ impl<'a> ChannelStates<'a> {
         }
         // `new_id` did not exist before this batch, so it needs both records whatever the state is.
         let new_id = state.id;
+        let remote_reserved_ckb_amount = state.remote_reserved_ckb_amount;
         stage_channel_actor_state(self.store, &mut batch, state, true);
         // Atomically re-key any persisted opening records alongside the channel state so a
         // restart between ChannelActor's final-ID write and NetworkActor's event handling
@@ -354,6 +360,18 @@ impl<'a> ChannelStates<'a> {
                 opening
             });
         stage_move_channel_open_records(&mut batch, old_id, open_record, tenant_opening);
+        let old_pb_key = [&[JIT_PRE_BROADCAST_PREFIX], old_id.as_ref()].concat();
+        if let Some(raw_pb) = self.store.get(&old_pb_key) {
+            let mut pb: PersistedPreBroadcastJit =
+                deserialize_from(raw_pb.as_ref(), "PreBroadcastJit");
+            pb.channel_id = new_id;
+            pb.reserve_ckb = pb.reserve_ckb.min(remote_reserved_ckb_amount);
+            batch.delete(old_pb_key);
+            batch.put(
+                [&[JIT_PRE_BROADCAST_PREFIX], new_id.as_ref()].concat(),
+                serialize_to_vec(&pb, "PreBroadcastJit"),
+            );
+        }
         batch.commit();
     }
 

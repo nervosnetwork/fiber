@@ -227,11 +227,39 @@ where
                     continue;
                 }
                 let is_fulfilling = include_already_fulfilled && is_tlc_fulfilling(&state, tlc);
-                let jit_credit = self
-                    .store
-                    .get_jit_reserve_credit(&channel_id)
-                    .map(|record| u128::from(record.reserve_credit_remaining))
-                    .unwrap_or(0);
+                let jit_credit = if invoice.allow_mpp()
+                    || invoice.udt_type_script().is_some()
+                    || !self.store.has_invoice_preimage(invoice.payment_hash())
+                    || invoice
+                        .trampoline_route_hint()
+                        .copied()
+                        .map(fiber_types::Pubkey::from)
+                        != Some(state.get_remote_pubkey())
+                {
+                    0
+                } else {
+                    self.store
+                        .get_jit_reserve_credit(&channel_id)
+                        .map(|record| {
+                            if let Some((applied_id, applied_hash, applied_amount)) =
+                                record.applied_credit
+                            {
+                                if applied_id == tlc.id() && applied_hash == tlc.payment_hash {
+                                    return u128::from(applied_amount);
+                                }
+                            }
+                            if record
+                                .reserved_tlc
+                                .is_none_or(|r| r == (tlc.id(), tlc.payment_hash))
+                                && required_amount > u128::from(record.reserve_credit_remaining)
+                            {
+                                u128::from(record.reserve_credit_remaining)
+                            } else {
+                                0
+                            }
+                        })
+                        .unwrap_or(0)
+                };
                 let is_closed_claimable = if awaiting_onchain
                     && matches!(
                         tlc.status,

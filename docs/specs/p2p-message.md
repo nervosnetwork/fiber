@@ -80,19 +80,27 @@ to the invoice's `trampoline_route_hint`, and only when `max_fee_amount` or
 fee. The liquidity node requires the CKB fee only when it has to open a CKB
 channel. A UDT open charges 0. A channel that can already forward the payment
 is paid a normal routing fee. A higher payer fee cap does not increase the
-open fee. The receiver quotes the acknowledged fee only when it is within
-`jit_max_open_fee`; unset accepts only 0. A non-zero open fee on a UDT
-registration is rejected.
+open fee. When `receiver_pays_open_fee` is negotiated (flag bit 1) or
+`open_fee` is 0, the receiver omits `Attribute::JitOpenFee` from its invoice;
+otherwise it quotes the acknowledged fee when within `jit_max_open_fee` (unset
+accepts only 0). A non-zero open fee on a UDT registration is rejected.
 The receiver auto-accepts one private two-way open of the registered asset from
 that peer at a time, only after that acknowledgement, and only when
-`jit_max_amount` is set and the funder's inbound amount is positive and within
-it. For CKB
+`jit_max_amount` is set, the funder's inbound amount is at least
+`tlc_min_value` (for CKB) / `1` (for UDT) and within `max_amount`,
+`max_tlc_number_in_flight` and `max_tlc_value_in_flight` are both positive, and
+the receiver holds an active (open, unexpired, non-MPP, non-hold) JIT invoice
+naming that liquidity node for that asset whose amount exceeds any expected
+reserve/open-fee credit and existing ready-channel inbound liquidity. For CKB
 that amount is the funding amount above reserved cell capacity. For UDT,
 `OpenChannelV2.funding_amount` is the token amount and `reserved_ckb_amount`
 is the CKB locked for the cell. The receiver contributes no tokens and only
 the CKB cell reserve on its side, the same reserve a normal UDT accept derives
 from its shutdown script. Public, one-way, and externally funded opens are
-aborted, as is an asset that does not match the registration. A CKB
+aborted, as is an asset that does not match the registration. `OpenChannelV2`
+channel flag bit 3 (`JIT_RESERVE_CARVE_OUT = 0x08`) marks a self-funded reserve
+carve-out open and is accepted only from the registered liquidity node for CKB
+when flag bit 0 was negotiated (with `local_funding_amount == 0`). A CKB
 registration does not accept a UDT open. The liquidity node also refuses a
 payment below `jit_min_amount` (for CKB) or `jit_udt_min_amount` (for UDT),
 above `max_amount`, or a multi-part payment. A receiver disconnect
@@ -119,9 +127,11 @@ the channel is ready, and the payment's final TLC expiry delta. Otherwise the
 payment fails and no channel is opened. That budget is checked once, before the
 open.
 
-Before our funding signature is sent, the funding timeout (default 180 seconds via
-`jit_funding_timeout_seconds`, capped by `funding_timeout_seconds`) aborts a
-stalled open. A receiver disconnect, an upstream
+Before our funding signature is sent, per-phase funding timeouts abort a
+stalled open: 30 seconds in `NegotiatingFunding` and 60 seconds in
+`CollaboratingFundingTx` / `SigningCommitment`, each capped by
+`jit_funding_timeout_seconds` (default 180 seconds) and
+`funding_timeout_seconds`. A receiver disconnect, an upstream
 TLC removal, or a failed open does the same: the channel is abandoned, the
 payment fails, and the in-flight slot is freed.
 

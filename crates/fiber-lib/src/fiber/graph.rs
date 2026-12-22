@@ -1320,10 +1320,7 @@ where
         let nodes = &attempt.route.nodes;
         let session = self.store.get_payment_session(attempt.session_key());
         let is_trampoline = session.as_ref().is_some_and(|p| {
-            p.request
-                .trampoline_hops
-                .as_ref()
-                .is_some_and(|hops| !hops.is_empty())
+            p.request.use_trampoline_routing() || p.request.trampoline_context.is_some()
         });
         let need_to_retry = internal_result.record_payment_fail_at_hop_with_trampoline(
             nodes,
@@ -1743,10 +1740,16 @@ where
             .and_then(|invoice| invoice.jit_open_fee());
         if let Some(open_fee) = jit_open_fee {
             if payment_data.probe_jit_routing_fee_at_cap {
+                let min_fee = if open_fee > 0 {
+                    open_fee.saturating_add(1)
+                } else {
+                    1
+                };
                 return self.find_jit_route_spending_fee_cap(
                     source,
                     final_amount,
                     max_fee_amount,
+                    min_fee,
                     hops,
                     payment_data,
                 );
@@ -1780,10 +1783,16 @@ where
                         return Ok(route);
                     }
                 }
+                let min_fee = if open_fee > 0 {
+                    open_fee.saturating_add(1)
+                } else {
+                    1
+                };
                 return self.find_jit_route_spending_fee_cap(
                     source,
                     final_amount,
                     max_fee_amount,
+                    min_fee,
                     hops,
                     payment_data,
                 );
@@ -1953,66 +1962,90 @@ where
         // still pays the default rate. It does not reject the route.
         let generous = self.jit_trampoline_hop_fees(final_amount, open_fee, hops, 10)?;
         let minimal = self.jit_trampoline_hop_fees(final_amount, open_fee, hops, 1)?;
+        let last = generous.len() - 1;
+        let generous_routing = checked_sum_u128(
+            generous[..last].iter().copied(),
+            "JIT trampoline routing fees",
+        )?;
+        let minimal_routing = checked_sum_u128(
+            minimal[..last].iter().copied(),
+            "JIT trampoline routing fees",
+        )?;
         let (fees, intermediate_fees) = choose_jit_trampoline_fees(
             generous,
-            minimal,
+            minimal.clone(),
             routing_budget,
             open_fee,
             max_fee_amount,
         )?;
-        let path_max_fee = routing_budget - intermediate_fees;
-        let delivered = checked_add_u128(
-            final_amount,
-            checked_sum_u128(fees.iter().copied(), "JIT trampoline fees")?,
-            "JIT amount delivered to liquidity node",
-        )?;
-
         let route_tlc_expiry_limit = self.route_tlc_expiry_limit(payment_data.tlc_expiry_limit)?;
         let trampoline_forward_expiry_delta = self.trampoline_forward_expiry_delta(
             payment_data.final_tlc_expiry_delta,
             hops,
             route_tlc_expiry_limit,
         )?;
-        let route_to_trampoline = self
-            .find_path(
-                source,
-                hops[0],
-                Some(delivered),
-                Some(path_max_fee),
-                payment_data.udt_type_script.clone(),
-                trampoline_forward_expiry_delta,
+        let try_plan = |chosen_fees: Vec<u128>, chosen_intermediate: u128| {
+            let path_max_fee = routing_budget - chosen_intermediate;
+            let delivered = checked_add_u128(
+                final_amount,
+                checked_sum_u128(chosen_fees.iter().copied(), "JIT trampoline fees")?,
+                "JIT amount delivered to liquidity node",
+            )?;
+            let route_to_trampoline = self
+                .find_path(
+                    source,
+                    hops[0],
+                    Some(delivered),
+                    Some(path_max_fee),
+                    payment_data.udt_type_script.clone(),
+                    trampoline_forward_expiry_delta,
+                    route_tlc_expiry_limit,
+                    payment_data.allow_self_payment,
+                    &payment_data.hop_hints,
+                    &payment_data.channel_stats,
+                    false,
+                )
+                .map_err(|err| match err {
+                    PathFindError::NoPathFound => PathFindError::Other(format!(
+                        "no route to the JIT liquidity node that leaves the open fee {open_fee} intact"
+                    )),
+                    other => other,
+                })?;
+            if route_to_trampoline.is_empty() {
+                return Err(PathFindError::NoPathFound);
+            }
+            let received = route_to_trampoline
+                .last()
+                .expect("route has a hop")
+                .amount_received;
+            if received != delivered {
+                return Err(PathFindError::Other(format!(
+                    "JIT route delivered {received}, expected {delivered}"
+                )));
+            }
+            Ok(PlannedJitRoute {
+                fees: chosen_fees,
+                route_to_trampoline,
+                delivered,
                 route_tlc_expiry_limit,
-                payment_data.allow_self_payment,
-                &payment_data.hop_hints,
-                &payment_data.channel_stats,
-                false,
-            )
-            .map_err(|err| match err {
-                PathFindError::NoPathFound => PathFindError::Other(format!(
-                    "no route to the JIT liquidity node that leaves the open fee {open_fee} intact"
-                )),
-                other => other,
-            })?;
-        if route_to_trampoline.is_empty() {
-            return Err(PathFindError::NoPathFound);
+                trampoline_forward_expiry_delta,
+            })
+        };
+        match try_plan(fees, intermediate_fees) {
+            Ok(planned) => Ok(planned),
+            Err(err) => {
+                // Fall back from generous (10x) to minimal (1x) when the outer path
+                // needs more fee headroom, keeping `find_jit_route_spending_fee_cap` monotonic.
+                if intermediate_fees == generous_routing
+                    && minimal_routing < generous_routing
+                    && minimal_routing <= routing_budget
+                {
+                    try_plan(minimal, minimal_routing)
+                } else {
+                    Err(err)
+                }
+            }
         }
-        let received = route_to_trampoline
-            .last()
-            .expect("route has a hop")
-            .amount_received;
-        if received != delivered {
-            return Err(PathFindError::Other(format!(
-                "JIT route delivered {received}, expected {delivered}"
-            )));
-        }
-
-        Ok(PlannedJitRoute {
-            fees,
-            route_to_trampoline,
-            delivered,
-            route_tlc_expiry_limit,
-            trampoline_forward_expiry_delta,
-        })
     }
 
     fn find_jit_trampoline_route(
@@ -2054,11 +2087,18 @@ where
         source: Pubkey,
         final_amount: u128,
         max_fee_amount: u128,
+        min_fee: u128,
         hops: &[Pubkey],
         payment_data: &SendPaymentState,
     ) -> Result<ResolvedRoute, PathFindError> {
-        let mut low = 1u128;
+        let mut low = min_fee.max(1);
         let mut high = max_fee_amount;
+        if low > high {
+            return Err(PathFindError::Other(
+                "max_fee_amount does not leave a routing fee for the JIT liquidity node"
+                    .to_string(),
+            ));
+        }
         let mut best: Option<PlannedJitRoute> = None;
         for _ in 0..MAX_JIT_FEE_SEARCH_STEPS {
             if low > high {

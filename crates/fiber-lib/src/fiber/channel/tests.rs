@@ -997,3 +997,187 @@ fn test_jit_channel_rejects_nonzero_accept_funding_amount() {
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn test_jit_reserve_credit_allows_second_tlc_after_confirmed_failure() {
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let (network, task) = Actor::spawn(None, PaymentNoticeCounter, ()).await.unwrap();
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state.state = ChannelState::ChannelReady;
+    state.is_acceptor = true;
+    state.jit_reserve_credit_remaining = 1_000;
+    let failed_tlc = TlcInfo {
+        status: TlcStatus::Inbound(InboundTlcStatus::RemoveAckConfirmed),
+        tlc_id: TLCId::Received(0),
+        amount: 500,
+        payment_hash: [1u8; 32].into(),
+        total_amount: None,
+        payment_secret: None,
+        attempt_id: None,
+        expiry: u64::MAX,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: [0u8; 32],
+        is_trampoline_hop: false,
+        created_at: CommitmentNumbers::default(),
+        removed_reason: Some(RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+            TlcErr::new(TlcErrorCode::TemporaryNodeFailure),
+            &[0u8; 32],
+        ))),
+        forwarding_tlc: None,
+        removed_confirmed_at: Some(1),
+        applied_flags: AppliedFlags::REMOVE,
+        upstream_tlc_key: None,
+    };
+    state.tlc_state.received_tlcs.tlcs.push(failed_tlc);
+    state.tlc_state.received_tlcs.next_tlc_id = 1;
+    let actor = ChannelActor::new(
+        state.local_pubkey,
+        state.remote_pubkey,
+        network.clone(),
+        store,
+        None,
+    );
+    let add = AddTlc {
+        channel_id: state.id,
+        tlc_id: 1,
+        amount: 500,
+        payment_hash: [2u8; 32].into(),
+        expiry: u64::MAX,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+    };
+    let result = actor.handle_add_tlc_peer_message(&mut state, add);
+    assert!(
+        !matches!(
+            result,
+            Err(ProcessingChannelError::InvalidState(ref msg)) if msg.contains("single active incoming TLC")
+        ),
+        "confirmed-failed TLC must not brick reserve-credit JIT channel, got: {result:?}"
+    );
+    network.stop(None);
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn test_enter_pre_broadcast_jit_ready_preserves_local_witnesses() {
+    use ckb_types::packed::{Bytes, Transaction};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let (network, task) = Actor::spawn(None, PaymentNoticeCounter, ()).await.unwrap();
+    let (myself, channel_task) = Actor::spawn(None, NoticeChannelMailbox, ()).await.unwrap();
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state.state =
+        ChannelState::AwaitingTxSignatures(AwaitingTxSignaturesFlags::THEIR_TX_SIGNATURES_SENT);
+    state.to_remote_amount = 0;
+    state.remote_reserved_ckb_amount = 100;
+    state.session.own.number = INITIAL_COMMITMENT_NUMBER + 2;
+    let original_wit: Bytes = [0xAAu8; 85].pack();
+    let funding_tx = Transaction::default()
+        .as_advanced_builder()
+        .witness(original_wit.clone())
+        .build()
+        .data();
+    state.funding_tx = Some(funding_tx);
+    let actor = ChannelActor::new(
+        state.local_pubkey,
+        state.remote_pubkey,
+        network.clone(),
+        store,
+        None,
+    );
+    let (reply, rx) = oneshot::channel();
+    let forged_peer_wits = vec![vec![0x01u8; 10]];
+    let _ = actor
+        .handle_command(
+            &myself,
+            &mut state,
+            ChannelCommand::EnterPreBroadcastJitReady {
+                payment_hash: [9u8; 32].into(),
+                reserve_ckb: 100,
+                peer_witnesses: Some(forged_peer_wits),
+                reply: reply.into(),
+            },
+        )
+        .await;
+    let res = rx.await.unwrap();
+    assert!(res.is_ok(), "EnterPreBroadcastJitReady failed: {res:?}");
+    let saved_wits: Vec<Vec<u8>> = state
+        .funding_tx
+        .as_ref()
+        .unwrap()
+        .witnesses()
+        .into_iter()
+        .map(|w| w.unpack())
+        .collect();
+    assert_eq!(saved_wits, vec![vec![0xAAu8; 85]]);
+    myself.stop(None);
+    let _ = channel_task.await;
+    network.stop(None);
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn test_jit_pre_confirmation_channel_rejects_forwarding_tlc() {
+    use fiber_types::{PaymentHopData, PaymentOnionPacket, PeeledPaymentOnionPacket};
+
+    let (store, _dir) = crate::tests::test_utils::generate_store();
+    let (network, task) = Actor::spawn(None, PaymentNoticeCounter, ()).await.unwrap();
+    let mut state =
+        channel_state_with_limits(ChannelConstraints::default(), ChannelConstraints::default());
+    state.state = ChannelState::ChannelReady;
+    state.awaiting_funding_confirmation = true;
+    state.jit_reserve_credit_remaining = 1_000;
+    let add_tlc = TlcInfo {
+        status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+        tlc_id: TLCId::Received(0),
+        amount: 500,
+        payment_hash: [3u8; 32].into(),
+        total_amount: None,
+        payment_secret: None,
+        attempt_id: None,
+        expiry: 2_000,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: [0u8; 32],
+        is_trampoline_hop: false,
+        created_at: CommitmentNumbers::default(),
+        removed_reason: None,
+        forwarding_tlc: None,
+        removed_confirmed_at: None,
+        applied_flags: AppliedFlags::empty(),
+        upstream_tlc_key: None,
+    };
+    state.tlc_state.received_tlcs.tlcs.push(add_tlc.clone());
+    let next_hop_data = PaymentHopData {
+        amount: 500,
+        expiry: 1_000,
+        funding_tx_hash: [1u8; 32].into(),
+        next_hop: Some(crate::gen_rand_fiber_public_key()),
+        hash_algorithm: HashAlgorithm::CkbHash,
+        ..Default::default()
+    };
+    let peeled = PeeledPaymentOnionPacket {
+        current: next_hop_data.into(),
+        next: Some(PaymentOnionPacket::new(vec![0u8; 32])),
+        shared_secret: [0u8; 32],
+    };
+    let actor = ChannelActor::new(
+        state.local_pubkey,
+        state.remote_pubkey,
+        network.clone(),
+        store,
+        None,
+    );
+    let err = actor
+        .apply_add_tlc_operation_with_peeled_onion_packet(&mut state, &add_tlc, peeled)
+        .expect_err("pre-confirmation JIT channel must reject forwarding TLC");
+    assert!(
+        err.to_string().contains("cannot forward TLCs"),
+        "unexpected error: {err}"
+    );
+    network.stop(None);
+    let _ = task.await;
+}

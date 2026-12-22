@@ -2251,6 +2251,7 @@ impl InvoiceStore for Store {
         &self,
         lsp_pubkey: &Pubkey,
         udt_type_script: &Option<ckb_types::packed::Script>,
+        min_invoice_amount: u128,
     ) -> bool {
         self.prefix_iterator(vec![CKB_INVOICE_PREFIX])
             .filter_map(|(key, value)| {
@@ -2260,9 +2261,14 @@ impl InvoiceStore for Store {
             .any(|invoice| {
                 self.get_invoice_status(invoice.payment_hash()) == Some(CkbInvoiceStatus::Open)
                     && !invoice.is_expired()
+                    && !invoice.allow_mpp()
+                    && self.has_invoice_preimage(invoice.payment_hash())
                     && invoice.trampoline_route_hint().copied().map(Pubkey::from)
                         == Some(*lsp_pubkey)
                     && invoice.udt_type_script() == udt_type_script.as_ref()
+                    && invoice
+                        .amount()
+                        .is_some_and(|amt| amt >= min_invoice_amount.max(1))
             })
     }
 }
