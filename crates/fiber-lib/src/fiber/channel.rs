@@ -4332,7 +4332,7 @@ where
             tx.calc_tx_hash()
         );
         state.ephemeral_config.external_funding.unsigned_funding_tx = Some(tx);
-        state.ephemeral_config.external_funding.started_at = Some(SystemTime::now());
+        state.ephemeral_config.external_funding.started_at = Some(fiber_types::system_time_now());
         state.persist_external_funding_state();
         state.update_state(ChannelState::NegotiatingFunding(
             NegotiatingFundingFlags::AWAITING_EXTERNAL_FUNDING,

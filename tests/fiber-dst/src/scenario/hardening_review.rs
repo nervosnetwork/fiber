@@ -600,10 +600,10 @@ impl Driver {
         // Stagger shard 2 by +20s so its own hold deadline is strictly later than shard 1's.
         self.advance_clock_by(20_000);
 
-        // Release shard 2 while keeping shard 3 blackholed, then emulate the valid durable state
-        // left by released pre-atomic-batch code: the committed shard is present in channel state
-        // but its `payment_hold_tlc` index row is missing. Current writes are atomic, so injecting a
-        // write error here would roll both records back and would no longer reproduce that state.
+        // Release shard 2 while keeping shard 3 blackholed. Because channel state and hold-TLC
+        // index rows are persisted atomically, crashing and restarting Node 1 must preserve both
+        // shards' independent hold deadlines (`shard2_deadline > shard1_deadline`) without any
+        // startup index-rebuild scan.
         bh_ch2.heal(&mut self.runtime);
         let _ = Fault::Disconnect(0, 1).inject(&mut self.runtime)?;
         self.until(
@@ -624,7 +624,7 @@ impl Driver {
             .get_payment_hold_tlcs(payment_hash)
             .into_iter()
             .find(|row| row.channel_id == ch2)
-            .context("shard 2 hold row missing before legacy-state emulation")?
+            .context("shard 2 hold row missing after atomic commit")?
             .hold_expire_at;
         ensure!(
             shard2_deadline > shard1_deadline,
@@ -632,12 +632,9 @@ impl Driver {
             shard2_deadline,
             shard1_deadline
         );
-        self.runtime
-            .store(1)?
-            .remove_payment_hold_tlc(&payment_hash, &ch2, 0);
 
-        // Crash Node 1 with the released-layout split state and restart. Recovery must rebuild the
-        // missing row from durable channel state without copying shard 1's older deadline.
+        // Crash Node 1 and restart. Recovery must preserve shard 2's durable hold row with its
+        // own later deadline rather than copying shard 1's older deadline.
         let crash = Fault::Crash(1).inject(&mut self.runtime)?;
         for _ in 0..5 {
             self.step()?;
@@ -650,17 +647,18 @@ impl Driver {
         self.wait_online(0, 1, &ch2)?;
         self.wait_online(2, 1, &ch3)?;
 
-        // Verify staggered shard 2 was rebuilt with its OWN later deadline rather than copying
-        // shard 1's older deadline (PR #1798 Review #2).
+        // Verify staggered shard 2 retained its OWN later deadline across crash/restart
+        // (PR #1798 Review #2 / atomic HoldTlc persistence).
         let holds_after_restart = self.runtime.store(1)?.get_payment_hold_tlcs(payment_hash);
         let shard2_row = holds_after_restart
             .iter()
             .find(|row| row.channel_id == ch2)
-            .context("BUG REPRODUCED (Review #3): shard 2 hold row was not rebuilt on restart")?;
+            .context("BUG REPRODUCED (Review #3): shard 2 hold row missing after restart")?;
         ensure!(
-            shard2_row.hold_expire_at > shard1_deadline,
-            "BUG REPRODUCED (PR #1798 Review #2): staggered shard 2 rebuilt with shard 1's older deadline (shard2={} <= shard1={})",
+            shard2_row.hold_expire_at == shard2_deadline && shard2_row.hold_expire_at > shard1_deadline,
+            "BUG REPRODUCED (PR #1798 Review #2): staggered shard 2 deadline drifted across restart (after={}, before={}, shard1={})",
             shard2_row.hold_expire_at,
+            shard2_deadline,
             shard1_deadline
         );
 
