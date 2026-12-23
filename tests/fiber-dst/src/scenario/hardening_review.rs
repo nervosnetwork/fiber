@@ -1733,7 +1733,10 @@ impl Driver {
     /// `counted_external_received_tlcs` / `SettleTlcSetCommand`.
     pub(super) fn probe_cross_asset_force_close_mpp_settlement(&mut self) -> Result<()> {
         self.start_all_watchtowers(3)?;
-        let udt_script = Script::default();
+        let udt_script = fnn::ckb::contracts::get_script_by_contract(
+            fnn::ckb::contracts::Contract::SimpleUDT,
+            &[0xC0; 32],
+        );
         let ch_ckb = self
             .open_between(0, 1, FUNDING_AMOUNT, 0, false, OpeningFault::None)?
             .channel;

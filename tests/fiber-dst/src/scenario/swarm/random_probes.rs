@@ -1703,7 +1703,10 @@ impl Driver {
             .get_funding_transaction_outpoint()
             .context("missing CKB funding outpoint")?;
 
-        let udt_script = ckb_types::packed::Script::default();
+        let udt_script = fnn::ckb::contracts::get_script_by_contract(
+            fnn::ckb::contracts::Contract::SimpleUDT,
+            &[0x22; 32],
+        );
         let preimage = Hash256::from(rng.random::<[u8; 32]>());
         let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
         let payment_secret = Hash256::from(rng.random::<[u8; 32]>());

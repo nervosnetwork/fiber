@@ -490,7 +490,10 @@ impl Driver {
         seeded_force_close: bool,
     ) -> Result<UdtSummary> {
         let [a, relay, dst] = nodes;
-        let udt_script = Script::default();
+        let udt_script = fnn::ckb::contracts::get_script_by_contract(
+            fnn::ckb::contracts::Contract::SimpleUDT,
+            &[0x11; 32],
+        );
         let ch_ab = self.open_udt_channel(a, relay, UDT_FUNDING_AMOUNT, 0, udt_script.clone())?;
         let ch_bd = self.open_udt_channel(
             relay,
