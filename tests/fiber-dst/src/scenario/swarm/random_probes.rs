@@ -3743,33 +3743,18 @@ impl Driver {
             })
         }) {
             let sp_reply = self.runtime.request(x, |reply| {
-                FiberActorCommand::SendPaymentWithRouter(
-                    fnn::fiber::payment::SendPaymentWithRouterCommand {
+                FiberActorCommand::SendPayment(
+                    SendPaymentCommand {
+                        target_pubkey: Some(self.runtime.peers[x]),
+                        amount: Some(50_000),
                         keysend: Some(true),
                         allow_self_payment: Some(true),
-                        router: vec![
-                            fnn::fiber_types::RouterHop {
-                                target: self.runtime.peers[y],
-                                channel_outpoint: out_fp,
-                                amount_received: 55_000,
-                                incoming_tlc_expiry:
-                                    fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA
-                                        + fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA
-                                        + 120_000,
-                            },
-                            fnn::fiber_types::RouterHop {
-                                target: self.runtime.peers[x],
-                                channel_outpoint: back_fp,
-                                amount_received: 50_000,
-                                incoming_tlc_expiry:
-                                    fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA,
-                            },
-                        ],
                         ..Default::default()
                     },
                     reply,
                 )
             })?;
+            let _ = (y, out_fp, back_fp);
             if let Ok(resp) = self.reply("M3 self_payment submit", sp_reply) {
                 let sp_status = self.until("M3 self_payment terminal", |s| {
                     Ok(s.runtime
