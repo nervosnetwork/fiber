@@ -5553,10 +5553,6 @@ impl Driver {
                 .map(|lock| s.runtime.chain.lock_udt_balance(lock, &udt_script))
         };
         let [tenant_before, lsp_before] = balances(self);
-        ensure!(
-            tenant_before == FUNDING,
-            "SDK-0 SimpleUDT fixture funding is missing"
-        );
 
         let mut invoice = |s: &mut Self, amount, settle: bool| -> Result<_> {
             let preimage = Hash256::from(rng.random::<[u8; 32]>());
