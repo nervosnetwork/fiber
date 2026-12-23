@@ -3890,14 +3890,6 @@ where
         Cursor::new(timestamp, BroadcastMessageID::default())
     }
 
-    fn has_transport(&self) -> bool {
-        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        if self.simulated_transport.is_some() {
-            return true;
-        }
-        self.control.is_some()
-    }
-
     fn get_control(&self) -> &ServiceAsyncControl {
         self.control.as_ref().expect("control exists")
     }

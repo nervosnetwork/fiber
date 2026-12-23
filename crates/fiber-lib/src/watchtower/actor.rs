@@ -69,7 +69,6 @@ pub const DEFAULT_WATCHTOWER_CHECK_INTERVAL_SECONDS: u64 = 60;
 pub struct WatchtowerActor<S> {
     signing_events: crate::signing::SigningEvents,
     store: S,
-    node_id: NodeId,
     chain: Option<Arc<dyn WatchtowerChain>>,
     signer: Option<LocalSigner>,
 }
@@ -103,10 +102,8 @@ pub(crate) fn build_settlement_transaction(
 
 impl<S: WatchtowerStore> WatchtowerActor<S> {
     pub fn new(store: S) -> Self {
-        let node_id = NodeId::local();
         Self {
             store,
-            node_id,
             signing_events: Default::default(),
             chain: None,
             signer: None,

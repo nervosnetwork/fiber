@@ -144,7 +144,9 @@ pub trait CkbChainClient: Send + Sync {
     ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error>;
 
     /// Fetch the current tip block number.
-    async fn get_tip_block_number(&self) -> Result<u64, anyhow::Error>;
+    async fn get_tip_block_number(&self) -> Result<u64, anyhow::Error> {
+        Ok(0)
+    }
 }
 
 #[derive(Clone)]
@@ -181,6 +183,7 @@ pub(crate) fn new_shutdown_tx_search_key(funding_lock_script: &Script) -> Search
 /// `CellType::Input` for the given funding lock script. Returns `None` if no
 /// such transaction exists.
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "watchtower", test)))]
+#[allow(dead_code)]
 pub(crate) fn find_first_input_tx_hash(
     client: &ckb_sdk::CkbRpcClient,
     funding_lock_script: &Script,

@@ -4812,8 +4812,7 @@ where
                 .duration_since(created_at)
                 .unwrap_or_default(),
             timeout_seconds,
-        )
-        {
+        ) {
             Some(timeout) => {
                 // timeout in future
                 myself.send_after(timeout, event_factory);

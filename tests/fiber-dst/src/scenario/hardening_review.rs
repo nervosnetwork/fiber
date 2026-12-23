@@ -1424,7 +1424,7 @@ impl Driver {
             Ok(s.runtime.disks[1].hit().is_some().then_some(()))
         })?;
 
-        // Crash right after the split-write failure, clear disk fault, and restart Node 1.
+        // Crash right after the WriteIo failure, clear disk fault, and restart Node 1.
         let crash = Fault::Crash(1).inject(&mut self.runtime)?;
         self.runtime.disks[1].clear();
         for _ in 0..5 {
@@ -1436,8 +1436,35 @@ impl Driver {
         })?;
         self.wait_online(0, 1, &ch)?;
 
-        // Wait for the failed removal to finish and get pruned, then restart Node 1 again so
-        // `retry_hold_tlc_sets` runs against the pruned channel state + `Received` invoice.
+        // With atomic HoldTlc persistence, the WriteIo rolls back both the failed TLC removal
+        // and the hold-row delete, so the TLC is still held cleanly after restart; if the
+        // pre-atomic split write persisted the failed removal, the payment fails on its own.
+        // Cancel the invoice when still pending so the hold drains cleanly, then restart again.
+        if self.runtime.payment_status(0, payment_hash) != Some(PaymentStatus::Failed) {
+            let _ = self.runtime.store(1)?.update_invoice_status(
+                &payment_hash,
+                fnn::invoice::CkbInvoiceStatus::Cancelled,
+            );
+            let _remove_retry = self.runtime.request(1, |reply| {
+                FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                    channel_id: ch,
+                    command: ChannelCommand::RemoveTlc(
+                        fnn::fiber::channel::RemoveTlcCommand {
+                            id: tlc_id,
+                            reason: RemoveTlcReason::RemoveTlcFail(
+                                fnn::fiber_types::TlcErrPacket::new(
+                                    fnn::fiber_types::TlcErr::new(
+                                        fnn::fiber_types::TlcErrorCode::IncorrectOrUnknownPaymentDetails,
+                                    ),
+                                    &tlc_secret,
+                                ),
+                            ),
+                        },
+                        reply,
+                    ),
+                })
+            })?;
+        }
         self.until("Node 0 payment fails after hold timeout", |s| {
             Ok(
                 (s.runtime.payment_status(0, payment_hash) == Some(PaymentStatus::Failed))

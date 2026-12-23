@@ -7497,7 +7497,7 @@ where
                         if let Some(reply) = rpc_reply {
                             let _ = reply.send(Err(err.to_string()));
                         }
-                        return Err(err.into());
+                        return Err(err);
                     }
                 }
                 Ok(())
