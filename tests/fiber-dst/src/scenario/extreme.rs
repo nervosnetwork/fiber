@@ -151,9 +151,14 @@ impl Driver {
             FiberActorCommand::CheckChannelShutdown(ch, reply)
         })?;
         self.reply("remote observes high-density force close", check)?;
-        // Advance virtual clock past TLC expiry so all 64 mixed TLCs (32 preimage-claimed + 32
-        // expiring) settle cleanly via real RISC-V commitment-lock witness & watchtowers.
-        self.advance_clock_by(fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA + 60_000);
+        // Advance virtual clock strictly past the maximum TLC expiry so all 64 mixed TLCs (32
+        // preimage-claimed + 32 expiring) settle cleanly via real RISC-V commitment-lock witness.
+        let max_expiry = self
+            .runtime
+            .channel(0, &ch)
+            .and_then(|st| st.tlc_state.all_tlcs().map(|t| t.expiry).max())
+            .unwrap_or_else(fnn::now_timestamp_as_millis_u64);
+        self.advance_clock_past(max_expiry);
         let spend = self.finish_onchain_close([0, 1], ch, commitment)?;
 
         self.runtime.note(format_args!(
@@ -231,7 +236,12 @@ impl Driver {
             FiberActorCommand::CheckChannelShutdown(ch01, reply)
         })?;
         self.reply("remote observes ch01 force close after reorg", check)?;
-        self.advance_clock_by(fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA + 60_000);
+        let max_expiry = self
+            .runtime
+            .channel(0, &ch01)
+            .and_then(|st| st.tlc_state.all_tlcs().map(|t| t.expiry).max())
+            .unwrap_or_else(fnn::now_timestamp_as_millis_u64);
+        self.advance_clock_past(max_expiry);
         let _spend = self.finish_onchain_close([0, 1], ch01, commitment)?;
 
         // Verify sibling channel ch12 remains healthy and routable after the 5-block reorg.
@@ -407,7 +417,16 @@ impl Driver {
             })?;
             self.reply("cascade remote observes force close", check)?;
         }
-        self.advance_clock_by(final_delta + delta * 2 + 60_000);
+        let max_expiry = [(0, ch01), (1, ch12), (2, ch23)]
+            .into_iter()
+            .filter_map(|(n, ch)| {
+                self.runtime
+                    .channel(n, &ch)
+                    .and_then(|st| st.tlc_state.all_tlcs().map(|t| t.expiry).max())
+            })
+            .max()
+            .unwrap_or_else(fnn::now_timestamp_as_millis_u64);
+        self.advance_clock_past(max_expiry);
         let _ = self.finish_onchain_close([0, 1], ch01, c01)?;
         let _ = self.finish_onchain_close([1, 2], ch12, c12)?;
         let _ = self.finish_onchain_close([2, 3], ch23, c23)?;
