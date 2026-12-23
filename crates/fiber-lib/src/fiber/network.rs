@@ -11580,6 +11580,7 @@ where
                 .store
                 .get_network_actor_state(&pubkey)
                 .unwrap_or_default();
+            let peer_channel_index = PeerChannelIndex::build(&self.core.store);
             let fiber = self.core.build_actor_state(
                 &config,
                 FiberActorStateArgs {
@@ -11587,7 +11588,7 @@ where
                     entropy: simulation.entropy,
                     default_shutdown_script,
                     network: FiberActorRef::from_network(&myself),
-                    peer_channel_index: PeerChannelIndex::build(&self.core.store),
+                    peer_channel_index: peer_channel_index.clone(),
                     features,
                 },
             );
@@ -11606,16 +11607,18 @@ where
                 gossip_config.gossip_store_maintenance_interval = Duration::from_millis(50);
                 gossip_config.num_targeted_active_syncing_peers = 8;
                 gossip_config.num_targeted_outbound_passive_syncing_peers = 8;
-                let (gossip_service, gossip_handle) = GossipService::start_simulated(
-                    gossip_config,
-                    self.core.store.clone(),
-                    self.core.chain_actor.clone(),
-                    self.core.chain_client.clone(),
-                    Some(myself.clone()),
-                    myself.get_cell(),
-                    transport,
-                )
-                .await;
+                let (gossip_service, gossip_handle) =
+                    GossipService::start_simulated_with_peer_channels(
+                        gossip_config,
+                        self.core.store.clone(),
+                        self.core.chain_actor.clone(),
+                        self.core.chain_client.clone(),
+                        Some(myself.clone()),
+                        peer_channel_index,
+                        myself.get_cell(),
+                        transport,
+                    )
+                    .await;
                 let graph_subscribing_cursor =
                     get_latest_startup_broadcast_message_cursor(&self.core.store, Some(&pubkey))
                         .go_back_for_some_time(MAX_GRAPH_MISSING_BROADCAST_MESSAGE_TIMESTAMP_DRIFT);

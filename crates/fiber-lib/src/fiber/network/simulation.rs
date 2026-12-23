@@ -98,6 +98,8 @@ pub struct SimulatedNode {
     pub peer_policy: SimulatedPeerPolicy,
     /// Live production `GossipActor` handle when wired to a simulated gossip transport.
     pub gossip: Option<SimulatedGossipHandle>,
+    /// Shared production `NetworkGraph` for oracle auditing.
+    pub network_graph: Arc<RwLock<NetworkGraph<Store>>>,
 }
 
 impl Drop for SimulatedNode {
@@ -143,7 +145,11 @@ pub async fn start_node(
     .await?;
     let mut chain_client = MockCkbChainClient::new(chain_state);
     chain_client.simulation_hook = Some(client_hook);
-    let graph = NetworkGraph::new(store.clone(), private_key.pubkey(), true);
+    let network_graph = Arc::new(RwLock::new(NetworkGraph::new(
+        store.clone(),
+        private_key.pubkey(),
+        true,
+    )));
     let (sender, events) = mpsc::channel(512);
     let (broadcast, broadcasts) = mpsc::unbounded_channel();
     let (gossip_handle_tx, gossip_handle_rx) = oneshot::channel();
@@ -157,7 +163,7 @@ pub async fn start_node(
         chain_actor.clone(),
         store,
         None,
-        Arc::new(RwLock::new(graph)),
+        network_graph.clone(),
         chain_client.clone(),
     )
     .with_signing_events(signing_events.channels(None));
@@ -195,6 +201,7 @@ pub async fn start_node(
         chain_client,
         peer_policy: SimulatedPeerPolicy { policy },
         gossip,
+        network_graph,
     })
 }
 

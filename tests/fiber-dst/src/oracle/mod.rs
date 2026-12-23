@@ -63,6 +63,10 @@ pub const SWARM_COVERAGE_PROBES: &[&str] = &[
     "gossip_stale_spent_announcement_no_ban",
     "global_oracle_failed_op_atomicity_checked",
     "global_oracle_resource_lifecycle_checked",
+    "swarm_revoked_commitment_penalty_swept",
+    "chaos_coop_close_reorg",
+    "chaos_trampoline_force_close_reorg",
+    "chaos_staggered_mpp_deadline_restart",
 ];
 
 /// Machine-readable report emitted by `--report-json` for mechanical telemetry and determinism gates.
@@ -1508,6 +1512,32 @@ impl ConsistencyOracle {
             let store = harness.store(node)?;
             let label = format!("node {name}");
             audit_store_scope(&store, &label)?;
+            // 4b. Closed channels must be marked down (removed from active `node_channels`)
+            // in the node's local `NetworkGraph` so routing never selects closed channels (0c550e02).
+            let peer_pubkey = harness.peers[node];
+            let graph_arc = harness.nodes.borrow()[node]
+                .node
+                .as_ref()
+                .map(|n| n.network_graph.clone());
+            if let Some(graph_arc) = graph_arc {
+                if let Ok(graph) = graph_arc.try_read() {
+                    let active_outpoints: BTreeSet<_> = graph
+                        .get_channels_by_peer(peer_pubkey)
+                        .map(|ch| ch.out_point().clone())
+                        .collect();
+                    for state in store.get_all_channel_states() {
+                        if state.is_closed() {
+                            if let Some(outpoint) = state.get_funding_transaction_outpoint() {
+                                ensure!(
+                                    !active_outpoints.contains(&outpoint),
+                                    "ConsistencyOracle: node {name} closed channel {} (outpoint {outpoint}) still active in NetworkGraph",
+                                    state.get_id()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
         if let Some(lsp_node) = harness.lsp_node {
             if harness.node_available(lsp_node) {
@@ -1551,8 +1581,8 @@ fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
             if let Some(outpoint) = state.get_funding_transaction_outpoint() {
                 let indexed = simulation::indexed_funding_outpoints(store, &channel_id);
                 ensure!(
-                    indexed.contains(&outpoint),
-                    "ConsistencyOracle: {label} ChannelReady {channel_id} funding outpoint missing from outpoint index"
+                    indexed.len() == 1 && indexed.contains(&outpoint),
+                    "ConsistencyOracle: {label} ChannelReady {channel_id} funding outpoint index={indexed:?} expected=[{outpoint:?}]"
                 );
             }
         }

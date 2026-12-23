@@ -280,8 +280,17 @@ where
                 let signer = state.signer.clone();
                 let chain = self.chain.clone();
 
-                #[cfg(feature = "simulation")]
-                {
+                let run_inline = {
+                    #[cfg(feature = "simulation")]
+                    {
+                        crate::simulation::is_running()
+                    }
+                    #[cfg(not(feature = "simulation"))]
+                    {
+                        false
+                    }
+                };
+                if run_inline {
                     // Run inline on the single-threaded simulation runtime so virtual time,
                     // RNG, and actor turn boundaries remain deterministic.
                     let _guard = PeriodicCheckGuard(periodic_check_running);
@@ -289,25 +298,25 @@ where
                         Arc::new(super::chain::RpcWatchtowerChain::new(rpc_url))
                     });
                     run_periodic_check_with_chain(&events, &store, &signer, chain.as_ref()).await;
-                }
-                #[cfg(not(feature = "simulation"))]
-                tokio::task::spawn_blocking(move || {
-                    // Use RAII guard to ensure flag is reset even on panic
-                    let _guard = PeriodicCheckGuard(periodic_check_running);
-                    info!("PeriodicCheck started");
-                    let start = crate::now_timestamp_as_millis_u64();
-                    let chain: Arc<dyn WatchtowerChain> = chain.unwrap_or_else(|| {
-                        Arc::new(super::chain::RpcWatchtowerChain::new(rpc_url))
+                } else {
+                    tokio::task::spawn_blocking(move || {
+                        // Use RAII guard to ensure flag is reset even on panic
+                        let _guard = PeriodicCheckGuard(periodic_check_running);
+                        info!("PeriodicCheck started");
+                        let start = crate::now_timestamp_as_millis_u64();
+                        let chain: Arc<dyn WatchtowerChain> = chain.unwrap_or_else(|| {
+                            Arc::new(super::chain::RpcWatchtowerChain::new(rpc_url))
+                        });
+                        futures::executor::block_on(run_periodic_check_with_chain(
+                            &events,
+                            &store,
+                            &signer,
+                            chain.as_ref(),
+                        ));
+                        let elapsed = crate::now_timestamp_as_millis_u64().saturating_sub(start);
+                        info!("PeriodicCheck finished elapsed: {}ms", elapsed);
                     });
-                    futures::executor::block_on(run_periodic_check_with_chain(
-                        &events,
-                        &store,
-                        &signer,
-                        chain.as_ref(),
-                    ));
-                    let elapsed = crate::now_timestamp_as_millis_u64().saturating_sub(start);
-                    info!("PeriodicCheck finished elapsed: {}ms", elapsed);
-                });
+                }
             }
         }
         Ok(())

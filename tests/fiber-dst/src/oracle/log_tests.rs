@@ -86,3 +86,40 @@ fn registered_hex_substrings_and_late_hex_tokens_keep_their_matching_rules() {
     assert!(logs.logged_hex.contains(&bytes));
     assert_eq!(logs.scan(&secret), Some("registered"));
 }
+
+#[test]
+fn coverage_guided_fault_profile_matches_registered_swarm_probes() {
+    use crate::scenario::FaultProfile;
+
+    let mut matched_wt = false;
+    let mut matched_reorg = false;
+    let mut matched_relay = false;
+    for &probe in super::SWARM_COVERAGE_PROBES {
+        let single = vec![probe.to_owned()];
+        // Probe single-element guidance across multiple seeds: a matched probe must deterministically
+        // bias every seed to the matching specialized profile.
+        let p0 = FaultProfile::choose_coverage_guided(1, &single);
+        let p1 = FaultProfile::choose_coverage_guided(2, &single);
+        let p2 = FaultProfile::choose_coverage_guided(3, &single);
+        if p0 == p1 && p1 == p2 {
+            match p0 {
+                FaultProfile::WatchtowerHostile => matched_wt = true,
+                FaultProfile::ChainReorgStress => matched_reorg = true,
+                FaultProfile::RelayCrashStorm => matched_relay = true,
+                FaultProfile::Balanced => {}
+            }
+        }
+    }
+    assert!(
+        matched_wt,
+        "SWARM_COVERAGE_PROBES must contain at least one WatchtowerHostile-guided probe"
+    );
+    assert!(
+        matched_reorg,
+        "SWARM_COVERAGE_PROBES must contain at least one ChainReorgStress-guided probe"
+    );
+    assert!(
+        matched_relay,
+        "SWARM_COVERAGE_PROBES must contain at least one RelayCrashStorm-guided probe"
+    );
+}

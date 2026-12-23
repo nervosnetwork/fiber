@@ -538,7 +538,8 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
         let state = self.state.read().unwrap();
         let outpoint: OutPoint = outpoint.into();
         let status = if state.cell_status.get(&outpoint) == Some(&CellStatus::Consumed) {
-            "dead"
+            // Real CKB `get_live_cell` returns "unknown" for both spent and nonexistent cells.
+            "unknown"
         } else if confirmed_cell(&state, &outpoint).is_some() {
             "live"
         } else {

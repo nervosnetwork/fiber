@@ -991,47 +991,79 @@ impl WatchtowerChain for RbfWatchtowerChain {
 
     async fn send_transaction(
         &self,
-        tx: JsonTransaction,
-        _: Option<OutputsValidator>,
+        tx_json: JsonTransaction,
+        outputs_validator: Option<OutputsValidator>,
     ) -> Result<H256, RpcError> {
-        self.access
-            .before(ChainEndpoint::Watchtower, "send_transaction")
-            .await
-            .map_err(RpcError::Other)?;
-        let tx = Transaction::from(tx).into_view();
+        let tx = Transaction::from(tx_json.clone()).into_view();
         let hash = Hash256::from(tx.hash());
-        let mut state = self.state.write().unwrap();
-        let mut slot = self.rejection.lock().unwrap();
-        let Some(probe) = slot
-            .as_mut()
-            .filter(|probe| tx.input_pts_iter().any(|input| input == probe.outpoint))
-        else {
-            state.submit_transaction(tx)?;
-            return Ok(hash.into());
+        let matches_probe = {
+            let slot = self.rejection.lock().unwrap();
+            slot.as_ref().map(|probe| {
+                (
+                    tx.input_pts_iter().any(|input| input == probe.outpoint),
+                    probe.rejected.is_none(),
+                )
+            })
         };
-        if probe.rejected.is_none() {
-            // Arm and consume the mock pool rejection under the same chain lock.
-            state.arm_tx_pool_conflict(hash);
-            let result = state.submit_transaction(tx);
-            if matches!(&result, Err(RpcError::Rpc(error)) if error.code.code() == -1111) {
-                probe.rejected = Some((hash, self.signer));
+        match matches_probe {
+            Some((true, true)) => {
+                // First submission spending the armed commitment outpoint: inject one-shot
+                // PoolRejectedRBF (-1111) conflict under the chain lock.
+                self.access
+                    .before(ChainEndpoint::Watchtower, "send_transaction")
+                    .await
+                    .map_err(RpcError::Other)?;
+                let injected = {
+                    let mut state = self.state.write().unwrap();
+                    let mut slot = self.rejection.lock().unwrap();
+                    if let Some(probe) = slot.as_mut().filter(|probe| {
+                        probe.rejected.is_none()
+                            && tx.input_pts_iter().any(|input| input == probe.outpoint)
+                    }) {
+                        state.arm_tx_pool_conflict(hash);
+                        let result = state.submit_transaction(tx);
+                        if matches!(&result, Err(RpcError::Rpc(error)) if error.code.code() == -1111)
+                        {
+                            probe.rejected = Some((hash, self.signer));
+                        }
+                        Some(result)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(result) = injected {
+                    result?;
+                    return Ok(hash.into());
+                }
+                self.chain.send_transaction(tx_json, outputs_validator).await
             }
-            result?;
-        } else {
-            let already_committed = state
-                .txs
-                .get(&hash)
-                .is_some_and(|record| matches!(record.tx_status, TxStatus::Committed(..)));
-            state.submit_transaction(tx)?;
-            if !already_committed
-                && probe
-                    .rejected
-                    .is_some_and(|(_, signer)| signer == self.signer)
-            {
-                probe.retry.get_or_insert(hash);
+            Some((true, false)) => {
+                // Retry after -1111: delegate through `SimulatedWatchtowerChain` so
+                // `OnChainTxMutator` and `access.before` apply uniformly.
+                let already_committed = {
+                    let state = self.state.read().unwrap();
+                    state
+                        .txs
+                        .get(&hash)
+                        .is_some_and(|record| matches!(record.tx_status, TxStatus::Committed(..)))
+                };
+                let committed = self
+                    .chain
+                    .send_transaction(tx_json, outputs_validator)
+                    .await?;
+                if !already_committed {
+                    let mut slot = self.rejection.lock().unwrap();
+                    if let Some(probe) = slot
+                        .as_mut()
+                        .filter(|probe| probe.rejected.is_some_and(|(_, s)| s == self.signer))
+                    {
+                        probe.retry.get_or_insert(committed.clone().into());
+                    }
+                }
+                Ok(committed)
             }
+            _ => self.chain.send_transaction(tx_json, outputs_validator).await,
         }
-        Ok(hash.into())
     }
 }
 

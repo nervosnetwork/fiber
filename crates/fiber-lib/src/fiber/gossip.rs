@@ -1051,13 +1051,40 @@ where
         supervisor: ActorCell,
         transport: Arc<dyn SimulatedGossipTransport>,
     ) -> (Self, SimulatedGossipHandle) {
-        let (service, handle) = Self::start(
+        Self::start_simulated_with_peer_channels(
             gossip_config,
             store,
             chain_actor,
             chain_client,
             network_actor,
             PeerChannelIndex::default(),
+            supervisor,
+            transport,
+        )
+        .await
+    }
+
+    /// Start a live `GossipService` + `GossipActor` wired to a simulated transport and sharing
+    /// the real `NetworkActor`'s `PeerChannelIndex`.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_simulated_with_peer_channels(
+        gossip_config: GossipConfig,
+        store: S,
+        chain_actor: ActorRef<CkbChainMessage>,
+        chain_client: C,
+        network_actor: Option<ActorRef<NetworkActorMessage>>,
+        peer_channel_index: PeerChannelIndex,
+        supervisor: ActorCell,
+        transport: Arc<dyn SimulatedGossipTransport>,
+    ) -> (Self, SimulatedGossipHandle) {
+        let (service, handle) = Self::start(
+            gossip_config,
+            store,
+            chain_actor,
+            chain_client,
+            network_actor,
+            peer_channel_index,
             supervisor,
         )
         .await;

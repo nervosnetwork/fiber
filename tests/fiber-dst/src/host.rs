@@ -221,6 +221,7 @@ pub(crate) struct Node {
     pub chain_client: fnn::ckb::tests::test_utils::MockCkbChainClient,
     pub signing_events: fnn::simulation::SigningEvents,
     pub gossip: Option<SimulatedGossipHandle>,
+    pub network_graph: Arc<tokio::sync::RwLock<fnn::fiber::graph::NetworkGraph<Store>>>,
 }
 
 pub(crate) const NAMES: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
@@ -828,6 +829,7 @@ impl Host {
                 chain_client: runtime.chain_client.clone(),
                 signing_events: runtime.signing_events.clone(),
                 gossip: runtime.gossip.clone(),
+                network_graph: runtime.network_graph.clone(),
             });
         }
         record(

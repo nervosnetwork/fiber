@@ -137,11 +137,19 @@ impl FaultProfile {
         let mut relay_score = 0usize;
         for probe in zero_hit_probes {
             let p = probe.to_ascii_lowercase();
-            if p.contains("watchtower") || p.contains("breach") || p.contains("rbf") {
+            if p.contains("watchtower")
+                || p.contains("breach")
+                || p.contains("rbf")
+                || p.contains("revoked")
+            {
                 wt_score += 1;
             } else if p.contains("reorg") || p.contains("chain") || p.contains("ckb") {
                 reorg_score += 1;
-            } else if p.contains("relay") || p.contains("pause") || p.contains("crash") {
+            } else if p.contains("relay")
+                || p.contains("pause")
+                || p.contains("crash")
+                || p.contains("restart")
+            {
                 relay_score += 1;
             }
         }
