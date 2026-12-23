@@ -2134,7 +2134,24 @@ impl Driver {
                 .lock(lock.clone())
                 .build()
         };
-        let tx = TransactionBuilder::default()
+        let secp_deps = fnn::ckb::contracts::get_cell_deps_sync(
+            vec![fnn::ckb::contracts::Contract::Secp256k1Lock],
+            &None,
+        )?;
+        let seed_genesis = TransactionBuilder::default()
+            .outputs([
+                make_output(700 * 100_000_000),
+                make_output(500 * 100_000_000),
+            ])
+            .outputs_data([Bytes::default(), Bytes::default()])
+            .build();
+        let seed_hash = self.runtime.chain.mint_genesis_tx(seed_genesis);
+        let unsigned_tx = TransactionBuilder::default()
+            .cell_deps(secp_deps.clone())
+            .input(ckb_types::packed::CellInput::new(
+                OutPoint::new(seed_hash.into(), 0),
+                0,
+            ))
             .outputs([
                 make_output(100 * 100_000_000),
                 make_output(200 * 100_000_000),
@@ -2142,6 +2159,7 @@ impl Driver {
             ])
             .outputs_data([Bytes::default(), Bytes::default(), Bytes::default()])
             .build();
+        let tx = self.runtime.chain.sign_secp256k1_tx(unsigned_tx, &owner_key)?;
         let tx_hash: Hash256 = tx.hash().into();
 
         // 1. Live `CkbTxTracingActor`: Pending -> Proposed -> Committed (0 confs) -> REORG ->
@@ -2226,10 +2244,16 @@ impl Driver {
         );
 
         // 2. Live `ReportSendTxError` with `-1111` (`PoolRejectedRBF`) synthesizes `TxStatus::Rejected`.
-        let tx2 = TransactionBuilder::default()
+        let unsigned_tx2 = TransactionBuilder::default()
+            .cell_deps(secp_deps)
+            .input(ckb_types::packed::CellInput::new(
+                OutPoint::new(seed_hash.into(), 1),
+                0,
+            ))
             .output(make_output(400 * 100_000_000))
             .output_data(Bytes::default())
             .build();
+        let tx2 = self.runtime.chain.sign_secp256k1_tx(unsigned_tx2, &owner_key)?;
         let tx2_hash: Hash256 = tx2.hash().into();
         let (rej_tx, mut rej_rx) = tokio::sync::oneshot::channel();
         tracing_actor.send_message(CkbTxTracingMessage::CreateTracer(CkbTxTracer {

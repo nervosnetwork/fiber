@@ -1226,10 +1226,8 @@ impl Driver {
         use std::collections::BTreeSet;
 
         use ckb_types::core::{Capacity, TransactionBuilder};
-        use ckb_types::packed::{Bytes, CellOutput, OutPoint, WitnessArgs};
-        use ckb_types::prelude::{
-            AsTransactionBuilder, Builder, Entity, IntoTransactionView, Pack,
-        };
+        use ckb_types::packed::{Bytes, CellOutput, OutPoint};
+        use ckb_types::prelude::{Builder, Entity, IntoTransactionView, Pack};
         use fnn::ckb::contracts::{get_cell_deps_sync, Contract};
         use fnn::fiber::network::OpenChannelWithExternalFundingCommand;
         use fnn::fiber::Privkey;
@@ -1304,7 +1302,7 @@ impl Driver {
             )
             .output_data(Bytes::default())
             .build();
-        let seed_tx_hash = self.runtime.chain.submit_raw_transaction(seed_tx)?;
+        let seed_tx_hash = self.runtime.chain.mint_genesis_tx(seed_tx);
         let wallet_outpoint = OutPoint::new(seed_tx_hash.into(), 0);
         ensure!(
             self.runtime.chain.live_cell(&wallet_outpoint).is_some(),
@@ -1367,13 +1365,10 @@ impl Driver {
             "unsigned external funding tx did not consume injected input {wallet_outpoint}"
         );
 
-        let non_placeholder_witness = WitnessArgs::new_builder()
-            .lock(Some(ckb_types::bytes::Bytes::from(vec![0x77u8; 65])).pack())
-            .build();
-        let signed_tx = unsigned_tx
-            .as_advanced_builder()
-            .set_witnesses(vec![non_placeholder_witness.as_bytes().pack()])
-            .build()
+        let signed_tx = self
+            .runtime
+            .chain
+            .sign_secp256k1_tx(unsigned_tx.into_view(), &ext_key)?
             .data();
 
         // Hold funding transaction broadcast offline on both endpoints so the signed external

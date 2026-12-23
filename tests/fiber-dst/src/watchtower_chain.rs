@@ -9,26 +9,32 @@ use ckb_jsonrpc_types::{
     Timestamp, Transaction as JsonTransaction, TransactionWithStatusResponse, Uint32,
 };
 use ckb_sdk::{
+    constants::SIGHASH_TYPE_HASH,
     rpc::ckb_indexer::{
         Cell, CellType, Order, Pagination, ScriptType, SearchKey, SearchMode, Tx, TxWithCell,
         TxWithCells,
     },
-    traits::{CellCollector, CellCollectorError, CellQueryOptions, LiveCell},
+    traits::{
+        CellCollector, CellCollectorError, CellDepResolver, CellQueryOptions, HeaderDepResolver,
+        LiveCell, TransactionDependencyError, TransactionDependencyProvider,
+    },
     RpcError, Since, SinceType,
 };
 use ckb_types::{
     core::{
-        tx_pool::TxStatus, EpochNumberWithFraction, HeaderBuilder, HeaderView as ChainHeader,
-        TransactionBuilder, TransactionView,
+        tx_pool::TxStatus, Capacity, EpochNumberWithFraction, HeaderBuilder,
+        HeaderView as ChainHeader, ScriptHashType, TransactionBuilder, TransactionView,
     },
-    packed::{CellOutput, OutPoint, Script, Transaction},
+    packed::{Byte32, CellDep, CellOutput, OutPoint, Script, Transaction},
     prelude::*,
     H256,
 };
 use fnn::ckb::{
-    contracts::{get_script_by_contract, Contract},
+    client::CkbChainClient,
+    contracts::{get_cell_deps_sync, get_script_by_contract, Contract},
     signer::LocalSigner,
-    tests::test_utils::{CellStatus, MockChainState, SimulatedChainDriver},
+    tests::test_utils::{CellStatus, MockChainState, MockCkbChainClient, SimulatedChainDriver},
+    SimulatedCkbActorBackend,
 };
 use fnn::fiber_types::{Hash256, Privkey};
 use fnn::watchtower::WatchtowerChain;
@@ -167,10 +173,10 @@ impl SimulatedChainDriver for SimulatedChainClock {
     }
 
     fn validate_spend(&self, state: &MockChainState, tx: &TransactionView) -> anyhow::Result<()> {
-        if tx.inputs().is_empty() {
-            // Synthetic funding and fee cells provide the starting value in DST.
-            return Ok(());
-        }
+        anyhow::ensure!(
+            !tx.inputs().is_empty(),
+            "simulated transaction must have at least one input"
+        );
         let inputs: Vec<_> = tx.inputs().into_iter().collect();
         self.verify_inputs_maturity(state, &inputs)?;
         let mut total_inputs = 0u128;
@@ -205,6 +211,17 @@ impl SimulatedChainDriver for SimulatedChainClock {
         after: Option<JsonBytes>,
     ) -> Pagination<Cell> {
         simulated_cells(state, key, order, limit, after)
+    }
+
+    fn query_transactions(
+        &self,
+        state: &MockChainState,
+        key: &SearchKey,
+        order: Order,
+        limit: u32,
+        after: Option<JsonBytes>,
+    ) -> Pagination<Tx> {
+        simulated_transactions(state, key, order, limit, after)
     }
 }
 
@@ -243,7 +260,7 @@ impl SimulatedWatchtowerChain {
                 .build();
             let mut chain = state.write().unwrap();
             clock.activate();
-            chain.submit_transaction(genesis)?;
+            chain.mint_genesis_tx(genesis);
         }
         Ok(Self {
             state,
@@ -680,5 +697,401 @@ impl CellCollector for SimulatedFeeCollector {
 
     fn reset(&mut self) {
         self.locked.clear();
+    }
+}
+
+/// Deterministic in-memory [`CellDepResolver`] backed by `SIMULATION_MOCK_CONTEXT`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SimulatedCellDepResolver;
+
+impl CellDepResolver for SimulatedCellDepResolver {
+    fn resolve(&self, script: &Script) -> Option<CellDep> {
+        if script.code_hash() == SIGHASH_TYPE_HASH.pack()
+            && script.hash_type() == ScriptHashType::Type.into()
+        {
+            return get_cell_deps_sync(vec![Contract::Secp256k1Lock], &None)
+                .ok()
+                .and_then(|deps| deps.get(0));
+        }
+        for contract in [
+            Contract::FundingLock,
+            Contract::CommitmentLock,
+            Contract::SimpleUDT,
+            Contract::CkbAuth,
+        ] {
+            let default = get_script_by_contract(contract, &[]);
+            if script.code_hash() == default.code_hash()
+                && script.hash_type() == default.hash_type()
+            {
+                return get_cell_deps_sync(vec![contract], &None)
+                    .ok()
+                    .and_then(|deps| deps.get(0));
+            }
+        }
+        None
+    }
+}
+
+/// Deterministic in-memory [`HeaderDepResolver`] backed by `MockChainState` + `SimulatedChainClock`.
+#[derive(Clone)]
+pub(crate) struct SimulatedHeaderDepResolver {
+    state: Arc<RwLock<MockChainState>>,
+    clock: Arc<SimulatedChainClock>,
+}
+
+#[async_trait::async_trait]
+impl HeaderDepResolver for SimulatedHeaderDepResolver {
+    async fn resolve_by_tx_async(
+        &self,
+        tx_hash: &Byte32,
+    ) -> Result<Option<ChainHeader>, anyhow::Error> {
+        self.resolve_by_tx(tx_hash)
+    }
+
+    async fn resolve_by_number_async(
+        &self,
+        number: u64,
+    ) -> Result<Option<ChainHeader>, anyhow::Error> {
+        self.resolve_by_number(number)
+    }
+
+    fn resolve_by_tx(&self, tx_hash: &Byte32) -> Result<Option<ChainHeader>, anyhow::Error> {
+        let state = self.state.read().unwrap();
+        let hash: Hash256 = tx_hash.clone().into();
+        let Some(record) = state.txs.get(&hash) else {
+            return Ok(None);
+        };
+        match record.tx_status {
+            TxStatus::Committed(number, _, _) => Ok(Some(self.clock.header(number))),
+            _ => Ok(None),
+        }
+    }
+
+    fn resolve_by_number(&self, number: u64) -> Result<Option<ChainHeader>, anyhow::Error> {
+        Ok(Some(self.clock.header(number)))
+    }
+}
+
+/// Deterministic in-memory [`TransactionDependencyProvider`] backed by `MockChainState`.
+#[derive(Clone)]
+pub(crate) struct SimulatedTxDepProvider {
+    state: Arc<RwLock<MockChainState>>,
+    clock: Arc<SimulatedChainClock>,
+}
+
+#[async_trait::async_trait]
+impl TransactionDependencyProvider for SimulatedTxDepProvider {
+    async fn get_transaction_async(
+        &self,
+        tx_hash: &Byte32,
+    ) -> Result<TransactionView, TransactionDependencyError> {
+        self.get_transaction(tx_hash)
+    }
+
+    async fn get_cell_async(
+        &self,
+        out_point: &OutPoint,
+    ) -> Result<CellOutput, TransactionDependencyError> {
+        self.get_cell(out_point)
+    }
+
+    async fn get_cell_data_async(
+        &self,
+        out_point: &OutPoint,
+    ) -> Result<ckb_types::bytes::Bytes, TransactionDependencyError> {
+        self.get_cell_data(out_point)
+    }
+
+    async fn get_header_async(
+        &self,
+        block_hash: &Byte32,
+    ) -> Result<ChainHeader, TransactionDependencyError> {
+        self.get_header(block_hash)
+    }
+
+    async fn get_block_extension_async(
+        &self,
+        block_hash: &Byte32,
+    ) -> Result<Option<ckb_types::packed::Bytes>, TransactionDependencyError> {
+        self.get_block_extension(block_hash)
+    }
+
+    fn get_transaction(
+        &self,
+        tx_hash: &Byte32,
+    ) -> Result<TransactionView, TransactionDependencyError> {
+        let state = self.state.read().unwrap();
+        let hash: Hash256 = tx_hash.clone().into();
+        state
+            .txs
+            .get(&hash)
+            .and_then(|resp| resp.transaction.clone())
+            .ok_or_else(|| TransactionDependencyError::NotFound(format!("tx {hash}")))
+    }
+
+    fn get_cell(&self, out_point: &OutPoint) -> Result<CellOutput, TransactionDependencyError> {
+        let state = self.state.read().unwrap();
+        let hash: Hash256 = out_point.tx_hash().into();
+        let idx: u32 = out_point.index().unpack();
+        state
+            .txs
+            .get(&hash)
+            .and_then(|resp| resp.transaction.as_ref())
+            .and_then(|tx| tx.outputs().get(idx as usize))
+            .ok_or_else(|| TransactionDependencyError::NotFound(format!("cell {out_point}")))
+    }
+
+    fn get_cell_data(
+        &self,
+        out_point: &OutPoint,
+    ) -> Result<ckb_types::bytes::Bytes, TransactionDependencyError> {
+        let state = self.state.read().unwrap();
+        let hash: Hash256 = out_point.tx_hash().into();
+        let idx: u32 = out_point.index().unpack();
+        state
+            .txs
+            .get(&hash)
+            .and_then(|resp| resp.transaction.as_ref())
+            .and_then(|tx| tx.outputs_data().get(idx as usize))
+            .map(|d| d.raw_data())
+            .ok_or_else(|| TransactionDependencyError::NotFound(format!("cell data {out_point}")))
+    }
+
+    fn get_header(&self, block_hash: &Byte32) -> Result<ChainHeader, TransactionDependencyError> {
+        let state = self.state.read().unwrap();
+        let target: H256 = block_hash.unpack();
+        for record in state.txs.values() {
+            if let TxStatus::Committed(number, ref hash, _) = record.tx_status {
+                if hash == &target {
+                    return Ok(self.clock.header(number));
+                }
+            }
+        }
+        Ok(self.clock.tip())
+    }
+
+    fn get_block_extension(
+        &self,
+        _block_hash: &Byte32,
+    ) -> Result<Option<ckb_types::packed::Bytes>, TransactionDependencyError> {
+        Ok(None)
+    }
+}
+
+/// Cell collector for real `CkbChainActor` funding that auto-tops-up CKB/SimpleUDT
+/// wallet UTXOs deterministically when enabled (and allows disabling for UTXO exhaustion tests).
+#[derive(Clone)]
+pub(crate) struct SimulatedNodeCellCollector {
+    state: Arc<RwLock<MockChainState>>,
+    clock: Arc<SimulatedChainClock>,
+    auto_topup: Arc<std::sync::atomic::AtomicBool>,
+    locked: BTreeSet<OutPoint>,
+}
+
+impl SimulatedNodeCellCollector {
+    fn maybe_topup(&self, query: &CellQueryOptions) {
+        if !self.auto_topup.load(Ordering::Relaxed) {
+            return;
+        }
+        let (lock, udt_type) = match query.primary_type {
+            ckb_sdk::traits::PrimaryScriptType::Lock => {
+                (query.primary_script.clone(), query.secondary_script.clone())
+            }
+            ckb_sdk::traits::PrimaryScriptType::Type => match query.secondary_script.clone() {
+                Some(lock) => (lock, Some(query.primary_script.clone())),
+                None => return,
+            },
+        };
+        let mut chain = self.state.write().unwrap();
+        let matching_unlocked: usize = live_cells(&chain)
+            .into_iter()
+            .filter(|cell| !self.locked.contains(&cell.out_point) && query.match_cell(cell, u64::MAX))
+            .count();
+        if matching_unlocked >= 2 {
+            return;
+        }
+        self.clock.activate();
+        let nonce = chain.txs.len() as u64;
+        if let Some(udt_script) = udt_type {
+            // Mint 4 deterministic SimpleUDT cells (1_000_000_000_000_000 UDT + 200 CKB each).
+            let mut builder = TransactionBuilder::default();
+            let udt_amount: u128 = 1_000_000_000_000_000;
+            for _ in 0..4 {
+                builder = builder
+                    .output(
+                        CellOutput::new_builder()
+                            .capacity(Capacity::shannons(200 * 100_000_000).pack())
+                            .lock(lock.clone())
+                            .type_(Some(udt_script.clone()).pack())
+                            .build(),
+                    )
+                    .output_data(udt_amount.to_le_bytes().pack());
+            }
+            let tx = builder
+                .witness(ckb_types::bytes::Bytes::from(nonce.to_le_bytes().to_vec()).pack())
+                .build();
+            chain.mint_genesis_tx(tx);
+        } else {
+            // Mint 8 deterministic CKB cells (100_000 CKB each).
+            let mut builder = TransactionBuilder::default();
+            for _ in 0..8 {
+                builder = builder
+                    .output(
+                        CellOutput::new_builder()
+                            .capacity(Capacity::shannons(100_000 * 100_000_000).pack())
+                            .lock(lock.clone())
+                            .build(),
+                    )
+                    .output_data(ckb_types::packed::Bytes::default());
+            }
+            let tx = builder
+                .witness(ckb_types::bytes::Bytes::from(nonce.to_le_bytes().to_vec()).pack())
+                .build();
+            chain.mint_genesis_tx(tx);
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CellCollector for SimulatedNodeCellCollector {
+    async fn collect_live_cells_async(
+        &mut self,
+        query: &CellQueryOptions,
+        apply: bool,
+    ) -> Result<(Vec<LiveCell>, u64), CellCollectorError> {
+        self.collect_live_cells(query, apply)
+    }
+
+    fn collect_live_cells(
+        &mut self,
+        query: &CellQueryOptions,
+        apply: bool,
+    ) -> Result<(Vec<LiveCell>, u64), CellCollectorError> {
+        self.maybe_topup(query);
+        let mut selected = Vec::new();
+        let mut capacity = 0u64;
+        for cell in live_cells(&self.state.read().unwrap()) {
+            if self.locked.contains(&cell.out_point) || !query.match_cell(&cell, u64::MAX) {
+                continue;
+            }
+            capacity = capacity.saturating_add(cell.output.capacity().unpack());
+            selected.push(cell);
+            if capacity >= query.min_total_capacity {
+                break;
+            }
+        }
+        if apply {
+            self.locked
+                .extend(selected.iter().map(|cell| cell.out_point.clone()));
+        }
+        Ok((selected, capacity))
+    }
+
+    fn lock_cell(&mut self, out_point: OutPoint, _: u64) -> Result<(), CellCollectorError> {
+        self.locked.insert(out_point);
+        Ok(())
+    }
+
+    fn apply_tx(&mut self, tx: Transaction, _: u64) -> Result<(), CellCollectorError> {
+        self.locked.extend(tx.into_view().input_pts_iter());
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.locked.clear();
+    }
+}
+
+/// Real `CkbChainActor` backend wired to the shared in-memory `SimulatedChain`.
+#[derive(Clone)]
+pub(crate) struct SimulatedNodeCkbBackend {
+    state: Arc<RwLock<MockChainState>>,
+    clock: Arc<SimulatedChainClock>,
+    access: SimulatedChainAccess,
+    tx_mutator: OnChainTxMutator,
+    node_privkey: Privkey,
+    auto_topup: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl std::fmt::Debug for SimulatedNodeCkbBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimulatedNodeCkbBackend").finish_non_exhaustive()
+    }
+}
+
+impl SimulatedNodeCkbBackend {
+    pub(crate) fn new(
+        state: Arc<RwLock<MockChainState>>,
+        clock: Arc<SimulatedChainClock>,
+        access: SimulatedChainAccess,
+        tx_mutator: OnChainTxMutator,
+        node_privkey: Privkey,
+        auto_topup: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            state,
+            clock,
+            access,
+            tx_mutator,
+            node_privkey,
+            auto_topup,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SimulatedCkbActorBackend for SimulatedNodeCkbBackend {
+    async fn before_actor_request(&self, request: &'static str) -> anyhow::Result<()> {
+        self.access.before(ChainEndpoint::Actor, request).await
+    }
+
+    fn chain_client(&self) -> Arc<dyn CkbChainClient> {
+        let mut client = MockCkbChainClient::new(self.state.clone());
+        client.simulation_hook = Some(Arc::new(self.access.clone()));
+        Arc::new(client)
+    }
+
+    fn cell_dep_resolver(&self) -> Box<dyn CellDepResolver + Send + Sync> {
+        Box::new(SimulatedCellDepResolver)
+    }
+
+    fn header_dep_resolver(&self) -> Box<dyn HeaderDepResolver + Send + Sync> {
+        Box::new(SimulatedHeaderDepResolver {
+            state: self.state.clone(),
+            clock: self.clock.clone(),
+        })
+    }
+
+    fn cell_collector(&self) -> Box<dyn CellCollector + Send + Sync> {
+        Box::new(SimulatedNodeCellCollector {
+            state: self.state.clone(),
+            clock: self.clock.clone(),
+            auto_topup: self.auto_topup.clone(),
+            locked: BTreeSet::new(),
+        })
+    }
+
+    fn tx_dep_provider(&self) -> Box<dyn TransactionDependencyProvider + Send + Sync> {
+        Box::new(SimulatedTxDepProvider {
+            state: self.state.clone(),
+            clock: self.clock.clone(),
+        })
+    }
+
+    fn is_cell_spent_sync(&self, out_point: &OutPoint) -> bool {
+        let state = self.state.read().unwrap();
+        state.cell_status.get(out_point) == Some(&CellStatus::Consumed)
+            || confirmed_cell(&state, out_point).is_none()
+    }
+
+    async fn send_transaction(&self, tx: TransactionView) -> Result<(), RpcError> {
+        self.clock.activate();
+        self.tx_mutator
+            .submit_with_mutation(
+                &mut self.state.write().unwrap(),
+                tx,
+                Some(&self.node_privkey),
+            )
+            .map(|_| ())
     }
 }

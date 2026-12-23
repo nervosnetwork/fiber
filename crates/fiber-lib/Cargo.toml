@@ -60,6 +60,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 base64 = "0.22"
 biscuit-auth = "6.0.0-beta.3"
 ckb-hash = "1"
+ckb-system-scripts = { version = "0.6.0", optional = true }
 clap = { version = "4.5.2", features = ["derive", "env", "string"] }
 clap-serde-derive = "0.2.1"
 home = "0.5.9"
@@ -127,7 +128,7 @@ lsp = ["watchtower"]
 portable = ["fiber-store/portable"]
 rocksdb = ["fiber-store/rocksdb"]
 sample = ["fiber-types/sample"]
-simulation = ["watchtower", "dep:ckb-testtool", "fiber-types/simulation", "fiber-store/simulation"]
+simulation = ["watchtower", "dep:ckb-testtool", "dep:ckb-system-scripts", "fiber-types/simulation", "fiber-store/simulation"]
 sqlite = ["fiber-store/sqlite"]
 watchtower = []
 metrics = ["dep:metrics", "tentacle/metrics", "tokio-metrics", "metrics-exporter-prometheus"]

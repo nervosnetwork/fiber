@@ -238,13 +238,13 @@ pub(crate) struct PeerInputCell {
     pub(crate) data: ckb_types::bytes::Bytes,
 }
 
-struct ExternalFundingCellDepResolver {
-    default: DefaultCellDepResolver,
+struct ExternalFundingCellDepResolver<R> {
+    default: R,
     funding_source_lock_script: packed::Script,
     funding_source_lock_script_cell_dep: Option<packed::CellDep>,
 }
 
-impl CellDepResolver for ExternalFundingCellDepResolver {
+impl<R: CellDepResolver> CellDepResolver for ExternalFundingCellDepResolver<R> {
     fn resolve(&self, script: &Script) -> Option<packed::CellDep> {
         if script == &self.funding_source_lock_script {
             if let Some(cell_dep) = &self.funding_source_lock_script_cell_dep {
@@ -252,6 +252,77 @@ impl CellDepResolver for ExternalFundingCellDepResolver {
             }
         }
         self.default.resolve(script)
+    }
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+struct BoxedCellDepResolver(Box<dyn CellDepResolver + Send + Sync>);
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+impl CellDepResolver for BoxedCellDepResolver {
+    fn resolve(&self, script: &Script) -> Option<packed::CellDep> {
+        self.0.resolve(script)
+    }
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+struct SharedBoxedCellCollector(
+    std::sync::Arc<std::sync::Mutex<Box<dyn CellCollector + Send + Sync>>>,
+);
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[async_trait::async_trait]
+impl CellCollector for SharedBoxedCellCollector {
+    async fn collect_live_cells_async(
+        &mut self,
+        query: &CellQueryOptions,
+        apply_changes: bool,
+    ) -> Result<(Vec<ckb_sdk::traits::LiveCell>, u64), ckb_sdk::traits::CellCollectorError> {
+        self.0
+            .lock()
+            .expect("simulated cell collector lock")
+            .collect_live_cells(query, apply_changes)
+    }
+
+    fn collect_live_cells(
+        &mut self,
+        query: &CellQueryOptions,
+        apply_changes: bool,
+    ) -> Result<(Vec<ckb_sdk::traits::LiveCell>, u64), ckb_sdk::traits::CellCollectorError> {
+        self.0
+            .lock()
+            .expect("simulated cell collector lock")
+            .collect_live_cells(query, apply_changes)
+    }
+
+    fn lock_cell(
+        &mut self,
+        out_point: packed::OutPoint,
+        tip_block_number: u64,
+    ) -> Result<(), ckb_sdk::traits::CellCollectorError> {
+        self.0
+            .lock()
+            .expect("simulated cell collector lock")
+            .lock_cell(out_point, tip_block_number)
+    }
+
+    fn apply_tx(
+        &mut self,
+        tx: packed::Transaction,
+        tip_block_number: u64,
+    ) -> Result<(), ckb_sdk::traits::CellCollectorError> {
+        self.0
+            .lock()
+            .expect("simulated cell collector lock")
+            .apply_tx(tx, tip_block_number)
+    }
+
+    fn reset(&mut self) {
+        self.0
+            .lock()
+            .expect("simulated cell collector lock")
+            .reset()
     }
 }
 
@@ -631,6 +702,9 @@ impl FundingTxBuilder {
     async fn build_and_balance_tx(
         &self,
         live_cells_exclusion_map: &mut LiveCellsExclusionMap,
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))] simulated_backend: Option<
+            std::sync::Arc<dyn crate::ckb::actor::SimulatedCkbActorBackend>,
+        >,
     ) -> Result<TransactionView, FundingError> {
         debug!(
             "Balancing funding tx: funding_source_lock_hash={}, fee_rate={}",
@@ -653,6 +727,91 @@ impl FundingTxBuilder {
             self.request.funding_fee_rate,
         );
 
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let tx = if let Some(backend) = simulated_backend {
+            let cell_dep_resolver = ExternalFundingCellDepResolver {
+                default: BoxedCellDepResolver(backend.cell_dep_resolver()),
+                funding_source_lock_script: self.context.funding_source_lock_script.clone(),
+                funding_source_lock_script_cell_dep: self
+                    .context
+                    .funding_source_lock_script_cell_deps
+                    .first()
+                    .cloned(),
+            };
+            let header_dep_resolver = backend.header_dep_resolver();
+            let backend_for_pool = backend.clone();
+            let mut cell_collector = crate::ckb::held_cells::TakingCollector::with_pool(
+                SharedBoxedCellCollector(std::sync::Arc::new(std::sync::Mutex::new(
+                    backend.cell_collector(),
+                ))),
+                crate::ckb::held_cells::Taker::Funding(live_cells_exclusion_map.holder()),
+                crate::ckb::held_cells::PoolCheck::Sync(std::sync::Arc::new(move |out_point| {
+                    backend_for_pool.is_cell_spent_sync(out_point)
+                })),
+            );
+            let tx_dep_provider = backend.tx_dep_provider();
+            let tip_block_number = backend
+                .chain_client()
+                .get_tip_block_number()
+                .await
+                .map_err(|err| FundingError::CkbTxBuilderError(TxBuilderError::Other(err)))?;
+            live_cells_exclusion_map.truncate(tip_block_number);
+            live_cells_exclusion_map
+                .apply(&mut cell_collector)
+                .map_err(|err| {
+                    FundingError::CkbTxBuilderError(TxBuilderError::Other(err.into()))
+                })?;
+            crate::ckb::held_cells::lock_held(
+                &mut cell_collector,
+                crate::now_timestamp_as_millis_u64(),
+            )
+            .map_err(|err| FundingError::CkbTxBuilderError(TxBuilderError::Other(err.into())))?;
+            let balanced_tx = self
+                .build_balanced_async(
+                    &mut cell_collector,
+                    &cell_dep_resolver,
+                    &*header_dep_resolver,
+                    &*tx_dep_provider,
+                    &balancer,
+                    &unlockers,
+                )
+                .await
+                .map_err(|err| {
+                    debug!("Funding tx capacity balancing failed: {:?}", err);
+                    map_tx_builder_error(err)
+                })?;
+            let (tx, _) = unlock_tx_async(balanced_tx, &*tx_dep_provider, &unlockers)
+                .await
+                .map_err(|err| {
+                    debug!("Funding tx unlocking failed: {:?}", err);
+                    FundingError::from(err)
+                })?;
+            tx
+        } else {
+            self.build_and_balance_tx_rpc(live_cells_exclusion_map, sender, &balancer, &unlockers)
+                .await?
+        };
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+        let tx = self
+            .build_and_balance_tx_rpc(live_cells_exclusion_map, sender, &balancer, &unlockers)
+            .await?;
+
+        debug!(
+            "Funding tx balanced: tx_hash={}, inputs={}, outputs={}",
+            tx.hash(),
+            tx.inputs().len(),
+            tx.outputs().len(),
+        );
+        Ok(tx)
+    }
+
+    async fn build_and_balance_tx_rpc(
+        &self,
+        live_cells_exclusion_map: &mut LiveCellsExclusionMap,
+        sender: Script,
+        balancer: &CapacityBalancer,
+        unlockers: &HashMap<ScriptId, Box<dyn ScriptUnlocker>>,
+    ) -> Result<TransactionView, FundingError> {
         let ckb_client = new_ckb_rpc_async_client(&self.context.rpc_url);
         let cell_dep_resolver = match ckb_client.get_block_by_number(0.into()).await? {
             Some(genesis_block) => {
@@ -717,8 +876,8 @@ impl FundingTxBuilder {
             &cell_dep_resolver,
             &header_dep_resolver,
             &tx_dep_provider,
-            &balancer,
-            &unlockers,
+            balancer,
+            unlockers,
         );
         #[cfg(target_arch = "wasm32")]
         let build_result = self
@@ -727,22 +886,14 @@ impl FundingTxBuilder {
                 &cell_dep_resolver,
                 &header_dep_resolver,
                 &tx_dep_provider,
-                &balancer,
-                &unlockers,
+                balancer,
+                unlockers,
             )
             .await;
-        let (tx, _) = build_result.map_err(|err| {
+        build_result.map(|(tx, _)| tx).map_err(|err| {
             debug!("Funding tx capacity balancing failed: {:?}", err);
             map_tx_builder_error(err)
-        })?;
-
-        debug!(
-            "Funding tx balanced: tx_hash={}, inputs={}, outputs={}",
-            tx.hash(),
-            tx.inputs().len(),
-            tx.outputs().len(),
-        );
-        Ok(tx)
+        })
     }
 
     fn with_extra_cell_deps(&self, tx: TransactionView) -> TransactionView {
@@ -781,12 +932,20 @@ impl FundingTxBuilder {
     async fn build(
         self,
         live_cells_exclusion_map: &mut LiveCellsExclusionMap,
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))] simulated_backend: Option<
+            std::sync::Arc<dyn crate::ckb::actor::SimulatedCkbActorBackend>,
+        >,
     ) -> Result<FundingTx, FundingError> {
         debug!(
             "FundingTxBuilder::build starting: had_existing_tx={}, fee_rate={}",
             self.funding_tx.tx.is_some(),
             self.request.funding_fee_rate,
         );
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let tx = self
+            .build_and_balance_tx(live_cells_exclusion_map, simulated_backend)
+            .await?;
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
         let tx = self.build_and_balance_tx(live_cells_exclusion_map).await?;
         debug!("final tx_builder: {:?}", tx.as_advanced_builder());
         Ok(self.finalize_funding_tx_update(tx, live_cells_exclusion_map))
@@ -821,7 +980,30 @@ impl FundingTx {
             request,
             context,
         };
-        builder.build(live_cells_exclusion_map).await
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        {
+            builder.build(live_cells_exclusion_map, None).await
+        }
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+        {
+            builder.build(live_cells_exclusion_map).await
+        }
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub(crate) async fn fulfill_with_backend(
+        self,
+        request: FundingRequest,
+        context: FundingContext,
+        live_cells_exclusion_map: &mut LiveCellsExclusionMap,
+        backend: std::sync::Arc<dyn crate::ckb::actor::SimulatedCkbActorBackend>,
+    ) -> Result<Self, FundingError> {
+        let builder = FundingTxBuilder {
+            funding_tx: self,
+            request,
+            context,
+        };
+        builder.build(live_cells_exclusion_map, Some(backend)).await
     }
 
     /// Build an unsigned funding transaction for external signing.
@@ -909,6 +1091,39 @@ impl FundingTx {
         remote_tx: TransactionView,
         context: FundingContext,
         funding_fee_rate: u64,
+    ) -> Result<(), FundingError> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        {
+            self.update_for_peer_inner(remote_tx, context, funding_fee_rate, None)
+                .await
+        }
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+        {
+            self.update_for_peer_inner(remote_tx, context, funding_fee_rate)
+                .await
+        }
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub(crate) async fn update_for_peer_with_backend(
+        &mut self,
+        remote_tx: TransactionView,
+        context: FundingContext,
+        funding_fee_rate: u64,
+        backend: std::sync::Arc<dyn crate::ckb::actor::SimulatedCkbActorBackend>,
+    ) -> Result<(), FundingError> {
+        self.update_for_peer_inner(remote_tx, context, funding_fee_rate, Some(backend))
+            .await
+    }
+
+    async fn update_for_peer_inner(
+        &mut self,
+        remote_tx: TransactionView,
+        context: FundingContext,
+        funding_fee_rate: u64,
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))] simulated_backend: Option<
+            std::sync::Arc<dyn crate::ckb::actor::SimulatedCkbActorBackend>,
+        >,
     ) -> Result<(), FundingError> {
         let local_tx = self
             .tx
@@ -1098,6 +1313,13 @@ impl FundingTx {
         // get_live_cell RPC per peer-added input, so it runs last, after all the
         // cheap structural checks above (including the complexity budget) have
         // passed.
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let sim_client = simulated_backend.as_ref().map(|b| b.chain_client());
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let ckb_client = sim_client
+            .is_none()
+            .then(|| new_ckb_rpc_async_client(&context.rpc_url));
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
         let ckb_client = new_ckb_rpc_async_client(&context.rpc_url);
         let mut peer_input_cells = Vec::new();
         for (input_index, input) in remote_tx
@@ -1105,7 +1327,22 @@ impl FundingTx {
             .enumerate()
             .skip(local_tx.inputs().len())
         {
-            match ckb_client.get_live_cell(input.into(), true).await?.cell {
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            let cell_with_status = if let Some(client) = sim_client.as_ref() {
+                client
+                    .get_live_cell(input.clone(), true)
+                    .await
+                    .map_err(|err| FundingError::CkbTxBuilderError(TxBuilderError::Other(err)))?
+            } else {
+                ckb_client
+                    .as_ref()
+                    .expect("rpc client")
+                    .get_live_cell(input.into(), true)
+                    .await?
+            };
+            #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+            let cell_with_status = ckb_client.get_live_cell(input.into(), true).await?;
+            match cell_with_status.cell {
                 Some(cell) => {
                     let cell_output: packed::CellOutput = cell.output.into();
                     let cell_output_lock = cell_output.lock();

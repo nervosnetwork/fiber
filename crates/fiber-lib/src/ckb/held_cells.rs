@@ -233,6 +233,9 @@ fn unavailable<'a>(
 pub(crate) enum PoolCheck {
     /// The node at this RPC address.
     Node(String),
+    /// Synchronous spent-cell predicate for in-memory deterministic simulation.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    Sync(std::sync::Arc<dyn Fn(&OutPoint) -> bool + Send + Sync>),
     /// These cells, and no others.
     #[cfg(test)]
     Spent(HashSet<OutPoint>),
@@ -252,6 +255,8 @@ impl PoolCheck {
                     Err(_) => false,
                 }
             }
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            PoolCheck::Sync(check) => check(cell),
             #[cfg(test)]
             PoolCheck::Spent(cells) => cells.contains(cell),
         }
@@ -335,6 +340,85 @@ impl<C: CellCollector + Clone> TakingCollector<C> {
 
 #[async_trait::async_trait]
 impl<C: CellCollector + Clone> CellCollector for TakingCollector<C> {
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    fn collect_live_cells(
+        &mut self,
+        query: &CellQueryOptions,
+        apply_changes: bool,
+    ) -> Result<(Vec<LiveCell>, u64), CellCollectorError> {
+        let PoolCheck::Sync(ref check) = self.pool else {
+            return futures::executor::block_on(
+                self.collect_live_cells_async(query, apply_changes),
+            );
+        };
+        if !apply_changes {
+            let mut answer = (Vec::new(), 0u64);
+            for _ in 0..TAKE_ROUNDS {
+                let (picked, _) = self.inner.collect_live_cells(query, false)?;
+                let spent: HashSet<OutPoint> = picked
+                    .iter()
+                    .filter(|cell| check(&cell.out_point))
+                    .map(|cell| cell.out_point.clone())
+                    .collect();
+                let refused = unavailable(
+                    picked.iter().map(|cell| &cell.out_point),
+                    &spent,
+                    crate::now_timestamp_as_millis_u64(),
+                );
+                let cells: Vec<LiveCell> = picked
+                    .into_iter()
+                    .filter(|cell| !refused.contains(&cell.out_point))
+                    .collect();
+                let capacity = cells.iter().fold(0u64, |sum, cell| {
+                    sum.saturating_add(Unpack::<u64>::unpack(&cell.output.capacity()))
+                });
+                answer = (cells, capacity);
+                if refused.is_empty() {
+                    break;
+                }
+                for cell in refused {
+                    self.inner.lock_cell(cell, u64::MAX)?;
+                }
+            }
+            return Ok(answer);
+        }
+        let need = query.min_total_capacity;
+        let mut query = query.clone();
+        let (mut cells, mut capacity) = (Vec::new(), 0u64);
+        for _ in 0..TAKE_ROUNDS {
+            let (picked, _) = self.inner.collect_live_cells(&query, true)?;
+            if picked.is_empty() {
+                break;
+            }
+            let spent: HashSet<OutPoint> = picked
+                .iter()
+                .filter(|cell| check(&cell.out_point))
+                .map(|cell| cell.out_point.clone())
+                .collect();
+            let (taken, refused) = take(
+                picked.iter().map(|cell| cell.out_point.clone()).collect(),
+                &spent,
+                self.taker,
+                crate::now_timestamp_as_millis_u64(),
+            );
+            for cell in &refused {
+                self.inner.lock_cell(cell.clone(), u64::MAX)?;
+            }
+            for cell in picked {
+                if taken.contains(&cell.out_point) {
+                    let cell_capacity: u64 = cell.output.capacity().unpack();
+                    capacity = capacity.saturating_add(cell_capacity);
+                    cells.push(cell);
+                }
+            }
+            if refused.is_empty() || capacity >= need {
+                break;
+            }
+            query.min_total_capacity = need - capacity;
+        }
+        Ok((cells, capacity))
+    }
+
     async fn collect_live_cells_async(
         &mut self,
         query: &CellQueryOptions,

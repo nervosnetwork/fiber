@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use ckb_types::packed::{Bytes, CellInput, OutPoint, Script, Transaction};
+use ckb_types::packed::{CellInput, OutPoint, Script, Transaction};
 use ckb_types::prelude::*;
 use fiber_json_types::{
     ChannelSigningStatus, ChannelSigningTransition, CreatePreimageParams,
@@ -1829,11 +1829,12 @@ impl WalletHost {
                 )
                 .output_data(funding_amount.to_le_bytes().pack())
                 .build();
-            self.chain.submit_raw_transaction(fixture)?;
+            self.chain.mint_genesis_tx(fixture);
             get_cell_deps_count(vec![Contract::FundingLock], &funding_udt_type_script)
         } else {
             commitment_cell_deps
         };
+        self.chain.ensure_wallet_funded(wallet_lock);
         let network = OpeningNetwork {
             funding_lock,
             commitment_lock,
@@ -2024,10 +2025,9 @@ impl WalletHost {
                         );
                         return Ok(channel_id);
                     }
-                    let signed_tx = unsigned_tx
-                        .as_advanced_builder()
-                        .set_witnesses(vec![Bytes::default()])
-                        .build()
+                    let signed_tx = self
+                        .chain
+                        .sign_secp256k1_tx(unsigned_tx.clone().into_view(), &self.funding_key)?
                         .data();
                     for submit_attempt in 0..4 {
                         match rpc

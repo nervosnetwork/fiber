@@ -1,7 +1,7 @@
 //! Shared in-memory CKB chain wrapper and inspection helpers for Fiber DST.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 
 use ckb_jsonrpc_types::{
@@ -32,7 +32,9 @@ use ractor::{Actor, ActorRef};
 
 use crate::chain_fault::{ChainEndpoint, SimulatedChainAccess};
 use crate::tx_mutator::{OnChainTxMutator, TxMutatorStats};
-use crate::watchtower_chain::{live_cells, SimulatedChainClock, SimulatedWatchtowerChain};
+use crate::watchtower_chain::{
+    live_cells, SimulatedChainClock, SimulatedNodeCkbBackend, SimulatedWatchtowerChain,
+};
 
 /// Chain state shared by all simulated nodes and retained across host crashes.
 #[derive(Clone)]
@@ -43,6 +45,8 @@ pub struct SimulatedChain {
     watchtower_rbf_probe_enabled: bool,
     watchtower_rbf_rejection: Arc<Mutex<Option<WatchtowerRbfRejection>>>,
     tx_mutator: OnChainTxMutator,
+    funded_wallets: Arc<Mutex<BTreeSet<[u8; 20]>>>,
+    auto_topup: Arc<AtomicBool>,
 }
 
 impl Default for SimulatedChain {
@@ -57,6 +61,8 @@ impl Default for SimulatedChain {
             watchtower_rbf_probe_enabled: false,
             watchtower_rbf_rejection: Arc::default(),
             tx_mutator: OnChainTxMutator::default(),
+            funded_wallets: Arc::default(),
+            auto_topup: Arc::new(AtomicBool::new(true)),
         }
     }
 }
@@ -84,7 +90,76 @@ impl SimulatedChain {
         )
     }
 
+    /// Control automatic wallet UTXO top-up in the simulated cell collector.
+    /// Disabling this allows extreme tests to intentionally exhaust wallet UTXOs.
+    #[allow(dead_code)]
+    pub fn set_auto_topup(&self, enabled: bool) {
+        self.auto_topup.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Harness-only coinbase/faucet mint helper that injects initial UTXOs into
+    /// `MockChainState` without bypassing `submit_transaction` script checks.
+    pub fn mint_genesis_tx(&self, tx: TransactionView) -> Hash256 {
+        let hash: Hash256 = tx.hash().into();
+        self.clock.activate();
+        self.state.write().unwrap().mint_genesis_tx(tx);
+        hash
+    }
+
+    /// Deterministically pre-fund a `Secp256k1Lock` wallet with spendable CKB UTXOs
+    /// (idempotent per 20-byte pubkey hash so node restarts do not double-mint).
+    pub fn ensure_wallet_funded(&self, lock: &Script) {
+        use ckb_types::core::{Capacity, TransactionBuilder};
+        use ckb_types::prelude::Pack;
+
+        let args = lock.args().raw_data();
+        if args.len() == 20 {
+            let mut hash = [0u8; 20];
+            hash.copy_from_slice(&args);
+            if !self
+                .funded_wallets
+                .lock()
+                .expect("funded wallets lock")
+                .insert(hash)
+            {
+                return;
+            }
+        }
+        self.clock.activate();
+        let mut state = self.state.write().unwrap();
+        let nonce = state.txs.len() as u64;
+        let mut builder = TransactionBuilder::default();
+        for _ in 0..16 {
+            builder = builder
+                .output(
+                    CellOutput::new_builder()
+                        .capacity(Capacity::shannons(100_000 * 100_000_000).pack())
+                        .lock(lock.clone())
+                        .build(),
+                )
+                .output_data(ckb_types::packed::Bytes::default());
+        }
+        let tx = builder
+            .witness(ckb_types::bytes::Bytes::from(nonce.to_le_bytes().to_vec()).pack())
+            .build();
+        state.mint_genesis_tx(tx);
+    }
+
+    /// Sign all `Secp256k1Lock` inputs matching `key` in `tx` using real
+    /// `secp256k1_blake160_sighash_all` signatures.
+    pub fn sign_secp256k1_tx(
+        &self,
+        tx: TransactionView,
+        key: &Privkey,
+    ) -> anyhow::Result<TransactionView> {
+        let state = self.state.read().unwrap();
+        crate::tx_mutator::resign_secp256k1_inputs(&state, tx, key)
+            .ok_or_else(|| anyhow::anyhow!("failed to sign secp256k1 inputs"))
+    }
+
     /// Start a Fiber node connected to this shared simulated chain.
+    /// Every node runs the real production `CkbChainActor` + `CkbTxTracingActor`
+    /// backed by `SimulatedNodeCkbBackend`.
     #[allow(clippy::too_many_arguments)]
     pub async fn start_node(
         &self,
@@ -96,14 +171,25 @@ impl SimulatedChain {
         control: Arc<dyn fnn::fiber::network::P2pServiceControl>,
         gossip_transport: Option<Arc<dyn fnn::fiber::gossip::SimulatedGossipTransport>>,
     ) -> anyhow::Result<SimulatedNode> {
+        self.clock.activate();
+        let wallet_lock = Self::wallet_lock_script(private_key.clone());
+        self.ensure_wallet_funded(&wallet_lock);
         access.attach_tx_mutator(self.state.clone(), self.tx_mutator.clone());
+        let actor_backend = Arc::new(SimulatedNodeCkbBackend::new(
+            self.state.clone(),
+            self.clock.clone(),
+            access.clone(),
+            self.tx_mutator.clone(),
+            private_key.clone(),
+            self.auto_topup.clone(),
+        ));
         fnn::simulation::start_node(
             config,
             private_key,
             entropy,
             store,
             self.state.clone(),
-            Box::new(access.clone()),
+            actor_backend,
             Arc::new(access),
             control,
             gossip_transport,
@@ -1110,7 +1196,7 @@ mod tests {
                         )
                         .output_data(Bytes::default())
                         .build();
-                    let genesis_hash = chain.submit_raw_transaction(genesis).unwrap();
+                    let genesis_hash = chain.mint_genesis_tx(genesis);
                     let outpoint = OutPoint::new(genesis_hash.into(), 0);
                     assert!(chain.live_cell(&outpoint).is_some());
 
@@ -1134,9 +1220,9 @@ mod tests {
         use ckb_types::core::tx_pool::TxStatus;
 
         let _ = fnn::ckb::contracts::try_set_contracts_context(
-            fnn::ckb::tests::test_utils::MOCK_CONTEXT
+            fnn::ckb::tests::test_utils::SIMULATION_MOCK_CONTEXT
                 .read()
-                .expect("read mock contracts context")
+                .expect("read simulation mock contracts context")
                 .contracts_context
                 .clone(),
         );
@@ -1164,7 +1250,7 @@ mod tests {
                         )
                         .output_data(Bytes::default())
                         .build();
-                    let genesis_hash = chain.submit_raw_transaction(genesis).unwrap();
+                    let genesis_hash = chain.mint_genesis_tx(genesis);
                     let outpoint = OutPoint::new(genesis_hash.into(), 0);
 
                     let tx_a = chain

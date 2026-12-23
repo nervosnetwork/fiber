@@ -2146,6 +2146,7 @@ dependencies = [
  "ckb-hash",
  "ckb-jsonrpc-types",
  "ckb-sdk",
+ "ckb-system-scripts 0.6.0",
  "ckb-testtool",
  "ckb-types",
  "clap",

@@ -8,6 +8,8 @@ pub mod signer;
 mod tx_tracing_actor;
 
 pub use actor::{CkbChainActor, CkbChainMessage};
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub use actor::{SimulatedCkbActorBackend, SimulatedCkbChainActor};
 
 pub use client::{GetCellsResponse, GetShutdownTxResponse, GetTxResponse};
 pub use config::{CkbConfig, UdtCfgInfosExt, DEFAULT_CKB_BASE_DIR_NAME};

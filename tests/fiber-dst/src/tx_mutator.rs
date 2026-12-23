@@ -385,9 +385,7 @@ pub(crate) fn take_or_mint_adversary_cell(
         .witness(Bytes::from(tag.to_vec()).pack())
         .build();
     let outpoint = OutPoint::new(tx.hash(), 0);
-    state
-        .submit_transaction(tx)
-        .expect("mint adversary wallet cell");
+    state.mint_genesis_tx(tx);
     (outpoint, mint_cap)
 }
 
@@ -484,7 +482,7 @@ pub(crate) fn sign_secp256k1_group(
     Some(tx.as_advanced_builder().set_witnesses(witnesses).build())
 }
 
-fn resign_secp256k1_inputs(
+pub(crate) fn resign_secp256k1_inputs(
     state: &MockChainState,
     tx: TransactionView,
     key: &Privkey,

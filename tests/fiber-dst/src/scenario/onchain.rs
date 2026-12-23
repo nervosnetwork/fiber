@@ -2044,9 +2044,8 @@ impl Driver {
                 .chain
                 .watchtower_wallet_capacity(fnn::fiber::Privkey::from([(node + 1) as u8; 32]))
         };
-        let initial = [payer, payee].map(|node| wallet_capacity(node, self));
-
         let channel = self.open_channel()?;
+        let initial = [payer, payee].map(|node| wallet_capacity(node, self));
         let [from, to] = [payer, payee].map(|node| {
             self.runtime
                 .channel(node, &channel)
@@ -2365,9 +2364,8 @@ impl Driver {
                 .chain
                 .watchtower_wallet_capacity(fnn::fiber::Privkey::from([(node + 1) as u8; 32]))
         };
-        let initial = [payer, payee].map(|node| wallet_capacity(node, self));
-
         let channel = self.open_channel()?;
+        let initial = [payer, payee].map(|node| wallet_capacity(node, self));
         let [from, to] = [payer, payee].map(|node| {
             self.runtime
                 .channel(node, &channel)

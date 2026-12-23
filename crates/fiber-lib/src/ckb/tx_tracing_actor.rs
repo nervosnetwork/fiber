@@ -213,6 +213,8 @@ impl Actor for CkbTxTracingActor {
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::before_actor_message(myself.get_id()).await;
         use CkbTxTracingMessage::{CreateTracer, Internal, RemoveTracers, ReportSendTxError};
 
         match message {

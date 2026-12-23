@@ -96,6 +96,14 @@ impl BlockTimestampContext {
 
 pub static MOCK_CONTEXT: Lazy<RwLock<MockContext>> = Lazy::new(|| RwLock::new(MockContext::new()));
 
+/// Simulation-only [`MockContext`] deploying the real RISC-V
+/// `secp256k1_blake160_sighash_all` lock script and `secp256k1_data` dep group
+/// at `SIGHASH_TYPE_HASH`, so every funding, commitment, settlement, and
+/// revocation transaction undergoes full `ckb-script` cryptographic verification.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub static SIMULATION_MOCK_CONTEXT: Lazy<RwLock<MockContext>> =
+    Lazy::new(|| RwLock::new(MockContext::new_for_simulation()));
+
 pub struct MockContext {
     pub context: Context,
     pub contracts_context: ContractsContext,
@@ -174,6 +182,197 @@ impl MockContext {
             };
             script_cell_deps.insert(contract, cell_deps);
         }
+
+        let simple_udt_script = contract_default_scripts
+            .get(&Contract::SimpleUDT)
+            .expect("SimpleUDT script");
+        let simple_udt_cell_deps: Vec<crate::fiber::UdtDep> = script_cell_deps
+            .get(&Contract::SimpleUDT)
+            .into_iter()
+            .flatten()
+            .filter_map(|dep| match dep {
+                ScriptCellDep::CellDep(cell_dep) => Some(crate::fiber::UdtDep::with_cell_dep(
+                    crate::fiber::UdtCellDep {
+                        dep_type: DepType::try_from(cell_dep.dep_type()).unwrap_or(DepType::Code),
+                        out_point: cell_dep.out_point().into(),
+                    },
+                )),
+                ScriptCellDep::TypeID(_) => None,
+            })
+            .collect();
+        let mock_udt_infos = UdtCfgInfos(vec![
+            UdtArgInfo {
+                name: "Mock UDT".to_string(),
+                script: UdtScript::default(),
+                auto_accept_amount: None,
+                cell_deps: vec![],
+            },
+            UdtArgInfo {
+                name: "SimpleUDT".to_string(),
+                script: UdtScript {
+                    code_hash: simple_udt_script.code_hash().unpack(),
+                    hash_type: ckb_types::core::ScriptHashType::try_from(
+                        simple_udt_script.hash_type(),
+                    )
+                    .expect("valid SimpleUDT hash type"),
+                    args: "0x.*".to_string(),
+                },
+                auto_accept_amount: None,
+                cell_deps: simple_udt_cell_deps,
+            },
+        ]);
+
+        let contracts = ContractsInfo {
+            contract_default_scripts,
+            script_cell_deps,
+            udt_whitelist: mock_udt_infos,
+        };
+        let contracts_context = ContractsContext {
+            contracts,
+            type_id_resolver: None,
+        };
+        MockContext {
+            context,
+            contracts_context,
+        }
+    }
+
+    /// Build a deterministic [`MockContext`] using the real RISC-V
+    /// `secp256k1_blake160_sighash_all` lock script and `secp256k1_data` dep group
+    /// bound to `ckb_sdk::constants::SIGHASH_TYPE_HASH`.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn new_for_simulation() -> Self {
+        use ckb_sdk::constants::{SIGHASH_TYPE_HASH, TYPE_ID_CODE_HASH};
+        use ckb_types::core::ScriptHashType;
+
+        let binaries = [
+            (
+                Contract::CkbAuth,
+                Bytes::from_static(include_bytes!("../../../../../tests/deploy/contracts/auth")),
+            ),
+            (
+                Contract::FundingLock,
+                Bytes::from_static(include_bytes!(
+                    "../../../../../tests/deploy/contracts/funding-lock"
+                )),
+            ),
+            (
+                Contract::CommitmentLock,
+                Bytes::from_static(include_bytes!(
+                    "../../../../../tests/deploy/contracts/commitment-lock"
+                )),
+            ),
+            (
+                Contract::SimpleUDT,
+                Bytes::from_static(include_bytes!(
+                    "../../../../../tests/deploy/contracts/simple_udt"
+                )),
+            ),
+        ];
+        let mut context = Context::new_with_deterministic_rng();
+        let mut contract_default_scripts: HashMap<Contract, Script> = HashMap::new();
+        let mut script_cell_deps: HashMap<Contract, Vec<ScriptCellDep>> = HashMap::new();
+
+        for (contract, binary) in binaries.into_iter() {
+            let out_point = context.deploy_cell(binary);
+            let script = context
+                .build_script(&out_point, Default::default())
+                .expect("valid script");
+            contract_default_scripts.insert(contract, script);
+            let cell_dep = CellDep::new_builder()
+                .out_point(out_point)
+                .dep_type(DepType::Code)
+                .build();
+
+            let cell_deps = if matches!(contract, Contract::FundingLock)
+                || matches!(contract, Contract::CommitmentLock)
+            {
+                vec![
+                    cell_dep.into(),
+                    script_cell_deps
+                        .get(&Contract::CkbAuth)
+                        .unwrap()
+                        .clone()
+                        .first()
+                        .unwrap()
+                        .clone(),
+                ]
+            } else {
+                vec![cell_dep.into()]
+            };
+            script_cell_deps.insert(contract, cell_deps);
+        }
+
+        // Deploy real RISC-V secp256k1_blake160_sighash_all + secp256k1_data + DepGroup
+        // with the canonical CKB genesis TYPE_ID script whose script hash is SIGHASH_TYPE_HASH.
+        let secp_code_bytes = Bytes::copy_from_slice(
+            ckb_system_scripts::BUNDLED_CELL
+                .get("specs/cells/secp256k1_blake160_sighash_all")
+                .expect("bundled secp256k1_blake160_sighash_all")
+                .as_ref(),
+        );
+        let secp_data_bytes = Bytes::copy_from_slice(
+            ckb_system_scripts::BUNDLED_CELL
+                .get("specs/cells/secp256k1_data")
+                .expect("bundled secp256k1_data")
+                .as_ref(),
+        );
+        let secp_type_args =
+            hex::decode("8536c9d5d908bd89fc70099e4284870708b6632356aad98734fcf43f6f71c304")
+                .expect("valid secp256k1 type_id args");
+        let secp_type_script = Script::new_builder()
+            .code_hash(TYPE_ID_CODE_HASH.pack())
+            .hash_type(ScriptHashType::Type)
+            .args(secp_type_args.pack())
+            .build();
+        debug_assert_eq!(
+            secp_type_script.calc_script_hash(),
+            SIGHASH_TYPE_HASH.pack(),
+            "secp256k1 type script hash must equal SIGHASH_TYPE_HASH"
+        );
+        let secp_code_out_point = OutPoint::new(H256::from([0x51; 32]).pack(), 0);
+        context.create_cell_with_out_point(
+            secp_code_out_point.clone(),
+            CellOutput::new_builder()
+                .capacity(Capacity::bytes(secp_code_bytes.len() + 200).unwrap().pack())
+                .type_(Some(secp_type_script).pack())
+                .build(),
+            secp_code_bytes,
+        );
+        let secp_data_out_point = OutPoint::new(H256::from([0x51; 32]).pack(), 1);
+        context.create_cell_with_out_point(
+            secp_data_out_point.clone(),
+            CellOutput::new_builder()
+                .capacity(Capacity::bytes(secp_data_bytes.len() + 200).unwrap().pack())
+                .build(),
+            secp_data_bytes,
+        );
+        let dep_group_data: Bytes = vec![secp_code_out_point, secp_data_out_point]
+            .pack()
+            .as_bytes();
+        let dep_group_out_point = OutPoint::new(H256::from([0x52; 32]).pack(), 0);
+        context.create_cell_with_out_point(
+            dep_group_out_point.clone(),
+            CellOutput::new_builder()
+                .capacity(Capacity::bytes(dep_group_data.len() + 200).unwrap().pack())
+                .build(),
+            dep_group_data,
+        );
+        contract_default_scripts.insert(
+            Contract::Secp256k1Lock,
+            Script::new_builder()
+                .code_hash(SIGHASH_TYPE_HASH.pack())
+                .hash_type(ScriptHashType::Type)
+                .build(),
+        );
+        script_cell_deps.insert(
+            Contract::Secp256k1Lock,
+            vec![CellDep::new_builder()
+                .out_point(dep_group_out_point)
+                .dep_type(DepType::DepGroup)
+                .build()
+                .into()],
+        );
 
         let simple_udt_script = contract_default_scripts
             .get(&Contract::SimpleUDT)
@@ -360,6 +559,15 @@ pub trait SimulatedChainDriver: Send + Sync + std::fmt::Debug {
         limit: u32,
         after: Option<ckb_jsonrpc_types::JsonBytes>,
     ) -> ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Cell>;
+    /// Query committed transactions from `MockChainState` using full CKB indexer semantics.
+    fn query_transactions(
+        &self,
+        state: &MockChainState,
+        key: &ckb_sdk::rpc::ckb_indexer::SearchKey,
+        order: ckb_sdk::rpc::ckb_indexer::Order,
+        limit: u32,
+        after: Option<ckb_jsonrpc_types::JsonBytes>,
+    ) -> ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Tx>;
 }
 
 #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
@@ -409,8 +617,9 @@ impl MockChainState {
             #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
             driver: None,
             #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-            sim_context: crate::simulation::is_running()
-                .then(|| SimulationMockContext(Arc::new(RwLock::new(MockContext::new())))),
+            sim_context: crate::simulation::is_running().then(|| {
+                SimulationMockContext(Arc::new(RwLock::new(MockContext::new_for_simulation())))
+            }),
             #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
             tx_pool_conflicts: std::collections::HashSet::new(),
         }
@@ -490,6 +699,54 @@ impl MockChainState {
         true
     }
 
+    /// Harness-only faucet/coinbase helper that mints initial UTXO cells (e.g. node
+    /// wallets, watchtower fee cells, or adversary cells) directly into the simulated
+    /// chain state without going through `submit_transaction`.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn mint_genesis_tx(&mut self, tx: TransactionView) {
+        let hash: Hash256 = tx.hash().into();
+        if self
+            .txs
+            .get(&hash)
+            .is_some_and(|record| matches!(record.tx_status, TxStatus::Committed(..)))
+        {
+            return;
+        }
+        {
+            let mut context_guard = self
+                .sim_context
+                .as_ref()
+                .map(|ctx| ctx.0.write().unwrap())
+                .unwrap_or_else(|| SIMULATION_MOCK_CONTEXT.write().unwrap());
+            let context = &mut context_guard.context;
+            for (outpoint, (output, data)) in tx
+                .output_pts()
+                .into_iter()
+                .zip(tx.outputs().into_iter().zip(tx.outputs_data()))
+            {
+                context.create_cell_with_out_point(outpoint, output, data.raw_data());
+            }
+        }
+        let status = if let Some(driver) = self.driver.as_ref().filter(|driver| driver.is_active())
+        {
+            let header = driver.current_tip(self);
+            let block_hash = H256::from(header.hash());
+            self.simulation_timestamps
+                .timestamps
+                .insert(block_hash.clone(), header.timestamp());
+            TxStatus::Committed(header.number(), block_hash, 0)
+        } else {
+            TxStatus::Committed(0, H256::default(), 0)
+        };
+        self.txs.insert(
+            hash,
+            GetTxResponse {
+                transaction: Some(tx),
+                tx_status: status,
+            },
+        );
+    }
+
     pub fn submit_transaction(&mut self, tx: TransactionView) -> Result<(), ckb_sdk::RpcError> {
         const MAX_CYCLES: u64 = 100_000_000;
         let hash = tx.hash().into();
@@ -533,6 +790,22 @@ impl MockChainState {
             #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
             let mut context_guard = MOCK_CONTEXT.write().unwrap();
             let context = &mut context_guard.context;
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            if crate::simulation::is_running() {
+                anyhow::ensure!(
+                    !inputs.is_empty(),
+                    "simulated transaction {} must have at least one input (no empty-input verification bypass)",
+                    hash
+                );
+                context
+                    .verify_tx(&tx, MAX_CYCLES)
+                    .map_err(|err| anyhow!("Failed to verify transaction: {err:?}"))?;
+            } else if !inputs.is_empty() {
+                context
+                    .verify_tx(&tx, MAX_CYCLES)
+                    .map_err(|err| anyhow!("Failed to verify transaction: {err:?}"))?;
+            }
+            #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
             if !inputs.is_empty() {
                 context
                     .verify_tx(&tx, MAX_CYCLES)
@@ -1226,6 +1499,9 @@ impl CkbChainClient for MockCkbChainClient {
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
         if let Some(hook) = &self.simulation_hook {
             hook.before_client_request("get_shutdown_tx").await?;
+        }
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if crate::simulation::is_running() {
             let state = self.state.read().expect("shared mock chain");
             // Discover a confirmed spend of the actual funding output, as the
             // production indexer would. Unconfirmed spends are not shutdown evidence.
@@ -1258,8 +1534,8 @@ impl CkbChainClient for MockCkbChainClient {
     async fn get_transactions(
         &self,
         search_key: ckb_sdk::rpc::ckb_indexer::SearchKey,
-        _order: ckb_sdk::rpc::ckb_indexer::Order,
-        _limit: u32,
+        order: ckb_sdk::rpc::ckb_indexer::Order,
+        limit: u32,
         after: Option<ckb_jsonrpc_types::JsonBytes>,
     ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Tx>, anyhow::Error>
     {
@@ -1267,6 +1543,14 @@ impl CkbChainClient for MockCkbChainClient {
         if let Some(hook) = &self.simulation_hook {
             hook.before_client_request("get_transactions").await?;
         }
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        {
+            let state = self.state.read().unwrap();
+            if let Some(driver) = state.driver.as_ref().filter(|driver| driver.is_active()) {
+                return Ok(driver.query_transactions(&state, &search_key, order, limit, after));
+            }
+        }
+        let _ = (order, limit);
         if after.is_some() {
             return Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
                 objects: Vec::new(),

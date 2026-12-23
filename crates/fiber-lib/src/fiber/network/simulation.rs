@@ -3,10 +3,8 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use ractor::{Actor, ActorRef};
 use tokio::sync::{mpsc, oneshot, RwLock};
 
-use crate::ckb::tests::test_utils::{
-    MockChainActor, MockChainActorMiddleware, MockChainState, MockCkbChainClient,
-};
-use crate::ckb::CkbChainMessage;
+use crate::ckb::tests::test_utils::{MockChainState, MockCkbChainClient};
+use crate::ckb::{CkbChainMessage, CkbConfig, SimulatedCkbActorBackend, SimulatedCkbChainActor};
 use crate::fiber::gossip::{SimulatedGossipHandle, SimulatedGossipTransport};
 use crate::fiber::graph::NetworkGraph;
 use crate::fiber::peer_message_policy::PeerMessagePolicy;
@@ -88,7 +86,8 @@ pub struct SimulatedNode {
     pub events: mpsc::Receiver<NetworkServiceEvent>,
     /// Signed channel advertisements for delivery by the simulator.
     pub broadcasts: mpsc::UnboundedReceiver<Vec<BroadcastMessageWithTimestamp>>,
-    /// The mock CKB command mailbox and supervisor of transaction-tracing callbacks.
+    /// The production `CkbChainActor` mailbox (backed by `SimulatedCkbActorBackend`)
+    /// and supervisor of the real `CkbTxTracingActor`.
     pub chain_actor: ActorRef<CkbChainMessage>,
     /// Shared signing-event publisher wired into the node and optional LSP runtime.
     pub signing_events: SigningEvents,
@@ -119,7 +118,9 @@ impl Drop for SimulatedNode {
     }
 }
 
-/// Start a node with supplied identity, entropy, database and shared mock chain.
+/// Start a node with supplied identity, entropy, database and shared simulated chain.
+/// Every node runs the real production `CkbChainActor` + `CkbTxTracingActor` backed by
+/// the supplied [`SimulatedCkbActorBackend`].
 /// The caller registers peers using the normal in-process connection commands.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_node(
@@ -128,7 +129,7 @@ pub async fn start_node(
     entropy: [u8; 32],
     store: Store,
     chain_state: Arc<StdRwLock<MockChainState>>,
-    chain_middleware: Box<dyn MockChainActorMiddleware>,
+    actor_backend: Arc<dyn SimulatedCkbActorBackend>,
     client_hook: Arc<dyn SimulatedChainClientHook>,
     control: Arc<dyn super::P2pServiceControl>,
     gossip_transport: Option<Arc<dyn SimulatedGossipTransport>>,
@@ -137,10 +138,14 @@ pub async fn start_node(
         crate::simulation::is_running(),
         "simulation environment missing"
     );
+    let ckb_config = CkbConfig {
+        tx_tracing_polling_interval_ms: 20,
+        ..Default::default()
+    };
     let (chain_actor, _) = Actor::spawn(
         None,
-        MockChainActor::new(),
-        (Some(chain_middleware), chain_state.clone()),
+        SimulatedCkbChainActor::new(private_key.clone().into(), actor_backend),
+        ckb_config,
     )
     .await?;
     let mut chain_client = MockCkbChainClient::new(chain_state);
