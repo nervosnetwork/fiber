@@ -460,8 +460,8 @@ impl Driver {
                 .map_err(|e| anyhow::anyhow!("settle: {e:?}"))
         })?;
 
-        self.until("B has locally removed TLC before GC", |s| {
-            let has_removed_tlc = s.runtime.channel(1, &ch).is_some_and(|st| {
+        self.until("A has locally removed TLC before GC", |s| {
+            let has_removed_tlc = s.runtime.channel(0, &ch).is_some_and(|st| {
                 st.tlc_state
                     .all_tlcs()
                     .any(|t| t.payment_hash == hash && t.applied_flags.contains(AppliedFlags::REMOVE))
@@ -469,18 +469,18 @@ impl Driver {
             Ok(has_removed_tlc.then_some(()))
         })?;
 
-        // Query real ChannelRpcServerImpl::list_channels on B while the removed TLC is still in
-        // `tlc_state` (not yet GC'd).
-        let store1 = self.runtime.store(1)?;
-        let actor1 = self
+        // Query real ChannelRpcServerImpl::list_channels on A while the removed TLC is still in
+        // `tlc_state` (not yet GC'd because A->B CommitmentSignedV2 is blackholed).
+        let store0 = self.runtime.store(0)?;
+        let actor0 = self
             .runtime
             .nodes
             .borrow()
-            .get(1)
+            .get(0)
             .and_then(|slot| slot.node.as_ref())
             .map(|n| n.actor.clone())
-            .context("node 1 actor missing")?;
-        let rpc = ChannelRpcServerImpl::new(actor1, store1);
+            .context("node 0 actor missing")?;
+        let rpc = ChannelRpcServerImpl::new(actor0, store0);
         let list_res = {
             let ext = jsonrpsee::Extensions::new();
             let fut = rpc.list_channels(
