@@ -761,7 +761,9 @@ fn signed_node_announcement(key: &Privkey, ts: u64, label: &str) -> NodeAnnounce
     NodeAnnouncement::new_signed(
         AnnouncedNodeName(name),
         FeatureVector::default(),
-        Vec::new(),
+        vec!["/ip4/1.2.3.4/tcp/8228"
+            .parse()
+            .expect("valid public multiaddr")],
         key,
         get_chain_hash(),
         ts,

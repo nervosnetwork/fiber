@@ -158,11 +158,9 @@ impl Driver {
             first_row.hold_expire_at
         );
         let missing_key = (second_row.channel_id, second_row.tlc_id);
-        self.runtime.store(payee)?.remove_payment_hold_tlc(
-            &payment_hash,
-            &missing_key.0,
-            missing_key.1,
-        );
+        // Since HoldTlc rows are staged atomically with ChannelActorState, crashing
+        // and restarting payee must preserve both staggered MPP hold rows and their
+        // distinct per-shard deadlines without needing out-of-band rebuilds.
 
         self.runtime.crash(payee);
         self.step()?;

@@ -639,7 +639,10 @@ fn settlement_builder_rejects_preimage_for_different_full_hash() {
     let store = TestWatchtowerStore::default();
     store.insert_watch_preimage(self_node_id.clone(), stored_payment_hash, preimage);
     let signer = LocalSigner::new(SecretKey::from_slice(&[7u8; 32]).expect("secret key"));
-    let mut cell_collector = new_default_cell_collector("http://127.0.0.1:8114");
+    let mut cell_collector = ckb_sdk::traits::DefaultCellCollector::new(
+        "http://127.0.0.1:8114",
+        "http://127.0.0.1:8114",
+    );
 
     let result = build_settlement_tx(
         &Default::default(),
