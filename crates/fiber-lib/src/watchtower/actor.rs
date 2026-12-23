@@ -303,6 +303,12 @@ fn run_periodic_check<S>(
         rpc_url.clone(),
     );
     let channels = store.get_watch_channels_with_nodes();
+    // One client for the round: building one loads the TLS root store, about 6 ms of CPU, and it
+    // was built for every watched channel.
+    let ckb_client = CkbRpcClient::with_builder(&rpc_url, |builder| {
+        builder.timeout(CKB_RPC_TIMEOUT).no_proxy()
+    })
+    .expect("create ckb rpc client should not fail");
     let now_ms = crate::now_timestamp_as_millis_u64();
     // Release held fee cells of any watchtower transaction that is no longer in the mempool or
     // canonical chain (for example after a 1-2 block reorg or pool eviction), so the watchtower
@@ -315,12 +321,6 @@ fn run_periodic_check<S>(
         error!("Failed to lock held cells: {:?}", err);
     }
 
-    // One client for the round: building one loads the TLS root store, about 6 ms of CPU, and it
-    // was built for every watched channel.
-    let ckb_client = CkbRpcClient::with_builder(&rpc_url, |builder| {
-        builder.timeout(CKB_RPC_TIMEOUT).no_proxy()
-    })
-    .expect("create ckb rpc client should not fail");
     for (channel_node_id, channel_data) in channels {
         let channel_id = channel_data.channel_id;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
