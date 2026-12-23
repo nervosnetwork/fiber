@@ -106,8 +106,8 @@ use crate::fiber::onchain_tlc_reconcile::{
     collect_onchain_excluded_tlcs, collect_onchain_fulfilled_tlcs, collect_onchain_payer_failures,
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
     confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs, onchain_fulfilled_preimage,
-    recover_shutdown_settlement_data_with_superseded, verify_and_select_settlement_data,
-    OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
+    parse_commitment_lock, recover_shutdown_settlement_data_with_superseded,
+    verify_and_select_settlement_data, OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
 };
 use crate::fiber::payment::{
     PaymentActor, PaymentActorArguments, PaymentActorMessage, PaymentSessionExt, PaymentStartError,
@@ -5725,13 +5725,40 @@ where
         if !has_valid_snapshot {
             if let Some(channel_data) = store.get_local_watch_channel(&channel_id) {
                 let superseded = store.get_local_superseded_remote_settlements(&channel_id);
-                if let Some((for_remote, commitment_number, settlement_data)) =
-                    recover_shutdown_settlement_data_with_superseded(
-                        &channel_data,
-                        &superseded,
+                let recovered = recover_shutdown_settlement_data_with_superseded(
+                    &channel_data,
+                    &superseded,
+                    &lock,
+                )
+                .or_else(|| {
+                    // A revoked local commitment has no retained historical snapshot and can only
+                    // be penalty-swept by the remote peer; mirror the revoked-remote fallback so
+                    // settlement completion can clear `WAITING_ONCHAIN_SETTLEMENT`.
+                    let parsed = parse_commitment_lock(
                         &lock,
-                    )
-                {
+                        &channel_data.local_funding_pubkey,
+                        &channel_data.remote_funding_pubkey,
+                    )?;
+                    let latest_accepted_revoked_predecessor = state
+                        .session
+                        .incoming
+                        .as_ref()
+                        .filter(|incoming| incoming.response.is_some())
+                        .map(|incoming| incoming.funding.number);
+                    (!parsed.for_remote
+                        && latest_accepted_revoked_predecessor
+                            .is_some_and(|latest| parsed.commitment_number < latest))
+                    .then_some((
+                        false,
+                        parsed.commitment_number,
+                        fiber_types::SettlementData {
+                            local_amount: 0,
+                            remote_amount: 0,
+                            tlcs: vec![],
+                        },
+                    ))
+                });
+                if let Some((for_remote, commitment_number, settlement_data)) = recovered {
                     let record = ShutdownSettlementRecord {
                         shutdown_tx_hash: tx_hash.clone(),
                         for_remote,
