@@ -273,7 +273,13 @@ impl Driver {
                 .map_err(|e| anyhow!("settle ch12: {e:?}"))
         })?;
         self.until("post-reorg payment succeeds on ch12", |s| {
-            Ok((s.runtime.payment_status(1, hash2) == Some(PaymentStatus::Success)).then_some(()))
+            Ok((s.runtime.payment_status(1, hash2) == Some(PaymentStatus::Success)
+                && [1, 2].into_iter().all(|n| {
+                    s.runtime
+                        .channel(n, &ch12)
+                        .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
+                }))
+            .then_some(()))
         })?;
 
         self.runtime.note(format_args!(
