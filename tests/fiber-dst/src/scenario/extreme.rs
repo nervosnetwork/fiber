@@ -16,7 +16,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use fnn::fiber::channel::{ChannelCommand, ChannelCommandWithId, ShutdownCommand};
 use fnn::fiber::network::OpenChannelCommand;
 use fnn::fiber::types::Hash256;
-use fnn::fiber::{ChannelState, FiberActorCommand, HashAlgorithm, PaymentStatus};
+use fnn::fiber::{FiberActorCommand, HashAlgorithm, PaymentStatus};
 use fnn::invoice::{CkbInvoiceStatus, InvoiceStore};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -30,6 +30,7 @@ impl Driver {
     /// `commitment-lock` scripts + watchtower settlement.
     pub(super) fn extreme_high_density_htlc_force_close(&mut self, seed: u64) -> Result<()> {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x4d34_4854_4c43_3634);
+        self.start_watchtowers([0, 1])?;
         self.protect_open(0, 1)?;
 
         let funding_amount = FUNDING_AMOUNT * 20;
@@ -150,19 +151,13 @@ impl Driver {
             FiberActorCommand::CheckChannelShutdown(ch, reply)
         })?;
         self.reply("remote observes high-density force close", check)?;
-        self.until("high-density channel reaches terminal Closed", |s| {
-            Ok([0, 1]
-                .into_iter()
-                .all(|n| {
-                    s.runtime
-                        .channel(n, &ch)
-                        .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)))
-                })
-                .then_some(()))
-        })?;
+        // Advance virtual clock past TLC expiry so all 64 mixed TLCs (32 preimage-claimed + 32
+        // expiring) settle cleanly via real RISC-V commitment-lock witness & watchtowers.
+        self.advance_clock_by(fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA + 60_000);
+        let spend = self.finish_onchain_close([0, 1], ch, commitment)?;
 
         self.runtime.note(format_args!(
-            "extreme high-density HTLC force-close passed tlcs={total_tlcs} commitment={commitment}"
+            "extreme high-density HTLC force-close passed tlcs={total_tlcs} commitment={commitment} spend={spend}"
         ));
         self.coverage.hit("extreme_high_density_htlc_force_close");
         Ok(())
@@ -171,6 +166,8 @@ impl Driver {
     /// Milestone 4.3b: 5-block deep chain reorg across a 3-node multi-channel topology.
     pub(super) fn extreme_deep_reorg_multi_channel(&mut self, seed: u64) -> Result<()> {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x4d34_5245_4f52_4735);
+        self.start_watchtowers([0, 1])?;
+        self.start_watchtowers([1, 2])?;
 
         let ch01 = self.public_edge(0, 1, FUNDING_AMOUNT * 2, 0)?.channel;
         let ch12 = self.public_edge(1, 2, FUNDING_AMOUNT * 2, 0)?.channel;
@@ -234,16 +231,8 @@ impl Driver {
             FiberActorCommand::CheckChannelShutdown(ch01, reply)
         })?;
         self.reply("remote observes ch01 force close after reorg", check)?;
-        self.until("ch01 converges to Closed after 5-block deep reorg", |s| {
-            Ok([0, 1]
-                .into_iter()
-                .all(|n| {
-                    s.runtime
-                        .channel(n, &ch01)
-                        .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)))
-                })
-                .then_some(()))
-        })?;
+        self.advance_clock_by(fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA + 60_000);
+        let _spend = self.finish_onchain_close([0, 1], ch01, commitment)?;
 
         // Verify sibling channel ch12 remains healthy and routable after the 5-block reorg.
         ensure!(
@@ -289,6 +278,8 @@ impl Driver {
     /// persistent `IndexerLag(8)` split-brain + 3-consecutive `-1111` RBF fee-spike storm.
     pub(super) fn extreme_cascade_force_close_split_brain_rbf(&mut self, seed: u64) -> Result<()> {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x4d34_4341_5343_4144);
+        self.start_watchtowers([0, 1])?;
+        self.start_watchtowers([2, 3])?;
 
         let ch01 = self.public_edge(0, 1, FUNDING_AMOUNT * 2, 0)?.channel;
         let ch12 = self.public_edge(1, 2, FUNDING_AMOUNT * 2, 0)?.channel;
@@ -330,19 +321,19 @@ impl Driver {
                     router: vec![
                         fnn::fiber_types::RouterHop {
                             target: self.runtime.peers[1],
-                            channel_outpoint: funding01,
-                            amount_received: 120_000,
+                            channel_outpoint: funding01.clone(),
+                            amount_received: 100_000,
                             incoming_tlc_expiry: final_delta + delta * 2,
                         },
                         fnn::fiber_types::RouterHop {
                             target: self.runtime.peers[2],
-                            channel_outpoint: funding12,
-                            amount_received: 110_000,
+                            channel_outpoint: funding12.clone(),
+                            amount_received: 100_000,
                             incoming_tlc_expiry: final_delta + delta,
                         },
                         fnn::fiber_types::RouterHop {
                             target: self.runtime.peers[3],
-                            channel_outpoint: funding23,
+                            channel_outpoint: funding23.clone(),
                             amount_received: 100_000,
                             incoming_tlc_expiry: final_delta,
                         },
@@ -401,25 +392,25 @@ impl Driver {
             self.step()?;
         }
         lag.heal(&mut self.runtime);
+        let c01 = self.until("c01 commitment on chain", |s| {
+            Ok(s.runtime.chain.confirmed_spend(&funding01))
+        })?;
+        let c12 = self.until("c12 commitment on chain", |s| {
+            Ok(s.runtime.chain.confirmed_spend(&funding12))
+        })?;
+        let c23 = self.until("c23 commitment on chain", |s| {
+            Ok(s.runtime.chain.confirmed_spend(&funding23))
+        })?;
         for (peer, ch) in [(1, ch01), (2, ch12), (3, ch23)] {
             let check = self.runtime.request(peer, |reply| {
                 FiberActorCommand::CheckChannelShutdown(ch, reply)
             })?;
             self.reply("cascade remote observes force close", check)?;
         }
-
-        self.until("all 3 cascade hops reach Closed", |s| {
-            let closed = [(0, 1, ch01), (1, 2, ch12), (2, 3, ch23)]
-                .into_iter()
-                .all(|(a, b, ch)| {
-                    [a, b].into_iter().all(|n| {
-                        s.runtime
-                            .channel(n, &ch)
-                            .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)))
-                    })
-                });
-            Ok(closed.then_some(()))
-        })?;
+        self.advance_clock_by(final_delta + delta * 2 + 60_000);
+        let _ = self.finish_onchain_close([0, 1], ch01, c01)?;
+        let _ = self.finish_onchain_close([1, 2], ch12, c12)?;
+        let _ = self.finish_onchain_close([2, 3], ch23, c23)?;
 
         self.runtime.note(format_args!(
             "extreme 3-hop cascade force-close + IndexerLag(8) + RBF storm passed rbf_remaining={}",
@@ -435,6 +426,8 @@ impl Driver {
     /// `CancelInvoice` + `Shutdown(coop)` + `Shutdown(force)`).
     pub(super) fn extreme_clock_skew_eclipse_conflicting_rpc(&mut self, seed: u64) -> Result<()> {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x4d34_434c_4b52_5043);
+        self.start_watchtowers([0, 1])?;
+        self.start_watchtowers([1, 2])?;
 
         let primary = self.public_edge(0, 1, FUNDING_AMOUNT * 2, 0)?.channel;
         let secondary = self.public_edge(1, 2, FUNDING_AMOUNT * 2, 0)?.channel;
@@ -444,6 +437,12 @@ impl Driver {
             .context("missing primary")?
             .get_funding_transaction_outpoint()
             .context("missing primary outpoint")?;
+        let funding_secondary = self
+            .runtime
+            .channel(1, &secondary)
+            .context("missing secondary")?
+            .get_funding_transaction_outpoint()
+            .context("missing secondary outpoint")?;
 
         // 1. Apply ±10..15min asymmetric clock skew on nodes A and C.
         self.set_node_clock_skew(0, 600_000);
@@ -528,20 +527,15 @@ impl Driver {
                 .payment_status(0, hash)
                 .filter(|st| matches!(st, PaymentStatus::Success | PaymentStatus::Failed)))
         })?;
+        let sec_commit = self.until("secondary commitment on chain", |s| {
+            Ok(s.runtime.chain.confirmed_spend(&funding_secondary))
+        })?;
         let check = self.runtime.request(2, |reply| {
             FiberActorCommand::CheckChannelShutdown(secondary, reply)
         })?;
         self.reply("remote observes secondary force close", check)?;
-        self.until("secondary channel closes after conflicting shutdowns", |s| {
-            Ok([1, 2]
-                .into_iter()
-                .all(|n| {
-                    s.runtime
-                        .channel(n, &secondary)
-                        .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)))
-                })
-                .then_some(()))
-        })?;
+        self.advance_clock_by(120_000);
+        let _ = self.finish_onchain_close([1, 2], secondary, sec_commit)?;
         ensure!(
             self.runtime.channel_online(0, 1, &primary),
             "primary channel must remain online after conflicting RPC burst"
