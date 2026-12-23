@@ -2451,6 +2451,11 @@ impl Driver {
         let commitment = self.confirm_force_close(channel, payer, payee)?;
         ensure!(self.runtime.chain.confirmed_spend(&funding) == Some(commitment));
 
+        // Pause payee's watchtower while revealing the preimage before hold_expire_at so the
+        // actual on-chain watchtower race happens right near `tlc_expiry - 5s`.
+        self.tower(payee)?.enabled.send_replace(false);
+        self.reveal_preimage(payee, payment, preimage)?;
+
         // Advance virtual clock close to TLC expiry (5 seconds remaining) so the timeout branch
         // is imminent while the TLC is still claimable via preimage.
         let race_target = tlc_expiry.saturating_sub(5_000);
@@ -2463,10 +2468,13 @@ impl Driver {
             "virtual clock must remain strictly before tlc_expiry={tlc_expiry} at race start"
         );
 
-        // Adversarial payer triggers its watchtower while payee reveals the preimage to its
-        // watchtower; payee's watchtower must win the race via preimage claim before timeout.
+        // Adversarial payer triggers its watchtower while payee's watchtower resumes with the
+        // revealed preimage; payee's watchtower must win the race via preimage claim before timeout.
+        self.tower(payee)?.enabled.send_replace(true);
+        self.until("timeout-preimage race payee watchtower restarted", |s| {
+            Ok(s.tower(payee)?.actor.borrow().is_some().then_some(()))
+        })?;
         self.watchtower_check(payer)?;
-        self.reveal_preimage(payee, payment, preimage)?;
         self.scan_onchain([payer, payee])?;
 
         let spend = self.finish_onchain_close([payer, payee], channel, commitment)?;
