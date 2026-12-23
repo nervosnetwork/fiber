@@ -198,6 +198,14 @@ impl Driver {
             Ok((s.runtime.payment_status(1, fourth_hash) == Some(PaymentStatus::Success))
                 .then_some(()))
         })?;
+        self.until("small-slot channel drains pending TLCs", |s| {
+            let drained = [0, 1].into_iter().all(|n| {
+                s.runtime
+                    .channel(n, &channel)
+                    .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
+            });
+            Ok(drained.then_some(()))
+        })?;
 
         self.runtime
             .note("PR #1904 passed: TlcNumberExceedLimit did not blackhole route");
@@ -433,13 +441,13 @@ impl Driver {
             .then_some(()))
         })?;
 
-        // Blackhole RevokeAndAckV2 from B -> A so A applies `RemoveTlc` locally
-        // (`AppliedFlags::REMOVE`) when receiving B's CommitmentSignedV2, while the TLC remains
-        // in `tlc_state` before GC until B's RevokeAndAckV2 arrives.
+        // Blackhole CommitmentSignedV2 from A -> B so B receives A's RevokeAndAckV2 (marking
+        // `AppliedFlags::REMOVE` on the TLC) while A's follow-up CommitmentSignedV2 is withheld
+        // so the TLC remains in `tlc_state.all_tlcs()` before GC.
         let bh = Fault::BlackholePeer {
-            from: 1,
-            to: 0,
-            matcher: FrameMatcher::channel(FrameKindFilter::RevokeAndAckV2, ch),
+            from: 0,
+            to: 1,
+            matcher: FrameMatcher::channel(FrameKindFilter::CommitmentSignedV2, ch),
         }
         .inject(&mut self.runtime)?;
 
@@ -505,8 +513,14 @@ impl Driver {
         );
 
         bh.heal(&mut self.runtime);
-        self.until("payment completes after unblocking RevokeAndAckV2", |s| {
-            Ok((s.runtime.payment_status(0, hash) == Some(PaymentStatus::Success)).then_some(()))
+        self.until("payment completes after unblocking CommitmentSignedV2", |s| {
+            let ok = s.runtime.payment_status(0, hash) == Some(PaymentStatus::Success)
+                && [0, 1].into_iter().all(|n| {
+                    s.runtime
+                        .channel(n, &ch)
+                        .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
+                });
+            Ok(ok.then_some(()))
         })?;
         self.runtime
             .note("PR #1893 passed: list_channels omitted locally-removed pre-GC TLC");
