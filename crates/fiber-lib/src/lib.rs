@@ -125,8 +125,12 @@ pub fn clear_mocked_time() {
 }
 
 pub fn gen_rand_sha256_hash() -> Hash256 {
-    let mut rng = rand::rng();
     let mut result = [0u8; 32];
+    #[cfg(feature = "simulation")]
+    if crate::simulation::try_fill_random(&mut result) {
+        return result.into();
+    }
+    let mut rng = rand::rng();
     rng.fill(&mut result[..]);
     result.into()
 }

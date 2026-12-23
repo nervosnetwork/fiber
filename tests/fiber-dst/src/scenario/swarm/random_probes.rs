@@ -1668,9 +1668,10 @@ impl Driver {
                     s.scan_onchain([payer, payee])?;
                 }
                 let done = [payer, payee].into_iter().all(|n| {
-                    s.runtime
-                        .channel(n, &ch)
-                        .is_some_and(|st| st.is_closed() && !st.is_waiting_onchain_settlement())
+                    s.runtime.channel(n, &ch).is_some_and(|st| {
+                        matches!(st.state, ChannelState::Closed(_))
+                            && !st.is_waiting_onchain_settlement()
+                    })
                 });
                 Ok(done.then_some(()))
             },
