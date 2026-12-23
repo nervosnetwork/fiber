@@ -501,6 +501,7 @@ impl Driver {
             .amount(Some(amount))
             .payment_hash(payment)
             .payee_pub_key(self.runtime.peers[payee].into())
+            .expiry_time(Duration::from_secs(30 * 24 * 3600))
             .build_with_sign(|message| {
                 secp256k1::SECP256K1.sign_ecdsa_recoverable(message, &payee_key.0)
             })?;
@@ -1602,6 +1603,7 @@ impl Driver {
             .amount(Some(amount))
             .payment_hash(payment)
             .payee_pub_key(self.runtime.peers[payee].into())
+            .expiry_time(Duration::from_secs(30 * 24 * 3600))
             .build_with_sign(|message| {
                 secp256k1::SECP256K1.sign_ecdsa_recoverable(message, &payee_key.0)
             })?;
@@ -2071,6 +2073,7 @@ impl Driver {
             .amount(Some(amount))
             .payment_hash(payment)
             .payee_pub_key(self.runtime.peers[payee].into())
+            .expiry_time(Duration::from_secs(30 * 24 * 3600))
             .build_with_sign(|message| {
                 secp256k1::SECP256K1.sign_ecdsa_recoverable(message, &payee_key.0)
             })?;
@@ -2391,6 +2394,7 @@ impl Driver {
             .amount(Some(amount))
             .payment_hash(payment)
             .payee_pub_key(self.runtime.peers[payee].into())
+            .expiry_time(Duration::from_secs(30 * 24 * 3600))
             .build_with_sign(|message| {
                 secp256k1::SECP256K1.sign_ecdsa_recoverable(message, &payee_key.0)
             })?;
@@ -2582,6 +2586,7 @@ impl Driver {
             .amount(Some(amount))
             .payment_hash(payment)
             .payee_pub_key(self.runtime.peers[payee].into())
+            .expiry_time(Duration::from_secs(30 * 24 * 3600))
             .build_with_sign(|message| {
                 secp256k1::SECP256K1.sign_ecdsa_recoverable(message, &payee_key.0)
             })?;
@@ -3165,6 +3170,7 @@ impl Driver {
             .amount(Some(amount))
             .payment_hash(payment)
             .payee_pub_key(self.runtime.peers[payee].into())
+            .expiry_time(Duration::from_secs(30 * 24 * 3600))
             .build_with_sign(|message| {
                 secp256k1::SECP256K1.sign_ecdsa_recoverable(message, &payee_key.0)
             })?;
