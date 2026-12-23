@@ -2240,12 +2240,17 @@ fn build_protocol_fuzz_burst(
                     }))?;
                 FiberMessage::reestablish_channel_v2(unsolicited_reestablish)
             }
-            // 8: Bogus UpdateTlcInfo.
+            // 8: Stale-timestamp / unknown-channel UpdateTlcInfo (must be rejected without
+            //    mutating live channel routing fees).
             8 => FiberMessage::ChannelNormalOperation(
                 fnn::fiber::types::FiberChannelMessage::UpdateTlcInfo(
                     fnn::fiber::types::UpdateTlcInfo {
-                        channel_id,
-                        timestamp: now_ms,
+                        channel_id: if rng.random() {
+                            channel_id
+                        } else {
+                            Hash256::from(rng.random::<[u8; 32]>())
+                        },
+                        timestamp: 0,
                         channel_flags: fnn::fiber::types::ChannelUpdateChannelFlags::empty(),
                         tlc_expiry_delta: 0,
                         tlc_minimum_value: u128::MAX,
@@ -2299,7 +2304,7 @@ fn build_protocol_fuzz_burst(
                     ),
                 )
             }
-            // 12: Bogus ShutdownV2 with zero fee rate.
+            // 12: Unsolicited ShutdownV2 on unknown channel with zero fee rate.
             12 => {
                 let sig_bytes = [0x11u8; 32];
                 let cs: CommitmentSignedV2 = serde_json::from_value(json!({
@@ -2312,7 +2317,7 @@ fn build_protocol_fuzz_burst(
                 FiberMessage::ChannelNormalOperation(
                     fnn::fiber::types::FiberChannelMessage::ShutdownV2(
                         fnn::fiber::types::ShutdownV2 {
-                            channel_id,
+                            channel_id: Hash256::from(rng.random::<[u8; 32]>()),
                             close_script: ckb_types::packed::Script::default(),
                             fee_rate: 0,
                             closing_nonce: cs.funding_nonce,
