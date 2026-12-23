@@ -5804,7 +5804,8 @@ where
         }
 
         let channel_id = state.get_id();
-        let mut immediate_tlc_sets = std::collections::BTreeMap::<Hash256, Vec<(Hash256, u64)>>::new();
+        let mut immediate_tlc_sets =
+            std::collections::BTreeMap::<Hash256, Vec<(Hash256, u64)>>::new();
         let mut hold_tlc_sets = std::collections::BTreeSet::new();
         // try to settle down tlc set
         for pending_notify_tlc in pending_notify_tlcs {
