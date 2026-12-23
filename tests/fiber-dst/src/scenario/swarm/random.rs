@@ -109,9 +109,7 @@ impl Driver {
                 .note(format_args!("swarm fault profile={fault_profile:?}"));
         }
         if fault_policy == RandomFaultPolicy::Continuous {
-            if lsp {
-                self.runtime.chain.enable_tx_mutator(seed);
-            }
+            self.runtime.chain.enable_tx_mutator(seed);
             let chaos = Chaos::new(seed)
                 .with_swarm_funding(seed)
                 .with_adversarial(seed)
@@ -314,8 +312,11 @@ impl Driver {
                             command: fnn::fiber::channel::ChannelCommand::Update(
                                 fnn::fiber::channel::UpdateCommand {
                                     enabled: Some(true),
-                                    tlc_expiry_delta: None,
-                                    tlc_minimum_value: None,
+                                    tlc_expiry_delta: Some(
+                                        fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA
+                                            + u64::from(seed as u16 % 60) * 1_000,
+                                    ),
+                                    tlc_minimum_value: Some(1_000),
                                     tlc_fee_proportional_millionths: Some(new_fee),
                                 },
                                 reply,
@@ -385,12 +386,24 @@ impl Driver {
             }
             let mut hold_rng = StdRng::seed_from_u64(seed ^ 0x686f_6c64_7761_7665);
             let mut amountless_rng = StdRng::seed_from_u64(seed ^ 0x616d_746c_6573_7331);
+            let mut variant_rng = StdRng::seed_from_u64(seed ^ 0x7661_7269_616e_7433);
             for order in &mut orders {
                 // Mix ~25% amountless (`amount: None`) invoices across single-path and MPP
                 // orders (both immediate and manual hold) so random seeds naturally exercise
                 // payer-supplied `SendPaymentCommand::amount` under force-closes and restarts.
                 if amountless_rng.random_ratio(1, 4) {
                     order.amountless = true;
+                }
+                if variant_rng.random_ratio(1, 3) {
+                    order.hash_algorithm = fnn::fiber::HashAlgorithm::Sha256;
+                }
+                if variant_rng.random_ratio(1, 4) {
+                    order.with_custom_records = true;
+                }
+                if variant_rng.random_ratio(1, 4) {
+                    order.tlc_expiry_limit =
+                        Some(fnn::fiber::config::MAX_PAYMENT_TLC_EXPIRY_LIMIT - 60_000);
+                    order.timeout = Some(600);
                 }
             }
             if fault_policy == RandomFaultPolicy::Continuous {
@@ -698,6 +711,7 @@ impl Driver {
             self.run_random_staggered_mpp_deadline_probe(topology.core, &mut post_rng)?;
             let mut ch_hold_rng = StdRng::seed_from_u64(seed ^ 0x4348_3031_4449_4631);
             self.run_random_peer_shutdown_during_hold_tlc(topology.core, &mut ch_hold_rng)?;
+            self.run_swarm_m3_variant_diversification(&edges, topology.core, seed, lsp)?;
             self.run_random_cross_asset_tlc_probe(topology.core, &mut ch_hold_rng)?;
             self.run_random_channel_fee_and_onion_adversarial_probe(
                 &edges,
@@ -1170,6 +1184,10 @@ fn order(tick: usize, from: usize, to: usize, kind: Kind, amount: u128) -> Order
         amount,
         amountless: false,
         hold: None,
+        hash_algorithm: fnn::fiber::HashAlgorithm::CkbHash,
+        with_custom_records: false,
+        tlc_expiry_limit: None,
+        timeout: None,
     }
 }
 

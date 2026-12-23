@@ -246,6 +246,7 @@ usage:
         };
         let lsp_flag = if lsp { "" } else { " --no-lsp" };
         let mut carried_zero_hits: Vec<String> = Vec::new();
+        let mut aggregate_zero_hits: Option<std::collections::BTreeSet<String>> = None;
         let mut passed = 0usize;
         let mut failed = 0usize;
         for idx in 0..runs {
@@ -275,6 +276,12 @@ usage:
                         .into_iter()
                         .map(str::to_owned)
                         .collect();
+                    let cur_zero_set: std::collections::BTreeSet<String> =
+                        carried_zero_hits.iter().cloned().collect();
+                    aggregate_zero_hits = Some(match aggregate_zero_hits {
+                        Some(prev) => prev.intersection(&cur_zero_set).cloned().collect(),
+                        None => cur_zero_set,
+                    });
                     println!(
                         "PASS seed={cur_seed} profile={} zero_hits={} state_digest={}",
                         chosen_profile.as_str(),
@@ -288,9 +295,18 @@ usage:
                 }
             }
         }
-        println!("SWEEP summary: passed={passed} failed={failed} total={runs}");
+        let aggregate_zero_hits: Vec<String> = aggregate_zero_hits
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        println!(
+            "SWEEP summary: passed={passed} failed={failed} total={runs} aggregate_zero_hits={aggregate_zero_hits:?}"
+        );
         if failed > 0 {
             bail!("sweep finished with {failed} failing seed(s)");
+        }
+        if assert_coverage && !aggregate_zero_hits.is_empty() {
+            bail!("sweep aggregate coverage gate failed: zero_hit_probes={aggregate_zero_hits:?}");
         }
         return Ok(());
     }

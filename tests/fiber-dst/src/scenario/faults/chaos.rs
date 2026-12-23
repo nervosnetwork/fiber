@@ -1227,30 +1227,52 @@ impl Chaos {
                 "partition",
                 self.rng.random_range(25..=120),
             ),
-            (3, _) if link_busy => {
-                if self.rng.random_ratio(1, 3) {
-                    (
-                        Fault::Tcp {
-                            from,
-                            to,
-                            fault: TcpFault::MidFrameEof,
-                            reconnect: true,
-                        },
-                        "tcp-midframe-eof",
-                        self.rng.random_range(120..=260),
-                    )
-                } else {
-                    (
-                        Fault::DropPeerFrame {
-                            from,
-                            to,
-                            rule: FrameLoss::After(0),
-                        },
-                        "drop-frame",
-                        self.rng.random_range(120..=260),
-                    )
-                }
-            }
+            (3, _) if link_busy => match self.rng.random_range(0..5) {
+                0 => (
+                    Fault::Tcp {
+                        from,
+                        to,
+                        fault: TcpFault::MidFrameEof,
+                        reconnect: true,
+                    },
+                    "tcp-midframe-eof",
+                    self.rng.random_range(120..=260),
+                ),
+                1 => (
+                    Fault::Tcp {
+                        from,
+                        to,
+                        fault: TcpFault::Read,
+                        reconnect: true,
+                    },
+                    "tcp-read-err",
+                    self.rng.random_range(100..=220),
+                ),
+                2 => (
+                    Fault::Tcp {
+                        from,
+                        to,
+                        fault: TcpFault::Write,
+                        reconnect: true,
+                    },
+                    "tcp-write-err",
+                    self.rng.random_range(100..=220),
+                ),
+                3 => (
+                    Fault::Writer { from, to },
+                    "tcp-writer-pause",
+                    self.rng.random_range(60..=160),
+                ),
+                _ => (
+                    Fault::DropPeerFrame {
+                        from,
+                        to,
+                        rule: FrameLoss::After(0),
+                    },
+                    "drop-frame",
+                    self.rng.random_range(120..=260),
+                ),
+            },
             _ => (Fault::Disconnect(from, to), "disconnect", 15),
         };
         harness.note(format_args!(
@@ -1529,9 +1551,10 @@ impl Chaos {
         let Some(node) = candidates.into_iter().choose(&mut self.rng) else {
             return Ok(false);
         };
-        let fault = match self.rng.random_range(0..3) {
+        let fault = match self.rng.random_range(0..4) {
             0 => ChainFault::Slow(Duration::from_millis(self.rng.random_range(15..=40))),
             1 => ChainFault::Timeout(Duration::from_millis(self.rng.random_range(15..=35))),
+            2 => ChainFault::IndexerLag(self.rng.random_range(1..=6)),
             _ => ChainFault::Offline,
         };
         let length = self.rng.random_range(40..=110);
@@ -2135,8 +2158,8 @@ fn build_protocol_fuzz_burst(
     let now_ms = fnn::now_timestamp_as_millis_u64();
     let mut actions = Vec::with_capacity(count);
     for idx in 0..count {
-        let frame = match rng.random_range(0..6) {
-            // Zero-amount AddTlc.
+        let frame = match rng.random_range(0..15) {
+            // 0: Zero-amount AddTlc.
             0 => FiberMessage::add_tlc(AddTlc {
                 channel_id,
                 tlc_id: 90_000 + rng.random_range(0..10_000),
@@ -2146,7 +2169,7 @@ fn build_protocol_fuzz_burst(
                 hash_algorithm: HashAlgorithm::CkbHash,
                 onion_packet: None,
             }),
-            // Expired AddTlc.
+            // 1: Expired AddTlc.
             1 => FiberMessage::add_tlc(AddTlc {
                 channel_id,
                 tlc_id: 100_000 + rng.random_range(0..10_000),
@@ -2156,16 +2179,37 @@ fn build_protocol_fuzz_burst(
                 hash_algorithm: HashAlgorithm::CkbHash,
                 onion_packet: None,
             }),
-            // Nonexistent-id RemoveTlc.
-            2 => FiberMessage::remove_tlc(RemoveTlc {
+            // 2: Oversized-expiry Sha256 AddTlc.
+            2 => FiberMessage::add_tlc(AddTlc {
+                channel_id,
+                tlc_id: 110_000 + rng.random_range(0..10_000),
+                amount: u128::MAX / 2,
+                payment_hash: Hash256::from(rng.random::<[u8; 32]>()),
+                expiry: u64::MAX - 1,
+                hash_algorithm: HashAlgorithm::Sha256,
+                onion_packet: None,
+            }),
+            // 3: Nonexistent-id RemoveTlc (Fulfill).
+            3 => FiberMessage::remove_tlc(RemoveTlc {
                 channel_id,
                 tlc_id: 900_000 + rng.random_range(0..10_000),
                 reason: RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
                     payment_preimage: Hash256::from(rng.random::<[u8; 32]>()),
                 }),
             }),
-            // Bogus commitment_number CommitmentSignedV2.
-            3 => {
+            // 4: Nonexistent-id RemoveTlc (Fail).
+            4 => FiberMessage::remove_tlc(RemoveTlc {
+                channel_id,
+                tlc_id: 910_000 + rng.random_range(0..10_000),
+                reason: RemoveTlcReason::RemoveTlcFail(fnn::fiber_types::TlcErrPacket::new(
+                    fnn::fiber_types::TlcErr::new(
+                        fnn::fiber_types::TlcErrorCode::TemporaryChannelFailure,
+                    ),
+                    &[0x42u8; 32],
+                )),
+            }),
+            // 5: Bogus commitment_number CommitmentSignedV2.
+            5 => {
                 let sig_bytes = [0x11u8; 32];
                 let forged_cs: CommitmentSignedV2 = serde_json::from_value(json!({
                     "channel_id": channel_id,
@@ -2176,8 +2220,8 @@ fn build_protocol_fuzz_burst(
                 }))?;
                 FiberMessage::commitment_signed_v2(forged_cs)
             }
-            // Unsolicited ClosingSignedV2.
-            4 => {
+            // 6: Unsolicited ClosingSignedV2.
+            6 => {
                 let sig_bytes = [0x22u8; 32];
                 let unsolicited_close: ClosingSignedV2 = serde_json::from_value(json!({
                     "channel_id": channel_id,
@@ -2185,8 +2229,8 @@ fn build_protocol_fuzz_burst(
                 }))?;
                 FiberMessage::closing_signed_v2(unsolicited_close)
             }
-            // Unsolicited ReestablishChannelV2.
-            _ => {
+            // 7: Unsolicited ReestablishChannelV2.
+            7 => {
                 let unsolicited_reestablish: ReestablishChannelV2 =
                     serde_json::from_value(json!({
                         "channel_id": channel_id,
@@ -2196,6 +2240,72 @@ fn build_protocol_fuzz_burst(
                     }))?;
                 FiberMessage::reestablish_channel_v2(unsolicited_reestablish)
             }
+            // 8: Bogus UpdateTlcInfo.
+            8 => FiberMessage::ChannelNormalOperation(
+                fnn::fiber::types::FiberChannelMessage::UpdateTlcInfo(
+                    fnn::fiber::types::UpdateTlcInfo {
+                        channel_id,
+                        timestamp: now_ms,
+                        channel_flags: fnn::fiber::types::ChannelUpdateChannelFlags::empty(),
+                        tlc_expiry_delta: 0,
+                        tlc_minimum_value: u128::MAX,
+                        tlc_fee_proportional_millionths: u128::MAX,
+                    },
+                ),
+            ),
+            // 9: Unsolicited TxAbort on live channel.
+            9 => FiberMessage::ChannelNormalOperation(
+                fnn::fiber::types::FiberChannelMessage::TxAbort(fnn::fiber::types::TxAbort {
+                    channel_id,
+                    message: b"fuzz-unsolicited-abort".to_vec(),
+                }),
+            ),
+            // 10: Unsolicited TxCompleteV2 on live channel.
+            10 => {
+                let msg: fnn::fiber::types::TxCompleteV2 = serde_json::from_value(json!({
+                    "channel_id": channel_id,
+                    "funding_nonce": nonce_json.clone(),
+                    "revocation_nonce": nonce_json.clone(),
+                }))?;
+                FiberMessage::ChannelNormalOperation(
+                    fnn::fiber::types::FiberChannelMessage::TxCompleteV2(msg),
+                )
+            }
+            // 11: Unsolicited ChannelReadyV2 on live channel.
+            11 => {
+                let msg: fnn::fiber::types::ChannelReadyV2 = serde_json::from_value(json!({
+                    "channel_id": channel_id,
+                    "next_commitment_number": 1u64,
+                    "next_commitment_nonce": nonce_json.clone(),
+                }))?;
+                FiberMessage::ChannelNormalOperation(
+                    fnn::fiber::types::FiberChannelMessage::ChannelReadyV2(msg),
+                )
+            }
+            // 12: Bogus ShutdownV2 with zero fee rate.
+            12 => FiberMessage::ChannelNormalOperation(
+                fnn::fiber::types::FiberChannelMessage::ShutdownV2(fnn::fiber::types::ShutdownV2 {
+                    channel_id,
+                    close_script: ckb_types::packed::Script::default(),
+                    fee_rate: 0,
+                    closing_nonce: serde_json::from_value(nonce_json.clone())?,
+                }),
+            ),
+            // 13: Unknown-channel TxAbort burst.
+            13 => FiberMessage::ChannelNormalOperation(
+                fnn::fiber::types::FiberChannelMessage::TxAbort(fnn::fiber::types::TxAbort {
+                    channel_id: Hash256::from(rng.random::<[u8; 32]>()),
+                    message: b"fuzz-unknown-ch".to_vec(),
+                }),
+            ),
+            // 14: Bogus RemoveTlc on unknown channel.
+            _ => FiberMessage::remove_tlc(RemoveTlc {
+                channel_id: Hash256::from(rng.random::<[u8; 32]>()),
+                tlc_id: 777_000 + idx as u64,
+                reason: RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+                    payment_preimage: Hash256::from(rng.random::<[u8; 32]>()),
+                }),
+            }),
         };
         actions.push(InjectedWireAction::SendFrame(frame));
     }

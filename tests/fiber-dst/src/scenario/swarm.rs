@@ -82,6 +82,10 @@ struct Order {
     amount: u128,
     amountless: bool,
     hold: Option<HoldPlan>,
+    hash_algorithm: HashAlgorithm,
+    with_custom_records: bool,
+    tlc_expiry_limit: Option<u64>,
+    timeout: Option<u64>,
 }
 
 struct Payment {
@@ -976,11 +980,15 @@ impl Driver {
                 .payee_pub_key(self.runtime.peers[order.to].into())
                 .allow_mpp(order.kind == Kind::Mpp);
             builder = if is_manual_hold {
-                let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+                let payment_hash: Hash256 = order.hash_algorithm.hash(preimage).into();
                 builder.payment_hash(payment_hash)
             } else {
                 builder.payment_preimage(preimage)
-            };
+            }
+            .hash_algorithm(order.hash_algorithm);
+            if order.hash_algorithm == HashAlgorithm::Sha256 {
+                self.coverage.hit("swarm_variant_sha256");
+            }
             let invoice = builder
                 .build_with_sign(|message| SECP256K1.sign_ecdsa_recoverable(message, &key.0))?;
             let hash = *invoice.payment_hash();
@@ -1137,6 +1145,17 @@ impl Driver {
                     } else {
                         1
                     };
+                    let custom_records = order.with_custom_records.then(|| {
+                        let mut data = std::collections::HashMap::new();
+                        data.insert(0u32, vec![0x42u8, 0x24u8]);
+                        fnn::fiber_types::PaymentCustomRecords { data }
+                    });
+                    if custom_records.is_some() {
+                        self.coverage.hit("swarm_variant_custom_records");
+                    }
+                    if order.tlc_expiry_limit.is_some() || order.timeout.is_some() {
+                        self.coverage.hit("swarm_variant_expiry_timeout");
+                    }
                     let reply = self.runtime.request(order.from, |reply| {
                         FiberActorCommand::SendPayment(
                             SendPaymentCommand {
@@ -1144,6 +1163,9 @@ impl Driver {
                                 amount: order.amountless.then_some(order.amount),
                                 max_parts: Some(max_parts),
                                 max_fee_rate: Some(5),
+                                custom_records,
+                                tlc_expiry_limit: order.tlc_expiry_limit,
+                                timeout: order.timeout,
                                 ..Default::default()
                             },
                             reply,
@@ -1629,5 +1651,9 @@ fn order(tick: usize, from: usize, kind: Kind, amount: u128) -> Order {
         amount,
         amountless: false,
         hold: None,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        with_custom_records: false,
+        tlc_expiry_limit: None,
+        timeout: None,
     }
 }

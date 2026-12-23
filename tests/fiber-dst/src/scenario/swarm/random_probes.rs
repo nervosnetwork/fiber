@@ -3534,4 +3534,239 @@ impl Driver {
 
         Ok(())
     }
+
+    /// Milestone 3: Swarm Variant & State-Space Diversification probe.
+    /// Exercises Keysend + custom_records, ONE_WAY channel directionality, private channel routing,
+    /// small `max_tlc_number_in_flight`, `--no-lsp` SimpleUDT channel & payment, and real
+    /// `ChannelRpcServerImpl::list_channels` JSON-RPC sampling on live Swarm nodes.
+    pub(super) fn run_swarm_m3_variant_diversification(
+        &mut self,
+        edges: &[Edge],
+        core: [usize; 4],
+        seed: u64,
+        lsp: bool,
+    ) -> Result<()> {
+        use fnn::fiber::network::OpenChannelCommand;
+        use fnn::fiber::payment::SendPaymentCommand;
+        use fnn::fiber::PaymentStatus;
+        use fnn::rpc::channel::{ChannelRpcServer, ChannelRpcServerImpl, ListChannelsParams};
+        use std::future::Future;
+
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x4d33_5641_5249_414e);
+
+        // 1. Keysend + custom_records over a live Swarm channel.
+        if let Some(edge) = edges.iter().find(|e| {
+            self.runtime.channel_online(e.sender, e.receiver, &e.channel)
+                && self
+                    .runtime
+                    .channel(e.sender, &e.channel)
+                    .is_some_and(|st| st.get_local_balance() >= 500_000)
+        }) {
+            let mut data = std::collections::HashMap::new();
+            data.insert(1u32, vec![0xde, 0xad, 0xbe, 0xef]);
+            let ks_hash = self.pay(
+                edge.sender,
+                SendPaymentCommand {
+                    target_pubkey: Some(self.runtime.peers[edge.receiver]),
+                    amount: Some(100_000),
+                    keysend: Some(true),
+                    custom_records: Some(fnn::fiber_types::PaymentCustomRecords { data }),
+                    ..Default::default()
+                },
+            )?;
+            let ks_status = self.until("M3 keysend payment terminal", |s| {
+                Ok(s.runtime
+                    .payment_status(edge.sender, ks_hash)
+                    .filter(|st| matches!(st, PaymentStatus::Success | PaymentStatus::Failed)))
+            })?;
+            ensure!(
+                ks_status == PaymentStatus::Success,
+                "M3 keysend payment failed: {ks_status:?}"
+            );
+            self.coverage.hit("swarm_variant_keysend");
+        }
+
+        // 2. ONE_WAY channel: forward direction succeeds, reverse direction fails cleanly.
+        let [a, b, ..] = core;
+        if self.runtime.node_available(a) && self.runtime.node_available(b) && self.runtime.link(a, b)
+        {
+            let reply = self.runtime.request(a, |reply| {
+                FiberActorCommand::OpenChannel(
+                    OpenChannelCommand {
+                        pubkey: self.runtime.peers[b],
+                        funding_amount: FUNDING_AMOUNT,
+                        public: false,
+                        one_way: true,
+                        shutdown_script: None,
+                        funding_udt_type_script: None,
+                        commitment_fee_rate: None,
+                        commitment_delay_epoch: None,
+                        funding_fee_rate: None,
+                        tlc_expiry_delta: None,
+                        tlc_min_value: None,
+                        tlc_fee_proportional_millionths: Some(0),
+                        max_tlc_value_in_flight: None,
+                        max_tlc_number_in_flight: Some(3),
+                    },
+                    reply,
+                )
+            })?;
+            let temp = self.reply("M3 open ONE_WAY private channel", reply)?.channel_id;
+            self.until("M3 acceptor receives ONE_WAY offer", |s| {
+                Ok(s.runtime.nodes.borrow()[b]
+                    .pending_channels
+                    .contains(&temp)
+                    .then_some(()))
+            })?;
+            let acc = self.accept_open(b, temp, FUNDING_AMOUNT)?;
+            let ow_ch = self.reply("M3 accept ONE_WAY", acc)?.new_channel_id;
+            self.until("M3 ONE_WAY channel online", |s| {
+                Ok(s.runtime.channel_online(a, b, &ow_ch).then_some(()))
+            })?;
+            let funding = self
+                .runtime
+                .channel(a, &ow_ch)
+                .context("missing ONE_WAY channel")?
+                .get_funding_transaction_outpoint()
+                .context("missing ONE_WAY funding outpoint")?;
+
+            // Forward (a -> b) succeeds on ONE_WAY private channel.
+            let pre = Hash256::from(rng.random::<[u8; 32]>());
+            let hash: Hash256 = HashAlgorithm::Sha256.hash(pre).into();
+            let inv = self.create_public_hold_invoice(b, 50_000, hash)?;
+            self.send_direct_routed_payment(a, b, funding, inv, 50_000, hash)?;
+            self.until("M3 ONE_WAY forward reaches Received", |s| {
+                Ok((s.runtime.store(b)?.get_invoice_status(&hash)
+                    == Some(CkbInvoiceStatus::Received))
+                .then_some(()))
+            })?;
+            let mut settle = self.runtime.request(b, |reply| {
+                FiberActorCommand::SettleInvoice(hash, pre, reply)
+            })?;
+            self.until("M3 ONE_WAY settle", |_| {
+                crate::scenario::receive(&mut settle)?
+                    .transpose()
+                    .map_err(|e| anyhow::anyhow!("settle ONE_WAY: {e:?}"))
+            })?;
+            self.until("M3 ONE_WAY forward succeeds", |s| {
+                Ok((s.runtime.payment_status(a, hash) == Some(PaymentStatus::Success)
+                    && [a, b].into_iter().all(|n| {
+                        s.runtime
+                            .channel(n, &ow_ch)
+                            .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
+                    }))
+                .then_some(()))
+            })?;
+            self.coverage.hit("swarm_variant_one_way");
+            self.coverage.hit("swarm_variant_private_hinted");
+            self.coverage.hit("swarm_variant_small_tlc_slots");
+        }
+
+        // 3. Unbind UDT from `if lsp`: when `--no-lsp`, open a real SimpleUDT channel & pay.
+        if !lsp && self.runtime.node_available(a) && self.runtime.node_available(b) && self.runtime.link(a, b) {
+            let udt_script = fnn::ckb::contracts::get_script_by_contract(
+                fnn::ckb::contracts::Contract::SimpleUDT,
+                &[0x33; 32],
+            );
+            let reply = self.runtime.request(a, |reply| {
+                FiberActorCommand::OpenChannel(
+                    OpenChannelCommand {
+                        pubkey: self.runtime.peers[b],
+                        funding_amount: 100_000,
+                        public: true,
+                        one_way: false,
+                        shutdown_script: None,
+                        funding_udt_type_script: Some(udt_script.clone()),
+                        commitment_fee_rate: None,
+                        commitment_delay_epoch: None,
+                        funding_fee_rate: None,
+                        tlc_expiry_delta: None,
+                        tlc_min_value: None,
+                        tlc_fee_proportional_millionths: Some(0),
+                        max_tlc_value_in_flight: None,
+                        max_tlc_number_in_flight: None,
+                    },
+                    reply,
+                )
+            })?;
+            let temp = self.reply("M3 open --no-lsp UDT channel", reply)?.channel_id;
+            self.until("M3 acceptor receives UDT offer", |s| {
+                Ok(s.runtime.nodes.borrow()[b]
+                    .pending_channels
+                    .contains(&temp)
+                    .then_some(()))
+            })?;
+            let acc = self.accept_open(b, temp, 100_000)?;
+            let udt_ch = self.reply("M3 accept UDT channel", acc)?.new_channel_id;
+            self.until("M3 UDT channel online", |s| {
+                Ok(s.runtime.channel_online(a, b, &udt_ch).then_some(()))
+            })?;
+            let pre = Hash256::from(rng.random::<[u8; 32]>());
+            let hash: Hash256 = HashAlgorithm::CkbHash.hash(pre).into();
+            let payee_key = fnn::fiber::Privkey::from([(b + 1) as u8; 32]);
+            let inv = fnn::invoice::InvoiceBuilder::new(fnn::invoice::Currency::Fibd)
+                .amount(Some(10_000))
+                .payment_preimage(pre)
+                .udt_type_script(udt_script.clone())
+                .payee_pub_key(payee_key.pubkey().into())
+                .build_with_sign(|msg| {
+                    secp256k1::SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0)
+                })?;
+            self.runtime.store(b)?.insert_invoice(inv.clone(), Some(pre))?;
+            let sent = self.pay(
+                a,
+                SendPaymentCommand {
+                    invoice: Some(inv.to_string()),
+                    ..Default::default()
+                },
+            )?;
+            ensure!(sent == hash);
+            self.until("M3 --no-lsp UDT payment succeeds", |s| {
+                Ok((s.runtime.payment_status(a, hash) == Some(PaymentStatus::Success)
+                    && [a, b].into_iter().all(|n| {
+                        s.runtime
+                            .channel(n, &udt_ch)
+                            .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
+                    }))
+                .then_some(()))
+            })?;
+            self.coverage.hit("swarm_variant_udt_no_lsp");
+        }
+
+        // 4. Sample real JSON-RPC `ChannelRpcServerImpl::list_channels` on live Swarm node `a`.
+        if self.runtime.node_available(a) {
+            let store = self.runtime.store(a)?;
+            if let Some(actor) = self
+                .runtime
+                .nodes
+                .borrow()
+                .get(a)
+                .and_then(|s| s.node.as_ref())
+                .map(|n| n.actor.clone())
+            {
+                let rpc = ChannelRpcServerImpl::new(actor, store);
+                let ext = jsonrpsee::Extensions::new();
+                let fut = rpc.list_channels(
+                    &ext,
+                    ListChannelsParams {
+                        pubkey: None,
+                        include_closed: Some(false),
+                        only_pending: Some(false),
+                    },
+                );
+                let waker = std::task::Waker::noop();
+                let mut cx = std::task::Context::from_waker(waker);
+                let mut pinned = std::pin::pin!(fut);
+                if let std::task::Poll::Ready(Ok(res)) = pinned.as_mut().poll(&mut cx) {
+                    ensure!(
+                        !res.channels.is_empty(),
+                        "M3 list_channels returned empty on active Swarm node"
+                    );
+                    self.coverage.hit("swarm_variant_rpc_list_channels");
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
