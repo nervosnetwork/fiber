@@ -838,20 +838,17 @@ impl FundingVerifier for SimOpeningAdapter<'_> {
                 request.funding_amount
             )));
         }
-        let mut total_outputs = u128::from(funding_cap);
+        let mut sdk_change_outputs = 0u128;
         for change in &outputs[1..] {
-            if change.lock() != *self.wallet_lock {
-                return Err(SessionError::Invalid(
-                    "funding change output lock does not match wallet lock".into(),
-                ));
+            if change.lock() == *self.wallet_lock {
+                sdk_change_outputs = sdk_change_outputs
+                    .saturating_add(u128::from(Unpack::<u64>::unpack(&change.capacity())));
             }
-            total_outputs =
-                total_outputs.saturating_add(u128::from(Unpack::<u64>::unpack(&change.capacity())));
         }
 
         let mut seen = BTreeSet::new();
         let mut verified_inputs = Vec::with_capacity(result.unsigned_funding_tx.inputs.len());
-        let mut total_inputs = 0u128;
+        let mut sdk_inputs = 0u128;
         for input in &result.unsigned_funding_tx.inputs {
             let outpoint: OutPoint = input.previous_output.clone().into();
             if !seen.insert(outpoint.as_bytes().to_vec()) {
@@ -862,14 +859,19 @@ impl FundingVerifier for SimOpeningAdapter<'_> {
             let (cell, _) = self.chain.live_cell(&outpoint).ok_or_else(|| {
                 SessionError::Invalid(format!("funding input {outpoint:?} is not live on chain"))
             })?;
-            total_inputs =
-                total_inputs.saturating_add(u128::from(Unpack::<u64>::unpack(&cell.capacity())));
-            verified_inputs.push(outpoint);
+            if cell.lock() == *self.wallet_lock {
+                sdk_inputs =
+                    sdk_inputs.saturating_add(u128::from(Unpack::<u64>::unpack(&cell.capacity())));
+                verified_inputs.push(outpoint);
+            }
         }
-        if !verified_inputs.is_empty() {
-            let fee = total_inputs
-                .checked_sub(total_outputs)
-                .ok_or_else(|| SessionError::Invalid("funding outputs exceed inputs".into()))?;
+        if !verified_inputs.is_empty() && request.funding_udt_type_script.is_none() {
+            let sdk_spent = sdk_inputs
+                .checked_sub(sdk_change_outputs)
+                .ok_or_else(|| SessionError::Invalid("funding change exceeds wallet inputs".into()))?;
+            let fee = sdk_spent
+                .checked_sub(request.funding_amount)
+                .ok_or_else(|| SessionError::Invalid("wallet inputs do not cover funding amount".into()))?;
             if fee > u128::from(MAX_OPENING_FUNDING_FEE) {
                 return Err(SessionError::Invalid(format!(
                     "funding fee {fee} exceeds budget {MAX_OPENING_FUNDING_FEE}"
