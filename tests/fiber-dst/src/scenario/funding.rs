@@ -227,7 +227,7 @@ impl Attempt {
 }
 
 impl Driver {
-    fn protect_open(&mut self, a: usize, b: usize) -> Result<()> {
+    pub(in crate::scenario) fn protect_open(&mut self, a: usize, b: usize) -> Result<()> {
         // Drain endpoint faults before sending a new round of open/accept RPCs.
         if let Some(chaos) = &mut self.chaos {
             chaos.protect_open(a, b);
