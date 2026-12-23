@@ -49,7 +49,7 @@ impl Driver {
                     tlc_min_value: None,
                     tlc_fee_proportional_millionths: Some(0),
                     max_tlc_value_in_flight: Some(funding_amount),
-                    max_tlc_number_in_flight: Some(128),
+                    max_tlc_number_in_flight: Some(125),
                 },
                 reply,
             )
@@ -77,7 +77,10 @@ impl Driver {
         let total_tlcs = 64usize;
         let mut hashes = Vec::with_capacity(total_tlcs);
         for idx in 0..total_tlcs {
-            let pre = Hash256::from(rng.random::<[u8; 32]>());
+            // Advance virtual clock by 60s (6 blocks) so funding transactions sit >5 blocks deep
+        // before force-closing ch01 and triggering the 5-block deep reorg.
+        self.advance_clock_by(60_000);
+        let pre = Hash256::from(rng.random::<[u8; 32]>());
             let hash: Hash256 = HashAlgorithm::CkbHash.hash(pre).into();
             let inv = self.create_public_hold_invoice(1, 20_000 + (idx as u128) * 100, hash)?;
             self.send_direct_routed_payment(
@@ -175,6 +178,9 @@ impl Driver {
             .get_funding_transaction_outpoint()
             .context("missing ch01 funding outpoint")?;
 
+        // Advance virtual clock by 60s (6 blocks) so funding transactions sit >5 blocks deep
+        // before force-closing ch01 and triggering the 5-block deep reorg.
+        self.advance_clock_by(60_000);
         let pre = Hash256::from(rng.random::<[u8; 32]>());
         let hash: Hash256 = HashAlgorithm::CkbHash.hash(pre).into();
         let inv = self.create_public_hold_invoice(1, 100_000, hash)?;
@@ -303,6 +309,9 @@ impl Driver {
 
         // Send a 3-hop hold payment A -> B -> C -> D via explicit 3-hop router so all 3 hops
         // hold live in-flight TLCs deterministically.
+        // Advance virtual clock by 60s (6 blocks) so funding transactions sit >5 blocks deep
+        // before force-closing ch01 and triggering the 5-block deep reorg.
+        self.advance_clock_by(60_000);
         let pre = Hash256::from(rng.random::<[u8; 32]>());
         let hash: Hash256 = HashAlgorithm::CkbHash.hash(pre).into();
         let inv = self.create_public_hold_invoice(3, 100_000, hash)?;
@@ -316,13 +325,13 @@ impl Driver {
                         fnn::fiber_types::RouterHop {
                             target: self.runtime.peers[1],
                             channel_outpoint: funding01,
-                            amount_received: 102_000,
+                            amount_received: 120_000,
                             incoming_tlc_expiry: final_delta + delta * 2,
                         },
                         fnn::fiber_types::RouterHop {
                             target: self.runtime.peers[2],
                             channel_outpoint: funding12,
-                            amount_received: 101_000,
+                            amount_received: 110_000,
                             incoming_tlc_expiry: final_delta + delta,
                         },
                         fnn::fiber_types::RouterHop {
@@ -431,6 +440,9 @@ impl Driver {
 
         // 2. Start a hold payment on primary while triggering a one-way eclipse on B -> C and a
         //    mid-flight -120s NTP jump on A.
+        // Advance virtual clock by 60s (6 blocks) so funding transactions sit >5 blocks deep
+        // before force-closing ch01 and triggering the 5-block deep reorg.
+        self.advance_clock_by(60_000);
         let pre = Hash256::from(rng.random::<[u8; 32]>());
         let hash: Hash256 = HashAlgorithm::CkbHash.hash(pre).into();
         let inv = self.create_public_hold_invoice(1, 50_000, hash)?;
@@ -451,25 +463,12 @@ impl Driver {
 
         // 3. Same-tick conflicting RPC burst:
         //    - SettleInvoice + CancelInvoice on the same live hold invoice `hash` on node B;
-        //    - Shutdown(coop) + Shutdown(force) on `secondary` on node B.
+        //    - Shutdown(force) + Shutdown(coop) on `secondary` on node B.
         let mut settle_rx = self.runtime.request(1, |reply| {
             FiberActorCommand::SettleInvoice(hash, pre, reply)
         })?;
         let mut cancel_rx = self.runtime.request(1, |reply| {
             FiberActorCommand::CancelInvoice(hash, reply)
-        })?;
-        let mut coop_rx = self.runtime.request(1, |reply| {
-            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
-                channel_id: secondary,
-                command: ChannelCommand::Shutdown(
-                    ShutdownCommand {
-                        close_script: None,
-                        fee_rate: None,
-                        force: false,
-                    },
-                    reply,
-                ),
-            })
         })?;
         let mut force_rx = self.runtime.request(1, |reply| {
             FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
@@ -479,6 +478,19 @@ impl Driver {
                         close_script: None,
                         fee_rate: None,
                         force: true,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        let mut coop_rx = self.runtime.request(1, |reply| {
+            FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                channel_id: secondary,
+                command: ChannelCommand::Shutdown(
+                    ShutdownCommand {
+                        close_script: None,
+                        fee_rate: None,
+                        force: false,
                     },
                     reply,
                 ),
