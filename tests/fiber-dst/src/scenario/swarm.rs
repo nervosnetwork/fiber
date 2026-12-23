@@ -284,7 +284,9 @@ impl InWaveChaosScheduler {
             driver.coverage.hit("in_wave_gossip_flood");
         }
 
-        // 2. In-wave multi-node large clock skew (±5min..±15min) + mid-flight ±120s NTP jump.
+        // 2. In-wave multi-node asymmetric clock skew + mid-flight NTP jump (kept within
+        //    gossip's 60s future-timestamp drift bound so peers aren't permanently banned;
+        //    extreme ±10..15min skew is exercised in `extreme-clock-skew-eclipse-conflicting-rpc`).
         if !self.clock_skew_applied && tick >= 4 && in_flight > 0 {
             self.clock_skew_applied = true;
             let n = driver.runtime.peers.len();
@@ -292,10 +294,10 @@ impl InWaveChaosScheduler {
                 let a = self.rng.random_range(0..n);
                 let b = (a + 1) % n;
                 if driver.runtime.lsp_node != Some(a) {
-                    driver.set_node_clock_skew(a, 300_000);
+                    driver.set_node_clock_skew(a, 20_000);
                 }
                 if driver.runtime.lsp_node != Some(b) {
-                    driver.set_node_clock_skew(b, -420_000);
+                    driver.set_node_clock_skew(b, -20_000);
                 }
             }
         } else if self.clock_skew_applied && !self.clock_jump_done && tick >= 10 {
@@ -304,7 +306,7 @@ impl InWaveChaosScheduler {
             if n >= 2 {
                 let a = self.rng.random_range(0..n);
                 if driver.runtime.lsp_node != Some(a) {
-                    let jump = if self.rng.random() { 120_000 } else { -120_000 };
+                    let jump = if self.rng.random() { 15_000 } else { -15_000 };
                     driver.set_node_clock_skew(a, jump);
                 }
             }
