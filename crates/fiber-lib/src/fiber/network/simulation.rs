@@ -139,7 +139,7 @@ pub async fn start_node(
         "simulation environment missing"
     );
     let ckb_config = CkbConfig {
-        tx_tracing_polling_interval_ms: 20,
+        tx_tracing_polling_interval_ms: 5,
         ..Default::default()
     };
     let (chain_actor, _) = Actor::spawn(

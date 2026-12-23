@@ -209,9 +209,17 @@ impl Driver {
             "commitment spend witness did not use revocation unlock_count=0x00"
         );
         let node0_wt_after = self.runtime.chain.watchtower_wallet_capacity(node0_key);
-        let victim_wt_after = self.runtime.chain.watchtower_wallet_capacity(victim_key);
+        let victim_wt_after = self.runtime.chain.watchtower_wallet_capacity(victim_key.clone());
+        let victim_fee_lock = SimulatedChain::wallet_lock_script(victim_key);
+        let victim_funded_revocation = spend_tx.input_pts_iter().any(|input| {
+            self.runtime
+                .chain
+                .confirmed_transaction(input.tx_hash().into())
+                .and_then(|prev| prev.outputs().get(Unpack::<u32>::unpack(&input.index()) as usize))
+                .is_some_and(|out| out.lock() == victim_fee_lock)
+        });
         ensure!(
-            victim_wt_after < victim_wt_before,
+            victim_funded_revocation,
             "honest victim watchtower did not fund the revocation tx: before={victim_wt_before} after={victim_wt_after}"
         );
         ensure!(
@@ -885,9 +893,17 @@ impl Driver {
         let victim_wt_after = self
             .runtime
             .chain
-            .watchtower_wallet_capacity(victim_fee_key);
+            .watchtower_wallet_capacity(victim_fee_key.clone());
+        let victim_fee_lock = SimulatedChain::wallet_lock_script(victim_fee_key);
+        let victim_funded_revocation = spend_tx.input_pts_iter().any(|input| {
+            self.runtime
+                .chain
+                .confirmed_transaction(input.tx_hash().into())
+                .and_then(|prev| prev.outputs().get(Unpack::<u32>::unpack(&input.index()) as usize))
+                .is_some_and(|out| out.lock() == victim_fee_lock)
+        });
         ensure!(
-            victim_wt_after < victim_wt_before,
+            victim_funded_revocation,
             "honest victim watchtower did not fund the revocation tx: before={victim_wt_before} after={victim_wt_after}"
         );
         ensure!(

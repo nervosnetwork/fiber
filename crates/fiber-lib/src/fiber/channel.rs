@@ -590,6 +590,15 @@ where
         let signing_update = self.signing_events.prepare(state);
         self.store.insert_channel_actor_state(state.clone());
         signing_update.publish();
+        #[cfg(feature = "simulation")]
+        let updated_payments = {
+            let mut list: Vec<_> = std::mem::take(&mut state.pending_payment_notifications)
+                .into_iter()
+                .collect();
+            list.sort();
+            list
+        };
+        #[cfg(not(feature = "simulation"))]
         let updated_payments = std::mem::take(&mut state.pending_payment_notifications);
         for payment_hash in updated_payments {
             self.network
