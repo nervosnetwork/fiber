@@ -101,18 +101,25 @@ pub(crate) fn clear_for_runtime_id(runtime_id: tokio::runtime::Id) {
     }
 }
 
-/// Return the number of currently held funding cell reservations across all actors.
+/// Return the currently held funding cell outpoints across all actors.
 #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-pub(crate) fn held_funding_count() -> usize {
+pub(crate) fn held_funding_outpoints() -> Vec<OutPoint> {
     HELD.lock()
         .map(|scopes| {
             scopes
                 .values()
                 .flat_map(|held| held.funding.values())
-                .map(Vec::len)
-                .sum()
+                .flatten()
+                .cloned()
+                .collect()
         })
-        .unwrap_or(0)
+        .unwrap_or_default()
+}
+
+/// Return the number of currently held funding cell reservations across all actors.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub(crate) fn held_funding_count() -> usize {
+    held_funding_outpoints().len()
 }
 
 /// A holder for one chain actor's funding inputs.

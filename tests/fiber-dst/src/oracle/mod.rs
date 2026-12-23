@@ -2353,10 +2353,18 @@ impl StorageIntegrityOracle {
                 }
             }
         }
-        let held_funding = simulation::held_funding_cells_count();
+        // Committed funding inputs intentionally remain in `LiveCellsExclusionMap` /
+        // `held_cells` for `KEEP_BLOCK_PERIOD` blocks until the next `Fund` truncates them,
+        // so only LIVE (unspent) wallet cells still held at quiescence represent a real leak.
+        let leaked_live_held: Vec<_> = simulation::held_funding_cell_outpoints()
+            .into_iter()
+            .filter(|outpoint| harness.chain.live_cell(outpoint).is_some())
+            .collect();
         ensure!(
-            held_funding == 0,
-            "StorageIntegrityOracle: {held_funding} funding cell(s) remained leaked in held_cells at quiescence"
+            leaked_live_held.is_empty(),
+            "StorageIntegrityOracle: {} live unspent funding cell(s) remained leaked in held_cells at quiescence: {:?}",
+            leaked_live_held.len(),
+            leaked_live_held,
         );
         Ok(())
     }

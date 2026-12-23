@@ -1120,6 +1120,11 @@ pub fn held_funding_cells_count() -> usize {
     crate::ckb::held_cells::held_funding_count()
 }
 
+/// Return all funding cell outpoints currently held in `ckb::held_cells`.
+pub fn held_funding_cell_outpoints() -> Vec<ckb_types::packed::OutPoint> {
+    crate::ckb::held_cells::held_funding_outpoints()
+}
+
 /// Clear held cell reservations owned by a crashed simulated host runtime.
 pub fn clear_held_cells_for_runtime_id(runtime_id: tokio::runtime::Id) {
     crate::ckb::held_cells::clear_for_runtime_id(runtime_id);
