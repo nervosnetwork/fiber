@@ -862,8 +862,8 @@ impl FundingVerifier for SimOpeningAdapter<'_> {
             if cell.lock() == *self.wallet_lock {
                 sdk_inputs =
                     sdk_inputs.saturating_add(u128::from(Unpack::<u64>::unpack(&cell.capacity())));
-                verified_inputs.push(outpoint);
             }
+            verified_inputs.push(outpoint);
         }
         if !verified_inputs.is_empty() && request.funding_udt_type_script.is_none() {
             let sdk_spent = sdk_inputs
