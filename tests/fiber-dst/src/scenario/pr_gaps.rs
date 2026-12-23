@@ -64,6 +64,7 @@ impl Driver {
     /// both slots are occupied by hold TLCs. Once the slots are freed, `PaymentHistory` must NOT
     /// have blackholed the route, so a subsequent payment succeeds immediately.
     pub(super) fn pr_1904_tlc_slot_routing(&mut self) -> Result<()> {
+        self.protect_open(0, 1)?;
         let payee_pk = self.runtime.peers[1];
         let reply = self.runtime.request(0, |reply| {
             FiberActorCommand::OpenChannel(
@@ -388,8 +389,9 @@ impl Driver {
                         messages: vec![BroadcastMessage::NodeAnnouncement(forged.clone())],
                     }),
                 );
+                let _ = handle.tick_maintenance();
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
             ensure!(
                 !disconnects.lock().unwrap().is_empty(),
                 "PR #1888: forged-signature NodeAnnouncement failed to disconnect/ban peer"
@@ -449,8 +451,8 @@ impl Driver {
                 .map_err(|e| anyhow::anyhow!("settle: {e:?}"))
         })?;
 
-        self.until("B has locally removed TLC before GC", |s| {
-            let has_removed_tlc = s.runtime.channel(1, &ch).is_some_and(|st| {
+        self.until("A has locally removed TLC before GC", |s| {
+            let has_removed_tlc = s.runtime.channel(0, &ch).is_some_and(|st| {
                 st.tlc_state
                     .all_tlcs()
                     .any(|t| t.payment_hash == hash && t.applied_flags.contains(AppliedFlags::REMOVE))
@@ -458,18 +460,18 @@ impl Driver {
             Ok(has_removed_tlc.then_some(()))
         })?;
 
-        // Query real ChannelRpcServerImpl::list_channels on B while the removed TLC is still in
+        // Query real ChannelRpcServerImpl::list_channels on A while the removed TLC is still in
         // `tlc_state` (not yet GC'd).
-        let store1 = self.runtime.store(1)?;
-        let actor1 = self
+        let store0 = self.runtime.store(0)?;
+        let actor0 = self
             .runtime
             .nodes
             .borrow()
-            .get(1)
+            .get(0)
             .and_then(|slot| slot.node.as_ref())
             .map(|n| n.actor.clone())
-            .context("node 1 actor missing")?;
-        let rpc = ChannelRpcServerImpl::new(actor1, store1);
+            .context("node 0 actor missing")?;
+        let rpc = ChannelRpcServerImpl::new(actor0, store0);
         let list_res = {
             let ext = jsonrpsee::Extensions::new();
             let fut = rpc.list_channels(
@@ -602,6 +604,14 @@ impl Driver {
         self.until("MPP payment succeeds", |s| {
             Ok((s.runtime.payment_status(0, hash) == Some(PaymentStatus::Success)).then_some(()))
         })?;
+        self.until("MPP channel drains pending TLCs", |s| {
+            let drained = [0, 1].into_iter().all(|n| {
+                s.runtime
+                    .channel(n, &ch)
+                    .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
+            });
+            Ok(drained.then_some(()))
+        })?;
 
         ensure!(
             self.runtime.channel_online(0, 1, &ch),
@@ -619,6 +629,10 @@ impl Driver {
     pub(super) fn pr_1827_and_draft_fixes(&mut self) -> Result<()> {
         use fnn::cch::{CchError, CchOrderStore};
         use fnn::fiber_types::{CchInvoice, CchOrder, CchOrderStatus};
+
+        self.start_all_watchtowers(2)?;
+        let edge = self.open_between(0, 1, FUNDING_AMOUNT, 0, true, OpeningFault::None)?;
+        let ch = edge.channel;
 
         let store0 = self.runtime.store(0)?;
         let shared_hash = Hash256::from([0x27; 32]);
@@ -661,9 +675,6 @@ impl Driver {
 
         // Part 2 (5649de39): Force-close channel with a Committed outbound TLC and verify
         // on-chain timeout settlement reconciles cleanly without stranded state.
-        self.start_all_watchtowers(2)?;
-        let edge = self.open_between(0, 1, FUNDING_AMOUNT, 0, true, OpeningFault::None)?;
-        let ch = edge.channel;
         let pre = Hash256::from([0x56; 32]);
         let ph: Hash256 = HashAlgorithm::CkbHash.hash(pre).into();
         let inv = self.create_public_hold_invoice(1, 100 * 100_000_000, ph)?;
