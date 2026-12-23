@@ -146,7 +146,10 @@ impl Driver {
         let commitment = self.until("high-density commitment on chain", |s| {
             Ok(s.runtime.chain.confirmed_spend(&funding))
         })?;
-        self.advance_clock_by(120_000);
+        let check = self.runtime.request(1, |reply| {
+            FiberActorCommand::CheckChannelShutdown(ch, reply)
+        })?;
+        self.reply("remote observes high-density force close", check)?;
         self.until("high-density channel reaches terminal Closed", |s| {
             Ok([0, 1]
                 .into_iter()
@@ -169,8 +172,8 @@ impl Driver {
     pub(super) fn extreme_deep_reorg_multi_channel(&mut self, seed: u64) -> Result<()> {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x4d34_5245_4f52_4735);
 
-        let ch01 = self.public_edge(0, 1, FUNDING_AMOUNT * 2, FUNDING_AMOUNT * 2)?.channel;
-        let ch12 = self.public_edge(1, 2, FUNDING_AMOUNT * 2, FUNDING_AMOUNT * 2)?.channel;
+        let ch01 = self.public_edge(0, 1, FUNDING_AMOUNT * 2, 0)?.channel;
+        let ch12 = self.public_edge(1, 2, FUNDING_AMOUNT * 2, 0)?.channel;
         let funding01 = self
             .runtime
             .channel(0, &ch01)
@@ -227,7 +230,10 @@ impl Driver {
         for tx_hash in reorged.iter().rev() {
             let _ = self.runtime.chain.commit_staged_tx(*tx_hash);
         }
-        self.advance_clock_by(120_000);
+        let check = self.runtime.request(1, |reply| {
+            FiberActorCommand::CheckChannelShutdown(ch01, reply)
+        })?;
+        self.reply("remote observes ch01 force close after reorg", check)?;
         self.until("ch01 converges to Closed after 5-block deep reorg", |s| {
             Ok([0, 1]
                 .into_iter()
@@ -284,9 +290,9 @@ impl Driver {
     pub(super) fn extreme_cascade_force_close_split_brain_rbf(&mut self, seed: u64) -> Result<()> {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x4d34_4341_5343_4144);
 
-        let ch01 = self.public_edge(0, 1, FUNDING_AMOUNT * 2, FUNDING_AMOUNT * 2)?.channel;
-        let ch12 = self.public_edge(1, 2, FUNDING_AMOUNT * 2, FUNDING_AMOUNT * 2)?.channel;
-        let ch23 = self.public_edge(2, 3, FUNDING_AMOUNT * 2, FUNDING_AMOUNT * 2)?.channel;
+        let ch01 = self.public_edge(0, 1, FUNDING_AMOUNT * 2, 0)?.channel;
+        let ch12 = self.public_edge(1, 2, FUNDING_AMOUNT * 2, 0)?.channel;
+        let ch23 = self.public_edge(2, 3, FUNDING_AMOUNT * 2, 0)?.channel;
 
         let funding01 = self
             .runtime
@@ -395,7 +401,12 @@ impl Driver {
             self.step()?;
         }
         lag.heal(&mut self.runtime);
-        self.advance_clock_by(120_000);
+        for (peer, ch) in [(1, ch01), (2, ch12), (3, ch23)] {
+            let check = self.runtime.request(peer, |reply| {
+                FiberActorCommand::CheckChannelShutdown(ch, reply)
+            })?;
+            self.reply("cascade remote observes force close", check)?;
+        }
 
         self.until("all 3 cascade hops reach Closed", |s| {
             let closed = [(0, 1, ch01), (1, 2, ch12), (2, 3, ch23)]
@@ -425,8 +436,8 @@ impl Driver {
     pub(super) fn extreme_clock_skew_eclipse_conflicting_rpc(&mut self, seed: u64) -> Result<()> {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x4d34_434c_4b52_5043);
 
-        let primary = self.public_edge(0, 1, FUNDING_AMOUNT * 2, FUNDING_AMOUNT * 2)?.channel;
-        let secondary = self.public_edge(1, 2, FUNDING_AMOUNT * 2, FUNDING_AMOUNT * 2)?.channel;
+        let primary = self.public_edge(0, 1, FUNDING_AMOUNT * 2, 0)?.channel;
+        let secondary = self.public_edge(1, 2, FUNDING_AMOUNT * 2, 0)?.channel;
         let funding_primary = self
             .runtime
             .channel(0, &primary)
@@ -517,7 +528,10 @@ impl Driver {
                 .payment_status(0, hash)
                 .filter(|st| matches!(st, PaymentStatus::Success | PaymentStatus::Failed)))
         })?;
-        self.advance_clock_by(120_000);
+        let check = self.runtime.request(2, |reply| {
+            FiberActorCommand::CheckChannelShutdown(secondary, reply)
+        })?;
+        self.reply("remote observes secondary force close", check)?;
         self.until("secondary channel closes after conflicting shutdowns", |s| {
             Ok([1, 2]
                 .into_iter()
