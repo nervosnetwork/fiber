@@ -3672,6 +3672,114 @@ impl Driver {
             self.coverage.hit("swarm_variant_one_way");
             self.coverage.hit("swarm_variant_private_hinted");
             self.coverage.hit("swarm_variant_small_tlc_slots");
+
+            // Reverse direction (b -> a) on ONE_WAY channel must be rejected cleanly without
+            // closing or corrupting `ow_ch`.
+            let rev_pre = Hash256::from(rng.random::<[u8; 32]>());
+            let rev_hash: Hash256 = HashAlgorithm::CkbHash.hash(rev_pre).into();
+            let rev_inv = self.create_public_hold_invoice(a, 20_000, rev_hash)?;
+            let rev_reply = self.runtime.request(b, |reply| {
+                FiberActorCommand::SendPaymentWithRouter(
+                    fnn::fiber::payment::SendPaymentWithRouterCommand {
+                        invoice: Some(rev_inv),
+                        router: vec![fnn::fiber_types::RouterHop {
+                            target: self.runtime.peers[a],
+                            channel_outpoint: funding.clone(),
+                            amount_received: 20_000,
+                            incoming_tlc_expiry: fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA,
+                        }],
+                        ..Default::default()
+                    },
+                    reply,
+                )
+            })?;
+            if let Ok(resp) = self.reply("M3 ONE_WAY reverse submit", rev_reply) {
+                let rev_status = self.until("M3 ONE_WAY reverse fails", |s| {
+                    Ok(s.runtime
+                        .payment_status(b, resp.payment_hash)
+                        .filter(|st| matches!(st, PaymentStatus::Success | PaymentStatus::Failed)))
+                })?;
+                ensure!(
+                    rev_status == PaymentStatus::Failed,
+                    "M3 ONE_WAY reverse payment unexpectedly succeeded"
+                );
+            }
+            ensure!(
+                self.runtime.channel_online(a, b, &ow_ch),
+                "M3 ONE_WAY channel damaged after rejected reverse payment"
+            );
+            self.coverage.hit("swarm_variant_one_way_reverse_rejected");
+        }
+
+        // 2b. Self-rebalance (`allow_self_payment: Some(true)`) over a 2-hop cycle `x -> y -> x`
+        //     when two live bidirectional channels exist between `x` and `y` (or via a third hop).
+        if let Some((x, y, out_fp, back_fp)) = edges.iter().find_map(|e1| {
+            if !self.runtime.channel_online(e1.sender, e1.receiver, &e1.channel) {
+                return None;
+            }
+            let st1 = self.runtime.channel(e1.sender, &e1.channel)?;
+            if st1.get_local_balance() < 300_000 {
+                return None;
+            }
+            let fp1 = st1.get_funding_transaction_outpoint()?;
+            edges.iter().find_map(|e2| {
+                if e2.channel == e1.channel
+                    || e2.sender != e1.receiver
+                    || e2.receiver != e1.sender
+                    || !self.runtime.channel_online(e2.sender, e2.receiver, &e2.channel)
+                {
+                    return None;
+                }
+                let st2 = self.runtime.channel(e2.sender, &e2.channel)?;
+                if st2.get_local_balance() < 300_000 {
+                    return None;
+                }
+                Some((
+                    e1.sender,
+                    e1.receiver,
+                    fp1.clone(),
+                    st2.get_funding_transaction_outpoint()?,
+                ))
+            })
+        }) {
+            let sp_reply = self.runtime.request(x, |reply| {
+                FiberActorCommand::SendPaymentWithRouter(
+                    fnn::fiber::payment::SendPaymentWithRouterCommand {
+                        keysend: Some(true),
+                        allow_self_payment: Some(true),
+                        router: vec![
+                            fnn::fiber_types::RouterHop {
+                                target: self.runtime.peers[y],
+                                channel_outpoint: out_fp,
+                                amount_received: 55_000,
+                                incoming_tlc_expiry:
+                                    fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA
+                                        + fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA
+                                        + 120_000,
+                            },
+                            fnn::fiber_types::RouterHop {
+                                target: self.runtime.peers[x],
+                                channel_outpoint: back_fp,
+                                amount_received: 50_000,
+                                incoming_tlc_expiry:
+                                    fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    reply,
+                )
+            })?;
+            if let Ok(resp) = self.reply("M3 self_payment submit", sp_reply) {
+                let sp_status = self.until("M3 self_payment terminal", |s| {
+                    Ok(s.runtime
+                        .payment_status(x, resp.payment_hash)
+                        .filter(|st| matches!(st, PaymentStatus::Success | PaymentStatus::Failed)))
+                })?;
+                if sp_status == PaymentStatus::Success {
+                    self.coverage.hit("swarm_variant_self_payment");
+                }
+            }
         }
 
         // 3. Unbind UDT from `if lsp`: when `--no-lsp`, open a real SimpleUDT channel & pay.

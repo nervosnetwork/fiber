@@ -316,7 +316,7 @@ impl Driver {
                                         fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA
                                             + u64::from(seed as u16 % 60) * 1_000,
                                     ),
-                                    tlc_minimum_value: Some(1_000),
+                                    tlc_minimum_value: Some(1),
                                     tlc_fee_proportional_millionths: Some(new_fee),
                                 },
                                 reply,
