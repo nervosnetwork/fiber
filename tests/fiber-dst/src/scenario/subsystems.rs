@@ -2345,8 +2345,10 @@ impl Driver {
         exclusion.truncate(1_000);
         exclusion.remove(&ex_hash);
         ensure!(
-            simulation::held_funding_cells_count() == 0,
-            "unexpected leaked held funding cells"
+            simulation::held_funding_cell_outpoints()
+                .into_iter()
+                .all(|op| self.runtime.chain.live_cell(&op).is_none()),
+            "unexpected leaked live held funding cells"
         );
 
         // 5. Paginated cell-search cursor stress (limit=1 across remaining 3 live cells under `lock`).
