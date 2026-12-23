@@ -15,7 +15,7 @@ usage:
   fiber-dst fixture <name> [seed] [--report-json PATH] [--assert-coverage]
   fiber-dst shrink <seed> [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] [--ddmin]
   fiber-dst sweep <runs> [start-seed] [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp]
-  fiber-dst corpus [PATH] [--fixtures-only] [--assert-coverage]";
+  fiber-dst corpus [PATH] [--fixtures-only] [--skip-pending] [--assert-coverage]";
 
     fn parse_csv_indices(raw: &str) -> anyhow::Result<BTreeSet<usize>> {
         let mut set = BTreeSet::new();
@@ -98,10 +98,12 @@ usage:
     if subcommand == "corpus" {
         let mut path: Option<PathBuf> = None;
         let mut fixtures_only = false;
+        let mut skip_pending = false;
         let mut assert_coverage = false;
         for arg in args {
             match arg.as_str() {
                 "--fixtures-only" => fixtures_only = true,
+                "--skip-pending" => skip_pending = true,
                 "--assert-coverage" => assert_coverage = true,
                 "--help" | "-h" => {
                     println!("{USAGE}");
@@ -127,6 +129,12 @@ usage:
             corpus_path.display()
         );
         for entry in selected {
+            if skip_pending {
+                if let Some(pr) = &entry.pending_pr {
+                    println!("SKIP {} (pending-pr:{pr})", entry.label);
+                    continue;
+                }
+            }
             eprintln!("  replaying {} ({})", entry.label, entry.note);
             let output = run_with_report(entry.scenario, entry.seed)
                 .with_context(|| format!("corpus entry failed: {}", entry.label))?;

@@ -1,0 +1,19 @@
+# Pending production bugfix PR branches & draft fix branch merged into `dst/next`
+# by `tools/rebuild-dst-next.sh`.
+#
+# Rules:
+# - One branch/ref per line (`#` comments and blank lines are ignored).
+# - Remove a line once its PR has been merged into `upstream/develop`.
+# - Do not duplicate fixes already present in an open PR branch inside the draft branch.
+
+# Open PR branches
+fix/cch-tracker-hardening
+fix/channel-lifecycle-onchain-reconcile
+fix/dst-discovered-bugs
+fix/gossip-dos-and-reorg
+fix/invoice-hold-mpp-settlement
+fix/lsp-tenant-eviction-and-sdk
+fix/rpc-auth-watchtower-types
+
+# Uncomment once you create your unsubmitted draft-fixes branch:
+# fix/dst-draft-fixes

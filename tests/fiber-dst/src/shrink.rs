@@ -640,7 +640,20 @@ pub struct CorpusEntry {
     pub scenario: Scenario,
     pub seed: u64,
     pub is_fixture: bool,
+    pub pending_pr: Option<String>,
     pub note: String,
+}
+
+fn extract_pending_pr(note: &str) -> Option<String> {
+    for token in note.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+        if let Some(id) = trimmed.strip_prefix("pending-pr:") {
+            if !id.is_empty() {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    None
 }
 
 /// Resolve a named DST fixture string (matching `tests/replay.rs`) into a [`Scenario`].
@@ -683,11 +696,13 @@ pub fn parse_corpus(contents: &str) -> Result<Vec<CorpusEntry>> {
                     .parse()
                     .with_context(|| format!("corpus line {line_no}: invalid seed"))?;
                 let scenario = parse_fixture_scenario(name)?;
+                let pending_pr = extract_pending_pr(&note);
                 entries.push(CorpusEntry {
                     label: format!("fixture {name} {seed}"),
                     scenario,
                     seed,
                     is_fixture: true,
+                    pending_pr,
                     note,
                 });
             }
@@ -731,6 +746,7 @@ pub fn parse_corpus(contents: &str) -> Result<Vec<CorpusEntry>> {
                     }
                     i += 1;
                 }
+                let pending_pr = extract_pending_pr(&note);
                 entries.push(CorpusEntry {
                     label: body.to_owned(),
                     scenario: Scenario::Random {
@@ -741,6 +757,7 @@ pub fn parse_corpus(contents: &str) -> Result<Vec<CorpusEntry>> {
                     },
                     seed,
                     is_fixture: false,
+                    pending_pr,
                     note,
                 });
             }
@@ -960,5 +977,19 @@ mod tests {
                 FaultProfile::WatchtowerHostile
             );
         });
+    }
+
+    #[test]
+    fn corpus_parses_pending_pr_tag_for_unmerged_fix_entries() {
+        let text = "\
+            random 4 --payments 16 --phases 3 --chaos # pending-pr:fix/watchtower-prefix-spam wait for merge\n\
+            fixture multihop 42 # already merged\n";
+        let entries = parse_corpus(text).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0].pending_pr.as_deref(),
+            Some("fix/watchtower-prefix-spam")
+        );
+        assert_eq!(entries[1].pending_pr, None);
     }
 }
