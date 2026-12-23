@@ -3748,7 +3748,7 @@ impl Driver {
                         target_pubkey: Some(self.runtime.peers[x]),
                         amount: Some(50_000),
                         keysend: Some(true),
-                        allow_self_payment: Some(true),
+                        allow_self_payment: true,
                         ..Default::default()
                     },
                     reply,
