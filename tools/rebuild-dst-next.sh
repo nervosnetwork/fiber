@@ -90,7 +90,19 @@ if [[ -n "$WORKTREE_DIR" ]]; then
 fi
 echo "  pending PRs (${#PENDING_BRANCHES[@]}):"
 for b in "${PENDING_BRANCHES[@]}"; do
-    if git rev-parse --verify --quiet "$b" >/dev/null; then
+    if [[ "$b" == pr:* ]]; then
+        pr_num="${b#pr:}"
+        ref="upstream/pr-${pr_num}"
+        if [[ $DO_FETCH -eq 1 && $DRY_RUN -eq 0 ]]; then
+            git fetch --quiet upstream "pull/${pr_num}/head:refs/remotes/${ref}"
+        fi
+        if git rev-parse --verify --quiet "$ref" >/dev/null; then
+            echo "    - $b -> $ref ($(git rev-parse --short "$ref"))"
+        else
+            echo "    - $b (MISSING ref $ref!)" >&2
+            exit 1
+        fi
+    elif git rev-parse --verify --quiet "$b" >/dev/null; then
         echo "    - $b ($(git rev-parse --short "$b"))"
     else
         echo "    - $b (MISSING!)" >&2
@@ -142,7 +154,11 @@ merge_one() {
 
 merge_one "$DST_BRANCH"
 for branch in "${PENDING_BRANCHES[@]}"; do
-    merge_one "$branch"
+    if [[ "$branch" == pr:* ]]; then
+        merge_one "upstream/pr-${branch#pr:}"
+    else
+        merge_one "$branch"
+    fi
 done
 
 echo "[rebuild-dst-next] SUCCESS: $NEXT_BRANCH is ready at $(git -C "$TARGET_DIR" rev-parse --short HEAD)"
