@@ -2262,35 +2262,64 @@ fn build_protocol_fuzz_burst(
             ),
             // 10: Unsolicited TxCompleteV2 on live channel.
             10 => {
-                let msg: fnn::fiber::types::TxCompleteV2 = serde_json::from_value(json!({
+                let sig_bytes = [0x11u8; 32];
+                let cs: CommitmentSignedV2 = serde_json::from_value(json!({
                     "channel_id": channel_id,
+                    "commitment_number": 1u64,
+                    "funding_tx_partial_signature": sig_bytes,
                     "funding_nonce": nonce_json.clone(),
                     "revocation_nonce": nonce_json.clone(),
                 }))?;
                 FiberMessage::ChannelNormalOperation(
-                    fnn::fiber::types::FiberChannelMessage::TxCompleteV2(msg),
+                    fnn::fiber::types::FiberChannelMessage::TxCompleteV2(
+                        fnn::fiber::types::TxCompleteV2 {
+                            channel_id,
+                            initial_commitment_nonce: cs.funding_nonce,
+                        },
+                    ),
                 )
             }
             // 11: Unsolicited ChannelReadyV2 on live channel.
             11 => {
-                let msg: fnn::fiber::types::ChannelReadyV2 = serde_json::from_value(json!({
+                let sig_bytes = [0x11u8; 32];
+                let cs: CommitmentSignedV2 = serde_json::from_value(json!({
                     "channel_id": channel_id,
-                    "next_commitment_number": 1u64,
-                    "next_commitment_nonce": nonce_json.clone(),
+                    "commitment_number": 1u64,
+                    "funding_tx_partial_signature": sig_bytes,
+                    "funding_nonce": nonce_json.clone(),
+                    "revocation_nonce": nonce_json.clone(),
                 }))?;
                 FiberMessage::ChannelNormalOperation(
-                    fnn::fiber::types::FiberChannelMessage::ChannelReadyV2(msg),
+                    fnn::fiber::types::FiberChannelMessage::ChannelReadyV2(
+                        fnn::fiber::types::ChannelReadyV2 {
+                            channel_id,
+                            next_commitment_number: 1,
+                            next_commitment_nonce: cs.funding_nonce,
+                        },
+                    ),
                 )
             }
             // 12: Bogus ShutdownV2 with zero fee rate.
-            12 => FiberMessage::ChannelNormalOperation(
-                fnn::fiber::types::FiberChannelMessage::ShutdownV2(fnn::fiber::types::ShutdownV2 {
-                    channel_id,
-                    close_script: ckb_types::packed::Script::default(),
-                    fee_rate: 0,
-                    closing_nonce: serde_json::from_value(nonce_json.clone())?,
-                }),
-            ),
+            12 => {
+                let sig_bytes = [0x11u8; 32];
+                let cs: CommitmentSignedV2 = serde_json::from_value(json!({
+                    "channel_id": channel_id,
+                    "commitment_number": 1u64,
+                    "funding_tx_partial_signature": sig_bytes,
+                    "funding_nonce": nonce_json.clone(),
+                    "revocation_nonce": nonce_json.clone(),
+                }))?;
+                FiberMessage::ChannelNormalOperation(
+                    fnn::fiber::types::FiberChannelMessage::ShutdownV2(
+                        fnn::fiber::types::ShutdownV2 {
+                            channel_id,
+                            close_script: ckb_types::packed::Script::default(),
+                            fee_rate: 0,
+                            closing_nonce: cs.funding_nonce,
+                        },
+                    ),
+                )
+            }
             // 13: Unknown-channel TxAbort burst.
             13 => FiberMessage::ChannelNormalOperation(
                 fnn::fiber::types::FiberChannelMessage::TxAbort(fnn::fiber::types::TxAbort {

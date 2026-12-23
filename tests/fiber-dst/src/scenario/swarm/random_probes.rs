@@ -3554,26 +3554,38 @@ impl Driver {
 
         let mut rng = StdRng::seed_from_u64(seed ^ 0x4d33_5641_5249_414e);
 
-        // 1. Keysend + custom_records over a live Swarm channel.
-        if let Some(edge) = edges.iter().find(|e| {
-            self.runtime.channel_online(e.sender, e.receiver, &e.channel)
-                && self
-                    .runtime
-                    .channel(e.sender, &e.channel)
-                    .is_some_and(|st| st.get_local_balance() >= 500_000)
+        // 1. Keysend + custom_records over a live Swarm channel (explicit direct router so
+        //    gossip lag or disabled sibling channels cannot cause spurious PathFind misses).
+        if let Some((edge, funding)) = edges.iter().find_map(|e| {
+            if !self.runtime.channel_online(e.sender, e.receiver, &e.channel) {
+                return None;
+            }
+            let st = self.runtime.channel(e.sender, &e.channel)?;
+            if st.get_local_balance() < 500_000 {
+                return None;
+            }
+            let funding = st.get_funding_transaction_outpoint()?;
+            Some((e, funding))
         }) {
             let mut data = std::collections::HashMap::new();
             data.insert(1u32, vec![0xde, 0xad, 0xbe, 0xef]);
-            let ks_hash = self.pay(
-                edge.sender,
-                SendPaymentCommand {
-                    target_pubkey: Some(self.runtime.peers[edge.receiver]),
-                    amount: Some(100_000),
-                    keysend: Some(true),
-                    custom_records: Some(fnn::fiber_types::PaymentCustomRecords { data }),
-                    ..Default::default()
-                },
-            )?;
+            let ks_reply = self.runtime.request(edge.sender, |reply| {
+                FiberActorCommand::SendPaymentWithRouter(
+                    fnn::fiber::payment::SendPaymentWithRouterCommand {
+                        keysend: Some(true),
+                        custom_records: Some(fnn::fiber_types::PaymentCustomRecords { data }),
+                        router: vec![fnn::fiber_types::RouterHop {
+                            target: self.runtime.peers[edge.receiver],
+                            channel_outpoint: funding,
+                            amount_received: 100_000,
+                            incoming_tlc_expiry: fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA,
+                        }],
+                        ..Default::default()
+                    },
+                    reply,
+                )
+            })?;
+            let ks_hash = self.reply("M3 keysend submit", ks_reply)?.payment_hash;
             let ks_status = self.until("M3 keysend payment terminal", |s| {
                 Ok(s.runtime
                     .payment_status(edge.sender, ks_hash)
