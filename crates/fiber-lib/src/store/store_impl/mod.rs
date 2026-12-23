@@ -501,8 +501,6 @@ pub(super) fn channel_immutable_key(id: &Hash256) -> Vec<u8> {
 }
 
 /// Queue the two channel records plus their indexes into one atomic batch.
-// `store` is only read by the debug assertion.
-#[cfg_attr(not(debug_assertions), allow(unused_variables))]
 pub(super) fn stage_channel_actor_state(
     store: &Store,
     batch: &mut impl BatchWriter,
@@ -513,6 +511,22 @@ pub(super) fn stage_channel_actor_state(
     let channel_state = state.state;
     let remote_pubkey = state.get_remote_pubkey();
     let funding_outpoint = state.get_funding_transaction_outpoint();
+    if write_immutable {
+        // Funding collaboration can replace the transaction. Retire the previous
+        // outpoint in the same transaction that publishes its replacement.
+        let previous_outpoint = store
+            .get(channel_immutable_key(&id))
+            .and_then(|record| {
+                deserialize_from::<ChannelImmutableData>(&record, "ChannelImmutableState")
+                    .funding_tx
+            })
+            .map(|tx| OutPoint::new(tx.calc_tx_hash(), 0));
+        if let Some(previous) =
+            previous_outpoint.filter(|old| Some(old) != funding_outpoint.as_ref())
+        {
+            batch.delete(KeyValue::OutPointChannelId(previous, id).key());
+        }
+    }
 
     let kv = KeyValue::PubkeyChannelId((remote_pubkey, id), channel_state);
     batch.put(kv.key(), kv.value());
