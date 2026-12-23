@@ -4807,7 +4807,12 @@ where
         timeout_seconds: u64,
     ) {
         let event_factory = || ChannelActorMessage::Event(ChannelEvent::CheckFundingTimeout);
-        match funding_timeout_check_delay(created_at.elapsed().unwrap_or_default(), timeout_seconds)
+        match funding_timeout_check_delay(
+            fiber_types::system_time_now()
+                .duration_since(created_at)
+                .unwrap_or_default(),
+            timeout_seconds,
+        )
         {
             Some(timeout) => {
                 // timeout in future
@@ -7633,7 +7638,7 @@ impl ChannelActorState {
                 last_was_revoke: false,
                 external_funding: None,
                 channel_features: ChannelFeatures::V2,
-                created_at: SystemTime::now(),
+                created_at: fiber_types::system_time_now(),
             },
             waiting_peer_response: None,
             reestablish_timer: None,
@@ -7765,7 +7770,7 @@ impl ChannelActorState {
                 last_was_revoke: false,
                 external_funding: None,
                 channel_features: ChannelFeatures::V2,
-                created_at: SystemTime::now(),
+                created_at: fiber_types::system_time_now(),
             },
             waiting_peer_response: None,
             reestablish_timer: None,
@@ -10959,7 +10964,10 @@ impl ChannelActorState {
                 self.ephemeral_config.funding_timeout_seconds,
             )
         };
-        started_at.elapsed().unwrap_or_default() >= Duration::from_secs(timeout_seconds)
+        fiber_types::system_time_now()
+            .duration_since(started_at)
+            .unwrap_or_default()
+            >= Duration::from_secs(timeout_seconds)
     }
 
     pub fn has_pending_operations(&self) -> bool {
