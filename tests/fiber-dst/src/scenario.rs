@@ -29,6 +29,7 @@ mod historical;
 mod liveness;
 mod lsp;
 mod onchain;
+mod pr_gaps;
 mod real_funding;
 mod review_repros;
 mod routes;
@@ -533,6 +534,26 @@ pub enum Scenario {
     OnchainTimeoutPreimageRace,
     /// Deterministic write-boundary / Nth-write crash sweep across a multi-write protocol flow.
     WriteBoundarySweep,
+    /// PR #1904: small `max_tlc_number_in_flight` slot exhaustion must not blackhole route.
+    Pr1904TlcSlotRouting,
+    /// PR #1888: valid private-addr `NodeAnnouncement` must not ban peer; forged sig still bans.
+    Pr1888PrivateAddrGossip,
+    /// PR #1893: `ChannelRpcServer::list_channels` must omit TLCs marked `AppliedFlags::REMOVE`.
+    Pr1893ListChannelsRemovedTlc,
+    /// PR #1830 review hardening: intermediate opening states block LRU eviction.
+    Pr1830ReviewHardening,
+    /// PR #1831 review hardening: MPP settlement & consistency hardening.
+    Pr1831ReviewHardening,
+    /// PR #1827 reverse conflict + draft-fixes (`5649de39` / `62330aa7`).
+    Pr1827AndDraftFixes,
+    /// Pending PR #1767: concurrent overpaying hold TLC rejected while first fulfilling.
+    Pr1767ConcurrentOverpayHold,
+    /// Pending PR #1900: MPP payer restart recovers failed first-hop shard after reconnect.
+    Pr1900MppRestartFirstHop,
+    /// Pending PR #1532: 21 invalid-channel frames disconnect & ban peer for 10m.
+    Pr1532InvalidChannelMsgBan,
+    /// Pending PR #1851: external-signer premature `0xFE`/`0xFF` party settlement guard.
+    Pr1851PrematurePartySettlement,
 }
 
 /// Exercise real Fiber actors and return the logical trace for cross-process replay.
@@ -609,6 +630,9 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     Scenario::Mpp | Scenario::Swarm | Scenario::ForceCloseAdversarial => {
                         &[(0, 1), (0, 2), (1, 3), (2, 3)]
                     }
+                    Scenario::Pr1900MppRestartFirstHop => {
+                        &[(0, 1), (0, 2), (1, 3), (2, 3), (0, 4)]
+                    }
                     Scenario::Random { .. } => &topology.as_ref().expect("random topology").links,
                     _ => &[(0, 1)],
                 };
@@ -625,6 +649,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         | Scenario::LspCrossTenantDeliveryIsolation
                         | Scenario::LspActiveTenantLruEviction
                         | Scenario::LspEvictionStartFailure
+                        | Scenario::Pr1830ReviewHardening
                         | Scenario::RpcWatchtowerNotifySpoofing
                         | Scenario::HardeningProbe(
                             HardeningProbe::FinalizedForceCloseHostedTenantIdle
@@ -659,6 +684,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                             | Scenario::CchSendBtcForceCloseReorg
                             | Scenario::OnchainTimeoutPreimageRace
                             | Scenario::WriteBoundarySweep
+                            | Scenario::Pr1827AndDraftFixes
                             | Scenario::HardeningProbe(
                                 HardeningProbe::SameNumberResignPreservesDeadline
                                     | HardeningProbe::IndependentCommitAndShutdownDeadlines
@@ -923,6 +949,24 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     }
                     Scenario::OnchainTimeoutPreimageRace => driver.onchain_timeout_preimage_race(),
                     Scenario::WriteBoundarySweep => driver.write_boundary_sweep(seed),
+                    Scenario::Pr1904TlcSlotRouting => driver.pr_1904_tlc_slot_routing(),
+                    Scenario::Pr1888PrivateAddrGossip => driver.pr_1888_private_addr_gossip(),
+                    Scenario::Pr1893ListChannelsRemovedTlc => {
+                        driver.pr_1893_list_channels_removed_tlc()
+                    }
+                    Scenario::Pr1830ReviewHardening => driver.pr_1830_review_hardening(),
+                    Scenario::Pr1831ReviewHardening => driver.pr_1831_review_hardening(),
+                    Scenario::Pr1827AndDraftFixes => driver.pr_1827_and_draft_fixes(),
+                    Scenario::Pr1767ConcurrentOverpayHold => {
+                        driver.pr_1767_concurrent_overpay_hold()
+                    }
+                    Scenario::Pr1900MppRestartFirstHop => driver.pr_1900_mpp_restart_first_hop(),
+                    Scenario::Pr1532InvalidChannelMsgBan => {
+                        driver.pr_1532_invalid_channel_msg_ban()
+                    }
+                    Scenario::Pr1851PrematurePartySettlement => {
+                        driver.pr_1851_premature_party_settlement()
+                    }
                     Scenario::CrashBeforeAck | Scenario::TwoNodeFaults => {
                         let channel = driver.open_channel()?;
                         match scenario {

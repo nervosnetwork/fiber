@@ -214,6 +214,46 @@ pub const SCENARIO_SPECS: &[ScenarioSpec] = &[
         scenario: Scenario::OnchainTimeoutPreimageRace,
     },
     ScenarioSpec {
+        name: "pr-1904-tlc-slot-routing",
+        scenario: Scenario::Pr1904TlcSlotRouting,
+    },
+    ScenarioSpec {
+        name: "pr-1888-private-addr-gossip",
+        scenario: Scenario::Pr1888PrivateAddrGossip,
+    },
+    ScenarioSpec {
+        name: "pr-1893-list-channels-removed-tlc",
+        scenario: Scenario::Pr1893ListChannelsRemovedTlc,
+    },
+    ScenarioSpec {
+        name: "pr-1830-review-hardening",
+        scenario: Scenario::Pr1830ReviewHardening,
+    },
+    ScenarioSpec {
+        name: "pr-1831-review-hardening",
+        scenario: Scenario::Pr1831ReviewHardening,
+    },
+    ScenarioSpec {
+        name: "pr-1827-and-draft-fixes",
+        scenario: Scenario::Pr1827AndDraftFixes,
+    },
+    ScenarioSpec {
+        name: "pr-1767-concurrent-overpay-hold",
+        scenario: Scenario::Pr1767ConcurrentOverpayHold,
+    },
+    ScenarioSpec {
+        name: "pr-1900-mpp-restart-first-hop",
+        scenario: Scenario::Pr1900MppRestartFirstHop,
+    },
+    ScenarioSpec {
+        name: "pr-1532-invalid-channel-msg-ban",
+        scenario: Scenario::Pr1532InvalidChannelMsgBan,
+    },
+    ScenarioSpec {
+        name: "pr-1851-premature-party-settlement",
+        scenario: Scenario::Pr1851PrematurePartySettlement,
+    },
+    ScenarioSpec {
         name: "write-boundary-sweep",
         scenario: Scenario::WriteBoundarySweep,
     },
