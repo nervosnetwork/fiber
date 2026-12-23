@@ -30,6 +30,7 @@ impl Driver {
     /// `commitment-lock` scripts + watchtower settlement.
     pub(super) fn extreme_high_density_htlc_force_close(&mut self, seed: u64) -> Result<()> {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x4d34_4854_4c43_3634);
+        self.protect_open(0, 1)?;
 
         let funding_amount = FUNDING_AMOUNT * 20;
         let reply = self.runtime.request(0, |reply| {
@@ -215,9 +216,12 @@ impl Driver {
         for _ in 0..4 {
             self.step()?;
         }
-        for tx_hash in &reorged {
+        // Re-commit rolled-back transactions in chronological order (oldest first so parent
+        // funding/input transactions confirm before child commitments).
+        for tx_hash in reorged.iter().rev() {
             let _ = self.runtime.chain.commit_staged_tx(*tx_hash);
         }
+        self.advance_clock_by(120_000);
         self.until("ch01 converges to Closed after 5-block deep reorg", |s| {
             Ok([0, 1]
                 .into_iter()
@@ -278,28 +282,62 @@ impl Driver {
         let ch12 = self.public_edge(1, 2, FUNDING_AMOUNT * 2, FUNDING_AMOUNT * 2)?.channel;
         let ch23 = self.public_edge(2, 3, FUNDING_AMOUNT * 2, FUNDING_AMOUNT * 2)?.channel;
 
-        // Wait for gossip graph convergence across the 3-hop line A-B-C-D.
-        self.until("A sees 3-hop route to D", |s| {
-            Ok((s.runtime.channel_online(0, 1, &ch01)
-                && s.runtime.channel_online(1, 2, &ch12)
-                && s.runtime.channel_online(2, 3, &ch23))
-            .then_some(()))
-        })?;
-        for _ in 0..8 {
-            self.step()?;
-        }
+        let funding01 = self
+            .runtime
+            .channel(0, &ch01)
+            .context("missing ch01")?
+            .get_funding_transaction_outpoint()
+            .context("missing ch01 funding outpoint")?;
+        let funding12 = self
+            .runtime
+            .channel(1, &ch12)
+            .context("missing ch12")?
+            .get_funding_transaction_outpoint()
+            .context("missing ch12 funding outpoint")?;
+        let funding23 = self
+            .runtime
+            .channel(2, &ch23)
+            .context("missing ch23")?
+            .get_funding_transaction_outpoint()
+            .context("missing ch23 funding outpoint")?;
 
-        // Send a 3-hop hold payment A -> B -> C -> D so all 3 hops hold live in-flight TLCs.
+        // Send a 3-hop hold payment A -> B -> C -> D via explicit 3-hop router so all 3 hops
+        // hold live in-flight TLCs deterministically.
         let pre = Hash256::from(rng.random::<[u8; 32]>());
         let hash: Hash256 = HashAlgorithm::CkbHash.hash(pre).into();
         let inv = self.create_public_hold_invoice(3, 100_000, hash)?;
-        let sent = self.pay(
-            0,
-            fnn::fiber::payment::SendPaymentCommand {
-                invoice: Some(inv),
-                ..Default::default()
-            },
-        )?;
+        let delta = fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA;
+        let final_delta = fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
+        let pay_reply = self.runtime.request(0, |reply| {
+            FiberActorCommand::SendPaymentWithRouter(
+                fnn::fiber::payment::SendPaymentWithRouterCommand {
+                    invoice: Some(inv),
+                    router: vec![
+                        fnn::fiber_types::RouterHop {
+                            target: self.runtime.peers[1],
+                            channel_outpoint: funding01,
+                            amount_received: 102_000,
+                            incoming_tlc_expiry: final_delta + delta * 2,
+                        },
+                        fnn::fiber_types::RouterHop {
+                            target: self.runtime.peers[2],
+                            channel_outpoint: funding12,
+                            amount_received: 101_000,
+                            incoming_tlc_expiry: final_delta + delta,
+                        },
+                        fnn::fiber_types::RouterHop {
+                            target: self.runtime.peers[3],
+                            channel_outpoint: funding23,
+                            amount_received: 100_000,
+                            incoming_tlc_expiry: final_delta,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                reply,
+            )
+        })?;
+        let sent = self.reply("3-hop cascade payment submit", pay_reply)?.payment_hash;
         ensure!(sent == hash);
         self.until("3-hop hold payment reaches D", |s| {
             Ok((s.runtime.store(3)?.get_invoice_status(&hash)
@@ -467,6 +505,7 @@ impl Driver {
                 .payment_status(0, hash)
                 .filter(|st| matches!(st, PaymentStatus::Success | PaymentStatus::Failed)))
         })?;
+        self.advance_clock_by(120_000);
         self.until("secondary channel closes after conflicting shutdowns", |s| {
             Ok([1, 2]
                 .into_iter()
