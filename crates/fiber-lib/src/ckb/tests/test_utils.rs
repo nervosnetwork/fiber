@@ -1257,14 +1257,102 @@ impl CkbChainClient for MockCkbChainClient {
 
     async fn get_transactions(
         &self,
-        _search_key: ckb_sdk::rpc::ckb_indexer::SearchKey,
+        search_key: ckb_sdk::rpc::ckb_indexer::SearchKey,
         _order: ckb_sdk::rpc::ckb_indexer::Order,
         _limit: u32,
-        _after: Option<ckb_jsonrpc_types::JsonBytes>,
+        after: Option<ckb_jsonrpc_types::JsonBytes>,
     ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Tx>, anyhow::Error>
     {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(hook) = &self.simulation_hook {
+            hook.before_client_request("get_transactions").await?;
+        }
+        if after.is_some() {
+            return Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
+                objects: Vec::new(),
+                last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
+            });
+        }
+        let state = self.state.read().unwrap();
+        let target_script: ckb_types::packed::Script = search_key.script.into();
+        let target_args = target_script.args().raw_data();
+        let prefix_mode = matches!(
+            search_key.script_search_mode,
+            Some(ckb_sdk::rpc::ckb_indexer::SearchMode::Prefix)
+        );
+        let matches_script = |script: &ckb_types::packed::Script| {
+            if script.code_hash() != target_script.code_hash()
+                || script.hash_type() != target_script.hash_type()
+            {
+                return false;
+            }
+            let args = script.args().raw_data();
+            if prefix_mode {
+                args.starts_with(&target_args)
+            } else {
+                args == target_args
+            }
+        };
+
+        let mut objects = Vec::new();
+        for response in state.txs.values() {
+            let TxStatus::Committed(block_number, _, tx_index) = response.tx_status else {
+                continue;
+            };
+            let Some(tx) = &response.transaction else {
+                continue;
+            };
+            let tx_hash: ckb_types::H256 = tx.hash().unpack();
+            for (io_index, input) in tx.inputs().into_iter().enumerate() {
+                let prev = input.previous_output();
+                let prev_tx_hash: Hash256 = prev.tx_hash().into();
+                let prev_idx: u32 = prev.index().unpack();
+                let Some(prev_tx) = state
+                    .txs
+                    .get(&prev_tx_hash)
+                    .and_then(|resp| resp.transaction.as_ref())
+                else {
+                    continue;
+                };
+                let Some(prev_out) = prev_tx.outputs().get(prev_idx as usize) else {
+                    continue;
+                };
+                let script = match search_key.script_type {
+                    ckb_sdk::rpc::ckb_indexer::ScriptType::Lock => Some(prev_out.lock()),
+                    ckb_sdk::rpc::ckb_indexer::ScriptType::Type => prev_out.type_().to_opt(),
+                };
+                if script.as_ref().is_some_and(matches_script) {
+                    objects.push(ckb_sdk::rpc::ckb_indexer::Tx::Ungrouped(
+                        ckb_sdk::rpc::ckb_indexer::TxWithCell {
+                            tx_hash: tx_hash.clone(),
+                            block_number: block_number.into(),
+                            tx_index: tx_index.into(),
+                            io_index: (io_index as u32).into(),
+                            io_type: ckb_sdk::rpc::ckb_indexer::CellType::Input,
+                        },
+                    ));
+                }
+            }
+        }
+        objects.sort_by(|a, b| {
+            let key = |tx: &ckb_sdk::rpc::ckb_indexer::Tx| match tx {
+                ckb_sdk::rpc::ckb_indexer::Tx::Ungrouped(u) => (
+                    u.block_number.value(),
+                    u.tx_index.value(),
+                    u.io_index.value(),
+                    u.tx_hash.clone(),
+                ),
+                ckb_sdk::rpc::ckb_indexer::Tx::Grouped(g) => (
+                    g.block_number.value(),
+                    g.tx_index.value(),
+                    0,
+                    g.tx_hash.clone(),
+                ),
+            };
+            key(a).cmp(&key(b))
+        });
         Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
-            objects: Vec::new(),
+            objects,
             last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
         })
     }

@@ -808,16 +808,20 @@ impl fnn::ckb::client::CkbChainClient for SimulatedChain {
 
     async fn get_transactions(
         &self,
-        _search_key: ckb_sdk::rpc::ckb_indexer::SearchKey,
-        _order: ckb_sdk::rpc::ckb_indexer::Order,
-        _limit: u32,
-        _after: Option<ckb_jsonrpc_types::JsonBytes>,
+        search_key: ckb_sdk::rpc::ckb_indexer::SearchKey,
+        order: ckb_sdk::rpc::ckb_indexer::Order,
+        limit: u32,
+        after: Option<ckb_jsonrpc_types::JsonBytes>,
     ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Tx>, anyhow::Error>
     {
-        Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
-            objects: Vec::new(),
-            last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
-        })
+        let state = self.state.read().unwrap();
+        Ok(crate::watchtower_chain::simulated_transactions(
+            &state,
+            &search_key,
+            order,
+            limit,
+            after,
+        ))
     }
 
     async fn get_live_cell(
