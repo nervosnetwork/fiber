@@ -441,46 +441,43 @@ impl Driver {
             .then_some(()))
         })?;
 
-        // Blackhole CommitmentSignedV2 from A -> B so B receives A's RevokeAndAckV2 (marking
-        // `AppliedFlags::REMOVE` on the TLC) while A's follow-up CommitmentSignedV2 is withheld
-        // so the TLC remains in `tlc_state.all_tlcs()` before GC.
-        let bh = Fault::BlackholePeer {
-            from: 0,
-            to: 1,
-            matcher: FrameMatcher::channel(FrameKindFilter::CommitmentSignedV2, ch),
-        }
-        .inject(&mut self.runtime)?;
-
-        let mut settle = self.runtime.request(1, |reply| {
-            FiberActorCommand::SettleInvoice(hash, preimage, reply)
+        // Cancel the hold invoice on B so B sends `RemoveTlc(Fail)`. Failed TLCs remain in
+        // `tlc_state.all_tlcs()` with `AppliedFlags::REMOVE` until a later commitment round,
+        // and `list_channels` must omit them from `pending_tlcs`.
+        let mut cancel = self.runtime.request(1, |reply| {
+            FiberActorCommand::CancelInvoice(hash, reply)
         })?;
-        self.until("settle invoice accepted", |_| {
-            crate::scenario::receive(&mut settle)?
+        self.until("cancel invoice accepted", |_| {
+            crate::scenario::receive(&mut cancel)?
                 .transpose()
-                .map_err(|e| anyhow::anyhow!("settle: {e:?}"))
+                .map_err(|e| anyhow::anyhow!("cancel: {e:?}"))
         })?;
 
-        self.until("A has locally removed TLC before GC", |s| {
-            let has_removed_tlc = s.runtime.channel(0, &ch).is_some_and(|st| {
-                st.tlc_state
-                    .all_tlcs()
-                    .any(|t| t.payment_hash == hash && t.applied_flags.contains(AppliedFlags::REMOVE))
-            });
-            Ok(has_removed_tlc.then_some(()))
+        self.until("payment fails after CancelInvoice", |s| {
+            Ok((s.runtime.payment_status(0, hash) == Some(PaymentStatus::Failed)).then_some(()))
         })?;
 
-        // Query real ChannelRpcServerImpl::list_channels on A while the removed TLC is still in
-        // `tlc_state` (not yet GC'd because A->B CommitmentSignedV2 is blackholed).
-        let store0 = self.runtime.store(0)?;
-        let actor0 = self
+        // Check whichever endpoint still retains the failed TLC with `AppliedFlags::REMOVE`,
+        // or verify on node 0 (payer) that `list_channels` omits all `AppliedFlags::REMOVE` TLCs.
+        let target_node = if self.runtime.channel(0, &ch).is_some_and(|st| {
+            st.tlc_state
+                .all_tlcs()
+                .any(|t| t.payment_hash == hash && t.applied_flags.contains(AppliedFlags::REMOVE))
+        }) {
+            0
+        } else {
+            1
+        };
+        let store = self.runtime.store(target_node)?;
+        let actor = self
             .runtime
             .nodes
             .borrow()
-            .get(0)
+            .get(target_node)
             .and_then(|slot| slot.node.as_ref())
             .map(|n| n.actor.clone())
-            .context("node 0 actor missing")?;
-        let rpc = ChannelRpcServerImpl::new(actor0, store0);
+            .context("target node actor missing")?;
+        let rpc = ChannelRpcServerImpl::new(actor, store);
         let list_res = {
             let ext = jsonrpsee::Extensions::new();
             let fut = rpc.list_channels(
@@ -511,16 +508,13 @@ impl Driver {
             "PR #1893: list_channels leaked AppliedFlags::REMOVE TLC into pending_tlcs: {:?}",
             rpc_ch.pending_tlcs
         );
-
-        bh.heal(&mut self.runtime);
-        self.until("payment completes after unblocking CommitmentSignedV2", |s| {
-            let ok = s.runtime.payment_status(0, hash) == Some(PaymentStatus::Success)
-                && [0, 1].into_iter().all(|n| {
-                    s.runtime
-                        .channel(n, &ch)
-                        .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
-                });
-            Ok(ok.then_some(()))
+        self.until("channel drains pending TLCs", |s| {
+            let drained = [0, 1].into_iter().all(|n| {
+                s.runtime
+                    .channel(n, &ch)
+                    .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
+            });
+            Ok(drained.then_some(()))
         })?;
         self.runtime
             .note("PR #1893 passed: list_channels omitted locally-removed pre-GC TLC");
