@@ -1780,12 +1780,11 @@ where
                 last_hop_inner_onion,
             )?;
         } else {
-            let min_forward_expiry = peeled_onion_packet
-                .current
-                .expiry
-                .checked_add(state.local_tlc_info.tlc_expiry_delta)
-                .ok_or(ProcessingChannelError::IncorrectTlcExpiry)?;
-            if add_tlc.expiry < min_forward_expiry && !is_trampoline {
+            // Outgoing expiry cannot exceed incoming expiry; the relay's exact `tlc_expiry_delta`
+            // requirement belongs to the outbound forwarding channel (matching `graph.rs` route
+            // construction and `check_add_tlc_fee`), so it is enforced in
+            // `check_normal_forward_tlc_consistent` on the outbound channel.
+            if add_tlc.expiry < peeled_onion_packet.current.expiry && !is_trampoline {
                 return Err(ProcessingChannelError::IncorrectTlcExpiry);
             }
 
@@ -4872,7 +4871,8 @@ where
                 ));
             }
             let prev_id = TLCId::Received(prev_tlc_info.prev_tlc_id);
-            let backed = prev_state.tlc_state.get(&prev_id).is_some_and(|tlc| {
+            let prev_tlc = prev_state.tlc_state.get(&prev_id);
+            let backed = prev_tlc.is_some_and(|tlc| {
                 tlc.payment_hash == command.payment_hash
                     && tlc.hash_algorithm == command.hash_algorithm
                     && tlc.removed_reason.is_none()
@@ -4895,6 +4895,15 @@ where
                     "Previous TLC {:?} on channel {} no longer backs this forward",
                     prev_id, prev_state.id
                 )));
+            }
+            if let Some(prev_tlc) = prev_tlc {
+                let min_forward_expiry = command
+                    .expiry
+                    .checked_add(current_state.local_tlc_info.tlc_expiry_delta)
+                    .ok_or(ProcessingChannelError::IncorrectTlcExpiry)?;
+                if prev_tlc.expiry < min_forward_expiry {
+                    return Err(ProcessingChannelError::IncorrectTlcExpiry);
+                }
             }
         }
         Ok(())
