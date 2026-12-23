@@ -171,8 +171,10 @@ where
         _myself: ActorRef<Self::Msg>,
         config: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
-        let secret_key = config.read_secret_key()?;
-        let signer = LocalSigner::new(secret_key);
+        let signer = match &self.signer {
+            Some(signer) => signer.clone(),
+            None => LocalSigner::new(config.read_secret_key()?),
+        };
         Ok(Self::State {
             config,
             signer,
