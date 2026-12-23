@@ -71,15 +71,11 @@ async fn test_payment_tracker_stops_on_current_terminal_state() {
     let tracker = PaymentTracker {
         port: Arc::new(OutputPort::default()),
         payment_hash: Hash256::from_str(PAYMENT_HASH).expect("payment hash should parse"),
-        lnd_connection: LndConnectionInfo {
-            uri: "https://localhost:10009".parse().unwrap(),
-            cert: None,
-            macaroon: None,
-            #[cfg(feature = "simulation")]
-            invoices_client_override: None,
-            #[cfg(feature = "simulation")]
-            router_client_override: None,
-        },
+        lnd_connection: LndConnectionInfo::new(
+            "https://localhost:10009".parse().unwrap(),
+            None,
+            None,
+        ),
         token: CancellationToken::new(),
     };
 
