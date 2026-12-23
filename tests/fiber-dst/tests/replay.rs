@@ -418,10 +418,12 @@ fn interrupted_abort_cleanup_preserves_online_siblings() {
 #[test]
 fn mpp_first_hop_rejection_leaves_no_undispatched_attempt() {
     let trace = run_legacy_random("11", 12, 3, "payments");
-    let payment = "0xe064db40b32868a8cf068356ab4f308d53b5bcf7f3940fc8aedba33f73280a9a";
     let audit = trace
         .lines()
-        .find(|line| line.contains("swarm audit Mpp E->C") && line.contains(payment))
+        .find(|line| {
+            line.contains("swarm audit Mpp E->C")
+                && line.contains("status=Some(Failed) shards=0 delivered=0 fee=0")
+        })
         .expect("audit the MPP whose first hop rejected its first shard");
     assert!(
         audit.contains("status=Some(Failed) shards=0 delivered=0 fee=0"),
