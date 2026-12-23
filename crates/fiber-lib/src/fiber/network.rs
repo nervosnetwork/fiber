@@ -1541,6 +1541,10 @@ pub enum FiberActorEvent {
     /// A closing transaction has been confirmed (pubkey, channel_id, tx_hash, force, close_by_us).
     ClosingTransactionConfirmed(Pubkey, Hash256, Byte32, bool, bool),
 
+    /// A non-force closing transaction's `ChannelState::Closed` has been durably persisted by
+    /// `ChannelActor` and is ready to publish `NetworkServiceEvent::ChannelClosed`.
+    ClosingTransactionPersisted(Pubkey, Hash256, Byte32),
+
     /// A closing transaction has failed (either because of invalid transaction or timeout)
     ClosingTransactionFailed(Pubkey, Hash256, Byte32),
 
@@ -2401,7 +2405,8 @@ where
             | FiberActorEvent::FundingTransactionConfirmed(..)
             | FiberActorEvent::FundingTransactionFailed { .. }
             | FiberActorEvent::ClosingTransactionPending(..)
-            | FiberActorEvent::ClosingTransactionConfirmed(..)) => {
+            | FiberActorEvent::ClosingTransactionConfirmed(..)
+            | FiberActorEvent::ClosingTransactionPersisted(..)) => {
                 Box::pin(self.handle_funding_and_closing_event(state, event))
             }
             event @ FiberActorEvent::TlcRemoveReceived(..) => {
@@ -2881,6 +2886,9 @@ where
                         outpoint,
                     ));
                 }
+            }
+            FiberActorEvent::ClosingTransactionPersisted(pubkey, channel_id, tx_hash) => {
+                state.publish_channel_closed_once(&pubkey, &channel_id, tx_hash);
             }
             _ => unreachable!("unexpected funding or closing event"),
         }
@@ -10358,6 +10366,37 @@ where
         }
     }
 
+    fn publish_channel_closed_once(
+        &mut self,
+        pubkey: &Pubkey,
+        channel_id: &Hash256,
+        tx_hash: Byte32,
+    ) {
+        // Bound deduplication set by retiring entries whose channels are durably closed
+        // and no longer have an active actor (#15).
+        if self.published_channel_closed.len() >= 256 {
+            let store = &self.store;
+            let channels = &self.channels;
+            self.published_channel_closed.retain(|(cid, _)| {
+                channels.contains_key(cid)
+                    || store
+                        .get_channel_actor_state(cid)
+                        .is_some_and(|st| !matches!(st.state, ChannelState::Closed(_)))
+            });
+        }
+        if self
+            .published_channel_closed
+            .insert((*channel_id, tx_hash.clone()))
+        {
+            // Notify outside observers at most once per (channel_id, tx_hash).
+            self.network
+                .send_message(FiberActorMessage::new_notification(
+                    NetworkServiceEvent::ChannelClosed(*pubkey, *channel_id, tx_hash),
+                ))
+                .expect(ASSUME_NETWORK_MYSELF_ALIVE);
+        }
+    }
+
     async fn on_closing_transaction_confirmed(
         &mut self,
         pubkey: &Pubkey,
@@ -10366,23 +10405,23 @@ where
         force: bool,
         close_by_us: bool,
     ) -> Option<OutPoint> {
-        let already_durably_closed = !force
-            && !self.store.has_watch_channel(channel_id)
-            && self
-                .store
-                .get_channel_actor_state(channel_id)
-                .is_some_and(|st| matches!(st.state, ChannelState::Closed(_)));
-        match self.channels.get(channel_id) {
-            Some(channel_actor) => {
-                let _ = channel_actor.send_message(ChannelActorMessage::Event(
+        let delegated_to_live_actor = self.channels.get(channel_id).is_some_and(|channel_actor| {
+            channel_actor
+                .send_message(ChannelActorMessage::Event(
                     ChannelEvent::ClosingTransactionConfirmed(tx_hash.unpack(), force, close_by_us),
-                ));
-            }
-            None => {
-                debug!("Channel {channel_id} actor is exit, try to update channel state");
-                // channel is already exit, we should not try to reestablish channel since we
-                // received a close transaction, so we just update channel actor state
-                if let Some(mut state) = self.store.get_channel_actor_state(channel_id) {
+                ))
+                .is_ok()
+        });
+        if !delegated_to_live_actor {
+            debug!("Channel {channel_id} actor is exit, try to update channel state");
+            // channel is already exit, we should not try to reestablish channel since we
+            // received a close transaction, so we just update channel actor state
+            let mut should_publish_closed = false;
+            if let Some(mut state) = self.store.get_channel_actor_state(channel_id) {
+                let was_closed = matches!(state.state, ChannelState::Closed(_));
+                if !force && was_closed && self.store.has_watch_channel(channel_id) {
+                    should_publish_closed = true;
+                } else {
                     // setup required field:
                     state.network = Some(self.network.clone());
                     state.private_key = Some(self.private_key.clone());
@@ -10396,6 +10435,7 @@ where
                             let signing_update = self.signing_events.prepare(&state);
                             self.store.insert_channel_actor_state(state);
                             signing_update.publish();
+                            should_publish_closed = !force;
                             if should_restore_onchain_settlement_actor {
                                 if let Err(err) =
                                     self.restore_offline_channel(*pubkey, *channel_id).await
@@ -10413,35 +10453,12 @@ where
                     }
                 }
             }
+            if should_publish_closed {
+                self.publish_channel_closed_once(pubkey, channel_id, tx_hash);
+            }
         }
 
         self.peer_channel_index.remove_channel(pubkey, channel_id);
-        if !force {
-            // Bound deduplication set by retiring entries whose channels are durably closed
-            // and no longer have an active actor (#15).
-            if self.published_channel_closed.len() >= 256 {
-                let store = &self.store;
-                let channels = &self.channels;
-                self.published_channel_closed.retain(|(cid, _)| {
-                    channels.contains_key(cid)
-                        || store
-                            .get_channel_actor_state(cid)
-                            .is_some_and(|st| !matches!(st.state, ChannelState::Closed(_)))
-                });
-            }
-            if !already_durably_closed
-                && self
-                    .published_channel_closed
-                    .insert((*channel_id, tx_hash.clone()))
-            {
-                // Notify outside observers at most once per (channel_id, tx_hash).
-                self.network
-                    .send_message(FiberActorMessage::new_notification(
-                        NetworkServiceEvent::ChannelClosed(*pubkey, *channel_id, tx_hash.clone()),
-                    ))
-                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
-            }
-        }
         self.outpoint_channel_map
             .iter()
             .find_map(|(outpoint, id)| (id == channel_id).then(|| outpoint.clone()))
