@@ -133,7 +133,7 @@ impl SimulatedChain {
             builder = builder
                 .output(
                     CellOutput::new_builder()
-                        .capacity(Capacity::shannons(100_000 * 100_000_000).pack())
+                        .capacity(Capacity::shannons(500_000 * 100_000_000).pack())
                         .lock(lock.clone())
                         .build(),
                 )

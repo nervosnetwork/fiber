@@ -1,7 +1,7 @@
 //! In-memory CKB watchtower chain backend and settlement clock driver for Fiber DST.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use ckb_jsonrpc_types::{
@@ -50,14 +50,34 @@ const FEE_CELL_CAPACITY: u64 = 10_000 * 100_000_000;
 #[derive(Debug, Default)]
 pub(crate) struct SimulatedChainClock {
     settlement_epoch_ms: OnceLock<u64>,
-    max_chain_ms: AtomicU64,
+    monotonic_state: std::sync::Mutex<Option<(u64, u64)>>,
     watchtower_headers: RwLock<HashMap<H256, u64>>,
 }
 
 impl SimulatedChainClock {
     fn monotonic_chain_ms(&self) -> u64 {
         let raw = crate::scenario::unskewed_virtual_time_ms();
-        self.max_chain_ms.fetch_max(raw, Ordering::Relaxed).max(raw)
+        let mut guard = self
+            .monotonic_state
+            .lock()
+            .expect("simulated chain clock mutex");
+        match *guard {
+            None => {
+                *guard = Some((raw, raw));
+                raw
+            }
+            Some((last_raw, chain_ms)) => {
+                let next_chain_ms = if raw > last_raw {
+                    chain_ms.saturating_add(raw - last_raw)
+                } else {
+                    // Backward NTP step on the global virtual clock must never freeze
+                    // CKB block production on subsequent forward Turmoil ticks.
+                    chain_ms
+                };
+                *guard = Some((raw, next_chain_ms));
+                next_chain_ms
+            }
+        }
     }
 
     pub(crate) fn activate(&self) {
@@ -903,11 +923,17 @@ impl SimulatedNodeCellCollector {
             },
         };
         let mut chain = self.state.write().unwrap();
-        let matching_unlocked: usize = live_cells(&chain)
+        let matching: Vec<_> = live_cells(&chain)
             .into_iter()
             .filter(|cell| !self.locked.contains(&cell.out_point) && query.match_cell(cell, u64::MAX))
-            .count();
-        if matching_unlocked >= 2 {
+            .collect();
+        let matching_capacity: u64 = matching
+            .iter()
+            .fold(0u64, |sum, c| sum.saturating_add(c.output.capacity().unpack()));
+        let need_capacity = query
+            .min_total_capacity
+            .max(500_000 * 100_000_000);
+        if matching.len() >= 2 && matching_capacity >= need_capacity {
             return;
         }
         self.clock.activate();
@@ -932,13 +958,13 @@ impl SimulatedNodeCellCollector {
                 .build();
             chain.mint_genesis_tx(tx);
         } else {
-            // Mint 8 deterministic CKB cells (100_000 CKB each).
+            // Mint 8 deterministic CKB cells (500_000 CKB each).
             let mut builder = TransactionBuilder::default();
             for _ in 0..8 {
                 builder = builder
                     .output(
                         CellOutput::new_builder()
-                            .capacity(Capacity::shannons(100_000 * 100_000_000).pack())
+                            .capacity(Capacity::shannons(500_000 * 100_000_000).pack())
                             .lock(lock.clone())
                             .build(),
                     )
