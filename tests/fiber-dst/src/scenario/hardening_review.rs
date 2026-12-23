@@ -895,8 +895,9 @@ impl Driver {
         let open_material = poll_ready(signer.channel_open_material(false))
             .map_err(|e| anyhow::anyhow!("channel_open_material: {e}"))?;
 
-        let node0_key = Privkey::from([1u8; 32]);
-        let wallet_lock = SimulatedChain::wallet_lock_script(node0_key);
+        let external_key = Privkey::from([0x99u8; 32]);
+        let wallet_lock = SimulatedChain::wallet_lock_script(external_key.clone());
+        self.runtime.chain.ensure_wallet_funded(&wallet_lock);
         let open_reply = self.runtime.request(0, |reply| {
             FiberActorCommand::OpenChannelWithExternalFunding(
                 OpenChannelWithExternalFundingCommand {
@@ -939,10 +940,10 @@ impl Driver {
         )?;
         let temp_ch = open_resp.channel_id;
         let unsigned_tx: Transaction = open_resp.unsigned_funding_tx;
-        let signed_tx = unsigned_tx
-            .as_advanced_builder()
-            .set_witnesses(vec![ckb_types::packed::Bytes::default()])
-            .build()
+        let signed_tx = self
+            .runtime
+            .chain
+            .sign_secp256k1_tx(unsigned_tx.into_view(), &external_key)?
             .data();
 
         // Approve opening on the standalone SDK signer once the first commitment signing request
