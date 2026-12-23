@@ -523,9 +523,8 @@ impl SendPaymentCommand {
                 return Err("keysend payment should not have payment_hash".to_string());
             }
             // generate a random preimage for keysend payment
-            let mut rng = rand::rng();
             let mut result = [0u8; 32];
-            rng.fill(&mut result[..]);
+            crate::with_random(|rng| rng.fill(&mut result));
             let preimage: Hash256 = result.into();
             // use the default payment hash algorithm here for keysend payment
             let payment_hash: Hash256 = blake2b_256(preimage).into();

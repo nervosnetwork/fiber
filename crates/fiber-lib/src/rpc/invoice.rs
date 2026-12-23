@@ -491,8 +491,7 @@ where
                 {
                     return error("Node does not support MPP, please enable MPP feature");
                 }
-                let mut rng = rand::rng();
-                let payment_secret: [u8; 32] = rng.random();
+                let payment_secret: [u8; 32] = crate::with_random(|rng| rng.random());
                 invoice_builder = invoice_builder.payment_secret(payment_secret.into());
             }
         };
