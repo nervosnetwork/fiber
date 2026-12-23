@@ -1169,7 +1169,7 @@ impl Driver {
                 expires_at_ms: now_ms + 3_600_000,
                 min_tlc_expiry_delta_ms: 1_000,
                 max_tlc_expiry_ms: now_ms
-                    + fnn::fiber_types::MAX_PAYMENT_TLC_EXPIRY_LIMIT
+                    + fnn::fiber::config::MAX_PAYMENT_TLC_EXPIRY_LIMIT
                     + 3_600_000,
             }),
         )
