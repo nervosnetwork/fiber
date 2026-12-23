@@ -100,15 +100,15 @@ impl Driver {
             Ok(s.runtime.channel_online(0, 1, &channel).then_some(()))
         })?;
 
-        // Fill both TLC slots with manual hold invoices.
+        // Fill both TLC slots with manual hold invoices (B -> A, where A's inbound limit is 2).
         let mut holds = Vec::new();
         for idx in 1u8..=2 {
             let preimage = Hash256::from([0x90 + idx; 32]);
             let hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
             let amount = 200 * 100_000_000;
-            let inv = self.create_public_hold_invoice(1, amount, hash)?;
+            let inv = self.create_public_hold_invoice(0, amount, hash)?;
             let sent = self.pay(
-                0,
+                1,
                 SendPaymentCommand {
                     invoice: Some(inv),
                     ..Default::default()
@@ -116,19 +116,19 @@ impl Driver {
             )?;
             ensure!(sent == hash);
             self.until("hold TLC fills slot", |s| {
-                Ok((s.runtime.store(1)?.get_invoice_status(&hash)
+                Ok((s.runtime.store(0)?.get_invoice_status(&hash)
                     == Some(CkbInvoiceStatus::Received))
                 .then_some(()))
             })?;
             holds.push((hash, preimage));
         }
 
-        // 3rd concurrent payment must fail due to full TLC slots (`TlcNumberExceedLimit`).
+        // 3rd concurrent payment (B -> A) must fail due to full TLC slots (`TlcNumberExceedLimit`).
         let third_pre = Hash256::from([0x93; 32]);
         let third_hash: Hash256 = HashAlgorithm::CkbHash.hash(third_pre).into();
-        let third_inv = self.create_public_hold_invoice(1, 200 * 100_000_000, third_hash)?;
+        let third_inv = self.create_public_hold_invoice(0, 200 * 100_000_000, third_hash)?;
         let sent_third = self.pay(
-            0,
+            1,
             SendPaymentCommand {
                 invoice: Some(third_inv),
                 ..Default::default()
@@ -137,7 +137,7 @@ impl Driver {
         ensure!(sent_third == third_hash);
         let third_status = self.until("3rd payment fails when slots full", |s| {
             Ok(s.runtime
-                .payment_status(0, third_hash)
+                .payment_status(1, third_hash)
                 .filter(|st| matches!(st, PaymentStatus::Failed | PaymentStatus::Success)))
         })?;
         ensure!(
@@ -145,9 +145,9 @@ impl Driver {
             "PR #1904: expected 3rd payment to fail when max_tlc_number_in_flight=2 is full, got {third_status:?}"
         );
 
-        // Settle both hold TLCs to free both slots.
+        // Settle both hold TLCs on A to free both slots.
         for (hash, preimage) in holds {
-            let mut settle_reply = self.runtime.request(1, |reply| {
+            let mut settle_reply = self.runtime.request(0, |reply| {
                 FiberActorCommand::SettleInvoice(hash, preimage, reply)
             })?;
             self.until("settle slot-filling hold", |_| {
@@ -156,18 +156,18 @@ impl Driver {
                     .map_err(|e| anyhow::anyhow!("settle hold: {e:?}"))
             })?;
             self.until("slot-filling payment succeeds", |s| {
-                Ok((s.runtime.payment_status(0, hash) == Some(PaymentStatus::Success))
+                Ok((s.runtime.payment_status(1, hash) == Some(PaymentStatus::Success))
                     .then_some(()))
             })?;
         }
 
-        // Immediately send a 4th payment of the SAME amount over the same route.
+        // Immediately send a 4th payment (B -> A) of the SAME amount over the same route.
         // Without PR #1904, PaymentHistory blackholes the channel as a liquidity failure.
         let fourth_pre = Hash256::from([0x94; 32]);
         let fourth_hash: Hash256 = HashAlgorithm::CkbHash.hash(fourth_pre).into();
-        let fourth_inv = self.create_public_hold_invoice(1, 200 * 100_000_000, fourth_hash)?;
+        let fourth_inv = self.create_public_hold_invoice(0, 200 * 100_000_000, fourth_hash)?;
         let sent_fourth = self.pay(
-            0,
+            1,
             SendPaymentCommand {
                 invoice: Some(fourth_inv),
                 ..Default::default()
@@ -175,10 +175,10 @@ impl Driver {
         )?;
         ensure!(sent_fourth == fourth_hash);
         let fourth_reached = self.until("4th payment reaches payee after slot release", |s| {
-            if s.runtime.payment_status(0, fourth_hash) == Some(PaymentStatus::Failed) {
+            if s.runtime.payment_status(1, fourth_hash) == Some(PaymentStatus::Failed) {
                 return Ok(Some(false));
             }
-            Ok((s.runtime.store(1)?.get_invoice_status(&fourth_hash)
+            Ok((s.runtime.store(0)?.get_invoice_status(&fourth_hash)
                 == Some(CkbInvoiceStatus::Received))
             .then_some(true))
         })?;
@@ -186,7 +186,7 @@ impl Driver {
             fourth_reached,
             "PR #1904: 4th payment failed immediately after TLC slots freed (route was erroneously blackholed in PaymentHistory)"
         );
-        let mut settle4 = self.runtime.request(1, |reply| {
+        let mut settle4 = self.runtime.request(0, |reply| {
             FiberActorCommand::SettleInvoice(fourth_hash, fourth_pre, reply)
         })?;
         self.until("settle 4th payment", |_| {
@@ -195,7 +195,7 @@ impl Driver {
                 .map_err(|e| anyhow::anyhow!("settle 4th: {e:?}"))
         })?;
         self.until("4th payment succeeds", |s| {
-            Ok((s.runtime.payment_status(0, fourth_hash) == Some(PaymentStatus::Success))
+            Ok((s.runtime.payment_status(1, fourth_hash) == Some(PaymentStatus::Success))
                 .then_some(()))
         })?;
 
@@ -452,8 +452,8 @@ impl Driver {
                 .map_err(|e| anyhow::anyhow!("settle: {e:?}"))
         })?;
 
-        self.until("A has locally removed TLC before GC", |s| {
-            let has_removed_tlc = s.runtime.channel(0, &ch).is_some_and(|st| {
+        self.until("B has locally removed TLC before GC", |s| {
+            let has_removed_tlc = s.runtime.channel(1, &ch).is_some_and(|st| {
                 st.tlc_state
                     .all_tlcs()
                     .any(|t| t.payment_hash == hash && t.applied_flags.contains(AppliedFlags::REMOVE))
@@ -461,18 +461,18 @@ impl Driver {
             Ok(has_removed_tlc.then_some(()))
         })?;
 
-        // Query real ChannelRpcServerImpl::list_channels on A while the removed TLC is still in
+        // Query real ChannelRpcServerImpl::list_channels on B while the removed TLC is still in
         // `tlc_state` (not yet GC'd).
-        let store0 = self.runtime.store(0)?;
-        let actor0 = self
+        let store1 = self.runtime.store(1)?;
+        let actor1 = self
             .runtime
             .nodes
             .borrow()
-            .get(0)
+            .get(1)
             .and_then(|slot| slot.node.as_ref())
             .map(|n| n.actor.clone())
-            .context("node 0 actor missing")?;
-        let rpc = ChannelRpcServerImpl::new(actor0, store0);
+            .context("node 1 actor missing")?;
+        let rpc = ChannelRpcServerImpl::new(actor1, store1);
         let list_res = {
             let ext = jsonrpsee::Extensions::new();
             let fut = rpc.list_channels(

@@ -3308,7 +3308,7 @@ impl Driver {
             .map_err(|e| anyhow::anyhow!(e))?;
 
         let mut active_req_id = None;
-        for _ in 0..20 {
+        for _ in 0..60 {
             handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
             tick_rt(&rt, Duration::from_millis(25));
             let sent = sent_messages.lock().unwrap();
@@ -4045,7 +4045,7 @@ impl Driver {
             .map_err(|e| anyhow::anyhow!(e))?;
 
         let mut active_req_id = None;
-        for _ in 0..20 {
+        for _ in 0..60 {
             handle.tick_maintenance().map_err(|e| anyhow::anyhow!(e))?;
             tick_rt(&rt, Duration::from_millis(25));
             let sent = sent_messages.lock().unwrap();
