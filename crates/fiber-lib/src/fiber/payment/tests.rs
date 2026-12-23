@@ -1554,3 +1554,229 @@ async fn test_partial_coverage_exhausted_mpp_failure_persists_failed_on_first_an
     network.stop(None);
     network_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn test_restart_recovers_mpp_replacement_shard_when_failed_channel_stays_offline() {
+    use crate::fiber::channel::ProcessingChannelError;
+    use crate::fiber::PaymentStatus;
+    use crate::gen_rand_sha256_hash;
+    use crate::invoice::{Currency, InvoiceBuilder};
+    use crate::tests::{
+        establish_channel_between_nodes, wait_for_network_graph_update, ChannelParameters,
+        NetworkNode,
+    };
+    use ckb_types::packed::OutPoint;
+    use fiber_types::{
+        Attempt, AttemptStatus, HashAlgorithm, PaymentSession, SessionRoute, SessionRouteNode,
+        TlcErr, TlcErrorCode,
+    };
+    use ractor::{Actor, ActorProcessingErr, ActorRef};
+
+    struct RetryMailbox;
+    #[ractor::async_trait]
+    impl Actor for RetryMailbox {
+        type Msg = PaymentActorMessage;
+        type State = ();
+        type Arguments = ();
+        async fn pre_start(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            _args: Self::Arguments,
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+    }
+
+    let mut payer = NetworkNode::new().await;
+    let mut peer_offline = NetworkNode::new().await;
+    let mut peer_unrelated = NetworkNode::new().await;
+    let mut payee = NetworkNode::new().await;
+
+    payer.connect_to(&mut peer_offline).await;
+    payer.connect_to(&mut peer_unrelated).await;
+    payer.connect_to(&mut payee).await;
+
+    let (ch1_id, _) = establish_channel_between_nodes(
+        &mut payer,
+        &mut peer_offline,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: 100_000_000_000,
+            node_b_funding_amount: 11_800_000_000,
+            ..Default::default()
+        },
+    )
+    .await;
+    let (_ch_unrelated_id, _) = establish_channel_between_nodes(
+        &mut payer,
+        &mut peer_unrelated,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: 100_000_000_000,
+            node_b_funding_amount: 11_800_000_000,
+            ..Default::default()
+        },
+    )
+    .await;
+    let (ch2_id, _) = establish_channel_between_nodes(
+        &mut payer,
+        &mut payee,
+        ChannelParameters {
+            public: true,
+            node_a_funding_amount: 100_000_000_000,
+            node_b_funding_amount: 11_800_000_000,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for_network_graph_update(&payer, 3).await;
+
+    let ch1_outpoint = payer
+        .get_channel_actor_state(ch1_id)
+        .get_funding_transaction_outpoint()
+        .expect("ch1 has funding outpoint");
+    let ch2_outpoint = payer
+        .get_channel_actor_state(ch2_id)
+        .get_funding_transaction_outpoint()
+        .expect("ch2 has funding outpoint");
+
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash = HashAlgorithm::CkbHash.hash(preimage).into();
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(1000))
+        .payment_hash(payment_hash)
+        .allow_mpp(true)
+        .payment_secret(gen_rand_sha256_hash())
+        .build_with_sign(|hash| {
+            secp256k1::SECP256K1.sign_ecdsa_recoverable(hash, &payee.private_key.0)
+        })
+        .unwrap();
+    payee.insert_invoice(invoice.clone(), Some(preimage));
+
+    let request = super::SendPaymentCommand {
+        target_pubkey: Some(payee.pubkey),
+        invoice: Some(invoice.to_string()),
+        max_parts: Some(4),
+        allow_self_payment: false,
+        ..Default::default()
+    }
+    .build_send_payment_data(Currency::Fibd)
+    .unwrap();
+    let mut session = PaymentSession::new_session(&payer.store, request, 12);
+    payer.store.insert_payment_session(session.clone());
+
+    let attempt = Attempt {
+        id: 1,
+        payment_hash,
+        hash: payment_hash,
+        try_limit: 3,
+        tried_times: 4,
+        status: AttemptStatus::Inflight,
+        route: SessionRoute {
+            nodes: vec![
+                SessionRouteNode {
+                    pubkey: payer.pubkey,
+                    amount: 1000,
+                    channel_outpoint: ch1_outpoint,
+                },
+                SessionRouteNode {
+                    pubkey: payee.pubkey,
+                    amount: 1000,
+                    channel_outpoint: OutPoint::default(),
+                },
+            ],
+        },
+        route_hops: vec![],
+        session_key: [13u8; 32],
+        preimage: None,
+        created_at: 0,
+        last_updated_at: 0,
+        last_error: None,
+        upstream_tlc_key: None,
+    };
+    payer.store.insert_attempt(attempt.clone());
+    session.append_attempt(attempt.clone());
+
+    // Fail attempt 1 on ch1 so the MPP session stays Created with a persisted Failed shard,
+    // then drop the mailbox before its 20ms replacement-shard timer fires.
+    let (mailbox, mailbox_task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
+    let actor = PaymentActor::new(
+        payer.store.clone(),
+        payer.network_graph.clone(),
+        FiberActorRef::from_network(&payer.network_actor),
+    );
+    let mut state = PaymentActorState::new(PaymentActorArguments {
+        session_key: payment_hash.into(),
+        init_command: PaymentActorMessage::TlcUpdated,
+    });
+    let retryable_err = TlcErr::new_node_fail(TlcErrorCode::TemporaryNodeFailure, payer.pubkey);
+    actor
+        .handle_add_tlc_result_event(
+            mailbox.clone(),
+            &mut state,
+            Some(attempt.id),
+            Err((
+                ProcessingChannelError::InvalidState("simulated retryable add failure".to_owned()),
+                retryable_err,
+            )),
+        )
+        .await;
+    mailbox.stop(None);
+    mailbox_task.await.unwrap();
+
+    assert_eq!(
+        payer.store.get_attempt(payment_hash, 1).unwrap().status,
+        AttemptStatus::Failed
+    );
+    assert_eq!(
+        payer
+            .store
+            .get_payment_session(payment_hash)
+            .unwrap()
+            .status,
+        PaymentStatus::Created
+    );
+
+    // Keep peer_offline stopped across payer restart, and keep payee offline while
+    // peer_unrelated reconnects FIRST to verify an unrelated ChannelReady does NOT
+    // prematurely drain recovery or fail the payment; then start and connect healthy payee (ch2).
+    peer_offline.stop().await;
+    payee.stop().await;
+    payer.stop().await;
+    payer.start().await;
+    payer.connect_to(&mut peer_unrelated).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        payer
+            .store
+            .get_payment_session(payment_hash)
+            .unwrap()
+            .status,
+        PaymentStatus::Created,
+        "unrelated ChannelReady must not prematurely fail recovering MPP session"
+    );
+
+    payee.start().await;
+    payer.connect_to(&mut payee).await;
+
+    payer.wait_until_success(payment_hash).await;
+    payer.wait_until_no_inflight_payments().await;
+    let attempts = payer.store.get_attempts(payment_hash);
+    let succeeded_total: u128 = attempts
+        .iter()
+        .filter(|a| a.status == AttemptStatus::Success)
+        .filter_map(|a| a.route.nodes.last().map(|n| n.amount))
+        .sum();
+    assert_eq!(
+        succeeded_total, 1000,
+        "expected total succeeded amount to equal invoice amount without overpayment, got {attempts:?}"
+    );
+    assert!(
+        attempts.iter().any(|a| {
+            a.id > 1
+                && a.status == AttemptStatus::Success
+                && a.first_hop_channel_outpoint_eq(&ch2_outpoint)
+        }),
+        "expected replacement shard to failover over healthy ch2 while ch1 stays offline, got {attempts:?}"
+    );
+}

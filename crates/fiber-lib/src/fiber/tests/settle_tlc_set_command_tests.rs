@@ -3243,3 +3243,92 @@ fn test_expire_received_invoice_rejects_expiring_inconsistent_mpp_shard() {
         Some(CkbInvoiceStatus::Expired)
     );
 }
+
+#[test]
+fn test_expire_received_invoice_rejects_mismatched_asset_or_hash_hold_tlc() {
+    use ckb_types::packed::Script;
+    use ckb_types::prelude::*;
+
+    let now = now_timestamp_as_millis_u64();
+    let future_expiry = now + 10_000_000;
+
+    // Case 1: MPP invoice with two valid CKB shards + one mismatched-UDT hold row.
+    let payment_hash = gen_rand_sha256_hash();
+    let invoice = create_test_invoice(payment_hash, Some(1000), true);
+
+    let ch1 = gen_rand_sha256_hash();
+    let ch2 = gen_rand_sha256_hash();
+    let ch3 = gen_rand_sha256_hash();
+
+    let mut st1 = create_test_channel_state_with_tlc(ch1, 1, 500, payment_hash, Some(1000));
+    st1.tlc_state.received_tlcs.tlcs[0].expiry = future_expiry;
+    let mut st2 = create_test_channel_state_with_tlc(ch2, 2, 500, payment_hash, Some(1000));
+    st2.tlc_state.received_tlcs.tlcs[0].expiry = future_expiry;
+    let mut st3 = create_test_channel_state_with_tlc(ch3, 3, 100, payment_hash, Some(1000));
+    st3.funding_udt_type_script = Some(Script::new_builder().args([1u8].pack()).build());
+    st3.tlc_state.received_tlcs.tlcs[0].expiry = future_expiry;
+
+    let store = MockStore::new()
+        .with_invoice(invoice, CkbInvoiceStatus::Received)
+        .with_channel_state(st1)
+        .with_channel_state(st2)
+        .with_channel_state(st3)
+        .with_hold_tlc(payment_hash, ch1, 1)
+        .with_hold_tlc(payment_hash, ch2, 2)
+        .with_hold_tlc(payment_hash, ch3, 3);
+
+    // Negative control: if the mismatched hold row is already excluded via `in_flight_fails`,
+    // the remaining valid shards still cover the invoice and must NOT expire it.
+    assert!(!expire_received_invoice_if_unfulfillable_with_options(
+        &store,
+        payment_hash,
+        &SettleTlcOptions {
+            in_flight_fails: HashSet::from([(ch3, 3)]),
+            ..default_settle_tlc_options()
+        },
+    ));
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Received)
+    );
+
+    // Without exclusion, the mismatched UDT hold row causes `SettleTlcSetCommand` to reject the
+    // whole set, so `expire_received_invoice_if_unfulfillable` must expire it before preimage
+    // disclosure.
+    assert!(expire_received_invoice_if_unfulfillable(
+        &store,
+        payment_hash
+    ));
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Expired)
+    );
+
+    // Case 2: Non-MPP invoice with one valid CkbHash hold row + one Sha256 hold row.
+    let payment_hash2 = gen_rand_sha256_hash();
+    let invoice2 = create_test_invoice(payment_hash2, Some(1000), false);
+    let ch4 = gen_rand_sha256_hash();
+    let ch5 = gen_rand_sha256_hash();
+
+    let mut st4 = create_test_channel_state_with_tlc(ch4, 4, 1000, payment_hash2, None);
+    st4.tlc_state.received_tlcs.tlcs[0].expiry = future_expiry;
+    let mut st5 = create_test_channel_state_with_tlc(ch5, 5, 1000, payment_hash2, None);
+    st5.tlc_state.received_tlcs.tlcs[0].expiry = future_expiry;
+    st5.tlc_state.received_tlcs.tlcs[0].hash_algorithm = HashAlgorithm::Sha256;
+
+    let store2 = MockStore::new()
+        .with_invoice(invoice2, CkbInvoiceStatus::Received)
+        .with_channel_state(st4)
+        .with_channel_state(st5)
+        .with_hold_tlc(payment_hash2, ch4, 4)
+        .with_hold_tlc(payment_hash2, ch5, 5);
+
+    assert!(expire_received_invoice_if_unfulfillable(
+        &store2,
+        payment_hash2
+    ));
+    assert_eq!(
+        store2.get_invoice_status(&payment_hash2),
+        Some(CkbInvoiceStatus::Expired)
+    );
+}

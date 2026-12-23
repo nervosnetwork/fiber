@@ -2038,6 +2038,7 @@ where
                 .collect(),
             last_channel_ready_scan: Default::default(),
             pending_channel_ready_retry_scans: Default::default(),
+            pending_mpp_recovery_sessions: Default::default(),
             pending_remove_tlcs: Default::default(),
             inflight_tracers: Default::default(),
             published_channel_closed: Default::default(),
@@ -2418,6 +2419,7 @@ where
             }
             event @ (FiberActorEvent::ResumePaymentAfterClosedChannel(..)
             | FiberActorEvent::RetrySendPayment(..)
+            | FiberActorEvent::RetryPendingPaymentsForChannel(..)
             | FiberActorEvent::AddTlcResult(..)
             | FiberActorEvent::OwnedChannelUpdateEvent(..)
             | FiberActorEvent::PaymentSucceeded(..)
@@ -2489,18 +2491,6 @@ where
                     &channel_id, &tx_hash, &pubkey
                 );
             }
-            FiberActorEvent::RetryPendingPaymentsForChannel(channel_outpoint) => {
-                if state
-                    .pending_channel_ready_retry_scans
-                    .remove(&channel_outpoint)
-                    && state.outpoint_channel_map.contains_key(&channel_outpoint)
-                {
-                    state
-                        .last_channel_ready_scan
-                        .insert(channel_outpoint.clone(), now_timestamp_as_millis_u64());
-                    state.retry_pending_payments_for_channel(&myself, &channel_outpoint);
-                }
-            }
             FiberActorEvent::ExternalFundingTxReady(channel_id, funding_tx) => {
                 if let Some(mut opening) = state.store.get_tenant_channel_opening(&channel_id) {
                     if opening.result.is_none() {
@@ -2565,6 +2555,20 @@ where
                     PaymentActorMessage::RetrySendPayment(attempt_id),
                 ))
                 .await;
+            }
+            FiberActorEvent::RetryPendingPaymentsForChannel(channel_outpoint) => {
+                if state
+                    .pending_channel_ready_retry_scans
+                    .remove(&channel_outpoint)
+                    && state.outpoint_channel_map.contains_key(&channel_outpoint)
+                {
+                    state
+                        .last_channel_ready_scan
+                        .insert(channel_outpoint.clone(), now_timestamp_as_millis_u64());
+                    state.retry_pending_payments_for_channel(&myself, &channel_outpoint);
+                    self.resume_pending_mpp_recovery_sessions(&myself, state)
+                        .await;
+                }
             }
             FiberActorEvent::AddTlcResult(
                 session_key,
@@ -2653,6 +2657,8 @@ where
                 ) {
                     ChannelReadyRetryScanDecision::ScanNow => {
                         state.retry_pending_payments_for_channel(&myself, &channel_outpoint);
+                        self.resume_pending_mpp_recovery_sessions(&myself, state)
+                            .await;
                     }
                     ChannelReadyRetryScanDecision::ScheduleTrailing(delay) => {
                         let ch_outpoint = channel_outpoint.clone();
@@ -5476,19 +5482,22 @@ where
                 if !has_preimage
                     && self.reconcile_received_invoice_expiry(myself, state, payment_hash)
                 {
-                    // Fall through with the updated `Expired` status so restart recovery
-                    // (`rearm_timeouts == true`) immediately dispatches `SettleHoldTlcSet` and
-                    // runtime sweeps still check `hold_expire_at`.
+                    // Fall through with the updated `Expired` status so both restart recovery
+                    // and runtime periodic sweeps immediately dispatch `SettleHoldTlcSet`
+                    // instead of leaving remaining healthy sibling shards locked until
+                    // `hold_expire_at`.
                     invoice_status = Some(CkbInvoiceStatus::Expired);
                 } else {
                     continue;
                 }
             }
-            // Always retry `Cancelled` holds (including periodic sweeps after transient channel
-            // errors during `cancel_invoice`), and clean up `Expired` holds on restart recovery.
-            if invoice_status == Some(CkbInvoiceStatus::Cancelled)
-                || (rearm_timeouts && invoice_status == Some(CkbInvoiceStatus::Expired))
-            {
+            // Always retry `Cancelled` and `Expired` holds (including periodic runtime sweeps
+            // after a manual hold invoice becomes irrevocably expired or after transient channel
+            // errors during `cancel_invoice`) so remaining sibling shards are released promptly.
+            if matches!(
+                invoice_status,
+                Some(CkbInvoiceStatus::Cancelled | CkbInvoiceStatus::Expired)
+            ) {
                 myself
                     .send_message(FiberActorMessage::new_command(
                         FiberActorCommand::SettleHoldTlcSet(payment_hash),
@@ -5537,6 +5546,88 @@ where
         }
         if rearm_timeouts {
             self.reconcile_received_invoices_without_holds(myself, state);
+        }
+    }
+
+    async fn resume_pending_mpp_recovery_sessions(
+        &self,
+        myself: &FiberActorRef,
+        state: &mut FiberActorState<S, C>,
+    ) {
+        if state.pending_mpp_recovery_sessions.is_empty() {
+            return;
+        }
+        let mut graph = self.network_graph.write().await;
+        graph.load_from_store();
+        let source = graph.get_source_pubkey();
+        let base_stats = graph.channel_stats();
+
+        // Exclude currently-offline local channels so an unrelated ChannelReady (e.g. wrong
+        // asset, zero outbound liquidity, or no route to payee) does not prematurely wake a
+        // recovering MPP session and cause PaymentActor to blacklist/fail before the healthy
+        // routing channel finishes reconnecting.
+        let mut online_only_stats = crate::fiber::graph::GraphChannelStat::new(Some(base_stats));
+        for channel_info in graph.get_channels_by_peer(source) {
+            let out_point = channel_info.out_point();
+            if !state
+                .outpoint_channel_map
+                .get(out_point)
+                .is_some_and(|ch_id| state.is_channel_online(ch_id))
+            {
+                let sent_node = if channel_info.node1 == source {
+                    crate::fiber::history::SentNode::Node1
+                } else {
+                    crate::fiber::history::SentNode::Node2
+                };
+                online_only_stats.add_channel(out_point, sent_node, u128::MAX);
+            }
+        }
+
+        let candidates: Vec<_> = state
+            .pending_mpp_recovery_sessions
+            .iter()
+            .copied()
+            .collect();
+        for session_key in candidates {
+            let Some(session) = self.store.get_payment_session(session_key) else {
+                state.pending_mpp_recovery_sessions.remove(&session_key);
+                continue;
+            };
+            if !crate::fiber::payment::can_recover_failed_mpp_attempt(&session) {
+                state.pending_mpp_recovery_sessions.remove(&session_key);
+                continue;
+            }
+            let remain_amount = session.remain_amount();
+            if remain_amount == 0 {
+                state.pending_mpp_recovery_sessions.remove(&session_key);
+                continue;
+            }
+            let path_max = graph
+                .find_path_max_capacity(&crate::fiber::graph::SendPaymentState::with_channel_stats(
+                    session.request.clone(),
+                    online_only_stats.clone(),
+                ))
+                .ok()
+                .unwrap_or(0);
+            let can_route_online = path_max
+                .checked_mul(session.max_parts() as u128)
+                .is_some_and(|cap| cap >= remain_amount);
+            if !can_route_online {
+                continue;
+            }
+            state.pending_mpp_recovery_sessions.remove(&session_key);
+            debug!(
+                "Resuming MPP payment {:?} after online route capacity became ready",
+                session_key
+            );
+            if let Err(err) = myself.send_message(FiberActorMessage::new_event(
+                FiberActorEvent::RetrySendPayment(session_key, None),
+            )) {
+                debug!(
+                    "Failed to register MPP payment recovery for {:?}: {:?}",
+                    session_key, err
+                );
+            }
         }
     }
 
@@ -7906,6 +7997,10 @@ pub struct FiberActorState<S, C> {
 
     last_channel_ready_scan: HashMap<OutPoint, u64>,
     pending_channel_ready_retry_scans: HashSet<OutPoint>,
+    // Recoverable MPP sessions whose failed shard was persisted on an open channel before
+    // restart; resumed as soon as any channel becomes `ChannelReady` so failover does not wait
+    // for the failed first-hop peer to come back online.
+    pending_mpp_recovery_sessions: HashSet<PaymentSessionKey>,
     // RemoveTlc commands awaiting a live ChannelActor response.
     pending_remove_tlcs: HashMap<(Hash256, u64), PendingRemoveTlcKind>,
     // Active in-flight CKB tx tracers by tx_hash. Stores actor refs so
@@ -8560,7 +8655,7 @@ where
     }
 
     fn retry_pending_payments_for_channel(
-        &self,
+        &mut self,
         myself: &FiberActorRef,
         channel_outpoint: &OutPoint,
     ) {
@@ -8568,6 +8663,8 @@ where
             .store
             .get_pending_attempts_by_channel_outpoint(channel_outpoint)
         {
+            self.pending_mpp_recovery_sessions
+                .remove(&attempt.session_key());
             debug!(
                 "Retrying payment attempt {:?} for channel {:?} reestablished",
                 attempt.payment_hash, channel_outpoint
@@ -10281,6 +10378,16 @@ where
                                 ),
                             ));
                         }
+                    }
+                }
+            } else if let Some(outpoint) = channel_actor_state.get_funding_transaction_outpoint() {
+                for attempt in self
+                    .store
+                    .get_pending_attempts_by_channel_outpoint(&outpoint)
+                {
+                    if attempt.is_failed() {
+                        self.pending_mpp_recovery_sessions
+                            .insert(attempt.session_key());
                     }
                 }
             }

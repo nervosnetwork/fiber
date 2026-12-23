@@ -773,6 +773,7 @@ where
     // `SettleTlcSetCommand::verify` (`make_sttlement_context`).
     let mut first_live_total: Option<Option<u128>> = None;
     let mut has_inconsistent_live_total = false;
+    let mut has_mismatched_asset_or_hash = false;
 
     for hold in store.get_payment_hold_tlcs(payment_hash) {
         if options
@@ -788,6 +789,11 @@ where
             continue;
         };
         if !tlc_matches_invoice_asset_and_hash(&state, tlc, &invoice) {
+            // `SettleTlcSetCommand::verify_tlc_asset_and_hash_algorithm` rejects the entire set
+            // whenever any live hold TLC mismatches the invoice's UDT asset or hash algorithm.
+            // Mirror that check here so `settle_invoice` never discloses a preimage for a set
+            // that settlement will immediately reject.
+            has_mismatched_asset_or_hash = true;
             continue;
         }
         match first_live_total {
@@ -851,7 +857,9 @@ where
         }
     }
 
-    let still_fulfillable = if invoice.allow_mpp() {
+    let still_fulfillable = if has_mismatched_asset_or_hash {
+        false
+    } else if invoice.allow_mpp() {
         // Match `SettleTlcSetCommand`'s MPP consistency & non-zero amount checks so
         // `settle_invoice` never discloses a preimage for a set that `SettleReceivedHoldTlcSet`
         // will immediately reject.

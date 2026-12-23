@@ -672,3 +672,180 @@ async fn settle_invoice_respects_configured_watchtower_check_interval_seconds() 
         Some(CkbInvoiceStatus::Expired)
     );
 }
+
+#[tokio::test]
+async fn test_runtime_sweep_releases_sibling_holds_of_expired_received_mpp_invoice() {
+    use crate::fiber::types::HoldTlc;
+    use crate::gen_rand_sha256_hash;
+    use crate::invoice::{CkbInvoiceStatus, Currency, InvoiceBuilder};
+    use crate::tests::create_nodes_with_established_channel;
+    use ckb_types::packed::Script;
+    use fiber_types::{
+        AppliedFlags, CommitmentNumbers, HashAlgorithm, InboundTlcStatus, TLCId, TlcInfo, TlcStatus,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct CaptureActor;
+    #[ractor::async_trait]
+    impl Actor for CaptureActor {
+        type Msg = NetworkActorMessage;
+        type State = (
+            Arc<Mutex<Vec<NetworkActorMessage>>>,
+            Arc<tokio::sync::Notify>,
+        );
+        type Arguments = (
+            Arc<Mutex<Vec<NetworkActorMessage>>>,
+            Arc<tokio::sync::Notify>,
+        );
+
+        async fn pre_start(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            args: Self::Arguments,
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(args)
+        }
+
+        async fn handle(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            state: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            state.0.lock().unwrap().push(message);
+            state.1.notify_one();
+            Ok(())
+        }
+    }
+
+    let (node, node_b, ch2) =
+        create_nodes_with_established_channel(100_000_000_000, 100_000_000_000, false).await;
+    let store = node.store.clone();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let (capture_ref, capture_task) =
+        Actor::spawn(None, CaptureActor, (captured.clone(), notify.clone()))
+            .await
+            .unwrap();
+    let myself = FiberActorRef::from_network(&capture_ref);
+    let core = FiberActorCore::new(
+        mpsc::channel(1).0,
+        node.chain_actor.clone(),
+        store.clone(),
+        None,
+        node.network_graph.clone(),
+        node.chain_client.clone(),
+    );
+    let config = FiberConfig::default();
+    let actor_state = core.build_actor_state(
+        &config,
+        FiberActorStateArgs {
+            private_key: Privkey::from_slice(&[7u8; 32]),
+            entropy: [9u8; 32],
+            default_shutdown_script: Script::default(),
+            network: myself.clone(),
+            peer_channel_index: PeerChannelIndex::default(),
+            features: FeatureVector::default(),
+        },
+    );
+
+    let preimage = gen_rand_sha256_hash();
+    let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
+    let invoice = InvoiceBuilder::new(Currency::Fibb)
+        .amount(Some(1000))
+        .payment_hash(payment_hash)
+        .hash_algorithm(HashAlgorithm::CkbHash)
+        .allow_mpp(true)
+        .payment_secret(gen_rand_sha256_hash())
+        .expiry_time(std::time::Duration::from_secs(3600))
+        .build_with_sign(|hash| {
+            let sk = secp256k1::SecretKey::from_slice(&[1u8; 32]).unwrap();
+            secp256k1::Secp256k1::new().sign_ecdsa_recoverable(hash, &sk)
+        })
+        .unwrap();
+    store.insert_invoice(invoice, None).unwrap();
+    store
+        .update_invoice_status(&payment_hash, CkbInvoiceStatus::Received)
+        .unwrap();
+
+    // Only one partial shard (500 < 1000) remains on open ch2 with hold_expire_at 1 hour away.
+    let one_hour_later = now_timestamp_as_millis_u64() + 3_600_000;
+    let mut ch2_state = node_b.get_channel_actor_state(ch2);
+    ch2_state.tlc_state.received_tlcs.tlcs.push(TlcInfo {
+        status: TlcStatus::Inbound(InboundTlcStatus::Committed),
+        tlc_id: TLCId::Received(2),
+        amount: 500,
+        payment_hash,
+        expiry: one_hour_later + 3_600_000,
+        hash_algorithm: HashAlgorithm::CkbHash,
+        onion_packet: None,
+        shared_secret: [42u8; 32],
+        created_at: CommitmentNumbers::default(),
+        removed_reason: None,
+        forwarding_tlc: None,
+        removed_confirmed_at: None,
+        applied_flags: AppliedFlags::ADD,
+        total_amount: Some(1000),
+        payment_secret: None,
+        attempt_id: None,
+        is_trampoline_hop: false,
+        upstream_tlc_key: None,
+    });
+    store.insert_channel_actor_state_for_test(ch2_state);
+    store.insert_payment_hold_tlc(
+        payment_hash,
+        HoldTlc {
+            channel_id: ch2,
+            tlc_id: 2,
+            hold_expire_at: one_hour_later,
+        },
+    );
+
+    // First runtime sweep transitions Received -> Expired and immediately dispatches
+    // SettleHoldTlcSet to release the remaining healthy sibling shard.
+    core.retry_hold_tlc_sets(&myself, &actor_state, false);
+    tokio::time::timeout(std::time::Duration::from_secs(2), notify.notified())
+        .await
+        .expect("expected SettleHoldTlcSet notification on first runtime sweep");
+    assert_eq!(
+        store.get_invoice_status(&payment_hash),
+        Some(CkbInvoiceStatus::Expired)
+    );
+    {
+        let msgs = captured.lock().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(
+            matches!(
+                msgs[0],
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::SettleHoldTlcSet(hash)
+                )) if hash == payment_hash
+            ),
+            "expected exactly SettleHoldTlcSet({payment_hash:?}), got {msgs:?}"
+        );
+    }
+
+    // Subsequent runtime sweep on an already-Expired invoice must also keep retrying
+    // SettleHoldTlcSet (e.g. if the channel was temporarily offline on the first sweep).
+    captured.lock().unwrap().clear();
+    core.retry_hold_tlc_sets(&myself, &actor_state, false);
+    tokio::time::timeout(std::time::Duration::from_secs(2), notify.notified())
+        .await
+        .expect("expected SettleHoldTlcSet notification on second runtime sweep");
+    {
+        let msgs = captured.lock().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(
+            matches!(
+                msgs[0],
+                NetworkActorMessage::Fiber(FiberActorMessage::Command(
+                    FiberActorCommand::SettleHoldTlcSet(hash)
+                )) if hash == payment_hash
+            ),
+            "expected exactly SettleHoldTlcSet({payment_hash:?}), got {msgs:?}"
+        );
+    }
+
+    capture_ref.stop(None);
+    capture_task.await.unwrap();
+}

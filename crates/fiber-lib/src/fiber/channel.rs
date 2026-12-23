@@ -10036,6 +10036,10 @@ impl ChannelActorState {
         self.refresh_peer_response_wait_v2_after_reestablish();
         self.notify_channel_connectivity(ChannelConnectivityState::Online);
 
+        // Publish the owned channel update before `ChannelReady` so private channels are
+        // visible in `NetworkGraph` when `ChannelReady` triggers pending payment recovery.
+        self.on_owned_channel_updated(myself, false);
+
         // If the channel is already ready, we should notify the network actor.
         // so that we update the network.outpoint_channel_map
         let channel_id = self.get_id();
@@ -10045,7 +10049,6 @@ impl ChannelActorState {
                 channel_id, pubkey, outpoint,
             )))
             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
-        self.on_owned_channel_updated(myself, false);
     }
 
     fn resume_funding(&mut self, myself: &ActorRef<ChannelActorMessage>) {
