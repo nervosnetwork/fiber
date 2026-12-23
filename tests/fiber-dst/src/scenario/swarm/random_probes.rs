@@ -3632,7 +3632,7 @@ impl Driver {
 
             // Forward (a -> b) succeeds on ONE_WAY private channel.
             let pre = Hash256::from(rng.random::<[u8; 32]>());
-            let hash: Hash256 = HashAlgorithm::Sha256.hash(pre).into();
+            let hash: Hash256 = HashAlgorithm::CkbHash.hash(pre).into();
             let inv = self.create_public_hold_invoice(b, 50_000, hash)?;
             self.send_direct_routed_payment(a, b, funding, inv, 50_000, hash)?;
             self.until("M3 ONE_WAY forward reaches Received", |s| {
