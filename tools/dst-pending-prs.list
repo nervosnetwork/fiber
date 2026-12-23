@@ -1,0 +1,20 @@
+# Unmerged production bugfix PR branches merged into `dst/next` by
+# `tools/rebuild-dst-next.sh`.
+#
+# Rules:
+# - One branch/ref per line; comments (`#`) and blank lines are ignored.
+# - Remove a branch once its PR is merged into `upstream/develop`.
+# - Never list a branch that duplicates commits already in `upstream/develop`
+#   or another listed branch.
+#
+# Already merged into upstream/develop (removed):
+# - fix/channel-lifecycle-onchain-reconcile (#1832)
+# - fix/rpc-auth-watchtower-types (#1829)
+# - fix/gossip-dos-and-reorg (#1828, #1842, #1853)
+# - watchtower spend lineage (#1852), abandon_channel TxAbort (#1887),
+#   force-close restart (#1846), history amount-0 decay (#1889)
+
+fix/cch-tracker-hardening
+fix/lsp-tenant-eviction-and-sdk
+fix/invoice-hold-mpp-settlement
+fix/dst-draft-fixes

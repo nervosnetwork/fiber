@@ -397,6 +397,12 @@ pub async fn try_init_contracts_context(
         .map_err(|_| ContractsContextError::ContextAlreadyInitialized)
 }
 
+pub fn try_set_contracts_context(context: ContractsContext) -> Result<(), ContractsContextError> {
+    CONTRACTS_CONTEXT_INSTANCE
+        .set(context)
+        .map_err(|_| ContractsContextError::ContextAlreadyInitialized)
+}
+
 #[cfg(not(any(test, feature = "bench")))]
 fn get_contracts_context() -> &'static ContractsContext {
     CONTRACTS_CONTEXT_INSTANCE
@@ -482,6 +488,14 @@ pub fn get_cell_deps_sync(
     contracts: Vec<Contract>,
     udt_script: &Option<Script>,
 ) -> Result<CellDepVec, ContractsContextError> {
+    #[cfg(feature = "simulation")]
+    if crate::simulation::is_running() {
+        use futures::FutureExt;
+        // The simulator uses predeployed deps and has no type-ID RPC resolver.
+        return get_cell_deps(contracts, udt_script)
+            .now_or_never()
+            .expect("simulated cell deps are resolved locally");
+    }
     tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(get_cell_deps(contracts, udt_script))

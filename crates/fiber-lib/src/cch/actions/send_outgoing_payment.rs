@@ -148,9 +148,9 @@ impl ActionExecutor for SendLightningOutgoingPaymentExecutor {
             req.fee_limit_sat
         );
 
-        let mut client = self.lnd_connection.create_router_client().await?;
+        let client = self.lnd_connection.create_router_client().await?;
         let mut stream = match client.send_payment_v2(req).await {
-            Ok(response) => response.into_inner(),
+            Ok(response) => response,
             Err(err) => {
                 tracing::debug!(
                     "SendLightningOutgoingPaymentExecutor initial response error code={} message={}",

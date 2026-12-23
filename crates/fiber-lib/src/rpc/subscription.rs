@@ -231,6 +231,18 @@ pub(crate) trait SubscriptionRpc {
     ) -> SubscriptionResult;
 }
 
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+pub struct SubscriptionRpcServerImpl<S> {
+    events: crate::signing::SigningEvents,
+    store: S,
+    // Only the tenant-scoped branch reads it; empty when the `lsp` feature is off.
+    #[cfg_attr(not(feature = "lsp"), allow(dead_code))]
+    lsp: crate::rpc::tenant::LspActorHandle,
+    service: SubscriptionService,
+}
+
+#[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
 #[derive(Clone)]
 pub(crate) struct SubscriptionRpcServerImpl<S> {
     events: crate::signing::SigningEvents,
@@ -256,6 +268,18 @@ impl<S: RpcServerStore + Clone + Send + Sync + 'static> SubscriptionRpcServerImp
             lsp,
             service: SubscriptionService::new(channels_enabled, watchtower_enabled),
         }
+    }
+
+    /// Build a `jsonrpsee::RpcModule` exposing production signing subscriptions for simulation.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn into_simulation_rpc_module(
+        events: crate::signing::SigningEvents,
+        store: S,
+        lsp: crate::rpc::tenant::LspActorHandle,
+        channels_enabled: bool,
+        watchtower_enabled: bool,
+    ) -> jsonrpsee::RpcModule<Self> {
+        Self::new(events, store, lsp, channels_enabled, watchtower_enabled).into_rpc()
     }
 
     async fn stream(

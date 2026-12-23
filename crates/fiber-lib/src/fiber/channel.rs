@@ -271,7 +271,11 @@ pub enum ChannelCommand {
     SubmitExternalFundingTx(Transaction, RpcReplyPort<Result<Hash256, String>>),
     #[cfg(any(test, feature = "bench"))]
     SetDeferPeerTlcUpdates(bool),
-    #[cfg(any(test, feature = "bench"))]
+    #[cfg(any(
+        test,
+        feature = "bench",
+        all(feature = "simulation", not(target_arch = "wasm32"))
+    ))]
     TestBarrier(RpcReplyPort<()>),
     /// Test-only commands. The payload and its handler live in `tests`.
     #[cfg(test)]
@@ -303,7 +307,11 @@ impl Display for ChannelCommand {
             ChannelCommand::SetDeferPeerTlcUpdates(enabled) => {
                 write!(f, "SetDeferPeerTlcUpdates [{enabled}]")
             }
-            #[cfg(any(test, feature = "bench"))]
+            #[cfg(any(
+                test,
+                feature = "bench",
+                all(feature = "simulation", not(target_arch = "wasm32"))
+            ))]
             ChannelCommand::TestBarrier(_) => write!(f, "TestBarrier"),
             #[cfg(test)]
             ChannelCommand::Test(_) => write!(f, "Test"),
@@ -709,17 +717,20 @@ where
                 state.handle_accept_channel_message(accept_channel)?;
                 let old_id = state.get_id();
                 state.fill_in_channel_id();
-
-                if state.ephemeral_config.external_funding.enabled {
-                    // External funding may pause while the initiator leaves the app to sign
-                    // the funding tx. Persist the channel and its opening records under the
-                    // final channel id atomically so reconnect/restart can still route the
-                    // later TxUpdate/CommitmentSigned without stranding opening records.
+                // External funding may pause while the initiator leaves the app to sign
+                // the funding tx. Persist the channel and its opening records under the
+                // final channel id atomically before publishing either event so
+                // reconnect/restart can still route later messages without stranding records.
+                {
                     let signing_update = self.signing_events.prepare(state);
                     self.store.move_channel_actor_state(&old_id, state.clone());
                     signing_update.publish_removed(old_id);
                     signing_update.publish();
+                }
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                crate::simulation::after_channel_id_rewrite(state.get_local_pubkey(), old_id).await;
 
+                if state.ephemeral_config.external_funding.enabled {
                     // For external funding, send a different event and transition to
                     // NegotiatingFunding(AWAITING_EXTERNAL_FUNDING).
                     self.network
@@ -1029,6 +1040,12 @@ where
                     state.update_state(ChannelState::AwaitingChannelReady(
                         AwaitingChannelReadyFlags::empty(),
                     ));
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    crate::simulation::after_funding_state(
+                        state.get_local_pubkey(),
+                        state.get_id(),
+                    )
+                    .await;
                     return Ok(());
                 }
 
@@ -1077,6 +1094,12 @@ where
                     state.update_state(ChannelState::AwaitingChannelReady(
                         AwaitingChannelReadyFlags::empty(),
                     ));
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    crate::simulation::after_funding_state(
+                        state.get_local_pubkey(),
+                        state.get_id(),
+                    )
+                    .await;
                     return Ok(());
                 }
 
@@ -1124,6 +1147,12 @@ where
                     state.update_state(ChannelState::AwaitingChannelReady(
                         AwaitingChannelReadyFlags::empty(),
                     ));
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    crate::simulation::after_funding_state(
+                        state.get_local_pubkey(),
+                        state.get_id(),
+                    )
+                    .await;
                     return Ok(());
                 } else {
                     state.handle_tx_signatures(Some(tx_signatures.witnesses))?;
@@ -2411,6 +2440,9 @@ where
             ))
             .expect(ASSUME_NETWORK_ACTOR_ALIVE);
 
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::after_force_close_broadcast(state.get_local_pubkey(), state.id).await;
+
         state.update_state(ChannelState::ShuttingDown(
             ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION,
         ));
@@ -3107,6 +3139,14 @@ where
             ChannelCommand::FundingTxSigned(tx, reply) => {
                 let result = state.apply_funding_tx_signed(tx);
                 let _ = reply.send(result.clone().map_err(|err| err.to_string()));
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if result.is_ok() && matches!(state.state, ChannelState::AwaitingChannelReady(_)) {
+                    crate::simulation::after_funding_state(
+                        state.get_local_pubkey(),
+                        state.get_id(),
+                    )
+                    .await;
+                }
                 result
             }
             ChannelCommand::CommitmentSigned(rpc_reply) => {
@@ -3257,7 +3297,11 @@ where
                 }
                 Ok(())
             }
-            #[cfg(any(test, feature = "bench"))]
+            #[cfg(any(
+                test,
+                feature = "bench",
+                all(feature = "simulation", not(target_arch = "wasm32"))
+            ))]
             ChannelCommand::TestBarrier(reply) => {
                 let _ = reply.send(());
                 Ok(())
@@ -4390,6 +4434,9 @@ where
                 let flags = flags | AwaitingChannelReadyFlags::OUR_CHANNEL_READY;
                 state.update_state(ChannelState::AwaitingChannelReady(flags));
                 self.store.insert_channel_actor_state(state.clone());
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                crate::simulation::after_funding_state(state.get_local_pubkey(), state.get_id())
+                    .await;
                 self.network
                     .send_message(FiberActorMessage::new_command(
                         FiberActorCommand::SendFiberMessage(FiberMessageWithTarget::new(
@@ -4405,6 +4452,8 @@ where
             }
             ChannelEvent::PeerReconnected => {
                 state.on_peer_reconnected();
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                crate::simulation::after_reestablish_sent(state.get_local_pubkey(), state.id).await;
                 if state.reestablishing {
                     myself.send_after(state.reestablish_timeout_delay(), || {
                         ChannelActorMessage::Event(ChannelEvent::CheckActiveChannel)
@@ -5613,6 +5662,17 @@ where
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        {
+            crate::simulation::before_actor_message(myself.get_id()).await;
+            crate::simulation::before_channel_actor_message(
+                state.get_local_pubkey(),
+                state,
+                &message,
+                &self.store,
+            )
+            .await;
+        }
         trace!(
             "Channel actor processing message: peer: {:?} id: {:?}, state: {:?}, message: {:?}",
             state.get_local_pubkey(),
@@ -12064,7 +12124,7 @@ impl<S> ChannelActor<S>
 where
     S: ChannelActorStateStore + InvoiceStore + PreimageStore,
 {
-    fn advertise_close_v2(
+    async fn advertise_close_v2(
         &self,
         state: &mut ChannelActorState,
         script: ckb_types::packed::Script,
@@ -12123,6 +12183,8 @@ where
         ));
         self.arm_peer_response_v2(state);
         self.store.insert_channel_actor_state(state.clone());
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::after_shutdown_persisted(state.get_local_pubkey(), state.id).await;
         state.send_message_to_peer(FiberMessage::shutdown_v2(shutdown));
         Ok(())
     }
@@ -12185,6 +12247,7 @@ where
             ));
         state.check_shutdown_fee_rate(fee, &script)?;
         self.advertise_close_v2(state, script, fee.as_u64(), None)
+            .await
     }
 
     async fn receive_shutdown_v2(
@@ -12261,7 +12324,8 @@ where
                 state.get_local_shutdown_script(),
                 0,
                 Some((packed.clone(), remote_shutdown_info)),
-            )?;
+            )
+            .await?;
         } else {
             state.remote_shutdown_info = Some(remote_shutdown_info);
             state
@@ -12360,6 +12424,9 @@ where
             .signature = Some(signature);
         if first {
             self.store.insert_channel_actor_state(state.clone());
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            crate::simulation::after_closing_signed_persisted(state.get_local_pubkey(), state.id)
+                .await;
             self.arm_peer_response_v2(state);
             state.send_message_to_peer(FiberMessage::closing_signed_v2(response));
         }
@@ -12397,6 +12464,8 @@ where
                     ),
                 ))
                 .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            crate::simulation::after_coop_close_broadcast(state.get_local_pubkey(), state.id).await;
         }
         Ok(())
     }
@@ -12838,13 +12907,14 @@ where
             }
             Ok(())
         };
-        if state.last_was_revoke {
+        let updates_before_ack = state.last_was_revoke && !resign_outstanding_cs;
+        if updates_before_ack {
             send_updates()?;
         }
         if let Some(ack) = ack {
             state.send_message_to_peer(FiberMessage::revoke_and_ack_v2(ack));
         }
-        if !state.last_was_revoke {
+        if !updates_before_ack {
             send_updates()?;
         }
         if replay_outstanding_cs {
@@ -13136,6 +13206,9 @@ where
         state.resigning_outgoing_v2 = false;
         let replayed = std::mem::take(&mut state.replayed_tlc_updates_v2);
         self.store.insert_channel_actor_state(state.clone());
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::after_commitment_signed_persisted(state.get_local_pubkey(), state.id)
+            .await;
         // Publish only after IDs, contents and the exact signing intent are durable.
         let updates = &state.session.outgoing.as_ref().expect("signed CS").updates;
         let skip = replayed.min(updates.len());
@@ -13240,6 +13313,17 @@ where
         state.last_was_revoke = response.is_some();
         // Staging/signing is local; commit the accepted session before publishing its results.
         self.store.insert_channel_actor_state(state.clone());
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if response.is_some() {
+            if state.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
+                matches!(tlc.removed_reason, Some(RemoveTlcReason::RemoveTlcFail(_)))
+                    && tlc.removed_confirmed_at.is_none()
+            }) {
+                crate::simulation::after_peer_fail_recorded(state.get_local_pubkey(), state.id)
+                    .await;
+            }
+            crate::simulation::after_commit_before_ack(state.get_local_pubkey(), state.id).await;
+        }
         self.network
             .send_message(FiberActorMessage::new_notification(
                 NetworkServiceEvent::RemoteCommitmentSigned(
@@ -13327,6 +13411,27 @@ where
             return Ok(());
         };
         self.store.insert_channel_actor_state(state.clone());
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if state.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
+            tlc.removed_confirmed_at.is_some() && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+        }) {
+            crate::simulation::after_remove_confirmed_before_relay(
+                state.get_local_pubkey(),
+                state.id,
+            )
+            .await;
+        }
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if state.tlc_state.received_tlcs.tlcs.iter().any(|tlc| {
+            matches!(tlc.status, TlcStatus::Inbound(InboundTlcStatus::Committed))
+                && !tlc.applied_flags.contains(AppliedFlags::ADD)
+        }) {
+            crate::simulation::after_inbound_committed_before_apply_add(
+                state.get_local_pubkey(),
+                state.id,
+            )
+            .await;
+        }
         self.network
             .send_message(FiberActorMessage::new_notification(
                 NetworkServiceEvent::RevokeAndAckReceived(

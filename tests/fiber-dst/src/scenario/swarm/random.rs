@@ -1,0 +1,1178 @@
+use std::collections::{BTreeSet, VecDeque};
+use std::time::Duration;
+
+use anyhow::{ensure, Context, Result};
+use fnn::fiber::{FiberActorCommand, Hash256};
+use fnn::simulation;
+
+use rand::seq::{IndexedRandom, IteratorRandom, SliceRandom};
+use rand::{rngs::StdRng, Rng, SeedableRng};
+
+use crate::host::{TcpFault, NAMES};
+
+use crate::scenario::faults::{
+    long_delay_rng, sample_long_delay, schedule_fault_windows, Chaos, Fault, FaultProfile,
+    FaultWindow,
+};
+use crate::scenario::funding::{BatchFault, FundingOrder, OpeningFault};
+use crate::scenario::{domain_rng, RandomFaultPolicy, TICK};
+
+use super::{
+    Driver, Edge, HoldAction, HoldPlan, InWaveChaosScheduler, Kind, Ledger, Order, FUNDING_AMOUNT,
+    MPP_AMOUNT, RELAY_FEE_PPM,
+};
+
+/// The seeded peer graph contains a two-path core and two peers for each added node.
+pub(crate) struct Topology {
+    pub(crate) links: Vec<(usize, usize)>,
+    pub(super) core: [usize; 4],
+    nodes: usize,
+}
+
+impl Topology {
+    pub(crate) fn generate(seed: u64) -> Self {
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x746f_706f_6c6f_6779);
+        let nodes = rng.random_range(6..=NAMES.len());
+        let mut labels: Vec<_> = (0..nodes).collect();
+        labels.shuffle(&mut rng);
+        let [a, b, c, d] = labels[..4].try_into().expect("at least four nodes");
+        let mut links = vec![link(a, b), link(a, c), link(b, d), link(c, d)];
+        for (index, &node) in labels.iter().enumerate().skip(4) {
+            links.extend(
+                labels[..index]
+                    .choose_multiple(&mut rng, 2)
+                    .map(|&peer| link(node, peer)),
+            );
+        }
+        links.sort_unstable();
+        Self {
+            links,
+            core: [a, b, c, d],
+            nodes,
+        }
+    }
+
+    pub(crate) fn lsp_node(&self, seed: u64) -> usize {
+        // Pick one of the two diamond-core relay nodes so LSP has both inbound and outbound
+        // multi-hop paths across the full 6-8 node mesh.
+        self.core[domain_rng(seed, b"lsprelay").random_range(1..=2)]
+    }
+
+    fn pairs(&self, adjacent: bool) -> Vec<(usize, usize)> {
+        let directed = (0..self.nodes).flat_map(|from| {
+            (0..self.nodes)
+                .filter(move |&to| from != to)
+                .map(move |to| (from, to))
+        });
+        directed
+            .filter(|&(from, to)| self.links.binary_search(&link(from, to)).is_ok() == adjacent)
+            .collect()
+    }
+}
+
+impl Driver {
+    pub(in crate::scenario) fn random(
+        &mut self,
+        seed: u64,
+        topology: &Topology,
+        payments: usize,
+        phases: usize,
+        fault_policy: RandomFaultPolicy,
+        lsp: bool,
+    ) -> Result<()> {
+        let mut setup = StdRng::seed_from_u64(seed ^ 0x6361_6d70_7365_7475);
+        let mut workload = StdRng::seed_from_u64(seed ^ 0x6361_6d70_776f_726b);
+        let mut faults = StdRng::seed_from_u64(seed ^ 0x6361_6d70_6661_756c);
+        let mut invoices = StdRng::seed_from_u64(seed ^ 0x6361_6d70_696e_766f);
+        let mut parallel = StdRng::seed_from_u64(seed ^ 0x7061_7261_6675_6e64);
+        let links = &topology.links;
+        let named_links: Vec<_> = links.iter().map(|&(a, b)| (NAMES[a], NAMES[b])).collect();
+        self.runtime.note(format_args!(
+            "random topology nodes={} links={named_links:?}",
+            topology.nodes
+        ));
+        // External towers must receive commitment snapshots as channels are opened.
+        for tower in self
+            .runtime
+            .watchtowers
+            .as_ref()
+            .context("watchtower controls")?
+        {
+            tower.enabled.send_replace(true);
+        }
+        let continuous = fault_policy != RandomFaultPolicy::Windows;
+        if continuous {
+            let fault_profile = FaultProfile::from_seed(seed);
+            self.coverage
+                .hit(format!("swarm_profile:{fault_profile:?}"));
+            self.runtime
+                .note(format_args!("swarm fault profile={fault_profile:?}"));
+        }
+        if fault_policy == RandomFaultPolicy::Continuous {
+            if lsp {
+                self.runtime.chain.enable_tx_mutator(seed);
+            }
+            let chaos = Chaos::new(seed)
+                .with_swarm_funding(seed)
+                .with_adversarial(seed)
+                .with_storage_chaos(seed);
+            self.chaos = Some(chaos);
+            self.runtime.note("chaos startup starts");
+            self.until("peers recover during randomized startup", |s| {
+                Ok((s.runtime.elapsed() >= Duration::from_millis(100)
+                    && links.iter().all(|&(a, b)| s.runtime.link(a, b)))
+                .then_some(()))
+            })?;
+            self.runtime.note("chaos startup links recovered");
+        } else {
+            self.random_startup(links, &mut setup)?;
+        }
+
+        let [a, b, c, d] = topology.core;
+        let core_links = [(a, b), (a, c), (b, d), (c, d)];
+        let mut extra_links: Vec<_> = links
+            .iter()
+            .copied()
+            .filter(|(a, b)| !topology.core.contains(a) || !topology.core.contains(b))
+            .collect();
+        extra_links.shuffle(&mut setup);
+        let batch = if fault_policy == RandomFaultPolicy::Continuous && parallel.random_ratio(1, 3)
+        {
+            let index = parallel.random_range(0..extra_links.len());
+            let (from, to) = extra_links[index];
+            self.runtime.note(format_args!(
+                "parallel funding selected {}-{}",
+                NAMES[from], NAMES[to]
+            ));
+            Some((index, &mut parallel))
+        } else {
+            None
+        };
+        let mut funding_txs = BTreeSet::new();
+        self.runtime.note("random funding core starts");
+        let mut edges = self.random_fund(
+            core_links.map(|(from, to)| (from, to, FUNDING_AMOUNT)),
+            &mut funding_txs,
+            None,
+        )?;
+        self.runtime.sync_gossip()?;
+        if self.chaos.is_none() {
+            simulation::observe_tlc_settlements();
+            let mut ledger = Ledger::new(&edges);
+            for (name, orders) in [
+                (
+                    "random MPP baseline",
+                    [
+                        order(0, a, d, Kind::Mpp, MPP_AMOUNT),
+                        order(0, d, a, Kind::Mpp, MPP_AMOUNT),
+                    ],
+                ),
+                (
+                    "random multihop baseline",
+                    [
+                        order(0, b, c, Kind::Multihop, 100_000),
+                        order(0, c, b, Kind::Multihop, 100_000),
+                    ],
+                ),
+            ] {
+                let mut warmup = self.prepare_payments(orders, &mut invoices, &mut ledger)?;
+                let warm = self.drive_payment_wave(name, &mut warmup, &mut [], &mut ledger)?;
+                ensure!(
+                    warm.peak >= 2,
+                    "{name} did not exercise concurrent payments"
+                );
+                ledger.check_payments(self, &warmup, true)?;
+            }
+            ledger.check_consumed()?;
+        }
+
+        self.runtime.note("random funding expansion starts");
+        let expansion = extra_links.into_iter().map(|(a, b)| {
+            let (from, to) = if setup.random() { (a, b) } else { (b, a) };
+            let amount = FUNDING_AMOUNT * setup.random_range(90..=100) / 100;
+            (from, to, amount)
+        });
+        edges.extend(self.random_fund(expansion, &mut funding_txs, batch)?);
+        if let Some(chaos) = self.chaos.as_mut() {
+            // Let funding faults heal before host-side invoice writes and LSP bootstrap.
+            chaos.stop_at(self.runtime.elapsed());
+            self.until("funding chaos healed and nodes are available", |s| {
+                let now = s.runtime.elapsed();
+                Ok((s.chaos.as_ref().is_some_and(|chaos| chaos.quiescent(now))
+                    && (0..s.runtime.peers.len()).all(|node| s.runtime.node_available(node)))
+                .then_some(()))
+            })?;
+            simulation::observe_tlc_settlements();
+        }
+        // Core channels carry the settled baseline balances into the expanded mesh.
+        for edge in &mut edges {
+            *edge = self.opened_edge(edge.sender, edge.receiver, edge.channel, edge.fee)?;
+        }
+        // When LSP is enabled, register external fiber-lsp-sdk wallets and open their private
+        // hosted channels BEFORE the public payment workload so LSP/tenant state also endures
+        // public chaos crashes, partitions, and SQLite faults.
+        let random_lsp = if lsp {
+            if let Some(chaos) = self.chaos.as_mut() {
+                chaos.release_cuts(&mut self.runtime);
+            }
+            let saved_chaos = self.chaos.take();
+            let state = self.bootstrap_random_lsp(topology.nodes, continuous)?;
+            self.chaos = saved_chaos;
+            Some(state)
+        } else {
+            None
+        };
+        // Exercise dynamic `UpdateChannel` fee mutation + PR #1798 #15 fee-rate boundary check on
+        // one live core edge before constructing the workload `Ledger` so both channel
+        // announcements and ledger expectations stay in sync.
+        if continuous {
+            if let Some(chaos) = self.chaos.as_mut() {
+                chaos.release_cuts(&mut self.runtime);
+            }
+            let saved_chaos = self.chaos.take();
+            if let Some(edge) = edges.iter_mut().find(|edge| {
+                self.runtime
+                    .channel_online(edge.sender, edge.receiver, &edge.channel)
+            }) {
+                // Reject a fee larger than u64::MAX without applying the accompanying disable.
+                let fee_before = edge.fee;
+                let mut overflow_reply = self.runtime.request(edge.sender, |reply| {
+                    fnn::fiber::FiberActorCommand::ControlFiberChannel(
+                        fnn::fiber::channel::ChannelCommandWithId {
+                            channel_id: edge.channel,
+                            command: fnn::fiber::channel::ChannelCommand::Update(
+                                fnn::fiber::channel::UpdateCommand {
+                                    enabled: Some(false),
+                                    tlc_expiry_delta: None,
+                                    tlc_minimum_value: None,
+                                    tlc_fee_proportional_millionths: Some(u128::from(u64::MAX) + 1),
+                                },
+                                reply,
+                            ),
+                        },
+                    )
+                })?;
+                let overflow_res = self.until("overflow update_channel reply", |_| {
+                    crate::scenario::receive(&mut overflow_reply)
+                })?;
+                ensure!(
+                    overflow_res.is_err(),
+                    "PR #1798 #15: UpdateChannel accepted tlc_fee_proportional_millionths > u64::MAX!"
+                );
+                let ch_after_overflow = self
+                    .runtime
+                    .channel(edge.sender, &edge.channel)
+                    .context("missing channel after rejected overflow update")?;
+                ensure!(
+                    ch_after_overflow.local_tlc_info.enabled
+                        && ch_after_overflow
+                            .local_tlc_info
+                            .tlc_fee_proportional_millionths
+                            == fee_before,
+                    "PR #1798 #15: rejected overflow UpdateChannel mutated channel policy (enabled={}, fee={})",
+                    ch_after_overflow.local_tlc_info.enabled,
+                    ch_after_overflow
+                        .local_tlc_info
+                        .tlc_fee_proportional_millionths
+                );
+
+                // Verify subsequent valid `disable` propagates cleanly, then re-enable with
+                // `new_fee` for the Swarm payment workload.
+                let disable_reply = self.runtime.request(edge.sender, |reply| {
+                    fnn::fiber::FiberActorCommand::ControlFiberChannel(
+                        fnn::fiber::channel::ChannelCommandWithId {
+                            channel_id: edge.channel,
+                            command: fnn::fiber::channel::ChannelCommand::Update(
+                                fnn::fiber::channel::UpdateCommand {
+                                    enabled: Some(false),
+                                    tlc_expiry_delta: None,
+                                    tlc_minimum_value: None,
+                                    tlc_fee_proportional_millionths: None,
+                                },
+                                reply,
+                            ),
+                        },
+                    )
+                })?;
+                self.reply("disable channel after rejected fee overflow", disable_reply)?;
+                let ch_after_disable = self
+                    .runtime
+                    .channel(edge.sender, &edge.channel)
+                    .context("missing channel after disable update")?;
+                ensure!(
+                    !ch_after_disable.local_tlc_info.enabled,
+                    "PR #1798 #15: subsequent disable UpdateChannel did not propagate!"
+                );
+                self.coverage
+                    .hit("chaos_update_channel_fee_overflow_rejected");
+
+                let new_fee = edge.fee + 50;
+                let reply = self.runtime.request(edge.sender, |reply| {
+                    fnn::fiber::FiberActorCommand::ControlFiberChannel(
+                        fnn::fiber::channel::ChannelCommandWithId {
+                            channel_id: edge.channel,
+                            command: fnn::fiber::channel::ChannelCommand::Update(
+                                fnn::fiber::channel::UpdateCommand {
+                                    enabled: Some(true),
+                                    tlc_expiry_delta: None,
+                                    tlc_minimum_value: None,
+                                    tlc_fee_proportional_millionths: Some(new_fee),
+                                },
+                                reply,
+                            ),
+                        },
+                    )
+                })?;
+                self.reply("update channel fee", reply)?;
+                edge.fee = new_fee;
+                self.coverage.hit("chaos_dynamic_update_channel");
+            }
+            self.chaos = saved_chaos;
+        }
+        let mut ledger = Ledger::new(&edges);
+
+        let direct = topology.pairs(true);
+        let multihop = topology.pairs(false);
+        let direct_graph = direct.iter().copied().collect();
+        let deep_multihop: Vec<_> = multihop
+            .iter()
+            .copied()
+            .filter(|&(from, to)| {
+                bfs_distance(topology.nodes, &direct_graph, from, to).is_some_and(|hops| hops >= 3)
+            })
+            .collect();
+        let fault_probability = [25, 50, 75][faults.random_range(0..3)];
+        if continuous {
+            self.runtime.note(format_args!(
+                "random workload payments={payments} phases={phases} fault_policy=continuous"
+            ));
+        } else {
+            self.runtime.note(format_args!(
+                "random workload payments={payments} phases={phases} fault_slot_probability={fault_probability}%"
+            ));
+        }
+        let mut reconciled = 0;
+        let mut settled = 0;
+        let mut overlaps = 0;
+        let mut peak = 0;
+        if continuous {
+            // Inject asymmetric per-node clock skew on one non-LSP node and a backward NTP step
+            // while continuous payments & chaos are active, verifying TLC/reestablish safety.
+            let skew_node = (0..topology.nodes)
+                .find(|&n| Some(n) != self.runtime.lsp_node)
+                .unwrap_or(0);
+            let skew_ms = swarm_clock_skew(seed);
+            self.set_node_clock_skew(skew_node, skew_ms);
+            self.step_clock_backward_by(2_000);
+            self.coverage.hit("chaos_per_node_clock_skew_and_ntp_step");
+
+            let mut orders = Vec::with_capacity(payments);
+            let mut start = 0;
+            for phase in 0..phases {
+                let count = payments / phases + usize::from(phase < payments % phases);
+                self.runtime.note(format_args!(
+                    "chaos wave {}/{} orders={count} starts_tick={start}",
+                    phase + 1,
+                    phases
+                ));
+                for index in 0..count {
+                    let mut payment =
+                        sample_order(index, &mut workload, &direct, &multihop, &deep_multihop);
+                    payment.tick += start;
+                    orders.push(payment);
+                }
+                start = orders.last().expect("nonempty wave").tick + workload.random_range(4..=12);
+            }
+            let mut hold_rng = StdRng::seed_from_u64(seed ^ 0x686f_6c64_7761_7665);
+            let mut amountless_rng = StdRng::seed_from_u64(seed ^ 0x616d_746c_6573_7331);
+            for order in &mut orders {
+                // Mix ~25% amountless (`amount: None`) invoices across single-path and MPP
+                // orders (both immediate and manual hold) so random seeds naturally exercise
+                // payer-supplied `SendPaymentCommand::amount` under force-closes and restarts.
+                if amountless_rng.random_ratio(1, 4) {
+                    order.amountless = true;
+                }
+            }
+            if fault_policy == RandomFaultPolicy::Continuous {
+                for order in &mut orders {
+                    // Mix ~25% manual hold invoices (Settle / Cancel / Expire) directly into
+                    // the live continuous chaos wave so crashes, partitions, SQLite faults,
+                    // clock skew, and PausePoints compose with hold-invoice recovery organically.
+                    if hold_rng.random_ratio(1, 4) {
+                        let action = match hold_rng.random_range(0..4) {
+                            0..=1 => HoldAction::Settle,
+                            2 => HoldAction::Cancel,
+                            _ => HoldAction::Expire,
+                        };
+                        order.hold = Some(HoldPlan {
+                            action,
+                            delay_ticks: hold_rng.random_range(2..=15),
+                        });
+                    }
+                }
+                // Guarantee every default unified continuous chaos workload schedules manual hold
+                // Settle, Cancel, and Expire across multiple `Kind::Direct` orders so random
+                // sampling and transient in-wave partitions/crashes cannot leave zero-hit probes,
+                // while preserving legacy `--no-lsp` replay seed schedules.
+                if self.lsp_node().is_ok() {
+                    let min_direct_per_action = if orders.len() >= 16 { 3 } else { 1 };
+                    for action in [HoldAction::Settle, HoldAction::Cancel, HoldAction::Expire] {
+                        let mut direct_count = orders
+                            .iter()
+                            .filter(|o| {
+                                o.kind == Kind::Direct && o.hold.is_some_and(|h| h.action == action)
+                            })
+                            .count();
+                        if direct_count >= min_direct_per_action {
+                            continue;
+                        }
+                        let mut direct_candidates: Vec<usize> = orders
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, o)| {
+                                (o.kind == Kind::Direct && o.hold.is_none()).then_some(idx)
+                            })
+                            .collect();
+                        direct_candidates.shuffle(&mut hold_rng);
+                        for idx in direct_candidates {
+                            if direct_count >= min_direct_per_action {
+                                break;
+                            }
+                            orders[idx].hold = Some(HoldPlan {
+                                action,
+                                delay_ticks: hold_rng.random_range(2..=10),
+                            });
+                            direct_count += 1;
+                        }
+                        if direct_count == 0 {
+                            let mut fallback: Vec<usize> = orders
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, o)| o.hold.is_none().then_some(idx))
+                                .collect();
+                            fallback.shuffle(&mut hold_rng);
+                            if let Some(&idx) = fallback.first() {
+                                orders[idx].hold = Some(HoldPlan {
+                                    action,
+                                    delay_ticks: hold_rng.random_range(2..=10),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            let orders = crate::shrink::filter_payment_orders(orders);
+            let mut batch = self.prepare_payments(orders, &mut invoices, &mut ledger)?;
+            let mut chaos = self.chaos.take().unwrap_or_else(|| {
+                Chaos::new(seed)
+                    .with_adversarial(seed)
+                    .with_storage_chaos(seed)
+            });
+            let now = self.runtime.elapsed();
+            let stop = now + TICK * u32::try_from(start + 20)?;
+            chaos.begin_payment_wave(seed, now, stop);
+            self.chaos = Some(chaos);
+            self.arm_in_wave_chain_faults(seed, topology.nodes, stop);
+            let mut in_wave_chaos = InWaveChaosScheduler::new(seed, &edges);
+            let outcome = self.drive_payment_wave_with_chaos(
+                "continuous workload",
+                &mut batch,
+                &mut [],
+                &mut ledger,
+                Some(&mut in_wave_chaos),
+            );
+            self.clear_in_wave_chain_faults();
+            let outcome = outcome?;
+            settled = ledger.check_payments(self, &batch, false)?;
+            reconciled = batch.len();
+            overlaps = usize::from(outcome.fault_overlapped_payment);
+            peak = outcome.peak;
+            self.chaos.take();
+            self.clear_node_clock_skews();
+            self.runtime.note("chaos recovery probes start");
+        } else {
+            let mut delay_rng = long_delay_rng(seed);
+            let mut amountless_rng = StdRng::seed_from_u64(seed ^ 0x616d_746c_6573_7331);
+            let delay_phase = delay_rng.as_mut().map(|rng| rng.random_range(0..phases));
+            for phase in 0..phases {
+                let count = payments / phases + usize::from(phase < payments % phases);
+                let orders = (0..count).map(|index| {
+                    let mut payment =
+                        sample_order(index, &mut workload, &direct, &multihop, &deep_multihop);
+                    if amountless_rng.random_ratio(1, 4) {
+                        payment.amountless = true;
+                    }
+                    payment
+                });
+                // Disarm any leftover startup-chaos SQLite faults before the driver inserts
+                // wave invoices directly into node stores on the host thread.
+                for disk in &self.runtime.disks {
+                    disk.clear();
+                }
+                let orders = crate::shrink::filter_payment_orders(orders);
+                let mut batch = self.prepare_payments(orders, &mut invoices, &mut ledger)?;
+                let mut windows =
+                    schedule_fault_windows(&mut faults, links, topology.nodes, fault_probability);
+                if Some(phase) == delay_phase {
+                    let rng = delay_rng.as_mut().expect("seeded delay RNG");
+                    let (from, to, tick) = batch
+                        .iter()
+                        .map(|payment| &payment.order)
+                        .filter(|order| matches!(order.kind, Kind::Direct))
+                        .choose(rng)
+                        .map_or_else(
+                            || {
+                                let &(a, b) = links.choose(rng).expect("funded topology");
+                                if rng.random() {
+                                    (a, b, 0)
+                                } else {
+                                    (b, a, 0)
+                                }
+                            },
+                            |order| (order.from, order.to, order.tick),
+                        );
+                    windows.push(FaultWindow::delay_frame(
+                        from,
+                        to,
+                        tick,
+                        sample_long_delay(rng, 0),
+                    ));
+                }
+                let name = format!("random wave {}/{}", phase + 1, phases);
+                self.runtime.note(format_args!(
+                    "{name} orders={count} fault_windows={}",
+                    windows.len()
+                ));
+                let outcome = if phase == 0 {
+                    let mut in_wave_chaos = InWaveChaosScheduler::new(seed, &edges);
+                    self.drive_payment_wave_with_chaos(
+                        &name,
+                        &mut batch,
+                        &mut windows,
+                        &mut ledger,
+                        Some(&mut in_wave_chaos),
+                    )?
+                } else {
+                    self.drive_payment_wave(&name, &mut batch, &mut windows, &mut ledger)?
+                };
+                settled += ledger.check_payments(self, &batch, false)?;
+                reconciled += batch.len();
+                overlaps += usize::from(outcome.fault_overlapped_payment);
+                peak = peak.max(outcome.peak);
+            }
+        }
+
+        let mut lsp_summary = if let Some(lsp_state) = &random_lsp {
+            // Drain and audit all public TLC settlements strictly before starting the LSP
+            // workload so no stray public receipts are silently absorbed into LSP settlement checks.
+            ledger.check_consumed()?;
+            let lsp_payments = (payments / 2).clamp(6, 20);
+            let summary = self.run_random_lsp_workload(
+                seed,
+                lsp_state,
+                topology.nodes,
+                lsp_payments,
+                continuous,
+            )?;
+            // Audit hosted-channel TLC settlements and LSP<->tenant balance/commitment symmetry
+            // before re-snapshotting live public edges for recovery probes.
+            let lsp_settlements = simulation::take_tlc_settlements();
+            crate::oracle::HostedChannelConservationOracle::audit(
+                &self.runtime,
+                &lsp_settlements,
+                &self.coverage,
+            )?;
+            let mut live_edges = Vec::new();
+            // Public recovery routes can use the LSP replacement channel too.
+            for edge in edges.iter().chain(&summary.replacement_public_edge) {
+                if self
+                    .runtime
+                    .channel_online(edge.sender, edge.receiver, &edge.channel)
+                {
+                    live_edges.push(self.opened_edge(
+                        edge.sender,
+                        edge.receiver,
+                        edge.channel,
+                        edge.fee,
+                    )?);
+                }
+            }
+            edges = live_edges;
+            ledger = Ledger::new(&edges);
+            Some(summary)
+        } else {
+            None
+        };
+
+        // Sync missed historical gossip announcements to nodes that crashed during funding
+        // and advance past PaymentHistory's 60s failure-relaxation cooldown before healthy probes.
+        self.runtime.sync_gossip()?;
+        self.advance_clock_by(61_000);
+        let probes = self.select_recovery_probes(topology, &edges);
+        let mut recovery = self.prepare_payments(probes, &mut invoices, &mut ledger)?;
+        if !recovery.is_empty() {
+            self.drive_payment_wave("random recovery", &mut recovery, &mut [], &mut ledger)?;
+            ledger.check_payments(self, &recovery, true)?;
+        }
+        ledger.check_consumed()?;
+        let live_edges: Vec<_> = edges
+            .iter()
+            .filter(|edge| {
+                self.runtime
+                    .channel_online(edge.sender, edge.receiver, &edge.channel)
+            })
+            .collect();
+        let edge = live_edges
+            .choose(&mut faults)
+            .context("no online channel for on-chain probe")?;
+        let (closer, peer) = if faults.random() {
+            (edge.sender, edge.receiver)
+        } else {
+            (edge.receiver, edge.sender)
+        };
+        let endpoints = if self
+            .runtime
+            .channel(closer, &edge.channel)
+            .is_some_and(|state| state.get_local_balance() > 0)
+        {
+            [closer, peer]
+        } else {
+            [peer, closer]
+        };
+        self.start_watchtowers(endpoints)?;
+        self.settle_held_payment(
+            edge.channel,
+            endpoints,
+            Hash256::from(faults.random::<[u8; 32]>()),
+        )?;
+        if let Some(lsp_state) = &random_lsp {
+            if continuous {
+                let settled_onchain =
+                    self.run_random_lsp_offline_force_close_probe(seed, lsp_state, topology.nodes)?;
+                if let Some(summary) = &mut lsp_summary {
+                    summary.self_funded_watchtower = settled_onchain;
+                }
+                self.run_random_lsp_tenant_isolation_and_notify_probe(
+                    seed,
+                    lsp_state,
+                    topology.nodes,
+                )?;
+                // Exercise UDT multi-hop channels, relay crash recovery, and hold-invoice cancel
+                // on the same seeded topology without perturbing earlier CKB RNG streams.
+                let _udt = self.run_udt_multihop_workload(seed, [a, b, d], true)?;
+            }
+            let public_nodes: Vec<usize> = (0..topology.nodes).collect();
+            self.verify_lsp_indexes(&public_nodes, &lsp_state.tenant_ids)?;
+        }
+        if continuous {
+            let mut post_rng = StdRng::seed_from_u64(seed ^ 0x0072_6576_6965_7731);
+            let mut excluded = vec![edge.channel];
+            self.run_random_manual_hold_and_relay_collision(&edges, &excluded, &mut post_rng)?;
+            self.run_random_abandon_channel_restart(topology.nodes, &mut post_rng)?;
+            self.run_wave_opening_cut(seed)?;
+            if let Some(coop_ch) =
+                self.run_random_coop_close_reorg(&edges, &excluded, &mut post_rng)?
+            {
+                excluded.push(coop_ch);
+            }
+            if let Some(reorg_ch) =
+                self.run_random_active_tlc_force_close_reorg(seed, &edges, &excluded)?
+            {
+                excluded.push(reorg_ch);
+            }
+            self.run_seeded_deep_two_block_reorg_settlement_probe(seed)?;
+            if let Some(tramp_ch) = self.run_seeded_trampoline_force_close_reorg_probe(seed)? {
+                excluded.push(tramp_ch);
+            }
+            if let Some(tramp_mpp_ch) =
+                self.run_seeded_trampoline_mpp_force_close_reorg_probe(seed)?
+            {
+                excluded.push(tramp_mpp_ch);
+            }
+            self.run_random_double_adjacent_force_close(&edges, &excluded, &mut post_rng)?;
+            self.run_random_watchtower_early_sweep_and_combined_terminal(
+                &edges,
+                &excluded,
+                &mut post_rng,
+            )?;
+            self.run_random_staggered_mpp_deadline_probe(topology.core, &mut post_rng)?;
+            let mut ch_hold_rng = StdRng::seed_from_u64(seed ^ 0x4348_3031_4449_4631);
+            self.run_random_peer_shutdown_during_hold_tlc(topology.core, &mut ch_hold_rng)?;
+            self.run_random_cross_asset_tlc_probe(topology.core, &mut ch_hold_rng)?;
+            self.run_random_channel_fee_and_onion_adversarial_probe(
+                &edges,
+                &excluded,
+                topology.core,
+                &mut ch_hold_rng,
+            )?;
+            self.run_random_adversarial_gossip_chaos(seed)?;
+            self.run_random_network_types_chaos(seed, topology, &edges)?;
+            self.run_seeded_cch_chaos_probe(seed)?;
+            self.run_seeded_gossip_stale_spent_chaos_probe(seed)?;
+            self.run_random_stale_channel_hold_recovery_probe(&edges, seed)?;
+            {
+                let breach_edge;
+                let breach_edges = if edges.iter().any(|edge| {
+                    !excluded.contains(&edge.channel)
+                        && self
+                            .runtime
+                            .channel_online(edge.sender, edge.receiver, &edge.channel)
+                        && [edge.sender, edge.receiver].into_iter().all(|node| {
+                            self.runtime
+                                .channel(node, &edge.channel)
+                                .is_some_and(|state| {
+                                    !state.tlc_state.waiting_ack && !state.any_tlc_pending()
+                                })
+                        })
+                        && [edge.sender, edge.receiver].into_iter().any(|node| {
+                            self.runtime
+                                .channel(node, &edge.channel)
+                                .is_some_and(|state| state.get_local_balance() >= 100 * 100_000_000)
+                        })
+                }) {
+                    edges.as_slice()
+                } else {
+                    // Probes earlier in the run can use up the idle CKB channels. The fixed
+                    // fixture's A-B fallback is unavailable on some random topologies.
+                    let &(from, to) = links
+                        .iter()
+                        .find(|&&(from, to)| self.runtime.link(from, to))
+                        .context("no connected mesh link for the watchtower breach probe")?;
+                    breach_edge = self.public_edge(from, to, FUNDING_AMOUNT, 0)?;
+                    std::slice::from_ref(&breach_edge)
+                };
+                self.run_seeded_revoked_commitment_breach_probe(seed, breach_edges, &excluded)
+                    .context("random watchtower breach probe")?;
+            }
+            self.run_random_pending_offer_eviction_probe(&edges, seed)?;
+            self.run_seeded_revoked_breach_reorg_probe(seed)
+                .context("random revoked breach reorg resweep probe")?;
+            self.run_seeded_cch_force_close_reorg_probe(seed)?;
+            self.run_seeded_cch_send_btc_force_close_reorg_probe(seed)?;
+            self.run_seeded_funding_reorg_probe(seed)?;
+            self.run_seeded_external_funding_input_spent_probe(seed)?;
+            self.run_seeded_mutual_shutdown_race_probe(seed)?;
+        }
+        // Pillar 4 Global Oracles: Failed-Op Atomicity + Resource & Lifecycle invariants.
+        crate::oracle::FailedOpAtomicityOracle::audit(&self.runtime, &self.coverage)?;
+        let mut pending_offers_by_node = Vec::new();
+        for node in 0..topology.nodes {
+            if !self.runtime.node_available(node) {
+                continue;
+            }
+            if let Ok(reply) = self
+                .runtime
+                .request(node, FiberActorCommand::GetPendingAcceptChannels)
+            {
+                if let Ok(pending) = self.reply("global oracle query pending offers", reply) {
+                    pending_offers_by_node.push((node, pending));
+                }
+            }
+        }
+        let terminal_tenants =
+            crate::oracle::ResourceLifecycleOracle::terminal_hosted_tenants(&self.runtime)?;
+        let mut terminal_tenant_evict_errors = Vec::new();
+        for tenant_id in terminal_tenants {
+            if let Ok(actor) = self.runtime.lsp_actor() {
+                let (tx, mut rx) = tokio::sync::oneshot::channel();
+                if let Err(err) = actor.send_message(fnn::lsp::LspServiceMessage::EvictTenant(
+                    tenant_id.clone(),
+                    tx.into(),
+                )) {
+                    terminal_tenant_evict_errors.push((tenant_id, err.to_string()));
+                    continue;
+                }
+                match self.until("global oracle evict terminal hosted tenant", |_| {
+                    crate::scenario::receive(&mut rx)
+                }) {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => terminal_tenant_evict_errors.push((tenant_id, err)),
+                    Err(err) => terminal_tenant_evict_errors.push((tenant_id, err.to_string())),
+                }
+            }
+        }
+        crate::oracle::ResourceLifecycleOracle::audit(
+            &self.runtime,
+            &pending_offers_by_node,
+            self.clock_ms(),
+            &terminal_tenant_evict_errors,
+            &self.coverage,
+        )?;
+
+        ensure!(
+            reconciled <= payments,
+            "reconciled {reconciled} exceeded workload {payments}"
+        );
+        if self.runtime.chain.tx_mutator().is_enabled() {
+            let stats = self.runtime.chain.tx_mutator_stats();
+            for (kind, count) in &stats.by_kind_accepted {
+                for _ in 0..*count {
+                    self.coverage.hit(format!("tx_mutator:{kind}"));
+                }
+            }
+            self.runtime.note(format_args!(
+                "tx_mutator summary attempted={} accepted={} rejected={} accepted_kinds={:?} rejected_kinds={:?}",
+                stats.attempted,
+                stats.contract_accepted,
+                stats.contract_rejected,
+                stats.by_kind_accepted,
+                stats.by_kind_rejected
+            ));
+            ensure!(
+                stats.contract_accepted > 0,
+                "tx_mutator enabled but recorded 0 contract-accepted mutations (attempted={}, rejected={})",
+                stats.attempted,
+                stats.contract_rejected
+            );
+        }
+        let coverage_summary = self.coverage.format_summary();
+        let zero_hit_summary = self.coverage.format_zero_hit_summary();
+        if !coverage_summary.is_empty() {
+            self.runtime
+                .note(format_args!("random coverage {coverage_summary}"));
+        }
+        self.runtime
+            .note(format_args!("random coverage_gaps {zero_hit_summary}"));
+        if let Some(lsp_summary) = lsp_summary {
+            self.runtime.note(format_args!(
+                "random reconciled workload={reconciled} successful={settled} phases={phases} fault_overlaps={overlaps} peak_inflight={peak} recovery_probes={} lsp_payments={} lsp_succeeded={} lsp_concurrent={} lsp_cancelled={} lsp_long_offline={} lsp_crashes={} lsp_node_crashes={} lsp_sdk_faults={} lsp_token_refreshes={} lsp_closing_sigs={} lsp_duplicates={} lsp_responses_dropped={} lsp_self_funded_watchtower={}",
+                recovery.len(),
+                lsp_summary.payments,
+                lsp_summary.succeeded,
+                lsp_summary.concurrent_payments,
+                lsp_summary.cancelled_invoices,
+                lsp_summary.expired_long_offline,
+                lsp_summary.crashes_injected,
+                lsp_summary.lsp_crashes_injected,
+                lsp_summary.sdk_faults_injected,
+                lsp_summary.token_refreshes,
+                lsp_summary.closing_sigs_applied,
+                lsp_summary.duplicates_injected,
+                lsp_summary.responses_dropped,
+                lsp_summary.self_funded_watchtower,
+            ));
+        } else {
+            self.runtime.note(format_args!(
+                "random reconciled workload={reconciled} successful={settled} phases={phases} fault_overlaps={overlaps} peak_inflight={peak} recovery_probes={}",
+                recovery.len()
+            ));
+        }
+        Ok(())
+    }
+
+    fn random_fund(
+        &mut self,
+        orders: impl IntoIterator<Item = (usize, usize, u128)>,
+        funding_txs: &mut BTreeSet<Hash256>,
+        mut batch: Option<(usize, &mut StdRng)>,
+    ) -> Result<Vec<Edge>> {
+        let mut edges = Vec::new();
+        for (index, (from, to, amount)) in orders.into_iter().enumerate() {
+            if batch.as_ref().is_some_and(|(slot, _)| *slot == index) {
+                let (_, rng) = batch.take().expect("selected parallel funding slot");
+                let count = rng.random_range(2..=6);
+                let victim = rng.random_range(0..count);
+                let fault = match rng.random_range(0..3) {
+                    0 => BatchFault::DropUpdate(victim),
+                    1 => BatchFault::Chaos(victim),
+                    _ => BatchFault::SlowChain {
+                        index: victim,
+                        ticks: rng.random_range(4..=15),
+                    },
+                };
+                let orders = (0..count)
+                    .map(|_| {
+                        let (opener, acceptor) = if rng.random() { (from, to) } else { (to, from) };
+                        FundingOrder {
+                            opener,
+                            acceptor,
+                            amount: amount * rng.random_range(90..=100) / 100,
+                            gap_ticks: rng.random_range(0..=2),
+                        }
+                    })
+                    .collect();
+                let funded = self.parallel_funding(orders, fault, RELAY_FEE_PPM, funding_txs)?;
+                if !funded.is_empty() {
+                    edges.extend(funded);
+                    continue;
+                }
+                self.runtime.note(format_args!(
+                    "parallel funding {}-{} aborted all attempts under chaos; retrying single open",
+                    NAMES[from], NAMES[to]
+                ));
+            }
+            let inject_ckb = index == 0 && self.chaos.is_none();
+            let fault = if inject_ckb {
+                OpeningFault::CkbOutage
+            } else {
+                OpeningFault::None
+            };
+            let edge = self
+                .open_between(from, to, amount, RELAY_FEE_PPM, true, fault)
+                .with_context(|| format!("opening {}-{}", NAMES[from], NAMES[to]))?;
+            self.check_funded_pair(from, to, std::slice::from_ref(&edge), funding_txs)?;
+            self.runtime.note(format_args!(
+                "random funded {}-{} ckb_fault={inject_ckb} {}",
+                NAMES[from], NAMES[to], edge.channel
+            ));
+            edges.push(edge);
+        }
+        self.step()?; // Deliver remaining channel advertisements before routing.
+        Ok(edges)
+    }
+
+    fn random_startup(&mut self, links: &[(usize, usize)], setup: &mut StdRng) -> Result<()> {
+        let &(from, to) = links.choose(setup).expect("non-empty topology");
+        self.runtime.note(format_args!(
+            "random startup arm TCP Dial {}->{}",
+            NAMES[from], NAMES[to]
+        ));
+        let dial = Fault::Tcp {
+            from,
+            to,
+            fault: TcpFault::Dial,
+            reconnect: false,
+        }
+        .inject(&mut self.runtime)?;
+        self.until("first boot encounters dial refusal", |s| {
+            let nodes = s.runtime.nodes.borrow();
+            Ok((nodes[from].node.is_some() && dial.hit(&s.runtime)).then_some(()))
+        })?;
+        ensure!(
+            !self.runtime.link(from, to),
+            "refused boot dial reported an active link"
+        );
+        self.runtime.note(format_args!(
+            "random startup hit TCP Dial {}->{}",
+            NAMES[from], NAMES[to]
+        ));
+        dial.heal(&mut self.runtime);
+        let crash = Fault::Crash(from).inject(&mut self.runtime)?;
+        for _ in 0..setup.random_range(4..=8) {
+            self.step()?;
+        }
+        ensure!(
+            self.runtime.nodes.borrow()[from].node.is_none(),
+            "crashed node restarted before requested"
+        );
+        crash.heal(&mut self.runtime);
+        self.until("every startup peer link is online", |s| {
+            Ok(links
+                .iter()
+                .all(|&(a, b)| s.runtime.link(a, b))
+                .then_some(()))
+        })?;
+        let nodes = self.runtime.nodes.borrow();
+        ensure!(
+            nodes
+                .iter()
+                .enumerate()
+                .all(|(i, node)| node.node.is_some()
+                    && node.generation == if i == from { 2 } else { 1 }),
+            "unexpected node generation at end of startup"
+        );
+        self.runtime.note(format_args!(
+            "random startup recovered {} generation 2",
+            NAMES[from]
+        ));
+        Ok(())
+    }
+
+    fn select_recovery_probes(&self, topology: &Topology, edges: &[Edge]) -> Vec<Order> {
+        const PROBE_AMOUNT: u128 = 10_000;
+        const MIN_HOP_BALANCE: u128 = 20_000;
+        let [a, b, c, d] = topology.core;
+
+        let mut direct_live = BTreeSet::new();
+        let mut any_online_edge = BTreeSet::new();
+        for edge in edges {
+            if !self
+                .runtime
+                .channel_online(edge.sender, edge.receiver, &edge.channel)
+            {
+                continue;
+            }
+            any_online_edge.insert((edge.sender, edge.receiver));
+            any_online_edge.insert((edge.receiver, edge.sender));
+            if self
+                .runtime
+                .channel(edge.sender, &edge.channel)
+                .is_some_and(|st| st.get_local_balance() >= MIN_HOP_BALANCE)
+            {
+                direct_live.insert((edge.sender, edge.receiver));
+            }
+            if self
+                .runtime
+                .channel(edge.receiver, &edge.channel)
+                .is_some_and(|st| st.get_local_balance() >= MIN_HOP_BALANCE)
+            {
+                direct_live.insert((edge.receiver, edge.sender));
+            }
+        }
+
+        let mut probes = Vec::with_capacity(4);
+        let mut used_direct = BTreeSet::new();
+        let mut used_multihop = BTreeSet::new();
+
+        for (from, to, kind) in [
+            (a, b, Kind::Direct),
+            (d, c, Kind::Direct),
+            (b, c, Kind::Multihop),
+            (c, b, Kind::Multihop),
+        ] {
+            match kind {
+                Kind::Direct => {
+                    if is_direct_recovery_pair(&direct_live, from, to) {
+                        used_direct.insert((from, to));
+                        probes.push(order(0, from, to, Kind::Direct, PROBE_AMOUNT));
+                    } else if let Some(&(u, v)) = direct_live
+                        .iter()
+                        .find(|pair| !used_direct.contains(pair))
+                        .or_else(|| direct_live.iter().next())
+                    {
+                        used_direct.insert((u, v));
+                        self.runtime.note(format_args!(
+                            "random recovery probe replaced disconnected Direct {}->{} with {}->{}",
+                            NAMES[from], NAMES[to], NAMES[u], NAMES[v]
+                        ));
+                        probes.push(order(0, u, v, Kind::Direct, PROBE_AMOUNT));
+                    } else {
+                        self.runtime.note(format_args!(
+                            "random recovery probe skipped disconnected Direct {}->{} (no funded live edges)",
+                            NAMES[from], NAMES[to]
+                        ));
+                    }
+                }
+                Kind::Multihop => {
+                    let original_ok = !any_online_edge.contains(&(from, to))
+                        && bfs_distance(topology.nodes, &direct_live, from, to)
+                            .is_some_and(|dist| dist >= 2);
+                    if original_ok {
+                        used_multihop.insert((from, to));
+                        probes.push(order(0, from, to, Kind::Multihop, PROBE_AMOUNT));
+                    } else {
+                        let mut fallback = None;
+                        let mut reuse = None;
+                        for u in 0..topology.nodes {
+                            for v in 0..topology.nodes {
+                                if u == v || any_online_edge.contains(&(u, v)) {
+                                    continue;
+                                }
+                                if bfs_distance(topology.nodes, &direct_live, u, v)
+                                    .is_some_and(|dist| dist >= 2)
+                                {
+                                    if !used_multihop.contains(&(u, v)) {
+                                        fallback = Some((u, v));
+                                        break;
+                                    } else if reuse.is_none() {
+                                        reuse = Some((u, v));
+                                    }
+                                }
+                            }
+                            if fallback.is_some() {
+                                break;
+                            }
+                        }
+                        if let Some((u, v)) = fallback.or(reuse) {
+                            used_multihop.insert((u, v));
+                            self.runtime.note(format_args!(
+                                "random recovery probe replaced disconnected Multihop {}->{} with {}->{}",
+                                NAMES[from], NAMES[to], NAMES[u], NAMES[v]
+                            ));
+                            probes.push(order(0, u, v, Kind::Multihop, PROBE_AMOUNT));
+                        } else {
+                            self.runtime.note(format_args!(
+                                "random recovery probe skipped disconnected Multihop {}->{} (no live multihop path)",
+                                NAMES[from], NAMES[to]
+                            ));
+                        }
+                    }
+                }
+                Kind::Mpp => unreachable!("recovery probes only use Direct or Multihop"),
+            }
+        }
+        probes
+    }
+}
+
+pub(super) fn is_direct_recovery_pair(
+    direct_live: &BTreeSet<(usize, usize)>,
+    from: usize,
+    to: usize,
+) -> bool {
+    direct_live.contains(&(from, to))
+}
+
+pub(super) fn bfs_distance(
+    nodes: usize,
+    direct_live: &BTreeSet<(usize, usize)>,
+    from: usize,
+    to: usize,
+) -> Option<usize> {
+    if from == to {
+        return Some(0);
+    }
+    let mut visited = vec![false; nodes];
+    let mut queue = VecDeque::new();
+    visited[from] = true;
+    queue.push_back((from, 0usize));
+    while let Some((node, dist)) = queue.pop_front() {
+        for &(u, v) in direct_live {
+            if u != node || visited[v] {
+                continue;
+            }
+            if v == to {
+                return Some(dist + 1);
+            }
+            visited[v] = true;
+            queue.push_back((v, dist + 1));
+        }
+    }
+    None
+}
+
+pub(super) fn swarm_clock_skew(seed: u64) -> i64 {
+    if domain_rng(seed, b"clokskew").random() {
+        25_000
+    } else {
+        -25_000
+    }
+}
+
+fn sample_order(
+    index: usize,
+    rng: &mut StdRng,
+    direct: &[(usize, usize)],
+    multihop: &[(usize, usize)],
+    deep_multihop: &[(usize, usize)],
+) -> Order {
+    let kind = [Kind::Direct, Kind::Multihop, Kind::Mpp][rng.random_range(0..3)];
+    let pairs = match kind {
+        Kind::Direct => direct,
+        Kind::Multihop if !deep_multihop.is_empty() && rng.random_ratio(1, 4) => deep_multihop,
+        Kind::Multihop | Kind::Mpp => multihop,
+    };
+    let &(from, to) = pairs.choose(rng).expect("both pair classes exist");
+    let amount = if kind == Kind::Mpp && rng.random_ratio(1, 2) {
+        MPP_AMOUNT
+    } else {
+        rng.random_range(100_000..1_000_000)
+    };
+    order(index.saturating_sub(3) * 2, from, to, kind, amount)
+}
+
+fn order(tick: usize, from: usize, to: usize, kind: Kind, amount: u128) -> Order {
+    Order {
+        tick,
+        from,
+        to,
+        kind,
+        amount,
+        amountless: false,
+        hold: None,
+    }
+}
+
+pub(super) fn link(a: usize, b: usize) -> (usize, usize) {
+    (a.min(b), a.max(b))
+}

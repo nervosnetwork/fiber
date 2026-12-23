@@ -97,7 +97,7 @@ impl LndInvoiceClient for TonicLndInvoiceClient {
         &self,
         payment_hash: Hash256,
     ) -> Result<Option<lnrpc::Invoice>, CchError> {
-        let mut client = self.connection.create_invoices_client().await?;
+        let client = self.connection.create_invoices_client().await?;
         let request = invoicesrpc::LookupInvoiceMsg {
             lookup_modifier: invoicesrpc::LookupModifier::Default as i32,
             invoice_ref: Some(invoicesrpc::lookup_invoice_msg::InvoiceRef::PaymentHash(
@@ -105,7 +105,7 @@ impl LndInvoiceClient for TonicLndInvoiceClient {
             )),
         };
         match client.lookup_invoice_v2(request).await {
-            Ok(response) => Ok(Some(response.into_inner())),
+            Ok(response) => Ok(Some(response)),
             Err(status) if is_lnd_invoice_not_found(&status) => Ok(None),
             Err(status) => Err(CchError::LndRpcError(format!(
                 "lookup invoice {:x}: {}",
@@ -118,11 +118,10 @@ impl LndInvoiceClient for TonicLndInvoiceClient {
         &self,
         request: invoicesrpc::AddHoldInvoiceRequest,
     ) -> Result<invoicesrpc::AddHoldInvoiceResp, CchError> {
-        let mut client = self.connection.create_invoices_client().await?;
+        let client = self.connection.create_invoices_client().await?;
         client
             .add_hold_invoice(request.clone())
             .await
-            .map(tonic::Response::into_inner)
             .map_err(|status| CchError::LndRpcError(format!("{}, request: {:?}", status, request)))
     }
 }
@@ -211,11 +210,33 @@ impl From<StoreChange> for CchMessage {
     }
 }
 
-pub struct CchActor<S>(std::marker::PhantomData<S>);
+pub struct CchActor<S> {
+    _marker: std::marker::PhantomData<S>,
+    lnd_clients: Option<(
+        Arc<dyn crate::cch::trackers::LndInvoicesRpcClient>,
+        Arc<dyn crate::cch::trackers::LndRouterRpcClient>,
+    )>,
+}
 
 impl<S> Default for CchActor<S> {
     fn default() -> Self {
-        Self(std::marker::PhantomData)
+        Self {
+            _marker: std::marker::PhantomData,
+            lnd_clients: None,
+        }
+    }
+}
+
+impl<S> CchActor<S> {
+    /// Construct a `CchActor` with injected LND `Invoices` and `Router` RPC clients.
+    pub fn with_lnd_clients(
+        invoices_client: Arc<dyn crate::cch::trackers::LndInvoicesRpcClient>,
+        router_client: Arc<dyn crate::cch::trackers::LndRouterRpcClient>,
+    ) -> Self {
+        Self {
+            _marker: std::marker::PhantomData,
+            lnd_clients: Some((invoices_client, router_client)),
+        }
     }
 }
 
@@ -310,7 +331,10 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
             ),
             None => None,
         };
-        let lnd_connection = LndConnectionInfo::new(lnd_rpc_url, cert, macaroon);
+        let mut lnd_connection = LndConnectionInfo::new(lnd_rpc_url, cert, macaroon);
+        if let Some((invoices_client, router_client)) = self.lnd_clients.clone() {
+            lnd_connection = lnd_connection.with_clients(invoices_client, router_client);
+        }
         #[cfg(test)]
         let lnd_invoice_client = args.lnd_invoice_client.unwrap_or_else(|| {
             Arc::new(TonicLndInvoiceClient {
@@ -437,7 +461,14 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
         };
 
         #[cfg(not(target_family = "wasm"))]
-        state.task_tracker.spawn_blocking(load_snapshot);
+        {
+            #[cfg(feature = "simulation")]
+            if crate::simulation::is_running() {
+                state.task_tracker.spawn(async move { load_snapshot() });
+                return Ok(());
+            }
+            state.task_tracker.spawn_blocking(load_snapshot);
+        }
         #[cfg(target_family = "wasm")]
         state.task_tracker.spawn(async move { load_snapshot() });
 

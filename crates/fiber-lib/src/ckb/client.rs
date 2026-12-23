@@ -106,7 +106,7 @@ impl From<Pagination<Cell>> for GetCellsResponse {
     }
 }
 
-fn first_input_tx_hash(txs: &[Tx]) -> Option<H256> {
+pub(crate) fn first_input_tx_hash(txs: &[Tx]) -> Option<H256> {
     txs.iter().find_map(|tx_item| match tx_item {
         Tx::Ungrouped(tx) if matches!(tx.io_type, CellType::Input) => Some(tx.tx_hash.clone()),
         _ => None,
@@ -142,6 +142,9 @@ pub trait CkbChainClient: Send + Sync {
         out_point: ckb_types::packed::OutPoint,
         with_data: bool,
     ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error>;
+
+    /// Fetch the current tip block number.
+    async fn get_tip_block_number(&self) -> Result<u64, anyhow::Error>;
 }
 
 #[derive(Clone)]
@@ -155,9 +158,15 @@ impl CkbRpcClient {
             client: Arc::new(config.ckb_rpc_client()),
         }
     }
+
+    pub fn from_rpc_url(rpc_url: String) -> Self {
+        Self {
+            client: Arc::new(crate::ckb::config::new_ckb_rpc_async_client(&rpc_url)),
+        }
+    }
 }
 
-fn new_shutdown_tx_search_key(funding_lock_script: &Script) -> SearchKey {
+pub(crate) fn new_shutdown_tx_search_key(funding_lock_script: &Script) -> SearchKey {
     SearchKey {
         script: funding_lock_script.clone().into(),
         script_type: ScriptType::Lock,
@@ -367,6 +376,12 @@ impl CkbChainClient for CkbRpcClient {
         with_data: bool,
     ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error> {
         with_ckb_rpc_timeout(self.client.get_live_cell(out_point.into(), with_data)).await
+    }
+
+    async fn get_tip_block_number(&self) -> Result<u64, anyhow::Error> {
+        with_ckb_rpc_timeout(self.client.get_tip_block_number())
+            .await
+            .map(Into::into)
     }
 }
 

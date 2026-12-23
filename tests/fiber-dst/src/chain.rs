@@ -1,0 +1,1181 @@
+//! Shared in-memory CKB chain wrapper and inspection helpers for Fiber DST.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock as StdRwLock};
+
+use ckb_jsonrpc_types::{
+    BlockNumber, CellWithStatus, HeaderView, JsonBytes, OutPoint as JsonOutPoint, OutputsValidator,
+    Timestamp, Transaction as JsonTransaction, TransactionWithStatusResponse, Uint32,
+};
+use ckb_sdk::{
+    rpc::ckb_indexer::{Cell, Order, Pagination, SearchKey, Tx},
+    traits::CellCollector,
+    RpcError,
+};
+use ckb_types::{
+    core::{tx_pool::TxStatus, TransactionView},
+    packed::{CellDep, CellOutput, OutPoint, Script, Transaction},
+    prelude::{Builder, Entity, IntoTransactionView, Unpack},
+    H256,
+};
+use fnn::ckb::contracts::{get_cell_deps, get_cell_deps_count, get_script_by_contract, Contract};
+use fnn::ckb::signer::LocalSigner;
+use fnn::ckb::tests::test_utils::MockChainState;
+use fnn::fiber::onchain_tlc_reconcile::verify_and_select_settlement_data_with_superseded;
+use fnn::fiber::{FiberConfig, Privkey};
+use fnn::fiber_types::{Hash256, NodeId};
+use fnn::simulation::SimulatedNode;
+use fnn::store::Store;
+use fnn::watchtower::{WatchtowerActor, WatchtowerChain, WatchtowerMessage, WatchtowerStore};
+use ractor::{Actor, ActorRef};
+
+use crate::chain_fault::{ChainEndpoint, SimulatedChainAccess};
+use crate::tx_mutator::{OnChainTxMutator, TxMutatorStats};
+use crate::watchtower_chain::{live_cells, SimulatedChainClock, SimulatedWatchtowerChain};
+
+/// Chain state shared by all simulated nodes and retained across host crashes.
+#[derive(Clone)]
+pub struct SimulatedChain {
+    state: Arc<StdRwLock<MockChainState>>,
+    clock: Arc<SimulatedChainClock>,
+    mempool_delay_steps: Arc<AtomicUsize>,
+    watchtower_rbf_probe_enabled: bool,
+    watchtower_rbf_rejection: Arc<Mutex<Option<WatchtowerRbfRejection>>>,
+    tx_mutator: OnChainTxMutator,
+}
+
+impl Default for SimulatedChain {
+    fn default() -> Self {
+        let clock = Arc::new(SimulatedChainClock::default());
+        let mut state = MockChainState::default();
+        state.driver = Some(clock.clone());
+        Self {
+            state: Arc::new(StdRwLock::new(state)),
+            clock,
+            mempool_delay_steps: Arc::new(AtomicUsize::new(0)),
+            watchtower_rbf_probe_enabled: false,
+            watchtower_rbf_rejection: Arc::default(),
+            tx_mutator: OnChainTxMutator::default(),
+        }
+    }
+}
+
+impl SimulatedChain {
+    /// Enable probabilistic, contract-gated on-chain transaction mutation for this run.
+    pub fn enable_tx_mutator(&self, seed: u64) {
+        self.tx_mutator.enable(seed);
+    }
+
+    pub fn tx_mutator(&self) -> &OnChainTxMutator {
+        &self.tx_mutator
+    }
+
+    pub fn tx_mutator_stats(&self) -> TxMutatorStats {
+        self.tx_mutator.stats()
+    }
+
+    /// Take or mint a spendable adversary wallet cell on the simulated chain.
+    pub fn take_or_mint_adversary_cell(&self, min_shannons: u64) -> (OutPoint, u64) {
+        self.clock.activate();
+        crate::tx_mutator::take_or_mint_adversary_cell(
+            &mut self.state.write().unwrap(),
+            min_shannons,
+        )
+    }
+
+    /// Start a Fiber node connected to this shared simulated chain.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_node(
+        &self,
+        config: FiberConfig,
+        private_key: Privkey,
+        entropy: [u8; 32],
+        store: Store,
+        access: SimulatedChainAccess,
+        control: Arc<dyn fnn::fiber::network::P2pServiceControl>,
+        gossip_transport: Option<Arc<dyn fnn::fiber::gossip::SimulatedGossipTransport>>,
+    ) -> anyhow::Result<SimulatedNode> {
+        access.attach_tx_mutator(self.state.clone(), self.tx_mutator.clone());
+        fnn::simulation::start_node(
+            config,
+            private_key,
+            entropy,
+            store,
+            self.state.clone(),
+            Box::new(access.clone()),
+            Arc::new(access),
+            control,
+            gossip_transport,
+        )
+        .await
+    }
+
+    /// Start the real watchtower using in-memory CKB RPC. An observer with
+    /// `can_submit = false` verifies witnesses without funding or spending cells.
+    pub async fn start_watchtower(
+        &self,
+        store: Store,
+        signer: Privkey,
+        access: SimulatedChainAccess,
+        can_submit: bool,
+        signing_events: fnn::signing::SigningEvents,
+    ) -> anyhow::Result<(ActorRef<WatchtowerMessage>, tokio::task::JoinHandle<()>)> {
+        let chain = SimulatedWatchtowerChain::new(
+            self.state.clone(),
+            self.clock.clone(),
+            access.clone(),
+            signer,
+            self.tx_mutator.clone(),
+            can_submit,
+        )?;
+        let signer = chain.signer();
+        let chain: Arc<dyn WatchtowerChain> = if can_submit {
+            Arc::new(RbfWatchtowerChain {
+                chain,
+                state: self.state.clone(),
+                access,
+                rejection: self.watchtower_rbf_rejection.clone(),
+                signer: *signer.pubkey_hash(),
+            })
+        } else {
+            Arc::new(chain)
+        };
+        let actor = WatchtowerActor::new(store)
+            .with_signing_events(signing_events)
+            .with_signer(signer)
+            .with_chain(chain);
+        Ok(Actor::spawn(None, actor, Default::default()).await?)
+    }
+
+    /// Verify CKB `since` maturity for all `inputs` against the simulated chain clock & UTXO set.
+    pub fn verify_inputs_maturity(
+        &self,
+        inputs: &[ckb_types::packed::CellInput],
+    ) -> anyhow::Result<()> {
+        let state = self.state.read().unwrap();
+        self.clock.verify_inputs_maturity(&state, inputs)
+    }
+
+    /// Stage a transaction in `Pending` mempool state before proposal and confirmation.
+    pub fn stage_pending_tx(&self, tx: TransactionView) {
+        self.clock.activate();
+        self.state.write().unwrap().stage_pending_tx(tx);
+    }
+
+    /// Advance a `Pending` mempool transaction to `Proposed`.
+    pub fn propose_staged_tx(&self, hash: Hash256) -> bool {
+        self.state.write().unwrap().propose_staged_tx(hash)
+    }
+
+    /// Confirm a `Pending` or `Proposed` transaction into a simulated committed block.
+    pub fn commit_staged_tx(&self, hash: Hash256) -> Result<(), ckb_sdk::RpcError> {
+        self.clock.activate();
+        self.state.write().unwrap().commit_staged_tx(hash)
+    }
+
+    /// Insert a synthetic committed transaction directly into mock chain state
+    /// (bypassing script verification) for adversarial on-chain observation tests.
+    pub fn inject_committed_tx_unchecked(&self, tx: TransactionView) {
+        self.clock.activate();
+        let hash: Hash256 = tx.hash().into();
+        let mut state = self.state.write().unwrap();
+        let block_num = state.txs.len() as u64 + 1;
+        state.txs.insert(
+            hash,
+            fnn::ckb::client::GetTxResponse {
+                transaction: Some(tx),
+                tx_status: TxStatus::Committed(block_num, Hash256::from([0xee; 32]).into(), 0),
+            },
+        );
+    }
+
+    /// Simulate a 1-block chain reorg rolling a committed transaction back to `Pending`.
+    pub fn reorg_committed_tx(&self, hash: Hash256) -> bool {
+        self.state.write().unwrap().reorg_committed_tx(hash)
+    }
+
+    /// Evict a non-committed (`Pending`, `Proposed`, or `Rejected`) transaction from the
+    /// simulated mempool so `get_transaction` returns `Unknown` and competing transactions
+    /// spending the same inputs can replace it.
+    pub fn drop_reorged_tx(&self, tx_hash: Hash256) -> bool {
+        let mut state = self.state.write().unwrap();
+        let can_drop = state
+            .txs
+            .get(&tx_hash)
+            .is_some_and(|record| !matches!(record.tx_status, TxStatus::Committed(..)));
+        if !can_drop {
+            return false;
+        }
+        state.txs.remove(&tx_hash);
+        state
+            .tx_notifications
+            .send(fnn::ckb::tests::test_utils::MockTxNotification::Tx(
+                fnn::ckb::CkbTxTracingResult::new(tx_hash, TxStatus::Unknown),
+            ));
+        true
+    }
+
+    /// Reorg a committed transaction (un-consuming its inputs) and evict it from the
+    /// mempool so a competing transaction spending the same funding outpoint can confirm.
+    pub fn reorg_and_evict_tx(&self, tx_hash: Hash256) -> bool {
+        self.reorg_committed_tx(tx_hash) && self.drop_reorged_tx(tx_hash)
+    }
+
+    /// Configure the opt-in deterministic mempool confirmation delay (in steps) used when
+    /// staging competing or delayed transactions before proposal and commitment.
+    pub fn set_mempool_delay_steps(&self, steps: usize) {
+        self.mempool_delay_steps.store(steps, Ordering::Relaxed);
+    }
+
+    /// Return the configured opt-in deterministic mempool confirmation delay (in steps).
+    pub fn mempool_delay_steps(&self) -> usize {
+        self.mempool_delay_steps.load(Ordering::Relaxed)
+    }
+
+    /// Advance a staged mempool transaction by one deterministic step:
+    /// - while `*remaining_steps > 1`, keeps it `Pending` and decrements `*remaining_steps`;
+    /// - when `*remaining_steps == 1`, promotes it to `Proposed` and sets `*remaining_steps = 0`;
+    /// - when `*remaining_steps == 0`, commits it on chain and returns `Ok(true)`.
+    pub fn advance_mempool_step(
+        &self,
+        tx_hash: Hash256,
+        remaining_steps: &mut usize,
+    ) -> Result<bool, ckb_sdk::RpcError> {
+        if *remaining_steps > 1 {
+            *remaining_steps -= 1;
+            return Ok(false);
+        }
+        if *remaining_steps == 1 {
+            *remaining_steps = 0;
+            let _ = self.propose_staged_tx(tx_hash);
+            return Ok(false);
+        }
+        self.commit_staged_tx(tx_hash)?;
+        Ok(true)
+    }
+
+    /// Enable the scoped one-shot settlement rejection for this simulation.
+    pub(crate) fn enable_watchtower_rbf_probe(&mut self) {
+        self.watchtower_rbf_probe_enabled = true;
+    }
+
+    /// Reject the first watchtower submission spending this commitment output.
+    /// Dropping the returned guard disarms the rejection on every exit path.
+    pub(crate) fn arm_watchtower_rbf_rejection(
+        &self,
+        commitment: Hash256,
+    ) -> anyhow::Result<Option<WatchtowerRbfGuard>> {
+        if !self.watchtower_rbf_probe_enabled {
+            return Ok(None);
+        }
+        let mut slot = self.watchtower_rbf_rejection.lock().unwrap();
+        anyhow::ensure!(slot.is_none(), "watchtower RBF rejection already armed");
+        *slot = Some(WatchtowerRbfRejection {
+            outpoint: OutPoint::new(commitment.into(), 0),
+            rejected: None,
+            retry: None,
+        });
+        Ok(Some(WatchtowerRbfGuard {
+            rejection: self.watchtower_rbf_rejection.clone(),
+        }))
+    }
+
+    /// Arm a `-1111` tx-pool duplicate/conflict RPC rejection for the next submission of `hash`.
+    pub fn arm_tx_pool_conflict(&self, hash: Hash256) {
+        self.state.write().unwrap().arm_tx_pool_conflict(hash);
+    }
+
+    /// Submit a transaction directly through `MockChainState::submit_transaction`
+    /// (passing through the probabilistic contract-gated tx mutator when enabled).
+    pub fn submit_tx(&self, tx: TransactionView) -> Result<(), ckb_sdk::RpcError> {
+        let mut state = self.state.write().unwrap();
+        self.tx_mutator.submit_with_mutation(&mut state, tx, None)?;
+        Ok(())
+    }
+
+    /// Submit a transaction directly without further mutator wrapping (used by
+    /// already-mutated adversarial settlement builders that record their own telemetry).
+    pub fn submit_tx_raw(&self, tx: TransactionView) -> Result<(), ckb_sdk::RpcError> {
+        self.state.write().unwrap().submit_transaction(tx)
+    }
+
+    /// Query the current `TxStatus` of `hash` on the simulated chain.
+    pub fn tx_status(&self, hash: Hash256) -> Option<TxStatus> {
+        self.state
+            .read()
+            .unwrap()
+            .txs
+            .get(&hash)
+            .map(|r| r.tx_status.clone())
+    }
+
+    /// Query live cells via the simulated CKB indexer pagination cursor (`limit`, `after`).
+    pub fn query_cells_paginated(
+        &self,
+        key: &ckb_sdk::rpc::ckb_indexer::SearchKey,
+        limit: u32,
+        after: Option<ckb_jsonrpc_types::JsonBytes>,
+    ) -> ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Cell> {
+        let state = self.state.read().unwrap();
+        use fnn::ckb::tests::test_utils::SimulatedChainDriver as _;
+        self.clock.query_cells(
+            &state,
+            key,
+            ckb_sdk::rpc::ckb_indexer::Order::Asc,
+            limit,
+            after,
+        )
+    }
+
+    /// Sum the live CKB in the test wallet that funds Watchtower fees and receives payouts.
+    pub fn watchtower_wallet_capacity(&self, key: Privkey) -> u128 {
+        let signer = LocalSigner::new(key.into());
+        let lock = get_script_by_contract(Contract::Secp256k1Lock, signer.pubkey_hash());
+        self.lock_capacity(&lock)
+    }
+
+    /// Sum the live native CKB capacity held by `lock` on the simulated chain.
+    pub fn lock_capacity(&self, lock: &Script) -> u128 {
+        live_cells(&self.state.read().unwrap())
+            .into_iter()
+            .filter(|cell| cell.output.lock() == *lock && cell.output.type_().is_none())
+            .map(|cell| u128::from(Unpack::<u64>::unpack(&cell.output.capacity())))
+            .sum()
+    }
+
+    /// Sum the live UDT token balance held by `lock` for `udt_type` on the simulated chain.
+    pub fn lock_udt_balance(&self, lock: &Script, udt_type: &Script) -> u128 {
+        live_cells(&self.state.read().unwrap())
+            .into_iter()
+            .filter(|cell| {
+                cell.output.lock() == *lock
+                    && cell.output.type_().to_opt().as_ref() == Some(udt_type)
+            })
+            .filter_map(|cell| {
+                let bytes: [u8; 16] = cell.output_data.get(..16)?.try_into().ok()?;
+                Some(u128::from_le_bytes(bytes))
+            })
+            .sum()
+    }
+
+    /// Return the first confirmed settlement spend of a commitment transaction.
+    pub fn commitment_spend(&self, commitment: Hash256) -> Option<Hash256> {
+        let outpoint = OutPoint::new(commitment.into(), 0);
+        self.confirmed_spend(&outpoint)
+    }
+
+    /// Return a confirmed transaction by hash if present on the simulated chain.
+    pub fn confirmed_transaction(&self, tx_hash: Hash256) -> Option<TransactionView> {
+        let state = self.state.read().unwrap();
+        let record = state.txs.get(&tx_hash)?;
+        matches!(record.tx_status, TxStatus::Committed(..))
+            .then(|| record.transaction.clone())
+            .flatten()
+    }
+
+    /// Return the confirmed spend of the channel's funding output.
+    pub fn funding_spend(&self, funding_tx: Hash256) -> Option<Hash256> {
+        self.confirmed_spend(&OutPoint::new(funding_tx.into(), 0))
+    }
+
+    /// List confirmed settlements that consumed this commitment or its successor cells.
+    pub fn commitment_settlements(&self, commitment: Hash256) -> BTreeSet<Hash256> {
+        let state = self.state.read().unwrap();
+        let mut settlements = BTreeSet::new();
+        let Some(lock) = confirmed_commitment_lock(&state, commitment) else {
+            return settlements;
+        };
+        let args = lock.args().raw_data();
+        let Some(prefix) = args.get(..36) else {
+            return settlements;
+        };
+        let mut outpoint = OutPoint::new(commitment.into(), 0);
+        while let Some((hash, tx)) = state.txs.iter().find_map(|(hash, record)| {
+            let tx = record.transaction.as_ref()?;
+            (matches!(record.tx_status, TxStatus::Committed(..))
+                && tx.input_pts_iter().any(|input| input == outpoint))
+            .then_some((*hash, tx))
+        }) {
+            settlements.insert(hash);
+            let successor = tx.outputs().into_iter().position(|output| {
+                let next = output.lock();
+                next.code_hash() == lock.code_hash()
+                    && next.hash_type() == lock.hash_type()
+                    && next.args().raw_data().starts_with(prefix)
+            });
+            let Some(index) = successor else {
+                break;
+            };
+            outpoint = OutPoint::new(hash.into(), index as u32);
+        }
+        settlements
+    }
+
+    /// Check that this tower's durable snapshot matches the confirmed commitment.
+    pub fn watchtower_matches_commitment(
+        &self,
+        store: &Store,
+        channel_id: &Hash256,
+        commitment: Hash256,
+    ) -> bool {
+        let Some(lock) = confirmed_commitment_lock(&self.state.read().unwrap(), commitment) else {
+            return false;
+        };
+        let node = NodeId::local();
+        let Some((_, channel)) = store
+            .get_watch_channels_with_nodes()
+            .into_iter()
+            .find(|(owner, channel)| *owner == node && channel.channel_id == *channel_id)
+        else {
+            return false;
+        };
+        let superseded = store.get_superseded_remote_settlements(&node, channel_id);
+        verify_and_select_settlement_data_with_superseded(&channel, &superseded, &lock).is_some()
+    }
+
+    /// Whether the commitment and all successor cells have been spent.
+    pub fn commitment_settled(&self, commitment: Hash256) -> bool {
+        let state = self.state.read().unwrap();
+        let Some(commitment_lock) = confirmed_commitment_lock(&state, commitment) else {
+            return false;
+        };
+        let args = commitment_lock.args().raw_data();
+        let Some(prefix) = args.get(..36) else {
+            return false;
+        };
+        !live_cells(&state).into_iter().any(|cell| {
+            if self.tx_mutator.is_spam_outpoint(&cell.out_point) {
+                return false;
+            }
+            let lock = cell.output.lock();
+            lock.code_hash() == commitment_lock.code_hash()
+                && lock.hash_type() == commitment_lock.hash_type()
+                && lock.args().raw_data().starts_with(prefix)
+        })
+    }
+
+    /// Return the confirmed transaction that consumed this cell.
+    pub fn confirmed_spend(&self, outpoint: &OutPoint) -> Option<Hash256> {
+        self.state
+            .read()
+            .unwrap()
+            .txs
+            .iter()
+            .find_map(|(hash, record)| {
+                (matches!(record.tx_status, TxStatus::Committed(..))
+                    && record
+                        .transaction
+                        .as_ref()
+                        .is_some_and(|tx| tx.input_pts_iter().any(|input| &input == outpoint)))
+                .then_some(*hash)
+            })
+    }
+
+    /// List transactions that created an output with this funding lock and whether each committed.
+    pub fn funding_transactions(&self, lock: &Script) -> BTreeMap<Hash256, bool> {
+        self.state
+            .read()
+            .expect("shared simulated chain")
+            .txs
+            .iter()
+            .filter(|(_, response)| {
+                response.transaction.as_ref().is_some_and(|tx| {
+                    tx.outputs().into_iter().enumerate().any(|(idx, output)| {
+                        output.lock() == *lock
+                            && !self
+                                .tx_mutator
+                                .is_spam_outpoint(&OutPoint::new(tx.hash(), idx as u32))
+                    })
+                })
+            })
+            .map(|(hash, response)| (*hash, matches!(response.tx_status, TxStatus::Committed(..))))
+            .collect()
+    }
+
+    /// Look up a live cell on the simulated chain for independent wallet verification.
+    pub fn live_cell(&self, outpoint: &OutPoint) -> Option<(CellOutput, Vec<u8>)> {
+        live_cells(&self.state.read().unwrap())
+            .into_iter()
+            .find(|cell| &cell.out_point == outpoint)
+            .map(|cell| (cell.output, cell.output_data.to_vec()))
+    }
+
+    /// Look up any confirmed cell output (live or spent) created by a committed transaction.
+    pub fn cell_output(&self, outpoint: &OutPoint) -> Option<CellOutput> {
+        let state = self.state.read().unwrap();
+        let tx_hash = Hash256::from(outpoint.tx_hash());
+        let record = state.txs.get(&tx_hash)?;
+        if !matches!(record.tx_status, TxStatus::Committed(..)) {
+            return None;
+        }
+        let index: u32 = outpoint.index().unpack();
+        record.transaction.as_ref()?.output(index as usize)
+    }
+
+    /// Deterministic digest summary over all committed transactions and live UTXOs on chain.
+    pub fn digest_summary(&self) -> String {
+        let state = self.state.read().unwrap();
+        let mut out = String::new();
+        let mut committed: Vec<Hash256> = state
+            .txs
+            .iter()
+            .filter_map(|(hash, record)| {
+                matches!(record.tx_status, TxStatus::Committed(..)).then_some(*hash)
+            })
+            .collect();
+        committed.sort();
+        for hash in committed {
+            out.push_str(&format!("chain_tx:{hash:?}\n"));
+        }
+        let mut cells: Vec<(Hash256, u32, u64, Hash256, Option<Hash256>)> = live_cells(&state)
+            .into_iter()
+            .map(|cell| {
+                let tx_hash = Hash256::from(cell.out_point.tx_hash());
+                let idx: u32 = cell.out_point.index().unpack();
+                let cap: u64 = cell.output.capacity().unpack();
+                let lock = Hash256::from(cell.output.lock().calc_script_hash());
+                let ty = cell
+                    .output
+                    .type_()
+                    .to_opt()
+                    .map(|t| Hash256::from(t.calc_script_hash()));
+                (tx_hash, idx, cap, lock, ty)
+            })
+            .collect();
+        cells.sort();
+        for (tx_hash, idx, cap, lock, ty) in cells {
+            out.push_str(&format!(
+                "utxo:{tx_hash:?}:{idx} cap:{cap} lock:{lock:?} type:{ty:?}\n"
+            ));
+        }
+        out
+    }
+
+    /// Verify that `outpoint` is the source commitment or a confirmed settlement descendant.
+    pub fn verify_commitment_lineage(
+        &self,
+        source: Hash256,
+        outpoint: &OutPoint,
+    ) -> Result<(), String> {
+        let onchain_tx_hash = {
+            let state = self.state.read().unwrap();
+            if state
+                .txs
+                .get(&source)
+                .is_some_and(|record| matches!(record.tx_status, TxStatus::Committed(..)))
+            {
+                Some(source)
+            } else {
+                // On-chain commitment transactions attach FundingLock cell_deps at broadcast time,
+                // whereas SDK RecoveryRecord::reference::tx_hash is computed over the pre-broadcast
+                // commitment template with empty cell_deps.
+                state.txs.iter().find_map(|(hash, record)| {
+                    if !matches!(record.tx_status, TxStatus::Committed(..)) {
+                        return None;
+                    }
+                    let tx = record.transaction.as_ref()?;
+                    let stripped = tx
+                        .data()
+                        .raw()
+                        .as_builder()
+                        .cell_deps(ckb_types::packed::CellDepVec::default())
+                        .build();
+                    (Hash256::from(stripped.calc_tx_hash()) == source).then_some(*hash)
+                })
+            }
+        }
+        .ok_or_else(|| format!("source commitment {source} is not committed"))?;
+
+        let tx_hash: Hash256 = outpoint.tx_hash().into();
+        if tx_hash == onchain_tx_hash
+            || self
+                .commitment_settlements(onchain_tx_hash)
+                .contains(&tx_hash)
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "outpoint tx {tx_hash} does not descend from commitment {source}"
+            ))
+        }
+    }
+
+    /// Cell dependencies used by simulated commitment settlement transactions.
+    pub async fn settlement_cell_deps(&self) -> Vec<CellDep> {
+        get_cell_deps(vec![Contract::CommitmentLock], &None)
+            .await
+            .expect("simulated settlement cell deps")
+            .into_iter()
+            .collect()
+    }
+
+    /// Trusted lock scripts and commitment dep count for SDK opening validation.
+    pub fn opening_network_scripts(&self) -> (Script, Script, usize) {
+        (
+            get_script_by_contract(Contract::FundingLock, &[]),
+            get_script_by_contract(Contract::CommitmentLock, &[]),
+            get_cell_deps_count(vec![Contract::FundingLock], &None),
+        )
+    }
+
+    /// Standard secp256k1 lock script for a simulated wallet key.
+    pub fn wallet_lock_script(key: Privkey) -> Script {
+        let signer = LocalSigner::new(key.into());
+        get_script_by_contract(Contract::Secp256k1Lock, signer.pubkey_hash())
+    }
+
+    /// Submit a raw signed transaction directly to the shared simulated chain.
+    #[allow(dead_code)]
+    pub fn submit_raw_transaction(&self, tx: TransactionView) -> anyhow::Result<Hash256> {
+        let orig_hash: Hash256 = tx.hash().into();
+        self.clock.activate();
+        let committed = self
+            .tx_mutator
+            .submit_with_mutation(&mut self.state.write().unwrap(), tx, None)
+            .map_err(|error| anyhow::anyhow!("submit_raw_transaction({orig_hash}): {error}"))?;
+        Ok(committed.hash().into())
+    }
+
+    /// Consume a live `Secp256k1Lock` cell in a competing confirmed transaction (for testing
+    /// UTXO double-spend / `FundingInputSpent` races against unconfirmed funding transactions).
+    #[allow(dead_code)]
+    pub async fn spend_outpoint_conflict(
+        &self,
+        outpoint: OutPoint,
+        signer_key: Privkey,
+        payout_lock: Script,
+    ) -> anyhow::Result<Hash256> {
+        use ckb_sdk::traits::TransactionDependencyProvider;
+        use ckb_types::core::TransactionBuilder;
+        use ckb_types::packed::{Bytes, CellInput, WitnessArgs};
+        use ckb_types::prelude::Pack;
+        use fnn::ckb::FundingTx;
+
+        let (input_cell, input_data) = self
+            .live_cell(&outpoint)
+            .ok_or_else(|| anyhow::anyhow!("outpoint {outpoint:?} is not live"))?;
+        let input_capacity: u64 = input_cell.capacity().unpack();
+        let fee: u64 = 1_000;
+        let output_capacity = input_capacity
+            .checked_sub(fee)
+            .ok_or_else(|| anyhow::anyhow!("cell capacity {input_capacity} below fee {fee}"))?;
+        let output = CellOutput::new_builder()
+            .capacity(output_capacity)
+            .lock(payout_lock)
+            .type_(input_cell.type_())
+            .build();
+        let secp_deps = get_cell_deps(vec![Contract::Secp256k1Lock], &None)
+            .await
+            .map_err(|err| anyhow::anyhow!("secp256k1 cell deps: {err}"))?;
+        let witness = WitnessArgs::new_builder()
+            .lock(Some(ckb_types::bytes::Bytes::from(vec![0u8; 65])).pack())
+            .build();
+        let unsigned = TransactionBuilder::default()
+            .cell_deps(secp_deps)
+            .input(CellInput::new(outpoint.clone(), 0))
+            .output(output)
+            .output_data(Bytes::from(input_data))
+            .witness(witness.as_bytes().pack())
+            .build();
+
+        struct ChainDepProvider(Arc<StdRwLock<MockChainState>>);
+        #[async_trait::async_trait]
+        impl TransactionDependencyProvider for ChainDepProvider {
+            async fn get_transaction_async(
+                &self,
+                tx_hash: &ckb_types::packed::Byte32,
+            ) -> Result<TransactionView, ckb_sdk::traits::TransactionDependencyError> {
+                let hash = Hash256::from(tx_hash.clone());
+                self.0
+                    .read()
+                    .unwrap()
+                    .txs
+                    .get(&hash)
+                    .and_then(|record| record.transaction.clone())
+                    .ok_or_else(|| {
+                        ckb_sdk::traits::TransactionDependencyError::NotFound(format!(
+                            "tx {hash} not found"
+                        ))
+                    })
+            }
+
+            async fn get_cell_async(
+                &self,
+                out_point: &OutPoint,
+            ) -> Result<CellOutput, ckb_sdk::traits::TransactionDependencyError> {
+                let tx = self.get_transaction_async(&out_point.tx_hash()).await?;
+                let index: u32 = out_point.index().unpack();
+                tx.output(index as usize).ok_or_else(|| {
+                    ckb_sdk::traits::TransactionDependencyError::NotFound(format!(
+                        "cell {out_point:?} not found"
+                    ))
+                })
+            }
+
+            async fn get_cell_data_async(
+                &self,
+                out_point: &OutPoint,
+            ) -> Result<ckb_types::bytes::Bytes, ckb_sdk::traits::TransactionDependencyError>
+            {
+                let tx = self.get_transaction_async(&out_point.tx_hash()).await?;
+                let index: u32 = out_point.index().unpack();
+                tx.outputs_data()
+                    .get(index as usize)
+                    .map(|data| data.raw_data())
+                    .ok_or_else(|| {
+                        ckb_sdk::traits::TransactionDependencyError::NotFound(format!(
+                            "cell data {out_point:?} not found"
+                        ))
+                    })
+            }
+
+            async fn get_header_async(
+                &self,
+                _block_hash: &ckb_types::packed::Byte32,
+            ) -> Result<ckb_types::core::HeaderView, ckb_sdk::traits::TransactionDependencyError>
+            {
+                Err(ckb_sdk::traits::TransactionDependencyError::NotFound(
+                    "headers unavailable in SimulatedChain".to_owned(),
+                ))
+            }
+
+            async fn get_block_extension_async(
+                &self,
+                _block_hash: &ckb_types::packed::Byte32,
+            ) -> Result<Option<ckb_types::packed::Bytes>, ckb_sdk::traits::TransactionDependencyError>
+            {
+                Ok(None)
+            }
+        }
+
+        let signer = LocalSigner::new(signer_key.into());
+        let local_lock = get_script_by_contract(Contract::Secp256k1Lock, signer.pubkey_hash());
+        let mut funding_tx = FundingTx::new();
+        funding_tx.update_for_self(unsigned);
+        let signed = signer
+            .sign_funding_tx_with_provider(
+                funding_tx,
+                &ChainDepProvider(self.state.clone()),
+                &local_lock,
+                None,
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!("sign conflict tx: {err}"))?
+            .into_inner()
+            .ok_or_else(|| anyhow::anyhow!("signed conflict tx absent"))?;
+        self.submit_raw_transaction(signed)
+    }
+}
+
+#[async_trait::async_trait]
+impl fnn::ckb::client::CkbChainClient for SimulatedChain {
+    async fn get_transaction(
+        &self,
+        hash: ckb_types::H256,
+    ) -> Result<fnn::ckb::client::GetTxResponse, anyhow::Error> {
+        let key = Hash256::from(hash);
+        let state = self.state.read().unwrap();
+        Ok(state.txs.get(&key).cloned().unwrap_or_default())
+    }
+
+    async fn get_cells(
+        &self,
+        _search_key: ckb_sdk::rpc::ckb_indexer::SearchKey,
+        _order: ckb_sdk::rpc::ckb_indexer::Order,
+        _limit: u32,
+        _after: Option<ckb_jsonrpc_types::JsonBytes>,
+    ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Cell>, anyhow::Error>
+    {
+        Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
+            objects: self.state.read().unwrap().indexer_cells.clone(),
+            last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
+        })
+    }
+
+    async fn get_block_timestamp(&self, block_hash: Hash256) -> Result<Option<u64>, anyhow::Error> {
+        Ok(Some(
+            fnn::ckb::tests::test_utils::get_block_timestamp(block_hash.into()).await,
+        ))
+    }
+
+    async fn get_shutdown_tx(
+        &self,
+        _funding_lock_script: Script,
+    ) -> Result<Option<fnn::ckb::client::GetShutdownTxResponse>, anyhow::Error> {
+        Ok(None)
+    }
+
+    async fn get_transactions(
+        &self,
+        _search_key: ckb_sdk::rpc::ckb_indexer::SearchKey,
+        _order: ckb_sdk::rpc::ckb_indexer::Order,
+        _limit: u32,
+        _after: Option<ckb_jsonrpc_types::JsonBytes>,
+    ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Tx>, anyhow::Error>
+    {
+        Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
+            objects: Vec::new(),
+            last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
+        })
+    }
+
+    async fn get_live_cell(
+        &self,
+        out_point: OutPoint,
+        with_data: bool,
+    ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error> {
+        let state = self.state.read().unwrap();
+        let tx_hash: Hash256 = out_point.tx_hash().into();
+        let output_index: u32 = out_point.index().unpack();
+        let unknown = || ckb_jsonrpc_types::CellWithStatus {
+            cell: None,
+            status: "unknown".to_owned(),
+            block_hash: None,
+        };
+        let Some(response) = state.txs.get(&tx_hash) else {
+            return Ok(unknown());
+        };
+        let TxStatus::Committed(_, block_hash, _) = &response.tx_status else {
+            return Ok(unknown());
+        };
+        let Some(tx) = &response.transaction else {
+            return Ok(unknown());
+        };
+        let Some(output) = tx.outputs().get(output_index as usize) else {
+            return Ok(unknown());
+        };
+        let spent_committed = state.txs.values().any(|resp| {
+            matches!(resp.tx_status, TxStatus::Committed(..))
+                && resp
+                    .transaction
+                    .as_ref()
+                    .is_some_and(|t| t.input_pts_iter().any(|input| input == out_point))
+        });
+        if spent_committed {
+            return Ok(unknown());
+        }
+        let data = if with_data {
+            tx.outputs_data().get(output_index as usize).map(|data| {
+                let content = data.raw_data();
+                ckb_jsonrpc_types::CellData {
+                    hash: ckb_types::packed::CellOutput::calc_data_hash(&content).unpack(),
+                    content: ckb_jsonrpc_types::JsonBytes::from_vec(content.to_vec()),
+                }
+            })
+        } else {
+            None
+        };
+        Ok(ckb_jsonrpc_types::CellWithStatus {
+            cell: Some(ckb_jsonrpc_types::CellInfo {
+                output: output.clone().into(),
+                data,
+            }),
+            status: "live".to_owned(),
+            block_hash: Some(block_hash.clone()),
+        })
+    }
+
+    async fn get_tip_block_number(&self) -> Result<u64, anyhow::Error> {
+        use fnn::ckb::tests::test_utils::SimulatedChainDriver;
+        self.clock.activate();
+        let state = self.state.read().unwrap();
+        Ok(self.clock.current_tip(&state).number())
+    }
+}
+
+struct WatchtowerRbfRejection {
+    outpoint: OutPoint,
+    rejected: Option<(Hash256, [u8; 20])>,
+    retry: Option<Hash256>,
+}
+
+/// A scoped rejection and its observed retry at the submitting watchtower RPC boundary.
+pub(crate) struct WatchtowerRbfGuard {
+    rejection: Arc<Mutex<Option<WatchtowerRbfRejection>>>,
+}
+
+impl WatchtowerRbfGuard {
+    /// Verify that the tower that received `-1111` also submitted the confirmed spend.
+    pub(crate) fn verify_retry(&self, confirmed_spend: Hash256) -> anyhow::Result<Hash256> {
+        let slot = self.rejection.lock().unwrap();
+        let probe = slot.as_ref().expect("live watchtower RBF guard");
+        let (rejected, _) = probe.rejected.ok_or_else(|| {
+            anyhow::anyhow!(
+                "watchtower RBF rejection did not fire for {}",
+                probe.outpoint
+            )
+        })?;
+        anyhow::ensure!(
+            probe.retry == Some(confirmed_spend),
+            "watchtower did not retry rejected settlement {rejected} and confirm {confirmed_spend}"
+        );
+        Ok(rejected)
+    }
+}
+
+impl Drop for WatchtowerRbfGuard {
+    fn drop(&mut self) {
+        self.rejection.lock().unwrap().take();
+    }
+}
+
+/// Intercept broadcasts from submitting watchtowers at the simulated RPC boundary.
+struct RbfWatchtowerChain {
+    chain: SimulatedWatchtowerChain,
+    state: Arc<StdRwLock<MockChainState>>,
+    access: SimulatedChainAccess,
+    rejection: Arc<Mutex<Option<WatchtowerRbfRejection>>>,
+    signer: [u8; 20],
+}
+
+#[async_trait::async_trait]
+impl WatchtowerChain for RbfWatchtowerChain {
+    fn cell_collector(&self) -> Box<dyn CellCollector + Send> {
+        self.chain.cell_collector()
+    }
+
+    async fn get_transaction(
+        &self,
+        hash: H256,
+    ) -> Result<Option<TransactionWithStatusResponse>, RpcError> {
+        self.chain.get_transaction(hash).await
+    }
+
+    async fn get_tip_header(&self) -> Result<HeaderView, RpcError> {
+        self.chain.get_tip_header().await
+    }
+
+    async fn get_header_by_number(
+        &self,
+        number: BlockNumber,
+    ) -> Result<Option<HeaderView>, RpcError> {
+        self.chain.get_header_by_number(number).await
+    }
+
+    async fn get_block_median_time(&self, hash: H256) -> Result<Option<Timestamp>, RpcError> {
+        self.chain.get_block_median_time(hash).await
+    }
+
+    async fn get_live_cell(
+        &self,
+        outpoint: JsonOutPoint,
+        with_data: bool,
+    ) -> Result<CellWithStatus, RpcError> {
+        self.chain.get_live_cell(outpoint, with_data).await
+    }
+
+    async fn get_cells(
+        &self,
+        key: SearchKey,
+        order: Order,
+        limit: Uint32,
+        after: Option<JsonBytes>,
+    ) -> Result<Pagination<Cell>, RpcError> {
+        self.chain.get_cells(key, order, limit, after).await
+    }
+
+    async fn get_transactions(
+        &self,
+        key: SearchKey,
+        order: Order,
+        limit: Uint32,
+        after: Option<JsonBytes>,
+    ) -> Result<Pagination<Tx>, RpcError> {
+        self.chain.get_transactions(key, order, limit, after).await
+    }
+
+    async fn send_transaction(
+        &self,
+        tx: JsonTransaction,
+        _: Option<OutputsValidator>,
+    ) -> Result<H256, RpcError> {
+        self.access
+            .before(ChainEndpoint::Watchtower, "send_transaction")
+            .await
+            .map_err(RpcError::Other)?;
+        let tx = Transaction::from(tx).into_view();
+        let hash = Hash256::from(tx.hash());
+        let mut state = self.state.write().unwrap();
+        let mut slot = self.rejection.lock().unwrap();
+        let Some(probe) = slot
+            .as_mut()
+            .filter(|probe| tx.input_pts_iter().any(|input| input == probe.outpoint))
+        else {
+            state.submit_transaction(tx)?;
+            return Ok(hash.into());
+        };
+        if probe.rejected.is_none() {
+            // Arm and consume the mock pool rejection under the same chain lock.
+            state.arm_tx_pool_conflict(hash);
+            let result = state.submit_transaction(tx);
+            if matches!(&result, Err(RpcError::Rpc(error)) if error.code.code() == -1111) {
+                probe.rejected = Some((hash, self.signer));
+            }
+            result?;
+        } else {
+            let already_committed = state
+                .txs
+                .get(&hash)
+                .is_some_and(|record| matches!(record.tx_status, TxStatus::Committed(..)));
+            state.submit_transaction(tx)?;
+            if !already_committed
+                && probe
+                    .rejected
+                    .is_some_and(|(_, signer)| signer == self.signer)
+            {
+                probe.retry.get_or_insert(hash);
+            }
+        }
+        Ok(hash.into())
+    }
+}
+
+fn confirmed_commitment_lock(state: &MockChainState, commitment: Hash256) -> Option<Script> {
+    let record = state.txs.get(&commitment)?;
+    if !matches!(record.tx_status, TxStatus::Committed(..)) {
+        return None;
+    }
+    Some(record.transaction.as_ref()?.output(0)?.lock())
+}
+
+#[cfg(test)]
+mod tests {
+    use ckb_types::core::TransactionBuilder;
+    use ckb_types::packed::{Bytes, CellOutput, OutPoint};
+    use ckb_types::prelude::*;
+    use fnn::fiber::Privkey;
+
+    use super::SimulatedChain;
+
+    #[test]
+    fn simulated_chain_spend_outpoint_conflict_consumes_live_cell() {
+        fnn::simulation::run(
+            1,
+            || Some(1_700_000_000_000),
+            || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let chain = SimulatedChain::default();
+                    let owner_key = Privkey::from([0x41u8; 32]);
+                    let payout_key = Privkey::from([0x42u8; 32]);
+                    let owner_lock = SimulatedChain::wallet_lock_script(owner_key.clone());
+                    let payout_lock = SimulatedChain::wallet_lock_script(payout_key);
+
+                    let genesis = TransactionBuilder::default()
+                        .output(
+                            CellOutput::new_builder()
+                                .capacity(1_000 * 100_000_000u64)
+                                .lock(owner_lock)
+                                .build(),
+                        )
+                        .output_data(Bytes::default())
+                        .build();
+                    let genesis_hash = chain.submit_raw_transaction(genesis).unwrap();
+                    let outpoint = OutPoint::new(genesis_hash.into(), 0);
+                    assert!(chain.live_cell(&outpoint).is_some());
+
+                    let conflict_hash = chain
+                        .spend_outpoint_conflict(outpoint.clone(), owner_key, payout_lock.clone())
+                        .await
+                        .expect("competing conflict tx must verify and commit");
+                    assert_eq!(chain.confirmed_spend(&outpoint), Some(conflict_hash));
+                    assert!(chain.live_cell(&outpoint).is_none());
+                    assert_eq!(
+                        chain.lock_capacity(&payout_lock),
+                        1_000 * 100_000_000 - 1_000
+                    );
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn simulated_chain_reorg_and_evict_allows_competing_spend_with_mempool_delay() {
+        use ckb_types::core::tx_pool::TxStatus;
+
+        let _ = fnn::ckb::contracts::try_set_contracts_context(
+            fnn::ckb::tests::test_utils::MOCK_CONTEXT
+                .read()
+                .expect("read mock contracts context")
+                .contracts_context
+                .clone(),
+        );
+        fnn::simulation::run(
+            1,
+            || Some(1_700_000_000_000),
+            || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let chain = SimulatedChain::default();
+                    let owner_key = Privkey::from([0x51u8; 32]);
+                    let payout_a = SimulatedChain::wallet_lock_script(Privkey::from([0x52u8; 32]));
+                    let payout_b = SimulatedChain::wallet_lock_script(Privkey::from([0x53u8; 32]));
+                    let owner_lock = SimulatedChain::wallet_lock_script(owner_key.clone());
+
+                    let genesis = TransactionBuilder::default()
+                        .output(
+                            CellOutput::new_builder()
+                                .capacity(1_000 * 100_000_000u64)
+                                .lock(owner_lock)
+                                .build(),
+                        )
+                        .output_data(Bytes::default())
+                        .build();
+                    let genesis_hash = chain.submit_raw_transaction(genesis).unwrap();
+                    let outpoint = OutPoint::new(genesis_hash.into(), 0);
+
+                    let tx_a = chain
+                        .spend_outpoint_conflict(outpoint.clone(), owner_key.clone(), payout_a)
+                        .await
+                        .expect("tx_a commits");
+                    assert_eq!(chain.confirmed_spend(&outpoint), Some(tx_a));
+                    assert!(chain.live_cell(&outpoint).is_none());
+
+                    // Reorg and evict tx_a: funding cell becomes live again and tx_a is gone.
+                    assert!(chain.reorg_and_evict_tx(tx_a));
+                    assert!(chain.tx_status(tx_a).is_none());
+                    assert!(chain.confirmed_spend(&outpoint).is_none());
+                    assert!(chain.live_cell(&outpoint).is_some());
+
+                    // Competing tx_b can now spend the same outpoint, exercising mempool delay.
+                    let tx_b_hash = chain
+                        .spend_outpoint_conflict(outpoint.clone(), owner_key, payout_b.clone())
+                        .await
+                        .expect("competing tx_b commits");
+                    assert_ne!(tx_a, tx_b_hash);
+                    let tx_b = chain.confirmed_transaction(tx_b_hash).unwrap();
+                    assert!(chain.reorg_and_evict_tx(tx_b_hash));
+
+                    chain.set_mempool_delay_steps(2);
+                    assert_eq!(chain.mempool_delay_steps(), 2);
+                    chain.stage_pending_tx(tx_b);
+                    let mut remaining = chain.mempool_delay_steps();
+                    assert!(!chain
+                        .advance_mempool_step(tx_b_hash, &mut remaining)
+                        .unwrap());
+                    assert_eq!(chain.tx_status(tx_b_hash), Some(TxStatus::Pending));
+                    assert!(!chain
+                        .advance_mempool_step(tx_b_hash, &mut remaining)
+                        .unwrap());
+                    assert_eq!(chain.tx_status(tx_b_hash), Some(TxStatus::Proposed));
+                    assert!(chain
+                        .advance_mempool_step(tx_b_hash, &mut remaining)
+                        .unwrap());
+                    assert!(matches!(
+                        chain.tx_status(tx_b_hash),
+                        Some(TxStatus::Committed(..))
+                    ));
+                    assert_eq!(chain.confirmed_spend(&outpoint), Some(tx_b_hash));
+                    assert_eq!(chain.lock_capacity(&payout_b), 1_000 * 100_000_000 - 1_000);
+                });
+            },
+        );
+    }
+}

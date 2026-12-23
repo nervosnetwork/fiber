@@ -22,6 +22,8 @@ use crate::utils::arithmetic::{
     ArithmeticError,
 };
 use ckb_types::packed::{OutPoint, Script};
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+use ckb_types::prelude::Entity;
 use fiber_types::protocol::AnnouncedNodeName;
 pub use fiber_types::ChannelUpdateInfo;
 use fiber_types::{
@@ -30,7 +32,7 @@ use fiber_types::{
     Pubkey, RouterHop, SendPaymentData, TlcErr, UdtCfgInfos,
 };
 use parking_lot::Mutex;
-use rand::{rng, Rng};
+use rand::Rng;
 use secp256k1::SECP256K1;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
@@ -2179,7 +2181,18 @@ where
             .min(max_random_expiry_delta)
             / DEFAULT_TLC_EXPIRY_DELTA;
 
-        rng().random_range(1..max_rand_expiry_num.max(2)) * DEFAULT_TLC_EXPIRY_DELTA
+        let upper = max_rand_expiry_num.max(2);
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if crate::simulation::is_running() {
+            let mut context = max_random_expiry_delta.to_le_bytes().to_vec();
+            for hop in route {
+                context.extend_from_slice(hop.channel_outpoint.as_slice());
+            }
+            let random = crate::simulation::keyed_random(b"payment-expiry", &context);
+            let value = u64::from_le_bytes(random[..8].try_into().expect("eight bytes"));
+            return (value % (upper - 1) + 1) * DEFAULT_TLC_EXPIRY_DELTA;
+        }
+        crate::with_random(|rng| rng.random_range(1..upper)) * DEFAULT_TLC_EXPIRY_DELTA
     }
 
     // A helper function to evaluate whether an edge should be added to the heap of nodes to visit.

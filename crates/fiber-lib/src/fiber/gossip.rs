@@ -27,7 +27,7 @@ use tentacle::{
     async_trait as tasync_trait,
     builder::MetaBuilder,
     bytes::Bytes,
-    context::{ProtocolContext, ProtocolContextMutRef, SessionContext},
+    context::{ProtocolContext, ProtocolContextMutRef},
     multiaddr::Protocol,
     secio::PeerId,
     service::{ProtocolHandle, ProtocolMeta, ServiceAsyncControl, SessionType},
@@ -735,14 +735,100 @@ pub trait SubscribableGossipMessageStore {
     async fn unsubscribe(&self, subscription: &Self::Subscription) -> Result<(), Self::Error>;
 }
 
+/// In-process deterministic gossip frame transport for `GossipActor` during simulation.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub trait SimulatedGossipTransport: Send + Sync {
+    fn send_gossip(&self, session_id: SessionId, message: GossipMessage) -> crate::Result<()>;
+}
+
+/// Control handle for a simulated `GossipService` driving `GossipActor` without Tentacle.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+pub struct SimulatedGossipHandle {
+    actor: ActorRef<GossipActorMessage>,
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+impl SimulatedGossipHandle {
+    pub(crate) fn actor(&self) -> &ActorRef<GossipActorMessage> {
+        &self.actor
+    }
+
+    pub fn set_transport(&self, transport: Arc<dyn SimulatedGossipTransport>) -> crate::Result<()> {
+        self.actor
+            .send_message(GossipActorMessage::SetSimulatedTransport(transport))
+            .map_err(|err| Error::InternalError(anyhow::anyhow!("gossip actor unavailable: {err}")))
+    }
+
+    pub fn peer_connected(
+        &self,
+        peer: Pubkey,
+        session_id: SessionId,
+        outbound: bool,
+    ) -> crate::Result<()> {
+        self.actor
+            .send_message(GossipActorMessage::PeerConnected(
+                peer,
+                super::network::PeerSession::from_raw(session_id.value(), outbound),
+            ))
+            .map_err(|err| Error::InternalError(anyhow::anyhow!("gossip actor unavailable: {err}")))
+    }
+
+    pub fn peer_disconnected(&self, peer: Pubkey) -> crate::Result<()> {
+        self.actor
+            .send_message(GossipActorMessage::PeerDisconnected(
+                peer,
+                super::network::PeerSession::from_raw(0, false),
+            ))
+            .map_err(|err| Error::InternalError(anyhow::anyhow!("gossip actor unavailable: {err}")))
+    }
+
+    pub fn receive_message(&self, peer: Pubkey, message: GossipMessage) -> crate::Result<()> {
+        self.actor
+            .send_message(GossipActorMessage::GossipMessageReceived(
+                GossipMessageWithTarget {
+                    target: peer,
+                    message,
+                },
+            ))
+            .map_err(|err| Error::InternalError(anyhow::anyhow!("gossip actor unavailable: {err}")))
+    }
+
+    pub fn try_broadcast(&self, messages: Vec<BroadcastMessageWithTimestamp>) -> crate::Result<()> {
+        self.actor
+            .send_message(GossipActorMessage::TryBroadcastMessages(messages))
+            .map_err(|err| Error::InternalError(anyhow::anyhow!("gossip actor unavailable: {err}")))
+    }
+
+    pub fn tick_maintenance(&self) -> crate::Result<()> {
+        self.actor
+            .send_message(GossipActorMessage::TickNetworkMaintenance)
+            .map_err(|err| Error::InternalError(anyhow::anyhow!("gossip actor unavailable: {err}")))
+    }
+
+    pub fn prune_stale(&self, stale_timestamp: u64) -> crate::Result<()> {
+        self.actor
+            .send_message(GossipActorMessage::PruneStaleGossipMessages(
+                stale_timestamp,
+            ))
+            .map_err(|err| Error::InternalError(anyhow::anyhow!("gossip actor unavailable: {err}")))
+    }
+
+    pub fn stop(&self) {
+        self.actor.stop(Some("simulated gossip stop".to_string()));
+    }
+}
+
 #[derive(AsRefStr)]
 pub(crate) enum GossipActorMessage {
     // The control for the service async control is received.
     ReceivedControl(ServiceAsyncControl),
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    SetSimulatedTransport(Arc<dyn SimulatedGossipTransport>),
 
     // Network events to be processed by this actor.
-    PeerConnected(Pubkey, SessionContext),
-    PeerDisconnected(Pubkey, SessionContext),
+    PeerConnected(Pubkey, super::network::PeerSession),
+    PeerDisconnected(Pubkey, super::network::PeerSession),
 
     // The function of TickNetworkMaintenance is to maintain the network state.
     // Currently it will do the following things:
@@ -830,6 +916,26 @@ impl Default for GossipConfig {
     }
 }
 
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+impl GossipConfig {
+    pub fn simulation(
+        pubkey: Pubkey,
+        maintenance_interval: Duration,
+        policy: GossipPolicyConfig,
+    ) -> Self {
+        Self {
+            pubkey: Some(pubkey),
+            gossip_network_maintenance_interval: maintenance_interval,
+            gossip_store_maintenance_interval: maintenance_interval,
+            gossip_store_prune_interval: PRUNE_STALE_BROADCAST_MESSAGES_INTERVAL,
+            announce_private_addr: true,
+            num_targeted_active_syncing_peers: MAX_NUM_OF_ACTIVE_SYNCING_PEERS,
+            num_targeted_outbound_passive_syncing_peers: MIN_NUM_OF_PASSIVE_SYNCING_PEERS,
+            policy,
+        }
+    }
+}
+
 impl From<&FiberConfig> for GossipConfig {
     fn from(config: &FiberConfig) -> Self {
         Self {
@@ -887,6 +993,13 @@ where
 
         let (store_sender, store_receiver) = oneshot::channel();
 
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let actor_name = if crate::simulation::is_running() {
+            None
+        } else {
+            pubkey.as_ref().map(get_gossip_actor_name)
+        };
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
         let actor_name = pubkey.as_ref().map(get_gossip_actor_name);
         let (actor, _handle) = ActorRuntime::spawn_linked_instant(
             actor_name,
@@ -924,6 +1037,35 @@ where
     #[cfg(test)]
     pub(crate) fn get_store(&self) -> &S {
         &self.extended_store.store
+    }
+
+    /// Start a live `GossipService` + `GossipActor` wired to a simulated transport for DST.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_simulated(
+        gossip_config: GossipConfig,
+        store: S,
+        chain_actor: ActorRef<CkbChainMessage>,
+        chain_client: C,
+        network_actor: Option<ActorRef<NetworkActorMessage>>,
+        supervisor: ActorCell,
+        transport: Arc<dyn SimulatedGossipTransport>,
+    ) -> (Self, SimulatedGossipHandle) {
+        let (service, handle) = Self::start(
+            gossip_config,
+            store,
+            chain_actor,
+            chain_client,
+            network_actor,
+            PeerChannelIndex::default(),
+            supervisor,
+        )
+        .await;
+        let sim = SimulatedGossipHandle {
+            actor: handle.actor,
+        };
+        let _ = sim.set_transport(transport);
+        (service, sim)
     }
 
     pub(crate) fn get_subscriber(&self) -> impl SubscribableGossipMessageStore {
@@ -3513,6 +3655,8 @@ pub(crate) enum ExtendedGossipMessageStoreMessage {
 pub(crate) struct GossipActorState<S> {
     store: ExtendedGossipMessageStore<S>,
     control: Option<ServiceAsyncControl>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulated_transport: Option<Arc<dyn SimulatedGossipTransport>>,
     network_actor: Option<ActorRef<NetworkActorMessage>>,
     peer_channel_index: PeerChannelIndex,
     policy: GossipPolicyState,
@@ -3746,6 +3890,14 @@ where
         Cursor::new(timestamp, BroadcastMessageID::default())
     }
 
+    fn has_transport(&self) -> bool {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if self.simulated_transport.is_some() {
+            return true;
+        }
+        self.control.is_some()
+    }
+
     fn get_control(&self) -> &ServiceAsyncControl {
         self.control.as_ref().expect("control exists")
     }
@@ -3755,6 +3907,10 @@ where
         session_id: SessionId,
         message: GossipMessage,
     ) -> crate::Result<()> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(transport) = &self.simulated_transport {
+            return transport.send_gossip(session_id, message);
+        }
         send_message_to_session(self.get_control(), session_id, message).await?;
         Ok(())
     }
@@ -4776,6 +4932,8 @@ where
         let state = Self::State {
             store,
             control: Default::default(),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulated_transport: None,
             network_actor,
             peer_channel_index,
             policy: GossipPolicyState::new(policy),
@@ -4829,6 +4987,13 @@ where
                 // If peers have already connected before control was received,
                 // immediately trigger network maintenance so we don't wait for
                 // the next periodic tick (up to 60s) to start syncing.
+                if !state.peer_states.is_empty() {
+                    myself.send_message(GossipActorMessage::TickNetworkMaintenance)?;
+                }
+            }
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            GossipActorMessage::SetSimulatedTransport(transport) => {
+                state.simulated_transport = Some(transport);
                 if !state.peer_states.is_empty() {
                     myself.send_message(GossipActorMessage::TickNetworkMaintenance)?;
                 }
@@ -5369,7 +5534,7 @@ impl ServiceProtocol for GossipProtocolHandle {
         if let Some(remote_pubkey) = context.session.remote_pubkey.clone() {
             let _ = self.actor.send_message(GossipActorMessage::PeerConnected(
                 super::types::pubkey_from_tentacle(remote_pubkey),
-                context.session.clone(),
+                super::network::PeerSession::from(context.session),
             ));
         } else {
             warn!("Peer connected without remote pubkey {:?}", context.session);
@@ -5391,7 +5556,7 @@ impl ServiceProtocol for GossipProtocolHandle {
                     .actor
                     .send_message(GossipActorMessage::PeerDisconnected(
                         super::types::pubkey_from_tentacle(remote_pubkey.clone()),
-                        context.session.clone(),
+                        super::network::PeerSession::from(context.session),
                     ));
             }
             None => {
