@@ -541,10 +541,10 @@ impl Driver {
 
         // Drain all 4 conflicting RPC replies (one succeeds, the conflicting sibling rejects
         // cleanly without panicking or corrupting state).
-        let _ = self.until("settle rpc completed", |_| Ok(receive(&mut settle_rx)?));
-        let _ = self.until("cancel rpc completed", |_| Ok(receive(&mut cancel_rx)?));
-        let _ = self.until("coop shutdown rpc completed", |_| Ok(receive(&mut coop_rx)?));
-        let _ = self.until("force shutdown rpc completed", |_| Ok(receive(&mut force_rx)?));
+        let _ = self.until("settle rpc completed", |_| receive(&mut settle_rx));
+        let _ = self.until("cancel rpc completed", |_| receive(&mut cancel_rx));
+        let _ = self.until("coop shutdown rpc completed", |_| receive(&mut coop_rx));
+        let _ = self.until("force shutdown rpc completed", |_| receive(&mut force_rx));
 
         // Verify payment reaches a clean terminal state (Success or Failed) and secondary closes.
         let status = self.until("conflicting-rpc payment terminal", |s| {
