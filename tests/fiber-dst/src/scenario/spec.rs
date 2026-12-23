@@ -238,6 +238,22 @@ pub const SCENARIO_SPECS: &[ScenarioSpec] = &[
         scenario: Scenario::Pr1827AndDraftFixes,
     },
     ScenarioSpec {
+        name: "extreme-high-density-htlc-force-close",
+        scenario: Scenario::ExtremeHighDensityHtlcForceClose,
+    },
+    ScenarioSpec {
+        name: "extreme-deep-reorg-multi-channel",
+        scenario: Scenario::ExtremeDeepReorgMultiChannel,
+    },
+    ScenarioSpec {
+        name: "extreme-cascade-force-close-split-brain-rbf",
+        scenario: Scenario::ExtremeCascadeForceCloseSplitBrainRbf,
+    },
+    ScenarioSpec {
+        name: "extreme-clock-skew-eclipse-conflicting-rpc",
+        scenario: Scenario::ExtremeClockSkewEclipseConflictingRpc,
+    },
+    ScenarioSpec {
         name: "pr-1767-concurrent-overpay-hold",
         scenario: Scenario::Pr1767ConcurrentOverpayHold,
     },

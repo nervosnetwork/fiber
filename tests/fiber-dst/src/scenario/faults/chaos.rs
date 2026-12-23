@@ -1077,6 +1077,15 @@ impl Chaos {
             return Ok(());
         }
 
+        if self.payment_wave.is_some()
+            && self.launched >= 2
+            && self.rng.random_ratio(1, 5)
+            && self.launch_correlated_multi_crash(harness, coverage, now)?
+        {
+            self.launched += 1;
+            return Ok(());
+        }
+
         let eclipse_ratio = if self.profile == FaultProfile::RelayCrashStorm {
             (1, 2)
         } else {
@@ -1299,19 +1308,55 @@ impl Chaos {
     ) -> Result<()> {
         let length = self.rng.random_range(20..=190);
         let generation = harness.nodes.borrow()[node].generation;
+        let power_loss = self.rng.random_ratio(3, 10);
         harness.note(format_args!(
-            "chaos crash {} generation={generation} duration={length}ms relay={}",
+            "chaos crash {} generation={generation} duration={length}ms relay={} power_loss={power_loss}",
             NAMES[node],
             self.relays.contains(&node)
         ));
         coverage.arm("chaos:crash");
+        if power_loss {
+            let _ = harness.disks[node].begin_power_loss();
+        }
+        let injected = Fault::Crash(node).inject(harness)?;
+        if power_loss {
+            let _ = harness.disks[node].complete_power_loss();
+            coverage.hit("chaos:power-loss-wal-crash");
+        }
         self.active.push(Active {
             target: Target::Node(node),
             ends: now + Duration::from_millis(length),
-            fault: Fault::Crash(node).inject(harness)?,
+            fault: injected,
             label: "crash",
         });
         Ok(())
+    }
+
+    fn launch_correlated_multi_crash(
+        &mut self,
+        harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
+        now: Duration,
+    ) -> Result<bool> {
+        let mut pairs: Vec<(usize, usize)> = harness
+            .links
+            .keys()
+            .copied()
+            .filter(|&(a, b)| a < b && self.node_can_fault(harness, a) && self.node_can_fault(harness, b))
+            .collect();
+        if pairs.is_empty() {
+            return Ok(false);
+        }
+        pairs.sort_unstable();
+        let (a, b) = pairs[self.rng.random_range(0..pairs.len())];
+        harness.note(format_args!(
+            "chaos correlated-multi-crash {}+{}",
+            NAMES[a], NAMES[b]
+        ));
+        self.crash(harness, coverage, a, now)?;
+        self.crash(harness, coverage, b, now)?;
+        coverage.hit("chaos:correlated-multi-crash");
+        Ok(true)
     }
 
     fn node_can_fault(&self, harness: &Harness, node: usize) -> bool {
@@ -1638,20 +1683,24 @@ impl Chaos {
         let Some((hub, incident)) = candidates.into_iter().choose(rng) else {
             return Ok(false);
         };
-        let length = rng.random_range(50..=150);
+        let one_way = rng.random_bool(0.5);
+        let length = rng.random_range(120..=360);
         let ends = now + Duration::from_millis(length);
         harness.note(format_args!(
-            "chaos eclipse-partition {} links={} duration={length}ms",
+            "chaos eclipse-partition {} links={} one_way={one_way} duration={length}ms",
             NAMES[hub],
             incident.len()
         ));
         coverage.arm("chaos:eclipse-partition");
+        if one_way {
+            coverage.hit("chaos:eclipse-one-way");
+        }
         for (idx, (a, b)) in incident.into_iter().enumerate() {
             let peer = if a == hub { b } else { a };
             let injection = Fault::Partition {
                 from: hub,
                 to: peer,
-                one_way: false,
+                one_way,
             }
             .inject(harness)?;
             let label = if idx == 0 {

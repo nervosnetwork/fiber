@@ -214,6 +214,10 @@ pub(super) struct InWaveChaosScheduler {
     disabled_channels: BTreeSet<(usize, Hash256)>,
     offer_state: InWaveOfferState,
     in_flight_ops: usize,
+    gossip_flood_done: bool,
+    clock_skew_applied: bool,
+    clock_jump_done: bool,
+    conflict_rpc_done: bool,
 }
 
 impl InWaveChaosScheduler {
@@ -235,12 +239,102 @@ impl InWaveChaosScheduler {
                 next_tick: offer_tick,
             },
             in_flight_ops: 0,
+            gossip_flood_done: false,
+            clock_skew_applied: false,
+            clock_jump_done: false,
+            conflict_rpc_done: false,
         }
     }
 
     fn advance(&mut self, driver: &mut Driver, tick: usize, in_flight: usize) -> Result<()> {
         self.advance_update_channel(driver, tick, in_flight)?;
         self.advance_pending_offer(driver, tick, in_flight)?;
+        self.advance_compound_adversarial(driver, tick, in_flight)?;
+        Ok(())
+    }
+
+    fn advance_compound_adversarial(
+        &mut self,
+        driver: &mut Driver,
+        tick: usize,
+        in_flight: usize,
+    ) -> Result<()> {
+        // 1. In-wave Gossip / channel-state broadcast check while payments & Chaos are in flight.
+        if !self.gossip_flood_done && (in_flight > 0 || tick >= 12) {
+            self.gossip_flood_done = true;
+            let node_count = driver.runtime.peers.len();
+            for n in 0..node_count {
+                if driver.runtime.node_available(n) {
+                    if let Some(actor) = driver
+                        .runtime
+                        .nodes
+                        .borrow()
+                        .get(n)
+                        .and_then(|s| s.node.as_ref())
+                        .map(|live| live.actor.clone())
+                    {
+                        let _ = actor.cast(fnn::fiber::NetworkActorMessage::Fiber(
+                            fnn::fiber::FiberActorMessage::Command(
+                                FiberActorCommand::CheckChannels,
+                            ),
+                        ));
+                    }
+                }
+            }
+            driver.coverage.hit("in_wave_gossip_flood");
+        }
+
+        // 2. In-wave multi-node large clock skew (±5min..±15min) + mid-flight ±120s NTP jump.
+        if !self.clock_skew_applied && tick >= 4 && in_flight > 0 {
+            self.clock_skew_applied = true;
+            let n = driver.runtime.peers.len();
+            if n >= 2 {
+                let a = self.rng.random_range(0..n);
+                let b = (a + 1) % n;
+                if driver.runtime.lsp_node != Some(a) {
+                    driver.set_node_clock_skew(a, 300_000);
+                }
+                if driver.runtime.lsp_node != Some(b) {
+                    driver.set_node_clock_skew(b, -420_000);
+                }
+            }
+        } else if self.clock_skew_applied && !self.clock_jump_done && tick >= 10 {
+            self.clock_jump_done = true;
+            let n = driver.runtime.peers.len();
+            if n >= 2 {
+                let a = self.rng.random_range(0..n);
+                if driver.runtime.lsp_node != Some(a) {
+                    let jump = if self.rng.random() { 120_000 } else { -120_000 };
+                    driver.set_node_clock_skew(a, jump);
+                }
+            }
+            driver.coverage.hit("in_wave_clock_skew_jump");
+        }
+
+        // 3. Same-tick conflicting RPC burst: SettleInvoice + CancelInvoice on a fresh hold invoice
+        //    while payments & Chaos are active.
+        if !self.conflict_rpc_done && tick >= 8 {
+            if let Some(&(sender, receiver, _)) = self
+                .edges
+                .iter()
+                .find(|&&(s, r, ch)| driver.runtime.channel_online(s, r, &ch))
+            {
+                let _ = sender;
+                self.conflict_rpc_done = true;
+                let pre = Hash256::from(self.rng.random::<[u8; 32]>());
+                let hash: Hash256 = fnn::fiber::HashAlgorithm::CkbHash.hash(pre).into();
+                if driver.create_public_hold_invoice(receiver, 10_000, hash).is_ok() {
+                    // Dispatch conflicting SettleInvoice & CancelInvoice in the same simulation tick.
+                    let _ = driver.runtime.request(receiver, |reply| {
+                        FiberActorCommand::SettleInvoice(hash, pre, reply)
+                    });
+                    let _ = driver.runtime.request(receiver, |reply| {
+                        FiberActorCommand::CancelInvoice(hash, reply)
+                    });
+                    driver.coverage.hit("in_wave_conflicting_rpc");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -833,6 +927,10 @@ impl InWaveChaosScheduler {
     }
 
     fn finish(&mut self, driver: &mut Driver) -> Result<()> {
+        if self.clock_skew_applied {
+            driver.clear_node_clock_skews();
+            self.clock_skew_applied = false;
+        }
         // Heal any lingering wire-injection guard if the wave drained early.
         match std::mem::replace(&mut self.offer_state, InWaveOfferState::Done) {
             InWaveOfferState::AwaitValidInject { mut guard, .. }

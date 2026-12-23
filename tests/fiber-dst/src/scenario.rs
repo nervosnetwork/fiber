@@ -20,6 +20,7 @@ mod byzantine;
 pub mod coverage;
 mod dos;
 mod exhaustion;
+mod extreme;
 mod faults;
 mod funding;
 mod fuzz;
@@ -546,6 +547,14 @@ pub enum Scenario {
     Pr1831ReviewHardening,
     /// PR #1827 reverse conflict + draft-fixes (`5649de39` / `62330aa7`).
     Pr1827AndDraftFixes,
+    /// M4: 64 mixed in-flight TLCs force-closed through real RISC-V commitment settlement.
+    ExtremeHighDensityHtlcForceClose,
+    /// M4: 5-block deep chain reorg across 3-node multi-channel topology.
+    ExtremeDeepReorgMultiChannel,
+    /// M4: 4-node 3-hop concurrent force-close cascade + IndexerLag(8) + RBF storm.
+    ExtremeCascadeForceCloseSplitBrainRbf,
+    /// M4: ±10-15min clock skew + NTP jump + one-way eclipse + same-tick conflicting RPCs.
+    ExtremeClockSkewEclipseConflictingRpc,
     /// Pending PR #1767: concurrent overpaying hold TLC rejected while first fulfilling.
     Pr1767ConcurrentOverpayHold,
     /// Pending PR #1900: MPP payer restart recovers failed first-hop shard after reconnect.
@@ -609,8 +618,13 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     | Scenario::LivenessHangAndAutoForceClose
                     | Scenario::PeerProtocolDosAndFlood
                     | Scenario::ProtocolStateMachineFuzz
+                    | Scenario::ExtremeDeepReorgMultiChannel
+                    | Scenario::ExtremeClockSkewEclipseConflictingRpc
                     | Scenario::HardeningProbe(HardeningProbe::UpstreamForceClosePreimageRelay) => {
                         &[(0, 1), (1, 2)]
+                    }
+                    Scenario::ExtremeCascadeForceCloseSplitBrainRbf => {
+                        &[(0, 1), (1, 2), (2, 3)]
                     }
                     Scenario::AdversarialExhaustionAndRaces
                     | Scenario::NetworkTypesSecurityRegressions => {
@@ -685,6 +699,10 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                             | Scenario::OnchainTimeoutPreimageRace
                             | Scenario::WriteBoundarySweep
                             | Scenario::Pr1827AndDraftFixes
+                            | Scenario::ExtremeHighDensityHtlcForceClose
+                            | Scenario::ExtremeDeepReorgMultiChannel
+                            | Scenario::ExtremeCascadeForceCloseSplitBrainRbf
+                            | Scenario::ExtremeClockSkewEclipseConflictingRpc
                             | Scenario::HardeningProbe(
                                 HardeningProbe::SameNumberResignPreservesDeadline
                                     | HardeningProbe::IndependentCommitAndShutdownDeadlines
@@ -957,6 +975,18 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     Scenario::Pr1830ReviewHardening => driver.pr_1830_review_hardening(),
                     Scenario::Pr1831ReviewHardening => driver.pr_1831_review_hardening(),
                     Scenario::Pr1827AndDraftFixes => driver.pr_1827_and_draft_fixes(),
+                    Scenario::ExtremeHighDensityHtlcForceClose => {
+                        driver.extreme_high_density_htlc_force_close(seed)
+                    }
+                    Scenario::ExtremeDeepReorgMultiChannel => {
+                        driver.extreme_deep_reorg_multi_channel(seed)
+                    }
+                    Scenario::ExtremeCascadeForceCloseSplitBrainRbf => {
+                        driver.extreme_cascade_force_close_split_brain_rbf(seed)
+                    }
+                    Scenario::ExtremeClockSkewEclipseConflictingRpc => {
+                        driver.extreme_clock_skew_eclipse_conflicting_rpc(seed)
+                    }
                     Scenario::Pr1767ConcurrentOverpayHold => {
                         driver.pr_1767_concurrent_overpay_hold()
                     }

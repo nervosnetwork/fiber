@@ -44,6 +44,7 @@ pub struct SimulatedChain {
     mempool_delay_steps: Arc<AtomicUsize>,
     watchtower_rbf_probe_enabled: bool,
     watchtower_rbf_rejection: Arc<Mutex<Option<WatchtowerRbfRejection>>>,
+    rbf_storm_remaining: Arc<AtomicUsize>,
     tx_mutator: OnChainTxMutator,
     funded_wallets: Arc<Mutex<BTreeSet<[u8; 20]>>>,
     auto_topup: Arc<AtomicBool>,
@@ -60,6 +61,7 @@ impl Default for SimulatedChain {
             mempool_delay_steps: Arc::new(AtomicUsize::new(0)),
             watchtower_rbf_probe_enabled: false,
             watchtower_rbf_rejection: Arc::default(),
+            rbf_storm_remaining: Arc::new(AtomicUsize::new(0)),
             tx_mutator: OnChainTxMutator::default(),
             funded_wallets: Arc::default(),
             auto_topup: Arc::new(AtomicBool::new(true)),
@@ -222,6 +224,7 @@ impl SimulatedChain {
                 state: self.state.clone(),
                 access,
                 rejection: self.watchtower_rbf_rejection.clone(),
+                rbf_storm_remaining: self.rbf_storm_remaining.clone(),
                 signer: *signer.pubkey_hash(),
             })
         } else {
@@ -279,6 +282,53 @@ impl SimulatedChain {
     /// Simulate a 1-block chain reorg rolling a committed transaction back to `Pending`.
     pub fn reorg_committed_tx(&self, hash: Hash256) -> bool {
         self.state.write().unwrap().reorg_committed_tx(hash)
+    }
+
+    /// Simulate a deep multi-block chain reorg rolling back `depth` blocks (e.g. 4-6 blocks):
+    /// rolls all transactions committed above `tip - depth` back to `Pending`, un-consumes their
+    /// spent inputs, and decrements the chain tip by `depth`.
+    pub fn reorg_depth_blocks(&self, depth: u64) -> Vec<Hash256> {
+        let mut state = self.state.write().unwrap();
+        let current_tip = state
+            .txs
+            .values()
+            .filter_map(|record| match record.tx_status {
+                TxStatus::Committed(block_num, _, _) => Some(block_num),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let cutoff = current_tip.saturating_sub(depth);
+        let mut rolled_back: Vec<(u64, Hash256)> = state
+            .txs
+            .iter()
+            .filter_map(|(&hash, record)| match record.tx_status {
+                TxStatus::Committed(block_num, _, _) if block_num > cutoff => {
+                    Some((block_num, hash))
+                }
+                _ => None,
+            })
+            .collect();
+        // Roll back newest blocks first so dependent spends release inputs in reverse order.
+        rolled_back.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut hashes = Vec::with_capacity(rolled_back.len());
+        for (_, hash) in rolled_back {
+            if state.reorg_committed_tx(hash) {
+                hashes.push(hash);
+            }
+        }
+        hashes
+    }
+
+    /// Arm a consecutive multi-RBF `-1111` (`PoolRejectedRBF`) storm on watchtower submissions.
+    pub fn arm_rbf_storm(&self, rejections: usize) {
+        self.rbf_storm_remaining
+            .store(rejections, Ordering::SeqCst);
+    }
+
+    /// Return how many RBF storm rejections remain armed.
+    pub fn rbf_storm_remaining(&self) -> usize {
+        self.rbf_storm_remaining.load(Ordering::SeqCst)
     }
 
     /// Evict a non-committed (`Pending`, `Proposed`, or `Rejected`) transaction from the
@@ -1016,6 +1066,7 @@ struct RbfWatchtowerChain {
     state: Arc<StdRwLock<MockChainState>>,
     access: SimulatedChainAccess,
     rejection: Arc<Mutex<Option<WatchtowerRbfRejection>>>,
+    rbf_storm_remaining: Arc<AtomicUsize>,
     signer: [u8; 20],
 }
 
@@ -1082,6 +1133,22 @@ impl WatchtowerChain for RbfWatchtowerChain {
     ) -> Result<H256, RpcError> {
         let tx = Transaction::from(tx_json.clone()).into_view();
         let hash = Hash256::from(tx.hash());
+        let storm_hit = self
+            .rbf_storm_remaining
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if storm_hit {
+            self.access
+                .before(ChainEndpoint::Watchtower, "send_transaction")
+                .await
+                .map_err(RpcError::Other)?;
+            let mut state = self.state.write().unwrap();
+            state.arm_tx_pool_conflict(hash);
+            let result = state.submit_transaction(tx);
+            result?;
+            return Ok(hash.into());
+        }
+
         let matches_probe = {
             let slot = self.rejection.lock().unwrap();
             slot.as_ref().map(|probe| {
