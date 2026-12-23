@@ -8540,7 +8540,10 @@ where
         info.features = Some(init_msg.features);
         debug_event!(FiberActorRef::from_network(&myself), "PeerInit");
         if let Some(channels) = self.fiber.peer_channel_index.get_channels(&peer_pubkey) {
-            let channel_ids = channels.into_iter().collect::<Vec<_>>();
+            #[allow(unused_mut)]
+            let mut channel_ids = channels.into_iter().collect::<Vec<_>>();
+            #[cfg(feature = "simulation")]
+            channel_ids.sort();
             if !channel_ids.is_empty() {
                 let session_id = self
                     .public
