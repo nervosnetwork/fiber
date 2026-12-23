@@ -28,7 +28,7 @@ use std::task::{Context as TaskContext, Poll, RawWaker, RawWakerVTable, Waker};
 use anyhow::{bail, ensure, Context, Result};
 use ckb_types::core::tx_pool::TxStatus;
 use ckb_types::packed::{Script, Transaction};
-use ckb_types::prelude::AsTransactionBuilder;
+use ckb_types::prelude::IntoTransactionView;
 use fnn::fiber::channel::{
     ChannelActorState, ChannelActorStateStore, ChannelCommand, ChannelCommandWithId,
     ShutdownCommand, DEFAULT_COMMITMENT_FEE_RATE, PEER_CHANNEL_RESPONSE_TIMEOUT,
