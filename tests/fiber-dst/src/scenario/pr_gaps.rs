@@ -94,7 +94,7 @@ impl Driver {
                 .contains(&temporary)
                 .then_some(()))
         })?;
-        let accept = self.accept_open(1, temporary, 0)?;
+        let accept = self.accept_open(1, temporary, FUNDING_AMOUNT)?;
         let channel = self.reply("accept small-slot channel", accept)?.new_channel_id;
         self.until("small-slot channel online", |s| {
             Ok(s.runtime.channel_online(0, 1, &channel).then_some(()))
@@ -433,11 +433,12 @@ impl Driver {
             .then_some(()))
         })?;
 
-        // Blackhole RevokeAndAckV2 from A -> B so B applies `RemoveTlc` locally
-        // (`AppliedFlags::REMOVE`) while the TLC remains in `tlc_state` before GC.
+        // Blackhole RevokeAndAckV2 from B -> A so A applies `RemoveTlc` locally
+        // (`AppliedFlags::REMOVE`) when receiving B's CommitmentSignedV2, while the TLC remains
+        // in `tlc_state` before GC until B's RevokeAndAckV2 arrives.
         let bh = Fault::BlackholePeer {
-            from: 0,
-            to: 1,
+            from: 1,
+            to: 0,
             matcher: FrameMatcher::channel(FrameKindFilter::RevokeAndAckV2, ch),
         }
         .inject(&mut self.runtime)?;
