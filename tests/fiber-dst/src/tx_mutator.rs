@@ -209,14 +209,11 @@ impl OnChainTxMutator {
             if tx.inputs().is_empty() || !guard.rng.random_bool(0.65) {
                 None
             } else if !has_secp_input {
-                // Pure commitment/funding lock tx: `compute_tx_message` ignores cell_deps
-                // and trailing witnesses.
-                if guard.rng.random_bool(0.5) {
-                    append_extra_cell_dep(&tx).map(|m| ("extra_cell_dep", m))
-                } else {
-                    let tag: u32 = guard.rng.random();
-                    Some(("extra_trailing_witness", append_trailing_witness(&tx, tag)))
-                }
+                // Pure commitment/funding lock tx: `compute_tx_message` ignores trailing
+                // witnesses, and unlike `cell_deps`, appending a trailing witness preserves
+                // `tx.hash()` so `CkbTxTracingActor` still observes the canonical tx hash.
+                let tag: u32 = guard.rng.random();
+                Some(("extra_trailing_witness", append_trailing_witness(&tx, tag)))
             } else if all_secp_owned {
                 // Watchtower tx with known Secp256k1 fee signer: mutate cell_deps or
                 // trailing witness and re-sign the fee input group cleanly.
