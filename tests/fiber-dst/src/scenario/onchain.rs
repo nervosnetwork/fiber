@@ -1535,13 +1535,10 @@ impl Driver {
         witness_bytes.extend_from_slice(&XUDT_COMPATIBLE_WITNESS);
         witness_bytes.push(2u8);
         witness_bytes.extend_from_slice(parent_witness_body);
-        if balance_first {
-            witness_bytes.extend_from_slice(&balance_unlock);
-            witness_bytes.extend_from_slice(&htlc_unlock);
-        } else {
-            witness_bytes.extend_from_slice(&htlc_unlock);
-            witness_bytes.extend_from_slice(&balance_unlock);
-        }
+        // `commitment-lock` requires unlock types in strictly ascending order (0x00 before 0xFF);
+        // `balance_first` still permutes the payout output ordering `(out0, out1)` above.
+        witness_bytes.extend_from_slice(&htlc_unlock);
+        witness_bytes.extend_from_slice(&balance_unlock);
 
         let mut witnesses = Vec::new();
         if shift_input {
