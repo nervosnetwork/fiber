@@ -4234,6 +4234,21 @@ impl Driver {
                     let Some(st) = s.runtime.channel(relay, &ch_id) else {
                         continue;
                     };
+                    let has_up = st
+                        .tlc_state
+                        .received_tlcs
+                        .tlcs
+                        .iter()
+                        .any(|tlc| tlc.payment_hash == payment && tlc.removed_reason.is_none());
+                    let has_down = st
+                        .tlc_state
+                        .offered_tlcs
+                        .tlcs
+                        .iter()
+                        .any(|tlc| tlc.payment_hash == payment && tlc.removed_reason.is_none());
+                    if !has_up && !has_down {
+                        continue;
+                    }
                     if st.tlc_state.waiting_ack {
                         return Ok(None);
                     }
@@ -4248,22 +4263,10 @@ impl Driver {
                     {
                         return Ok(None);
                     }
-                    if st
-                        .tlc_state
-                        .received_tlcs
-                        .tlcs
-                        .iter()
-                        .any(|tlc| tlc.payment_hash == payment && tlc.removed_reason.is_none())
-                    {
+                    if has_up {
                         ups.push((ch_id, peer_idx));
                     }
-                    if st
-                        .tlc_state
-                        .offered_tlcs
-                        .tlcs
-                        .iter()
-                        .any(|tlc| tlc.payment_hash == payment && tlc.removed_reason.is_none())
-                    {
+                    if has_down {
                         downs.push((ch_id, peer_idx));
                     }
                 }
