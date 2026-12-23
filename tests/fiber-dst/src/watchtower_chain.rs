@@ -328,7 +328,7 @@ fn simulated_cells(
     page(cells, order, limit, after)
 }
 
-fn simulated_transactions(
+pub(crate) fn simulated_transactions(
     state: &MockChainState,
     key: &SearchKey,
     order: Order,
