@@ -482,13 +482,14 @@ impl Driver {
             .then_some(()))
         })?;
 
-        // Blackhole A -> B `CommitmentSignedV2` so A's `RevokeAndAckV2` reaches B (B marks the
-        // TLC `AppliedFlags::REMOVE`), while A's `CommitmentSignedV2` is held back so B cannot GC
-        // the TLC from `tlc_state.all_tlcs()` yet.
+        // Blackhole B -> A `RevokeAndAckV2` so A receives `RemoveTlc(Fail)` + `CommitmentSignedV2`
+        // and sends its own `RevokeAndAckV2` + `CommitmentSignedV2` (marking the TLC with
+        // `AppliedFlags::REMOVE` locally on A), while B's final `RevokeAndAckV2` is held back so
+        // A cannot GC the TLC from `tlc_state.all_tlcs()` yet.
         let hold_ack = Fault::BlackholePeer {
-            from: 0,
-            to: 1,
-            matcher: FrameMatcher::channel(FrameKindFilter::CommitmentSignedV2, ch),
+            from: 1,
+            to: 0,
+            matcher: FrameMatcher::channel(FrameKindFilter::RevokeAndAckV2, ch),
         }
         .inject(&mut self.runtime)?;
 
