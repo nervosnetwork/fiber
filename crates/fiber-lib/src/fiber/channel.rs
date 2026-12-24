@@ -3737,7 +3737,18 @@ where
                 }
                 TLCId::Received(id) => {
                     self.store.insert_preimage(tlc.payment_hash, tlc.preimage);
-                    state.tlc_state.set_received_tlc_removed(id, fulfill);
+                    if state
+                        .tlc_state
+                        .get(&tlc.tlc_id)
+                        .is_some_and(|existing| existing.removed_reason.is_none())
+                    {
+                        state.tlc_state.set_received_tlc_removed(id, fulfill);
+                    } else if let Some(existing) = state.tlc_state.get_mut(&tlc.tlc_id) {
+                        existing.removed_reason = Some(fulfill);
+                    }
+                    if let Some(existing) = state.tlc_state.get_mut(&tlc.tlc_id) {
+                        existing.applied_flags.insert(AppliedFlags::REMOVE);
+                    }
                     self.store
                         .remove_payment_hold_tlc(&tlc.payment_hash, &state.id, id);
                     onchain_fulfilled_invoice_hashes.insert(tlc.payment_hash);

@@ -11,8 +11,9 @@ use crate::{
     utils::payment::is_invoice_fulfilled,
 };
 use fiber_types::{
-    ChannelState, CloseFlags, Hash256, InboundTlcStatus, RemoveTlcFulfill, RemoveTlcReason,
-    ShuttingDownFlags, TLCId, TlcErr, TlcErrPacket, TlcErrorCode, TlcInfo, TlcStatus,
+    AppliedFlags, ChannelState, CloseFlags, Hash256, InboundTlcStatus, RemoveTlcFulfill,
+    RemoveTlcReason, ShuttingDownFlags, TLCId, TlcErr, TlcErrPacket, TlcErrorCode, TlcInfo,
+    TlcStatus,
 };
 
 pub struct SettleTlcSetCommand<'s, S> {
@@ -540,8 +541,12 @@ fn collect_onchain_fulfilled_received_tlcs(
             let Some(RemoveTlcReason::RemoveTlcFulfill(fulfill)) = &tlc.removed_reason else {
                 return None;
             };
-            let preimage = onchain_fulfilled_preimage(&channel_id, store, &tlc)?;
-            (preimage == fulfill.payment_preimage).then_some(tlc)
+            let confirmed_onchain = onchain_fulfilled_preimage(&channel_id, store, &tlc)
+                .is_some_and(|preimage| preimage == fulfill.payment_preimage);
+            let confirmed_excluded = tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                && Hash256::from(tlc.hash_algorithm.hash(fulfill.payment_preimage))
+                    == tlc.payment_hash;
+            (confirmed_onchain || confirmed_excluded).then_some(tlc)
         })
         .collect()
 }

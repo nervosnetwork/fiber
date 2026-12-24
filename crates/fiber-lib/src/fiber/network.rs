@@ -5127,11 +5127,28 @@ where
                         payment_preimage: tlc.preimage,
                     });
                     self.store.insert_preimage(tlc.payment_hash, tlc.preimage);
-                    actor_state.tlc_state.set_received_tlc_removed(id, fulfill);
+                    if actor_state
+                        .tlc_state
+                        .get(&tlc.tlc_id)
+                        .is_some_and(|existing| existing.removed_reason.is_none())
+                    {
+                        actor_state.tlc_state.set_received_tlc_removed(id, fulfill);
+                        actor_state_changed = true;
+                    } else if let Some(existing) = actor_state.tlc_state.get_mut(&tlc.tlc_id) {
+                        if existing.removed_reason.as_ref() != Some(&fulfill) {
+                            existing.removed_reason = Some(fulfill);
+                            actor_state_changed = true;
+                        }
+                    }
+                    if let Some(existing) = actor_state.tlc_state.get_mut(&tlc.tlc_id) {
+                        if !existing.applied_flags.contains(AppliedFlags::REMOVE) {
+                            existing.applied_flags.insert(AppliedFlags::REMOVE);
+                            actor_state_changed = true;
+                        }
+                    }
                     self.store
                         .remove_payment_hold_tlc(&tlc.payment_hash, &channel_id, id);
                     invoice_hashes.push(tlc.payment_hash);
-                    actor_state_changed = true;
                 }
             }
         }
@@ -5165,19 +5182,25 @@ where
         let mut timed_out_received_hashes = HashSet::new();
         for tlc in collect_onchain_received_timeout_settled_tlcs(actor_state, &self.store) {
             let tlc_id = TLCId::Received(tlc.tlc_id);
+            let timeout_reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+                TlcErr::new(TlcErrorCode::ExpiryTooSoon),
+                &NO_SHARED_SECRET,
+            ));
             let payment_hash = if actor_state
                 .tlc_state
                 .get(&tlc_id)
                 .is_some_and(|existing| existing.removed_reason.is_none())
             {
-                let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                    TlcErr::new(TlcErrorCode::ExpiryTooSoon),
-                    &NO_SHARED_SECRET,
-                ));
                 actor_state
                     .tlc_state
-                    .set_received_tlc_removed(tlc.tlc_id, reason)
-            } else if let Some(existing) = actor_state.tlc_state.get(&tlc_id) {
+                    .set_received_tlc_removed(tlc.tlc_id, timeout_reason)
+            } else if let Some(existing) = actor_state.tlc_state.get_mut(&tlc_id) {
+                if matches!(
+                    existing.removed_reason,
+                    Some(RemoveTlcReason::RemoveTlcFulfill(_))
+                ) {
+                    existing.removed_reason = Some(timeout_reason);
+                }
                 existing.payment_hash
             } else {
                 continue;

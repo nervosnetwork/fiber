@@ -662,8 +662,9 @@ pub(crate) fn collect_onchain_excluded_tlcs(
         .collect()
 }
 
-/// Offered fulfillments already folded into a confirmed commitment's balances before the
-/// off-chain remove handshake finished must still settle upstream or notify the payer.
+/// Offered and received fulfillments already folded into a confirmed commitment's balances
+/// before the off-chain remove handshake finished must still settle upstream, notify the payer,
+/// or settle the payee invoice.
 pub(crate) fn collect_onchain_excluded_fulfilled_tlcs(
     state: &ChannelActorState,
     store: &impl ChannelActorStateStore,
@@ -673,9 +674,7 @@ pub(crate) fn collect_onchain_excluded_fulfilled_tlcs(
     };
     state
         .tlc_state
-        .offered_tlcs
-        .tlcs
-        .iter()
+        .all_tlcs()
         .filter_map(|tlc| {
             if tlc.applied_flags.contains(AppliedFlags::REMOVE) {
                 return None;
