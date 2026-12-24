@@ -331,6 +331,23 @@ impl SimulatedChain {
         self.rbf_storm_remaining.load(Ordering::SeqCst)
     }
 
+    /// Set the simulated CKB mempool minimum fee rate in shannons/KB (`0` disables `-1104`
+    /// fee-rate rejection; e.g. `1000` is CKB's default, `2000..=5000` simulates fee spikes).
+    pub fn set_min_fee_rate(&self, rate_shannons_per_kb: u64) {
+        self.state.write().unwrap().min_fee_rate = rate_shannons_per_kb;
+    }
+
+    /// Return the current simulated mempool minimum fee rate in shannons/KB.
+    #[allow(dead_code)]
+    pub fn min_fee_rate(&self) -> u64 {
+        self.state.read().unwrap().min_fee_rate
+    }
+
+    /// Return the cumulative count of `-1104` (`PoolRejectedTransactionByMinFeeRate`) rejections.
+    pub fn min_fee_rate_rejections(&self) -> u64 {
+        self.state.read().unwrap().min_fee_rate_rejections
+    }
+
     /// Evict a non-committed (`Pending`, `Proposed`, or `Rejected`) transaction from the
     /// simulated mempool so `get_transaction` returns `Unknown` and competing transactions
     /// spending the same inputs can replace it.
@@ -1462,5 +1479,233 @@ mod tests {
             ));
             assert!(status_committed.transaction.is_none());
         });
+    }
+
+    #[test]
+    fn simulated_chain_enforces_dynamic_min_fee_rate_1104() {
+        use super::{Hash256, LocalSigner, MockChainState};
+        use ckb_types::core::tx_pool::TxStatus;
+        use ckb_types::packed::{CellInput, WitnessArgs};
+        use fnn::ckb::contracts::{get_cell_deps_by_contracts, get_script_by_contract, Contract};
+        use fnn::ckb::FundingTx;
+
+        let _ = fnn::ckb::contracts::try_set_contracts_context(
+            fnn::ckb::tests::test_utils::SIMULATION_MOCK_CONTEXT
+                .read()
+                .expect("read simulation mock contracts context")
+                .contracts_context
+                .clone(),
+        );
+        fnn::simulation::run(
+            1,
+            || Some(1_700_000_000_000),
+            || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let chain = SimulatedChain::default();
+                    let owner_key = Privkey::from([0x42u8; 32]);
+                    let owner_lock = SimulatedChain::wallet_lock_script(owner_key.clone());
+                    let input_cap = 1_000 * 100_000_000u64;
+                    let genesis = TransactionBuilder::default()
+                        .output(
+                            CellOutput::new_builder()
+                                .capacity(input_cap)
+                                .lock(owner_lock.clone())
+                                .build(),
+                        )
+                        .output_data(Bytes::default())
+                        .build();
+                    let genesis_hash = chain.mint_genesis_tx(genesis);
+                    let outpoint = OutPoint::new(genesis_hash.into(), 0);
+
+                    struct TestDepProvider(std::sync::Arc<std::sync::RwLock<MockChainState>>);
+                    #[async_trait::async_trait]
+                    impl ckb_sdk::traits::TransactionDependencyProvider for TestDepProvider {
+                        async fn get_transaction_async(
+                            &self,
+                            tx_hash: &ckb_types::packed::Byte32,
+                        ) -> Result<
+                            ckb_types::core::TransactionView,
+                            ckb_sdk::traits::TransactionDependencyError,
+                        > {
+                            let hash = Hash256::from(tx_hash.clone());
+                            self.0
+                                .read()
+                                .unwrap()
+                                .txs
+                                .get(&hash)
+                                .and_then(|r| r.transaction.clone())
+                                .ok_or_else(|| {
+                                    ckb_sdk::traits::TransactionDependencyError::NotFound(format!(
+                                        "{hash}"
+                                    ))
+                                })
+                        }
+                        async fn get_cell_async(
+                            &self,
+                            out_point: &OutPoint,
+                        ) -> Result<CellOutput, ckb_sdk::traits::TransactionDependencyError>
+                        {
+                            let tx = self.get_transaction_async(&out_point.tx_hash()).await?;
+                            let idx: u32 = out_point.index().unpack();
+                            tx.output(idx as usize).ok_or_else(|| {
+                                ckb_sdk::traits::TransactionDependencyError::NotFound(format!(
+                                    "{out_point:?}"
+                                ))
+                            })
+                        }
+                        async fn get_cell_data_async(
+                            &self,
+                            out_point: &OutPoint,
+                        ) -> Result<
+                            ckb_types::bytes::Bytes,
+                            ckb_sdk::traits::TransactionDependencyError,
+                        > {
+                            let tx = self.get_transaction_async(&out_point.tx_hash()).await?;
+                            let idx: u32 = out_point.index().unpack();
+                            tx.outputs_data()
+                                .get(idx as usize)
+                                .map(|d| d.raw_data())
+                                .ok_or_else(|| {
+                                    ckb_sdk::traits::TransactionDependencyError::NotFound(format!(
+                                        "{out_point:?}"
+                                    ))
+                                })
+                        }
+                        async fn get_header_async(
+                            &self,
+                            _block_hash: &ckb_types::packed::Byte32,
+                        ) -> Result<
+                            ckb_types::core::HeaderView,
+                            ckb_sdk::traits::TransactionDependencyError,
+                        > {
+                            Err(ckb_sdk::traits::TransactionDependencyError::NotFound(
+                                "headers unavailable".to_owned(),
+                            ))
+                        }
+                        async fn get_block_extension_async(
+                            &self,
+                            _block_hash: &ckb_types::packed::Byte32,
+                        ) -> Result<
+                            Option<ckb_types::packed::Bytes>,
+                            ckb_sdk::traits::TransactionDependencyError,
+                        > {
+                            Ok(None)
+                        }
+                    }
+
+                    let sign_spend = |out_cap: u64| {
+                        let chain_state = chain.state.clone();
+                        let outpoint = outpoint.clone();
+                        let owner_key = owner_key.clone();
+                        let owner_lock = owner_lock.clone();
+                        async move {
+                            let secp_deps =
+                                get_cell_deps_by_contracts(vec![Contract::Secp256k1Lock])
+                                    .await
+                                    .expect("secp256k1 deps");
+                            let witness = WitnessArgs::new_builder()
+                                .lock(Some(ckb_types::bytes::Bytes::from(vec![0u8; 65])).pack())
+                                .build();
+                            let unsigned = TransactionBuilder::default()
+                                .cell_deps(secp_deps)
+                                .input(CellInput::new(outpoint, 0))
+                                .output(
+                                    CellOutput::new_builder()
+                                        .capacity(out_cap)
+                                        .lock(owner_lock)
+                                        .build(),
+                                )
+                                .output_data(Bytes::default())
+                                .witness(witness.as_bytes().pack())
+                                .build();
+                            let signer = LocalSigner::new(owner_key.into());
+                            let local_lock = get_script_by_contract(
+                                Contract::Secp256k1Lock,
+                                signer.pubkey_hash(),
+                            );
+                            let mut ftx = FundingTx::new();
+                            ftx.update_for_self(unsigned);
+                            signer
+                                .sign_funding_tx_with_provider(
+                                    ftx,
+                                    &TestDepProvider(chain_state),
+                                    &local_lock,
+                                    None,
+                                )
+                                .await
+                                .expect("sign spend tx")
+                                .into_inner()
+                                .expect("signed spend tx")
+                        }
+                    };
+
+                    // 1. Raise mempool min_fee_rate to 5000 shannons/KB: an under-fee signed tx
+                    // must pass RISC-V verification and then be rejected with CKB RPC -1104
+                    // without consuming its input or recording a Committed status.
+                    chain.set_min_fee_rate(5_000);
+                    assert_eq!(chain.min_fee_rate(), 5_000);
+                    assert_eq!(chain.min_fee_rate_rejections(), 0);
+                    let under_fee_tx = sign_spend(input_cap - 100).await;
+                    let err = chain
+                        .state
+                        .write()
+                        .unwrap()
+                        .submit_transaction(under_fee_tx)
+                        .expect_err("under-fee tx must be rejected with -1104");
+                    match err {
+                        ckb_sdk::RpcError::Rpc(rpc_err) => {
+                            assert_eq!(rpc_err.code.code(), -1104);
+                            assert!(rpc_err
+                                .message
+                                .contains("PoolRejectedTransactionByMinFeeRate"));
+                        }
+                        other => panic!("expected RpcError::Rpc(-1104), got {other:?}"),
+                    }
+                    assert_eq!(chain.min_fee_rate_rejections(), 1);
+                    assert!(
+                        chain.live_cell(&outpoint).is_some(),
+                        "rejected -1104 tx must not consume its input"
+                    );
+
+                    // 2. Inflation tx (output_capacity > input_capacity) must NOT be misclassified
+                    // as -1104 and must NOT commit.
+                    let inflation_tx = sign_spend(input_cap + 1_000).await;
+                    let inflation_err = chain
+                        .state
+                        .write()
+                        .unwrap()
+                        .submit_transaction(inflation_tx)
+                        .expect_err("inflation tx must be rejected");
+                    assert!(
+                        !matches!(&inflation_err, ckb_sdk::RpcError::Rpc(e) if e.code.code() == -1104),
+                        "inflation tx must not be misclassified as -1104: {inflation_err:?}"
+                    );
+                    assert_eq!(chain.min_fee_rate_rejections(), 1);
+                    assert!(chain.live_cell(&outpoint).is_some());
+
+                    // 3. Lowering min_fee_rate (or paying >= floor(size * rate / 1000)) allows a
+                    // real RISC-V verified tx to commit and consume the input.
+                    chain.set_min_fee_rate(1_000);
+                    let sufficient_fee_tx = sign_spend(input_cap - 10_000).await;
+                    let tx_hash: Hash256 = sufficient_fee_tx.hash().into();
+                    chain
+                        .state
+                        .write()
+                        .unwrap()
+                        .submit_transaction(sufficient_fee_tx)
+                        .expect("sufficient-fee signed tx must verify and commit");
+                    assert!(matches!(
+                        chain.tx_status(tx_hash),
+                        Some(TxStatus::Committed(..))
+                    ));
+                    assert!(chain.live_cell(&outpoint).is_none());
+                    assert_eq!(chain.confirmed_spend(&outpoint), Some(tx_hash));
+                });
+            },
+        );
     }
 }

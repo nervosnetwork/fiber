@@ -596,6 +596,12 @@ pub struct MockChainState {
     sim_context: Option<SimulationMockContext>,
     #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
     tx_pool_conflicts: std::collections::HashSet<Hash256>,
+    /// Dynamic mempool minimum fee rate in shannons/KB (`0` disables fee-rate rejection).
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub min_fee_rate: u64,
+    /// Count of transactions rejected with `-1104` (`PoolRejectedTransactionByMinFeeRate`).
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub min_fee_rate_rejections: u64,
 }
 
 impl Default for MockChainState {
@@ -622,6 +628,10 @@ impl MockChainState {
             }),
             #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
             tx_pool_conflicts: std::collections::HashSet::new(),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            min_fee_rate: 0,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            min_fee_rate_rejections: 0,
         }
     }
 
@@ -767,6 +777,9 @@ impl MockChainState {
             return Ok(());
         }
 
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let mut fee_rate_err: Option<ckb_sdk::RpcError> = None;
+
         let inputs: Vec<_> = tx.input_pts_iter().collect();
         let result: anyhow::Result<()> = (|| {
             let mut unique = std::collections::HashSet::new();
@@ -811,6 +824,59 @@ impl MockChainState {
                     .verify_tx(&tx, MAX_CYCLES)
                     .map_err(|err| anyhow!("Failed to verify transaction: {err:?}"))?;
             }
+
+            // Enforce CKB capacity conservation and dynamic mempool `min_fee_rate` (-1104)
+            // after script/double-spend verification and before mutating UTXO state.
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            if self.min_fee_rate > 0 && !inputs.is_empty() {
+                let mut input_capacity: u128 = 0;
+                let mut resolved_all = true;
+                for input in &inputs {
+                    let prev_hash: Hash256 = input.tx_hash().into();
+                    let idx: u32 = input.index().unpack();
+                    if let Some(cap) = self
+                        .txs
+                        .get(&prev_hash)
+                        .filter(|rec| matches!(rec.tx_status, TxStatus::Committed(..)))
+                        .and_then(|rec| rec.transaction.as_ref())
+                        .and_then(|prev_tx| prev_tx.outputs().get(idx as usize))
+                        .map(|out| Unpack::<u64>::unpack(&out.capacity()) as u128)
+                    {
+                        input_capacity = input_capacity.saturating_add(cap);
+                    } else {
+                        resolved_all = false;
+                        break;
+                    }
+                }
+                if resolved_all {
+                    let output_capacity: u128 = tx
+                        .outputs()
+                        .into_iter()
+                        .map(|out| Unpack::<u64>::unpack(&out.capacity()) as u128)
+                        .sum();
+                    let Some(fee) = input_capacity.checked_sub(output_capacity) else {
+                        anyhow::bail!(
+                            "Transaction output capacity {output_capacity} exceeds input capacity {input_capacity}"
+                        );
+                    };
+                    let tx_size = tx.data().serialized_size_in_block() as u128;
+                    // Match CKB `FeeRate::fee` and Fiber `calculate_transaction_fee` floor division.
+                    let min_fee = tx_size.saturating_mul(self.min_fee_rate as u128) / 1000;
+                    if fee < min_fee {
+                        let err = serde_json::from_value(serde_json::json!({
+                            "code": -1104,
+                            "message": format!(
+                                "PoolRejectedTransactionByMinFeeRate: The min fee rate is {} shannons/KB, so the transaction fee should be {} shannons at least, but only got {}",
+                                self.min_fee_rate, min_fee, fee
+                            ),
+                        }))
+                        .expect("valid jsonrpc Error");
+                        fee_rate_err = Some(ckb_sdk::RpcError::Rpc(err));
+                        return Ok(());
+                    }
+                }
+            }
+
             for (outpoint, (output, data)) in tx
                 .output_pts()
                 .into_iter()
@@ -823,6 +889,11 @@ impl MockChainState {
             }
             Ok(())
         })();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(err) = fee_rate_err {
+            self.min_fee_rate_rejections = self.min_fee_rate_rejections.saturating_add(1);
+            return Err(err);
+        }
         let status = match &result {
             Ok(()) => {
                 #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]

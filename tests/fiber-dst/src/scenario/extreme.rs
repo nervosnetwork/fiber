@@ -367,7 +367,8 @@ impl Driver {
             .then_some(()))
         })?;
 
-        // Inject persistent IndexerLag(8) split-brain on relay B + 3-consecutive -1111 RBF storm.
+        // Inject persistent IndexerLag(8) split-brain on relay B + 3-consecutive -1111 RBF storm
+        // + mempool min_fee_rate spike (5000 shannons/KB -> real -1104 rejections).
         let lag = Fault::Chain {
             node: 1,
             request: None,
@@ -375,6 +376,7 @@ impl Driver {
         }
         .inject(&mut self.runtime)?;
         self.runtime.chain.arm_rbf_storm(3);
+        self.runtime.chain.set_min_fee_rate(5_000);
 
         // Trigger concurrent force-close cascade across all 3 hops in the same simulation tick!
         let mut replies = Vec::new();
@@ -402,15 +404,31 @@ impl Driver {
             })?;
         }
 
-        // Let split-brain lag & RBF storm run for several ticks, then heal lag so all watchtowers
-        // finish settlement.
+        // Let split-brain lag, -1104 min_fee_rate spike & RBF storm run for several ticks, then
+        // verify -1104 actually fired before healing lag and normalizing mempool fee rate.
         for _ in 0..8 {
             self.step()?;
         }
+        ensure!(
+            self.runtime.chain.min_fee_rate_rejections() > 0,
+            "expected dynamic min_fee_rate spike (5000 shannons/KB) to trigger >= 1 -1104 rejection"
+        );
+        self.runtime.chain.set_min_fee_rate(1_000);
         lag.heal(&mut self.runtime);
-        let c01 = self.until("c01 commitment on chain", |s| {
-            Ok(s.runtime.chain.confirmed_spend(&funding01))
-        })?;
+        // `InFlightCkbTxActor` retries non-permanent `-1104` rejections every
+        // `CKB_TX_TRACING_CONFIRMATIONS * 2 * 8 = 64s` of simulation time; advance until the
+        // retry window fires and `c01` confirms.
+        let retry_deadline = self.runtime.elapsed() + std::time::Duration::from_secs(75);
+        let c01 = loop {
+            if let Some(hash) = self.runtime.chain.confirmed_spend(&funding01) {
+                break hash;
+            }
+            ensure!(
+                self.runtime.elapsed() < retry_deadline,
+                "timed out waiting for c01 commitment on chain after -1104 fee spike cleared"
+            );
+            self.step()?;
+        };
         let c12 = self.until("c12 commitment on chain", |s| {
             Ok(s.runtime.chain.confirmed_spend(&funding12))
         })?;
