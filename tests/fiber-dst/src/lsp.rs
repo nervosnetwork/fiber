@@ -866,12 +866,14 @@ impl FundingVerifier for SimOpeningAdapter<'_> {
             verified_inputs.push(outpoint);
         }
         if !verified_inputs.is_empty() && request.funding_udt_type_script.is_none() {
-            let sdk_spent = sdk_inputs
-                .checked_sub(sdk_change_outputs)
-                .ok_or_else(|| SessionError::Invalid("funding change exceeds wallet inputs".into()))?;
+            let sdk_spent = sdk_inputs.checked_sub(sdk_change_outputs).ok_or_else(|| {
+                SessionError::Invalid("funding change exceeds wallet inputs".into())
+            })?;
             let fee = sdk_spent
                 .checked_sub(request.funding_amount)
-                .ok_or_else(|| SessionError::Invalid("wallet inputs do not cover funding amount".into()))?;
+                .ok_or_else(|| {
+                    SessionError::Invalid("wallet inputs do not cover funding amount".into())
+                })?;
             if fee > u128::from(MAX_OPENING_FUNDING_FEE) {
                 return Err(SessionError::Invalid(format!(
                     "funding fee {fee} exceeds budget {MAX_OPENING_FUNDING_FEE}"

@@ -623,9 +623,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     | Scenario::HardeningProbe(HardeningProbe::UpstreamForceClosePreimageRelay) => {
                         &[(0, 1), (1, 2)]
                     }
-                    Scenario::ExtremeCascadeForceCloseSplitBrainRbf => {
-                        &[(0, 1), (1, 2), (2, 3)]
-                    }
+                    Scenario::ExtremeCascadeForceCloseSplitBrainRbf => &[(0, 1), (1, 2), (2, 3)],
                     Scenario::AdversarialExhaustionAndRaces
                     | Scenario::NetworkTypesSecurityRegressions => {
                         &[(0, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1)]
@@ -644,9 +642,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     Scenario::Mpp | Scenario::Swarm | Scenario::ForceCloseAdversarial => {
                         &[(0, 1), (0, 2), (1, 3), (2, 3)]
                     }
-                    Scenario::Pr1900MppRestartFirstHop => {
-                        &[(0, 1), (0, 2), (1, 3), (2, 3), (0, 4)]
-                    }
+                    Scenario::Pr1900MppRestartFirstHop => &[(0, 1), (0, 2), (1, 3), (2, 3), (0, 4)],
                     Scenario::Pr1904TlcSlotRouting => &[(0, 1), (1, 2)],
                     Scenario::Random { .. } => &topology.as_ref().expect("random topology").links,
                     _ => &[(0, 1)],

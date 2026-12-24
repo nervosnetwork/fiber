@@ -994,25 +994,25 @@ impl Chaos {
                     }
                 } else {
                     if let Some(payment_hash) = cut.watched_payment {
-                        let should_have_fired = match cut.point {
-                            ProtocolPoint::ForwardFulfill => harness
-                                .store(cut.node)
-                                .is_ok_and(|store| store.get_preimage(&payment_hash).is_some()),
-                            ProtocolPoint::InvoiceMarkedReceived => {
-                                harness.store(cut.node).is_ok_and(|store| {
-                                    matches!(
-                                        store.get_invoice_status(&payment_hash),
-                                        Some(
-                                            CkbInvoiceStatus::Received | CkbInvoiceStatus::Paid
-                                        )
-                                    )
-                                })
-                            }
-                            _ => harness.store(cut.node).is_ok_and(|store| {
-                                store.get_persisted_payment_status(
-                                    fnn::fiber_types::PaymentSessionKey::from(payment_hash),
-                                ) == Some(fnn::fiber::PaymentStatus::Success)
-                            }),
+                        // Only disarm when the node is live and we can positively observe that
+                        // the target transition did not occur; never silently disarm when the
+                        // node is crashed/offline (`store` Err), which could hide a broken hook.
+                        let should_have_fired = match harness.store(cut.node) {
+                            Err(_) => true,
+                            Ok(store) => match cut.point {
+                                ProtocolPoint::ForwardFulfill => {
+                                    store.get_preimage(&payment_hash).is_some()
+                                }
+                                ProtocolPoint::InvoiceMarkedReceived => matches!(
+                                    store.get_invoice_status(&payment_hash),
+                                    Some(CkbInvoiceStatus::Received | CkbInvoiceStatus::Paid)
+                                ),
+                                _ => {
+                                    store.get_persisted_payment_status(
+                                        fnn::fiber_types::PaymentSessionKey::from(payment_hash),
+                                    ) == Some(fnn::fiber::PaymentStatus::Success)
+                                }
+                            },
                         };
                         if !should_have_fired {
                             coverage.disarm(format!("pause:{:?}", cut.point));
@@ -1351,7 +1351,9 @@ impl Chaos {
             .links
             .keys()
             .copied()
-            .filter(|&(a, b)| a < b && self.node_can_fault(harness, a) && self.node_can_fault(harness, b))
+            .filter(|&(a, b)| {
+                a < b && self.node_can_fault(harness, a) && self.node_can_fault(harness, b)
+            })
             .collect();
         if pairs.is_empty() {
             return Ok(false);

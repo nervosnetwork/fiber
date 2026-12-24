@@ -393,10 +393,13 @@ impl Harness {
                 }
             }
         }
+        // Check surviving hold-TLC deadlines live mid-run (not only at quiescence where
+        // `LivenessOracle` has already drained all holds).
+        if self.step_count.is_multiple_of(16) && !self.recorded_hold_deadlines.borrow().is_empty() {
+            crate::oracle::HoldDeadlinePreservationOracle::audit(self)?;
+        }
         Ok(())
     }
-
-    /// Drive real production `GossipActor` maintenance and step Turmoil TCP so in-flight
     /// signed gossip advertisements and active/passive sync queries propagate across online links.
     pub(crate) fn sync_gossip(&mut self) -> Result<()> {
         for round in 0..3 {
@@ -624,6 +627,18 @@ impl Harness {
                         deadlines
                             .entry((node, payment_hash, hold.channel_id, hold.tlc_id))
                             .or_insert(hold.hold_expire_at);
+                    }
+                }
+                if self.lsp_node == Some(node) {
+                    for ns in live.store.hosted_tenant_namespaces() {
+                        let tstore = live.store.namespaced(ns);
+                        for (payment_hash, hold_tlcs) in tstore.get_node_hold_tlcs() {
+                            for hold in hold_tlcs {
+                                deadlines
+                                    .entry((node, payment_hash, hold.channel_id, hold.tlc_id))
+                                    .or_insert(hold.hold_expire_at);
+                            }
+                        }
                     }
                 }
             }
@@ -876,6 +891,9 @@ impl Harness {
             snapshot
                 .sqlite_read_ops
                 .insert(node_idx, self.disks[node_idx].read_ops());
+            snapshot
+                .store_logical_reads
+                .insert(node_idx, self.disks[node_idx].logical_read_ops());
             snapshot
                 .sqlite_batch_commits
                 .insert(node_idx, self.disks[node_idx].batch_commits());

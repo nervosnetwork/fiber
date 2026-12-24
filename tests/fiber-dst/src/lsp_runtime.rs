@@ -213,15 +213,15 @@ impl SimulatedLspRuntime {
         String,
         tokio::sync::mpsc::Receiver<Box<serde_json::value::RawValue>>,
     )> {
-        if let Some(token) = bearer_token {
-            self.auth.check_permission("subscribe", token)?;
-        }
+        let token = bearer_token
+            .ok_or_else(|| anyhow::anyhow!("missing bearer token for subscribe_raw"))?;
+        self.auth.check_permission("subscribe", token)?;
         let mut module = self.subscription_module.clone();
         module
             .extensions_mut()
             .insert(fnn::rpc::middleware::RpcAuthorization {
                 auth: self.auth.clone(),
-                token: bearer_token.map(str::to_owned),
+                token: Some(token.to_owned()),
             });
         let (resp, rx) = module
             .raw_json_request(raw_request, 16)

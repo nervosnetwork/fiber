@@ -126,7 +126,7 @@ pub fn clear_mocked_time() {
 
 pub fn gen_rand_sha256_hash() -> Hash256 {
     let mut result = [0u8; 32];
-    #[cfg(feature = "simulation")]
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
     if crate::simulation::try_fill_random(&mut result) {
         return result.into();
     }

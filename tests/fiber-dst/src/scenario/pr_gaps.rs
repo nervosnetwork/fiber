@@ -56,7 +56,9 @@ impl Driver {
             .allow_mpp(true)
             .payee_pub_key(payee_key.pubkey().into())
             .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0))?;
-        self.runtime.store(payee)?.insert_invoice(invoice.clone(), None)?;
+        self.runtime
+            .store(payee)?
+            .insert_invoice(invoice.clone(), None)?;
         Ok(invoice.to_string())
     }
 
@@ -101,7 +103,9 @@ impl Driver {
                 .then_some(()))
         })?;
         let accept = self.accept_open(1, temporary, FUNDING_AMOUNT)?;
-        let channel = self.reply("accept small-slot channel", accept)?.new_channel_id;
+        let channel = self
+            .reply("accept small-slot channel", accept)?
+            .new_channel_id;
         self.until("small-slot channel online", |s| {
             Ok(s.runtime.channel_online(0, 1, &channel).then_some(()))
         })?;
@@ -178,8 +182,10 @@ impl Driver {
                     .map_err(|e| anyhow::anyhow!("cancel hold: {e:?}"))
             })?;
             self.until("slot-filling payment fails cleanly", |s| {
-                Ok((s.runtime.payment_status(1, hash) == Some(PaymentStatus::Failed))
-                    .then_some(()))
+                Ok(
+                    (s.runtime.payment_status(1, hash) == Some(PaymentStatus::Failed))
+                        .then_some(()),
+                )
             })?;
         }
 
@@ -217,8 +223,10 @@ impl Driver {
                 .map_err(|e| anyhow::anyhow!("settle 4th: {e:?}"))
         })?;
         self.until("4th payment succeeds", |s| {
-            Ok((s.runtime.payment_status(2, fourth_hash) == Some(PaymentStatus::Success))
-                .then_some(()))
+            Ok(
+                (s.runtime.payment_status(2, fourth_hash) == Some(PaymentStatus::Success))
+                    .then_some(()),
+            )
         })?;
         self.until("small-slot channels drain pending TLCs", |s| {
             let ab_drained = [0, 1].into_iter().all(|n| {
@@ -477,9 +485,10 @@ impl Driver {
         )?;
         ensure!(sent == hash);
         self.until("hold TLC committed on B", |s| {
-            Ok((s.runtime.store(1)?.get_invoice_status(&hash)
-                == Some(CkbInvoiceStatus::Received))
-            .then_some(()))
+            Ok(
+                (s.runtime.store(1)?.get_invoice_status(&hash) == Some(CkbInvoiceStatus::Received))
+                    .then_some(()),
+            )
         })?;
 
         // Blackhole B -> A `RevokeAndAckV2` so A receives `RemoveTlc(Fail)` + `CommitmentSignedV2`
@@ -493,9 +502,9 @@ impl Driver {
         }
         .inject(&mut self.runtime)?;
 
-        let mut cancel = self.runtime.request(1, |reply| {
-            FiberActorCommand::CancelInvoice(hash, reply)
-        })?;
+        let mut cancel = self
+            .runtime
+            .request(1, |reply| FiberActorCommand::CancelInvoice(hash, reply))?;
         self.until("cancel invoice accepted", |_| {
             crate::scenario::receive(&mut cancel)?
                 .transpose()
@@ -509,8 +518,7 @@ impl Driver {
                     .channel(1, &ch)
                     .is_some_and(|st| {
                         st.tlc_state.all_tlcs().any(|t| {
-                            t.payment_hash == hash
-                                && t.applied_flags.contains(AppliedFlags::REMOVE)
+                            t.payment_hash == hash && t.applied_flags.contains(AppliedFlags::REMOVE)
                         })
                     })
                     .then_some(()))
@@ -633,8 +641,9 @@ impl Driver {
             );
         }
 
-        self.runtime
-            .note("PR #1830 review hardening passed: intermediate opening states + idle eviction reload");
+        self.runtime.note(
+            "PR #1830 review hardening passed: intermediate opening states + idle eviction reload",
+        );
         Ok(())
     }
 
@@ -659,9 +668,10 @@ impl Driver {
         )?;
         ensure!(sent == hash);
         self.until("MPP hold invoice reaches Received", |s| {
-            Ok((s.runtime.store(1)?.get_invoice_status(&hash)
-                == Some(CkbInvoiceStatus::Received))
-            .then_some(()))
+            Ok(
+                (s.runtime.store(1)?.get_invoice_status(&hash) == Some(CkbInvoiceStatus::Received))
+                    .then_some(()),
+            )
         })?;
 
         let mut settle1 = self.runtime.request(1, |reply| {
@@ -758,13 +768,15 @@ impl Driver {
         )?;
         ensure!(sent == ph);
         self.until("5649de39 outbound TLC committed", |s| {
-            Ok(s.runtime.channel(1, &ch).is_some_and(|st| {
-                st.tlc_state.received_tlcs.tlcs.iter().any(|t| {
-                    t.payment_hash == ph
-                        && matches!(t.status, TlcStatus::Inbound(InboundTlcStatus::Committed))
+            Ok(s.runtime
+                .channel(1, &ch)
+                .is_some_and(|st| {
+                    st.tlc_state.received_tlcs.tlcs.iter().any(|t| {
+                        t.payment_hash == ph
+                            && matches!(t.status, TlcStatus::Inbound(InboundTlcStatus::Committed))
+                    })
                 })
-            })
-            .then_some(()))
+                .then_some(()))
         })?;
         let tlc_expiry = self
             .runtime
@@ -813,9 +825,10 @@ impl Driver {
             });
             Ok(done.then_some(()))
         })?;
-        self.until("5649de39 payer payment fails cleanly after on-chain timeout", |s| {
-            Ok((s.runtime.payment_status(0, ph) == Some(PaymentStatus::Failed)).then_some(()))
-        })?;
+        self.until(
+            "5649de39 payer payment fails cleanly after on-chain timeout",
+            |s| Ok((s.runtime.payment_status(0, ph) == Some(PaymentStatus::Failed)).then_some(())),
+        )?;
 
         ConsistencyOracle::audit(&self.runtime, &[], &[])?;
         self.runtime
@@ -849,9 +862,10 @@ impl Driver {
         let inv = self.create_public_hold_invoice(1, amount, hash)?;
         self.send_direct_routed_payment(0, 1, funding1, inv.clone(), amount, hash)?;
         self.until("PR #1767 first TLC reaches Received", |s| {
-            Ok((s.runtime.store(1)?.get_invoice_status(&hash)
-                == Some(CkbInvoiceStatus::Received))
-            .then_some(()))
+            Ok(
+                (s.runtime.store(1)?.get_invoice_status(&hash) == Some(CkbInvoiceStatus::Received))
+                    .then_some(()),
+            )
         })?;
 
         let bh = Fault::BlackholePeer {
@@ -943,9 +957,10 @@ impl Driver {
             if s.runtime.payment_status(0, hash) == Some(PaymentStatus::Failed) {
                 bail!("PR #1900: MPP session failed instead of recovering when A-C reconnected");
             }
-            Ok((s.runtime.store(3)?.get_invoice_status(&hash)
-                == Some(CkbInvoiceStatus::Received))
-            .then_some(()))
+            Ok(
+                (s.runtime.store(3)?.get_invoice_status(&hash) == Some(CkbInvoiceStatus::Received))
+                    .then_some(()),
+            )
         })?;
         self.runtime
             .note("PR #1900 passed: MPP recovered after payer restart + first-hop reconnect");
@@ -986,9 +1001,10 @@ impl Driver {
             );
         }
 
-        self.until("PR #1532 A disconnects B after 21 invalid channel msgs", |s| {
-            Ok((!s.runtime.channel_online(0, 1, &edge.channel)).then_some(()))
-        })?;
+        self.until(
+            "PR #1532 A disconnects B after 21 invalid channel msgs",
+            |s| Ok((!s.runtime.channel_online(0, 1, &edge.channel)).then_some(())),
+        )?;
 
         self.advance_clock_by(11 * 60 * 1000);
         self.until("PR #1532 B reconnects to A after 10m ban expiry", |s| {

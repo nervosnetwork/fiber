@@ -1226,7 +1226,8 @@ impl Driver {
         restore_disk
             .assert_exclusive_restore_safe()
             .map_err(|e| anyhow::anyhow!(e))?;
-        self.coverage.hit("subsystem_exclusive_restore_lock_verified");
+        self.coverage
+            .hit("subsystem_exclusive_restore_lock_verified");
         let restored_keys = self.runtime.storage_root.join("subsystem-restored-keys");
         let restored_fiber_key = restored_keys.join("sk");
         let restored_ckb_key = restored_keys.join("key");
@@ -2169,7 +2170,10 @@ impl Driver {
             ])
             .outputs_data([Bytes::default(), Bytes::default(), Bytes::default()])
             .build();
-        let tx = self.runtime.chain.sign_secp256k1_tx(unsigned_tx, &owner_key)?;
+        let tx = self
+            .runtime
+            .chain
+            .sign_secp256k1_tx(unsigned_tx, &owner_key)?;
         let tx_hash: Hash256 = tx.hash().into();
 
         // 1. Live `CkbTxTracingActor`: Pending -> Proposed -> Committed (0 confs) -> REORG ->
@@ -2263,7 +2267,10 @@ impl Driver {
             .output(make_output(400 * 100_000_000))
             .output_data(Bytes::default())
             .build();
-        let tx2 = self.runtime.chain.sign_secp256k1_tx(unsigned_tx2, &owner_key)?;
+        let tx2 = self
+            .runtime
+            .chain
+            .sign_secp256k1_tx(unsigned_tx2, &owner_key)?;
         let tx2_hash: Hash256 = tx2.hash().into();
         let (rej_tx, mut rej_rx) = tokio::sync::oneshot::channel();
         tracing_actor.send_message(CkbTxTracingMessage::CreateTracer(CkbTxTracer {

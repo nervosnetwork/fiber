@@ -14,6 +14,10 @@ pub trait BatchCommitHook: Send + Sync + Debug {
         has_put_prefix: &dyn Fn(&[u8]) -> bool,
         has_delete_prefix: &dyn Fn(&[u8]) -> bool,
     ) -> Option<Box<dyn Any>>;
+
+    /// Record logical key/row reads executed against the store (captures warm-cache query
+    /// amplification even when SQLite's page cache serves 100% of reads without VFS `xRead`).
+    fn record_read(&self, _ops: u64) {}
 }
 
 /// Pair of registered SQLite VFS name and its associated batch commit hook.

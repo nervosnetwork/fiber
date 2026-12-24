@@ -1444,10 +1444,10 @@ impl Driver {
         // pre-atomic split write persisted the failed removal, the payment fails on its own.
         // Cancel the invoice when still pending so the hold drains cleanly, then restart again.
         if self.runtime.payment_status(0, payment_hash) != Some(PaymentStatus::Failed) {
-            let _ = self.runtime.store(1)?.update_invoice_status(
-                &payment_hash,
-                fnn::invoice::CkbInvoiceStatus::Cancelled,
-            );
+            let _ = self
+                .runtime
+                .store(1)?
+                .update_invoice_status(&payment_hash, fnn::invoice::CkbInvoiceStatus::Cancelled);
             let _remove_retry = self.runtime.request(1, |reply| {
                 FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
                     channel_id: ch,

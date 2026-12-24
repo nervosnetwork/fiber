@@ -55,7 +55,9 @@ impl Driver {
                 reply,
             )
         })?;
-        let temp = self.reply("open high-density HTLC channel", reply)?.channel_id;
+        let temp = self
+            .reply("open high-density HTLC channel", reply)?
+            .channel_id;
         self.until("acceptor receives high-density offer", |s| {
             Ok(s.runtime.nodes.borrow()[1]
                 .pending_channels
@@ -63,7 +65,9 @@ impl Driver {
                 .then_some(()))
         })?;
         let acc = self.accept_open(1, temp, funding_amount)?;
-        let ch = self.reply("accept high-density channel", acc)?.new_channel_id;
+        let ch = self
+            .reply("accept high-density channel", acc)?
+            .new_channel_id;
         self.wait_online(0, 1, &ch)?;
 
         let funding = self
@@ -75,13 +79,11 @@ impl Driver {
 
         // Pile 64 concurrent hold TLCs on the same channel (32 preimage-known for claim + 32
         // expiring).
+        self.advance_clock_by(60_000);
         let total_tlcs = 64usize;
         let mut hashes = Vec::with_capacity(total_tlcs);
         for idx in 0..total_tlcs {
-            // Advance virtual clock by 60s (6 blocks) so funding transactions sit >5 blocks deep
-        // before force-closing ch01 and triggering the 5-block deep reorg.
-        self.advance_clock_by(60_000);
-        let pre = Hash256::from(rng.random::<[u8; 32]>());
+            let pre = Hash256::from(rng.random::<[u8; 32]>());
             let hash: Hash256 = HashAlgorithm::CkbHash.hash(pre).into();
             let inv = self.create_public_hold_invoice(1, 20_000 + (idx as u128) * 100, hash)?;
             self.send_direct_routed_payment(
@@ -151,8 +153,13 @@ impl Driver {
             FiberActorCommand::CheckChannelShutdown(ch, reply)
         })?;
         self.reply("remote observes high-density force close", check)?;
-        // Advance virtual clock strictly past the maximum TLC expiry so all 64 mixed TLCs (32
-        // preimage-claimed + 32 expiring) settle cleanly via real RISC-V commitment-lock witness.
+        // First run node 1's watchtower BEFORE `max_expiry` so the 32 preimage-known TLCs can
+        // be claimed on-chain via preimage witness, then advance past `max_expiry` to settle the
+        // remaining 32 expiring TLCs via real RISC-V commitment-lock witness.
+        for _ in 0..8 {
+            let _ = self.watchtower_check(1);
+            self.step()?;
+        }
         let max_expiry = self
             .runtime
             .channel(0, &ch)
@@ -160,6 +167,7 @@ impl Driver {
             .unwrap_or_else(fnn::now_timestamp_as_millis_u64);
         self.advance_clock_past(max_expiry);
         let spend = self.finish_onchain_close([0, 1], ch, commitment)?;
+        crate::oracle::ConsistencyOracle::audit(&self.runtime, &[], &[])?;
 
         self.runtime.note(format_args!(
             "extreme high-density HTLC force-close passed tlcs={total_tlcs} commitment={commitment} spend={spend}"
@@ -191,9 +199,10 @@ impl Driver {
         let inv = self.create_public_hold_invoice(1, 100_000, hash)?;
         self.send_direct_routed_payment(0, 1, funding01.clone(), inv, 100_000, hash)?;
         self.until("deep-reorg hold TLC committed", |s| {
-            Ok((s.runtime.store(1)?.get_invoice_status(&hash)
-                == Some(CkbInvoiceStatus::Received))
-            .then_some(()))
+            Ok(
+                (s.runtime.store(1)?.get_invoice_status(&hash) == Some(CkbInvoiceStatus::Received))
+                    .then_some(()),
+            )
         })?;
 
         let mut force = self.runtime.request(0, |reply| {
@@ -260,9 +269,11 @@ impl Driver {
         let inv2 = self.create_public_hold_invoice(2, 50_000, hash2)?;
         self.send_direct_routed_payment(1, 2, funding12, inv2, 50_000, hash2)?;
         self.until("post-reorg payment arrives on ch12", |s| {
-            Ok((s.runtime.store(2)?.get_invoice_status(&hash2)
-                == Some(CkbInvoiceStatus::Received))
-            .then_some(()))
+            Ok(
+                (s.runtime.store(2)?.get_invoice_status(&hash2)
+                    == Some(CkbInvoiceStatus::Received))
+                .then_some(()),
+            )
         })?;
         let mut settle2 = self.runtime.request(2, |reply| {
             FiberActorCommand::SettleInvoice(hash2, pre2, reply)
@@ -273,13 +284,15 @@ impl Driver {
                 .map_err(|e| anyhow!("settle ch12: {e:?}"))
         })?;
         self.until("post-reorg payment succeeds on ch12", |s| {
-            Ok((s.runtime.payment_status(1, hash2) == Some(PaymentStatus::Success)
-                && [1, 2].into_iter().all(|n| {
-                    s.runtime
-                        .channel(n, &ch12)
-                        .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
-                }))
-            .then_some(()))
+            Ok(
+                (s.runtime.payment_status(1, hash2) == Some(PaymentStatus::Success)
+                    && [1, 2].into_iter().all(|n| {
+                        s.runtime
+                            .channel(n, &ch12)
+                            .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
+                    }))
+                .then_some(()),
+            )
         })?;
 
         self.runtime.note(format_args!(
@@ -359,12 +372,15 @@ impl Driver {
                 reply,
             )
         })?;
-        let sent = self.reply("3-hop cascade payment submit", pay_reply)?.payment_hash;
+        let sent = self
+            .reply("3-hop cascade payment submit", pay_reply)?
+            .payment_hash;
         ensure!(sent == hash);
         self.until("3-hop hold payment reaches D", |s| {
-            Ok((s.runtime.store(3)?.get_invoice_status(&hash)
-                == Some(CkbInvoiceStatus::Received))
-            .then_some(()))
+            Ok(
+                (s.runtime.store(3)?.get_invoice_status(&hash) == Some(CkbInvoiceStatus::Received))
+                    .then_some(()),
+            )
         })?;
 
         // Inject persistent IndexerLag(8) split-brain on relay B + 3-consecutive -1111 RBF storm
@@ -414,10 +430,8 @@ impl Driver {
             "expected dynamic min_fee_rate spike (5000 shannons/KB) to trigger >= 1 -1104 rejection"
         );
         self.runtime.chain.set_min_fee_rate(1_000);
-        lag.heal(&mut self.runtime);
-        // `InFlightCkbTxActor` retries non-permanent `-1104` rejections every
-        // `CKB_TX_TRACING_CONFIRMATIONS * 2 * 8 = 64s` of simulation time; advance until the
-        // retry window fires and `c01` confirms.
+        // Keep `IndexerLag(8)` active on relay B while `c01` retries after `-1104` and confirms
+        // (split-brain during confirmation), then heal lag so relay B catches up and settles.
         let retry_deadline = self.runtime.elapsed() + std::time::Duration::from_secs(75);
         let c01 = loop {
             if let Some(hash) = self.runtime.chain.confirmed_spend(&funding01) {
@@ -429,6 +443,7 @@ impl Driver {
             );
             self.step()?;
         };
+        lag.heal(&mut self.runtime);
         let c12 = self.until("c12 commitment on chain", |s| {
             Ok(s.runtime.chain.confirmed_spend(&funding12))
         })?;
@@ -454,6 +469,11 @@ impl Driver {
         let _ = self.finish_onchain_close([0, 1], ch01, c01)?;
         let _ = self.finish_onchain_close([1, 2], ch12, c12)?;
         let _ = self.finish_onchain_close([2, 3], ch23, c23)?;
+        ensure!(
+            self.runtime.chain.rbf_storm_remaining() == 0,
+            "expected 3-consecutive -1111 RBF storm to fully fire, remaining={}",
+            self.runtime.chain.rbf_storm_remaining()
+        );
 
         self.runtime.note(format_args!(
             "extreme 3-hop cascade force-close + IndexerLag(8) + RBF storm passed rbf_remaining={}",
@@ -487,8 +507,9 @@ impl Driver {
             .get_funding_transaction_outpoint()
             .context("missing secondary outpoint")?;
 
-        // 1. Apply ±10..15min asymmetric clock skew on nodes A and C.
+        // 1. Apply ±10..15min asymmetric clock skew across nodes A, B, and C.
         self.set_node_clock_skew(0, 600_000);
+        self.set_node_clock_skew(1, -300_000);
         self.set_node_clock_skew(2, -900_000);
 
         // 2. Start a hold payment on primary while triggering a one-way eclipse on B -> C and a
@@ -501,9 +522,10 @@ impl Driver {
         let inv = self.create_public_hold_invoice(1, 50_000, hash)?;
         self.send_direct_routed_payment(0, 1, funding_primary, inv, 50_000, hash)?;
         self.until("skewed hold payment reaches B", |s| {
-            Ok((s.runtime.store(1)?.get_invoice_status(&hash)
-                == Some(CkbInvoiceStatus::Received))
-            .then_some(()))
+            Ok(
+                (s.runtime.store(1)?.get_invoice_status(&hash) == Some(CkbInvoiceStatus::Received))
+                    .then_some(()),
+            )
         })?;
 
         let eclipse = Fault::Partition {
@@ -520,9 +542,9 @@ impl Driver {
         let mut settle_rx = self.runtime.request(1, |reply| {
             FiberActorCommand::SettleInvoice(hash, pre, reply)
         })?;
-        let mut cancel_rx = self.runtime.request(1, |reply| {
-            FiberActorCommand::CancelInvoice(hash, reply)
-        })?;
+        let mut cancel_rx = self
+            .runtime
+            .request(1, |reply| FiberActorCommand::CancelInvoice(hash, reply))?;
         let mut force_rx = self.runtime.request(1, |reply| {
             FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
                 channel_id: secondary,
@@ -550,19 +572,32 @@ impl Driver {
             })
         })?;
 
-        // Run under one-way eclipse for 12 ticks, then heal eclipse and clear clock skews.
-        for _ in 0..12 {
+        // Run under one-way eclipse for 60 ticks, then heal eclipse and clear clock skews.
+        for _ in 0..60 {
             self.step()?;
         }
         eclipse.heal(&mut self.runtime);
         self.clear_node_clock_skews();
 
-        // Drain all 4 conflicting RPC replies (one succeeds, the conflicting sibling rejects
-        // cleanly without panicking or corrupting state).
-        let _ = self.until("settle rpc completed", |_| receive(&mut settle_rx));
-        let _ = self.until("cancel rpc completed", |_| receive(&mut cancel_rx));
-        let _ = self.until("coop shutdown rpc completed", |_| receive(&mut coop_rx));
-        let _ = self.until("force shutdown rpc completed", |_| receive(&mut force_rx));
+        // Drain all 4 conflicting RPC replies and assert mutual exclusion:
+        // SettleInvoice and CancelInvoice must NOT both succeed, and at least one must succeed;
+        // Shutdown(coop) / Shutdown(force) must have at least one succeed.
+        let settle_res = self.until("settle rpc completed", |_| receive(&mut settle_rx))?;
+        let cancel_res = self.until("cancel rpc completed", |_| receive(&mut cancel_rx))?;
+        let coop_res = self.until("coop shutdown rpc completed", |_| receive(&mut coop_rx))?;
+        let force_res = self.until("force shutdown rpc completed", |_| receive(&mut force_rx))?;
+        ensure!(
+            !(settle_res.is_ok() && cancel_res.is_ok()),
+            "SettleInvoice and CancelInvoice must be mutually exclusive (both succeeded!)"
+        );
+        ensure!(
+            settle_res.is_ok() || cancel_res.is_ok(),
+            "at least one of SettleInvoice ({settle_res:?}) or CancelInvoice ({cancel_res:?}) must succeed"
+        );
+        ensure!(
+            coop_res.is_ok() || force_res.is_ok(),
+            "at least one of Shutdown(coop) ({coop_res:?}) or Shutdown(force) ({force_res:?}) must succeed"
+        );
 
         // Verify payment reaches a clean terminal state (Success or Failed) and secondary closes.
         let status = self.until("conflicting-rpc payment terminal", |s| {
@@ -583,6 +618,7 @@ impl Driver {
             self.runtime.channel_online(0, 1, &primary),
             "primary channel must remain online after conflicting RPC burst"
         );
+        crate::oracle::ConsistencyOracle::audit(&self.runtime, &[], &[])?;
 
         self.runtime.note(format_args!(
             "extreme clock-skew + one-way eclipse + conflicting RPC burst passed payment_status={status:?}"

@@ -209,13 +209,19 @@ impl Driver {
             "commitment spend witness did not use revocation unlock_count=0x00"
         );
         let node0_wt_after = self.runtime.chain.watchtower_wallet_capacity(node0_key);
-        let victim_wt_after = self.runtime.chain.watchtower_wallet_capacity(victim_key.clone());
+        let victim_wt_after = self
+            .runtime
+            .chain
+            .watchtower_wallet_capacity(victim_key.clone());
         let victim_fee_lock = crate::chain::SimulatedChain::wallet_lock_script(victim_key);
         let victim_funded_revocation = spend_tx.input_pts_iter().any(|input| {
             self.runtime
                 .chain
                 .confirmed_transaction(input.tx_hash().into())
-                .and_then(|prev| prev.outputs().get(Unpack::<u32>::unpack(&input.index()) as usize))
+                .and_then(|prev| {
+                    prev.outputs()
+                        .get(Unpack::<u32>::unpack(&input.index()) as usize)
+                })
                 .is_some_and(|out| out.lock() == victim_fee_lock)
         });
         ensure!(
@@ -899,7 +905,10 @@ impl Driver {
             self.runtime
                 .chain
                 .confirmed_transaction(input.tx_hash().into())
-                .and_then(|prev| prev.outputs().get(Unpack::<u32>::unpack(&input.index()) as usize))
+                .and_then(|prev| {
+                    prev.outputs()
+                        .get(Unpack::<u32>::unpack(&input.index()) as usize)
+                })
                 .is_some_and(|out| out.lock() == victim_fee_lock)
         });
         ensure!(

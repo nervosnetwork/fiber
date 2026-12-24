@@ -322,8 +322,7 @@ impl SimulatedChain {
 
     /// Arm a consecutive multi-RBF `-1111` (`PoolRejectedRBF`) storm on watchtower submissions.
     pub fn arm_rbf_storm(&self, rejections: usize) {
-        self.rbf_storm_remaining
-            .store(rejections, Ordering::SeqCst);
+        self.rbf_storm_remaining.store(rejections, Ordering::SeqCst);
     }
 
     /// Return how many RBF storm rejections remain armed.
@@ -1240,7 +1239,9 @@ impl WatchtowerChain for RbfWatchtowerChain {
                     result?;
                     return Ok(hash.into());
                 }
-                self.chain.send_transaction(tx_json, outputs_validator).await
+                self.chain
+                    .send_transaction(tx_json, outputs_validator)
+                    .await
             }
             Some((true, false)) => {
                 // Retry after -1111: delegate through `SimulatedWatchtowerChain` so
@@ -1267,7 +1268,11 @@ impl WatchtowerChain for RbfWatchtowerChain {
                 }
                 Ok(committed)
             }
-            _ => self.chain.send_transaction(tx_json, outputs_validator).await,
+            _ => {
+                self.chain
+                    .send_transaction(tx_json, outputs_validator)
+                    .await
+            }
         }
     }
 }

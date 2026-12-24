@@ -1220,9 +1220,7 @@ impl Driver {
                         let _ = s.watchtower_check(n);
                     }
                 }
-                Ok(
-                    (s.runtime.chain.min_fee_rate_rejections() > fee_rej_before).then_some(()),
-                )
+                Ok((s.runtime.chain.min_fee_rate_rejections() > fee_rej_before).then_some(()))
             },
         )?;
         self.runtime.chain.set_min_fee_rate(prev_min_fee_rate);
@@ -3575,7 +3573,10 @@ impl Driver {
         // 1. Keysend + custom_records over a live Swarm channel (explicit direct router so
         //    gossip lag or disabled sibling channels cannot cause spurious PathFind misses).
         if let Some((edge, funding)) = edges.iter().find_map(|e| {
-            if !self.runtime.channel_online(e.sender, e.receiver, &e.channel) {
+            if !self
+                .runtime
+                .channel_online(e.sender, e.receiver, &e.channel)
+            {
                 return None;
             }
             let st = self.runtime.channel(e.sender, &e.channel)?;
@@ -3618,7 +3619,9 @@ impl Driver {
 
         // 2. ONE_WAY channel: forward direction succeeds, reverse direction fails cleanly.
         let [a, b, ..] = core;
-        if self.runtime.node_available(a) && self.runtime.node_available(b) && self.runtime.link(a, b)
+        if self.runtime.node_available(a)
+            && self.runtime.node_available(b)
+            && self.runtime.link(a, b)
         {
             let reply = self.runtime.request(a, |reply| {
                 FiberActorCommand::OpenChannel(
@@ -3641,7 +3644,9 @@ impl Driver {
                     reply,
                 )
             })?;
-            let temp = self.reply("M3 open ONE_WAY private channel", reply)?.channel_id;
+            let temp = self
+                .reply("M3 open ONE_WAY private channel", reply)?
+                .channel_id;
             self.until("M3 acceptor receives ONE_WAY offer", |s| {
                 Ok(s.runtime.nodes.borrow()[b]
                     .pending_channels
@@ -3679,13 +3684,15 @@ impl Driver {
                     .map_err(|e| anyhow::anyhow!("settle ONE_WAY: {e:?}"))
             })?;
             self.until("M3 ONE_WAY forward succeeds", |s| {
-                Ok((s.runtime.payment_status(a, hash) == Some(PaymentStatus::Success)
-                    && [a, b].into_iter().all(|n| {
-                        s.runtime
-                            .channel(n, &ow_ch)
-                            .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
-                    }))
-                .then_some(()))
+                Ok(
+                    (s.runtime.payment_status(a, hash) == Some(PaymentStatus::Success)
+                        && [a, b].into_iter().all(|n| {
+                            s.runtime.channel(n, &ow_ch).is_some_and(|st| {
+                                !st.any_tlc_pending() && !st.tlc_state.waiting_ack
+                            })
+                        }))
+                    .then_some(()),
+                )
             })?;
             self.coverage.hit("swarm_variant_one_way");
             self.coverage.hit("swarm_variant_private_hinted");
@@ -3735,7 +3742,10 @@ impl Driver {
         let self_pay_node = edges
             .iter()
             .find_map(|e1| {
-                if !self.runtime.channel_online(e1.sender, e1.receiver, &e1.channel) {
+                if !self
+                    .runtime
+                    .channel_online(e1.sender, e1.receiver, &e1.channel)
+                {
                     return None;
                 }
                 let st1 = self.runtime.channel(e1.sender, &e1.channel)?;
@@ -3746,7 +3756,9 @@ impl Driver {
                     if e2.channel == e1.channel
                         || e2.sender != e1.receiver
                         || e2.receiver != e1.sender
-                        || !self.runtime.channel_online(e2.sender, e2.receiver, &e2.channel)
+                        || !self
+                            .runtime
+                            .channel_online(e2.sender, e2.receiver, &e2.channel)
                     {
                         return None;
                     }
@@ -3765,7 +3777,9 @@ impl Driver {
                         .iter()
                         .filter(|e| {
                             (e.sender == node || e.receiver == node)
-                                && self.runtime.channel_online(e.sender, e.receiver, &e.channel)
+                                && self
+                                    .runtime
+                                    .channel_online(e.sender, e.receiver, &e.channel)
                                 && self.runtime.channel(node, &e.channel).is_some_and(|st| {
                                     st.get_local_balance() >= 300_000
                                         && st.get_remote_balance() >= 300_000
@@ -3788,20 +3802,25 @@ impl Driver {
                     reply,
                 )
             })?;
-            if let Ok(resp) = self.reply("M3 self_payment submit", sp_reply) {
-                let sp_status = self.until("M3 self_payment terminal", |s| {
-                    Ok(s.runtime
-                        .payment_status(x, resp.payment_hash)
-                        .filter(|st| matches!(st, PaymentStatus::Success | PaymentStatus::Failed)))
-                })?;
-                if sp_status == PaymentStatus::Success {
-                    self.coverage.hit("swarm_variant_self_payment");
-                }
-            }
+            let resp = self.reply("M3 self_payment submit", sp_reply)?;
+            let sp_status = self.until("M3 self_payment terminal", |s| {
+                Ok(s.runtime
+                    .payment_status(x, resp.payment_hash)
+                    .filter(|st| matches!(st, PaymentStatus::Success | PaymentStatus::Failed)))
+            })?;
+            ensure!(
+                sp_status == PaymentStatus::Success,
+                "M3 self_payment on funded mesh cycle failed unexpectedly: {sp_status:?}"
+            );
+            self.coverage.hit("swarm_variant_self_payment");
         }
 
         // 3. Unbind UDT from `if lsp`: when `--no-lsp`, open a real SimpleUDT channel & pay.
-        if !lsp && self.runtime.node_available(a) && self.runtime.node_available(b) && self.runtime.link(a, b) {
+        if !lsp
+            && self.runtime.node_available(a)
+            && self.runtime.node_available(b)
+            && self.runtime.link(a, b)
+        {
             let udt_script = fnn::ckb::contracts::get_script_by_contract(
                 fnn::ckb::contracts::Contract::SimpleUDT,
                 &[0x33; 32],
@@ -3827,7 +3846,9 @@ impl Driver {
                     reply,
                 )
             })?;
-            let temp = self.reply("M3 open --no-lsp UDT channel", reply)?.channel_id;
+            let temp = self
+                .reply("M3 open --no-lsp UDT channel", reply)?
+                .channel_id;
             self.until("M3 acceptor receives UDT offer", |s| {
                 Ok(s.runtime.nodes.borrow()[b]
                     .pending_channels
@@ -3850,7 +3871,9 @@ impl Driver {
                 .build_with_sign(|msg| {
                     secp256k1::SECP256K1.sign_ecdsa_recoverable(msg, &payee_key.0)
                 })?;
-            self.runtime.store(b)?.insert_invoice(inv.clone(), Some(pre))?;
+            self.runtime
+                .store(b)?
+                .insert_invoice(inv.clone(), Some(pre))?;
             let sent = self.pay(
                 a,
                 SendPaymentCommand {
@@ -3860,13 +3883,15 @@ impl Driver {
             )?;
             ensure!(sent == hash);
             self.until("M3 --no-lsp UDT payment succeeds", |s| {
-                Ok((s.runtime.payment_status(a, hash) == Some(PaymentStatus::Success)
-                    && [a, b].into_iter().all(|n| {
-                        s.runtime
-                            .channel(n, &udt_ch)
-                            .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
-                    }))
-                .then_some(()))
+                Ok(
+                    (s.runtime.payment_status(a, hash) == Some(PaymentStatus::Success)
+                        && [a, b].into_iter().all(|n| {
+                            s.runtime.channel(n, &udt_ch).is_some_and(|st| {
+                                !st.any_tlc_pending() && !st.tlc_state.waiting_ack
+                            })
+                        }))
+                    .then_some(()),
+                )
             })?;
             self.coverage.hit("swarm_variant_udt_no_lsp");
         }

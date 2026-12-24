@@ -438,8 +438,16 @@ impl Driver {
             })
             .max()
             .unwrap_or(0);
+        let max_logical_reads_growth = res_after
+            .store_logical_reads
+            .iter()
+            .map(|(&n, &after)| {
+                after.saturating_sub(res_before.store_logical_reads.get(&n).copied().unwrap_or(0))
+            })
+            .max()
+            .unwrap_or(0);
         self.runtime.note(format_args!(
-            "peer_protocol_dos_and_flood max_sqlite_read_ops_growth={max_read_ops_growth}"
+            "peer_protocol_dos_and_flood max_sqlite_read_ops_growth={max_read_ops_growth} max_store_logical_reads_growth={max_logical_reads_growth}"
         ));
         ResourceLimits {
             max_steps: Some(15_000),
@@ -449,6 +457,7 @@ impl Driver {
             max_store_row_growth: Some(2_000),
             max_store_byte_growth: Some(16 * 1024 * 1024),
             max_sqlite_read_ops: Some(10_000),
+            max_store_logical_reads: Some(50_000),
             ..Default::default()
         }
         .check(&res_before, &res_after)?;
@@ -1540,8 +1549,16 @@ impl Driver {
             })
             .max()
             .unwrap_or(0);
+        let max_logical_reads_growth = res_after
+            .store_logical_reads
+            .iter()
+            .map(|(&n, &after)| {
+                after.saturating_sub(res_before.store_logical_reads.get(&n).copied().unwrap_or(0))
+            })
+            .max()
+            .unwrap_or(0);
         self.runtime.note(format_args!(
-            "lsp_rpc_and_buffer_dos max_sqlite_read_ops_growth={max_read_ops_growth}"
+            "lsp_rpc_and_buffer_dos max_sqlite_read_ops_growth={max_read_ops_growth} max_store_logical_reads_growth={max_logical_reads_growth}"
         ));
         ResourceLimits {
             max_steps: Some(15_000),
@@ -1551,6 +1568,7 @@ impl Driver {
             max_store_row_growth: Some(2_000),
             max_store_byte_growth: Some(16 * 1024 * 1024),
             max_sqlite_read_ops: Some(20_000),
+            max_store_logical_reads: Some(100_000),
             ..Default::default()
         }
         .check(&res_before, &res_after)?;

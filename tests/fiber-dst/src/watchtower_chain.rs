@@ -925,14 +925,14 @@ impl SimulatedNodeCellCollector {
         let mut chain = self.state.write().unwrap();
         let matching: Vec<_> = live_cells(&chain)
             .into_iter()
-            .filter(|cell| !self.locked.contains(&cell.out_point) && query.match_cell(cell, u64::MAX))
+            .filter(|cell| {
+                !self.locked.contains(&cell.out_point) && query.match_cell(cell, u64::MAX)
+            })
             .collect();
-        let matching_capacity: u64 = matching
-            .iter()
-            .fold(0u64, |sum, c| sum.saturating_add(c.output.capacity().unpack()));
-        let need_capacity = query
-            .min_total_capacity
-            .max(500_000 * 100_000_000);
+        let matching_capacity: u64 = matching.iter().fold(0u64, |sum, c| {
+            sum.saturating_add(c.output.capacity().unpack())
+        });
+        let need_capacity = query.min_total_capacity.max(500_000 * 100_000_000);
         if matching.len() >= 2 && matching_capacity >= need_capacity {
             return;
         }
@@ -1041,7 +1041,8 @@ pub(crate) struct SimulatedNodeCkbBackend {
 
 impl std::fmt::Debug for SimulatedNodeCkbBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SimulatedNodeCkbBackend").finish_non_exhaustive()
+        f.debug_struct("SimulatedNodeCkbBackend")
+            .finish_non_exhaustive()
     }
 }
 

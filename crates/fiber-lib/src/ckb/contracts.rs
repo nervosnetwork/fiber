@@ -488,7 +488,7 @@ pub fn get_cell_deps_sync(
     contracts: Vec<Contract>,
     udt_script: &Option<Script>,
 ) -> Result<CellDepVec, ContractsContextError> {
-    #[cfg(feature = "simulation")]
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
     if crate::simulation::is_running() {
         use futures::FutureExt;
         // The simulator uses predeployed deps and has no type-ID RPC resolver.

@@ -150,6 +150,7 @@ struct DiskState {
     fatal_fault_hits: u64,
     write_ops: u64,
     read_ops: u64,
+    logical_read_ops: u64,
     batch_commits: u64,
     sync_ops: u64,
     write_counter: u64,
@@ -393,6 +394,14 @@ impl BatchCommitHook for BatchFaults {
             None
         }
     }
+
+    fn record_read(&self, ops: u64) {
+        if faults_suppressed_for_driver() {
+            return;
+        }
+        let mut state = lock(&self.0);
+        state.logical_read_ops = state.logical_read_ops.saturating_add(ops);
+    }
 }
 
 /// Fault control associated with one simulated node's database directory.
@@ -566,6 +575,12 @@ impl SimulatedDisk {
     /// Total VFS read calls executed on this simulated node's SQLite files.
     pub fn read_ops(&self) -> u64 {
         lock(&self.0.state).read_ops
+    }
+
+    /// Total logical key/row reads executed against this node's SQLite store (includes warm-cache
+    /// queries served without VFS `xRead`, excluding driver/oracle inspection under `DriverFaultGuard`).
+    pub fn logical_read_ops(&self) -> u64 {
+        lock(&self.0.state).logical_read_ops
     }
 
     /// Number of currently open read-write main-DB handles on this simulated disk.
@@ -1114,7 +1129,8 @@ unsafe extern "C" fn open(
                 return result;
             }
             let effective_flags = if !out.is_null() { *out } else { flags };
-            is_main_db_rw = requested_main_db_rw && (effective_flags & ffi::SQLITE_OPEN_READWRITE) != 0;
+            is_main_db_rw =
+                requested_main_db_rw && (effective_flags & ffi::SQLITE_OPEN_READWRITE) != 0;
             if is_wal || is_main_db {
                 let image = FileImage::track(&mut state.images, &file_path, is_wal);
                 if !is_wal && image.synced.is_none() {

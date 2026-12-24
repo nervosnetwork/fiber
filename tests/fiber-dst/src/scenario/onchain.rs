@@ -3786,64 +3786,61 @@ impl Driver {
         )?;
         ensure!(sent == payment, "trampoline-fc-reorg payment hash mismatch");
 
-        let (actual_upstream, actual_up_peer, actual_downstream, actual_down_peer) = self.until(
-            "trampoline-fc-reorg hold TLC reaches payee and commits on relay",
-            |s| {
-                let received = s.runtime.store(payee)?.get_invoice_status(&payment)
-                    == Some(CkbInvoiceStatus::Received);
-                if !received {
-                    return Ok(None);
-                }
-                let relay_store = s.runtime.store(relay)?;
-                let mut found_up = None;
-                let mut found_down = None;
-                for (_, ch_id, _) in relay_store.get_channel_states(None) {
-                    let Some(st) = s.runtime.channel(relay, &ch_id) else {
-                        continue;
-                    };
-                    let has_up = st
-                        .tlc_state
-                        .received_tlcs
-                        .tlcs
-                        .iter()
-                        .any(|tlc| tlc.payment_hash == payment && tlc.removed_reason.is_none());
-                    let has_down = st
-                        .tlc_state
-                        .offered_tlcs
-                        .tlcs
-                        .iter()
-                        .any(|tlc| tlc.payment_hash == payment && tlc.removed_reason.is_none());
-                    if !has_up && !has_down {
-                        continue;
-                    }
-                    if st.tlc_state.waiting_ack {
+        let (actual_upstream, actual_up_peer, actual_downstream, actual_down_peer) =
+            self.until(
+                "trampoline-fc-reorg hold TLC reaches payee and commits on relay",
+                |s| {
+                    let received = s.runtime.store(payee)?.get_invoice_status(&payment)
+                        == Some(CkbInvoiceStatus::Received);
+                    if !received {
                         return Ok(None);
                     }
-                    let Some(peer_idx) =
-                        s.runtime.peers.iter().position(|p| *p == st.remote_pubkey)
-                    else {
-                        continue;
-                    };
-                    if s.runtime
-                        .channel(peer_idx, &ch_id)
-                        .is_none_or(|peer_st| peer_st.tlc_state.waiting_ack)
-                    {
-                        return Ok(None);
+                    let relay_store = s.runtime.store(relay)?;
+                    let mut found_up = None;
+                    let mut found_down = None;
+                    for (_, ch_id, _) in relay_store.get_channel_states(None) {
+                        let Some(st) = s.runtime.channel(relay, &ch_id) else {
+                            continue;
+                        };
+                        let has_up =
+                            st.tlc_state.received_tlcs.tlcs.iter().any(|tlc| {
+                                tlc.payment_hash == payment && tlc.removed_reason.is_none()
+                            });
+                        let has_down =
+                            st.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
+                                tlc.payment_hash == payment && tlc.removed_reason.is_none()
+                            });
+                        if !has_up && !has_down {
+                            continue;
+                        }
+                        if st.tlc_state.waiting_ack {
+                            return Ok(None);
+                        }
+                        let Some(peer_idx) =
+                            s.runtime.peers.iter().position(|p| *p == st.remote_pubkey)
+                        else {
+                            continue;
+                        };
+                        if s.runtime
+                            .channel(peer_idx, &ch_id)
+                            .is_none_or(|peer_st| peer_st.tlc_state.waiting_ack)
+                        {
+                            return Ok(None);
+                        }
+                        if has_up {
+                            found_up = Some((ch_id, peer_idx));
+                        }
+                        if has_down {
+                            found_down = Some((ch_id, peer_idx));
+                        }
                     }
-                    if has_up {
-                        found_up = Some((ch_id, peer_idx));
-                    }
-                    if has_down {
-                        found_down = Some((ch_id, peer_idx));
-                    }
-                }
-                Ok(found_up
-                    .zip(found_down)
-                    .map(|((up_ch, up_peer), (down_ch, down_peer))| {
-                        (up_ch, up_peer, down_ch, down_peer)
-                    }))
-            },
-        )?;
+                    Ok(found_up
+                        .zip(found_down)
+                        .map(|((up_ch, up_peer), (down_ch, down_peer))| {
+                            (up_ch, up_peer, down_ch, down_peer)
+                        }))
+                },
+            )?;
         self.drain_external_watchtowers()?;
         self.start_watchtowers([actual_up_peer, relay])?;
         self.start_watchtowers([relay, actual_down_peer])?;
@@ -4217,63 +4214,60 @@ impl Driver {
 
         // Resolve the actual upstream channel(s) and >= 2 distinct downstream shard channels on
         // `relay` carrying committed TLCs for `payment`.
-        let (actual_upstreams, actual_downstreams) = self.until(
-            "trampoline-mpp-fc-reorg 2+ MPP shards reach payee and commit on relay",
-            |s| {
-                let received = s.runtime.store(payee)?.get_invoice_status(&payment)
-                    == Some(CkbInvoiceStatus::Received);
-                if !received {
-                    return Ok(None);
-                }
-                let relay_store = s.runtime.store(relay)?;
-                let mut ups = Vec::new();
-                let mut downs = Vec::new();
-                for (_, ch_id, _) in relay_store.get_channel_states(None) {
-                    let Some(st) = s.runtime.channel(relay, &ch_id) else {
-                        continue;
-                    };
-                    let has_up = st
-                        .tlc_state
-                        .received_tlcs
-                        .tlcs
-                        .iter()
-                        .any(|tlc| tlc.payment_hash == payment && tlc.removed_reason.is_none());
-                    let has_down = st
-                        .tlc_state
-                        .offered_tlcs
-                        .tlcs
-                        .iter()
-                        .any(|tlc| tlc.payment_hash == payment && tlc.removed_reason.is_none());
-                    if !has_up && !has_down {
-                        continue;
-                    }
-                    if st.tlc_state.waiting_ack {
+        let (actual_upstreams, actual_downstreams) =
+            self.until(
+                "trampoline-mpp-fc-reorg 2+ MPP shards reach payee and commit on relay",
+                |s| {
+                    let received = s.runtime.store(payee)?.get_invoice_status(&payment)
+                        == Some(CkbInvoiceStatus::Received);
+                    if !received {
                         return Ok(None);
                     }
-                    let Some(peer_idx) =
-                        s.runtime.peers.iter().position(|p| *p == st.remote_pubkey)
-                    else {
-                        continue;
-                    };
-                    if s.runtime
-                        .channel(peer_idx, &ch_id)
-                        .is_none_or(|peer_st| peer_st.tlc_state.waiting_ack)
-                    {
+                    let relay_store = s.runtime.store(relay)?;
+                    let mut ups = Vec::new();
+                    let mut downs = Vec::new();
+                    for (_, ch_id, _) in relay_store.get_channel_states(None) {
+                        let Some(st) = s.runtime.channel(relay, &ch_id) else {
+                            continue;
+                        };
+                        let has_up =
+                            st.tlc_state.received_tlcs.tlcs.iter().any(|tlc| {
+                                tlc.payment_hash == payment && tlc.removed_reason.is_none()
+                            });
+                        let has_down =
+                            st.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
+                                tlc.payment_hash == payment && tlc.removed_reason.is_none()
+                            });
+                        if !has_up && !has_down {
+                            continue;
+                        }
+                        if st.tlc_state.waiting_ack {
+                            return Ok(None);
+                        }
+                        let Some(peer_idx) =
+                            s.runtime.peers.iter().position(|p| *p == st.remote_pubkey)
+                        else {
+                            continue;
+                        };
+                        if s.runtime
+                            .channel(peer_idx, &ch_id)
+                            .is_none_or(|peer_st| peer_st.tlc_state.waiting_ack)
+                        {
+                            return Ok(None);
+                        }
+                        if has_up {
+                            ups.push((ch_id, peer_idx));
+                        }
+                        if has_down {
+                            downs.push((ch_id, peer_idx));
+                        }
+                    }
+                    if ups.is_empty() || downs.len() < 2 {
                         return Ok(None);
                     }
-                    if has_up {
-                        ups.push((ch_id, peer_idx));
-                    }
-                    if has_down {
-                        downs.push((ch_id, peer_idx));
-                    }
-                }
-                if ups.is_empty() || downs.len() < 2 {
-                    return Ok(None);
-                }
-                Ok(Some((ups, downs)))
-            },
-        )?;
+                    Ok(Some((ups, downs)))
+                },
+            )?;
         self.drain_external_watchtowers()?;
         for &(_, up_peer) in &actual_upstreams {
             self.start_watchtowers([up_peer, relay])?;

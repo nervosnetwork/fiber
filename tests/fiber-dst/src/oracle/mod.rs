@@ -1227,6 +1227,7 @@ pub(crate) struct ResourceSnapshot {
     pub(crate) store_bytes: BTreeMap<usize, u64>,
     pub(crate) sqlite_write_ops: BTreeMap<usize, u64>,
     pub(crate) sqlite_read_ops: BTreeMap<usize, u64>,
+    pub(crate) store_logical_reads: BTreeMap<usize, u64>,
     pub(crate) sqlite_batch_commits: BTreeMap<usize, u64>,
     pub(crate) lsp_pending_deliveries: usize,
     pub(crate) lsp_registered_tenants: usize,
@@ -1245,6 +1246,7 @@ pub(crate) struct ResourceLimits {
     pub(crate) max_store_byte_growth: Option<u64>,
     pub(crate) max_sqlite_write_ops: Option<u64>,
     pub(crate) max_sqlite_read_ops: Option<u64>,
+    pub(crate) max_store_logical_reads: Option<u64>,
     pub(crate) max_sqlite_batch_commits: Option<u64>,
     pub(crate) max_lsp_pending_deliveries: Option<usize>,
     pub(crate) max_lsp_registered_tenants: Option<usize>,
@@ -1328,6 +1330,17 @@ impl ResourceLimits {
                 ensure!(
                     growth <= limit,
                     "ResourceOracle: node {} sqlite_read_ops_growth={growth} ({before_ops} -> {after_ops}) exceeded limit {limit}",
+                    NAMES[node]
+                );
+            }
+        }
+        if let Some(limit) = self.max_store_logical_reads {
+            for (&node, &after_ops) in &after.store_logical_reads {
+                let before_ops = before.store_logical_reads.get(&node).copied().unwrap_or(0);
+                let growth = after_ops.saturating_sub(before_ops);
+                ensure!(
+                    growth <= limit,
+                    "ResourceOracle: node {} store_logical_reads_growth={growth} ({before_ops} -> {after_ops}) exceeded limit {limit}",
                     NAMES[node]
                 );
             }
@@ -2175,21 +2188,30 @@ impl HoldDeadlinePreservationOracle {
             let Some(live) = slot.node.as_ref() else {
                 continue;
             };
-            for (payment_hash, hold_tlcs) in live.store.get_node_hold_tlcs() {
-                for hold in hold_tlcs {
-                    let key = (node, payment_hash, hold.channel_id, hold.tlc_id);
-                    if let Some(&orig_deadline) = recorded.get(&key) {
-                        ensure!(
-                            hold.hold_expire_at == orig_deadline,
-                            "HoldDeadlinePreservationOracle: node {} hold TLC (payment={}, ch={}, tlc={}) deadline changed across restart: original={} current={}",
-                            NAMES[node],
-                            payment_hash,
-                            hold.channel_id,
-                            hold.tlc_id,
-                            orig_deadline,
-                            hold.hold_expire_at
-                        );
+            let check_store = |scope: &str, store: &Store| -> Result<()> {
+                for (payment_hash, hold_tlcs) in store.get_node_hold_tlcs() {
+                    for hold in hold_tlcs {
+                        let key = (node, payment_hash, hold.channel_id, hold.tlc_id);
+                        if let Some(&orig_deadline) = recorded.get(&key) {
+                            ensure!(
+                                hold.hold_expire_at == orig_deadline,
+                                "HoldDeadlinePreservationOracle: {scope} hold TLC (payment={}, ch={}, tlc={}) deadline changed across restart: original={} current={}",
+                                payment_hash,
+                                hold.channel_id,
+                                hold.tlc_id,
+                                orig_deadline,
+                                hold.hold_expire_at
+                            );
+                        }
                     }
+                }
+                Ok(())
+            };
+            check_store(NAMES[node], &live.store)?;
+            if harness.lsp_node == Some(node) {
+                for ns in live.store.hosted_tenant_namespaces() {
+                    let tstore = live.store.namespaced(ns.clone());
+                    check_store(&format!("{} tenant:{ns:?}", NAMES[node]), &tstore)?;
                 }
             }
         }
@@ -3517,7 +3539,8 @@ mod tests {
                 let err = super::ResourceLifecycleOracle::check_duplicate_hold_timers(&coverage)
                     .expect_err("duplicate hold timer in same actor lifecycle must fail");
                 assert!(
-                    err.to_string().contains("duplicate hold-TLC send_after timer leak"),
+                    err.to_string()
+                        .contains("duplicate hold-TLC send_after timer leak"),
                     "unexpected error: {err}"
                 );
                 assert_eq!(

@@ -325,7 +325,10 @@ impl InWaveChaosScheduler {
                 self.conflict_rpc_done = true;
                 let pre = Hash256::from(self.rng.random::<[u8; 32]>());
                 let hash: Hash256 = fnn::fiber::HashAlgorithm::CkbHash.hash(pre).into();
-                if driver.create_public_hold_invoice(receiver, 10_000, hash).is_ok() {
+                if driver
+                    .create_public_hold_invoice(receiver, 10_000, hash)
+                    .is_ok()
+                {
                     // Dispatch conflicting SettleInvoice & CancelInvoice in the same simulation tick.
                     let _ = driver.runtime.request(receiver, |reply| {
                         FiberActorCommand::SettleInvoice(hash, pre, reply)

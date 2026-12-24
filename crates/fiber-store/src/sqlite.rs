@@ -102,6 +102,10 @@ impl StorageBackend for Store {
     }
 
     fn get<K: AsRef<[u8]>>(&self, key: K) -> Option<Vec<u8>> {
+        #[cfg(feature = "simulation")]
+        if let Some(hook) = &self.batch_faults {
+            hook.record_read(1);
+        }
         let conn = self.conn.lock().expect("lock poisoned");
         match conn.query_row(
             "SELECT value FROM kv_store WHERE key = ?1",
@@ -117,6 +121,10 @@ impl StorageBackend for Store {
     fn multi_get<K: AsRef<[u8]>>(&self, keys: &[K]) -> Vec<Option<Vec<u8>>> {
         if keys.is_empty() {
             return Vec::new();
+        }
+        #[cfg(feature = "simulation")]
+        if let Some(hook) = &self.batch_faults {
+            hook.record_read(keys.len() as u64);
         }
         // One statement over all keys, so the values come from one database state even if a commit
         // lands right after. The connection is shared through this lock because `Connection` is not
@@ -210,13 +218,19 @@ impl StorageBackend for Store {
         // LIMIT is enforced by SQLite, so we never materialize more rows
         // than needed.
         let mut results = Vec::new();
+        let mut scanned: u64 = 0;
         while let Some(row) = rows.next().expect("row read failed") {
+            scanned = scanned.saturating_add(1);
             let key: Vec<u8> = row.get(0).expect("get key failed");
             if !take_while_fn(&key) {
                 break;
             }
             let value: Vec<u8> = row.get(1).expect("get value failed");
             results.push(KVPair { key, value });
+        }
+        #[cfg(feature = "simulation")]
+        if let Some(hook) = &self.batch_faults {
+            hook.record_read(scanned.max(1));
         }
         results
     }

@@ -185,7 +185,7 @@ where
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        #[cfg(feature = "simulation")]
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
         crate::simulation::before_actor_message(_myself.get_id()).await;
         let _handle_log_guard = ActorHandleLogGuard::new(
             "WatchtowerActor",
@@ -281,11 +281,11 @@ where
                 let chain = self.chain.clone();
 
                 let run_inline = {
-                    #[cfg(feature = "simulation")]
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
                     {
                         crate::simulation::is_running()
                     }
-                    #[cfg(not(feature = "simulation"))]
+                    #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
                     {
                         false
                     }
