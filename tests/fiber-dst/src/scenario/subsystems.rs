@@ -2304,6 +2304,42 @@ impl Driver {
             .submit_tx(tx2)
             .map_err(|e| anyhow::anyhow!("retry after -1111 failed: {e}"))?;
 
+        // 2b. Live `get_transaction_status` pool-awareness check (PR #1908 Review #1):
+        //     A tx marked `TxStatus::Rejected` in the CKB tx pool (without `ReportSendTxError`)
+        //     is hidden from `get_transaction` (`only_committed = true`), so `CkbTxTracingActor`
+        //     must discover it via `get_transaction_status`.
+        let pool_rej_tx = TransactionBuilder::default().build();
+        let pool_rej_hash: Hash256 = pool_rej_tx.hash().into();
+        self.runtime
+            .chain
+            .stage_rejected_tx(pool_rej_tx, "PoolRejectedRBF");
+        let (pool_rej_tx_ch, mut pool_rej_rx) = tokio::sync::oneshot::channel();
+        tracing_actor.send_message(CkbTxTracingMessage::CreateTracer(CkbTxTracer {
+            tx_hash: pool_rej_hash,
+            confirmations: 0,
+            mask: CkbTxTracingMask::Rejected,
+            watched_inputs: Vec::new(),
+            callback: pool_rej_tx_ch.into(),
+        }))?;
+        let mut pool_rej_res = None;
+        for _ in 0..10 {
+            tick_rt(rt, Duration::from_millis(60));
+            if let Ok(res) = pool_rej_rx.try_recv() {
+                pool_rej_res = Some(res);
+                break;
+            }
+        }
+        let pool_rej_res = pool_rej_res.context(
+            "CkbTxTracingActor failed to observe pool Rejected via get_transaction_status",
+        )?;
+        ensure!(
+            matches!(pool_rej_res.tx_status, TxStatus::Rejected(_)),
+            "expected pool TxStatus::Rejected via get_transaction_status, got {:?}",
+            pool_rej_res.tx_status
+        );
+        self.coverage
+            .hit("subsystem_ckb_tx_tracing_pool_rejected_via_status");
+
         // 3. Live `WatchedInputSpent`: spend a watched live cell via a real secp256k1 conflict tx!
         let watched_outpoint = OutPoint::new(tx2_hash.into(), 0);
         let unseen_tx_hash = Hash256::from([0xee; 32]);

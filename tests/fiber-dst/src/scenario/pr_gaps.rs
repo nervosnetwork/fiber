@@ -60,16 +60,22 @@ impl Driver {
         Ok(invoice.to_string())
     }
 
-    /// PR #1904: A channel with `max_tlc_number_in_flight = 2` hits `TlcNumberExceedLimit` when
-    /// both slots are occupied by hold TLCs. Once the slots are freed, `PaymentHistory` must NOT
-    /// have blackholed the route, so a subsequent payment succeeds immediately.
+    /// PR #1904: A 2-hop route `C -> B -> A` whose `B -> A` channel has `max_tlc_number_in_flight = 2`
+    /// hits `TlcNumberExceedLimit` on `B` when both slots are occupied by hold TLCs. Once the slots
+    /// are freed (via `CancelInvoice` so no success clears `PaymentHistory`), `C`'s `PaymentHistory`
+    /// must NOT have blackholed `B -> A`, so a subsequent `C -> B -> A` payment succeeds immediately.
     pub(super) fn pr_1904_tlc_slot_routing(&mut self) -> Result<()> {
+        use fnn::fiber::gossip::GossipMessageStore;
+        // Open `C -> B` (standard slots) and `B -> A` (small slot cap = 2 on A).
+        let ch_cb = self
+            .open_between(2, 1, FUNDING_AMOUNT, 0, true, OpeningFault::None)?
+            .channel;
         self.protect_open(0, 1)?;
-        let payee_pk = self.runtime.peers[1];
+        let relay_pk = self.runtime.peers[1];
         let reply = self.runtime.request(0, |reply| {
             FiberActorCommand::OpenChannel(
                 OpenChannelCommand {
-                    pubkey: payee_pk,
+                    pubkey: relay_pk,
                     funding_amount: FUNDING_AMOUNT,
                     public: true,
                     one_way: false,
@@ -99,8 +105,22 @@ impl Driver {
         self.until("small-slot channel online", |s| {
             Ok(s.runtime.channel_online(0, 1, &channel).then_some(()))
         })?;
+        let funding_ab = self
+            .runtime
+            .channel(0, &channel)
+            .context("missing A-B channel")?
+            .get_funding_transaction_outpoint()
+            .context("missing A-B funding outpoint")?;
+        self.until("C sees B->A channel in NetworkGraph", |s| {
+            Ok(s.runtime
+                .store(2)?
+                .get_latest_channel_announcement_timestamp(&funding_ab)
+                .is_some()
+                .then_some(()))
+        })?;
 
-        // Fill both TLC slots with manual hold invoices (B -> A, where A's inbound limit is 2).
+        // Fill both TLC slots on `B -> A` with direct holds from B so C's `PaymentHistory` is
+        // untouched until C's 3rd payment hits the full-slot relay.
         let mut holds = Vec::new();
         for idx in 1u8..=2 {
             let preimage = Hash256::from([0x90 + idx; 32]);
@@ -123,12 +143,14 @@ impl Driver {
             holds.push((hash, preimage));
         }
 
-        // 3rd concurrent payment (B -> A) must fail due to full TLC slots (`TlcNumberExceedLimit`).
+        // 3rd concurrent payment (`C -> B -> A`, 2 hops) must fail at relay B due to full TLC
+        // slots on `B -> A` (`TlcNumberExceedLimit`). Without PR #1904, B returns
+        // `TemporaryChannelFailure` and C's `PaymentHistory` blackholes `B -> A` for 200 CKB!
         let third_pre = Hash256::from([0x93; 32]);
         let third_hash: Hash256 = HashAlgorithm::CkbHash.hash(third_pre).into();
         let third_inv = self.create_public_hold_invoice(0, 200 * 100_000_000, third_hash)?;
         let sent_third = self.pay(
-            1,
+            2,
             SendPaymentCommand {
                 invoice: Some(third_inv),
                 ..Default::default()
@@ -137,7 +159,7 @@ impl Driver {
         ensure!(sent_third == third_hash);
         let third_status = self.until("3rd payment fails when slots full", |s| {
             Ok(s.runtime
-                .payment_status(1, third_hash)
+                .payment_status(2, third_hash)
                 .filter(|st| matches!(st, PaymentStatus::Failed | PaymentStatus::Success)))
         })?;
         ensure!(
@@ -145,29 +167,29 @@ impl Driver {
             "PR #1904: expected 3rd payment to fail when max_tlc_number_in_flight=2 is full, got {third_status:?}"
         );
 
-        // Settle both hold TLCs on A to free both slots.
-        for (hash, preimage) in holds {
-            let mut settle_reply = self.runtime.request(0, |reply| {
-                FiberActorCommand::SettleInvoice(hash, preimage, reply)
-            })?;
-            self.until("settle slot-filling hold", |_| {
-                crate::scenario::receive(&mut settle_reply)?
+        // Cancel both hold TLCs on A to free both slots without recording any success on C.
+        for (hash, _preimage) in holds {
+            let mut cancel_reply = self
+                .runtime
+                .request(0, |reply| FiberActorCommand::CancelInvoice(hash, reply))?;
+            self.until("cancel slot-filling hold", |_| {
+                crate::scenario::receive(&mut cancel_reply)?
                     .transpose()
-                    .map_err(|e| anyhow::anyhow!("settle hold: {e:?}"))
+                    .map_err(|e| anyhow::anyhow!("cancel hold: {e:?}"))
             })?;
-            self.until("slot-filling payment succeeds", |s| {
-                Ok((s.runtime.payment_status(1, hash) == Some(PaymentStatus::Success))
+            self.until("slot-filling payment fails cleanly", |s| {
+                Ok((s.runtime.payment_status(1, hash) == Some(PaymentStatus::Failed))
                     .then_some(()))
             })?;
         }
 
-        // Immediately send a 4th payment (B -> A) of the SAME amount over the same route.
-        // Without PR #1904, PaymentHistory blackholes the channel as a liquidity failure.
+        // Immediately send a 4th payment (`C -> B -> A`) of the SAME amount (200 CKB).
+        // Without PR #1904, C's PaymentHistory blackholed `B -> A` as a liquidity failure.
         let fourth_pre = Hash256::from([0x94; 32]);
         let fourth_hash: Hash256 = HashAlgorithm::CkbHash.hash(fourth_pre).into();
         let fourth_inv = self.create_public_hold_invoice(0, 200 * 100_000_000, fourth_hash)?;
         let sent_fourth = self.pay(
-            1,
+            2,
             SendPaymentCommand {
                 invoice: Some(fourth_inv),
                 ..Default::default()
@@ -175,7 +197,7 @@ impl Driver {
         )?;
         ensure!(sent_fourth == fourth_hash);
         let fourth_reached = self.until("4th payment reaches payee after slot release", |s| {
-            if s.runtime.payment_status(1, fourth_hash) == Some(PaymentStatus::Failed) {
+            if s.runtime.payment_status(2, fourth_hash) == Some(PaymentStatus::Failed) {
                 return Ok(Some(false));
             }
             Ok((s.runtime.store(0)?.get_invoice_status(&fourth_hash)
@@ -195,16 +217,21 @@ impl Driver {
                 .map_err(|e| anyhow::anyhow!("settle 4th: {e:?}"))
         })?;
         self.until("4th payment succeeds", |s| {
-            Ok((s.runtime.payment_status(1, fourth_hash) == Some(PaymentStatus::Success))
+            Ok((s.runtime.payment_status(2, fourth_hash) == Some(PaymentStatus::Success))
                 .then_some(()))
         })?;
-        self.until("small-slot channel drains pending TLCs", |s| {
-            let drained = [0, 1].into_iter().all(|n| {
+        self.until("small-slot channels drain pending TLCs", |s| {
+            let ab_drained = [0, 1].into_iter().all(|n| {
                 s.runtime
                     .channel(n, &channel)
                     .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
             });
-            Ok(drained.then_some(()))
+            let cb_drained = [1, 2].into_iter().all(|n| {
+                s.runtime
+                    .channel(n, &ch_cb)
+                    .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
+            });
+            Ok((ab_drained && cb_drained).then_some(()))
         })?;
 
         self.runtime
@@ -328,7 +355,8 @@ impl Driver {
                 victim_pk,
                 Duration::from_millis(200),
                 GossipPolicyConfig::default(),
-            );
+            )
+            .with_announce_private_addr(false);
             let (_svc, handle) = GossipService::start_simulated(
                 gossip_cfg,
                 store,
@@ -362,24 +390,34 @@ impl Driver {
             );
             valid_private_na.signature = Some(privkey.sign(valid_private_na.message_to_sign()));
 
-            handle
-                .receive_message(
-                    peer_pk,
-                    GossipMessage::BroadcastMessagesFilterResult(BroadcastMessagesFilterResult {
-                        messages: vec![BroadcastMessage::NodeAnnouncement(valid_private_na.clone())],
-                    }),
-                )
-                .map_err(|e| anyhow::anyhow!(e))?;
-            handle
-                .receive_message(
-                    peer_pk,
-                    GossipMessage::GetBroadcastMessagesResult(GetBroadcastMessagesResult {
-                        id: 1,
-                        messages: vec![BroadcastMessage::NodeAnnouncement(valid_private_na.clone())],
-                    }),
-                )
-                .map_err(|e| anyhow::anyhow!(e))?;
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Send enough valid private-address NodeAnnouncements to exceed the peer penalty
+            // threshold if `!announce_private_addr` erroneously returns a ProcessingError.
+            for idx in 0..8u64 {
+                let mut na = valid_private_na.clone();
+                na.timestamp = now_ms + idx + 1;
+                na.signature = Some(privkey.sign(na.message_to_sign()));
+                handle
+                    .receive_message(
+                        peer_pk,
+                        GossipMessage::BroadcastMessagesFilterResult(
+                            BroadcastMessagesFilterResult {
+                                messages: vec![BroadcastMessage::NodeAnnouncement(na.clone())],
+                            },
+                        ),
+                    )
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                handle
+                    .receive_message(
+                        peer_pk,
+                        GossipMessage::GetBroadcastMessagesResult(GetBroadcastMessagesResult {
+                            id: idx + 1,
+                            messages: vec![BroadcastMessage::NodeAnnouncement(na)],
+                        }),
+                    )
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let _ = handle.tick_maintenance();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
 
             ensure!(
                 disconnects.lock().unwrap().is_empty(),
@@ -441,9 +479,16 @@ impl Driver {
             .then_some(()))
         })?;
 
-        // Cancel the hold invoice on B so B sends `RemoveTlc(Fail)`. Failed TLCs remain in
-        // `tlc_state.all_tlcs()` with `AppliedFlags::REMOVE` until a later commitment round,
-        // and `list_channels` must omit them from `pending_tlcs`.
+        // Blackhole A -> B `CommitmentSignedV2` so A's `RevokeAndAckV2` reaches B (B marks the
+        // TLC `AppliedFlags::REMOVE`), while A's `CommitmentSignedV2` is held back so B cannot GC
+        // the TLC from `tlc_state.all_tlcs()` yet.
+        let hold_ack = Fault::BlackholePeer {
+            from: 0,
+            to: 1,
+            matcher: FrameMatcher::channel(FrameKindFilter::CommitmentSignedV2, ch),
+        }
+        .inject(&mut self.runtime)?;
+
         let mut cancel = self.runtime.request(1, |reply| {
             FiberActorCommand::CancelInvoice(hash, reply)
         })?;
@@ -453,21 +498,30 @@ impl Driver {
                 .map_err(|e| anyhow::anyhow!("cancel: {e:?}"))
         })?;
 
-        self.until("payment fails after CancelInvoice", |s| {
-            Ok((s.runtime.payment_status(0, hash) == Some(PaymentStatus::Failed)).then_some(()))
-        })?;
+        self.until(
+            "removed TLC stays pre-GC with AppliedFlags::REMOVE on node 1",
+            |s| {
+                Ok(s.runtime
+                    .channel(1, &ch)
+                    .is_some_and(|st| {
+                        st.tlc_state.all_tlcs().any(|t| {
+                            t.payment_hash == hash
+                                && t.applied_flags.contains(AppliedFlags::REMOVE)
+                        })
+                    })
+                    .then_some(()))
+            },
+        )?;
 
-        // Check whichever endpoint still retains the failed TLC with `AppliedFlags::REMOVE`,
-        // or verify on node 0 (payer) that `list_channels` omits all `AppliedFlags::REMOVE` TLCs.
-        let target_node = if self.runtime.channel(0, &ch).is_some_and(|st| {
-            st.tlc_state
-                .all_tlcs()
-                .any(|t| t.payment_hash == hash && t.applied_flags.contains(AppliedFlags::REMOVE))
-        }) {
-            0
-        } else {
-            1
-        };
+        let target_node = 1;
+        ensure!(
+            self.runtime.channel(target_node, &ch).is_some_and(|st| {
+                st.tlc_state.all_tlcs().any(|t| {
+                    t.payment_hash == hash && t.applied_flags.contains(AppliedFlags::REMOVE)
+                })
+            }),
+            "PR #1893 precondition failed: AppliedFlags::REMOVE TLC must still exist in all_tlcs()"
+        );
         let store = self.runtime.store(target_node)?;
         let actor = self
             .runtime
@@ -508,6 +562,10 @@ impl Driver {
             "PR #1893: list_channels leaked AppliedFlags::REMOVE TLC into pending_tlcs: {:?}",
             rpc_ch.pending_tlcs
         );
+        hold_ack.heal(&mut self.runtime);
+        self.until("payment fails after healing RevokeAndAck drop", |s| {
+            Ok((s.runtime.payment_status(0, hash) == Some(PaymentStatus::Failed)).then_some(()))
+        })?;
         self.until("channel drains pending TLCs", |s| {
             let drained = [0, 1].into_iter().all(|n| {
                 s.runtime

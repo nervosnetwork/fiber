@@ -347,6 +347,19 @@ impl SimulatedChain {
         self.state.read().unwrap().min_fee_rate_rejections
     }
 
+    /// Stage a transaction directly in `TxStatus::Rejected(reason)` in the simulated tx-pool
+    /// (hidden from `get_transaction` `only_committed = true`, visible via `get_transaction_status`).
+    pub fn stage_rejected_tx(&self, tx: ckb_types::core::TransactionView, reason: &str) {
+        let hash: Hash256 = tx.hash().into();
+        self.state.write().unwrap().txs.insert(
+            hash,
+            fnn::ckb::client::GetTxResponse {
+                transaction: Some(tx),
+                tx_status: TxStatus::Rejected(reason.to_owned()),
+            },
+        );
+    }
+
     /// Evict a non-committed (`Pending`, `Proposed`, or `Rejected`) transaction from the
     /// simulated mempool so `get_transaction` returns `Unknown` and competing transactions
     /// spending the same inputs can replace it.

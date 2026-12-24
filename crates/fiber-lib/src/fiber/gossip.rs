@@ -934,6 +934,11 @@ impl GossipConfig {
             policy,
         }
     }
+
+    pub fn with_announce_private_addr(mut self, announce_private_addr: bool) -> Self {
+        self.announce_private_addr = announce_private_addr;
+        self
+    }
 }
 
 impl From<&FiberConfig> for GossipConfig {

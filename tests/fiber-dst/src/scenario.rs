@@ -647,6 +647,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     Scenario::Pr1900MppRestartFirstHop => {
                         &[(0, 1), (0, 2), (1, 3), (2, 3), (0, 4)]
                     }
+                    Scenario::Pr1904TlcSlotRouting => &[(0, 1), (1, 2)],
                     Scenario::Random { .. } => &topology.as_ref().expect("random topology").links,
                     _ => &[(0, 1)],
                 };
