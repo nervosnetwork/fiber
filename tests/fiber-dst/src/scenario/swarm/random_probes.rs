@@ -3767,26 +3767,53 @@ impl Driver {
                 })
             })
             .or_else(|| {
-                // Fallback: any node with >= 2 distinct online channels having >= 300_000 local
-                // and remote balance (guarantees a cycle exists in the diamond core).
-                (0..self.runtime.peers.len()).find(|&node| {
-                    if !self.runtime.node_available(node) {
+                // Fallback: find a node that lies on an actual live funded cycle (two distinct
+                // neighbors connected by a path of online funded channels avoiding `node`), so
+                // heavy chaos force-closes that break the mesh into a tree do not trigger false
+                // `no path found` failures.
+                let num_nodes = self.runtime.peers.len();
+                let mut adj = vec![Vec::<usize>::new(); num_nodes];
+                for e in edges {
+                    if !self
+                        .runtime
+                        .channel_online(e.sender, e.receiver, &e.channel)
+                    {
+                        continue;
+                    }
+                    let funded = self
+                        .runtime
+                        .channel(e.sender, &e.channel)
+                        .is_some_and(|st| {
+                            st.get_local_balance() >= 300_000 && st.get_remote_balance() >= 300_000
+                        });
+                    if funded {
+                        adj[e.sender].push(e.receiver);
+                        adj[e.receiver].push(e.sender);
+                    }
+                }
+                (0..num_nodes).find(|&node| {
+                    if !self.runtime.node_available(node) || adj[node].len() < 2 {
                         return false;
                     }
-                    let online_funded = edges
-                        .iter()
-                        .filter(|e| {
-                            (e.sender == node || e.receiver == node)
-                                && self
-                                    .runtime
-                                    .channel_online(e.sender, e.receiver, &e.channel)
-                                && self.runtime.channel(node, &e.channel).is_some_and(|st| {
-                                    st.get_local_balance() >= 300_000
-                                        && st.get_remote_balance() >= 300_000
-                                })
-                        })
-                        .count();
-                    online_funded >= 2
+                    let neighbors = &adj[node];
+                    for (i, &start) in neighbors.iter().enumerate() {
+                        let mut visited = vec![false; num_nodes];
+                        visited[node] = true;
+                        visited[start] = true;
+                        let mut queue = std::collections::VecDeque::from([start]);
+                        while let Some(curr) = queue.pop_front() {
+                            for &next in &adj[curr] {
+                                if !visited[next] {
+                                    if neighbors[i + 1..].contains(&next) {
+                                        return true;
+                                    }
+                                    visited[next] = true;
+                                    queue.push_back(next);
+                                }
+                            }
+                        }
+                    }
+                    false
                 })
             });
         if let Some(x) = self_pay_node {
