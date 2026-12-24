@@ -159,6 +159,8 @@ struct DiskState {
     mem_files: HashMap<PathBuf, MemFile>,
     power_loss_active: bool,
     pending_power_loss: Option<(bool, u64)>,
+    active_rw_handles: u32,
+    enforce_exclusive_writer: bool,
 }
 
 #[derive(Default)]
@@ -566,6 +568,30 @@ impl SimulatedDisk {
         lock(&self.0.state).read_ops
     }
 
+    /// Number of currently open read-write main-DB handles on this simulated disk.
+    #[allow(dead_code)]
+    pub fn active_rw_handles(&self) -> u32 {
+        lock(&self.0.state).active_rw_handles
+    }
+
+    /// When enabled, reject a second concurrent read-write open on the main DB with
+    /// `SQLITE_BUSY` (modelling exclusive-open / concurrent-restore protection, PR #1768-class).
+    pub fn set_enforce_exclusive_writer(&self, enforce: bool) {
+        lock(&self.0.state).enforce_exclusive_writer = enforce;
+    }
+
+    /// Verify that no live read-write SQLite handle is open before performing an offline restore.
+    #[allow(dead_code)]
+    pub fn assert_exclusive_restore_safe(&self) -> Result<(), String> {
+        let active = self.active_rw_handles();
+        if active > 0 {
+            return Err(format!(
+                "cannot restore database while {active} read-write SQLite handle(s) remain open"
+            ));
+        }
+        Ok(())
+    }
+
     /// Total store write-batch commits executed on this simulated node.
     pub fn batch_commits(&self) -> u64 {
         lock(&self.0.state).batch_commits
@@ -889,6 +915,7 @@ struct FileTail {
     original: *const sqlite3_io_methods,
     disk: Arc<Mutex<DiskState>>,
     path: PathBuf,
+    is_main_db_rw: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1071,13 +1098,24 @@ unsafe extern "C" fn open(
         let Some((disk, file_path, is_wal, is_main_db)) = resolved else {
             return parent_open(parent, filename, file, flags, out);
         };
+        let requested_main_db_rw = is_main_db
+            && (flags & ffi::SQLITE_OPEN_READWRITE) != 0
+            && (flags & ffi::SQLITE_OPEN_DELETEONCLOSE) == 0;
+        let is_main_db_rw;
         {
             let mut state = lock(&disk);
+            if requested_main_db_rw && state.enforce_exclusive_writer && state.active_rw_handles > 0
+            {
+                (*file).pMethods = ptr::null();
+                return ffi::SQLITE_BUSY;
+            }
             let result = parent_open(parent, filename, file, flags, out);
             let original = (*file).pMethods;
             if result != ffi::SQLITE_OK || original.is_null() {
                 return result;
             }
+            let effective_flags = if !out.is_null() { *out } else { flags };
+            is_main_db_rw = requested_main_db_rw && (effective_flags & ffi::SQLITE_OPEN_READWRITE) != 0;
             if is_wal || is_main_db {
                 let image = FileImage::track(&mut state.images, &file_path, is_wal);
                 if !is_wal && image.synced.is_none() {
@@ -1099,6 +1137,9 @@ unsafe extern "C" fn open(
             if is_wal {
                 state.wal_path = Some(file_path.clone());
             }
+            if is_main_db_rw {
+                state.active_rw_handles = state.active_rw_handles.saturating_add(1);
+            }
         }
         let original = (*file).pMethods;
         let mut methods = *original;
@@ -1118,6 +1159,7 @@ unsafe extern "C" fn open(
             original,
             disk,
             path: file_path,
+            is_main_db_rw,
         });
         (*file).pMethods = tail.cast::<sqlite3_io_methods>();
         ffi::SQLITE_OK
@@ -1274,6 +1316,10 @@ unsafe extern "C" fn close(file: *mut sqlite3_file) -> c_int {
     // methods before dropping the tail and passing the still-live file back.
     unsafe {
         let tail = tail(file);
+        if (*tail).is_main_db_rw {
+            let mut state = lock(&(*tail).disk);
+            state.active_rw_handles = state.active_rw_handles.saturating_sub(1);
+        }
         let original = (*tail).original;
         (*file).pMethods = original;
         ptr::drop_in_place(tail);
@@ -1500,6 +1546,7 @@ struct MemFileHandle {
     path: PathBuf,
     is_wal: bool,
     is_main_db: bool,
+    is_main_db_rw: bool,
     delete_on_close: bool,
     lock_level: c_int,
     shm_shared_mask: u8,
@@ -1716,6 +1763,7 @@ unsafe extern "C" fn mem_open(
                     path: PathBuf::from(format!("/__fiber_dst_mem_tmp_{id}")),
                     is_wal,
                     is_main_db,
+                    is_main_db_rw: false,
                     delete_on_close: true,
                     lock_level: ffi::SQLITE_LOCK_NONE,
                     shm_shared_mask: 0,
@@ -1731,8 +1779,12 @@ unsafe extern "C" fn mem_open(
         (disk, file_path, is_wal, delete_on_close)
     };
 
+    let is_main_db_rw = is_main_db && (flags & ffi::SQLITE_OPEN_READWRITE) != 0 && !delete_on_close;
     {
         let mut state = lock(&disk);
+        if is_main_db_rw && state.enforce_exclusive_writer && state.active_rw_handles > 0 {
+            return ffi::SQLITE_BUSY;
+        }
         let create = (flags & ffi::SQLITE_OPEN_CREATE) != 0;
         if !state.mem_files.contains_key(&file_path) {
             if !create {
@@ -1750,6 +1802,9 @@ unsafe extern "C" fn mem_open(
         if is_wal {
             state.wal_path = Some(file_path.clone());
         }
+        if is_main_db_rw {
+            state.active_rw_handles = state.active_rw_handles.saturating_add(1);
+        }
     }
 
     unsafe {
@@ -1762,6 +1817,7 @@ unsafe extern "C" fn mem_open(
             path: file_path,
             is_wal,
             is_main_db,
+            is_main_db_rw,
             delete_on_close,
             lock_level: ffi::SQLITE_LOCK_NONE,
             shm_shared_mask: 0,
@@ -1826,6 +1882,9 @@ unsafe extern "C" fn mem_close(file: *mut sqlite3_file) -> c_int {
             }
             if handle.delete_on_close && !state.power_loss_active {
                 state.mem_files.remove(&handle.path);
+            }
+            if handle.is_main_db_rw {
+                state.active_rw_handles = state.active_rw_handles.saturating_sub(1);
             }
         }
         ptr::drop_in_place(file.cast::<MemFileHandle>());
@@ -2760,5 +2819,68 @@ mod tests {
             before,
             "oracle readonly inspection under DriverFaultGuard must not increment read_ops"
         );
+    }
+
+    #[test]
+    fn mem_vfs_tracks_active_rw_handles_and_enforces_exclusive_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = SimulatedDisk::new_in_memory(temp.path()).unwrap();
+        assert_eq!(disk.active_rw_handles(), 0);
+        assert!(disk.assert_exclusive_restore_safe().is_ok());
+
+        let store = Store::open_db(temp.path()).unwrap();
+        store.put(b"k1", b"v1");
+        assert_eq!(disk.active_rw_handles(), 1);
+        assert!(
+            disk.assert_exclusive_restore_safe().is_err(),
+            "restore safety check must reject while a live RW handle is open"
+        );
+
+        // Under exclusive-writer enforcement, a concurrent RW open fails closed while
+        // read-only inspection still succeeds and preserves the live store's data.
+        disk.set_enforce_exclusive_writer(true);
+        assert!(
+            Store::open_db(temp.path()).is_err(),
+            "concurrent RW open under exclusive-writer lock must fail closed"
+        );
+        let db_path = temp.path().join("data.sqlite");
+        let ro = super::open_readonly_connection(&db_path).unwrap();
+        let count: i64 = ro
+            .query_row("SELECT count(*) FROM kv_store", [], |row| row.get(0))
+            .unwrap();
+        assert!(count >= 1);
+        drop(ro);
+        assert_eq!(store.get(b"k1").as_deref(), Some(b"v1".as_slice()));
+
+        // Closing the live store releases the handle so offline restore / reopen succeeds.
+        drop(store);
+        assert_eq!(disk.active_rw_handles(), 0);
+        assert!(disk.assert_exclusive_restore_safe().is_ok());
+        let reopened = Store::open_db(temp.path()).unwrap();
+        assert_eq!(reopened.get(b"k1").as_deref(), Some(b"v1".as_slice()));
+    }
+
+    #[test]
+    fn disk_vfs_tracks_active_rw_handles_and_enforces_exclusive_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = SimulatedDisk::new(temp.path()).unwrap();
+        assert_eq!(disk.active_rw_handles(), 0);
+        assert!(disk.assert_exclusive_restore_safe().is_ok());
+
+        let store = Store::open_db(temp.path()).unwrap();
+        store.put(b"dk1", b"dv1");
+        assert_eq!(disk.active_rw_handles(), 1);
+        assert!(disk.assert_exclusive_restore_safe().is_err());
+
+        disk.set_enforce_exclusive_writer(true);
+        assert!(
+            Store::open_db(temp.path()).is_err(),
+            "concurrent disk-backed RW open under exclusive-writer lock must fail closed"
+        );
+        drop(store);
+        assert_eq!(disk.active_rw_handles(), 0);
+        assert!(disk.assert_exclusive_restore_safe().is_ok());
+        let reopened = Store::open_db(temp.path()).unwrap();
+        assert_eq!(reopened.get(b"dk1").as_deref(), Some(b"dv1".as_slice()));
     }
 }

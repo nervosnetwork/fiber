@@ -1406,7 +1406,7 @@ impl Driver {
         })?;
         let attacker_inv = self.wallet_call(attacker_w, |reply| {
             crate::lsp::WalletCommand::CreateHoldInvoice {
-                amount: 1,
+                amount: 2_000,
                 payment_hash: shared_hash,
                 preimage: shared_pre,
                 reply,
@@ -3550,7 +3550,6 @@ impl Driver {
         use fnn::fiber::payment::SendPaymentCommand;
         use fnn::fiber::PaymentStatus;
         use fnn::rpc::channel::{ChannelRpcServer, ChannelRpcServerImpl, ListChannelsParams};
-        use std::future::Future;
 
         let mut rng = StdRng::seed_from_u64(seed ^ 0x4d33_5641_5249_414e);
 
@@ -3838,8 +3837,32 @@ impl Driver {
             self.coverage.hit("swarm_variant_udt_no_lsp");
         }
 
-        // 4. Sample real JSON-RPC `ChannelRpcServerImpl::list_channels` on live Swarm node `a`.
+        // 4. Sample real JSON-RPC `ChannelRpcServerImpl::list_channels` (unfiltered + peer-filtered
+        //    with `include_closed: true`) and `InvoiceRpcServerImpl` (`new_invoice` -> `get_invoice`
+        //    -> `parse_invoice` -> `list_invoices`) on live Swarm node `a`.
         if self.runtime.node_available(a) {
+            use fnn::rpc::invoice::{
+                GetInvoiceParams, InvoiceRpcServer, InvoiceRpcServerImpl, ListInvoicesParams,
+                NewInvoiceParams, ParseInvoiceParams,
+            };
+            fn poll_ready_rpc<T, E: std::fmt::Debug>(
+                fut: impl std::future::Future<Output = std::result::Result<T, E>>,
+                label: &str,
+            ) -> Result<T> {
+                let waker = std::task::Waker::noop();
+                let mut cx = std::task::Context::from_waker(waker);
+                let mut pinned = std::pin::pin!(fut);
+                match pinned.as_mut().poll(&mut cx) {
+                    std::task::Poll::Ready(Ok(val)) => Ok(val),
+                    std::task::Poll::Ready(Err(err)) => {
+                        anyhow::bail!("Swarm RPC probe `{label}` returned error: {err:?}")
+                    }
+                    std::task::Poll::Pending => {
+                        anyhow::bail!("Swarm RPC probe `{label}` unexpectedly yielded Pending")
+                    }
+                }
+            }
+
             let store = self.runtime.store(a)?;
             if let Some(actor) = self
                 .runtime
@@ -3849,26 +3872,116 @@ impl Driver {
                 .and_then(|s| s.node.as_ref())
                 .map(|n| n.actor.clone())
             {
-                let rpc = ChannelRpcServerImpl::new(actor, store);
+                let rpc = ChannelRpcServerImpl::new(actor.clone(), store.clone());
                 let ext = jsonrpsee::Extensions::new();
-                let fut = rpc.list_channels(
-                    &ext,
-                    ListChannelsParams {
-                        pubkey: None,
-                        include_closed: Some(false),
-                        only_pending: Some(false),
-                    },
+
+                let res = poll_ready_rpc(
+                    rpc.list_channels(
+                        &ext,
+                        ListChannelsParams {
+                            pubkey: None,
+                            include_closed: Some(false),
+                            only_pending: Some(false),
+                        },
+                    ),
+                    "list_channels(unfiltered)",
+                )?;
+                ensure!(
+                    !res.channels.is_empty(),
+                    "M3 list_channels returned empty on active Swarm node"
                 );
-                let waker = std::task::Waker::noop();
-                let mut cx = std::task::Context::from_waker(waker);
-                let mut pinned = std::pin::pin!(fut);
-                if let std::task::Poll::Ready(Ok(res)) = pinned.as_mut().poll(&mut cx) {
-                    ensure!(
-                        !res.channels.is_empty(),
-                        "M3 list_channels returned empty on active Swarm node"
-                    );
-                    self.coverage.hit("swarm_variant_rpc_list_channels");
-                }
+                self.coverage.hit("swarm_variant_rpc_list_channels");
+
+                let peer_b: fiber_json_types::Pubkey = self.runtime.peers[b].into();
+                let filtered = poll_ready_rpc(
+                    rpc.list_channels(
+                        &ext,
+                        ListChannelsParams {
+                            pubkey: Some(peer_b),
+                            include_closed: Some(true),
+                            only_pending: Some(false),
+                        },
+                    ),
+                    "list_channels(peer_b)",
+                )?;
+                ensure!(
+                    filtered.channels.iter().all(|ch| ch.pubkey == peer_b),
+                    "list_channels(pubkey=peer_b) returned channel for another peer"
+                );
+                self.coverage
+                    .hit("swarm_variant_rpc_list_channels_filtered");
+
+                let inv_rpc = InvoiceRpcServerImpl::new(store, Some(actor), None);
+                let probe_preimage: fiber_json_types::Hash256 =
+                    Hash256::from(rng.random::<[u8; 32]>()).into();
+                let created = poll_ready_rpc(
+                    inv_rpc.new_invoice(
+                        &ext,
+                        NewInvoiceParams {
+                            amount: 50_000,
+                            description: Some("swarm-rpc-probe".to_owned()),
+                            currency: fiber_json_types::Currency::Fibt,
+                            payment_preimage: Some(probe_preimage),
+                            payment_hash: None,
+                            expiry: Some(3600),
+                            fallback_address: None,
+                            final_expiry_delta: None,
+                            udt_type_script: None,
+                            hash_algorithm: None,
+                            allow_mpp: None,
+                            allow_trampoline_routing: None,
+                        },
+                    ),
+                    "new_invoice",
+                )?;
+                let created_hash = created.invoice.data.payment_hash;
+                let fetched = poll_ready_rpc(
+                    inv_rpc.get_invoice(
+                        &ext,
+                        GetInvoiceParams {
+                            payment_hash: created_hash,
+                            tenant_id: None,
+                        },
+                    ),
+                    "get_invoice",
+                )?;
+                ensure!(
+                    fetched.status == fiber_json_types::CkbInvoiceStatus::Open,
+                    "new_invoice RPC probe expected Open status, got {:?}",
+                    fetched.status
+                );
+                let parsed = poll_ready_rpc(
+                    inv_rpc.parse_invoice(ParseInvoiceParams {
+                        invoice: created.invoice_address,
+                    }),
+                    "parse_invoice",
+                )?;
+                ensure!(
+                    parsed.invoice.data.payment_hash == created_hash,
+                    "parse_invoice RPC probe payment_hash mismatch"
+                );
+                let listed = poll_ready_rpc(
+                    inv_rpc.list_invoices(
+                        &ext,
+                        ListInvoicesParams {
+                            statuses: Some(vec![fiber_json_types::CkbInvoiceStatus::Open]),
+                            limit: Some(100),
+                            after: None,
+                            created_at_start: None,
+                            created_at_end: None,
+                            tenant_id: None,
+                        },
+                    ),
+                    "list_invoices",
+                )?;
+                ensure!(
+                    listed
+                        .invoices
+                        .iter()
+                        .any(|inv| inv.invoice.data.payment_hash == created_hash),
+                    "list_invoices RPC probe missed freshly created invoice {created_hash}"
+                );
+                self.coverage.hit("swarm_variant_rpc_invoice_lifecycle");
             }
         }
 

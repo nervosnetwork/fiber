@@ -81,6 +81,7 @@ pub fn run_coverage_fixture(name: &str, seed: u64) -> Result<Option<RunOutput>> 
                     funding_timeout_seconds: None,
                     store_channel_cache_capacity: None,
                     disk_backed_storage: false,
+                    diversify_node_config: false,
                     lsp: None,
                 },
                 (name == "shared-watchtower-contention").then_some(0),

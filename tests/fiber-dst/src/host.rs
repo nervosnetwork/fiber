@@ -756,6 +756,7 @@ pub(crate) struct Host {
     pub watchtower: Option<Tower>,
     pub funding_timeout_seconds: Option<u64>,
     pub store_channel_cache_capacity: Option<usize>,
+    pub diversify_node_config: bool,
     pub lsp: Option<LspHostConfig>,
 }
 
@@ -785,6 +786,25 @@ impl Host {
         }
         let mut config = FiberConfig::default();
         config.auto_accept_channel_ckb_funding_amount = Some(0);
+        if self.diversify_node_config {
+            let selector = self.index ^ (self.entropy[0] as usize);
+            config.tlc_min_value = Some(if selector & 1 == 0 { 0 } else { 1_000 });
+            config.tlc_expiry_delta = Some(if selector & 2 == 0 {
+                fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA
+            } else {
+                fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA + 60_000
+            });
+            if self.lsp.is_none() {
+                let auto_announce = selector & 4 == 0;
+                config.auto_announce_node = Some(auto_announce);
+                if auto_announce {
+                    config.set_simulation_announced_addr(
+                        format!("/ip4/1.2.3.{}/tcp/8228", self.index + 1),
+                        1,
+                    );
+                }
+            }
+        }
         if let Some(timeout) = self.funding_timeout_seconds {
             config.funding_timeout_seconds = timeout;
         }

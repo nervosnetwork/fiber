@@ -84,6 +84,7 @@ pub(crate) struct HarnessOptions {
     pub(crate) funding_timeout_seconds: Option<u64>,
     pub(crate) store_channel_cache_capacity: Option<usize>,
     pub(crate) disk_backed_storage: bool,
+    pub(crate) diversify_node_config: bool,
     pub(crate) lsp: Option<LspSetup>,
 }
 
@@ -120,6 +121,7 @@ impl Harness {
             funding_timeout_seconds,
             store_channel_cache_capacity,
             disk_backed_storage,
+            diversify_node_config,
             lsp,
         } = options;
         let mut builder = turmoil::Builder::new();
@@ -187,6 +189,7 @@ impl Harness {
                 SimulatedDisk::new_in_memory(&path)
             }
             .map_err(|error| anyhow!(error))?;
+            disk.set_enforce_exclusive_writer(true);
             disks.push(disk.clone());
             let lsp_cfg = lsp
                 .as_ref()
@@ -230,6 +233,7 @@ impl Harness {
                 watchtower: watchtowers.as_ref().map(|controls| controls[index].clone()),
                 funding_timeout_seconds,
                 store_channel_cache_capacity,
+                diversify_node_config,
                 lsp: lsp_cfg,
             };
             world.host(NAMES[index], move || {
@@ -1007,6 +1011,7 @@ mod tests {
                         lsp: None,
                         store_channel_cache_capacity: None,
                         disk_backed_storage: false,
+                        diversify_node_config: false,
                     },
                 )
                 .unwrap();
@@ -1062,6 +1067,7 @@ mod tests {
                         lsp: None,
                         store_channel_cache_capacity: None,
                         disk_backed_storage: false,
+                        diversify_node_config: false,
                     },
                 )
                 .unwrap();

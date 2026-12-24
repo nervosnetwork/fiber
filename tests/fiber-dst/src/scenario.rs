@@ -822,6 +822,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     store_channel_cache_capacity: matches!(scenario, Scenario::SubsystemSuite)
                         .then_some(0),
                     disk_backed_storage: matches!(scenario, Scenario::SubsystemSuite),
+                    diversify_node_config: topology.is_some(),
                     lsp,
                 };
                 let mut runtime = if shared_watchtower.is_some() {
