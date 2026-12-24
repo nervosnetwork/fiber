@@ -603,6 +603,7 @@ impl Driver {
                 );
                 Ok((client_tower.preimage_failures() > failures).then_some(()))
             })?;
+            drop(tower_store);
             self.runtime.note(format_args!(
                 "{} external watchtower RPC create_preimage failed during partition",
                 NAMES[payee]
@@ -2159,6 +2160,7 @@ impl Driver {
                     .watchtower_matches_commitment(&store, &channel, commitment),
                 "external watchtower lost the commitment snapshot before restart"
             );
+            drop(store);
             self.tower(payer)?.enabled.send_replace(false);
             self.runtime.crash_watchtower(payee);
             self.until("both watchtowers stopped before settlement reorg", |s| {
@@ -2880,6 +2882,7 @@ impl Driver {
                 self.watchtower_matches_commitment_for_node(&store, payee, &channel, commitment),
                 "external watchtower lost commitment snapshot before active-tlc reorg restart"
             );
+            drop(store);
             if payer_server != payee_server {
                 self.tower(payer_server)?.enabled.send_replace(false);
                 self.until("payer external watchtower stopped before reorg", |s| {
