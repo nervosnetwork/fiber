@@ -1415,6 +1415,47 @@ impl CkbChainClient for MockCkbChainClient {
         }
         let hash: Hash256 = hash.into();
         let state = self.state.read().unwrap();
+        // Match real CkbRpcClient::get_transaction (`only_committed = true`): skip tx-pool
+        // states (`Pending`, `Proposed`, `Rejected`) and return `TxStatus::Unknown`.
+        Ok(state
+            .txs
+            .get(&hash)
+            .and_then(|response| {
+                let TxStatus::Committed(number, block_hash, index) = &response.tx_status else {
+                    return None;
+                };
+                Some(ckb_jsonrpc_types::TransactionWithStatusResponse {
+                    transaction: response
+                        .transaction
+                        .clone()
+                        .map(ckb_jsonrpc_types::TransactionView::from)
+                        .map(ckb_jsonrpc_types::ResponseFormat::json),
+                    tx_status: ckb_jsonrpc_types::TxStatus::committed(
+                        (*number).into(),
+                        block_hash.clone(),
+                        (*index).into(),
+                    ),
+                    cycles: None,
+                    time_added_to_pool: None,
+                    min_replace_fee: None,
+                    fee: None,
+                })
+            })
+            .into())
+    }
+
+    async fn get_transaction_status(
+        &self,
+        hash: ckb_types::H256,
+    ) -> Result<GetTxResponse, anyhow::Error> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(hook) = &self.simulation_hook {
+            hook.before_client_request("get_transaction").await?;
+        }
+        let hash: Hash256 = hash.into();
+        let state = self.state.read().unwrap();
+        // Match real CkbRpcClient::get_transaction_status (`verbosity = 1`, pool-aware):
+        // returns full mempool & committed status with `transaction: None`.
         Ok(state
             .txs
             .get(&hash)
@@ -1422,10 +1463,10 @@ impl CkbChainClient for MockCkbChainClient {
                 let tx_status = match &response.tx_status {
                     TxStatus::Pending => ckb_jsonrpc_types::TxStatus::pending(),
                     TxStatus::Proposed => ckb_jsonrpc_types::TxStatus::proposed(),
-                    TxStatus::Committed(number, hash, index) => {
+                    TxStatus::Committed(number, block_hash, index) => {
                         ckb_jsonrpc_types::TxStatus::committed(
                             (*number).into(),
-                            hash.clone(),
+                            block_hash.clone(),
                             (*index).into(),
                         )
                     }
@@ -1435,11 +1476,7 @@ impl CkbChainClient for MockCkbChainClient {
                     TxStatus::Unknown => ckb_jsonrpc_types::TxStatus::unknown(),
                 };
                 ckb_jsonrpc_types::TransactionWithStatusResponse {
-                    transaction: response
-                        .transaction
-                        .clone()
-                        .map(ckb_jsonrpc_types::TransactionView::from)
-                        .map(ckb_jsonrpc_types::ResponseFormat::json),
+                    transaction: None,
                     tx_status,
                     cycles: None,
                     time_added_to_pool: None,

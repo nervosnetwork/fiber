@@ -912,7 +912,30 @@ impl fnn::ckb::client::CkbChainClient for SimulatedChain {
     ) -> Result<fnn::ckb::client::GetTxResponse, anyhow::Error> {
         let key = Hash256::from(hash);
         let state = self.state.read().unwrap();
-        Ok(state.txs.get(&key).cloned().unwrap_or_default())
+        // Match real CkbRpcClient::get_transaction (`only_committed = true`): non-committed
+        // mempool transactions (`Pending`/`Proposed`/`Rejected`) return `TxStatus::Unknown`.
+        Ok(state
+            .txs
+            .get(&key)
+            .filter(|resp| matches!(resp.tx_status, TxStatus::Committed(..)))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn get_transaction_status(
+        &self,
+        hash: ckb_types::H256,
+    ) -> Result<fnn::ckb::client::GetTxResponse, anyhow::Error> {
+        let key = Hash256::from(hash);
+        let state = self.state.read().unwrap();
+        Ok(state
+            .txs
+            .get(&key)
+            .map(|resp| fnn::ckb::client::GetTxResponse {
+                transaction: None,
+                tx_status: resp.tx_status.clone(),
+            })
+            .unwrap_or_default())
     }
 
     async fn get_cells(
@@ -1366,5 +1389,78 @@ mod tests {
                 });
             },
         );
+    }
+
+    #[test]
+    fn simulated_chain_get_transaction_enforces_only_committed_vs_status() {
+        use super::{Hash256, TxStatus};
+        use fnn::ckb::client::CkbChainClient;
+        let chain = SimulatedChain::default();
+        let tx = ckb_types::core::TransactionBuilder::default().build();
+        let hash: Hash256 = tx.hash().into();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Pending: get_transaction (only_committed=true) returns Unknown;
+            // get_transaction_status returns Pending with transaction=None.
+            chain.stage_pending_tx(tx.clone());
+            let committed_only = chain.get_transaction(hash.into()).await.unwrap();
+            assert_eq!(committed_only.tx_status, TxStatus::Unknown);
+            assert!(committed_only.transaction.is_none());
+            let pool_status = chain.get_transaction_status(hash.into()).await.unwrap();
+            assert_eq!(pool_status.tx_status, TxStatus::Pending);
+            assert!(pool_status.transaction.is_none());
+
+            // Proposed: still hidden from get_transaction, visible via get_transaction_status.
+            assert!(chain.propose_staged_tx(hash));
+            assert_eq!(
+                chain.get_transaction(hash.into()).await.unwrap().tx_status,
+                TxStatus::Unknown
+            );
+            assert_eq!(
+                chain
+                    .get_transaction_status(hash.into())
+                    .await
+                    .unwrap()
+                    .tx_status,
+                TxStatus::Proposed
+            );
+
+            // Rejected: hidden from get_transaction (only_committed=true), visible via
+            // get_transaction_status with transaction=None.
+            {
+                let mut state = chain.state.write().unwrap();
+                state.txs.insert(
+                    hash,
+                    fnn::ckb::client::GetTxResponse {
+                        transaction: Some(tx.clone()),
+                        tx_status: TxStatus::Rejected("PoolRejectedRBF".to_string()),
+                    },
+                );
+            }
+            let rejected_committed_only = chain.get_transaction(hash.into()).await.unwrap();
+            assert_eq!(rejected_committed_only.tx_status, TxStatus::Unknown);
+            assert!(rejected_committed_only.transaction.is_none());
+            let rejected_status = chain.get_transaction_status(hash.into()).await.unwrap();
+            assert_eq!(
+                rejected_status.tx_status,
+                TxStatus::Rejected("PoolRejectedRBF".to_string())
+            );
+            assert!(rejected_status.transaction.is_none());
+
+            // Committed: visible in both, with full transaction only in get_transaction.
+            chain.inject_committed_tx_unchecked(tx.clone());
+            let committed = chain.get_transaction(hash.into()).await.unwrap();
+            assert!(matches!(committed.tx_status, TxStatus::Committed(..)));
+            assert!(committed.transaction.is_some());
+            let status_committed = chain.get_transaction_status(hash.into()).await.unwrap();
+            assert!(matches!(
+                status_committed.tx_status,
+                TxStatus::Committed(..)
+            ));
+            assert!(status_committed.transaction.is_none());
+        });
     }
 }

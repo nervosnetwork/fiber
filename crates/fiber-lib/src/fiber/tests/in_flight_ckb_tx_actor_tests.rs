@@ -45,6 +45,17 @@ struct MockChainClient {
 #[async_trait::async_trait]
 impl CkbChainClient for MockChainClient {
     async fn get_transaction(&self, _hash: H256) -> Result<GetTxResponse, anyhow::Error> {
+        let tx_status = match &self.tx_status {
+            TxStatus::Committed(..) => self.tx_status.clone(),
+            _ => TxStatus::Unknown,
+        };
+        Ok(GetTxResponse {
+            transaction: None,
+            tx_status,
+        })
+    }
+
+    async fn get_transaction_status(&self, _hash: H256) -> Result<GetTxResponse, anyhow::Error> {
         Ok(GetTxResponse {
             transaction: None,
             tx_status: self.tx_status.clone(),
