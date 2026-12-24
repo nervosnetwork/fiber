@@ -800,7 +800,7 @@ impl Host {
                 if auto_announce {
                     config.set_simulation_announced_addr(
                         format!("/ip4/1.2.3.{}/tcp/8228", self.index + 1),
-                        1,
+                        3600,
                     );
                 }
             }
