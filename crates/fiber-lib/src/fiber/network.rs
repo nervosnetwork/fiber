@@ -3737,7 +3737,7 @@ where
                     }
                 }
 
-                self.retry_hold_tlc_sets(&myself);
+                self.retry_hold_tlc_sets(&myself, false);
             }
             FiberActorCommand::OpenChannel(open_channel, reply) => {
                 let network_graph = self.network_graph.clone();
@@ -5416,7 +5416,7 @@ where
         }
     }
 
-    fn retry_hold_tlc_sets(&self, myself: &FiberActorRef) {
+    fn retry_hold_tlc_sets(&self, myself: &FiberActorRef, rearm_timeouts: bool) {
         let mut hold_sets: Vec<_> = self.store.get_node_hold_tlcs().into_iter().collect();
         hold_sets.sort_unstable_by_key(|(payment_hash, _)| *payment_hash);
         if hold_sets.is_empty() {
@@ -5516,7 +5516,7 @@ where
                     myself
                         .send_message(timeout())
                         .expect(ASSUME_NETWORK_MYSELF_ALIVE);
-                } else {
+                } else if rearm_timeouts {
                     myself.send_after(
                         Duration::from_millis(hold_tlc.hold_expire_at - arm_now),
                         timeout,
@@ -5533,7 +5533,7 @@ where
         payment_hashes: HashSet<PaymentSessionKey>,
     ) {
         // Trigger hold tlc fulfill retry and timeout checks at startup.
-        self.retry_hold_tlc_sets(myself);
+        self.retry_hold_tlc_sets(myself, true);
         // Recover only channel-owned work and indexed attempts. Scanning payment
         // history here makes every restart grow with the node's lifetime traffic.
         for payment_hash in payment_hashes {
@@ -10392,46 +10392,6 @@ where
                             channel_id, err
                         );
                     }
-                }
-            }
-        }
-        // Reconcile durable opening records on startup:
-        // - Re-emit idempotent `ChannelFundingAborted` for failed openings whose actor state was
-        //   already deleted so watchtower cleanup survives crashes between delete and notify (#7).
-        // - Expire durable inbound offers left in `WaitingForPeer` past deadline across restart (#10).
-        let now_ms = now_timestamp_as_millis_u64();
-        let offer_ttl_ms = self.to_be_accepted_channels.ttl_ms;
-        for record in self.store.get_channel_open_records() {
-            let needs_abort_replay = record.status == ChannelOpeningStatus::Failed;
-            let needs_offer_expiry =
-                record.is_acceptor && record.status == ChannelOpeningStatus::WaitingForPeer;
-            if !needs_abort_replay && !needs_offer_expiry {
-                continue;
-            }
-            if self
-                .store
-                .get_channel_actor_state(&record.channel_id)
-                .is_some()
-            {
-                continue;
-            }
-            if needs_abort_replay {
-                self.network
-                    .send_message(FiberActorMessage::new_notification(
-                        NetworkServiceEvent::ChannelFundingAborted(record.channel_id),
-                    ))
-                    .expect(ASSUME_NETWORK_MYSELF_ALIVE);
-            } else if needs_offer_expiry {
-                if now_ms.saturating_sub(record.created_at) >= offer_ttl_ms {
-                    self.store.delete_channel_open_record(&record.channel_id);
-                    self.network
-                        .send_message(FiberActorMessage::new_notification(
-                            NetworkServiceEvent::PendingChannelOfferExpired(record.channel_id),
-                        ))
-                        .expect(ASSUME_NETWORK_MYSELF_ALIVE);
-                } else {
-                    self.orphaned_inbound_offers
-                        .insert(record.channel_id, record.created_at);
                 }
             }
         }

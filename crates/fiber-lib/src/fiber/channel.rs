@@ -774,7 +774,6 @@ where
                         ))
                         .expect(ASSUME_NETWORK_ACTOR_ALIVE);
                 } else {
-                    self.store.move_channel_actor_state(&old_id, state.clone());
                     // Normal flow: send ChannelAccepted to start funding collaboration
                     self.network
                         .send_message(FiberActorMessage::new_event(
@@ -12924,14 +12923,13 @@ where
             }
             Ok(())
         };
-        let updates_before_ack = state.last_was_revoke && !resign_outstanding_cs;
-        if updates_before_ack {
+        if state.last_was_revoke {
             send_updates()?;
         }
         if let Some(ack) = ack {
             state.send_message_to_peer(FiberMessage::revoke_and_ack_v2(ack));
         }
-        if !updates_before_ack {
+        if !state.last_was_revoke {
             send_updates()?;
         }
         if replay_outstanding_cs {

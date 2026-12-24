@@ -429,7 +429,7 @@ impl TracingTask {
         let tip_block_number = self.client.get_tip_block_number().await?;
 
         for (tx_hash, watched_inputs) in self.targets {
-            match self.client.get_transaction(tx_hash.into()).await {
+            match self.client.get_transaction_status(tx_hash.into()).await {
                 Ok(response) => {
                     let mut result = CkbTxTracingResult::new(tx_hash, response.tx_status);
 
@@ -519,9 +519,9 @@ impl TracingTask {
                 continue;
             }
 
-            // Re-check the traced transaction itself to avoid racing with the funding
-            // transaction being the very transaction that just consumed `input`.
-            match ckb_client.get_transaction(tx_hash.into()).await {
+            // Re-check the traced transaction itself (pool-aware) to avoid racing with the
+            // funding transaction being the very transaction that just consumed `input`.
+            match ckb_client.get_transaction_status(tx_hash.into()).await {
                 Ok(response) => {
                     let rechecked_status = response.tx_status;
                     if !matches!(rechecked_status, TxStatus::Unknown | TxStatus::Rejected(_)) {

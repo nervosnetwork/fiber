@@ -116,6 +116,12 @@ pub(crate) fn first_input_tx_hash(txs: &[Tx]) -> Option<H256> {
 #[async_trait::async_trait]
 pub trait CkbChainClient: Send + Sync {
     async fn get_transaction(&self, hash: H256) -> Result<GetTxResponse, anyhow::Error>;
+
+    /// Query transaction status including CKB tx-pool (`Pending`, `Proposed`, `Rejected`)
+    /// states without `only_committed = true`.
+    async fn get_transaction_status(&self, hash: H256) -> Result<GetTxResponse, anyhow::Error> {
+        self.get_transaction(hash).await
+    }
     async fn get_cells(
         &self,
         search_key: SearchKey,
@@ -145,7 +151,9 @@ pub trait CkbChainClient: Send + Sync {
 
     /// Fetch the current tip block number.
     async fn get_tip_block_number(&self) -> Result<u64, anyhow::Error> {
-        Ok(0)
+        Err(anyhow::anyhow!(
+            "get_tip_block_number is not implemented for this CkbChainClient"
+        ))
     }
 }
 
@@ -308,6 +316,12 @@ where
 impl CkbChainClient for CkbRpcClient {
     async fn get_transaction(&self, hash: H256) -> Result<GetTxResponse, anyhow::Error> {
         with_ckb_rpc_timeout(self.client.get_only_committed_packed_transaction(hash))
+            .await
+            .map(|resp| GetTxResponse::from(Some(resp)))
+    }
+
+    async fn get_transaction_status(&self, hash: H256) -> Result<GetTxResponse, anyhow::Error> {
+        with_ckb_rpc_timeout(self.client.get_transaction_status(hash))
             .await
             .map(|resp| GetTxResponse::from(Some(resp)))
     }
