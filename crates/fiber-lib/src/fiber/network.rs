@@ -4937,12 +4937,27 @@ where
                 let Some(RemoveTlcReason::RemoveTlcFulfill(fulfill)) = &tlc.removed_reason else {
                     return None;
                 };
-                let preimage = onchain_fulfilled_preimage(&channel_id, &self.store, tlc)?;
-                if preimage != fulfill.payment_preimage {
-                    warn!(
-                        "Skipping already-fulfilled TLC {:?} in channel {:?}: local preimage does not match on-chain preimage",
-                        tlc.tlc_id, channel_id
-                    );
+                let confirmed_onchain = onchain_fulfilled_preimage(&channel_id, &self.store, tlc)
+                    .map(|preimage| {
+                        if preimage != fulfill.payment_preimage {
+                            warn!(
+                                "Skipping already-fulfilled TLC {:?} in channel {:?}: local preimage does not match on-chain preimage",
+                                tlc.tlc_id, channel_id
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                let confirmed = match confirmed_onchain {
+                    Some(matched) => matched,
+                    None => {
+                        tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                            && Hash256::from(tlc.hash_algorithm.hash(fulfill.payment_preimage))
+                                == tlc.payment_hash
+                    }
+                };
+                if !confirmed {
                     return None;
                 }
                 if self.store.get_invoice_status(&tlc.payment_hash) == Some(CkbInvoiceStatus::Paid)

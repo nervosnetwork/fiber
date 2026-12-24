@@ -3870,6 +3870,14 @@ where
             .filter(|tlc| {
                 self.onchain_confirmed_fulfill_reason(&channel_id, tlc)
                     .is_some()
+                    || (tlc.applied_flags.contains(AppliedFlags::REMOVE)
+                        && matches!(
+                            &tlc.removed_reason,
+                            Some(RemoveTlcReason::RemoveTlcFulfill(fulfill))
+                                if Hash256::from(
+                                    tlc.hash_algorithm.hash(fulfill.payment_preimage)
+                                ) == tlc.payment_hash
+                        ))
             })
             .map(|tlc| tlc.payment_hash)
             .filter(|payment_hash| {
