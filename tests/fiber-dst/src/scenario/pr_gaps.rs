@@ -425,8 +425,11 @@ impl Driver {
                 disconnects.lock().unwrap()
             );
 
-            // Now send forged-signature NodeAnnouncements: peer MUST be penalized/disconnected.
+            // Now send forged-signature public-address NodeAnnouncements: peer MUST be penalized/disconnected.
             let mut forged = valid_private_na;
+            forged.addresses = vec!["/ip4/1.2.3.4/tcp/8228"
+                .parse()
+                .expect("valid public multiaddr")];
             forged.node_id = Privkey::from([0x78u8; 32]).pubkey();
             for _ in 0..8 {
                 let _ = handle.receive_message(
