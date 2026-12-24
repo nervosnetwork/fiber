@@ -3729,37 +3729,53 @@ impl Driver {
             self.coverage.hit("swarm_variant_one_way_reverse_rejected");
         }
 
-        // 2b. Self-rebalance (`allow_self_payment: Some(true)`) over a 2-hop cycle `x -> y -> x`
-        //     when two live bidirectional channels exist between `x` and `y` (or via a third hop).
-        if let Some((x, y, out_fp, back_fp)) = edges.iter().find_map(|e1| {
-            if !self.runtime.channel_online(e1.sender, e1.receiver, &e1.channel) {
-                return None;
-            }
-            let st1 = self.runtime.channel(e1.sender, &e1.channel)?;
-            if st1.get_local_balance() < 300_000 {
-                return None;
-            }
-            let fp1 = st1.get_funding_transaction_outpoint()?;
-            edges.iter().find_map(|e2| {
-                if e2.channel == e1.channel
-                    || e2.sender != e1.receiver
-                    || e2.receiver != e1.sender
-                    || !self.runtime.channel_online(e2.sender, e2.receiver, &e2.channel)
-                {
+        // 2b. Self-rebalance (`allow_self_payment: true`) over either a 2-hop parallel cycle
+        //     (`x -> y -> x`) or a mesh cycle (any online node `x` with >= 2 online channels that
+        //     each have >= 300_000 local and remote balance, e.g. the diamond core `a-b-d-c-a`).
+        let self_pay_node = edges
+            .iter()
+            .find_map(|e1| {
+                if !self.runtime.channel_online(e1.sender, e1.receiver, &e1.channel) {
                     return None;
                 }
-                let st2 = self.runtime.channel(e2.sender, &e2.channel)?;
-                if st2.get_local_balance() < 300_000 {
+                let st1 = self.runtime.channel(e1.sender, &e1.channel)?;
+                if st1.get_local_balance() < 300_000 {
                     return None;
                 }
-                Some((
-                    e1.sender,
-                    e1.receiver,
-                    fp1.clone(),
-                    st2.get_funding_transaction_outpoint()?,
-                ))
+                edges.iter().find_map(|e2| {
+                    if e2.channel == e1.channel
+                        || e2.sender != e1.receiver
+                        || e2.receiver != e1.sender
+                        || !self.runtime.channel_online(e2.sender, e2.receiver, &e2.channel)
+                    {
+                        return None;
+                    }
+                    let st2 = self.runtime.channel(e2.sender, &e2.channel)?;
+                    (st2.get_local_balance() >= 300_000).then_some(e1.sender)
+                })
             })
-        }) {
+            .or_else(|| {
+                // Fallback: any node with >= 2 distinct online channels having >= 300_000 local
+                // and remote balance (guarantees a cycle exists in the diamond core).
+                (0..self.runtime.peers.len()).find(|&node| {
+                    if !self.runtime.node_available(node) {
+                        return false;
+                    }
+                    let online_funded = edges
+                        .iter()
+                        .filter(|e| {
+                            (e.sender == node || e.receiver == node)
+                                && self.runtime.channel_online(e.sender, e.receiver, &e.channel)
+                                && self.runtime.channel(node, &e.channel).is_some_and(|st| {
+                                    st.get_local_balance() >= 300_000
+                                        && st.get_remote_balance() >= 300_000
+                                })
+                        })
+                        .count();
+                    online_funded >= 2
+                })
+            });
+        if let Some(x) = self_pay_node {
             let sp_reply = self.runtime.request(x, |reply| {
                 FiberActorCommand::SendPayment(
                     SendPaymentCommand {
@@ -3772,7 +3788,6 @@ impl Driver {
                     reply,
                 )
             })?;
-            let _ = (y, out_fp, back_fp);
             if let Ok(resp) = self.reply("M3 self_payment submit", sp_reply) {
                 let sp_status = self.until("M3 self_payment terminal", |s| {
                     Ok(s.runtime
