@@ -5828,6 +5828,13 @@ where
                     ))
                 };
                 // set timeout for hold tlc
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                crate::simulation::record_hold_timer_armed(
+                    self.network.get_id(),
+                    pending_notify_tlc.payment_hash,
+                    channel_id,
+                    pending_notify_tlc.tlc_id,
+                );
                 self.network.send_after(expiry_duration, timeout_command);
                 hold_tlc_sets.insert(pending_notify_tlc.payment_hash);
             } else {

@@ -561,6 +561,11 @@ impl SimulatedDisk {
         lock(&self.0.state).write_ops
     }
 
+    /// Total VFS read calls executed on this simulated node's SQLite files.
+    pub fn read_ops(&self) -> u64 {
+        lock(&self.0.state).read_ops
+    }
+
     /// Total store write-batch commits executed on this simulated node.
     pub fn batch_commits(&self) -> u64 {
         lock(&self.0.state).batch_commits
@@ -2731,5 +2736,29 @@ mod tests {
             Some(b"v1".as_slice())
         );
         assert_eq!(after_crash.get([b'm', 5]), None);
+    }
+
+    #[test]
+    fn driver_fault_guard_prevents_read_ops_self_pollution() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = SimulatedDisk::new_in_memory(temp.path()).unwrap();
+        let store = Store::open_db(temp.path()).unwrap();
+        store.put(b"k1", b"v1");
+        let db_path = temp.path().join("data.sqlite");
+
+        let before = disk.read_ops();
+        {
+            let _guard = super::DriverFaultGuard::new();
+            let conn = super::open_readonly_connection(&db_path).unwrap();
+            let count: i64 = conn
+                .query_row("SELECT count(*) FROM kv_store", [], |row| row.get(0))
+                .unwrap();
+            assert!(count >= 1);
+        }
+        assert_eq!(
+            disk.read_ops(),
+            before,
+            "oracle readonly inspection under DriverFaultGuard must not increment read_ops"
+        );
     }
 }

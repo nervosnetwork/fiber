@@ -857,10 +857,24 @@ impl Harness {
     /// Sample deterministic resource and DoS-bound metrics across all simulated nodes and LSP.
     #[allow(dead_code)]
     pub(crate) fn sample_resources(&self) -> Result<crate::oracle::ResourceSnapshot> {
+        // Guard oracle inspection queries so `get_all_channel_states`, `open_readonly_connection`,
+        // and LSP metadata scans never trip armed disk faults or self-pollute `sqlite_read_ops`.
+        let _fault_guard = crate::sqlite_vfs::DriverFaultGuard::new();
         let mut snapshot = crate::oracle::ResourceSnapshot {
             sim_steps: self.step_count,
             ..Default::default()
         };
+        for node_idx in 0..self.peers.len() {
+            snapshot
+                .sqlite_write_ops
+                .insert(node_idx, self.disks[node_idx].write_ops());
+            snapshot
+                .sqlite_read_ops
+                .insert(node_idx, self.disks[node_idx].read_ops());
+            snapshot
+                .sqlite_batch_commits
+                .insert(node_idx, self.disks[node_idx].batch_commits());
+        }
         let nodes = self.nodes.borrow();
         for node_idx in 0..self.peers.len() {
             let slot = &nodes[node_idx];
@@ -879,12 +893,6 @@ impl Harness {
                     .actor_children
                     .insert(node_idx, live.actor.get_cell().get_children().len());
             }
-            snapshot
-                .sqlite_write_ops
-                .insert(node_idx, self.disks[node_idx].write_ops());
-            snapshot
-                .sqlite_batch_commits
-                .insert(node_idx, self.disks[node_idx].batch_commits());
             let db_path = self.storage_root.join(NAMES[node_idx]).join("data.sqlite");
             if crate::sqlite_vfs::db_exists(&db_path) {
                 let conn = crate::sqlite_vfs::open_readonly_connection(&db_path)

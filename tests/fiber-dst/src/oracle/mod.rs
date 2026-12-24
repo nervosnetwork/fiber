@@ -1224,6 +1224,7 @@ pub(crate) struct ResourceSnapshot {
     pub(crate) store_rows: BTreeMap<usize, u64>,
     pub(crate) store_bytes: BTreeMap<usize, u64>,
     pub(crate) sqlite_write_ops: BTreeMap<usize, u64>,
+    pub(crate) sqlite_read_ops: BTreeMap<usize, u64>,
     pub(crate) sqlite_batch_commits: BTreeMap<usize, u64>,
     pub(crate) lsp_pending_deliveries: usize,
     pub(crate) lsp_registered_tenants: usize,
@@ -1241,6 +1242,7 @@ pub(crate) struct ResourceLimits {
     pub(crate) max_store_row_growth: Option<u64>,
     pub(crate) max_store_byte_growth: Option<u64>,
     pub(crate) max_sqlite_write_ops: Option<u64>,
+    pub(crate) max_sqlite_read_ops: Option<u64>,
     pub(crate) max_sqlite_batch_commits: Option<u64>,
     pub(crate) max_lsp_pending_deliveries: Option<usize>,
     pub(crate) max_lsp_registered_tenants: Option<usize>,
@@ -1313,6 +1315,17 @@ impl ResourceLimits {
                 ensure!(
                     growth <= limit,
                     "ResourceOracle: node {} sqlite_write_ops_growth={growth} ({before_ops} -> {after_ops}) exceeded limit {limit}",
+                    NAMES[node]
+                );
+            }
+        }
+        if let Some(limit) = self.max_sqlite_read_ops {
+            for (&node, &after_ops) in &after.sqlite_read_ops {
+                let before_ops = before.sqlite_read_ops.get(&node).copied().unwrap_or(0);
+                let growth = after_ops.saturating_sub(before_ops);
+                ensure!(
+                    growth <= limit,
+                    "ResourceOracle: node {} sqlite_read_ops_growth={growth} ({before_ops} -> {after_ops}) exceeded limit {limit}",
                     NAMES[node]
                 );
             }
@@ -3326,7 +3339,29 @@ impl ResourceLifecycleOracle {
             );
         }
 
+        // 4. Zero duplicate `send_after` hold-TLC timeout timers within a single actor lifecycle
+        //    (catches periodic sweep timer leaks such as PR #1908 Review #2).
+        Self::check_duplicate_hold_timers(coverage)?;
+
         coverage.hit("global_oracle_resource_lifecycle_checked");
+        Ok(())
+    }
+
+    pub(crate) fn check_duplicate_hold_timers(coverage: &CoverageTracker) -> Result<()> {
+        let duplicates = simulation::duplicate_hold_timers();
+        if let Some((actor, payment_hash, channel_id, tlc_id, count)) = duplicates.first() {
+            coverage.record_never_violation("never:resource_lifecycle_violation");
+            bail!(
+                "ResourceLifecycleOracle: duplicate hold-TLC send_after timer leak on actor {:?} \
+                 for payment={} channel={} tlc_id={} (armed {} times in one actor lifecycle; total_leaks={})",
+                actor,
+                payment_hash,
+                channel_id,
+                tlc_id,
+                count,
+                duplicates.len()
+            );
+        }
         Ok(())
     }
 }
@@ -3450,5 +3485,69 @@ mod tests {
         assert!(!zero_arr
             .iter()
             .any(|v| v.as_str() == Some("in_wave_concurrent_chaos_overlapped")));
+    }
+
+    #[test]
+    fn resource_lifecycle_oracle_catches_duplicate_hold_timer_leak() {
+        fnn::simulation::run(
+            7,
+            || Some(1_700_000_000_000),
+            || {
+                let coverage = CoverageTracker::default();
+                coverage.register_default_never_gates();
+                let actor_gen1 = ractor::ActorId::Local(101);
+                let actor_gen2 = ractor::ActorId::Local(202);
+                let payment = Hash256::from([0x11u8; 32]);
+                let channel = Hash256::from([0x22u8; 32]);
+
+                // Single arm in gen1 + re-arm after restart in gen2 must pass.
+                fnn::simulation::record_hold_timer_armed(actor_gen1, payment, channel, 0);
+                fnn::simulation::record_hold_timer_armed(actor_gen2, payment, channel, 0);
+                super::ResourceLifecycleOracle::check_duplicate_hold_timers(&coverage)
+                    .expect("single arm per actor lifecycle must pass");
+
+                // Second arm within the same actor lifecycle (e.g. periodic CheckChannels leak)
+                // must fail closed and trip `never:resource_lifecycle_violation`.
+                fnn::simulation::record_hold_timer_armed(actor_gen2, payment, channel, 0);
+                let err = super::ResourceLifecycleOracle::check_duplicate_hold_timers(&coverage)
+                    .expect_err("duplicate hold timer in same actor lifecycle must fail");
+                assert!(
+                    err.to_string().contains("duplicate hold-TLC send_after timer leak"),
+                    "unexpected error: {err}"
+                );
+                assert_eq!(
+                    coverage
+                        .snapshot_never_gates()
+                        .get("never:resource_lifecycle_violation")
+                        .copied(),
+                    Some(1)
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn resource_limits_catches_sqlite_read_amplification() {
+        let mut before = super::ResourceSnapshot::default();
+        before.sqlite_read_ops.insert(0, 50);
+        let mut after_ok = super::ResourceSnapshot::default();
+        after_ok.sqlite_read_ops.insert(0, 150);
+        let mut after_amp = super::ResourceSnapshot::default();
+        after_amp.sqlite_read_ops.insert(0, 500);
+
+        let limits = super::ResourceLimits {
+            max_sqlite_read_ops: Some(100),
+            ..Default::default()
+        };
+        limits
+            .check(&before, &after_ok)
+            .expect("bounded sqlite_read_ops growth must pass");
+        let err = limits
+            .check(&before, &after_amp)
+            .expect_err("excessive sqlite_read_ops growth must fail");
+        assert!(
+            err.to_string().contains("sqlite_read_ops_growth=450"),
+            "unexpected error: {err}"
+        );
     }
 }

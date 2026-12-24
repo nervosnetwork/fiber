@@ -446,13 +446,16 @@ impl Driver {
         let ops_before = res_before.sqlite_write_ops.get(&1).copied().unwrap_or(0);
         let ops_after = res_after.sqlite_write_ops.get(&1).copied().unwrap_or(0);
         let ops_delta = ops_after.saturating_sub(ops_before);
+        let read_ops_before = res_before.sqlite_read_ops.get(&1).copied().unwrap_or(0);
+        let read_ops_after = res_after.sqlite_read_ops.get(&1).copied().unwrap_or(0);
+        let read_ops_delta = read_ops_after.saturating_sub(read_ops_before);
         self.runtime.note(format_args!(
-            "Probe 3 semantic flood ({SEMANTIC_FLOOD_TOTAL} invalid frames): victim {} sqlite_batch_commits_delta={commits_delta} sqlite_write_ops_delta={ops_delta}",
+            "Probe 3 semantic flood ({SEMANTIC_FLOOD_TOTAL} invalid frames): victim {} sqlite_batch_commits_delta={commits_delta} sqlite_write_ops_delta={ops_delta} sqlite_read_ops_delta={read_ops_delta}",
             NAMES[1]
         ));
-        if commits_delta >= 30 {
+        if commits_delta >= 30 || read_ops_delta >= 5_000 {
             let msg = format!(
-                "BUG EXPOSED (Probe 3 SemanticFloodWriteAmplification): semantic invalid frame flood caused {commits_delta} SQLite batch commits (write_ops_delta={ops_delta}, limit < 30) for {SEMANTIC_FLOOD_TOTAL} rejected frames"
+                "BUG EXPOSED (Probe 3 SemanticFloodWriteAmplification): semantic invalid frame flood caused {commits_delta} SQLite batch commits (write_ops_delta={ops_delta}, limit < 30; read_ops_delta={read_ops_delta}, limit < 5000) for {SEMANTIC_FLOOD_TOTAL} rejected frames"
             );
             self.runtime.note(&msg);
             exposed_bugs.push(msg);

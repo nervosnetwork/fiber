@@ -38,6 +38,7 @@ struct Environment {
     mailbox_delays: BTreeMap<ActorId, MailboxRule>,
     settlements: Option<Vec<TlcSettlement>>,
     nonce_rotations: BTreeMap<(Hash256, Pubkey, u64, u8), u64>,
+    hold_timers_armed: BTreeMap<(ActorId, Hash256, Hash256, u64), u64>,
 }
 
 struct Pause {
@@ -67,6 +68,7 @@ pub fn run<T>(seed: u64, clock: fn() -> Option<u64>, run: impl FnOnce() -> T) ->
             mailbox_delays: BTreeMap::new(),
             settlements: None,
             nonce_rotations: BTreeMap::new(),
+            hold_timers_armed: BTreeMap::new(),
         });
     });
     let _reset = Reset;
@@ -172,6 +174,42 @@ pub(crate) fn next_nonce_rotation(
         let current = *entry;
         *entry = current.saturating_add(1);
         current
+    })
+}
+
+/// Record that `actor` armed a `send_after` timer for `TimeoutHoldTlc(payment_hash, channel_id, tlc_id)`.
+/// Within a single actor lifecycle (`ActorId`), arming the same hold TLC more than once indicates
+/// a timer leak (e.g. re-arming on periodic `CheckChannels` sweeps).
+pub fn record_hold_timer_armed(
+    actor: ActorId,
+    payment_hash: Hash256,
+    channel_id: Hash256,
+    tlc_id: u64,
+) {
+    ENVIRONMENT.with_borrow_mut(|environment| {
+        if let Some(env) = environment.as_mut() {
+            let entry = env
+                .hold_timers_armed
+                .entry((actor, payment_hash, channel_id, tlc_id))
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    });
+}
+
+/// Return any `(actor, payment_hash, channel_id, tlc_id, arm_count)` entries whose hold-TLC
+/// timeout timer was armed more than once within the same actor lifecycle.
+pub fn duplicate_hold_timers() -> Vec<(ActorId, Hash256, Hash256, u64, u64)> {
+    ENVIRONMENT.with_borrow(|environment| {
+        let Some(env) = environment.as_ref() else {
+            return Vec::new();
+        };
+        env.hold_timers_armed
+            .iter()
+            .filter_map(|(&(actor, payment_hash, channel_id, tlc_id), &count)| {
+                (count > 1).then_some((actor, payment_hash, channel_id, tlc_id, count))
+            })
+            .collect()
     })
 }
 

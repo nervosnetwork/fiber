@@ -5517,6 +5517,13 @@ where
                         .send_message(timeout())
                         .expect(ASSUME_NETWORK_MYSELF_ALIVE);
                 } else if rearm_timeouts {
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    crate::simulation::record_hold_timer_armed(
+                        myself.get_id(),
+                        payment_hash,
+                        hold_tlc.channel_id,
+                        hold_tlc.tlc_id,
+                    );
                     myself.send_after(
                         Duration::from_millis(hold_tlc.hold_expire_at - arm_now),
                         timeout,

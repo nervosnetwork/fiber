@@ -1050,6 +1050,9 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         .record_never_violation("never:hold_deadline_regression");
                     return Err(err);
                 }
+                crate::oracle::ResourceLifecycleOracle::check_duplicate_hold_timers(
+                    &driver.coverage,
+                )?;
                 if !matches!(scenario, Scenario::ProtocolStateMachineFuzz) {
                     if let Err(err) = crate::oracle::OnionErrorOracle::audit(&driver.runtime) {
                         driver

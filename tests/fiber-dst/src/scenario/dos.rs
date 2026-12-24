@@ -437,6 +437,7 @@ impl Driver {
             max_actor_children: Some(32),
             max_store_row_growth: Some(2_000),
             max_store_byte_growth: Some(16 * 1024 * 1024),
+            max_sqlite_read_ops: Some(25_000),
             ..Default::default()
         }
         .check(&res_before, &res_after)?;
@@ -1527,6 +1528,7 @@ impl Driver {
             max_lsp_active_tenants: Some(2),
             max_store_row_growth: Some(2_000),
             max_store_byte_growth: Some(16 * 1024 * 1024),
+            max_sqlite_read_ops: Some(50_000),
             ..Default::default()
         }
         .check(&res_before, &res_after)?;
