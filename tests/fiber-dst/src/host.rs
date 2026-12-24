@@ -792,7 +792,7 @@ impl Host {
             config.tlc_expiry_delta = Some(if selector & 2 == 0 {
                 fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA
             } else {
-                fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA + 60_000
+                fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA - 60_000
             });
             if self.lsp.is_none() {
                 let auto_announce = selector & 4 == 0;
