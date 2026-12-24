@@ -91,7 +91,7 @@ fn active_label_category(label: &str) -> Option<FaultCategory> {
     if label == "eclipse-partition-link" {
         return None;
     }
-    if label.starts_with("tower-rpc-") || label == "watchtower-sqlite" {
+    if label.starts_with("tower-rpc") || label == "watchtower-sqlite" {
         return Some(FaultCategory::Watchtower);
     }
     if label.starts_with("sqlite") {
@@ -451,6 +451,7 @@ impl Chaos {
         let close_points = vec![coop_close, uncoop_close];
         let cut_limit = (planned_orders / 4).clamp(12, 24);
 
+        self.fired_categories.clear();
         self.payment_wave = Some(PaymentWave {
             points,
             cut_limit,
@@ -947,7 +948,6 @@ impl Chaos {
             .iter()
             .filter(|a| active_label_category(a.label).is_some())
             .count()
-            + self.cuts.len()
     }
 
     fn active_categories(&self) -> BTreeSet<FaultCategory> {
