@@ -63,6 +63,7 @@ enum HoldAction {
 struct HoldPlan {
     action: HoldAction,
     delay_ticks: usize,
+    release_after_tick: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +128,8 @@ enum Admission {
 struct WaveResult {
     peak: usize,
     fault_overlapped_payment: bool,
+    max_concurrent_faults: usize,
+    distinct_fault_categories: usize,
 }
 
 enum InWaveUpdateState {
@@ -1228,6 +1231,7 @@ impl Driver {
         let mut nudged_final_delay = false;
         let mut peak = 0;
         let mut faults_during_payment = false;
+        let mut max_concurrent_faults = 0usize;
         let mut completed = vec![false; payments.len()];
         let mut tick = 0;
         let mut quiet_ticks = 0usize;
@@ -1290,7 +1294,10 @@ impl Driver {
                     ));
                 }
                 if let Some(plan) = order.hold {
-                    if self.runtime.node_available(order.to) {
+                    let skip_hold_poll = matches!(payment.admission, Admission::Scheduled)
+                        || matches!(payment.hold_state, HoldState::TriggeredAt(target) if tick < target)
+                        || matches!(payment.hold_state, HoldState::Acknowledged);
+                    if !skip_hold_poll && self.runtime.node_available(order.to) {
                         let inv_status = self
                             .runtime
                             .store(order.to)
@@ -1299,8 +1306,9 @@ impl Driver {
                         if inv_status == Some(CkbInvoiceStatus::Received) {
                             match payment.hold_state {
                                 HoldState::WaitingReceived => {
-                                    payment.hold_state =
-                                        HoldState::TriggeredAt(tick + plan.delay_ticks);
+                                    let target = (tick + plan.delay_ticks)
+                                        .max(plan.release_after_tick.unwrap_or(0));
+                                    payment.hold_state = HoldState::TriggeredAt(target);
                                 }
                                 HoldState::TriggeredAt(target) if tick >= target => {
                                     match plan.action {
@@ -1370,7 +1378,11 @@ impl Driver {
                         Err(oneshot::error::TryRecvError::Empty) => {}
                     }
                 }
-                let session = self.swarm_session(payment);
+                let session = if matches!(payment.admission, Admission::Scheduled) {
+                    None
+                } else {
+                    self.swarm_session(payment)
+                };
                 let active = session
                     .as_ref()
                     .is_some_and(|session| session.attempts().any(|attempt| attempt.is_inflight()));
@@ -1407,16 +1419,19 @@ impl Driver {
             if let Some(scheduler) = in_wave_chaos.as_deref_mut() {
                 scheduler.advance(self, tick, in_flight)?;
             }
-            let (chaos_active, chaos_drained) =
-                self.chaos.as_mut().map_or((false, true), |chaos| {
+            let (chaos_active_count, chaos_drained) =
+                self.chaos.as_mut().map_or((0usize, true), |chaos| {
                     chaos.set_relays(relays);
                     (
-                        chaos.fault_active(),
+                        chaos.active_fault_count(),
                         chaos.quiescent(self.runtime.elapsed()),
                     )
                 });
-            if in_flight > 0 && (chaos_active || faults.iter().any(FaultWindow::is_active)) {
+            let window_active_count = faults.iter().filter(|w| w.is_active()).count();
+            let concurrent_faults = chaos_active_count + window_active_count;
+            if in_flight > 0 && concurrent_faults > 0 {
                 faults_during_payment = true;
+                max_concurrent_faults = max_concurrent_faults.max(concurrent_faults);
             }
             if tick >= last_fault
                 && chaos_drained
@@ -1432,8 +1447,12 @@ impl Driver {
                     self.wait_payment_actor(node)?;
                 }
                 ledger.observe_full(self)?;
+                let distinct_fault_categories = self
+                    .chaos
+                    .as_ref()
+                    .map_or(0, super::faults::Chaos::distinct_fired_categories);
                 self.runtime.note(format_args!(
-                    "swarm {phase} drained peak_inflight={peak} faults_during_payment={faults_during_payment}"
+                    "swarm {phase} drained peak_inflight={peak} faults_during_payment={faults_during_payment} max_concurrent_faults={max_concurrent_faults} distinct_fault_categories={distinct_fault_categories}"
                 ));
                 if in_wave_chaos.is_some() {
                     self.run_wave_closing_cut()?;
@@ -1441,6 +1460,8 @@ impl Driver {
                 return Ok(WaveResult {
                     peak,
                     fault_overlapped_payment: faults_during_payment,
+                    max_concurrent_faults,
+                    distinct_fault_categories,
                 });
             }
             let completed_count = completed.iter().filter(|&&done| done).count();
@@ -1554,7 +1575,11 @@ impl Driver {
         let states: Vec<_> = payments
             .iter()
             .map(|payment| {
-                let session = self.swarm_session(payment);
+                let session = if matches!(payment.admission, Admission::Scheduled) {
+                    None
+                } else {
+                    self.swarm_session(payment)
+                };
                 let status = session.as_ref().map(|session| session.status);
                 let unfinished_attempts =
                     session

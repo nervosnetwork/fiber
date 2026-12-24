@@ -57,7 +57,9 @@ struct Cut {
     fault: Injection,
 }
 
-const PAYMENT_CUT_LIMIT: usize = 5;
+const PAYMENT_CUT_MAX_HITS_PER_POINT: usize = 2;
+const PAYMENT_BATCH_MAX_HITS_PER_KIND: usize = 2;
+const PAYMENT_BATCH_TOTAL_LIMIT: usize = 10;
 const PAYMENT_POINTS: [ProtocolPoint; 12] = [
     ProtocolPoint::ForwardFulfill,
     ProtocolPoint::CommitmentAck,
@@ -73,13 +75,77 @@ const PAYMENT_POINTS: [ProtocolPoint; 12] = [
     ProtocolPoint::InvoiceMarkedReceived,
 ];
 
-const CLOSE_POINTS: [ProtocolPoint; 5] = [
-    ProtocolPoint::ShutdownPersistedBeforeSend,
-    ProtocolPoint::ClosingSignedPersisted,
-    ProtocolPoint::CoopCloseBroadcastBeforePersist,
-    ProtocolPoint::ForceCloseBroadcastBeforePersist,
-    ProtocolPoint::WatchtowerTxSent,
-];
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::scenario) enum FaultCategory {
+    Crash,
+    Partition,
+    Storage,
+    NetworkFrame,
+    Mailbox,
+    Chain,
+    Watchtower,
+    ProtocolPause,
+}
+
+fn active_label_category(label: &str) -> Option<FaultCategory> {
+    if label == "eclipse-partition-link" {
+        return None;
+    }
+    if label.starts_with("tower-rpc-") || label == "watchtower-sqlite" {
+        return Some(FaultCategory::Watchtower);
+    }
+    if label.starts_with("sqlite") {
+        return Some(FaultCategory::Storage);
+    }
+    match label {
+        "crash" => Some(FaultCategory::Crash),
+        "partition" | "eclipse-partition" => Some(FaultCategory::Partition),
+        "mailbox" => Some(FaultCategory::Mailbox),
+        "chain-fault" | "opening-chain-timeout" => Some(FaultCategory::Chain),
+        _ => Some(FaultCategory::NetworkFrame),
+    }
+}
+
+fn payment_point_index(point: ProtocolPoint) -> Option<usize> {
+    PAYMENT_POINTS
+        .iter()
+        .position(|&candidate| candidate as u8 == point as u8)
+}
+
+fn is_tier1_payment_cut(point: ProtocolPoint) -> bool {
+    matches!(
+        point,
+        ProtocolPoint::ForwardFulfill
+            | ProtocolPoint::AttemptPreimagePersistedBeforeSession
+            | ProtocolPoint::ChannelFulfillPersistedBeforePaymentNotify
+            | ProtocolPoint::PaymentSuccessPersistedBeforeRemoveAck
+            | ProtocolPoint::HoldTlcSettledBeforeRelay
+            | ProtocolPoint::InvoiceMarkedReceived
+            | ProtocolPoint::PeerFailRecordedBeforeAck
+            | ProtocolPoint::ForwardRemoveFail
+    )
+}
+
+fn batch_write_index(kind: BatchWrite) -> usize {
+    match kind {
+        BatchWrite::Channel => 0,
+        BatchWrite::InvoiceStatus => 1,
+        BatchWrite::HoldTlc => 2,
+        BatchWrite::Preimage => 3,
+        BatchWrite::PaymentSession => 4,
+    }
+}
+
+fn batch_label_index(label: &str) -> Option<usize> {
+    match label {
+        "sqlite-batch" => Some(0),
+        "sqlite-batch-invoice-status" => Some(1),
+        "sqlite-batch-hold-tlc" => Some(2),
+        "sqlite-batch-preimage" => Some(3),
+        "sqlite-batch-payment-session" => Some(4),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultProfile {
@@ -188,7 +254,7 @@ impl FaultProfile {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::scenario) enum BatchWrite {
     Channel,
     InvoiceStatus,
@@ -209,17 +275,28 @@ pub(in crate::scenario) fn metadata_batch_write(seed: u64) -> BatchWrite {
 
 struct PaymentWave {
     points: Vec<ProtocolPoint>,
+    cut_limit: usize,
     cut_hits: usize,
-    channel_batch: Option<DiskFault>,
-    metadata_batch: Option<(BatchWrite, DiskFault)>,
-    close_point: ProtocolPoint,
+    point_hits: [usize; PAYMENT_POINTS.len()],
+    batch_kinds: Vec<(BatchWrite, DiskFault)>,
+    batch_hits: [usize; 5],
+    batch_cooldown_until: [Duration; 5],
+    close_points: Vec<ProtocolPoint>,
 }
 
 impl PaymentWave {
+    fn point_hit_count(&self, point: ProtocolPoint) -> usize {
+        payment_point_index(point).map_or(usize::MAX, |idx| self.point_hits[idx])
+    }
+
     fn can_arm(&self, cuts: &[Cut], point: ProtocolPoint) -> bool {
-        self.cut_hits + cuts.iter().filter(|cut| cut.in_payment_wave).count() < PAYMENT_CUT_LIMIT
-            && self.points.iter().any(|&p| p as u8 == point as u8)
+        self.cut_hits + cuts.iter().filter(|cut| cut.in_payment_wave).count() < self.cut_limit
+            && self.point_hit_count(point) < PAYMENT_CUT_MAX_HITS_PER_POINT
             && !cuts.iter().any(|cut| cut.point as u8 == point as u8)
+    }
+
+    fn total_batch_hits(&self) -> usize {
+        self.batch_hits.iter().sum()
     }
 }
 
@@ -233,6 +310,7 @@ pub(in crate::scenario) struct Chaos {
     protected_node: Option<usize>,
     cuts: Vec<Cut>,
     relays: BTreeSet<usize>,
+    fired_categories: BTreeSet<FaultCategory>,
     launched: usize,
     funding_cuts: usize,
     funding_abort_cuts: usize,
@@ -258,6 +336,7 @@ impl Chaos {
             protected_node: None,
             cuts: Vec::new(),
             relays: BTreeSet::new(),
+            fired_categories: BTreeSet::new(),
             launched: 0,
             funding_cuts: 0,
             funding_abort_cuts: 0,
@@ -295,6 +374,7 @@ impl Chaos {
         seed: u64,
         now: Duration,
         stop: Duration,
+        planned_orders: usize,
     ) {
         const BATCH_FAULTS: [DiskFault; 4] = [
             DiskFault::WriteIo,
@@ -331,31 +411,57 @@ impl Chaos {
             pts
         };
         let _ = &mut points;
-        let mut channel_rng = domain_rng(seed, b"chnbatch");
         let mut metadata_rng = domain_rng(seed, b"metafalt");
+        let primary_meta = metadata_batch_write(seed);
+        let mut rest_batches = vec![
+            BatchWrite::HoldTlc,
+            BatchWrite::PaymentSession,
+            BatchWrite::InvoiceStatus,
+            BatchWrite::Preimage,
+            BatchWrite::Channel,
+        ];
+        rest_batches.retain(|&kind| kind != primary_meta);
+        rest_batches.shuffle(&mut metadata_rng);
+        let mut batch_kinds = Vec::with_capacity(5);
+        batch_kinds.push((
+            primary_meta,
+            BATCH_FAULTS[metadata_rng.random_range(0..BATCH_FAULTS.len())],
+        ));
+        for kind in rest_batches {
+            batch_kinds.push((
+                kind,
+                BATCH_FAULTS[metadata_rng.random_range(0..BATCH_FAULTS.len())],
+            ));
+        }
+
         let mut close_rng = domain_rng(seed, b"closecut");
-        let close_point = match self.profile {
-            FaultProfile::WatchtowerHostile if close_rng.random_bool(0.5) => {
-                ProtocolPoint::WatchtowerTxSent
-            }
-            FaultProfile::ChainReorgStress if close_rng.random_bool(0.5) => {
-                ProtocolPoint::ForceCloseBroadcastBeforePersist
-            }
-            _ => CLOSE_POINTS[close_rng.random_range(0..CLOSE_POINTS.len())],
+        let coop_close = if close_rng.random_bool(0.5) {
+            ProtocolPoint::ClosingSignedPersisted
+        } else if close_rng.random() {
+            ProtocolPoint::ShutdownPersistedBeforeSend
+        } else {
+            ProtocolPoint::CoopCloseBroadcastBeforePersist
         };
+        let uncoop_close = match self.profile {
+            FaultProfile::WatchtowerHostile => ProtocolPoint::WatchtowerTxSent,
+            FaultProfile::ChainReorgStress => ProtocolPoint::ForceCloseBroadcastBeforePersist,
+            _ if close_rng.random() => ProtocolPoint::WatchtowerTxSent,
+            _ => ProtocolPoint::ForceCloseBroadcastBeforePersist,
+        };
+        let close_points = vec![coop_close, uncoop_close];
+        let cut_limit = (planned_orders / 4).clamp(12, 24);
+
         self.payment_wave = Some(PaymentWave {
             points,
+            cut_limit,
             cut_hits: 0,
-            channel_batch: channel_rng
-                .random_ratio(1, 8)
-                .then(|| BATCH_FAULTS[channel_rng.random_range(0..BATCH_FAULTS.len())]),
-            metadata_batch: Some((
-                metadata_batch_write(seed),
-                BATCH_FAULTS[metadata_rng.random_range(0..BATCH_FAULTS.len())],
-            )),
-            close_point,
+            point_hits: [0; PAYMENT_POINTS.len()],
+            batch_kinds,
+            batch_hits: [0; 5],
+            batch_cooldown_until: [Duration::ZERO; 5],
+            close_points,
         });
-        self.next = now + Duration::from_millis(self.rng.random_range(55..=115));
+        self.next = now + Duration::from_millis(self.rng.random_range(15..=35));
         self.stop_at(stop);
     }
 
@@ -551,33 +657,31 @@ impl Chaos {
         let Some(wave) = &self.payment_wave else {
             return Ok(());
         };
-        if self.cuts.len() >= 2 || wave.cut_hits >= PAYMENT_CUT_LIMIT {
+        if self.cuts.len() >= 3 || wave.cut_hits >= wave.cut_limit {
             return Ok(());
         }
-        let eligible = (0..harness.peers.len()).filter(|&node| self.node_can_fault(harness, node));
-        // Prefer imminent failures and invoice transitions over general commitment activity.
-        // Keep one general pause outstanding so it cannot crowd out these short windows.
-        let target = find_live_channel(harness, eligible.clone(), |store, state| {
-            wave.points
-                .iter()
-                .copied()
-                .filter(|&point| is_targeted_payment_cut(point) && wave.can_arm(&self.cuts, point))
-                .find_map(|point| {
-                    payment_cut_target(store, state, point).map(|key| (state.id, key, point))
+        let mut eligible: Vec<usize> = (0..harness.peers.len())
+            .filter(|&node| self.node_can_fault(harness, node))
+            .collect();
+        eligible.shuffle(&mut self.rng);
+        // Prioritize Tier-1 split-write & rare windows (preferring 0-hit points first) before
+        // broad Tier-2 commitment windows, allowing up to 3 concurrent cuts across nodes.
+        let target = [true, false].into_iter().find_map(|tier1| {
+            [0usize, 1usize].into_iter().find_map(|max_hits| {
+                find_live_channel(harness, eligible.iter().copied(), |store, state| {
+                    wave.points
+                        .iter()
+                        .copied()
+                        .filter(|&point| {
+                            is_tier1_payment_cut(point) == tier1
+                                && wave.point_hit_count(point) <= max_hits
+                                && wave.can_arm(&self.cuts, point)
+                        })
+                        .find_map(|point| {
+                            payment_cut_target(store, state, point)
+                                .map(|key| (state.id, key, point))
+                        })
                 })
-        })
-        .or_else(|| {
-            if !self.cuts.is_empty() {
-                return None;
-            }
-            find_live_channel(harness, eligible, |store, state| {
-                wave.points
-                    .iter()
-                    .copied()
-                    .filter(|&point| !is_targeted_payment_cut(point))
-                    .find_map(|point| {
-                        payment_cut_target(store, state, point).map(|key| (state.id, key, point))
-                    })
             })
         });
         if let Some((node, (channel, key, point))) = target {
@@ -607,7 +711,7 @@ impl Chaos {
         let point = ProtocolPoint::HoldTlcSettledBeforeRelay;
         let now = harness.elapsed();
         if self.stop.is_some_and(|stop| now >= stop)
-            || self.cuts.len() >= 2
+            || self.cuts.len() >= 3
             || self
                 .payment_wave
                 .as_ref()
@@ -644,9 +748,12 @@ impl Chaos {
         Ok(())
     }
 
-    /// Return the closing boundary selected for the current payment wave.
-    pub(in crate::scenario) fn closing_cut(&self) -> Option<ProtocolPoint> {
-        self.payment_wave.as_ref().map(|wave| wave.close_point)
+    /// Return the closing boundaries selected for the current payment wave.
+    pub(in crate::scenario) fn closing_cuts(&self) -> Vec<ProtocolPoint> {
+        self.payment_wave
+            .as_ref()
+            .map(|wave| wave.close_points.clone())
+            .unwrap_or_default()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -763,12 +870,46 @@ impl Chaos {
         let Some(wave) = &self.payment_wave else {
             return Ok(());
         };
-        let channel = wave.channel_batch.map(|fault| (BatchWrite::Channel, fault));
-        for (kind, fault) in [wave.metadata_batch, channel].into_iter().flatten() {
-            let eligible =
-                (0..harness.peers.len()).filter(|&node| self.node_can_fault(harness, node));
+        if wave.total_batch_hits() >= PAYMENT_BATCH_TOTAL_LIMIT {
+            return Ok(());
+        }
+        let mut active_batches = self
+            .active
+            .iter()
+            .filter(|a| batch_label_index(a.label).is_some())
+            .count();
+        if active_batches >= 2 {
+            return Ok(());
+        }
+        let candidates: Vec<(BatchWrite, DiskFault)> = [0usize, 1usize]
+            .into_iter()
+            .flat_map(|max_hits| {
+                wave.batch_kinds.iter().copied().filter(move |(kind, _)| {
+                    let idx = batch_write_index(*kind);
+                    wave.batch_hits[idx] <= max_hits
+                        && wave.batch_hits[idx] < PAYMENT_BATCH_MAX_HITS_PER_KIND
+                        && now >= wave.batch_cooldown_until[idx]
+                })
+            })
+            .collect();
+        for (kind, fault) in candidates {
+            if active_batches >= 2 {
+                break;
+            }
+            let idx = batch_write_index(kind);
+            if self
+                .active
+                .iter()
+                .any(|a| batch_label_index(a.label) == Some(idx))
+            {
+                continue;
+            }
+            let mut eligible: Vec<usize> = (0..harness.peers.len())
+                .filter(|&node| self.node_can_fault(harness, node))
+                .collect();
+            eligible.shuffle(&mut self.rng);
             let Some((node, (label, batch))) =
-                find_live_channel(harness, eligible, |store, state| {
+                find_live_channel(harness, eligible.into_iter(), |store, state| {
                     batch_target(kind, store, state)
                 })
             else {
@@ -788,12 +929,7 @@ impl Chaos {
                 fault: injection,
                 label,
             });
-            let wave = self.payment_wave.as_mut().expect("active payment wave");
-            if matches!(kind, BatchWrite::Channel) {
-                wave.channel_batch = None;
-            } else {
-                wave.metadata_batch = None;
-            }
+            active_batches += 1;
         }
         Ok(())
     }
@@ -806,8 +942,34 @@ impl Chaos {
         self.stop.is_some_and(|stop| now >= stop) && self.active.is_empty() && self.cuts.is_empty()
     }
 
-    pub(in crate::scenario) fn fault_active(&self) -> bool {
-        !self.active.is_empty()
+    pub(in crate::scenario) fn active_fault_count(&self) -> usize {
+        self.active
+            .iter()
+            .filter(|a| active_label_category(a.label).is_some())
+            .count()
+            + self.cuts.len()
+    }
+
+    fn active_categories(&self) -> BTreeSet<FaultCategory> {
+        let mut categories: BTreeSet<FaultCategory> = self
+            .active
+            .iter()
+            .filter_map(|a| active_label_category(a.label))
+            .collect();
+        if !self.cuts.is_empty() {
+            categories.insert(FaultCategory::ProtocolPause);
+        }
+        categories
+    }
+
+    pub(in crate::scenario) fn distinct_fired_categories(&self) -> usize {
+        self.fired_categories.len()
+    }
+
+    fn online_node_count(&self, harness: &Harness) -> usize {
+        (0..harness.peers.len())
+            .filter(|&node| harness.node_available(node))
+            .count()
     }
 
     pub(in crate::scenario) fn set_relays(&mut self, relays: BTreeSet<usize>) {
@@ -839,6 +1001,15 @@ impl Chaos {
                 }
                 active.fault.heal(harness);
                 if hit {
+                    if let Some(category) = active_label_category(active.label) {
+                        self.fired_categories.insert(category);
+                    }
+                    if let Some(batch_idx) = batch_label_index(active.label) {
+                        if let Some(wave) = self.payment_wave.as_mut() {
+                            wave.batch_hits[batch_idx] += 1;
+                            wave.batch_cooldown_until[batch_idx] = now + Duration::from_millis(25);
+                        }
+                    }
                     if active.label.starts_with("tower-rpc-") {
                         coverage.record_fired("chaos:tower-rpc", 1);
                         coverage.hit(format!("chaos:{}", active.label));
@@ -847,6 +1018,10 @@ impl Chaos {
                         "eclipse-partition-link" | "opening-chain-timeout"
                     ) {
                         coverage.record_fired(format!("chaos:{}", active.label), 1);
+                    }
+                } else if let Some(batch_idx) = batch_label_index(active.label) {
+                    if let Some(wave) = self.payment_wave.as_mut() {
+                        wave.batch_cooldown_until[batch_idx] = now + Duration::from_millis(40);
                     }
                 }
                 if matches!(
@@ -970,9 +1145,12 @@ impl Chaos {
             if hit || ((healing || cut.in_payment_wave) && !pending_on_cut) || cut.expires <= now {
                 let cut = self.cuts.remove(cut_idx);
                 if hit && harness.node_available(cut.node) {
+                    self.fired_categories.insert(FaultCategory::ProtocolPause);
                     if let Some(wave) = self.payment_wave.as_mut().filter(|_| cut.in_payment_wave) {
                         wave.cut_hits += 1;
-                        wave.points.retain(|point| *point as u8 != cut.point as u8);
+                        if let Some(idx) = payment_point_index(cut.point) {
+                            wave.point_hits[idx] += 1;
+                        }
                     }
                     let key = format!("pause:{:?}", cut.point);
                     coverage.hit(key.clone());
@@ -1037,7 +1215,7 @@ impl Chaos {
             return Ok(());
         }
         let interval = if self.payment_wave.is_some() {
-            55..=115
+            20..=45
         } else if self.gentle_funding {
             140..=280
         } else {
@@ -1045,28 +1223,47 @@ impl Chaos {
         };
         self.next = now + Duration::from_millis(self.rng.random_range(interval));
 
-        let tower_ratio = if self.profile == FaultProfile::WatchtowerHostile {
-            (4, 5)
-        } else {
-            (1, 2)
-        };
-        if self.payment_wave.is_some()
-            && self
-                .storage_chaos_rng
-                .as_mut()
-                .is_some_and(|rng| rng.random_ratio(tower_ratio.0, tower_ratio.1))
-            && self.launch_tower_fault(harness, coverage, now)?
-        {
-            self.launched += 1;
-            return Ok(());
-        }
-
-        if self.payment_wave.is_some()
-            && self.profile == FaultProfile::ChainReorgStress
-            && self.rng.random_ratio(1, 3)
-            && self.launch_chain_fault(harness, coverage, now)?
-        {
-            self.launched += 1;
+        if self.payment_wave.is_some() {
+            let target_concurrency = self.rng.random_range(3..=5);
+            let mut launched_this_tick = 0usize;
+            while self.active_fault_count() < target_concurrency && launched_this_tick < 3 {
+                let active_cats = self.active_categories();
+                let mut deck = [
+                    FaultCategory::Crash,
+                    FaultCategory::Partition,
+                    FaultCategory::Storage,
+                    FaultCategory::NetworkFrame,
+                    FaultCategory::Mailbox,
+                    FaultCategory::Chain,
+                    FaultCategory::Watchtower,
+                ];
+                deck.shuffle(&mut self.rng);
+                // Prefer categories not currently active so concurrent faults span diverse
+                // failure domains rather than stacking identical fault types.
+                let mut ordered = Vec::with_capacity(deck.len());
+                for cat in deck {
+                    if !active_cats.contains(&cat) {
+                        ordered.push(cat);
+                    }
+                }
+                for cat in deck {
+                    if active_cats.contains(&cat) {
+                        ordered.push(cat);
+                    }
+                }
+                let mut fired = false;
+                for category in ordered {
+                    if self.launch_category_fault(category, harness, coverage, now)? {
+                        self.launched += 1;
+                        launched_this_tick += 1;
+                        fired = true;
+                        break;
+                    }
+                }
+                if !fired {
+                    break;
+                }
+            }
             return Ok(());
         }
 
@@ -1086,33 +1283,6 @@ impl Chaos {
             return Ok(());
         }
 
-        if self.payment_wave.is_some()
-            && self.launched >= 2
-            && self.rng.random_ratio(1, 5)
-            && self.launch_correlated_multi_crash(harness, coverage, now)?
-        {
-            self.launched += 1;
-            return Ok(());
-        }
-
-        let eclipse_ratio = if self.profile == FaultProfile::RelayCrashStorm {
-            (1, 2)
-        } else {
-            (1, 3)
-        };
-        if harness.lsp_node.is_some()
-            && self.launched >= 2
-            && self.payment_wave.is_some()
-            && self
-                .eclipse_rng
-                .as_mut()
-                .is_some_and(|rng| rng.random_ratio(eclipse_ratio.0, eclipse_ratio.1))
-            && self.launch_eclipse_partition(harness, coverage, now)?
-        {
-            self.launched += 1;
-            return Ok(());
-        }
-
         if self.launched > 0
             && self
                 .adversarial_rng
@@ -1124,31 +1294,98 @@ impl Chaos {
             return Ok(());
         }
 
-        let action = if self.payment_wave.is_some() {
-            if self.profile == FaultProfile::RelayCrashStorm {
-                match self.rng.random_range(0..10) {
-                    0..=1 => 0,
-                    2..=4 => 1,
-                    5 => 2,
-                    6..=7 => 3,
-                    _ => 4,
-                }
-            } else {
-                match self.rng.random_range(0..10) {
-                    0 => 0,
-                    1 => 1,
-                    2..=3 => 2,
-                    4..=6 => 3,
-                    _ => 4,
-                }
-            }
-        } else if self.launched == 0 {
+        let action = if self.launched == 0 {
             // Even a short startup exercises recovery.
             0
         } else {
             self.rng.random_range(0..=4)
         };
+        let _ = self.launch_legacy_action(action, harness, coverage, now)?;
+        Ok(())
+    }
+
+    fn launch_category_fault(
+        &mut self,
+        category: FaultCategory,
+        harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
+        now: Duration,
+    ) -> Result<bool> {
+        match category {
+            FaultCategory::Watchtower => self.launch_tower_fault(harness, coverage, now),
+            FaultCategory::Chain => self.launch_chain_fault(harness, coverage, now),
+            FaultCategory::Storage => self.launch_storage_fault(harness, coverage, now),
+            FaultCategory::Crash => {
+                if self.launched >= 2
+                    && self.online_node_count(harness) >= 4
+                    && self.rng.random_ratio(1, 3)
+                    && self.launch_correlated_multi_crash(harness, coverage, now)?
+                {
+                    return Ok(true);
+                }
+                if self.online_node_count(harness) < 3 {
+                    return Ok(false);
+                }
+                let relay = !self.relays.is_empty() && self.rng.random_ratio(3, 5);
+                let candidates = (0..harness.peers.len())
+                    .filter(|&node| {
+                        self.node_can_fault(harness, node)
+                            && (!relay || self.relays.contains(&node))
+                    })
+                    .collect::<Vec<_>>();
+                let chosen = candidates.into_iter().choose(&mut self.rng).or_else(|| {
+                    let fallback: Vec<_> = (0..harness.peers.len())
+                        .filter(|&node| self.node_can_fault(harness, node))
+                        .collect();
+                    fallback.into_iter().choose(&mut self.rng)
+                });
+                if let Some(node) = chosen {
+                    self.crash(harness, coverage, node, now)?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            FaultCategory::Partition => {
+                if harness.lsp_node.is_some()
+                    && self.launched >= 1
+                    && self
+                        .eclipse_rng
+                        .as_mut()
+                        .is_some_and(|rng| rng.random_ratio(1, 3))
+                    && self.launch_eclipse_partition(harness, coverage, now)?
+                {
+                    return Ok(true);
+                }
+                self.launch_legacy_action(2, harness, coverage, now)
+            }
+            FaultCategory::Mailbox => self.launch_legacy_action(4, harness, coverage, now),
+            FaultCategory::NetworkFrame => {
+                if self.launched > 0
+                    && self
+                        .adversarial_rng
+                        .as_mut()
+                        .is_some_and(|rng| rng.random_ratio(1, 3))
+                    && self.launch_adversarial(harness, coverage, now)?
+                {
+                    return Ok(true);
+                }
+                self.launch_legacy_action(3, harness, coverage, now)
+            }
+            FaultCategory::ProtocolPause => Ok(false),
+        }
+    }
+
+    fn launch_legacy_action(
+        &mut self,
+        action: u32,
+        harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
+        now: Duration,
+    ) -> Result<bool> {
         if action <= 1 {
+            if self.online_node_count(harness) < 3 {
+                return Ok(false);
+            }
             let relay = action == 1 && !self.relays.is_empty();
             let candidates = (0..harness.peers.len())
                 .filter(|&node| {
@@ -1158,8 +1395,9 @@ impl Chaos {
             if let Some(node) = candidates.into_iter().choose(&mut self.rng) {
                 self.crash(harness, coverage, node, now)?;
                 self.launched += 1;
+                return Ok(true);
             }
-            return Ok(());
+            return Ok(false);
         }
 
         if action == 4 {
@@ -1188,8 +1426,9 @@ impl Chaos {
                     label: "mailbox",
                 });
                 self.launched += 1;
-                return Ok(());
+                return Ok(true);
             }
+            return Ok(false);
         }
 
         let links = harness
@@ -1217,7 +1456,7 @@ impl Chaos {
             links.into_iter().choose(&mut self.rng)
         };
         let Some((a, b)) = chosen else {
-            return Ok(());
+            return Ok(false);
         };
         let (from, to) = if self.rng.random() { (a, b) } else { (b, a) };
         let delay = self.long_delay_rng.as_mut().and_then(|rng| {
@@ -1305,7 +1544,7 @@ impl Chaos {
             label,
         });
         self.launched += 1;
-        Ok(())
+        Ok(true)
     }
 
     fn crash(
@@ -1597,7 +1836,9 @@ impl Chaos {
         if self
             .active
             .iter()
-            .any(|active| active.label == "chain-fault")
+            .filter(|active| active.label == "chain-fault")
+            .count()
+            >= 2
         {
             return Ok(false);
         }
@@ -1952,15 +2193,6 @@ fn find_live_channel<T>(
         }
     }
     None
-}
-
-fn is_targeted_payment_cut(point: ProtocolPoint) -> bool {
-    matches!(
-        point,
-        ProtocolPoint::InvoiceMarkedReceived
-            | ProtocolPoint::PeerFailRecordedBeforeAck
-            | ProtocolPoint::ForwardRemoveFail
-    )
 }
 
 fn payment_cut_target(

@@ -788,7 +788,8 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                 .then_some(0);
                 let options = HarnessOptions {
                     duration,
-                    // Continuous reconnects and DoS floods need headroom in Turmoil's TCP queue.
+                    // Continuous reconnects, high-concurrency Swarm tiers, and DoS floods need
+                    // headroom in Turmoil's TCP queue.
                     tcp_capacity: if matches!(
                         scenario,
                         Scenario::PeerProtocolDosAndFlood
@@ -799,6 +800,14 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                             | Scenario::ProtocolStateMachineFuzz
                     ) {
                         Some(1024)
+                    } else if matches!(
+                        scenario,
+                        Scenario::Random {
+                            fault_policy: RandomFaultPolicy::Continuous,
+                            ..
+                        }
+                    ) {
+                        Some(swarm::random::ConcurrencyTier::from_seed(seed).tcp_capacity())
                     } else {
                         (continuous || has_lsp).then_some(512)
                     },

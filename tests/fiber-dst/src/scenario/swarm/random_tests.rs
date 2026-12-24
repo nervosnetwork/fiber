@@ -4,7 +4,7 @@ use crate::scenario::faults::metadata_batch_write;
 use crate::scenario::{swarm_shared_external_watchtower, swarm_tower_mode};
 use crate::tower::TowerMode;
 
-use super::random::{bfs_distance, is_direct_recovery_pair, swarm_clock_skew};
+use super::random::{bfs_distance, is_direct_recovery_pair, swarm_clock_skew, ConcurrencyTier};
 
 #[test]
 fn indirect_reachability_does_not_prove_a_direct_recovery_probe() {
@@ -42,4 +42,15 @@ fn swarm_samples_shared_external_watchtower_independently_of_tower_mode_and_skew
         .collect();
 
     assert_eq!(combinations.len(), 2 * 2 * 2, "{combinations:?}");
+}
+
+#[test]
+fn swarm_samples_all_concurrency_tiers_deterministically() {
+    let mut tiers = BTreeSet::new();
+    for seed in 0..128 {
+        let tier = ConcurrencyTier::from_seed(seed);
+        assert_eq!(tier, ConcurrencyTier::from_seed(seed));
+        tiers.insert(tier as u8);
+    }
+    assert_eq!(tiers.len(), 4, "all 4 concurrency tiers must be sampled");
 }

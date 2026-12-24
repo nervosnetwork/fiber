@@ -88,6 +88,16 @@ pub(crate) fn next_fault_event_allowed() -> bool {
     })
 }
 
+/// Return `true` when an active [`ScheduleFilter`] restricts payment or fault indices
+/// (e.g., during `ddmin` shrinking or `--only-payments` / `--only-faults` replays).
+pub(crate) fn is_filtered() -> bool {
+    SCHEDULE_FILTER.with(|slot| {
+        slot.borrow().filter.as_ref().is_some_and(|f| {
+            f.allowed_payment_indices.is_some() || f.allowed_fault_indices.is_some()
+        })
+    })
+}
+
 /// Event-level `ddmin` shrink result minimizing both coarse parameters and exact payment/fault
 /// index subsets while preserving the original failure signature.
 #[derive(Clone, Debug, PartialEq, Eq)]

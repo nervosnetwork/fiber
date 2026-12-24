@@ -41,11 +41,23 @@ pub(super) fn sample_long_delay(rng: &mut StdRng, after: usize) -> FrameDelay {
 }
 
 impl Driver {
-    /// Exercise the selected closing cut once the payment wave has drained.
+    /// Exercise the selected closing cuts once the payment wave has drained.
     pub(super) fn run_wave_closing_cut(&mut self) -> Result<()> {
-        let Some(point) = self.chaos.as_ref().and_then(Chaos::closing_cut) else {
+        let points = self
+            .chaos
+            .as_ref()
+            .map(Chaos::closing_cuts)
+            .unwrap_or_default();
+        if points.is_empty() {
             return Ok(());
-        };
+        }
+        for point in points {
+            self.run_single_wave_closing_cut(point)?;
+        }
+        Ok(())
+    }
+
+    fn run_single_wave_closing_cut(&mut self, point: ProtocolPoint) -> Result<()> {
         self.drain_external_watchtowers()?;
         if let Some(violation) = self
             .runtime

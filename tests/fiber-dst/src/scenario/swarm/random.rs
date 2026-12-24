@@ -22,6 +22,80 @@ use super::{
     MPP_AMOUNT, RELAY_FEE_PPM,
 };
 
+/// Seed-selected concurrency tier scaling `peak_inflight` dynamically across `20..=2000`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::scenario) enum ConcurrencyTier {
+    Normal,
+    High,
+    Burst,
+    Extreme,
+}
+
+impl ConcurrencyTier {
+    pub(in crate::scenario) fn from_seed(seed: u64) -> Self {
+        let mut rng = domain_rng(seed, b"conctier");
+        match rng.random_range(0..100) {
+            0..=34 => Self::Normal,
+            35..=64 => Self::High,
+            65..=84 => Self::Burst,
+            _ => Self::Extreme,
+        }
+    }
+
+    pub(in crate::scenario) fn tcp_capacity(self) -> usize {
+        match self {
+            Self::Normal => 512,
+            Self::High => 1024,
+            Self::Burst => 2048,
+            Self::Extreme => 4096,
+        }
+    }
+
+    fn core_channels_per_link(self) -> usize {
+        match self {
+            Self::Normal => 1,
+            Self::High => 2,
+            Self::Burst => 2,
+            Self::Extreme => 3,
+        }
+    }
+
+    fn expansion_channels_per_link(self) -> usize {
+        match self {
+            Self::Normal | Self::High => 1,
+            Self::Burst | Self::Extreme => 2,
+        }
+    }
+
+    fn planned_orders(self, seed: u64, base_payments: usize) -> usize {
+        let mut rng = domain_rng(seed, b"concsize");
+        match self {
+            Self::Normal => base_payments.max(64),
+            Self::High => rng.random_range(120..=260).max(base_payments),
+            Self::Burst => rng.random_range(380..=780).max(base_payments),
+            Self::Extreme => rng.random_range(1150..=2100).max(base_payments),
+        }
+    }
+
+    fn submit_rate_per_tick(self) -> usize {
+        match self {
+            Self::Normal => 6,
+            Self::High => 16,
+            Self::Burst => 32,
+            Self::Extreme => 50,
+        }
+    }
+
+    fn hold_ratio(self) -> (u32, u32) {
+        match self {
+            Self::Normal => (1, 3),
+            Self::High => (11, 20),
+            Self::Burst => (3, 4),
+            Self::Extreme => (17, 20),
+        }
+    }
+}
+
 /// The seeded peer graph contains a two-path core and two peers for each added node.
 pub(crate) struct Topology {
     pub(crate) links: Vec<(usize, usize)>,
@@ -101,12 +175,23 @@ impl Driver {
             tower.enabled.send_replace(true);
         }
         let continuous = fault_policy != RandomFaultPolicy::Windows;
+        let concurrency_tier = if fault_policy == RandomFaultPolicy::Continuous
+            && payments >= 32
+            && !crate::shrink::is_filtered()
+        {
+            ConcurrencyTier::from_seed(seed)
+        } else {
+            ConcurrencyTier::Normal
+        };
         if continuous {
             let fault_profile = FaultProfile::from_seed(seed);
             self.coverage
                 .hit(format!("swarm_profile:{fault_profile:?}"));
-            self.runtime
-                .note(format_args!("swarm fault profile={fault_profile:?}"));
+            self.coverage
+                .hit(format!("swarm_concurrency_tier:{concurrency_tier:?}"));
+            self.runtime.note(format_args!(
+                "swarm fault profile={fault_profile:?} concurrency_tier={concurrency_tier:?}"
+            ));
         }
         if fault_policy == RandomFaultPolicy::Continuous {
             self.runtime.chain.enable_tx_mutator(seed);
@@ -148,10 +233,27 @@ impl Driver {
         };
         let mut funding_txs = BTreeSet::new();
         self.runtime.note("random funding core starts");
+        let core_channels = if fault_policy == RandomFaultPolicy::Continuous
+            && payments >= 32
+            && !crate::shrink::is_filtered()
+        {
+            concurrency_tier.core_channels_per_link()
+        } else {
+            1
+        };
+        let expansion_channels = if fault_policy == RandomFaultPolicy::Continuous
+            && payments >= 32
+            && !crate::shrink::is_filtered()
+        {
+            concurrency_tier.expansion_channels_per_link()
+        } else {
+            1
+        };
         let mut edges = self.random_fund(
             core_links.map(|(from, to)| (from, to, FUNDING_AMOUNT)),
             &mut funding_txs,
             None,
+            core_channels,
         )?;
         self.runtime.sync_gossip()?;
         if self.chaos.is_none() {
@@ -190,7 +292,7 @@ impl Driver {
             let amount = FUNDING_AMOUNT * setup.random_range(90..=100) / 100;
             (from, to, amount)
         });
-        edges.extend(self.random_fund(expansion, &mut funding_txs, batch)?);
+        edges.extend(self.random_fund(expansion, &mut funding_txs, batch, expansion_channels)?);
         if let Some(chaos) = self.chaos.as_mut() {
             // Let funding faults heal before host-side invoice writes and LSP bootstrap.
             chaos.stop_at(self.runtime.elapsed());
@@ -355,7 +457,9 @@ impl Driver {
         let mut reconciled = 0;
         let mut settled = 0;
         let mut overlaps = 0;
+        let mut distinct_fault_categories = 0;
         let mut peak = 0;
+        let mut planned_orders = payments;
         if continuous {
             // Inject asymmetric per-node clock skew on one non-LSP node and a backward NTP step
             // while continuous payments & chaos are active, verifying TLC/reestablish safety.
@@ -367,23 +471,68 @@ impl Driver {
             self.step_clock_backward_by(2_000);
             self.coverage.hit("chaos_per_node_clock_skew_and_ntp_step");
 
-            let mut orders = Vec::with_capacity(payments);
+            let scaled_continuous = fault_policy == RandomFaultPolicy::Continuous
+                && payments >= 32
+                && !crate::shrink::is_filtered();
+            planned_orders = if scaled_continuous {
+                concurrency_tier.planned_orders(seed, payments)
+            } else {
+                payments
+            };
+            let submit_rate = concurrency_tier.submit_rate_per_tick();
+            let high_tier = matches!(
+                concurrency_tier,
+                ConcurrencyTier::Burst | ConcurrencyTier::Extreme
+            );
+            let mut orders = Vec::with_capacity(planned_orders);
             let mut start = 0;
-            for phase in 0..phases {
-                let count = payments / phases + usize::from(phase < payments % phases);
-                self.runtime.note(format_args!(
-                    "chaos wave {}/{} orders={count} starts_tick={start}",
-                    phase + 1,
-                    phases
-                ));
-                for index in 0..count {
-                    let mut payment =
-                        sample_order(index, &mut workload, &direct, &multihop, &deep_multihop);
-                    payment.tick += start;
+            if scaled_continuous {
+                let mut mpp_large_budget = if high_tier { 2usize } else { 4usize };
+                for index in 0..planned_orders {
+                    let mut payment = if high_tier && workload.random_ratio(4, 5) {
+                        let (from, to) = direct[index % direct.len()];
+                        let amount = workload.random_range(100_000..1_000_000);
+                        order(index / submit_rate, from, to, Kind::Direct, amount)
+                    } else {
+                        let mut p =
+                            sample_order(index, &mut workload, &direct, &multihop, &deep_multihop);
+                        p.tick = index / submit_rate;
+                        if p.amount == MPP_AMOUNT {
+                            if mpp_large_budget > 0 {
+                                mpp_large_budget -= 1;
+                            } else {
+                                p.amount = workload.random_range(100_000..1_000_000);
+                            }
+                        }
+                        p
+                    };
+                    payment.tick = index / submit_rate;
                     orders.push(payment);
                 }
-                start = orders.last().expect("nonempty wave").tick + workload.random_range(4..=12);
+                start = orders.last().map_or(0, |o| o.tick);
+            } else {
+                for phase in 0..phases {
+                    let count = payments / phases + usize::from(phase < payments % phases);
+                    self.runtime.note(format_args!(
+                        "chaos wave {}/{} orders={count} starts_tick={start}",
+                        phase + 1,
+                        phases
+                    ));
+                    for index in 0..count {
+                        let mut payment =
+                            sample_order(index, &mut workload, &direct, &multihop, &deep_multihop);
+                        payment.tick += start;
+                        orders.push(payment);
+                    }
+                    start =
+                        orders.last().expect("nonempty wave").tick + workload.random_range(4..=12);
+                }
             }
+            let release_barrier_tick = if scaled_continuous {
+                Some(start + 20)
+            } else {
+                None
+            };
             let mut hold_rng = StdRng::seed_from_u64(seed ^ 0x686f_6c64_7761_7665);
             let mut amountless_rng = StdRng::seed_from_u64(seed ^ 0x616d_746c_6573_7331);
             let mut variant_rng = StdRng::seed_from_u64(seed ^ 0x7661_7269_616e_7433);
@@ -407,19 +556,30 @@ impl Driver {
                 }
             }
             if fault_policy == RandomFaultPolicy::Continuous {
+                let (hold_num, hold_den) = if scaled_continuous {
+                    concurrency_tier.hold_ratio()
+                } else {
+                    (1, 4)
+                };
+                let mut expire_budget = if high_tier { 6usize } else { usize::MAX };
                 for order in &mut orders {
-                    // Mix ~25% manual hold invoices (Settle / Cancel / Expire) directly into
-                    // the live continuous chaos wave so crashes, partitions, SQLite faults,
-                    // clock skew, and PausePoints compose with hold-invoice recovery organically.
-                    if hold_rng.random_ratio(1, 4) {
+                    // Mix manual hold invoices (Settle / Cancel / Expire) directly into the live
+                    // continuous chaos wave so crashes, partitions, SQLite faults, clock skew,
+                    // and PausePoints compose with hold-invoice recovery organically.
+                    if hold_rng.random_ratio(hold_num, hold_den) {
                         let action = match hold_rng.random_range(0..4) {
                             0..=1 => HoldAction::Settle,
                             2 => HoldAction::Cancel,
-                            _ => HoldAction::Expire,
+                            _ if expire_budget > 0 => {
+                                expire_budget -= 1;
+                                HoldAction::Expire
+                            }
+                            _ => HoldAction::Settle,
                         };
                         order.hold = Some(HoldPlan {
                             action,
                             delay_ticks: hold_rng.random_range(2..=15),
+                            release_after_tick: release_barrier_tick,
                         });
                     }
                 }
@@ -454,6 +614,7 @@ impl Driver {
                             orders[idx].hold = Some(HoldPlan {
                                 action,
                                 delay_ticks: hold_rng.random_range(2..=10),
+                                release_after_tick: release_barrier_tick,
                             });
                             direct_count += 1;
                         }
@@ -468,6 +629,7 @@ impl Driver {
                                 orders[idx].hold = Some(HoldPlan {
                                     action,
                                     delay_ticks: hold_rng.random_range(2..=10),
+                                    release_after_tick: release_barrier_tick,
                                 });
                             }
                         }
@@ -482,8 +644,9 @@ impl Driver {
                     .with_storage_chaos(seed)
             });
             let now = self.runtime.elapsed();
-            let stop = now + TICK * u32::try_from(start + 20)?;
-            chaos.begin_payment_wave(seed, now, stop);
+            let stop_ticks = release_barrier_tick.unwrap_or(start) + 40;
+            let stop = now + TICK * u32::try_from(stop_ticks)?;
+            chaos.begin_payment_wave(seed, now, stop, batch.len());
             self.chaos = Some(chaos);
             self.arm_in_wave_chain_faults(seed, topology.nodes, stop);
             let mut in_wave_chaos = InWaveChaosScheduler::new(seed, &edges);
@@ -498,8 +661,30 @@ impl Driver {
             let outcome = outcome?;
             settled = ledger.check_payments(self, &batch, false)?;
             reconciled = batch.len();
-            overlaps = usize::from(outcome.fault_overlapped_payment);
+            overlaps = outcome.max_concurrent_faults;
+            distinct_fault_categories = outcome.distinct_fault_categories;
             peak = outcome.peak;
+            if fault_policy == RandomFaultPolicy::Continuous
+                && payments >= 16
+                && !crate::shrink::is_filtered()
+            {
+                let min_overlap: usize = std::env::var("FIBER_DST_MIN_FAULT_OVERLAP")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(3);
+                let min_categories: usize = std::env::var("FIBER_DST_MIN_FAULT_CATEGORIES")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(4);
+                ensure!(
+                    overlaps >= min_overlap,
+                    "chaos concurrency gate failed: max_concurrent_faults={overlaps} < {min_overlap} (distinct_fault_categories={distinct_fault_categories}, peak_inflight={peak})"
+                );
+                ensure!(
+                    distinct_fault_categories >= min_categories,
+                    "chaos diversity gate failed: distinct_fault_categories={distinct_fault_categories} < {min_categories} (max_concurrent_faults={overlaps}, peak_inflight={peak})"
+                );
+            }
             self.chaos.take();
             self.clear_node_clock_skews();
             self.runtime.note("chaos recovery probes start");
@@ -814,8 +999,8 @@ impl Driver {
         )?;
 
         ensure!(
-            reconciled <= payments,
-            "reconciled {reconciled} exceeded workload {payments}"
+            reconciled <= planned_orders,
+            "reconciled {reconciled} exceeded workload {planned_orders}"
         );
         if self.runtime.chain.tx_mutator().is_enabled() {
             let stats = self.runtime.chain.tx_mutator_stats();
@@ -849,7 +1034,7 @@ impl Driver {
             .note(format_args!("random coverage_gaps {zero_hit_summary}"));
         if let Some(lsp_summary) = lsp_summary {
             self.runtime.note(format_args!(
-                "random reconciled workload={reconciled} successful={settled} phases={phases} fault_overlaps={overlaps} peak_inflight={peak} recovery_probes={} lsp_payments={} lsp_succeeded={} lsp_concurrent={} lsp_cancelled={} lsp_long_offline={} lsp_crashes={} lsp_node_crashes={} lsp_sdk_faults={} lsp_token_refreshes={} lsp_closing_sigs={} lsp_duplicates={} lsp_responses_dropped={} lsp_self_funded_watchtower={}",
+                "random reconciled workload={reconciled} planned_orders={planned_orders} concurrency_tier={concurrency_tier:?} successful={settled} phases={phases} fault_overlaps={overlaps} distinct_fault_categories={distinct_fault_categories} peak_inflight={peak} recovery_probes={} lsp_payments={} lsp_succeeded={} lsp_concurrent={} lsp_cancelled={} lsp_long_offline={} lsp_crashes={} lsp_node_crashes={} lsp_sdk_faults={} lsp_token_refreshes={} lsp_closing_sigs={} lsp_duplicates={} lsp_responses_dropped={} lsp_self_funded_watchtower={}",
                 recovery.len(),
                 lsp_summary.payments,
                 lsp_summary.succeeded,
@@ -867,7 +1052,7 @@ impl Driver {
             ));
         } else {
             self.runtime.note(format_args!(
-                "random reconciled workload={reconciled} successful={settled} phases={phases} fault_overlaps={overlaps} peak_inflight={peak} recovery_probes={}",
+                "random reconciled workload={reconciled} planned_orders={planned_orders} concurrency_tier={concurrency_tier:?} successful={settled} phases={phases} fault_overlaps={overlaps} distinct_fault_categories={distinct_fault_categories} peak_inflight={peak} recovery_probes={}",
                 recovery.len()
             ));
         }
@@ -879,12 +1064,13 @@ impl Driver {
         orders: impl IntoIterator<Item = (usize, usize, u128)>,
         funding_txs: &mut BTreeSet<Hash256>,
         mut batch: Option<(usize, &mut StdRng)>,
+        channels_per_link: usize,
     ) -> Result<Vec<Edge>> {
         let mut edges = Vec::new();
         for (index, (from, to, amount)) in orders.into_iter().enumerate() {
             if batch.as_ref().is_some_and(|(slot, _)| *slot == index) {
                 let (_, rng) = batch.take().expect("selected parallel funding slot");
-                let count = rng.random_range(2..=6);
+                let count = rng.random_range(2..=6).max(channels_per_link);
                 let victim = rng.random_range(0..count);
                 let fault = match rng.random_range(0..3) {
                     0 => BatchFault::DropUpdate(victim),
@@ -914,6 +1100,29 @@ impl Driver {
                     "parallel funding {}-{} aborted all attempts under chaos; retrying single open",
                     NAMES[from], NAMES[to]
                 ));
+            }
+            if channels_per_link > 1 {
+                let orders: Vec<_> = (0..channels_per_link)
+                    .map(|slot| {
+                        let (opener, acceptor) = if slot % 2 == 0 {
+                            (from, to)
+                        } else {
+                            (to, from)
+                        };
+                        FundingOrder {
+                            opener,
+                            acceptor,
+                            amount,
+                            gap_ticks: 1,
+                        }
+                    })
+                    .collect();
+                let funded =
+                    self.parallel_funding(orders, BatchFault::None, RELAY_FEE_PPM, funding_txs)?;
+                if !funded.is_empty() {
+                    edges.extend(funded);
+                    continue;
+                }
             }
             let inject_ckb = index == 0 && self.chaos.is_none();
             let fault = if inject_ckb {
