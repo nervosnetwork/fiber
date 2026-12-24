@@ -581,7 +581,6 @@ impl SimulatedDisk {
     }
 
     /// Verify that no live read-write SQLite handle is open before performing an offline restore.
-    #[allow(dead_code)]
     pub fn assert_exclusive_restore_safe(&self) -> Result<(), String> {
         let active = self.active_rw_handles();
         if active > 0 {

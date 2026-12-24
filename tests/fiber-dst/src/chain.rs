@@ -338,7 +338,6 @@ impl SimulatedChain {
     }
 
     /// Return the current simulated mempool minimum fee rate in shannons/KB.
-    #[allow(dead_code)]
     pub fn min_fee_rate(&self) -> u64 {
         self.state.read().unwrap().min_fee_rate
     }

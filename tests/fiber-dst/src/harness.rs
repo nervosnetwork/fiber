@@ -293,6 +293,7 @@ impl Harness {
                     SimulatedDisk::new_in_memory(&store_path)
                 }
                 .map_err(|error| anyhow!(error))?;
+                disk.set_enforce_exclusive_writer(true);
                 watchtower_disks.push(disk.clone());
                 let chain = chain.clone();
                 let key = if shared_watchtower == Some(node) {

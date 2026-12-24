@@ -1206,7 +1206,8 @@ impl Driver {
 
         // 4. Real `fnn::store::restore::restore`: `.bak.<virtual_ts>`, `ChannelState::Stale`, and tenant keys.
         let restore_target = self.runtime.storage_root.join("subsystem-restore-target");
-        let _restore_disk = SimulatedDisk::new(&restore_target).map_err(|e| anyhow::anyhow!(e))?;
+        let restore_disk = SimulatedDisk::new(&restore_target).map_err(|e| anyhow::anyhow!(e))?;
+        restore_disk.set_enforce_exclusive_writer(true);
         {
             let existing = open_store_with_migration(
                 &restore_target,
@@ -1217,7 +1218,15 @@ impl Driver {
             )
             .map_err(|e| anyhow::anyhow!(e))?;
             existing.put(b"sentinel", b"pre-restore");
+            ensure!(
+                restore_disk.assert_exclusive_restore_safe().is_err(),
+                "exclusive restore safety guard must reject while live store handle is open"
+            );
         }
+        restore_disk
+            .assert_exclusive_restore_safe()
+            .map_err(|e| anyhow::anyhow!(e))?;
+        self.coverage.hit("subsystem_exclusive_restore_lock_verified");
         let restored_keys = self.runtime.storage_root.join("subsystem-restored-keys");
         let restored_fiber_key = restored_keys.join("sk");
         let restored_ckb_key = restored_keys.join("key");

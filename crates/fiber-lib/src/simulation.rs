@@ -197,6 +197,16 @@ pub fn record_hold_timer_armed(
     });
 }
 
+/// Return the total number of distinct `(actor, payment_hash, channel_id, tlc_id)` hold-TLC
+/// timeout timers observed during the active simulation run.
+pub fn hold_timers_armed_count() -> usize {
+    ENVIRONMENT.with_borrow(|environment| {
+        environment
+            .as_ref()
+            .map_or(0, |env| env.hold_timers_armed.len())
+    })
+}
+
 /// Return any `(actor, payment_hash, channel_id, tlc_id, arm_count)` entries whose hold-TLC
 /// timeout timer was armed more than once within the same actor lifecycle.
 pub fn duplicate_hold_timers() -> Vec<(ActorId, Hash256, Hash256, u64, u64)> {

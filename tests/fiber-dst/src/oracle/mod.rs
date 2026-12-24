@@ -67,6 +67,8 @@ pub const SWARM_COVERAGE_PROBES: &[&str] = &[
     "chaos_coop_close_reorg",
     "chaos_trampoline_force_close_reorg",
     "chaos_staggered_mpp_deadline_restart",
+    "swarm_dynamic_min_fee_rate_1104",
+    "resource_oracle_hold_timers_observed",
 ];
 
 /// Machine-readable report emitted by `--report-json` for mechanical telemetry and determinism gates.
@@ -3348,6 +3350,9 @@ impl ResourceLifecycleOracle {
     }
 
     pub(crate) fn check_duplicate_hold_timers(coverage: &CoverageTracker) -> Result<()> {
+        if simulation::hold_timers_armed_count() > 0 {
+            coverage.hit("resource_oracle_hold_timers_observed");
+        }
         let duplicates = simulation::duplicate_hold_timers();
         if let Some((actor, payment_hash, channel_id, tlc_id, count)) = duplicates.first() {
             coverage.record_never_violation("never:resource_lifecycle_violation");

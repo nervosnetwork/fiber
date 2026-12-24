@@ -1208,6 +1208,25 @@ impl Driver {
 
         // Advance past commitment_delay_epoch (~2 CKB epochs = 8h) so watchtowers claim on-chain.
         self.advance_clock_by(2 * 4 * 60 * 60 * 1_000);
+        // Exercise dynamic CKB mempool `min_fee_rate` (-1104) rejection + watchtower recovery in Swarm.
+        let prev_min_fee_rate = self.runtime.chain.min_fee_rate();
+        let fee_rej_before = self.runtime.chain.min_fee_rate_rejections();
+        self.runtime.chain.set_min_fee_rate(5_000);
+        self.until(
+            "Swarm watchtower hits dynamic -1104 min_fee_rate rejection",
+            |s| {
+                if s.runtime.elapsed().as_millis().is_multiple_of(25) {
+                    for n in [payer, actual_relay, payee] {
+                        let _ = s.watchtower_check(n);
+                    }
+                }
+                Ok(
+                    (s.runtime.chain.min_fee_rate_rejections() > fee_rej_before).then_some(()),
+                )
+            },
+        )?;
+        self.runtime.chain.set_min_fee_rate(prev_min_fee_rate);
+        self.coverage.hit("swarm_dynamic_min_fee_rate_1104");
         self.until("random double-fc both hops settle on-chain", |s| {
             if s.runtime.elapsed().as_millis().is_multiple_of(25) {
                 for n in [payer, actual_relay, payee] {

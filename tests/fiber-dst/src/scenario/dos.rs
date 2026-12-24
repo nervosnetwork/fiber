@@ -430,6 +430,17 @@ impl Driver {
         audited_payments.push((Endpoint::Public(1), Endpoint::Public(2), probe3));
 
         let res_after = self.runtime.sample_resources()?;
+        let max_read_ops_growth = res_after
+            .sqlite_read_ops
+            .iter()
+            .map(|(&n, &after)| {
+                after.saturating_sub(res_before.sqlite_read_ops.get(&n).copied().unwrap_or(0))
+            })
+            .max()
+            .unwrap_or(0);
+        self.runtime.note(format_args!(
+            "peer_protocol_dos_and_flood max_sqlite_read_ops_growth={max_read_ops_growth}"
+        ));
         ResourceLimits {
             max_steps: Some(15_000),
             max_open_channels: Some(4),
@@ -437,7 +448,7 @@ impl Driver {
             max_actor_children: Some(32),
             max_store_row_growth: Some(2_000),
             max_store_byte_growth: Some(16 * 1024 * 1024),
-            max_sqlite_read_ops: Some(25_000),
+            max_sqlite_read_ops: Some(10_000),
             ..Default::default()
         }
         .check(&res_before, &res_after)?;
@@ -1521,6 +1532,17 @@ impl Driver {
         self.coverage.hit("dos_lsp_list_payments_paginated");
 
         let res_after = self.runtime.sample_resources_exact()?;
+        let max_read_ops_growth = res_after
+            .sqlite_read_ops
+            .iter()
+            .map(|(&n, &after)| {
+                after.saturating_sub(res_before.sqlite_read_ops.get(&n).copied().unwrap_or(0))
+            })
+            .max()
+            .unwrap_or(0);
+        self.runtime.note(format_args!(
+            "lsp_rpc_and_buffer_dos max_sqlite_read_ops_growth={max_read_ops_growth}"
+        ));
         ResourceLimits {
             max_steps: Some(15_000),
             max_lsp_pending_deliveries: Some(0),
@@ -1528,7 +1550,7 @@ impl Driver {
             max_lsp_active_tenants: Some(2),
             max_store_row_growth: Some(2_000),
             max_store_byte_growth: Some(16 * 1024 * 1024),
-            max_sqlite_read_ops: Some(50_000),
+            max_sqlite_read_ops: Some(20_000),
             ..Default::default()
         }
         .check(&res_before, &res_after)?;

@@ -732,6 +732,7 @@ impl Chaos {
                     })
                     .map(|tlc| tlc.payment_hash)
             }),
+            ProtocolPoint::InvoiceMarkedReceived => Some(key),
             _ => None,
         };
         coverage.arm(format!("pause:{point:?}"));
@@ -993,18 +994,26 @@ impl Chaos {
                     }
                 } else {
                     if let Some(payment_hash) = cut.watched_payment {
-                        let should_have_fired =
-                            if matches!(cut.point, ProtocolPoint::ForwardFulfill) {
-                                harness
-                                    .store(cut.node)
-                                    .is_ok_and(|store| store.get_preimage(&payment_hash).is_some())
-                            } else {
+                        let should_have_fired = match cut.point {
+                            ProtocolPoint::ForwardFulfill => harness
+                                .store(cut.node)
+                                .is_ok_and(|store| store.get_preimage(&payment_hash).is_some()),
+                            ProtocolPoint::InvoiceMarkedReceived => {
                                 harness.store(cut.node).is_ok_and(|store| {
-                                    store.get_persisted_payment_status(
-                                        fnn::fiber_types::PaymentSessionKey::from(payment_hash),
-                                    ) == Some(fnn::fiber::PaymentStatus::Success)
+                                    matches!(
+                                        store.get_invoice_status(&payment_hash),
+                                        Some(
+                                            CkbInvoiceStatus::Received | CkbInvoiceStatus::Paid
+                                        )
+                                    )
                                 })
-                            };
+                            }
+                            _ => harness.store(cut.node).is_ok_and(|store| {
+                                store.get_persisted_payment_status(
+                                    fnn::fiber_types::PaymentSessionKey::from(payment_hash),
+                                ) == Some(fnn::fiber::PaymentStatus::Success)
+                            }),
+                        };
                         if !should_have_fired {
                             coverage.disarm(format!("pause:{:?}", cut.point));
                         }

@@ -1521,7 +1521,7 @@ impl CkbChainClient for MockCkbChainClient {
     ) -> Result<GetTxResponse, anyhow::Error> {
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
         if let Some(hook) = &self.simulation_hook {
-            hook.before_client_request("get_transaction").await?;
+            hook.before_client_request("get_transaction_status").await?;
         }
         let hash: Hash256 = hash.into();
         let state = self.state.read().unwrap();
