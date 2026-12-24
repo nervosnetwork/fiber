@@ -1072,6 +1072,7 @@ impl Driver {
             simulation::cached_channel_matches_disk(&store_a, &channel).is_none(),
             "zero-cache node unexpectedly published an in-memory channel cache entry"
         );
+        drop(store_a);
         self.probe(&channel)?;
         self.runtime.crash(0);
         for _ in 0..4 {
