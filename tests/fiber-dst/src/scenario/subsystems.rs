@@ -204,6 +204,10 @@ struct SimLndState {
     queued_payment_events: Vec<(u64, Hash256, lnd_lnrpc::Payment)>,
     /// Latest simulated LND payment state per hash for late `track_payment_v2` subscribers.
     last_payment_updates: BTreeMap<Hash256, lnd_lnrpc::Payment>,
+    /// One-shot simulated `tonic::Status::unavailable` fault on `track_payment_v2`.
+    fail_next_track_payment: Option<String>,
+    /// Count of simulated LND RPC faults injected.
+    rpc_faults_injected: u64,
 }
 
 impl SimLndState {
@@ -267,6 +271,14 @@ impl SimLndBackend {
             currency,
             state: Mutex::new(SimLndState::default()),
         }
+    }
+
+    fn arm_fail_next_track_payment(&self, message: impl Into<String>) {
+        self.state.lock().unwrap().fail_next_track_payment = Some(message.into());
+    }
+
+    fn rpc_faults_injected(&self) -> u64 {
+        self.state.lock().unwrap().rpc_faults_injected
     }
 
     fn accept_invoice(&self, payment_hash: Hash256) {
@@ -678,6 +690,10 @@ impl LndRouterRpcClient for SimLndBackend {
         let payment_hash = Hash256::from(hash_arr);
         let (tx, rx) = futures_mpsc::unbounded();
         let mut state = self.state.lock().unwrap();
+        if let Some(msg) = state.fail_next_track_payment.take() {
+            state.rpc_faults_injected = state.rpc_faults_injected.saturating_add(1);
+            return Err(tonic::Status::unavailable(msg));
+        }
         state.tracked_payments.insert(payment_hash);
         if let Some(pay) = state.last_payment_updates.get(&payment_hash).cloned() {
             let delay = state
@@ -4106,7 +4122,7 @@ impl Driver {
             .build()?;
         let root = tempfile::tempdir()?;
         let cch_dir = root.path().join("cch_chaos_probe");
-        let _cch_disk = SimulatedDisk::new(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let cch_disk = SimulatedDisk::new(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
         let cch_store =
             open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -4504,6 +4520,9 @@ impl Driver {
         // subscribes to `track_payment_v2` for `opp_hash`, then enqueue out-of-order `InFlight`
         // and `Succeeded` updates (with `reorder_events = true`, `Succeeded` is delivered BEFORE
         // `InFlight` when flushed).
+        // Arm a one-shot LND gRPC `Unavailable` fault on `track_payment_v2` so `PaymentTracker`
+        // must hit its real retry backoff loop and re-subscribe cleanly.
+        sim_lnd.arm_fail_next_track_payment("simulated transient LND track_payment_v2 unavailable");
         cch_actor.send_message(CchMessage::TrackingEvent(
             CchTrackingEvent::InvoiceChanged {
                 payment_hash: opp_hash,
@@ -4513,12 +4532,17 @@ impl Driver {
             },
         ))?;
         self.until(
-            "chaos CCH-delay: SendBTC subscribed to track_payment_v2",
+            "chaos CCH-delay: SendBTC subscribed to track_payment_v2 after Unavailable retry",
             |_| {
-                tick_rt(&rt, Duration::from_millis(10));
+                tick_rt(&rt, Duration::from_secs(2));
                 Ok(sim_lnd.has_payment_subscriber(&opp_hash).then_some(()))
             },
         )?;
+        ensure!(
+            sim_lnd.rpc_faults_injected() >= 1,
+            "expected SimLndBackend to inject at least one track_payment_v2 Unavailable fault"
+        );
+        self.coverage.hit("cch_lnd_rpc_unavailable_recovered");
         // First deliver a forged-preimage `PaymentChanged(Success)` directly to `CchActor` and
         // verify `CchOrderStateMachine` rejects `PreimageHashMismatch` without recording the bad
         // preimage (keeping `PaymentTracker`'s LND stream alive for the reordered delivery below).
@@ -4601,6 +4625,24 @@ impl Driver {
             tick_rt(&rt, Duration::from_millis(10));
         }
         drop(cch_handle);
+        // Exercise real SQLite WAL power-loss crash recovery on `CchOrderStore` and verify the
+        // persisted `opp_hash` order + preimage survive intact with zero intent corruption.
+        let _ = cch_disk.begin_power_loss();
+        drop(cch_store);
+        let _ = cch_disk.complete_power_loss();
+        cch_disk.clear();
+        let recovered_cch_store =
+            open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
+                .map_err(|e| anyhow::anyhow!(e))?;
+        let recovered_opp = recovered_cch_store
+            .get_cch_order(&opp_hash)
+            .map_err(|e| anyhow::anyhow!("CchOrder missing after WAL power-loss recovery: {e}"))?;
+        ensure!(
+            recovered_opp.payment_preimage == Some(opp_preimage),
+            "CchOrder preimage lost after WAL power-loss recovery: {:?}",
+            recovered_opp.status
+        );
+        self.coverage.hit("cch_sqlite_power_loss_recovered");
         self.coverage.hit("chaos_cch_source_and_tracker_eviction");
         self.run_seeded_cch_restart_accepted_probe(seed)?;
         Ok(())

@@ -676,11 +676,29 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
             self.state.write().unwrap().stage_pending_tx(tx);
             return Ok(hash.into());
         }
-        let committed = self.tx_mutator.submit_with_mutation(
-            &mut self.state.write().unwrap(),
-            tx,
-            Some(&self.signer_privkey),
-        )?;
+        let committed = self
+            .tx_mutator
+            .submit_with_mutation(
+                &mut self.state.write().unwrap(),
+                tx,
+                Some(&self.signer_privkey),
+            )
+            .map_err(|err| {
+                let msg = err.to_string();
+                if msg.contains("already consumed")
+                    || msg.contains("already spent")
+                    || msg.contains("Unknown")
+                {
+                    let rpc_err = serde_json::from_value(serde_json::json!({
+                        "code": -301,
+                        "message": format!("TransactionFailedToResolve: {msg}"),
+                    }))
+                    .expect("valid jsonrpc Error");
+                    RpcError::Rpc(rpc_err)
+                } else {
+                    err
+                }
+            })?;
         Ok(committed.hash().into())
     }
 }

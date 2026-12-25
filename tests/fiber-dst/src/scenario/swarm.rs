@@ -125,6 +125,11 @@ enum Admission {
         max_parts: u64,
         custom_records: Option<fnn::fiber_types::PaymentCustomRecords>,
     },
+    BuildRouterPending {
+        rx: oneshot::Receiver<Result<fnn::fiber::network::PaymentRouter, String>>,
+        max_parts: u64,
+        custom_records: Option<fnn::fiber_types::PaymentCustomRecords>,
+    },
     Submitted(oneshot::Receiver<Result<SendPaymentResponse, String>>),
     Accepted,
     Rejected,
@@ -1895,6 +1900,35 @@ impl Driver {
                             };
                             continue;
                         }
+                    } else if order.hold.is_none()
+                        && order.kind != Kind::Mpp
+                        && !order.amountless
+                        && order.max_fee_amount.is_none()
+                        && order.tlc_expiry_limit.is_none()
+                        && order.timeout.is_none()
+                        && payment.hash.as_ref()[1] % 10 == 3
+                    {
+                        if let Ok(router_rx) = self.runtime.request(order.from, |reply| {
+                            FiberActorCommand::BuildPaymentRouter(
+                                fnn::fiber::network::BuildRouterCommand {
+                                    amount: Some(order.amount),
+                                    udt_type_script: None,
+                                    hops_info: vec![fnn::fiber::network::HopRequire {
+                                        pubkey: self.runtime.peers[order.to],
+                                        channel_outpoint: None,
+                                    }],
+                                    final_tlc_expiry_delta: None,
+                                },
+                                reply,
+                            )
+                        }) {
+                            payment.admission = Admission::BuildRouterPending {
+                                rx: router_rx,
+                                max_parts,
+                                custom_records,
+                            };
+                            continue;
+                        }
                     }
                     let reply = self.runtime.request(order.from, |reply| {
                         FiberActorCommand::SendPayment(
@@ -2053,6 +2087,61 @@ impl Driver {
                         Err(oneshot::error::TryRecvError::Empty) => {}
                     }
                 }
+                if let Admission::BuildRouterPending { rx, .. } = &mut payment.admission {
+                    match rx.try_recv() {
+                        Ok(router_res) => {
+                            let Admission::BuildRouterPending {
+                                max_parts,
+                                custom_records,
+                                ..
+                            } = std::mem::replace(&mut payment.admission, Admission::Scheduled)
+                            else {
+                                unreachable!()
+                            };
+                            let order = &payment.order;
+                            if self.runtime.node_available(order.from) {
+                                let reply = match router_res {
+                                    Ok(router) => {
+                                        self.coverage.hit("in_wave_build_and_send_with_router");
+                                        self.runtime.request(order.from, |reply| {
+                                            FiberActorCommand::SendPaymentWithRouter(
+                                                fnn::fiber::payment::SendPaymentWithRouterCommand {
+                                                    router: router.router_hops,
+                                                    payment_hash: Some(payment.hash),
+                                                    invoice: Some(payment.invoice.clone()),
+                                                    custom_records,
+                                                    ..Default::default()
+                                                },
+                                                reply,
+                                            )
+                                        })?
+                                    }
+                                    Err(_) => self.runtime.request(order.from, |reply| {
+                                        FiberActorCommand::SendPayment(
+                                            SendPaymentCommand {
+                                                invoice: Some(payment.invoice.clone()),
+                                                amount: order.amountless.then_some(order.amount),
+                                                max_parts: Some(max_parts),
+                                                max_fee_rate: Some(5),
+                                                max_fee_amount: order.max_fee_amount,
+                                                custom_records,
+                                                tlc_expiry_limit: order.tlc_expiry_limit,
+                                                timeout: order.timeout,
+                                                ..Default::default()
+                                            },
+                                            reply,
+                                        )
+                                    })?,
+                                };
+                                payment.admission = Admission::Submitted(reply);
+                            }
+                        }
+                        Err(oneshot::error::TryRecvError::Closed) => {
+                            payment.admission = Admission::Scheduled;
+                        }
+                        Err(oneshot::error::TryRecvError::Empty) => {}
+                    }
+                }
                 if let Admission::Submitted(reply) = &mut payment.admission {
                     match reply.try_recv() {
                         Ok(Ok(result)) => {
@@ -2071,7 +2160,9 @@ impl Driver {
                 }
                 let session = if matches!(
                     payment.admission,
-                    Admission::Scheduled | Admission::DryRunPending { .. }
+                    Admission::Scheduled
+                        | Admission::DryRunPending { .. }
+                        | Admission::BuildRouterPending { .. }
                 ) {
                     None
                 } else {
@@ -2125,6 +2216,7 @@ impl Driver {
                     payment.admission,
                     Admission::Scheduled
                         | Admission::DryRunPending { .. }
+                        | Admission::BuildRouterPending { .. }
                         | Admission::Submitted(_)
                 );
                 let status_pending = match session {
