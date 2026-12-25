@@ -249,6 +249,11 @@ pub fn verify_payment_hash_index(store: &Store) -> Result<(), String> {
     store.simulation_verify_payment_hash_index()
 }
 
+/// Verify that every `ATTEMPT_CHANNEL_INDEX_PREFIX` row maps to an existing `Attempt`.
+pub fn verify_attempt_channel_index(store: &Store) -> Result<(), String> {
+    store.simulation_verify_attempt_channel_index()
+}
+
 /// Return all persisted invoice statuses sorted by payment hash.
 pub fn all_invoice_statuses(store: &Store) -> Vec<(Hash256, crate::invoice::CkbInvoiceStatus)> {
     store.simulation_all_invoice_statuses()

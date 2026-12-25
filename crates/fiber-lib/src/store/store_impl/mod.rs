@@ -843,6 +843,43 @@ impl Store {
         }
         Ok(())
     }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub(crate) fn simulation_verify_attempt_channel_index(&self) -> Result<(), String> {
+        use fiber_types::PaymentSessionKey;
+
+        for kv in self.collect_by_prefix(&[ATTEMPT_CHANNEL_INDEX_PREFIX]) {
+            if !matches!(kv.key.len(), 77 | 117) || !kv.value.is_empty() {
+                return Err(format!(
+                    "malformed ATTEMPT_CHANNEL_INDEX_PREFIX row: key_len={}, val_len={}",
+                    kv.key.len(),
+                    kv.value.len()
+                ));
+            }
+            let session_end = kv.key.len() - 8;
+            let session_key = PaymentSessionKey {
+                payment_hash: Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[37..69]).expect("32-byte payment hash"),
+                ),
+                upstream_tlc_key: (session_end == 109).then(|| UpstreamTlcKey {
+                    incoming_channel_id: Hash256::from(
+                        <[u8; 32]>::try_from(&kv.key[69..101]).expect("32-byte upstream channel"),
+                    ),
+                    incoming_tlc_id: u64::from_le_bytes(
+                        kv.key[101..109].try_into().expect("8-byte upstream TLC"),
+                    ),
+                }),
+            };
+            let attempt_id =
+                u64::from_le_bytes(kv.key[session_end..].try_into().expect("8-byte attempt id"));
+            if self.get_attempt(session_key, attempt_id).is_none() {
+                return Err(format!(
+                    "orphan ATTEMPT_CHANNEL_INDEX_PREFIX row for missing attempt ({session_key:?}, {attempt_id})"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Open a store at `path`, running auto-migration with auto-confirm.

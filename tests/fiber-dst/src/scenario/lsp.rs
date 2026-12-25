@@ -5134,6 +5134,7 @@ impl Driver {
             },
         )?;
         if armed_rbf {
+            self.coverage.hit("lsp_watchtower_definitive_rbf_recovered");
             self.coverage
                 .record_fired("lsp_watchtower_definitive_rbf_recovered", 1);
         }

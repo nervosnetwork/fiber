@@ -1768,6 +1768,38 @@ impl Driver {
                     if order.tlc_expiry_limit.is_some() || order.timeout.is_some() {
                         self.coverage.hit("swarm_variant_expiry_timeout");
                     }
+                    // On ~10% of non-hold orders, fire a live `dry_run: true` SendPayment RPC
+                    // right before the real submission to exercise all `is_dry_run()` guards
+                    // against live NetworkGraph / PaymentHistory / in-flight balances and verify
+                    // zero ghost PaymentSession rows are persisted.
+                    if order.hold.is_none()
+                        && order.max_fee_amount.is_none()
+                        && payment.hash.as_ref()[1].is_multiple_of(10)
+                    {
+                        if let Ok(dry_rx) = self.runtime.request(order.from, |reply| {
+                            FiberActorCommand::SendPayment(
+                                SendPaymentCommand {
+                                    invoice: Some(payment.invoice.clone()),
+                                    amount: order.amountless.then_some(order.amount),
+                                    max_parts: Some(max_parts),
+                                    max_fee_rate: Some(5),
+                                    dry_run: true,
+                                    ..Default::default()
+                                },
+                                reply,
+                            )
+                        }) {
+                            drop(dry_rx);
+                            if let Ok(store) = self.runtime.store(order.from) {
+                                ensure!(
+                                    store.get_payment_session(payment.hash).is_none(),
+                                    "dry_run SendPayment persisted ghost PaymentSession for {}",
+                                    payment.hash
+                                );
+                            }
+                            self.coverage.hit("in_wave_dry_run_checked");
+                        }
+                    }
                     let reply = self.runtime.request(order.from, |reply| {
                         FiberActorCommand::SendPayment(
                             SendPaymentCommand {

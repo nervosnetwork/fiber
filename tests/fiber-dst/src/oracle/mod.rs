@@ -1731,6 +1731,8 @@ fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
     }
     simulation::verify_payment_hash_index(store)
         .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} payment-hash index: {err}"))?;
+    simulation::verify_attempt_channel_index(store)
+        .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} attempt-channel index: {err}"))?;
     audit_payment_sessions_no_invalid_onion(store, label)?;
     audit_no_orphan_hold_tlcs(store, &all_channels, label)?;
     audit_invoice_settlement_integrity(store, &all_channels, label)?;

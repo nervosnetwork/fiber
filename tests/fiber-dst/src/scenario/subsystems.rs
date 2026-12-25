@@ -4519,6 +4519,29 @@ impl Driver {
                 Ok(sim_lnd.has_payment_subscriber(&opp_hash).then_some(()))
             },
         )?;
+        // First emit a forged-preimage `Succeeded` event and verify `CchOrderStateMachine`
+        // rejects `PreimageHashMismatch` without recording the bad preimage.
+        let mut forged_bytes: [u8; 32] = opp_preimage.into();
+        forged_bytes[0] ^= 0xff;
+        sim_lnd.emit_payment_update(
+            opp_hash,
+            lnd_lnrpc::payment::PaymentStatus::Succeeded,
+            Some(Hash256::from(forged_bytes)),
+        );
+        for _ in 0..(delay_ticks + 2) {
+            let _ = sim_lnd.tick_events();
+            tick_rt(&rt, Duration::from_millis(10));
+        }
+        let opp_before_real = cch_store
+            .get_cch_order(&opp_hash)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        ensure!(
+            opp_before_real.payment_preimage.is_none(),
+            "CchOrderStateMachine accepted forged LND preimage for {opp_hash}: {:?}",
+            opp_before_real.payment_preimage
+        );
+        self.coverage.hit("cch_lnd_forged_preimage_rejected");
+
         sim_lnd.emit_payment_update(opp_hash, lnd_lnrpc::payment::PaymentStatus::InFlight, None);
         sim_lnd.emit_payment_update(
             opp_hash,
