@@ -69,6 +69,7 @@ struct InWaveChainFaultBurst {
     start: Duration,
     end: Duration,
     tower: usize,
+    is_node: bool,
     fault: crate::chain_fault::ChainFault,
     armed: bool,
     healed: bool,
@@ -104,7 +105,8 @@ impl InWaveChainFaultScheduler {
             let start = now + Duration::from_millis(slot_start + jitter);
             let duration_ms = rng.random_range(10..=30u64);
             let end = start + Duration::from_millis(duration_ms);
-            let tower = if shared_external_tower {
+            let is_node = idx % 2 == 1;
+            let tower = if !is_node && shared_external_tower {
                 0
             } else {
                 rng.random_range(0..node_count)
@@ -123,6 +125,7 @@ impl InWaveChainFaultScheduler {
                 start,
                 end,
                 tower,
+                is_node,
                 fault,
                 armed: false,
                 healed: false,
@@ -142,21 +145,43 @@ impl InWaveChainFaultScheduler {
         })
     }
 
-    fn total_hits(runtime: &Harness, tower: usize) -> usize {
-        runtime.tower_hits.get(tower).map_or(0, Vec::len)
+    fn total_hits(runtime: &Harness, idx: usize, is_node: bool) -> usize {
+        if is_node {
+            runtime.chain_hits.get(idx).map_or(0, Vec::len)
+        } else {
+            runtime.tower_hits.get(idx).map_or(0, Vec::len)
+        }
     }
 
-    fn apply(runtime: &Harness, tower: usize, fault: crate::chain_fault::ChainFault) {
-        if let Some(t) = runtime.watchtowers.as_ref().and_then(|w| w.get(tower)) {
+    fn apply(
+        runtime: &Harness,
+        idx: usize,
+        is_node: bool,
+        fault: crate::chain_fault::ChainFault,
+    ) {
+        if is_node {
+            if let Some(access) = runtime.chain_access.get(idx) {
+                access.set(fault);
+            }
+        } else if let Some(t) = runtime.watchtowers.as_ref().and_then(|w| w.get(idx)) {
             t.access.set(fault);
         }
     }
 
-    fn nudge(runtime: &Harness, tower: usize) {
-        if let Some(actor) = runtime
+    fn nudge(runtime: &Harness, idx: usize, is_node: bool) {
+        if is_node {
+            if let Some(node) = runtime.nodes.borrow().get(idx).and_then(|n| n.node.as_ref()) {
+                let _ = crate::host::send(
+                    &node.actor,
+                    fnn::fiber::NetworkActorMessage::new_command(
+                        fnn::fiber::FiberActorCommand::CheckChannelsShutdown,
+                    ),
+                );
+            }
+        } else if let Some(actor) = runtime
             .watchtowers
             .as_ref()
-            .and_then(|w| w.get(tower))
+            .and_then(|w| w.get(idx))
             .and_then(|t| t.actor.borrow().clone())
         {
             let _ = crate::host::send(&actor, fnn::watchtower::WatchtowerMessage::PeriodicCheck);
@@ -168,11 +193,12 @@ impl InWaveChainFaultScheduler {
         for burst in &mut self.bursts {
             if !burst.armed && now >= burst.start && now < burst.end {
                 burst.armed = true;
-                burst.hits_before = Self::total_hits(runtime, burst.tower);
-                Self::apply(runtime, burst.tower, burst.fault);
-                Self::nudge(runtime, burst.tower);
+                burst.hits_before = Self::total_hits(runtime, burst.tower, burst.is_node);
+                Self::apply(runtime, burst.tower, burst.is_node, burst.fault);
+                Self::nudge(runtime, burst.tower, burst.is_node);
                 runtime.note(format_args!(
-                    "in-wave watchtower CKB fault armed tower={} fault={:?} dur={}ms",
+                    "in-wave {} CKB fault armed idx={} fault={:?} dur={}ms",
+                    if burst.is_node { "node" } else { "watchtower" },
                     burst.tower,
                     burst.fault,
                     burst.end.saturating_sub(burst.start).as_millis()
@@ -182,11 +208,14 @@ impl InWaveChainFaultScheduler {
                 Self::apply(
                     runtime,
                     burst.tower,
+                    burst.is_node,
                     crate::chain_fault::ChainFault::Healthy,
                 );
                 runtime.note(format_args!(
-                    "in-wave watchtower CKB fault healed tower={} fault={:?}",
-                    burst.tower, burst.fault
+                    "in-wave {} CKB fault healed idx={} fault={:?}",
+                    if burst.is_node { "node" } else { "watchtower" },
+                    burst.tower,
+                    burst.fault
                 ));
             }
         }
@@ -197,12 +226,17 @@ impl InWaveChainFaultScheduler {
 
     fn observe_after_step(&mut self, runtime: &Harness, coverage: &crate::oracle::CoverageTracker) {
         for burst in &mut self.bursts {
-            if burst.armed && Self::total_hits(runtime, burst.tower) > burst.hits_before {
+            if burst.armed
+                && Self::total_hits(runtime, burst.tower, burst.is_node) > burst.hits_before
+            {
                 if !self.fired_any {
                     self.fired_any = true;
                 }
                 coverage.hit("in_wave_ckb_chain_fault");
-                burst.hits_before = Self::total_hits(runtime, burst.tower);
+                if burst.is_node {
+                    coverage.hit("in_wave_node_ckb_chain_fault");
+                }
+                burst.hits_before = Self::total_hits(runtime, burst.tower, burst.is_node);
             }
         }
     }
@@ -214,11 +248,14 @@ impl InWaveChainFaultScheduler {
                 Self::apply(
                     runtime,
                     burst.tower,
+                    burst.is_node,
                     crate::chain_fault::ChainFault::Healthy,
                 );
                 runtime.note(format_args!(
-                    "in-wave watchtower CKB fault healed tower={} fault={:?}",
-                    burst.tower, burst.fault
+                    "in-wave {} CKB fault healed idx={} fault={:?}",
+                    if burst.is_node { "node" } else { "watchtower" },
+                    burst.tower,
+                    burst.fault
                 ));
             }
         }

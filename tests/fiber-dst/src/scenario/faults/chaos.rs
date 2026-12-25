@@ -1404,7 +1404,8 @@ impl Chaos {
         if action == 4 {
             let busy_nodes: Vec<usize> = (0..harness.peers.len())
                 .filter(|&node| {
-                    self.node_can_fault(harness, node) && node_has_active_traffic(harness, node)
+                    self.node_can_fault_for(harness, node, FaultCategory::Mailbox)
+                        && node_has_active_traffic(harness, node)
                 })
                 .collect();
             if let Some(node) = busy_nodes.into_iter().choose(&mut self.rng) {
@@ -1837,7 +1838,8 @@ impl Chaos {
     ) -> Result<bool> {
         let candidates: Vec<_> = (0..harness.peers.len())
             .filter(|&node| {
-                self.node_can_fault(harness, node) && node_has_active_traffic(harness, node)
+                self.node_can_fault_for(harness, node, FaultCategory::Storage)
+                    && node_has_active_traffic(harness, node)
             })
             .collect();
         let Some(rng) = &mut self.storage_chaos_rng else {
@@ -1954,7 +1956,7 @@ impl Chaos {
             nodes
                 .into_iter()
                 .filter_map(|hub| {
-                    if !self.node_can_fault(harness, hub) {
+                    if !self.node_can_fault_for(harness, hub, FaultCategory::Partition) {
                         return None;
                     }
                     let incident: Vec<(usize, usize)> = harness

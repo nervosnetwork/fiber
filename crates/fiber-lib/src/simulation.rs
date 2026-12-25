@@ -408,6 +408,11 @@ pub(crate) async fn before_actor_message(actor: ActorId) {
 pub trait SimulatedChainClientHook: Send + Sync + std::fmt::Debug {
     /// Called before executing a simulated CKB client RPC request.
     async fn before_client_request(&self, request: &'static str) -> anyhow::Result<()>;
+
+    /// Simulated indexer lag in blocks (0 = no lag).
+    fn indexer_lag_blocks(&self) -> u64 {
+        0
+    }
 }
 
 /// An armed pause in the simulated channel or payment data plane.

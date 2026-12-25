@@ -816,7 +816,13 @@ impl LivenessOracle {
             for (inv_hash, inv_status) in simulation::all_invoice_statuses(&store) {
                 check_invoice_liveness(&store, &label, inv_hash, inv_status)?;
             }
-            audit_watchtower_preimage_preservation(harness, &store, &label)?;
+            audit_watchtower_preimage_preservation(
+                harness,
+                &store,
+                &store,
+                &NodeId::local(),
+                &label,
+            )?;
             audit_node_network_graph_closed_channels(harness, node, name, &store)?;
         }
 
@@ -2663,6 +2669,7 @@ impl HostedChannelConservationOracle {
         let deliveries = lsp_meta.list_lsp_payment_deliveries().map_err(|err| {
             anyhow::anyhow!("HostedChannelConservationOracle: list_lsp_payment_deliveries: {err}")
         })?;
+        let lsp_pubkey = harness.peers[lsp_node];
         for delivery in deliveries {
             if !delivery.status.is_final() {
                 continue;
@@ -2681,6 +2688,20 @@ impl HostedChannelConservationOracle {
                         ))
                         .cloned()
                 });
+            let upstream_fulfilled = received.contains_key(&(
+                delivery_key.incoming_channel_id,
+                lsp_pubkey,
+                delivery_key.incoming_tlc_id,
+            )) || ChannelActorStateStore::get_onchain_tlc_settlement(
+                &lsp_store,
+                &delivery_key.incoming_channel_id,
+                fnn::fiber_types::TLCId::Received(delivery_key.incoming_tlc_id),
+                &delivery.payment_hash,
+            )
+            .is_some_and(|r| r.preimage.is_some())
+                || upstream_tlc.as_ref().is_some_and(|tlc| {
+                    tlc_is_fulfilled(&lsp_store, &delivery_key.incoming_channel_id, tlc)
+                });
             match &delivery.status {
                 LspPaymentDeliveryStatus::Succeeded => {
                     if downstream_status != Some(PaymentStatus::Success) {
@@ -2693,18 +2714,16 @@ impl HostedChannelConservationOracle {
                             delivery_key.incoming_tlc_id,
                         );
                     }
-                    if let Some(tlc) = upstream_tlc.as_ref() {
-                        if !tlc_is_fulfilled(&lsp_store, &delivery_key.incoming_channel_id, tlc) {
-                            coverage.record_never_violation("never:balance_conservation_violation");
-                            bail!(
-                                "HostedChannelConservationOracle: finalized Succeeded LSP delivery {} (tenant={}, upstream=({},{})) has unfulfilled upstream TLC ({:?}) — uncompensated LSP loss",
-                                delivery.payment_hash,
-                                delivery.tenant_id,
-                                delivery_key.incoming_channel_id,
-                                delivery_key.incoming_tlc_id,
-                                tlc.removed_reason,
-                            );
-                        }
+                    if !upstream_fulfilled {
+                        coverage.record_never_violation("never:balance_conservation_violation");
+                        bail!(
+                            "HostedChannelConservationOracle: finalized Succeeded LSP delivery {} (tenant={}, upstream=({},{})) has unfulfilled upstream TLC ({:?}) — uncompensated LSP loss",
+                            delivery.payment_hash,
+                            delivery.tenant_id,
+                            delivery_key.incoming_channel_id,
+                            delivery_key.incoming_tlc_id,
+                            upstream_tlc.as_ref().and_then(|t| t.removed_reason.as_ref()),
+                        );
                     }
                 }
                 LspPaymentDeliveryStatus::Failed { reason } => {
@@ -2718,17 +2737,15 @@ impl HostedChannelConservationOracle {
                             delivery_key.incoming_tlc_id,
                         );
                     }
-                    if let Some(tlc) = upstream_tlc.as_ref() {
-                        if tlc_is_fulfilled(&lsp_store, &delivery_key.incoming_channel_id, tlc) {
-                            coverage.record_never_violation("never:balance_conservation_violation");
-                            bail!(
-                                "HostedChannelConservationOracle: finalized Failed LSP delivery {} (tenant={}, upstream=({},{}), reason={reason}) has fulfilled upstream TLC — LSP retained sender funds without paying tenant",
-                                delivery.payment_hash,
-                                delivery.tenant_id,
-                                delivery_key.incoming_channel_id,
-                                delivery_key.incoming_tlc_id,
-                            );
-                        }
+                    if upstream_fulfilled {
+                        coverage.record_never_violation("never:balance_conservation_violation");
+                        bail!(
+                            "HostedChannelConservationOracle: finalized Failed LSP delivery {} (tenant={}, upstream=({},{}), reason={reason}) has fulfilled upstream TLC — LSP retained sender funds without paying tenant",
+                            delivery.payment_hash,
+                            delivery.tenant_id,
+                            delivery_key.incoming_channel_id,
+                            delivery_key.incoming_tlc_id,
+                        );
                     }
                 }
                 _ => {}
@@ -2833,7 +2850,6 @@ impl WatchtowerWatchSetOracle {
                 .map(|(_, data)| (data.channel_id, data))
                 .collect();
             let node_store = harness.store(node)?;
-            let mut has_closing_channel = false;
             for state in node_store.get_all_channel_states() {
                 let channel_id = state.get_id();
                 if state.state == ChannelState::ChannelReady {
@@ -2858,7 +2874,6 @@ impl WatchtowerWatchSetOracle {
                     ChannelState::ShuttingDown(flags)
                         if flags.contains(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION)
                 ) {
-                    has_closing_channel = true;
                     ensure!(
                         watched_map.contains_key(&channel_id),
                         "WatchtowerWatchSetOracle: node {} closing channel {channel_id} ({:?}) was prematurely removed from {} watchtower store before on-chain settlement completed",
@@ -2885,13 +2900,13 @@ impl WatchtowerWatchSetOracle {
                     );
                 }
             }
-            if has_closing_channel {
-                audit_watchtower_preimage_preservation(
-                    harness,
-                    &node_store,
-                    &format!("node {}", NAMES[node]),
-                )?;
-            }
+            audit_watchtower_preimage_preservation(
+                harness,
+                &node_store,
+                &tower_store,
+                &owner_node_id,
+                &format!("node {}", NAMES[node]),
+            )?;
             if harness.lsp_node == Some(node) {
                 use fnn::lsp::TenantRegistryStore;
                 let lsp_meta = node_store.namespaced(NodeNamespace::lsp_metadata());
@@ -3070,22 +3085,33 @@ fn audit_watchtower_channel_parity(
 ///    with `None` by a combined terminal settlement).
 fn audit_watchtower_preimage_preservation(
     harness: &Harness,
-    store: &Store,
+    channel_store: &Store,
+    watchtower_store: &Store,
+    owner_node_id: &NodeId,
     scope: &str,
 ) -> Result<()> {
-    for state in store.get_all_channel_states() {
+    for state in channel_store.get_all_channel_states() {
         if !state.is_closed() {
             continue;
         }
         let channel_id = state.get_id();
         for tlc in state.tlc_state.all_tlcs() {
             let Some(receipt) = WatchtowerStore::get_onchain_tlc_settlement(
-                store,
+                channel_store,
                 &NodeId::local(),
                 &channel_id,
                 tlc.tlc_id,
                 &tlc.payment_hash,
-            ) else {
+            )
+            .or_else(|| {
+                WatchtowerStore::get_onchain_tlc_settlement(
+                    watchtower_store,
+                    owner_node_id,
+                    &channel_id,
+                    tlc.tlc_id,
+                    &tlc.payment_hash,
+                )
+            }) else {
                 continue;
             };
             if let Some(preimage) = receipt.preimage {
@@ -3096,23 +3122,26 @@ fn audit_watchtower_preimage_preservation(
                     tlc.tlc_id,
                     tlc.payment_hash
                 );
-            } else if let Some(watch_preimage) =
-                store.get_watch_preimage(&NodeId::local(), &tlc.payment_hash)
+            } else if let Some(watch_preimage) = watchtower_store
+                .get_watch_preimage(owner_node_id, &tlc.payment_hash)
+                .or_else(|| channel_store.get_preimage(&tlc.payment_hash))
             {
-                // If the on-chain settlement tx itself revealed `watch_preimage` in its witness,
+                // If the on-chain settlement tx itself revealed `watch_preimage` in any witness,
                 // recording `preimage: None` indicates a dropped/overwritten preimage proof!
                 if let Some(tx) = harness.chain.confirmed_transaction(receipt.tx_hash) {
-                    if let Some(w0) = tx.witnesses().get(0) {
-                        let raw = w0.raw_data();
-                        let needle: &[u8] = watch_preimage.as_ref();
-                        let witness_has_preimage = raw.windows(needle.len()).any(|w| w == needle);
-                        ensure!(
-                            !witness_has_preimage,
-                            "WatchtowerPreimagePreservationOracle: {scope} channel {channel_id} tlc {:?} settlement tx {} contains preimage in witness but receipt recorded preimage=None",
-                            tlc.tlc_id,
-                            receipt.tx_hash
-                        );
-                    }
+                    let needle: &[u8] = watch_preimage.as_ref();
+                    let witness_has_preimage = tx.witnesses().into_iter().any(|witness| {
+                        witness
+                            .raw_data()
+                            .windows(needle.len())
+                            .any(|win| win == needle)
+                    });
+                    ensure!(
+                        !witness_has_preimage,
+                        "WatchtowerPreimagePreservationOracle: {scope} channel {channel_id} tlc {:?} settlement tx {} contains preimage in witness but receipt recorded preimage=None",
+                        tlc.tlc_id,
+                        receipt.tx_hash
+                    );
                 }
             }
         }

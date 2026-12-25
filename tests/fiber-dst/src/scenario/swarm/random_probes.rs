@@ -244,7 +244,7 @@ impl Driver {
     ) -> Result<()> {
         let amount: u128 = 50_000;
         let min_bal: u128 = 500_000;
-        let live: Vec<&Edge> = edges
+        let live: Vec<Edge> = edges
             .iter()
             .filter(|edge| {
                 !excluded.contains(&edge.channel)
@@ -252,6 +252,7 @@ impl Driver {
                         .runtime
                         .channel_online(edge.sender, edge.receiver, &edge.channel)
             })
+            .cloned()
             .collect();
 
         // Part 1: Manual hold invoice -> payee crash/restart -> SettleInvoice (#4, #5)
@@ -801,6 +802,45 @@ impl Driver {
             NAMES[closer], NAMES[peer]
         ));
 
+        // Boundary test: reject cooperative shutdown with fee_rate below commitment_fee_rate,
+        // verifying the channel stays ChannelReady with no persisted local_shutdown_info.
+        let bad_fee_reply = self.runtime.request(closer, |reply| {
+            fnn::fiber::FiberActorCommand::ControlFiberChannel(
+                fnn::fiber::channel::ChannelCommandWithId {
+                    channel_id: ch,
+                    command: fnn::fiber::channel::ChannelCommand::Shutdown(
+                        fnn::fiber::channel::ShutdownCommand {
+                            close_script: None,
+                            fee_rate: Some(ckb_types::core::FeeRate(1)),
+                            force: false,
+                        },
+                        reply,
+                    ),
+                },
+            )
+        })?;
+        let bad_fee_res = self.reply("random coop-close-reorg low fee_rate reject", bad_fee_reply);
+        ensure!(
+            bad_fee_res.is_err(),
+            "random coop-close-reorg: fee_rate=1 should be rejected below commitment fee rate"
+        );
+        ensure!(
+            self.runtime
+                .channel(closer, &ch)
+                .is_some_and(|st| st.state == fnn::fiber::ChannelState::ChannelReady
+                    && st.local_shutdown_info.is_none()),
+            "random coop-close-reorg: rejected low fee_rate mutated channel state"
+        );
+        self.coverage.hit("coop_close_low_fee_rate_rejected");
+
+        // Build a deterministic non-default close_script and elevated fee_rate.
+        let custom_args: [u8; 20] = rng.random();
+        let custom_close_script = fnn::ckb::contracts::get_script_by_contract(
+            fnn::ckb::contracts::Contract::Secp256k1Lock,
+            &custom_args,
+        );
+        let elevated_fee_rate = 2000u64 + rng.random_range(0..=1000u64);
+
         self.runtime.chain_access[closer].set_for(
             crate::chain_fault::ChainEndpoint::Actor,
             "CreateTxTracer",
@@ -812,8 +852,8 @@ impl Driver {
                     channel_id: ch,
                     command: fnn::fiber::channel::ChannelCommand::Shutdown(
                         fnn::fiber::channel::ShutdownCommand {
-                            close_script: None,
-                            fee_rate: None,
+                            close_script: Some(custom_close_script.clone()),
+                            fee_rate: Some(ckb_types::core::FeeRate(elevated_fee_rate)),
                             force: false,
                         },
                         reply,
@@ -842,6 +882,17 @@ impl Driver {
             );
             Ok(committed.then_some(tx_hash))
         })?;
+        if let Some(close_tx) = self.runtime.chain.confirmed_transaction(close_tx_hash) {
+            let pays_custom_script = close_tx
+                .outputs()
+                .into_iter()
+                .any(|out| out.lock() == custom_close_script);
+            ensure!(
+                pays_custom_script,
+                "random coop-close-reorg: closing tx {close_tx_hash} did not pay to requested custom close_script"
+            );
+            self.coverage.hit("coop_close_custom_script_settled");
+        }
 
         self.scan_onchain([closer])?;
         for _ in 0..8 {
@@ -973,7 +1024,7 @@ impl Driver {
     ) -> Result<()> {
         let amount: u128 = 100_000;
         let min_bal: u128 = 1_000_000;
-        let live: Vec<&Edge> = edges
+        let mut live: Vec<Edge> = edges
             .iter()
             .filter(|edge| {
                 !excluded.contains(&edge.channel)
@@ -981,6 +1032,7 @@ impl Driver {
                         .runtime
                         .channel_online(edge.sender, edge.receiver, &edge.channel)
             })
+            .cloned()
             .collect();
         let direct: BTreeSet<_> = live.iter().map(|e| link(e.sender, e.receiver)).collect();
         let mut pairs: Vec<(usize, usize, usize, Hash256, Hash256)> = Vec::new();
@@ -1023,8 +1075,12 @@ impl Driver {
                 {
                     return Ok(());
                 }
-                let cu = self.public_edge(p, r, FUNDING_AMOUNT, 0)?.channel;
-                let cd = self.public_edge(r, t, FUNDING_AMOUNT, 0)?.channel;
+                let cu_edge = self.public_edge(p, r, FUNDING_AMOUNT, 0)?;
+                let cd_edge = self.public_edge(r, t, FUNDING_AMOUNT, 0)?;
+                let cu = cu_edge.channel;
+                let cd = cd_edge.channel;
+                live.push(cu_edge);
+                live.push(cd_edge);
                 (p, r, t, cu, cd)
             };
         self.start_watchtowers([payer, relay])?;

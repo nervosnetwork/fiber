@@ -68,7 +68,8 @@ struct MutatorInner {
     rng: StdRng,
     stats: TxMutatorStats,
     spam_outpoints: BTreeSet<OutPoint>,
-    prefix_spam_emitted: usize,
+    funding_prefix_spam_emitted: usize,
+    commitment_prefix_spam_emitted: usize,
 }
 
 impl Default for MutatorInner {
@@ -78,7 +79,8 @@ impl Default for MutatorInner {
             rng: StdRng::seed_from_u64(0),
             stats: TxMutatorStats::default(),
             spam_outpoints: BTreeSet::new(),
-            prefix_spam_emitted: 0,
+            funding_prefix_spam_emitted: 0,
+            commitment_prefix_spam_emitted: 0,
         }
     }
 }
@@ -112,7 +114,8 @@ impl OnChainTxMutator {
         guard.rng = StdRng::from_seed(seed_bytes);
         guard.stats = TxMutatorStats::default();
         guard.spam_outpoints.clear();
-        guard.prefix_spam_emitted = 0;
+        guard.funding_prefix_spam_emitted = 0;
+        guard.commitment_prefix_spam_emitted = 0;
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -295,11 +298,16 @@ impl OnChainTxMutator {
 
         let should_emit = {
             let mut guard = self.inner.lock().expect("tx mutator lock");
-            // Guarantee at least 1 prefix-spam emission per enabled run, then 35% thereafter
-            // (capped at 12 per run so chain state stays lean).
-            if guard.prefix_spam_emitted >= 12 {
+            // Maintain independent budgets for funding vs commitment prefix spam (6 each)
+            // so early funding bursts never starve `companion_commitment_prefix_spam`.
+            let emitted = if is_commitment {
+                guard.commitment_prefix_spam_emitted
+            } else {
+                guard.funding_prefix_spam_emitted
+            };
+            if emitted >= 6 {
                 false
-            } else if guard.prefix_spam_emitted == 0 {
+            } else if emitted == 0 {
                 true
             } else {
                 guard.rng.random_bool(0.35)
@@ -338,7 +346,11 @@ impl OnChainTxMutator {
             Ok(()) => {
                 let mut guard = self.inner.lock().expect("tx mutator lock");
                 guard.spam_outpoints.insert(spam_outpoint);
-                guard.prefix_spam_emitted += 1;
+                if is_commitment {
+                    guard.commitment_prefix_spam_emitted += 1;
+                } else {
+                    guard.funding_prefix_spam_emitted += 1;
+                }
                 guard.stats.record(kind, true);
             }
             Err(_) => {

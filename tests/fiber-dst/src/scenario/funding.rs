@@ -18,7 +18,7 @@ use super::{Driver, FUNDING_AMOUNT};
 mod parallel;
 mod serial;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Edge {
     pub sender: usize,
     pub receiver: usize,

@@ -202,6 +202,10 @@ impl SimulatedChainClientHook for SimulatedChainAccess {
     async fn before_client_request(&self, request: &'static str) -> anyhow::Result<()> {
         self.before(ChainEndpoint::Client, request).await
     }
+
+    fn indexer_lag_blocks(&self) -> u64 {
+        SimulatedChainAccess::indexer_lag_blocks(self)
+    }
 }
 
 #[async_trait::async_trait]

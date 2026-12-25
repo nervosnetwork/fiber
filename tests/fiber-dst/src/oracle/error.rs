@@ -119,6 +119,7 @@ pub(super) struct LogSecrets {
     registered_hex: HashMap<[u8; 32], Vec<usize>>,
     other: Vec<usize>,
     pub(super) logged_hex: HashSet<[u8; 32]>,
+    pub(super) logged_long_hex: Vec<String>,
 }
 
 pub(super) fn decode_64_hex(hex: &[u8]) -> Option<[u8; 32]> {
@@ -147,14 +148,21 @@ impl LogSecrets {
         let mut has_long_hex_run = false;
         if rendered.len() >= 64 {
             for token in rendered.as_bytes().split(|byte| !byte.is_ascii_hexdigit()) {
-                has_long_hex_run |= token.len() > 64;
+                if token.len() > 64 {
+                    has_long_hex_run = true;
+                    if self.logged_long_hex.len() < 4096 {
+                        if let Ok(s) = std::str::from_utf8(token) {
+                            self.logged_long_hex.push(s.to_ascii_lowercase());
+                        }
+                    }
+                }
                 if let Some(bytes) = decode_64_hex(token) {
                     self.logged_hex.insert(bytes);
                     if let Some(indices) = self.registered_hex.get(&bytes) {
                         let matching = indices
                             .iter()
                             .copied()
-                            .find(|&index| self.registered[index].1.as_bytes() == token);
+                            .find(|&index| self.registered[index].1.as_bytes().eq_ignore_ascii_case(token));
                         first = first.into_iter().chain(matching).min();
                     }
                 }
@@ -331,9 +339,14 @@ impl ErrorOracle {
         {
             let logged = self.secrets.lock().expect("log secrets lock");
             for (label, secret_hex) in &secrets {
-                if secret_hex.bytes().all(|byte| !byte.is_ascii_uppercase())
-                    && decode_64_hex(secret_hex.as_bytes())
-                        .is_some_and(|bytes| logged.logged_hex.contains(&bytes))
+                let lower = secret_hex.to_ascii_lowercase();
+                if decode_64_hex(lower.as_bytes())
+                    .is_some_and(|bytes| logged.logged_hex.contains(&bytes))
+                    || (!lower.is_empty()
+                        && logged
+                            .logged_long_hex
+                            .iter()
+                            .any(|blob| blob.contains(lower.as_str())))
                 {
                     coverage.record_never_violation("never:secret_hygiene_violation");
                     bail!(

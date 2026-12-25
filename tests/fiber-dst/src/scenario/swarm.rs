@@ -259,6 +259,8 @@ enum InWaveForceCloseState {
 pub(super) struct InWaveChaosScheduler {
     rng: StdRng,
     edges: Vec<(usize, usize, Hash256, Hash256)>,
+    hot_link: Option<(usize, usize)>,
+    hot_ramp_ticks: usize,
     update_state: InWaveUpdateState,
     disabled_channels: BTreeSet<(usize, Hash256)>,
     offer_state: InWaveOfferState,
@@ -271,7 +273,12 @@ pub(super) struct InWaveChaosScheduler {
 }
 
 impl InWaveChaosScheduler {
-    pub(super) fn new(seed: u64, edges: &[Edge]) -> Self {
+    pub(super) fn new(
+        seed: u64,
+        edges: &[Edge],
+        hot_link: Option<(usize, usize)>,
+        hot_ramp_ticks: usize,
+    ) -> Self {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x696e_7761_7665_6368);
         let update_tick = rng.random_range(2..=8);
         let offer_tick = rng.random_range(3..=10);
@@ -282,6 +289,8 @@ impl InWaveChaosScheduler {
                 .iter()
                 .map(|e| (e.sender, e.receiver, e.channel, e.funding_tx))
                 .collect(),
+            hot_link: hot_link.map(|(a, b)| (a.min(b), a.max(b))),
+            hot_ramp_ticks,
             update_state: InWaveUpdateState::Idle {
                 next_tick: update_tick,
             },
@@ -583,7 +592,8 @@ impl InWaveChaosScheduler {
                             .copied()
                             .filter_map(|(s, r, ch, ftx)| {
                                 let key = (s.min(r), s.max(r));
-                                if online_per_link.get(&key).copied().unwrap_or(0) < 2
+                                if (tick < self.hot_ramp_ticks && self.hot_link == Some(key))
+                                    || online_per_link.get(&key).copied().unwrap_or(0) < 2
                                     || self.disabled_channels.contains(&(s, ch))
                                     || update_ch == Some(ch)
                                     || !driver.runtime.channel_online(s, r, &ch)

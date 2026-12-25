@@ -1475,6 +1475,27 @@ impl MockCkbChainClient {
             simulation_hook: None,
         }
     }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    fn visible_tip_limit(&self, state: &MockChainState) -> Option<u64> {
+        let lag = self
+            .simulation_hook
+            .as_ref()
+            .map_or(0, |hook| hook.indexer_lag_blocks());
+        if lag == 0 {
+            return None;
+        }
+        let tip = state
+            .txs
+            .values()
+            .filter_map(|resp| match resp.tx_status {
+                TxStatus::Committed(number, _, _) => Some(number),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        Some(tip.saturating_sub(lag))
+    }
 }
 
 #[async_trait::async_trait]
@@ -1486,6 +1507,8 @@ impl CkbChainClient for MockCkbChainClient {
         }
         let hash: Hash256 = hash.into();
         let state = self.state.read().unwrap();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let visible_tip = self.visible_tip_limit(&state);
         // Match real CkbRpcClient::get_transaction (`only_committed = true`): skip tx-pool
         // states (`Pending`, `Proposed`, `Rejected`) and return `TxStatus::Unknown`.
         Ok(state
@@ -1495,6 +1518,12 @@ impl CkbChainClient for MockCkbChainClient {
                 let TxStatus::Committed(number, block_hash, index) = &response.tx_status else {
                     return None;
                 };
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if let Some(limit) = visible_tip {
+                    if *number > limit {
+                        return None;
+                    }
+                }
                 Some(ckb_jsonrpc_types::TransactionWithStatusResponse {
                     transaction: response
                         .transaction
@@ -1573,7 +1602,12 @@ impl CkbChainClient for MockCkbChainClient {
         let state = self.state.read().unwrap();
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
         if let Some(driver) = state.driver.as_ref().filter(|driver| driver.is_active()) {
-            return Ok(driver.query_cells(&state, &search_key, order, limit, after));
+            let mut page = driver.query_cells(&state, &search_key, order, limit, after);
+            if let Some(visible_tip) = self.visible_tip_limit(&state) {
+                page.objects
+                    .retain(|cell| cell.block_number.value() <= visible_tip);
+            }
+            return Ok(page);
         }
         let _ = (search_key, order, limit, after);
         Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
@@ -1611,12 +1645,18 @@ impl CkbChainClient for MockCkbChainClient {
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
         if crate::simulation::is_running() {
             let state = self.state.read().expect("shared mock chain");
+            let visible_tip = self.visible_tip_limit(&state);
             // Discover a confirmed spend of the actual funding output, as the
             // production indexer would. Unconfirmed spends are not shutdown evidence.
             return Ok(state
                 .txs
                 .iter()
-                .filter(|(_, response)| matches!(response.tx_status, TxStatus::Committed(..)))
+                .filter(|(_, response)| match response.tx_status {
+                    TxStatus::Committed(number, ..) => {
+                        visible_tip.is_none_or(|limit| number <= limit)
+                    }
+                    _ => false,
+                })
                 .filter(|(_, response)| {
                     response.transaction.as_ref().is_some_and(|tx| {
                         tx.input_pts_iter().any(|input| {
@@ -1655,7 +1695,18 @@ impl CkbChainClient for MockCkbChainClient {
         {
             let state = self.state.read().unwrap();
             if let Some(driver) = state.driver.as_ref().filter(|driver| driver.is_active()) {
-                return Ok(driver.query_transactions(&state, &search_key, order, limit, after));
+                let mut page = driver.query_transactions(&state, &search_key, order, limit, after);
+                if let Some(visible_tip) = self.visible_tip_limit(&state) {
+                    page.objects.retain(|tx| match tx {
+                        ckb_sdk::rpc::ckb_indexer::Tx::Ungrouped(u) => {
+                            u.block_number.value() <= visible_tip
+                        }
+                        ckb_sdk::rpc::ckb_indexer::Tx::Grouped(g) => {
+                            g.block_number.value() <= visible_tip
+                        }
+                    });
+                }
+                return Ok(page);
             }
         }
         let _ = (order, limit);

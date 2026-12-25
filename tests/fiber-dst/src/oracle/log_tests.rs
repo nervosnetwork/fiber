@@ -81,8 +81,10 @@ fn registered_hex_substrings_and_late_hex_tokens_keep_their_matching_rules() {
     let bytes = decode_64_hex(secret.as_bytes()).unwrap();
     assert!(!logs.logged_hex.contains(&bytes));
 
-    // Registered text matching is case sensitive. The token index for post-run audits uses bytes.
-    assert_eq!(logs.scan(&secret.to_ascii_uppercase()), None);
+    // Registered 64-hex matching is case insensitive so uppercase `{:X}` leaks are also caught,
+    // and long hex runs (`>64` chars) are retained for post-run unpaid-preimage substring audits.
+    assert!(logs.logged_long_hex.iter().any(|s| s.contains(&secret)));
+    assert_eq!(logs.scan(&secret.to_ascii_uppercase()), Some("registered"));
     assert!(logs.logged_hex.contains(&bytes));
     assert_eq!(logs.scan(&secret), Some("registered"));
 }

@@ -499,6 +499,8 @@ impl Driver {
             let mut hot_edge_indices: BTreeSet<usize> = BTreeSet::new();
             let mut osc_indices: BTreeSet<usize> = BTreeSet::new();
             let mut osc_pair: Option<(usize, usize)> = None;
+            let mut wave_hot_link: Option<(usize, usize)> = None;
+            let mut wave_hot_count: usize = 0;
             if scaled_continuous {
                 let mut mpp_large_budget = if high_tier { 2usize } else { 4usize };
                 // Pick a hot-edge for 125-TLC per-channel saturation (High/Burst/Extreme) and
@@ -543,6 +545,8 @@ impl Driver {
                     (fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize * ch_cnt + 25)
                         .min(planned_orders.saturating_sub(24))
                 });
+                wave_hot_link = hot_link;
+                wave_hot_count = hot_count;
                 osc_pair = edges
                     .iter()
                     .find(|e| {
@@ -789,9 +793,12 @@ impl Driver {
                             if direct_count >= min_direct_per_action {
                                 break;
                             }
-                            let immediate_trigger = action == HoldAction::Expire
-                                || (concurrency_tier == ConcurrencyTier::Normal
-                                    && early_assigned < 2);
+                            let immediate_trigger =
+                                matches!(action, HoldAction::Expire | HoldAction::Cancel)
+                                    && early_assigned < 2
+                                    || (action == HoldAction::Expire)
+                                    || (concurrency_tier == ConcurrencyTier::Normal
+                                        && early_assigned < 2);
                             orders[idx].hold = Some(HoldPlan {
                                 action,
                                 delay_ticks: if immediate_trigger {
@@ -823,6 +830,34 @@ impl Driver {
                             }
                         }
                     }
+                    // Guarantee >= 2 early-trigger `HoldAction::Cancel` orders (`release_after_tick: None`)
+                    // across ALL tiers so `chaos_wave_manual_hold_cancel` is never starved by barrier delays
+                    // or `InWaveConflictRpcState` consuming the lone Cancel order.
+                    let mut early_cancels = orders
+                        .iter()
+                        .filter(|o| {
+                            o.hold.is_some_and(|h| {
+                                h.action == HoldAction::Cancel && h.release_after_tick.is_none()
+                            })
+                        })
+                        .count();
+                    for o in &mut orders {
+                        if early_cancels >= 2 {
+                            break;
+                        }
+                        if o.kind == Kind::Direct
+                            && o.hold.is_some_and(|h| {
+                                h.action == HoldAction::Cancel && h.release_after_tick.is_some()
+                            })
+                        {
+                            o.hold = Some(HoldPlan {
+                                action: HoldAction::Cancel,
+                                delay_ticks: 2,
+                                release_after_tick: None,
+                            });
+                            early_cancels += 1;
+                        }
+                    }
                 }
             }
             let orders = crate::shrink::filter_payment_orders(orders);
@@ -835,15 +870,19 @@ impl Driver {
             let now = self.runtime.elapsed();
             let stop_ticks = release_barrier_tick.unwrap_or(start) + 40;
             let stop = now + TICK * u32::try_from(stop_ticks)?;
-            let chaos_start = if concurrency_tier == ConcurrencyTier::Extreme {
-                now + TICK * u32::try_from(start / 2)?
-            } else {
-                now
+            let hot_ramp_ticks = match concurrency_tier {
+                ConcurrencyTier::Extreme => start / 2,
+                ConcurrencyTier::Burst => ((wave_hot_count / submit_rate.max(1)) + 6)
+                    .min(start / 2)
+                    .max(10),
+                _ => 0,
             };
+            let chaos_start = now + TICK * u32::try_from(hot_ramp_ticks)?;
             chaos.begin_payment_wave(seed, chaos_start, stop, batch.len());
             self.chaos = Some(chaos);
             self.arm_in_wave_chain_faults(seed, topology.nodes, stop);
-            let mut in_wave_chaos = InWaveChaosScheduler::new(seed, &edges);
+            let mut in_wave_chaos =
+                InWaveChaosScheduler::new(seed, &edges, wave_hot_link, hot_ramp_ticks);
             let outcome = self.drive_payment_wave_with_chaos(
                 "continuous workload",
                 &mut batch,
@@ -955,7 +994,7 @@ impl Driver {
                     windows.len()
                 ));
                 let outcome = if phase == 0 {
-                    let mut in_wave_chaos = InWaveChaosScheduler::new(seed, &edges);
+                    let mut in_wave_chaos = InWaveChaosScheduler::new(seed, &edges, None, 0);
                     self.drive_payment_wave_with_chaos(
                         &name,
                         &mut batch,
