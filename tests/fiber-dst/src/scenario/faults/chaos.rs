@@ -284,7 +284,7 @@ struct PaymentWave {
     point_hits: [usize; PAYMENT_POINTS.len()],
     batch_kinds: Vec<(BatchWrite, DiskFault)>,
     batch_hits: [usize; 6],
-    batch_cooldown_until: [Duration; 5],
+    batch_cooldown_until: [Duration; 6],
     close_points: Vec<ProtocolPoint>,
 }
 
@@ -464,7 +464,7 @@ impl Chaos {
             point_hits: [0; PAYMENT_POINTS.len()],
             batch_kinds,
             batch_hits: [0; 6],
-            batch_cooldown_until: [Duration::ZERO; 5],
+            batch_cooldown_until: [Duration::ZERO; 6],
             close_points,
         });
         self.next = now + Duration::from_millis(self.rng.random_range(15..=35));
