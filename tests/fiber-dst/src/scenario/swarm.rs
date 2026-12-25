@@ -1476,6 +1476,13 @@ impl InWaveChaosScheduler {
                         );
                     }
                     if !nodes[to].pending_channels.contains(&valid_offer_id) {
+                        if nodes[to].expired_pending_offers.contains(&valid_offer_id) {
+                            drop(nodes);
+                            self.offer_state = InWaveOfferState::Idle {
+                                next_tick: tick + 5,
+                            };
+                            return Ok(());
+                        }
                         driver
                             .coverage
                             .record_never_violation("never:failed_op_atomicity_violation");
