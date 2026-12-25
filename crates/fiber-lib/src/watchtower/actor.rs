@@ -496,7 +496,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                                 None,
                                                             ) {
                                                                 Ok(tx_hash) => {
-                                                                    info!("Revocation tx: {:?} sent, tx_hash: {:?}", tx, tx_hash);
+                                                                    info!("Revocation tx sent, tx_hash: {:?}", tx_hash);
                                                                     hold_sent(&tx, cell_collector);
                                                                 }
                                                                 Err(err) => {
@@ -1417,7 +1417,7 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                             let is_local_signer = channel_data.local_settlement_key.is_some();
                             match ckb_client.send_transaction(tx.data().into(), None) {
                                 Ok(tx_hash) => {
-                                    info!("Settlement tx: {:?} sent, tx_hash: {:#x}", tx, tx_hash);
+                                    info!("Settlement tx sent, tx_hash: {:#x}", tx_hash);
                                     if is_local_signer {
                                         hold_sent(&tx, cell_collector);
                                     } else {
