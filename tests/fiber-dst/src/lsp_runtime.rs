@@ -109,10 +109,21 @@ impl HostedDeliveryPort for FaultInjectingDeliveryPort {
     }
 }
 
+pub type SubscribeRawReply =
+    anyhow::Result<(String, tokio::sync::mpsc::Receiver<Box<serde_json::value::RawValue>>)>;
+
+pub type SubscribeRawReq = (
+    Option<String>,
+    String,
+    tokio::sync::oneshot::Sender<SubscribeRawReply>,
+);
+
 /// Hosted LSP service and production Biscuit-authenticated JSON-RPC stack running in-memory.
 pub struct SimulatedLspRuntime {
     pub lsp_actor: ActorRef<LspServiceMessage>,
     pub admin_token: String,
+    pub subscribe_tx: tokio::sync::mpsc::UnboundedSender<SubscribeRawReq>,
+    subscribe_rx: std::cell::RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<SubscribeRawReq>>>,
     delivery_port: Arc<FaultInjectingDeliveryPort>,
     methods: jsonrpsee::Methods,
     subscription_module: RpcModule<()>,
@@ -203,18 +214,21 @@ impl SimulatedLspRuntime {
         Ok(body)
     }
 
+    pub fn take_subscribe_rx(
+        &self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<SubscribeRawReq>> {
+        self.subscribe_rx.borrow_mut().take()
+    }
+
     /// Open a real in-memory `SubscriptionRpcServerImpl` stream authorized by `bearer_token`.
-    #[allow(dead_code)]
     pub async fn subscribe_raw(
         &self,
         bearer_token: Option<&str>,
         raw_request: &str,
-    ) -> anyhow::Result<(
-        String,
-        tokio::sync::mpsc::Receiver<Box<serde_json::value::RawValue>>,
-    )> {
+    ) -> SubscribeRawReply {
         let token = bearer_token
             .ok_or_else(|| anyhow::anyhow!("missing bearer token for subscribe_raw"))?;
+        self.auth.validate_token_for_ws_upgrade(token)?;
         self.auth.check_permission("subscribe", token)?;
         let mut module = self.subscription_module.clone();
         module
@@ -373,9 +387,12 @@ pub async fn start_lsp_runtime(
     )?;
 
     let (stop_handle, server_handle) = jsonrpsee::server::stop_channel();
+    let (subscribe_tx, subscribe_rx) = tokio::sync::mpsc::unbounded_channel();
     Ok(SimulatedLspRuntime {
         lsp_actor,
         admin_token,
+        subscribe_tx,
+        subscribe_rx: std::cell::RefCell::new(Some(subscribe_rx)),
         delivery_port,
         methods: modules.into(),
         subscription_module,

@@ -86,6 +86,7 @@ pub(crate) async fn serve_lsp_rpc(
     disk: crate::sqlite_vfs::SimulatedDisk,
 ) -> Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", LSP_RPC_PORT)).await?;
+    let mut subscribe_rx = runtime.take_subscribe_rx();
     let mut requests = JoinSet::new();
     loop {
         tokio::select! {
@@ -96,6 +97,18 @@ pub(crate) async fn serve_lsp_rpc(
                     return std::future::pending().await;
                 }
                 result?;
+            }
+            Some((token, payload, reply)) = async {
+                match subscribe_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let runtime = runtime.clone();
+                requests.spawn_local(async move {
+                    let res = runtime.subscribe_raw(token.as_deref(), &payload).await;
+                    let _ = reply.send(res);
+                });
             }
             result = listener.accept() => {
                 if disk.fatal_hit().is_some() {

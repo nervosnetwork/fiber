@@ -3931,8 +3931,81 @@ impl Driver {
                 )
             })?;
             self.coverage.hit("swarm_variant_one_way");
-            self.coverage.hit("swarm_variant_private_hinted");
             self.coverage.hit("swarm_variant_small_tlc_slots");
+
+            // Genuine 2-hop private-channel `hop_hints` payment (`c -> a (public) -> b (private ow_ch)`)
+            // exercising `NetworkGraph::find_path` hop-hint resolution (not `SendPaymentWithRouter`).
+            let third_node = (0..self.runtime.peers.len()).find(|&c| {
+                c != a
+                    && c != b
+                    && self.runtime.node_available(c)
+                    && self
+                        .runtime
+                        .store(c)
+                        .ok()
+                        .is_some_and(|st| {
+                            st.get_all_channel_states().into_iter().any(|ch| {
+                                ch.state == fnn::fiber::ChannelState::ChannelReady
+                                    && ch.is_public()
+                                    && ch.get_remote_pubkey() == self.runtime.peers[a]
+                                    && ch.get_local_balance() >= 200_000
+                            })
+                        })
+            });
+            if let Some(c) = third_node {
+                let h_pre = Hash256::from(rng.random::<[u8; 32]>());
+                let h_hash: Hash256 = HashAlgorithm::CkbHash.hash(h_pre).into();
+                let h_inv = self.create_public_hold_invoice(b, 40_000, h_hash)?;
+                let hinted_reply = self.runtime.request(c, |reply| {
+                    FiberActorCommand::SendPayment(
+                        SendPaymentCommand {
+                            invoice: Some(h_inv),
+                            hop_hints: Some(vec![fnn::fiber_types::HopHint {
+                                pubkey: self.runtime.peers[a],
+                                channel_outpoint: funding.clone(),
+                                fee_rate: 1_000,
+                                tlc_expiry_delta: fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA,
+                            }]),
+                            max_fee_rate: Some(10),
+                            ..Default::default()
+                        },
+                        reply,
+                    )
+                })?;
+                if self.reply("M3 private hop_hints submit", hinted_reply).is_ok() {
+                    let received = self.until("M3 private hop_hints reaches Received or fails", |s| {
+                        if s.runtime.store(b)?.get_invoice_status(&h_hash)
+                            == Some(CkbInvoiceStatus::Received)
+                        {
+                            return Ok(Some(true));
+                        }
+                        if s.runtime.payment_status(c, h_hash) == Some(PaymentStatus::Failed) {
+                            return Ok(Some(false));
+                        }
+                        Ok(None)
+                    })?;
+                    if received {
+                        let mut settle = self.runtime.request(b, |reply| {
+                            FiberActorCommand::SettleInvoice(h_hash, h_pre, reply)
+                        })?;
+                        self.until("M3 private hop_hints settle", |_| {
+                            crate::scenario::receive(&mut settle)?
+                                .transpose()
+                                .map_err(|e| anyhow::anyhow!("settle hop_hints: {e:?}"))
+                        })?;
+                        self.until("M3 private hop_hints succeeds", |s| {
+                            Ok((s.runtime.payment_status(c, h_hash) == Some(PaymentStatus::Success)
+                                && [a, b].into_iter().all(|n| {
+                                    s.runtime.channel(n, &ow_ch).is_some_and(|st| {
+                                        !st.any_tlc_pending() && !st.tlc_state.waiting_ack
+                                    })
+                                }))
+                            .then_some(()))
+                        })?;
+                        self.coverage.hit("swarm_variant_private_hinted");
+                    }
+                }
+            }
 
             // Reverse direction (b -> a) on ONE_WAY channel must be rejected cleanly without
             // closing or corrupting `ow_ch`.

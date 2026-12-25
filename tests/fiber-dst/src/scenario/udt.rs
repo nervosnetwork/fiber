@@ -896,9 +896,9 @@ impl Driver {
 
         let stale_hash = self.runtime.chain.submit_raw_transaction(stale_tx)?;
         self.until("UDT revoked commitment swept by watchtower", |s| {
-            s.scan_onchain([victim])?;
+            s.scan_onchain([victim, cheater])?;
             let settled = s.runtime.chain.commitment_settled(stale_hash);
-            let closed = s.runtime.channel(victim, &ch.channel).is_some_and(|st| {
+            let victim_closed = s.runtime.channel(victim, &ch.channel).is_some_and(|st| {
                 matches!(
                     st.state,
                     fnn::fiber::ChannelState::Closed(flags)
@@ -906,7 +906,11 @@ impl Driver {
                             && !flags.contains(fnn::fiber_types::CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
                 )
             });
-            Ok((settled && closed).then_some(()))
+            let cheater_closed = s
+                .runtime
+                .channel(cheater, &ch.channel)
+                .is_some_and(|st| st.is_closed());
+            Ok((settled && victim_closed && cheater_closed).then_some(()))
         })?;
 
         let victim_udt_after = self

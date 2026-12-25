@@ -206,6 +206,9 @@ struct SimLndState {
     last_payment_updates: BTreeMap<Hash256, lnd_lnrpc::Payment>,
     /// One-shot simulated `tonic::Status::unavailable` fault on `track_payment_v2`.
     fail_next_track_payment: Option<String>,
+    /// One-shot simulated ambiguous `add_hold_invoice` error AFTER committing the LND invoice
+    /// (exercises `CchActor::create_or_recover_lnd_invoice` via `lookup_invoice`).
+    fail_next_add_hold_invoice_after_commit: Option<String>,
     /// Count of simulated LND RPC faults injected.
     rpc_faults_injected: u64,
 }
@@ -565,6 +568,10 @@ impl LndInvoicesRpcClient for SimLndBackend {
                 state: lnd_lnrpc::invoice::InvoiceState::Open,
             },
         );
+        if let Some(msg) = state.fail_next_add_hold_invoice_after_commit.take() {
+            state.rpc_faults_injected += 1;
+            return Err(tonic::Status::unavailable(msg));
+        }
         Ok(lnd_invoicesrpc::AddHoldInvoiceResp {
             payment_request,
             ..Default::default()
@@ -4431,6 +4438,14 @@ impl Driver {
             .final_expiry_delta(6 * 3600 * 1000)
             .payee_pub_key(recv_payee_key.pubkey().into())
             .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &recv_payee_key.0))?;
+        // Arm an ambiguous `add_hold_invoice` error AFTER LND commits the invoice so production
+        // `CchActor::create_or_recover_lnd_invoice` must recover via `lookup_invoice`.
+        sim_lnd
+            .state
+            .lock()
+            .unwrap()
+            .fail_next_add_hold_invoice_after_commit =
+            Some("simulated ambiguous LND add_hold_invoice timeout after commit".to_string());
         let (rtx, mut rrx) = tokio::sync::oneshot::channel();
         cch_actor.send_message(CchMessage::ReceiveBTC(
             ReceiveBTC {
@@ -4447,6 +4462,10 @@ impl Driver {
             }
         })?;
         ensure!(recv_order.status == CchOrderStatus::Pending);
+        self.coverage.hit("cch_ambiguous_add_hold_invoice_recovered");
+        // Exercise `CchMessage::ReconcileFiberPayments` against live pending orders.
+        let _ = cch_actor.send_message(CchMessage::ReconcileFiberPayments);
+        tick_rt(&rt, Duration::from_millis(10));
         self.until(
             "chaos CCH-delay: ReceiveBTC invoice subscriber active",
             |_| {

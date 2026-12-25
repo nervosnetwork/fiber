@@ -2750,9 +2750,50 @@ impl Driver {
                                     .set(false);
                                 continue;
                             }
+                            let pre_revoke_token = self
+                                .wallet_call(wallet, |reply| WalletCommand::CurrentToken { reply })
+                                .ok()
+                                .flatten();
+                            let live_sub_rx = if let Some(tok) = pre_revoke_token.as_deref() {
+                                match self.lsp_subscribe_raw(
+                                    Some(tok),
+                                    r#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":["channel_signing"]}"#,
+                                ) {
+                                    Ok((resp, rx)) if !resp.contains("\"error\"") => Some(rx),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
                             let new_epoch = self.lsp_call(|reply| {
                                 LspServiceMessage::RevokeTenantTokens(tenant_id.clone(), reply)
                             })?;
+                            if let Some(mut sub_rx) = live_sub_rx {
+                                self.until("live subscribe_raw torn down by RevocationWatch", |_| {
+                                    loop {
+                                        match sub_rx.try_recv() {
+                                            Ok(_) => continue,
+                                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                                return Ok(Some(()));
+                                            }
+                                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                                                return Ok(None);
+                                            }
+                                        }
+                                    }
+                                })?;
+                                if let Some(tok) = pre_revoke_token.as_deref() {
+                                    ensure!(
+                                        self.lsp_subscribe_raw(
+                                            Some(tok),
+                                            r#"{"jsonrpc":"2.0","id":2,"method":"subscribe","params":["channel_signing"]}"#,
+                                        )
+                                        .is_err(),
+                                        "revoked token unexpectedly passed live subscribe_raw WS upgrade check"
+                                    );
+                                }
+                                self.coverage.hit("lsp_live_subscribe_revocation_watch");
+                            }
                             self.runtime.note(format_args!(
                                 "lsp-random #{seq} revoked tokens for {} -> epoch={new_epoch}",
                                 WALLET_HOSTS[wallet]
@@ -6014,6 +6055,29 @@ impl Driver {
         self.until("external SDK wallet command", |_| {
             receive(&mut rx)?.transpose()
         })
+    }
+
+    fn lsp_subscribe_raw(
+        &mut self,
+        bearer_token: Option<&str>,
+        raw_request: &str,
+    ) -> crate::lsp_runtime::SubscribeRawReply {
+        let tx = {
+            let slot = self.runtime.lsp_slot.borrow();
+            slot.as_ref()
+                .context("LSP runtime not running")?
+                ._runtime
+                .subscribe_tx
+                .clone()
+        };
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        tx.send((
+            bearer_token.map(ToOwned::to_owned),
+            raw_request.to_owned(),
+            reply_tx,
+        ))
+        .map_err(|_| anyhow!("LSP subscribe_raw channel closed"))?;
+        self.until("LSP subscribe_raw reply", |_| receive(&mut reply_rx))?
     }
 
     pub(super) fn lsp_call<T>(

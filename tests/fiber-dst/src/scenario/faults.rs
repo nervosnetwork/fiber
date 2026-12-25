@@ -171,10 +171,38 @@ impl Driver {
             });
             format!("{point:?} channel={channel} confirmed_spend={spend:?} endpoint_states={states:?}")
         })?;
+        if matches!(
+            point,
+            ProtocolPoint::CoopCloseBroadcastBeforePersist
+                | ProtocolPoint::ForceCloseBroadcastBeforePersist
+        ) {
+            // Overlap a closing-tx chain reorg + remine right after `closer` restarts so both
+            // endpoints reconcile across a close-tx reorg rather than a sanitized single confirm.
+            if self.runtime.chain.reorg_committed_tx(tx) {
+                for _ in 0..3 {
+                    self.step()?;
+                }
+                self.advance_clock_by(10_000);
+                let _ = self.runtime.chain.propose_staged_tx(tx);
+                let _ = self.runtime.chain.commit_staged_tx(tx);
+                let _ = self.scan_onchain([closer, peer]);
+                self.coverage.hit("closing_cut_reorg_overlapped");
+            }
+        }
         if force {
             self.start_watchtowers([closer, peer])?;
             self.drain_external_watchtowers()?;
+            let wt_lag = Fault::WatchtowerChain {
+                node: closer,
+                request: None,
+                fault: ChainFault::IndexerLag(2),
+            }
+            .inject(&mut self.runtime)?;
             self.advance_clock_past(self.clock_ms());
+            for _ in 0..3 {
+                self.step()?;
+            }
+            wt_lag.heal(&mut self.runtime);
             self.finish_onchain_close([closer, peer], channel, tx)?;
         }
         crate::oracle::ChannelCloseNotificationOracle::audit(&self.runtime)?;
