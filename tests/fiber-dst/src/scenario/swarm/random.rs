@@ -601,9 +601,20 @@ impl Driver {
                         p.max_fee_amount = Some(0);
                         p
                     } else if index >= mpp_burst_start && index < mpp_burst_start + mpp_burst_len {
-                        let (from, to) = multihop[(index - mpp_burst_start) % multihop.len()];
-                        let amount = workload.random_range(350_000..850_000);
-                        order(mpp_burst_tick, from, to, Kind::Mpp, amount)
+                        let slot = index - mpp_burst_start;
+                        // Size the first 4 burst slots on the core diamond diagonals `(a, d)`,
+                        // `(d, a)`, `(b, c)`, `(c, b)` at `FUNDING_AMOUNT * 11 / 10` (> any single
+                        // channel's capacity) so pathfinder genuinely splits into >=2 concurrent
+                        // MPP shards across disjoint paths instead of collapsing onto 1 edge.
+                        let core_diagonals = [(a, d), (d, a), (b, c), (c, b)];
+                        if slot < core_diagonals.len() {
+                            let (from, to) = core_diagonals[slot];
+                            order(mpp_burst_tick, from, to, Kind::Mpp, FUNDING_AMOUNT * 11 / 10)
+                        } else {
+                            let (from, to) = multihop[slot % multihop.len()];
+                            let amount = workload.random_range(350_000..850_000);
+                            order(mpp_burst_tick, from, to, Kind::Mpp, amount)
+                        }
                     } else if high_tier && workload.random_ratio(4, 5) {
                         let (from, to) = direct[index % direct.len()];
                         let amount = workload.random_range(100_000..1_000_000);
@@ -948,7 +959,6 @@ impl Driver {
             let chaos_start = now + TICK * u32::try_from(hot_ramp_ticks)?;
             chaos.begin_payment_wave(seed, chaos_start, stop, batch.len());
             self.chaos = Some(chaos);
-            self.arm_in_wave_chain_faults(seed, topology.nodes, stop);
             let mut in_wave_chaos =
                 InWaveChaosScheduler::new(seed, &edges, wave_hot_link, hot_ramp_ticks);
             let outcome = self.drive_payment_wave_with_chaos(
@@ -957,9 +967,7 @@ impl Driver {
                 &mut [],
                 &mut ledger,
                 Some(&mut in_wave_chaos),
-            );
-            self.clear_in_wave_chain_faults();
-            let outcome = outcome?;
+            )?;
             settled = ledger.check_payments(self, &batch, false)?;
             if let Some((osc_a, osc_b)) = osc_pair {
                 let fwd_ok = batch.iter().any(|p| {
@@ -1190,7 +1198,7 @@ impl Driver {
             let mut post_rng = StdRng::seed_from_u64(seed ^ 0x0072_6576_6965_7731);
             let mut excluded = vec![edge.channel];
             self.run_random_manual_hold_and_relay_collision(&edges, &excluded, &mut post_rng)?;
-            self.run_random_abandon_channel_restart(topology.nodes, &mut post_rng)?;
+            self.run_random_abandon_channel_restart(topology.nodes, links, &mut post_rng)?;
             self.run_wave_opening_cut(seed)?;
             if let Some(coop_ch) =
                 self.run_random_coop_close_reorg(&edges, links, &excluded, &mut post_rng)?

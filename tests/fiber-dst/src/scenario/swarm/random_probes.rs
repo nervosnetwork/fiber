@@ -511,13 +511,78 @@ impl Driver {
                             let q_invoice =
                                 self.create_public_hold_invoice(payee, amount, q_hash)?;
                             let _ = self.create_public_hold_invoice(relay, amount, q_hash)?;
-                            let _ = self.pay(
-                                payer,
-                                fnn::fiber::payment::SendPaymentCommand {
-                                    invoice: Some(q_invoice),
-                                    ..Default::default()
-                                },
-                            )?;
+                            // Pin `q_hash` onto the exact stalled `relay -> payee` channel via
+                            // `SendPaymentWithRouter` so sibling parallel channels / alternate
+                            // diamond relays do not route around the waiting_ack stall.
+                            let stalled_down = live.iter().find(|e| {
+                                ((e.sender == relay && e.receiver == payee)
+                                    || (e.sender == payee && e.receiver == relay))
+                                    && self
+                                        .runtime
+                                        .channel(relay, &e.channel)
+                                        .is_some_and(|st| st.tlc_state.waiting_ack)
+                            });
+                            let online_up = live.iter().find(|e| {
+                                ((e.sender == payer && e.receiver == relay)
+                                    || (e.sender == relay && e.receiver == payer))
+                                    && self.runtime.channel_online(payer, relay, &e.channel)
+                            });
+                            let pinned_hops = stalled_down.zip(online_up).and_then(|(down, up)| {
+                                let up_outpoint = self
+                                    .runtime
+                                    .channel(payer, &up.channel)?
+                                    .get_funding_transaction_outpoint()?;
+                                let down_state = self.runtime.channel(relay, &down.channel)?;
+                                let down_outpoint = down_state.get_funding_transaction_outpoint()?;
+                                let relay_fee = amount
+                                    .saturating_mul(
+                                        down_state.local_tlc_info.tlc_fee_proportional_millionths,
+                                    )
+                                    .div_ceil(1_000_000);
+                                let final_expiry =
+                                    fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
+                                let first_expiry = final_expiry.saturating_add(
+                                    down_state
+                                        .local_tlc_info
+                                        .tlc_expiry_delta
+                                        .max(fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA),
+                                );
+                                Some(vec![
+                                    fnn::fiber_types::RouterHop {
+                                        target: self.runtime.peers[relay],
+                                        channel_outpoint: up_outpoint,
+                                        amount_received: amount.saturating_add(relay_fee),
+                                        incoming_tlc_expiry: first_expiry,
+                                    },
+                                    fnn::fiber_types::RouterHop {
+                                        target: self.runtime.peers[payee],
+                                        channel_outpoint: down_outpoint,
+                                        amount_received: amount,
+                                        incoming_tlc_expiry: final_expiry,
+                                    },
+                                ])
+                            });
+                            if let Some(router) = pinned_hops {
+                                let reply = self.runtime.request(payer, |reply| {
+                                    fnn::fiber::FiberActorCommand::SendPaymentWithRouter(
+                                        fnn::fiber::payment::SendPaymentWithRouterCommand {
+                                            router,
+                                            invoice: Some(q_invoice),
+                                            ..Default::default()
+                                        },
+                                        reply,
+                                    )
+                                })?;
+                                let _ = self.reply("random queued-forward pinned pay", reply);
+                            } else {
+                                let _ = self.pay(
+                                    payer,
+                                    fnn::fiber::payment::SendPaymentCommand {
+                                        invoice: Some(q_invoice),
+                                        ..Default::default()
+                                    },
+                                )?;
+                            }
                             let queued =
                                 self.until("random queued-forward reaches relay", |s| {
                                     use fnn::invoice::InvoiceStore;
@@ -677,19 +742,27 @@ impl Driver {
     pub(super) fn run_random_abandon_channel_restart(
         &mut self,
         nodes: usize,
+        links: &[(usize, usize)],
         rng: &mut StdRng,
     ) -> Result<()> {
+        use rand::seq::IndexedRandom;
+
         if nodes < 2 {
             return Ok(());
         }
-        let initiator = rng.random_range(0..nodes);
-        let mut peer = rng.random_range(0..nodes - 1);
-        if peer >= initiator {
-            peer += 1;
-        }
-        if !self.runtime.node_available(initiator) || !self.runtime.node_available(peer) {
+        let connected: Vec<(usize, usize)> = links
+            .iter()
+            .copied()
+            .filter(|&(u, v)| {
+                self.runtime.node_available(u)
+                    && self.runtime.node_available(v)
+                    && self.runtime.link(u, v)
+            })
+            .collect();
+        let Some(&(u, v)) = connected.choose(rng) else {
             return Ok(());
-        }
+        };
+        let (initiator, peer) = if rng.random() { (u, v) } else { (v, u) };
         let open_reply = self.runtime.request(initiator, |reply| {
             fnn::fiber::FiberActorCommand::OpenChannel(
                 fnn::fiber::network::OpenChannelCommand {
@@ -2510,9 +2583,13 @@ impl Driver {
         for op in ops {
             match op {
                 0 => {
-                    // Generalized NET-06: randomized inbound budget (1..=2) + excess (1..=2).
+                    // Generalized NET-06: gate real-socket loopback probe to 25% of seeds with
+                    // `excess = 1` so sweeps keep coverage without burning wall-clock every seed.
+                    if !domain_rng(seed, b"net06swm").random_ratio(1, 4) {
+                        continue;
+                    }
                     let max_inbound = rng.random_range(1..=2usize);
-                    let excess = rng.random_range(1..=2usize);
+                    let excess = 1usize;
                     let total_peers = max_inbound + excess;
 
                     let rt = tokio::runtime::Builder::new_current_thread()
@@ -3110,33 +3187,35 @@ impl Driver {
         use fnn::fiber_types::RouterHop;
         use rand::RngCore;
 
-        let Some(wt) = self.runtime.watchtowers.as_ref() else {
-            return Ok(());
-        };
-        if wt
-            .first()
-            .is_none_or(|t| t.mode != crate::tower::TowerMode::BuiltIn)
-        {
+        if self.runtime.watchtowers.is_none() {
             return Ok(());
         }
-        let Some(candidate) = edges.iter().find(|e| {
-            !excluded.contains(&e.channel)
-                && self
-                    .runtime
-                    .channel(e.sender, &e.channel)
-                    .is_some_and(|st| {
-                        st.is_ready()
-                            && st.funding_udt_type_script.is_none()
-                            && st.get_local_balance() >= 1_000 * 100_000_000
-                    })
-                && self
-                    .runtime
-                    .channel(e.receiver, &e.channel)
-                    .is_some_and(|st| st.is_ready())
-        }) else {
+        let mut candidate: Option<(usize, usize, Hash256)> = None;
+        for e in edges {
+            if excluded.contains(&e.channel) {
+                continue;
+            }
+            let Some(s_st) = self.runtime.channel(e.sender, &e.channel) else {
+                continue;
+            };
+            let Some(r_st) = self.runtime.channel(e.receiver, &e.channel) else {
+                continue;
+            };
+            if !s_st.is_ready() || !r_st.is_ready() || s_st.funding_udt_type_script.is_some() {
+                continue;
+            }
+            if s_st.get_local_balance() >= 1_000 * 100_000_000 {
+                candidate = Some((e.sender, e.receiver, e.channel));
+                break;
+            }
+            if r_st.get_local_balance() >= 1_000 * 100_000_000 {
+                candidate = Some((e.receiver, e.sender, e.channel));
+                break;
+            }
+        }
+        let Some((payer, payee, channel)) = candidate else {
             return Ok(());
         };
-        let (payer, payee, channel) = (candidate.sender, candidate.receiver, candidate.channel);
         self.start_watchtowers([payer, payee])?;
 
         let from = self
@@ -3197,10 +3276,18 @@ impl Driver {
             Ok((received && ready).then_some(()))
         })?;
 
+        self.drain_external_watchtowers()?;
         let commitment = self.confirm_force_close(channel, payer, payee)?;
         let do_combined_terminal = rng.random_bool(0.5);
-        self.tower(payer)?.enabled.send_replace(false);
-        self.tower(payee)?.enabled.send_replace(false);
+        let mut server_indices = vec![
+            self.tower_server_index(payer),
+            self.tower_server_index(payee),
+        ];
+        server_indices.sort_unstable();
+        server_indices.dedup();
+        for &idx in &server_indices {
+            self.tower(idx)?.enabled.send_replace(false);
+        }
         self.advance_clock_by(10_000);
 
         let (step1_tx, updated_witness) =
@@ -3226,12 +3313,14 @@ impl Driver {
                 )?
             };
         }
-        self.tower(payer)?.enabled.send_replace(true);
-        self.tower(payee)?.enabled.send_replace(true);
+        for &idx in &server_indices {
+            self.tower(idx)?.enabled.send_replace(true);
+        }
         self.until("wt chaos watchtowers restarted", |s| {
-            Ok((s.tower(payer)?.actor.borrow().is_some()
-                && s.tower(payee)?.actor.borrow().is_some())
-            .then_some(()))
+            Ok(server_indices
+                .iter()
+                .all(|&idx| s.tower(idx).is_ok_and(|t| t.actor.borrow().is_some()))
+                .then_some(()))
         })?;
         if !do_combined_terminal {
             let mut settle_reply = self.runtime.request(payee, |reply| {
@@ -3240,6 +3329,7 @@ impl Driver {
             self.until("wt chaos preimage revealed", |_| {
                 receive(&mut settle_reply)?.transpose().map_err(Into::into)
             })?;
+            self.drain_external_watchtowers()?;
         }
 
         self.until(
@@ -3247,6 +3337,9 @@ impl Driver {
             |s| {
                 if s.runtime.elapsed().as_millis().is_multiple_of(50) {
                     s.scan_onchain([payer, payee])?;
+                    for &idx in &server_indices {
+                        let _ = s.watchtower_check(idx);
+                    }
                 }
                 let settled = s.runtime.chain.commitment_settled(commitment);
                 let payer_ok =

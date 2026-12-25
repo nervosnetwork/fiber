@@ -64,212 +64,11 @@ fn swarm_shared_external_watchtower(seed: u64) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct InWaveChainFaultBurst {
-    start: Duration,
-    end: Duration,
-    tower: usize,
-    is_node: bool,
-    fault: crate::chain_fault::ChainFault,
-    armed: bool,
-    healed: bool,
-    hits_before: usize,
-}
-
-struct InWaveChainFaultScheduler {
-    bursts: Vec<InWaveChainFaultBurst>,
-    cutoff: Duration,
-    fired_any: bool,
-}
-
-impl InWaveChainFaultScheduler {
-    fn new(
-        seed: u64,
-        node_count: usize,
-        shared_external_tower: bool,
-        now: Duration,
-        stop: Duration,
-    ) -> Option<Self> {
-        let mut rng = domain_rng(seed, b"inwvckbf");
-        if node_count == 0 || !rng.random_bool(0.5) {
-            return None;
-        }
-        let wave_ms = stop.saturating_sub(now).as_millis() as u64;
-        let window_ms = wave_ms.saturating_add(400).max(120);
-        let burst_count = rng.random_range(3..=5usize);
-        let slot_ms = (window_ms / burst_count as u64).max(35);
-        let mut bursts = Vec::with_capacity(burst_count);
-        for idx in 0..burst_count {
-            let slot_start = idx as u64 * slot_ms + 15;
-            let jitter = rng.random_range(0..=(slot_ms / 3).max(1));
-            let start = now + Duration::from_millis(slot_start + jitter);
-            let duration_ms = rng.random_range(10..=30u64);
-            let end = start + Duration::from_millis(duration_ms);
-            // Node CKB faults are owned exclusively by `Chaos::launch_chain_fault` so
-            // `InWaveChainFaultScheduler` never clobbers an active `Chaos` chain rule.
-            let is_node = false;
-            let tower = if shared_external_tower {
-                0
-            } else {
-                rng.random_range(0..node_count)
-            };
-            let fault = match idx % 4 {
-                0 => crate::chain_fault::ChainFault::Slow(Duration::from_millis(
-                    rng.random_range(15..=40),
-                )),
-                1 => crate::chain_fault::ChainFault::Timeout(Duration::from_millis(
-                    rng.random_range(15..=30),
-                )),
-                2 => crate::chain_fault::ChainFault::IndexerLag(rng.random_range(1..=6)),
-                _ => crate::chain_fault::ChainFault::Offline,
-            };
-            bursts.push(InWaveChainFaultBurst {
-                start,
-                end,
-                tower,
-                is_node,
-                fault,
-                armed: false,
-                healed: false,
-                hits_before: 0,
-            });
-        }
-        let cutoff = bursts
-            .iter()
-            .map(|b| b.end)
-            .max()
-            .unwrap_or(stop)
-            .saturating_add(Duration::from_millis(10));
-        Some(Self {
-            bursts,
-            cutoff,
-            fired_any: false,
-        })
-    }
-
-    fn total_hits(runtime: &Harness, idx: usize, is_node: bool) -> usize {
-        if is_node {
-            runtime.chain_hits.get(idx).map_or(0, Vec::len)
-        } else {
-            runtime.tower_hits.get(idx).map_or(0, Vec::len)
-        }
-    }
-
-    fn apply(
-        runtime: &Harness,
-        idx: usize,
-        is_node: bool,
-        fault: crate::chain_fault::ChainFault,
-    ) {
-        if is_node {
-            if let Some(access) = runtime.chain_access.get(idx) {
-                access.set(fault);
-            }
-        } else if let Some(t) = runtime.watchtowers.as_ref().and_then(|w| w.get(idx)) {
-            t.access.set(fault);
-        }
-    }
-
-    fn nudge(runtime: &Harness, idx: usize, is_node: bool) {
-        if is_node {
-            if let Some(node) = runtime.nodes.borrow().get(idx).and_then(|n| n.node.as_ref()) {
-                let _ = crate::host::send(
-                    &node.actor,
-                    fnn::fiber::NetworkActorMessage::new_command(
-                        fnn::fiber::FiberActorCommand::CheckChannelsShutdown,
-                    ),
-                );
-            }
-        } else if let Some(actor) = runtime
-            .watchtowers
-            .as_ref()
-            .and_then(|w| w.get(idx))
-            .and_then(|t| t.actor.borrow().clone())
-        {
-            let _ = crate::host::send(&actor, fnn::watchtower::WatchtowerMessage::PeriodicCheck);
-        }
-    }
-
-    fn advance_before_step(&mut self, runtime: &Harness) {
-        let now = runtime.elapsed();
-        for burst in &mut self.bursts {
-            if !burst.armed && now >= burst.start && now < burst.end {
-                burst.armed = true;
-                burst.hits_before = Self::total_hits(runtime, burst.tower, burst.is_node);
-                Self::apply(runtime, burst.tower, burst.is_node, burst.fault);
-                Self::nudge(runtime, burst.tower, burst.is_node);
-                runtime.note(format_args!(
-                    "in-wave {} CKB fault armed idx={} fault={:?} dur={}ms",
-                    if burst.is_node { "node" } else { "watchtower" },
-                    burst.tower,
-                    burst.fault,
-                    burst.end.saturating_sub(burst.start).as_millis()
-                ));
-            } else if burst.armed && !burst.healed && now >= burst.end {
-                burst.healed = true;
-                Self::apply(
-                    runtime,
-                    burst.tower,
-                    burst.is_node,
-                    crate::chain_fault::ChainFault::Healthy,
-                );
-                runtime.note(format_args!(
-                    "in-wave {} CKB fault healed idx={} fault={:?}",
-                    if burst.is_node { "node" } else { "watchtower" },
-                    burst.tower,
-                    burst.fault
-                ));
-            }
-        }
-        if now >= self.cutoff {
-            self.heal_all(runtime);
-        }
-    }
-
-    fn observe_after_step(&mut self, runtime: &Harness, coverage: &crate::oracle::CoverageTracker) {
-        for burst in &mut self.bursts {
-            if burst.armed
-                && Self::total_hits(runtime, burst.tower, burst.is_node) > burst.hits_before
-            {
-                if !self.fired_any {
-                    self.fired_any = true;
-                }
-                coverage.hit("in_wave_ckb_chain_fault");
-                if burst.is_node {
-                    coverage.hit("in_wave_node_ckb_chain_fault");
-                }
-                burst.hits_before = Self::total_hits(runtime, burst.tower, burst.is_node);
-            }
-        }
-    }
-
-    fn heal_all(&mut self, runtime: &Harness) {
-        for burst in &mut self.bursts {
-            if burst.armed && !burst.healed {
-                burst.healed = true;
-                Self::apply(
-                    runtime,
-                    burst.tower,
-                    burst.is_node,
-                    crate::chain_fault::ChainFault::Healthy,
-                );
-                runtime.note(format_args!(
-                    "in-wave {} CKB fault healed idx={} fault={:?}",
-                    if burst.is_node { "node" } else { "watchtower" },
-                    burst.tower,
-                    burst.fault
-                ));
-            }
-        }
-    }
-}
-
 thread_local! {
     static CLOCK_OFFSET_MS: Cell<i64> = const { Cell::new(0) };
     static DRIVER_ELAPSED_MS: Cell<u64> = const { Cell::new(0) };
     static RUNTIME_NODE_MAP: RefCell<HashMap<tokio::runtime::Id, usize>> = RefCell::new(HashMap::new());
     static NODE_CLOCK_SKEW_MS: RefCell<BTreeMap<usize, i64>> = const { RefCell::new(BTreeMap::new()) };
-    static IN_WAVE_CHAIN_FAULTS: RefCell<Option<InWaveChainFaultScheduler>> = const { RefCell::new(None) };
 }
 
 /// Associate the active Turmoil host Tokio runtime with node `index` so per-node clock skew applies
@@ -567,14 +366,12 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         DRIVER_ELAPSED_MS.set(0);
                         RUNTIME_NODE_MAP.with_borrow_mut(HashMap::clear);
                         NODE_CLOCK_SKEW_MS.with_borrow_mut(BTreeMap::clear);
-                        IN_WAVE_CHAIN_FAULTS.with_borrow_mut(Option::take);
                     }
                 }
                 CLOCK_OFFSET_MS.set(0);
                 DRIVER_ELAPSED_MS.set(0);
                 RUNTIME_NODE_MAP.with_borrow_mut(HashMap::clear);
                 NODE_CLOCK_SKEW_MS.with_borrow_mut(BTreeMap::clear);
-                IN_WAVE_CHAIN_FAULTS.with_borrow_mut(Option::take);
                 let _clock = ResetClock;
                 let directory = tempfile::tempdir()?;
                 let topology = if let Scenario::Random {
@@ -1221,47 +1018,14 @@ impl Driver {
         Ok(())
     }
 
-    fn arm_in_wave_chain_faults(&mut self, seed: u64, node_count: usize, stop: Duration) {
-        let scheduler = InWaveChainFaultScheduler::new(
-            seed,
-            node_count,
-            self.is_shared_external_watchtower(),
-            self.runtime.elapsed(),
-            stop,
-        );
-        IN_WAVE_CHAIN_FAULTS.with_borrow_mut(|slot| {
-            *slot = scheduler;
-        });
-    }
-
-    fn clear_in_wave_chain_faults(&mut self) {
-        IN_WAVE_CHAIN_FAULTS.with_borrow_mut(|slot| {
-            if let Some(mut scheduler) = slot.take() {
-                scheduler.heal_all(&self.runtime);
-            }
-        });
-    }
-
     fn step(&mut self) -> Result<()> {
         if let Some(mut chaos) = self.chaos.take() {
             let result = chaos.advance(&mut self.runtime, &self.coverage);
             self.chaos = Some(chaos);
             result?;
         }
-        IN_WAVE_CHAIN_FAULTS.with_borrow_mut(|slot| {
-            if let Some(scheduler) = slot.as_mut() {
-                scheduler.advance_before_step(&self.runtime);
-            }
-        });
         let res = self.runtime.step();
         DRIVER_ELAPSED_MS.set(self.runtime.elapsed().as_millis() as u64);
-        if res.is_ok() {
-            IN_WAVE_CHAIN_FAULTS.with_borrow_mut(|slot| {
-                if let Some(scheduler) = slot.as_mut() {
-                    scheduler.observe_after_step(&self.runtime, &self.coverage);
-                }
-            });
-        }
         res
     }
 

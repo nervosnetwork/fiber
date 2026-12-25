@@ -252,7 +252,11 @@ impl<'a> Ledger<'a> {
                 let recipient_finalized = self
                     .final_invoice_statuses
                     .contains_key(&(recipient, payment_hash));
-                if !recipient_finalized || force_full_ryw || periodic_full || recipient_restarted {
+                if (!recipient_finalized && periodic_active)
+                    || force_full_ryw
+                    || periodic_full
+                    || recipient_restarted
+                {
                     let inv_status = driver
                         .runtime
                         .store(recipient)

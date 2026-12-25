@@ -251,6 +251,7 @@ impl ForceCloseCompoundFault {
 enum InWaveForceCloseState {
     Idle {
         next_tick: usize,
+        retries: u8,
     },
     AwaitShutdownReply {
         closer: usize,
@@ -259,6 +260,7 @@ enum InWaveForceCloseState {
         funding_tx: Hash256,
         rx: oneshot::Receiver<Result<(), String>>,
         deadline_tick: usize,
+        retries: u8,
         compound_fault: Option<ForceCloseCompoundFault>,
     },
     AwaitCommitmentConfirmed {
@@ -329,7 +331,10 @@ impl InWaveChaosScheduler {
                 next_tick: offer_tick,
             },
             conflict_rpc_state: InWaveConflictRpcState::Idle,
-            force_close_state: InWaveForceCloseState::Idle { next_tick: fc_tick },
+            force_close_state: InWaveForceCloseState::Idle {
+                next_tick: fc_tick,
+                retries: 0,
+            },
             in_flight_ops: 0,
             gossip_flood_done: false,
             clock_skew_applied: false,
@@ -616,9 +621,12 @@ impl InWaveChaosScheduler {
         let current = std::mem::replace(&mut self.force_close_state, InWaveForceCloseState::Done);
         self.force_close_state = match current {
             InWaveForceCloseState::Done => InWaveForceCloseState::Done,
-            InWaveForceCloseState::Idle { next_tick } => {
-                if driver.runtime.watchtowers.is_none() || tick < next_tick || in_flight == 0 {
-                    InWaveForceCloseState::Idle { next_tick }
+            InWaveForceCloseState::Idle { next_tick, retries } => {
+                if driver.runtime.watchtowers.is_none()
+                    || tick < next_tick
+                    || (in_flight == 0 && tick < next_tick + 20)
+                {
+                    InWaveForceCloseState::Idle { next_tick, retries }
                 } else {
                     let mut total_per_link: std::collections::BTreeMap<(usize, usize), usize> =
                         std::collections::BTreeMap::new();
@@ -640,6 +648,7 @@ impl InWaveChaosScheduler {
                             | InWaveUpdateState::AwaitEnable { channel, .. } => Some(*channel),
                             _ => None,
                         };
+                        let relax_tower_drain = tick >= next_tick + 20;
                         let candidates: Vec<(usize, usize, Hash256, Hash256, bool)> = self
                             .edges
                             .iter()
@@ -656,8 +665,8 @@ impl InWaveChaosScheduler {
                                 {
                                     return None;
                                 }
-                                let towers_drained =
-                                    driver.runtime.watchtowers.as_ref().is_none_or(|towers| {
+                                let towers_drained = relax_tower_drain
+                                    || driver.runtime.watchtowers.as_ref().is_none_or(|towers| {
                                         [s, r].into_iter().all(|node| {
                                             towers.get(node).is_none_or(|tower| {
                                                 tower.mode != crate::tower::TowerMode::External
@@ -736,15 +745,17 @@ impl InWaveChaosScheduler {
                                     funding_tx: ftx,
                                     rx,
                                     deadline_tick: tick + 40,
+                                    retries,
                                     compound_fault,
                                 }
                             } else {
                                 InWaveForceCloseState::Idle {
                                     next_tick: tick + 4,
+                                    retries,
                                 }
                             }
                         } else {
-                            InWaveForceCloseState::Idle { next_tick }
+                            InWaveForceCloseState::Idle { next_tick, retries }
                         }
                     }
                 }
@@ -756,6 +767,7 @@ impl InWaveChaosScheduler {
                 funding_tx,
                 mut rx,
                 deadline_tick,
+                retries,
                 compound_fault,
             } => match rx.try_recv() {
                 Ok(Ok(())) => InWaveForceCloseState::AwaitCommitmentConfirmed {
@@ -763,20 +775,34 @@ impl InWaveChaosScheduler {
                     peer,
                     channel,
                     funding_tx,
-                    deadline_tick: tick + 60,
+                    deadline_tick: tick + 240,
                     compound_fault,
                 },
                 Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {
                     if let Some(cf) = compound_fault {
                         cf.heal(driver);
                     }
-                    InWaveForceCloseState::Done
+                    if retries < 4 {
+                        InWaveForceCloseState::Idle {
+                            next_tick: tick + 5,
+                            retries: retries + 1,
+                        }
+                    } else {
+                        InWaveForceCloseState::Done
+                    }
                 }
                 Err(oneshot::error::TryRecvError::Empty) if tick > deadline_tick => {
                     if let Some(cf) = compound_fault {
                         cf.heal(driver);
                     }
-                    InWaveForceCloseState::Done
+                    if retries < 4 {
+                        InWaveForceCloseState::Idle {
+                            next_tick: tick + 5,
+                            retries: retries + 1,
+                        }
+                    } else {
+                        InWaveForceCloseState::Done
+                    }
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {
                     InWaveForceCloseState::AwaitShutdownReply {
@@ -786,6 +812,7 @@ impl InWaveChaosScheduler {
                         funding_tx,
                         rx,
                         deadline_tick,
+                        retries,
                         compound_fault,
                     }
                 }
@@ -1550,6 +1577,7 @@ impl InWaveChaosScheduler {
                     let _ = driver.runtime.chain.commit_staged_tx(commitment);
                     let _ = driver.scan_onchain([closer, peer]);
                 }
+                driver.coverage.hit("in_wave_force_close");
             }
             InWaveForceCloseState::Idle { .. } | InWaveForceCloseState::Done => {}
         }
@@ -1887,8 +1915,11 @@ impl Driver {
         let mut hot_edge_saturated = false;
         let mut bidir_hot_saturated = false;
         let mut mpp_burst_observed = false;
+        let mut multishard_mpp_observed = false;
         let mut dry_run_dispatched = false;
-        let mut build_router_dispatched = false;
+        let mut build_router_succeeded = false;
+        let mut build_router_in_flight = false;
+        let mut cached_onchain_sig = (0usize, 0usize, false);
         let mut faults_during_payment = false;
         let mut max_concurrent_faults = 0usize;
         let mut completed = vec![false; payments.len()];
@@ -1903,6 +1934,7 @@ impl Driver {
             for window in faults.iter_mut() {
                 window.advance(tick, &mut self.runtime, &self.coverage)?;
             }
+            let payments_len = payments.len();
             for payment in payments.iter_mut() {
                 let order = &payment.order;
                 if matches!(payment.admission, Admission::Scheduled)
@@ -1952,13 +1984,13 @@ impl Driver {
                             };
                             continue;
                         }
-                    } else if order.hold.is_none()
-                        && order.kind != Kind::Mpp
+                    } else if order.kind == Kind::Direct
                         && !order.amountless
                         && order.max_fee_amount.is_none()
                         && order.tlc_expiry_limit.is_none()
                         && order.timeout.is_none()
-                        && (!build_router_dispatched || payment.hash.as_ref()[1] % 10 == 3)
+                        && ((!build_router_succeeded && !build_router_in_flight)
+                            || payment.hash.as_ref()[1] % 10 == 3)
                     {
                         if let Ok(router_rx) = self.runtime.request(order.from, |reply| {
                             FiberActorCommand::BuildPaymentRouter(
@@ -1974,7 +2006,7 @@ impl Driver {
                                 reply,
                             )
                         }) {
-                            build_router_dispatched = true;
+                            build_router_in_flight = true;
                             payment.admission = Admission::BuildRouterPending {
                                 rx: router_rx,
                                 max_parts,
@@ -2015,9 +2047,13 @@ impl Driver {
                     ));
                 }
                 if let Some(plan) = order.hold {
+                    let wait_poll_stride = if payments_len > 256 { 4 } else { 2 };
                     let skip_hold_poll = matches!(payment.admission, Admission::Scheduled)
                         || matches!(payment.hold_state, HoldState::TriggeredAt(target) if tick < target)
-                        || matches!(payment.hold_state, HoldState::Acknowledged);
+                        || matches!(payment.hold_state, HoldState::Acknowledged)
+                        || matches!(payment.hold_state, HoldState::Dispatched(sent_at) if payment.hold_reply.is_some() || tick < sent_at + 40)
+                        || (matches!(payment.hold_state, HoldState::WaitingReceived)
+                            && !tick.is_multiple_of(wait_poll_stride));
                     if !skip_hold_poll && self.runtime.node_available(order.to) {
                         let inv_status = self
                             .runtime
@@ -2086,6 +2122,7 @@ impl Driver {
             ledger.observe(self)?;
 
             let mut in_flight = 0;
+            let mut active_mpp_count = 0usize;
             let mut pending = 0;
             let mut relays = BTreeSet::new();
             concurrent_dry_runs.retain_mut(|rx| match rx.try_recv() {
@@ -2153,6 +2190,7 @@ impl Driver {
                 if let Admission::BuildRouterPending { rx, .. } = &mut payment.admission {
                     match rx.try_recv() {
                         Ok(router_res) => {
+                            build_router_in_flight = false;
                             let Admission::BuildRouterPending {
                                 max_parts,
                                 custom_records,
@@ -2165,6 +2203,7 @@ impl Driver {
                             if self.runtime.node_available(order.from) {
                                 let reply = match router_res {
                                     Ok(router) => {
+                                        build_router_succeeded = true;
                                         self.coverage.hit("in_wave_build_and_send_with_router");
                                         self.runtime.request(order.from, |reply| {
                                             FiberActorCommand::SendPaymentWithRouter(
@@ -2200,6 +2239,7 @@ impl Driver {
                             }
                         }
                         Err(oneshot::error::TryRecvError::Closed) => {
+                            build_router_in_flight = false;
                             payment.admission = Admission::Scheduled;
                         }
                         Err(oneshot::error::TryRecvError::Empty) => {}
@@ -2231,9 +2271,23 @@ impl Driver {
                 } else {
                     self.swarm_session(payment)
                 };
-                let active = session
-                    .as_ref()
-                    .is_some_and(|session| session.attempts().any(|attempt| attempt.is_inflight()));
+                let inflight_attempts = session.as_ref().map_or(0usize, |session| {
+                    session
+                        .attempts()
+                        .filter(|attempt| attempt.is_inflight())
+                        .count()
+                });
+                let active = inflight_attempts > 0;
+                if active
+                    && payment.order.kind == Kind::Mpp
+                    && matches!(payment.admission, Admission::Accepted | Admission::ReplyLost)
+                {
+                    active_mpp_count += 1;
+                    if !multishard_mpp_observed && inflight_attempts >= 2 {
+                        self.coverage.hit("in_wave_multishard_mpp_split");
+                        multishard_mpp_observed = true;
+                    }
+                }
                 // Fire a live concurrent `dry_run: true` with the EXACT same `payment_hash` while
                 // the real `SendPayment` is actively Inflight (exercises Bug #4 guard under true
                 // same-hash concurrency without mutating the live session or attempts).
@@ -2292,23 +2346,9 @@ impl Driver {
                     !unfinished && !active && self.runtime.node_available(payment.order.from);
             }
             peak = peak.max(in_flight);
-            if !mpp_burst_observed {
-                let active_mpp_count = payments
-                    .iter()
-                    .zip(completed.iter())
-                    .filter(|(p, done)| {
-                        !**done
-                            && p.order.kind == Kind::Mpp
-                            && matches!(p.admission, Admission::Accepted | Admission::ReplyLost)
-                            && self.swarm_session(p).is_some_and(|session| {
-                                session.attempts().any(|attempt| attempt.is_inflight())
-                            })
-                    })
-                    .count();
-                if active_mpp_count >= 2 {
-                    self.coverage.hit("in_wave_concurrent_mpp_burst");
-                    mpp_burst_observed = true;
-                }
+            if !mpp_burst_observed && active_mpp_count >= 2 {
+                self.coverage.hit("in_wave_concurrent_mpp_burst");
+                mpp_burst_observed = true;
             }
             if (!hot_edge_saturated || !bidir_hot_saturated)
                 && in_flight >= 20
@@ -2389,10 +2429,11 @@ impl Driver {
                 });
             }
             let completed_count = completed.iter().filter(|&&done| done).count();
-            let onchain_sig = if self.runtime.watchtowers.is_some()
-                && (tick >= last_order || tick.is_multiple_of(8))
-            {
-                self.onchain_drain_state()
+            if self.runtime.watchtowers.is_some() && tick.is_multiple_of(8) {
+                cached_onchain_sig = self.onchain_drain_state();
+            }
+            let onchain_sig = if self.runtime.watchtowers.is_some() {
+                cached_onchain_sig
             } else {
                 (0, 0, false)
             };
@@ -2444,6 +2485,23 @@ impl Driver {
                             .map_or(hold_target_ms, |earliest| earliest.min(hold_target_ms));
                         self.advance_clock_past(target_ms);
                         self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
+                        if let Some(mut chaos) = self.chaos.take() {
+                            let focus: Vec<usize> = payments
+                                .iter()
+                                .zip(&completed)
+                                .filter(|(_, &done)| !done)
+                                .flat_map(|(p, _)| [p.order.from, p.order.to])
+                                .collect();
+                            let burst_res = chaos.arm_post_expiry_burst(
+                                &mut self.runtime,
+                                &self.coverage,
+                                super::faults::PostExpiryBurstKind::HoldExpire,
+                                &focus,
+                                None,
+                            );
+                            self.chaos = Some(chaos);
+                            burst_res?;
+                        }
                         quiet_ticks = 0;
                         max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
                         self.runtime.note(format_args!(
@@ -2459,6 +2517,23 @@ impl Driver {
                             .map_or(hold_target_ms, |earliest| earliest.min(hold_target_ms));
                         self.advance_clock_past(target_ms);
                         self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
+                        if let Some(mut chaos) = self.chaos.take() {
+                            let focus: Vec<usize> = payments
+                                .iter()
+                                .zip(&completed)
+                                .filter(|(_, &done)| !done)
+                                .flat_map(|(p, _)| [p.order.from, p.order.to])
+                                .collect();
+                            let burst_res = chaos.arm_post_expiry_burst(
+                                &mut self.runtime,
+                                &self.coverage,
+                                super::faults::PostExpiryBurstKind::HoldExpire,
+                                &focus,
+                                None,
+                            );
+                            self.chaos = Some(chaos);
+                            burst_res?;
+                        }
                         quiet_ticks = 0;
                         max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
                         self.runtime.note(format_args!(
@@ -2479,6 +2554,22 @@ impl Driver {
                         nudged_final_delay = false;
                         self.advance_clock_past(target_ms);
                         self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
+                        let focus_nodes: Vec<usize> =
+                            ledger.onchain_endpoints(self).into_iter().collect();
+                        let focus_ch = in_wave_chaos
+                            .as_deref()
+                            .and_then(|s| s.force_close_channel());
+                        if let Some(mut chaos) = self.chaos.take() {
+                            let burst_res = chaos.arm_post_expiry_burst(
+                                &mut self.runtime,
+                                &self.coverage,
+                                super::faults::PostExpiryBurstKind::OnchainSweep,
+                                &focus_nodes,
+                                focus_ch,
+                            );
+                            self.chaos = Some(chaos);
+                            burst_res?;
+                        }
                         quiet_ticks = 0;
                         max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
                     } else if tick == max_ticks {

@@ -1183,13 +1183,14 @@ impl Driver {
         let old_capacity: u64 = commitment_output.capacity().unpack();
 
         let closer_store = self
-            .tower(closer)?
+            .server_tower(closer)?
             .store
             .borrow()
             .clone()
             .context("closer watchtower store")?;
+        let closer_owner = self.tower_owner_node_id(closer);
         let ch_data = closer_store
-            .get_watch_channel(&NodeId::local(), &channel)
+            .get_watch_channel(&closer_owner, &channel)
             .context("closer watch channel missing")?;
         let settlement_data = &ch_data.local_settlement_data;
         let closer_key = ch_data
@@ -1329,13 +1330,14 @@ impl Driver {
         let old_capacity: u64 = parent_output.capacity().unpack();
 
         let payee_store = self
-            .tower(payee)?
+            .server_tower(payee)?
             .store
             .borrow()
             .clone()
             .context("payee watchtower store")?;
+        let payee_owner = self.tower_owner_node_id(payee);
         let ch_data = payee_store
-            .get_watch_channel(&NodeId::local(), &channel)
+            .get_watch_channel(&payee_owner, &channel)
             .context("payee watch channel missing")?;
         let balance_key = ch_data
             .local_settlement_key
@@ -1491,13 +1493,14 @@ impl Driver {
         let old_capacity: u64 = parent_output.capacity().unpack();
 
         let payee_store = self
-            .tower(payee)?
+            .server_tower(payee)?
             .store
             .borrow()
             .clone()
             .context("payee watchtower store")?;
+        let payee_owner = self.tower_owner_node_id(payee);
         let ch_data = payee_store
-            .get_watch_channel(&NodeId::local(), &channel)
+            .get_watch_channel(&payee_owner, &channel)
             .context("payee watch channel missing")?;
         let balance_key = ch_data
             .local_settlement_key
