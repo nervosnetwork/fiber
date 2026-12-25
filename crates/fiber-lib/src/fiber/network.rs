@@ -6743,7 +6743,11 @@ where
         session_key: PaymentSessionKey,
         init_command: PaymentActorMessage,
     ) -> Result<(), String> {
-        if state.inflight_payments.contains_key(&session_key) {
+        let is_dry_run = matches!(
+            init_command,
+            PaymentActorMessage::SendPayment(ref data, _) if data.dry_run
+        );
+        if !is_dry_run && state.inflight_payments.contains_key(&session_key) {
             error!("Already had a payment actor with the same hash {session_key:?}");
 
             if let PaymentActorMessage::SendPayment(_, reply) = init_command {
@@ -6761,12 +6765,17 @@ where
             session_key,
             init_command,
         };
-        match Actor::spawn_linked(
+        let actor_name = if is_dry_run {
+            None
+        } else {
             Some(format!(
                 "Payment-{} Node({:?})",
                 session_key,
                 myself.get_name(),
-            )),
+            ))
+        };
+        match Actor::spawn_linked(
+            actor_name,
             PaymentActor::new(
                 self.store.clone(),
                 self.network_graph.clone(),
@@ -6784,7 +6793,9 @@ where
                     state.network,
                     format!("payment actor start: {session_key:?}")
                 );
-                state.inflight_payments.insert(session_key, actor);
+                if !is_dry_run {
+                    state.inflight_payments.insert(session_key, actor);
+                }
                 Ok(())
             }
             Err(err) => {
