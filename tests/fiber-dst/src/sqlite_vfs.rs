@@ -162,6 +162,7 @@ struct DiskState {
     /// `MemFileHandle`s release their `Arc<Mutex<DiskState>>`) so SQLite never dereferences a
     /// freed SHM pointer if a connection closes after `complete_power_loss` or `xShmUnmap`.
     retired_shm_regions: Vec<Box<[u8]>>,
+    active_shm_handles: u32,
     power_loss_active: bool,
     pending_power_loss: Option<(bool, u64)>,
     active_rw_handles: u32,
@@ -703,9 +704,15 @@ impl SimulatedDisk {
             let DiskState {
                 mem_files,
                 retired_shm_regions,
+                active_shm_handles,
+                write_ops,
                 ..
             } = &mut *state;
             restore_synced_mem_files(mem_files, retired_shm_regions, &wal_path);
+            if *active_shm_handles == 0 {
+                retired_shm_regions.clear();
+            }
+            *write_ops = write_ops.saturating_add(1);
             state.power_loss_active = false;
             state.pending_power_loss = None;
             return Ok(summary);
@@ -1579,6 +1586,7 @@ struct MemFileHandle {
     lock_level: c_int,
     shm_shared_mask: u8,
     shm_excl_mask: u8,
+    shm_mapped: bool,
 }
 
 static MEM_IO_METHODS: sqlite3_io_methods = sqlite3_io_methods {
@@ -1721,7 +1729,18 @@ unsafe extern "C" fn mem_delete(
         if state.power_loss_active {
             return ffi::SQLITE_OK;
         }
-        state.mem_files.remove(&file_path);
+        let DiskState {
+            mem_files,
+            retired_shm_regions,
+            active_shm_handles,
+            ..
+        } = &mut *state;
+        if let Some(mut removed) = mem_files.remove(&file_path) {
+            retired_shm_regions.append(&mut removed.shm_regions);
+            if *active_shm_handles == 0 {
+                retired_shm_regions.clear();
+            }
+        }
     }
     ffi::SQLITE_OK
 }
@@ -1796,6 +1815,7 @@ unsafe extern "C" fn mem_open(
                     lock_level: ffi::SQLITE_LOCK_NONE,
                     shm_shared_mask: 0,
                     shm_excl_mask: 0,
+                    shm_mapped: false,
                 });
                 if !out_flags.is_null() {
                     *out_flags = flags;
@@ -1850,6 +1870,7 @@ unsafe extern "C" fn mem_open(
             lock_level: ffi::SQLITE_LOCK_NONE,
             shm_shared_mask: 0,
             shm_excl_mask: 0,
+            shm_mapped: false,
         });
         if !out_flags.is_null() {
             *out_flags = flags;
@@ -1900,7 +1921,15 @@ unsafe extern "C" fn mem_close(file: *mut sqlite3_file) -> c_int {
         let handle = &mut *file.cast::<MemFileHandle>();
         {
             let mut state = lock(&handle.disk);
-            if let Some(mem_file) = state.mem_files.get_mut(&handle.path) {
+            let DiskState {
+                mem_files,
+                retired_shm_regions,
+                active_shm_handles,
+                active_rw_handles,
+                power_loss_active,
+                ..
+            } = &mut *state;
+            if let Some(mem_file) = mem_files.get_mut(&handle.path) {
                 release_handle_locks(
                     &mut handle.lock_level,
                     &mut handle.shm_shared_mask,
@@ -1908,11 +1937,20 @@ unsafe extern "C" fn mem_close(file: *mut sqlite3_file) -> c_int {
                     mem_file,
                 );
             }
-            if handle.delete_on_close && !state.power_loss_active {
-                state.mem_files.remove(&handle.path);
+            if handle.shm_mapped {
+                handle.shm_mapped = false;
+                *active_shm_handles = active_shm_handles.saturating_sub(1);
+            }
+            if handle.delete_on_close && !*power_loss_active {
+                if let Some(mut removed) = mem_files.remove(&handle.path) {
+                    retired_shm_regions.append(&mut removed.shm_regions);
+                }
+            }
+            if *active_shm_handles == 0 {
+                retired_shm_regions.clear();
             }
             if handle.is_main_db_rw {
-                state.active_rw_handles = state.active_rw_handles.saturating_sub(1);
+                *active_rw_handles = active_rw_handles.saturating_sub(1);
             }
         }
         ptr::drop_in_place(file.cast::<MemFileHandle>());
@@ -2209,8 +2247,12 @@ unsafe extern "C" fn mem_shm_map(
     if pp.is_null() || i_pg < 0 || pgsz <= 0 {
         return ffi::SQLITE_IOERR_SHMMAP;
     }
-    let handle = unsafe { &*file.cast::<MemFileHandle>() };
+    let handle = unsafe { &mut *file.cast::<MemFileHandle>() };
     let mut state = lock(&handle.disk);
+    if !handle.shm_mapped {
+        handle.shm_mapped = true;
+        state.active_shm_handles = state.active_shm_handles.saturating_add(1);
+    }
     let Some(mem_file) = state.mem_files.get_mut(&handle.path) else {
         unsafe {
             *pp = ptr::null_mut();
@@ -2308,10 +2350,15 @@ unsafe extern "C" fn mem_shm_unmap(file: *mut sqlite3_file, delete_flag: c_int) 
     let DiskState {
         mem_files,
         retired_shm_regions,
+        active_shm_handles,
         power_loss_active,
         ..
     } = &mut *state;
     let power_loss_active = *power_loss_active;
+    if handle.shm_mapped {
+        handle.shm_mapped = false;
+        *active_shm_handles = active_shm_handles.saturating_sub(1);
+    }
     if let Some(mem_file) = mem_files.get_mut(&handle.path) {
         for slot in 0..8usize {
             let bit = 1u8 << slot;
@@ -2332,6 +2379,9 @@ unsafe extern "C" fn mem_shm_unmap(file: *mut sqlite3_file, delete_flag: c_int) 
             retired_shm_regions.append(&mut mem_file.shm_regions);
             mem_file.shm_locks = [0; 8];
         }
+    }
+    if *active_shm_handles == 0 {
+        retired_shm_regions.clear();
     }
     ffi::SQLITE_OK
 }

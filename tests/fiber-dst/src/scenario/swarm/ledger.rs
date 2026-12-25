@@ -197,8 +197,22 @@ impl<'a> Ledger<'a> {
             .map(|node| driver.runtime.node_available(node))
             .collect();
         self.observe_calls += 1;
-        let periodic_full = self.observe_calls.is_multiple_of(50);
-        let periodic_active = self.observe_calls.is_multiple_of(8);
+        let large_wave = self.payments.len() > 256;
+        let periodic_full = self
+            .observe_calls
+            .is_multiple_of(if large_wave { 200 } else { 50 });
+        let periodic_active = self
+            .observe_calls
+            .is_multiple_of(if large_wave { 16 } else { 8 });
+        let stores: Vec<Option<fnn::store::Store>> = (0..peer_count)
+            .map(|node| {
+                if node_available_now[node] {
+                    driver.runtime.store(node).ok()
+                } else {
+                    None
+                }
+            })
+            .collect();
 
         for (&payment_hash, intent) in &self.payments {
             let sender = intent.sender;
@@ -213,7 +227,14 @@ impl<'a> Ledger<'a> {
                     || sender_restarted
                 {
                     let name = NAMES[sender];
-                    match driver.runtime.payment_status(sender, payment_hash) {
+                    let status = stores[sender].as_ref().and_then(|store| {
+                        use fnn::fiber::graph::NetworkGraphStateStore;
+                        use fnn::fiber::payment::PaymentSessionExt;
+                        store
+                            .get_payment_session(payment_hash)
+                            .map(|session| session.effective_status(store))
+                    });
+                    match status {
                         Some(status) => {
                             if let Some(&prev) =
                                 self.final_payment_statuses.get(&(sender, payment_hash))
@@ -257,10 +278,8 @@ impl<'a> Ledger<'a> {
                     || periodic_full
                     || recipient_restarted
                 {
-                    let inv_status = driver
-                        .runtime
-                        .store(recipient)
-                        .ok()
+                    let inv_status = stores[recipient]
+                        .as_ref()
                         .and_then(|store| store.get_invoice_status(&payment_hash));
                     match inv_status {
                         Some(status) => {

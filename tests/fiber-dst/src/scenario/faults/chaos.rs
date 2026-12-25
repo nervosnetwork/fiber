@@ -609,7 +609,7 @@ impl Chaos {
             if let Some(rng) = self.eclipse_rng.as_mut() {
                 if rng.random_ratio(1, 3) {
                     let (from, to) = if rng.random() { (a, b) } else { (b, a) };
-                    let length = rng.random_range(140..=220);
+                    let length = rng.random_range(250..=450);
                     harness.note(format_args!(
                         "chaos opening-drop-announcement {}->{} channel={channel} duration={length}ms",
                         NAMES[from], NAMES[to]
@@ -634,6 +634,20 @@ impl Chaos {
             }
         }
         Ok(())
+    }
+
+    fn evict_cut(
+        &mut self,
+        harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
+        evict_idx: usize,
+    ) {
+        let evicted = self.cuts.remove(evict_idx);
+        let hit = evicted.fault.hit(harness);
+        if !hit {
+            coverage.disarm(format!("pause:{:?}", evicted.point));
+        }
+        evicted.fault.heal(harness);
     }
 
     /// Release all currently armed protocol pause cuts before temporarily suspending `Chaos`.
@@ -763,8 +777,7 @@ impl Chaos {
                 .iter()
                 .position(|cut| !is_tier1_payment_cut(cut.point))
             {
-                let evicted = self.cuts.remove(evict_idx);
-                evicted.fault.heal(harness);
+                self.evict_cut(harness, coverage, evict_idx);
             } else {
                 return Ok(());
             }
@@ -983,8 +996,7 @@ impl Chaos {
                             .iter()
                             .position(|cut| !is_tier1_payment_cut(cut.point))
                         {
-                            let evicted = self.cuts.remove(evict_idx);
-                            evicted.fault.heal(harness);
+                            self.evict_cut(harness, coverage, evict_idx);
                         } else {
                             return Ok(());
                         }
@@ -1048,8 +1060,7 @@ impl Chaos {
                             .iter()
                             .position(|cut| !is_tier1_payment_cut(cut.point))
                         {
-                            let evicted = self.cuts.remove(evict_idx);
-                            evicted.fault.heal(harness);
+                            self.evict_cut(harness, coverage, evict_idx);
                         } else {
                             return Ok(());
                         }
@@ -1295,6 +1306,7 @@ impl Chaos {
                 // 1) Watchtower chain or watchtower SQLite fault on a live watchtower serving
                 //    the closing endpoints.
                 let mut watchtower_chain_offline = false;
+                let mut watchtower_sqlite_armed = false;
                 if let Some(towers) = &harness.watchtowers {
                     let shared = harness.watchtower_disks.len() == 1
                         && towers.len() > 1
@@ -1339,6 +1351,7 @@ impl Chaos {
                                 fault: injection,
                                 label: "watchtower-sqlite",
                             });
+                            watchtower_sqlite_armed = true;
                             armed_any = true;
                         } else {
                             let fault = match self.rng.random_range(0..3) {
@@ -1392,7 +1405,14 @@ impl Chaos {
                                 && c.channel == channel
                                 && matches!(c.point, ProtocolPoint::WatchtowerTxSent)
                         });
+                        let channel_already_settled = harness
+                            .channel(node, &channel)
+                            .and_then(|st| st.get_funding_transaction_outpoint())
+                            .and_then(|op| harness.chain.funding_spend(op.tx_hash().into()))
+                            .is_some_and(|commit| harness.chain.commitment_spend(commit).is_some());
                         if !watchtower_chain_offline
+                            && !watchtower_sqlite_armed
+                            && !channel_already_settled
                             && !already_has_wt_cut
                             && harness.node_available(node)
                             && self.cuts.len() < 3
@@ -1711,8 +1731,7 @@ impl Chaos {
                                 !is_tier1_payment_cut(c.point)
                                     && !matches!(c.point, ProtocolPoint::ReestablishBeforePersist)
                             }) {
-                                let evicted = self.cuts.remove(evict_idx);
-                                evicted.fault.heal(harness);
+                                self.evict_cut(harness, coverage, evict_idx);
                             }
                         }
                         if !has_reest && self.cuts.len() < 3 {
@@ -2228,7 +2247,7 @@ impl Chaos {
                     "chaos {label} {} delay={delay_ms}ms duration={length}ms",
                     NAMES[node]
                 ));
-                coverage.arm("chaos:mailbox");
+                coverage.arm(format!("chaos:{label}"));
                 let injection = Fault::Mailbox {
                     target,
                     delay: Duration::from_millis(delay_ms),
@@ -2238,7 +2257,7 @@ impl Chaos {
                     target: Target::Node(node),
                     ends: now + Duration::from_millis(length),
                     fault: injection,
-                    label: "mailbox",
+                    label,
                 });
                 self.launched += 1;
                 return Ok(true);
@@ -2358,7 +2377,7 @@ impl Chaos {
                     Fault::IdleTimeout {
                         from,
                         to,
-                        timeout: Duration::from_millis(self.rng.random_range(60..=140)),
+                        timeout: Duration::from_millis(self.rng.random_range(20..=50)),
                     },
                     "tcp-idle-timeout",
                     self.rng.random_range(120..=240),
@@ -2390,6 +2409,35 @@ impl Chaos {
                     "drop-frame",
                     self.rng.random_range(120..=260),
                 ),
+            },
+            (3, _) => match self.rng.random_range(0..2) {
+                0 => (
+                    Fault::IdleTimeout {
+                        from,
+                        to,
+                        timeout: Duration::from_millis(self.rng.random_range(20..=50)),
+                    },
+                    "tcp-idle-timeout",
+                    self.rng.random_range(120..=220),
+                ),
+                _ => {
+                    let gfault = match self.rng.random_range(0..3) {
+                        0 => crate::host::GossipLinkFault::DropFrame,
+                        1 => crate::host::GossipLinkFault::DelayFrame(Duration::from_millis(
+                            self.rng.random_range(20..=80),
+                        )),
+                        _ => crate::host::GossipLinkFault::PartialFrameEof,
+                    };
+                    (
+                        Fault::GossipLink {
+                            from,
+                            to,
+                            fault: gfault,
+                        },
+                        "gossip-link",
+                        self.rng.random_range(120..=240),
+                    )
+                }
             },
             _ => (Fault::Disconnect(from, to), "disconnect", 15),
         };

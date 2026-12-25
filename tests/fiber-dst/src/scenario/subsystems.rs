@@ -209,6 +209,8 @@ struct SimLndState {
     /// One-shot simulated ambiguous `add_hold_invoice` error AFTER committing the LND invoice
     /// (exercises `CchActor::create_or_recover_lnd_invoice` via `lookup_invoice`).
     fail_next_add_hold_invoice_after_commit: Option<String>,
+    /// One-shot simulated `tonic::Status` error on `send_payment_v2`.
+    fail_next_send_payment: Option<tonic::Status>,
     /// Count of simulated LND RPC faults injected.
     rpc_faults_injected: u64,
 }
@@ -278,6 +280,10 @@ impl SimLndBackend {
 
     fn arm_fail_next_track_payment(&self, message: impl Into<String>) {
         self.state.lock().unwrap().fail_next_track_payment = Some(message.into());
+    }
+
+    fn arm_fail_next_send_payment(&self, status: tonic::Status) {
+        self.state.lock().unwrap().fail_next_send_payment = Some(status);
     }
 
     fn rpc_faults_injected(&self) -> u64 {
@@ -673,6 +679,10 @@ impl LndRouterRpcClient for SimLndBackend {
             .map_err(|e| tonic::Status::invalid_argument(format!("invalid bolt11: {e}")))?;
         let payment_hash = Hash256::from(*invoice.payment_hash());
         let mut state = self.state.lock().unwrap();
+        if let Some(status) = state.fail_next_send_payment.take() {
+            state.rpc_faults_injected = state.rpc_faults_injected.saturating_add(1);
+            return Err(status);
+        }
         state
             .sent_payments
             .push((payment_hash, request.cltv_limit, request.fee_limit_sat));
@@ -874,7 +884,7 @@ impl Driver {
         let mut disks = Vec::new();
         let mut open_gossip_store = |name| -> Result<_> {
             let path = self.runtime.storage_root.join(name);
-            disks.push(SimulatedDisk::new(&path).map_err(anyhow::Error::msg)?);
+            disks.push(SimulatedDisk::new_in_memory(&path).map_err(anyhow::Error::msg)?);
             open_store_with_migration(&path, true, 0, Box::new(|_| true), Box::new(|_| {}))
                 .map_err(anyhow::Error::msg)
         };
@@ -1556,8 +1566,8 @@ impl Driver {
         //    active sync, passive sync, oversized response ban -> DisconnectPeer(Banned), and stale pruning.
         let dir_a = self.runtime.storage_root.join("subsystem-gossip-a");
         let dir_b = self.runtime.storage_root.join("subsystem-gossip-b");
-        let _disk_a = SimulatedDisk::new(&dir_a).map_err(|e| anyhow::anyhow!(e))?;
-        let _disk_b = SimulatedDisk::new(&dir_b).map_err(|e| anyhow::anyhow!(e))?;
+        let _disk_a = SimulatedDisk::new_in_memory(&dir_a).map_err(|e| anyhow::anyhow!(e))?;
+        let _disk_b = SimulatedDisk::new_in_memory(&dir_b).map_err(|e| anyhow::anyhow!(e))?;
         let store_a =
             open_store_with_migration(&dir_a, true, 0, Box::new(|_| true), Box::new(|_| {}))
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -1839,7 +1849,7 @@ impl Driver {
         self.step()?;
 
         let cch_dir = self.runtime.storage_root.join("subsystem-cch-db");
-        let _cch_disk = SimulatedDisk::new(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let _cch_disk = SimulatedDisk::new_in_memory(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
         let cch_store =
             open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -1867,7 +1877,7 @@ impl Driver {
                     tracker: tracker1.clone(),
                     token: token1.clone(),
                     network_actor: Some(node0_actor.clone()),
-                    node_keypair: None,
+                    node_keypair: Some(fnn::fiber::KeyPair::try_from([1u8; 32].as_slice()).unwrap()),
                     store: cch_store.clone(),
                     currency: Currency::Fibd,
                 },
@@ -2018,6 +2028,11 @@ impl Driver {
             },
         )?;
         ensure!(recovered_failed.status == CchOrderStatus::Failed);
+        crate::oracle::audit_cch_orders(
+            &reopened_cch,
+            self.runtime.store(0).ok().as_ref(),
+            "subsystem-live-cch",
+        )?;
         token2.cancel();
         cch_actor2.stop(None);
         let _ = rt.block_on(cch_handle2);
@@ -2626,7 +2641,7 @@ impl Driver {
             .build()?;
         let root = tempfile::tempdir()?;
         let cch_dir = root.path().join("cch_zero_cltv");
-        let _cch_disk = SimulatedDisk::new(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let _cch_disk = SimulatedDisk::new_in_memory(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
         let cch_store =
             open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -2756,6 +2771,11 @@ impl Driver {
             "CCH-01: expected Failed order status, got {:?}",
             final_order.status
         );
+        crate::oracle::audit_cch_orders(
+            &cch_store,
+            self.runtime.store(0).ok().as_ref(),
+            "cch-zero-cltv",
+        )?;
 
         token.cancel();
         cch_actor.stop(None);
@@ -2780,7 +2800,7 @@ impl Driver {
             .build()?;
         let root = tempfile::tempdir()?;
         let cch_dir = root.path().join("cch_payment_source_isolation");
-        let _cch_disk = SimulatedDisk::new(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let _cch_disk = SimulatedDisk::new_in_memory(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
         let cch_store =
             open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -2926,6 +2946,11 @@ impl Driver {
             fiber_invoice_status != Some(CkbInvoiceStatus::Cancelled),
             "CCH-02: Fiber PaymentChanged(Failed) wrongly cancelled active SendBTC hold invoice!"
         );
+        crate::oracle::audit_cch_orders(
+            &cch_store,
+            self.runtime.store(0).ok().as_ref(),
+            "cch-payment-source-isolation",
+        )?;
 
         token.cancel();
         cch_actor.stop(None);
@@ -2960,7 +2985,7 @@ impl Driver {
             .build()?;
         let root = tempfile::tempdir()?;
         let cch_dir = root.path().join("cch_tracker_starvation");
-        let _cch_disk = SimulatedDisk::new(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let _cch_disk = SimulatedDisk::new_in_memory(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
         let cch_store =
             open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -3235,6 +3260,11 @@ impl Driver {
         })?;
         ensure!(recv_order.status == CchOrderStatus::Pending);
 
+        crate::oracle::audit_cch_orders(
+            &cch_store,
+            self.runtime.store(0).ok().as_ref(),
+            "cch-tracker-starvation",
+        )?;
         token.cancel();
         cch_actor.stop(None);
         for _ in 0..5 {
@@ -4638,6 +4668,68 @@ impl Driver {
         );
         self.coverage.hit("cch_lnd_delayed_reordered_stream_events");
 
+        // Pillar 3 (Permanent LND send_payment_v2 failure -> CancelFiberIncomingInvoiceExecutor):
+        // Create a fresh SendBTC order, arm a permanent `InvalidArgument` error on `send_payment_v2`,
+        // notify `InvoiceChanged(Received)` on the Fiber side, and verify `CchActor` cancels the
+        // incoming Fiber hold invoice and transitions the order to `Failed` with zero preimage leak.
+        {
+            let mut fail_pre = [0u8; 32];
+            rng.fill(&mut fail_pre);
+            let fail_hash: Hash256 = HashAlgorithm::Sha256.hash(Hash256::from(fail_pre)).into();
+            let fail_btc_req = build_simulated_bolt11_invoice(
+                Currency::Fibd,
+                fail_hash,
+                10_000_000,
+                24,
+                72 * 3600,
+                fnn::now_timestamp_as_millis_u64() / 1_000,
+            );
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            cch_actor.send_message(CchMessage::SendBTC(
+                SendBTC {
+                    btc_pay_req: fail_btc_req,
+                    currency: Currency::Fibd,
+                },
+                tx.into(),
+            ))?;
+            let created = self.until("chaos CCH perm-fail SendBTC created", |_| {
+                tick_rt(&rt, Duration::from_millis(10));
+                match rx.try_recv() {
+                    Ok(res) => Ok(Some(
+                        res.map_err(|e| anyhow::anyhow!("perm-fail SendBTC: {e}"))?,
+                    )),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Ok(None),
+                    Err(e) => Err(anyhow::anyhow!("perm-fail SendBTC closed: {e}")),
+                }
+            })?;
+            ensure!(created.status == CchOrderStatus::Pending);
+            sim_lnd.arm_fail_next_send_payment(tonic::Status::invalid_argument(
+                "simulated permanent LND send_payment_v2 rejection",
+            ));
+            cch_actor.send_message(CchMessage::TrackingEvent(
+                CchTrackingEvent::InvoiceChanged {
+                    payment_hash: fail_hash,
+                    source: InvoiceSource::Fiber,
+                    status: CkbInvoiceStatus::Received,
+                    failure_reason: None,
+                },
+            ))?;
+            self.until(
+                "chaos CCH perm-fail SendBTC cancels Fiber hold invoice",
+                |s| {
+                    tick_rt(&rt, Duration::from_millis(10));
+                    let ord = cch_store
+                        .get_cch_order(&fail_hash)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    let inv_cancelled = s.runtime.store(0)?.get_invoice_status(&fail_hash)
+                        == Some(CkbInvoiceStatus::Cancelled);
+                    Ok((ord.status == CchOrderStatus::Failed && inv_cancelled).then_some(()))
+                },
+            )?;
+            self.coverage
+                .hit("cch_send_btc_permanent_lnd_fail_cancels_fiber_invoice");
+        }
+
         token.cancel();
         cch_actor.stop(None);
         rt.block_on(async {
@@ -4661,6 +4753,11 @@ impl Driver {
             "CchOrder preimage lost after WAL power-loss recovery: {:?}",
             recovered_opp.status
         );
+        crate::oracle::audit_cch_orders(
+            &recovered_cch_store,
+            self.runtime.store(0).ok().as_ref(),
+            "cch-chaos-probe-recovered",
+        )?;
         self.coverage.hit("cch_sqlite_power_loss_recovered");
         self.coverage.hit("chaos_cch_source_and_tracker_eviction");
         self.run_seeded_cch_restart_accepted_probe(seed)?;
@@ -4784,7 +4881,7 @@ impl Driver {
                     tracker: tracker1.clone(),
                     token: token1.clone(),
                     network_actor: Some(node0_actor.clone()),
-                    node_keypair: None,
+                    node_keypair: Some(fnn::fiber::KeyPair::try_from([1u8; 32].as_slice()).unwrap()),
                     store: cch_store.clone(),
                     currency: Currency::Fibd,
                 },
@@ -4951,6 +5048,47 @@ impl Driver {
             })
             .map_err(|e| anyhow::anyhow!("insert_receive_btc_order_creation: {e}"))?;
 
+        // Also pre-seed:
+        // (a) a durable `CchSendBtcOrderCreation` intent to exercise `resume_send_btc_order_creation`
+        //     on restart, and
+        // (b) an already-expired `CchReceiveBtcOrderCreation` intent (no LND invoice) to verify
+        //     restart rejects it cleanly without creating a live order.
+        let (send_intent_hash, _, send_intent_fiber_inv) = make_fiber_invoice(&mut rng)?;
+        let send_intent_btc_req = build_simulated_bolt11_invoice(
+            Currency::Fibd,
+            send_intent_hash,
+            10_000_000,
+            24,
+            72 * 3600,
+            fnn::now_timestamp_as_millis_u64() / 1_000,
+        );
+        cch_store
+            .insert_send_btc_order_creation(fnn::fiber_types::CchSendBtcOrderCreation {
+                created_at: fnn::now_timestamp_as_millis_u64() / 1_000,
+                order_expiry_delta_seconds: cch_config.order_expiry_delta_seconds,
+                btc_pay_req: send_intent_btc_req,
+                payment_hash: send_intent_hash,
+                incoming_invoice: send_intent_fiber_inv,
+                fee_sats: 100,
+                wrapped_btc_type_script: wrapped_btc_json.clone(),
+            })
+            .map_err(|e| anyhow::anyhow!("insert_send_btc_order_creation: {e}"))?;
+
+        let (expired_intent_hash, _, expired_intent_fiber_inv) = make_fiber_invoice(&mut rng)?;
+        cch_store
+            .insert_receive_btc_order_creation(CchReceiveBtcOrderCreation {
+                created_at: 1,
+                order_expiry_delta_seconds: 60,
+                fiber_pay_req: expired_intent_fiber_inv.to_string(),
+                payment_hash: expired_intent_hash,
+                amount_sats: 10_000,
+                fee_sats: 100,
+                wrapped_btc_type_script: wrapped_btc_json.clone(),
+                btc_final_tlc_expiry_delta_blocks: cch_config.btc_final_tlc_expiry_delta_blocks,
+                max_outgoing_fee_percentage: cch_config.max_outgoing_fee_percentage,
+            })
+            .map_err(|e| anyhow::anyhow!("insert expired receive_btc_order_creation: {e}"))?;
+
         // 2. Shut down the first CchActor cleanly and reopen the same persistent Store.
         token1.cancel();
         cch_actor1.stop(None);
@@ -4980,7 +5118,7 @@ impl Driver {
                     tracker: tracker2.clone(),
                     token: token2.clone(),
                     network_actor: Some(node0_actor),
-                    node_keypair: None,
+                    node_keypair: Some(fnn::fiber::KeyPair::try_from([1u8; 32].as_slice()).unwrap()),
                     store: reopened_store.clone(),
                     currency: Currency::Fibd,
                 },
@@ -4991,8 +5129,9 @@ impl Driver {
             .store_change_port(0)?
             .subscribe(cch_actor2.clone());
 
-        // Wait for startup recovery (`recover_persisted_order` + creation-intent recovery) to
-        // re-subscribe all restored orders on `SimLndBackend`.
+        // Wait for startup recovery (`recover_persisted_order` + receive/send creation-intent
+        // recovery) to re-subscribe all restored orders on `SimLndBackend` and promote both
+        // valid creation intents before leaving startup recovery.
         self.until(
             "CCH restart: all restored orders re-subscribed on LND",
             |_| {
@@ -5005,11 +5144,13 @@ impl Driver {
                     .chain(std::iter::once(&intent_hash))
                     .all(|h| sim_lnd.has_active_invoice_subscriber(h));
                 let intent_recovered = reopened_store.get_cch_order(&intent_hash).is_ok();
-                Ok((all_subscribed && intent_recovered).then_some(()))
+                let send_intent_recovered = reopened_store.get_cch_order(&send_intent_hash).is_ok();
+                Ok((all_subscribed && intent_recovered && send_intent_recovered).then_some(()))
             },
         )?;
-        // Let the final `ContinueStartupRecovery` batch finish marking recovery complete.
-        for _ in 0..15 {
+        // Let the final empty `ContinueStartupRecovery` tick finish clearing
+        // `startup_recovery_in_progress`.
+        for _ in 0..30 {
             tick_rt(&rt, Duration::from_millis(10));
         }
         // Silently accept `delayed_accepted_hash` on LND (no stream event emitted yet, #3).
@@ -5157,6 +5298,26 @@ impl Driver {
             "CCH #8: creation-intent recovered Accepted invoice {intent_hash:x} was evicted/cancelled under capacity pressure"
         );
         self.coverage.hit("cch_creation_intent_accepted_protected");
+        let resumed_send_order = reopened_store
+            .get_cch_order(&send_intent_hash)
+            .map_err(|e| anyhow::anyhow!("resumed CchSendBtcOrderCreation missing order: {e}"))?;
+        ensure!(
+            resumed_send_order.status == CchOrderStatus::Pending
+                && reopened_store
+                    .get_send_btc_order_creation(&send_intent_hash)
+                    .is_err(),
+            "CchSendBtcOrderCreation was not cleanly promoted on restart: status={:?}",
+            resumed_send_order.status
+        );
+        self.coverage.hit("cch_send_btc_creation_intent_resumed");
+        ensure!(
+            reopened_store.get_cch_order(&expired_intent_hash).is_err()
+                && reopened_store
+                    .get_receive_btc_order_creation(&expired_intent_hash)
+                    .is_ok(),
+            "expired CchReceiveBtcOrderCreation should be rejected without creating a live order"
+        );
+        self.coverage.hit("cch_expired_receive_intent_rejected");
         ensure!(
             pressure_results
                 .iter()
@@ -5209,6 +5370,11 @@ impl Driver {
             );
         }
         self.wait_payment_actor(0)?;
+        crate::oracle::audit_cch_orders(
+            &reopened_store,
+            self.runtime.store(0).ok().as_ref(),
+            "cch-restart-accepted-eviction",
+        )?;
 
         token2.cancel();
         cch_actor2.stop(None);

@@ -66,6 +66,8 @@ pub(crate) struct Harness {
 }
 
 struct ChannelSnapshot {
+    generation: u64,
+    write_ops: u64,
     records: simulation::ChannelRecords,
     state: Rc<ChannelActorState>,
 }
@@ -575,15 +577,30 @@ impl Harness {
         if nodes[node].storage_failed || self.disks[node].fatal_hit().is_some() {
             return None;
         }
-        let store = &nodes[node].node.as_ref()?.store;
-        let records = simulation::channel_records(store, channel)?;
-        let mut snapshots = self.snapshots.borrow_mut();
+        let generation = nodes[node].generation;
+        let write_ops = self.disks[node].write_ops();
         let key = (node, *channel);
-        if let Some(previous) = snapshots
-            .get(&key)
-            .filter(|previous| previous.records == records)
         {
-            return Some(previous.state.clone());
+            let snapshots = self.snapshots.borrow();
+            if let Some(previous) = snapshots
+                .get(&key)
+                .filter(|previous| previous.generation == generation && previous.write_ops == write_ops)
+            {
+                return Some(previous.state.clone());
+            }
+        }
+        let store = &nodes[node].node.as_ref()?.store;
+        let Some(records) = simulation::channel_records(store, channel) else {
+            self.snapshots.borrow_mut().remove(&key);
+            return None;
+        };
+        let mut snapshots = self.snapshots.borrow_mut();
+        if let Some(previous) = snapshots.get_mut(&key) {
+            if previous.records == records {
+                previous.generation = generation;
+                previous.write_ops = write_ops;
+                return Some(previous.state.clone());
+            }
         }
         // V2 deserialization verifies persisted signing state. Only repeat that work
         // when SQLite shows a new record.
@@ -591,6 +608,8 @@ impl Harness {
         snapshots.insert(
             key,
             ChannelSnapshot {
+                generation,
+                write_ops,
                 records,
                 state: state.clone(),
             },
@@ -694,6 +713,7 @@ impl Harness {
                 let server = towers.get(tower.server_index())?;
                 server.actor.take();
                 server.store.take();
+                server.bump_server_generation();
                 Some(tower.name())
             } else {
                 None

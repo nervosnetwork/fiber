@@ -433,6 +433,7 @@ pub(crate) enum GossipLinkFault {
 #[derive(Clone, Default)]
 pub(crate) struct LinkControl {
     reset: watch::Sender<()>,
+    gossip_reset: watch::Sender<()>,
     paused: watch::Sender<bool>,
     fault: Rc<RefCell<Option<TcpFault>>>,
     hits: Rc<RefCell<Vec<TcpFault>>>,
@@ -458,6 +459,7 @@ pub(crate) struct LinkControl {
     injected_notify: watch::Sender<u64>,
     injected_sent: Rc<Cell<u64>>,
     chunk_size: Rc<Cell<Option<usize>>>,
+    chunked_frames: Rc<Cell<u64>>,
     idle_timeout: watch::Sender<Option<Duration>>,
     idle_disconnects: Rc<Cell<u64>>,
 }
@@ -482,6 +484,10 @@ impl LinkControl {
 
     pub fn reset(&self) {
         self.reset.send_modify(|_| ());
+    }
+
+    pub fn reset_gossip(&self) {
+        self.gossip_reset.send_modify(|_| ());
     }
 
     pub fn pause_writer(&self, pause: bool) {
@@ -596,6 +602,11 @@ impl LinkControl {
     #[allow(dead_code)]
     pub fn set_chunk_size(&self, size: Option<usize>) {
         self.chunk_size.set(size.filter(|&s| s > 0));
+    }
+
+    #[allow(dead_code)]
+    pub fn chunked_frames(&self) -> u64 {
+        self.chunked_frames.get()
     }
 
     #[allow(dead_code)]
@@ -1140,6 +1151,7 @@ impl Host {
             None
         };
         let mut reset = peer.control.reset.subscribe();
+        let mut gossip_reset = peer.control.gossip_reset.subscribe();
         loop {
             let socket = if let Some(listener) = &listener {
                 listener.accept().await?.0
@@ -1154,6 +1166,7 @@ impl Host {
                 }
             };
             reset.borrow_and_update();
+            gossip_reset.borrow_and_update();
             let outbound = listener.is_none();
             let (outbox, mut outgoing) = mpsc::unbounded_channel::<Vec<u8>>();
             let session_id = transport.register_session(outbox);
@@ -1231,6 +1244,7 @@ impl Host {
             tokio::select! {
                 biased;
                 _ = reset.changed() => {}
+                _ = gossip_reset.changed() => {}
                 _ = read_loop => {}
                 _ = write_loop => {}
             }
@@ -1726,6 +1740,9 @@ impl Host {
                         .into());
                     }
                     if let Some(chunk) = peer.control.chunk_size.get() {
+                        peer.control
+                            .chunked_frames
+                            .set(peer.control.chunked_frames.get().saturating_add(1));
                         let mut framed = Vec::with_capacity(4 + bytes.len());
                         framed.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
                         framed.extend_from_slice(&bytes);

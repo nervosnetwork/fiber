@@ -684,8 +684,8 @@ impl Driver {
 
         let gossip_dir = self.runtime.storage_root.join("gossip-reorg-spent");
         std::fs::create_dir_all(&gossip_dir)?;
-        let _disk =
-            crate::sqlite_vfs::SimulatedDisk::new(&gossip_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let _disk = crate::sqlite_vfs::SimulatedDisk::new_in_memory(&gossip_dir)
+            .map_err(|e| anyhow::anyhow!(e))?;
         let store =
             open_store_with_migration(&gossip_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
                 .map_err(|e| anyhow::anyhow!("open_store_with_migration failed: {e}"))?;

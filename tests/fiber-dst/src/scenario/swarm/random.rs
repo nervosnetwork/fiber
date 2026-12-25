@@ -539,17 +539,21 @@ impl Driver {
                                 .runtime
                                 .channel(e.receiver, &e.channel)
                                 .is_some_and(|st| st.get_local_balance() >= FUNDING_AMOUNT / 2);
-                            (e.sender, e.receiver, ch_cnt, bidir)
+                            let outpoint = self
+                                .runtime
+                                .channel(e.sender, &e.channel)
+                                .and_then(|st| st.get_funding_transaction_outpoint());
+                            (e.sender, e.receiver, ch_cnt, bidir, outpoint)
                         })
                 } else {
                     None
                 };
-                let hot_link = hot_edge.map(|(u, v, _, _)| link(u, v));
-                let hot_fwd_count = hot_edge.map_or(0, |(_, _, ch_cnt, _)| {
+                let hot_link = hot_edge.as_ref().map(|(u, v, ..)| link(*u, *v));
+                let hot_fwd_count = hot_edge.as_ref().map_or(0, |(_, _, ch_cnt, _, _)| {
                     fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize * ch_cnt + 25
                 });
-                let hot_rev_count = hot_edge.map_or(0, |(_, _, ch_cnt, bidir)| {
-                    if bidir {
+                let hot_rev_count = hot_edge.as_ref().map_or(0, |(_, _, ch_cnt, bidir, _)| {
+                    if *bidir {
                         16 * ch_cnt
                     } else {
                         0
@@ -578,27 +582,45 @@ impl Driver {
                     .map(|e| (e.sender, e.receiver));
 
                 let mut hot_rev_sent = 0usize;
+                let mut hot_pinned_fwd = 0usize;
+                let mut hot_pinned_rev = 0usize;
                 for index in 0..planned_orders {
-                    let payment = if let Some((hot_from, hot_to, _, bidir)) =
-                        hot_edge.filter(|_| index < hot_count)
+                    let payment = if let Some((hot_from, hot_to, ch_cnt, bidir, hot_outpoint)) =
+                        hot_edge.as_ref().filter(|_| index < hot_count)
                     {
+                        let (hot_from, hot_to, ch_cnt, bidir) =
+                            (*hot_from, *hot_to, *ch_cnt, *bidir);
                         hot_edge_indices.insert(index);
                         // Keep >= 125*ch_cnt+25 orders in the forward direction so
                         // `MAX_TLC_NUMBER_IN_FLIGHT = 125` genuinely saturates while
-                        // interleaving `16*ch_cnt` reverse orders every 8th slot to
-                        // exercise concurrent bidirectional commitment updates.
-                        let (from, to) =
-                            if bidir && hot_rev_sent < hot_rev_count && index % 8 == 7 {
+                        // interleaving reverse orders to exercise concurrent bidirectional
+                        // commitment updates. On multi-channel hot pairs (`ch_cnt >= 2`),
+                        // pin the first 16 forward + 16 reverse slots to `hot_outpoint` so
+                        // `in_wave_bidirectional_hot_edge_saturation` fires reliably on one channel.
+                        let pin_slot = bidir && ch_cnt >= 2 && hot_outpoint.is_some();
+                        let (from, to, pinned) = if pin_slot && index < 32 {
+                            if index % 2 == 1 && hot_pinned_rev < 16 {
+                                hot_pinned_rev += 1;
                                 hot_rev_sent += 1;
-                                (hot_to, hot_from)
+                                (hot_to, hot_from, hot_outpoint.clone())
+                            } else if hot_pinned_fwd < 16 {
+                                hot_pinned_fwd += 1;
+                                (hot_from, hot_to, hot_outpoint.clone())
                             } else {
-                                (hot_from, hot_to)
-                            };
+                                (hot_from, hot_to, None)
+                            }
+                        } else if bidir && hot_rev_sent < hot_rev_count && index % 8 == 7 {
+                            hot_rev_sent += 1;
+                            (hot_to, hot_from, None)
+                        } else {
+                            (hot_from, hot_to, None)
+                        };
                         let amount = workload.random_range(100_000..300_000);
                         let mut p = order(index / submit_rate, from, to, Kind::Direct, amount);
                         // Forbid 2-hop/3-hop detours (all relays charge RELAY_FEE_PPM=1000) so
                         // hot-edge orders genuinely saturate `MAX_TLC_NUMBER_IN_FLIGHT = 125`.
                         p.max_fee_amount = Some(0);
+                        p.pinned_channel_outpoint = pinned;
                         p
                     } else if index >= mpp_burst_start && index < mpp_burst_start + mpp_burst_len {
                         let slot = index - mpp_burst_start;
@@ -1773,6 +1795,7 @@ fn order(tick: usize, from: usize, to: usize, kind: Kind, amount: u128) -> Order
         tlc_expiry_limit: None,
         timeout: None,
         max_fee_amount: None,
+        pinned_channel_outpoint: None,
     }
 }
 

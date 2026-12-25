@@ -3966,7 +3966,7 @@ impl Driver {
                                 fee_rate: 1_000,
                                 tlc_expiry_delta: fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA,
                             }]),
-                            max_fee_rate: Some(10),
+                            max_fee_amount: Some(100_000),
                             ..Default::default()
                         },
                         reply,

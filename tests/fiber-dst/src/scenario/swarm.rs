@@ -91,6 +91,7 @@ struct Order {
     tlc_expiry_limit: Option<u64>,
     timeout: Option<u64>,
     max_fee_amount: Option<u128>,
+    pinned_channel_outpoint: Option<ckb_types::packed::OutPoint>,
 }
 
 struct Payment {
@@ -236,6 +237,7 @@ enum InWaveConflictRpcState {
 
 struct ForceCloseCompoundFault {
     partition: super::faults::Injection,
+    secondary_fault: Option<super::faults::Injection>,
     closer: usize,
     peer: usize,
 }
@@ -243,6 +245,9 @@ struct ForceCloseCompoundFault {
 impl ForceCloseCompoundFault {
     fn heal(self, driver: &mut super::Driver) {
         self.partition.heal(&mut driver.runtime);
+        if let Some(secondary) = self.secondary_fault {
+            secondary.heal(&mut driver.runtime);
+        }
         driver.set_node_clock_skew(self.closer, 0);
         driver.set_node_clock_skew(self.peer, 0);
     }
@@ -648,7 +653,7 @@ impl InWaveChaosScheduler {
                             | InWaveUpdateState::AwaitEnable { channel, .. } => Some(*channel),
                             _ => None,
                         };
-                        let relax_tower_drain = tick >= next_tick + 20;
+                        let relax_tower_drain = tick >= next_tick + 20 || self.rng.random_ratio(3, 10);
                         let candidates: Vec<(usize, usize, Hash256, Hash256, bool)> = self
                             .edges
                             .iter()
@@ -721,8 +726,51 @@ impl InWaveChaosScheduler {
                                             let sign = if self.rng.random() { 1 } else { -1 };
                                             driver.set_node_clock_skew(closer, sign * mag);
                                             driver.set_node_clock_skew(peer, -sign * mag);
+                                            let secondary_fault = match self.rng.random_range(0..3) {
+                                                0 if driver.runtime.watchtowers.is_some() => {
+                                                    super::faults::Fault::WatchtowerChain {
+                                                        node: peer,
+                                                        request: None,
+                                                        fault: crate::chain_fault::ChainFault::IndexerLag(
+                                                            self.rng.random_range(1..=4),
+                                                        ),
+                                                    }
+                                                    .inject(&mut driver.runtime)
+                                                    .ok()
+                                                }
+                                                1 if driver
+                                                    .runtime
+                                                    .watchtowers
+                                                    .as_ref()
+                                                    .and_then(|t| t.get(peer))
+                                                    .is_some_and(|t| {
+                                                        t.mode == crate::tower::TowerMode::External
+                                                    }) =>
+                                                {
+                                                    super::faults::Fault::TowerRpc {
+                                                        node: peer,
+                                                        fault: crate::tower::TowerRpcFault::DelayRequest {
+                                                            method: None,
+                                                            duration: Duration::from_millis(
+                                                                self.rng.random_range(20..=60),
+                                                            ),
+                                                            once: true,
+                                                        },
+                                                    }
+                                                    .inject(&mut driver.runtime)
+                                                    .ok()
+                                                }
+                                                _ => super::faults::Fault::Sqlite {
+                                                    node: peer,
+                                                    fault: crate::sqlite_vfs::DiskFault::Busy,
+                                                    batch: None,
+                                                }
+                                                .inject(&mut driver.runtime)
+                                                .ok(),
+                                            };
                                             Some(ForceCloseCompoundFault {
                                                 partition,
+                                                secondary_fault,
                                                 closer,
                                                 peer,
                                             })
@@ -1568,14 +1616,14 @@ impl InWaveChaosScheduler {
                 compound_fault,
                 ..
             } => {
-                if let Some(cf) = compound_fault {
-                    cf.heal(driver);
-                }
                 if driver.runtime.chain.funding_spend(funding_tx).is_none() {
                     driver.advance_clock_by(10_000);
                     let _ = driver.runtime.chain.propose_staged_tx(commitment);
                     let _ = driver.runtime.chain.commit_staged_tx(commitment);
                     let _ = driver.scan_onchain([closer, peer]);
+                }
+                if let Some(cf) = compound_fault {
+                    cf.heal(driver);
                 }
                 driver.coverage.hit("in_wave_force_close");
             }
@@ -1963,7 +2011,29 @@ impl Driver {
                     // Fire a live `dry_run: true` SendPayment RPC FIRST (guaranteed on the first
                     // eligible order plus ~10% sampling thereafter) and wait across ticks for its
                     // reply before submitting the real payment.
-                    if order.max_fee_amount.is_none()
+                    if let Some(pinned_outpoint) = order.pinned_channel_outpoint.clone() {
+                        if let Ok(router_rx) = self.runtime.request(order.from, |reply| {
+                            FiberActorCommand::BuildPaymentRouter(
+                                fnn::fiber::network::BuildRouterCommand {
+                                    amount: Some(order.amount),
+                                    udt_type_script: None,
+                                    hops_info: vec![fnn::fiber::network::HopRequire {
+                                        pubkey: self.runtime.peers[order.to],
+                                        channel_outpoint: Some(pinned_outpoint),
+                                    }],
+                                    final_tlc_expiry_delta: None,
+                                },
+                                reply,
+                            )
+                        }) {
+                            payment.admission = Admission::BuildRouterPending {
+                                rx: router_rx,
+                                max_parts,
+                                custom_records,
+                            };
+                            continue;
+                        }
+                    } else if order.max_fee_amount.is_none()
                         && (!dry_run_dispatched || payment.hash.as_ref()[1].is_multiple_of(10))
                     {
                         if let Ok(dry_rx) = self.runtime.request(order.from, |reply| {
@@ -2909,5 +2979,6 @@ fn order(tick: usize, from: usize, kind: Kind, amount: u128) -> Order {
         tlc_expiry_limit: None,
         timeout: None,
         max_fee_amount: None,
+        pinned_channel_outpoint: None,
     }
 }

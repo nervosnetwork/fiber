@@ -246,6 +246,10 @@ impl Tower {
         self.server_generation.clone()
     }
 
+    pub(crate) fn bump_server_generation(&self) {
+        self.server_generation.fetch_add(1, Ordering::Release);
+    }
+
     pub(crate) fn use_external_server(&mut self, server: usize, server_generation: Arc<AtomicU64>) {
         self.shared_server = Some(server);
         self.server_generation = server_generation;
@@ -355,11 +359,19 @@ impl Tower {
         let (stop_handle, _server_handle) = jsonrpsee::server::stop_channel();
         let listener = TcpListener::bind(("0.0.0.0", RPC_PORT)).await?;
         self.server_generation.fetch_add(1, Ordering::Release);
+        struct GenerationDropGuard(Arc<AtomicU64>);
+        impl Drop for GenerationDropGuard {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+        let _drop_guard = GenerationDropGuard(self.server_generation.clone());
         let mut requests = JoinSet::new();
         loop {
             tokio::select! {
                 result = listener.accept() => {
                     if disk.fatal_hit().is_some() {
+                        self.server_generation.fetch_add(1, Ordering::Release);
                         drop(requests);
                         return future::pending().await;
                     }
@@ -458,6 +470,7 @@ impl Tower {
                 Some(result) = requests.join_next() => {
                     result?;
                     if disk.fatal_hit().is_some() {
+                        self.server_generation.fetch_add(1, Ordering::Release);
                         drop(requests);
                         return future::pending().await;
                     }
@@ -630,16 +643,16 @@ impl TowerClient {
                 }
             }
         }
-        let connect_gen = self.server_generation.load(Ordering::Acquire);
         let result = tokio::time::timeout(RPC_TIMEOUT, async {
             let mut socket = TcpStream::connect((self.destination, RPC_PORT)).await?;
+            let connect_gen = self.server_generation.load(Ordering::Acquire);
             write_message(&mut socket, envelope).await?;
             let resp = read_message(&mut socket).await?;
-            Ok::<_, io::Error>((socket, resp))
+            Ok::<_, io::Error>((connect_gen, socket, resp))
         })
         .await;
         match result {
-            Ok(Ok((socket, resp))) => {
+            Ok(Ok((connect_gen, socket, resp))) => {
                 *guard = Some((connect_gen, socket));
                 Ok(resp)
             }

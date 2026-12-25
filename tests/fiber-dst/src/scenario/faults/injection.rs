@@ -244,6 +244,7 @@ pub(in crate::scenario) enum Injection {
     },
     TcpChunking {
         control: LinkControl,
+        previously_chunked: u64,
     },
     IdleTimeout {
         control: LinkControl,
@@ -285,11 +286,16 @@ impl Fault {
                 request,
                 fault,
             } => {
-                let first_hit = harness.tower_hits.get(node).map_or(0, Vec::len);
-                if let Some(tower) = harness
+                let server_idx = harness
                     .watchtowers
                     .as_ref()
                     .and_then(|towers| towers.get(node))
+                    .map_or(node, |tower| tower.server_index());
+                let first_hit = harness.tower_hits.get(server_idx).map_or(0, Vec::len);
+                if let Some(tower) = harness
+                    .watchtowers
+                    .as_ref()
+                    .and_then(|towers| towers.get(server_idx))
                 {
                     match request {
                         Some((endpoint, name)) => tower.access.set_for(endpoint, name, fault),
@@ -301,7 +307,7 @@ impl Fault {
                     }
                 }
                 Injection::WatchtowerChain {
-                    node,
+                    node: server_idx,
                     first_hit,
                     request,
                     fault,
@@ -619,6 +625,14 @@ impl Fault {
                 let control = harness.links[&(from, to)].clone();
                 let previously_hit = control.gossip_fault_hits();
                 control.set_gossip_fault(Some(fault));
+                control.reset_gossip();
+                if let Some(gossip) = harness.nodes.borrow()[from]
+                    .node
+                    .as_ref()
+                    .and_then(|live| live.gossip.as_ref())
+                {
+                    let _ = gossip.tick_maintenance();
+                }
                 Injection::GossipLink {
                     control,
                     previously_hit,
@@ -630,8 +644,12 @@ impl Fault {
                 chunk_size,
             } => {
                 let control = harness.links[&(from, to)].clone();
+                let previously_chunked = control.chunked_frames();
                 control.set_chunk_size(Some(chunk_size));
-                Injection::TcpChunking { control }
+                Injection::TcpChunking {
+                    control,
+                    previously_chunked,
+                }
             }
             Self::IdleTimeout { from, to, timeout } => {
                 let control = harness.links[&(from, to)].clone();
@@ -744,7 +762,10 @@ impl Injection {
                 control,
                 previously_hit,
             } => control.gossip_fault_hits() > *previously_hit,
-            Self::TcpChunking { .. } => true,
+            Self::TcpChunking {
+                control,
+                previously_chunked,
+            } => control.chunked_frames() > *previously_chunked,
             Self::IdleTimeout {
                 control,
                 previously_disconnected,
@@ -893,7 +914,7 @@ impl Injection {
                 }
             }
             Self::GossipLink { control, .. } => control.set_gossip_fault(None),
-            Self::TcpChunking { control } => control.set_chunk_size(None),
+            Self::TcpChunking { control, .. } => control.set_chunk_size(None),
             Self::IdleTimeout { control, .. } => control.set_idle_timeout(None),
         }
     }

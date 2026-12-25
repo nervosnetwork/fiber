@@ -39,7 +39,7 @@ struct Environment {
     settlements: Option<Vec<TlcSettlement>>,
     received_settlements: std::collections::BTreeSet<(Hash256, Pubkey, u64)>,
     pruned_final_received_fulfills:
-        BTreeMap<(Pubkey, Hash256), BTreeMap<(Hash256, u64), (u128, Option<u128>)>>,
+        BTreeMap<(Pubkey, Hash256), BTreeMap<(Hash256, u64), PrunedReceivedFulfill>>,
     musig2_nonces: BTreeMap<[u8; 66], [u8; 32]>,
     musig2_nonce_reuses: Vec<([u8; 66], [u8; 32], [u8; 32])>,
     nonce_rotations: BTreeMap<(Hash256, Pubkey, u64, u8), u64>,
@@ -321,24 +321,39 @@ pub fn was_received_tlc_fulfilled(channel: Hash256, node: Pubkey, id: u64) -> bo
     })
 }
 
-/// Returns all pruned final-hop fulfilled received TLCs `(channel, tlc_id, amount, total_amount)`
-/// recorded for `(node, payment)` during the current simulation run.
+/// Preserved CH-01 metadata for a final-hop received TLC that was fulfilled and subsequently
+/// pruned from live `ChannelActorState::tlc_state`.
+#[derive(Clone, Debug)]
+pub struct PrunedReceivedFulfill {
+    /// Channel on which the TLC was received.
+    pub channel: Hash256,
+    /// Received TLC ID.
+    pub tlc_id: u64,
+    /// TLC amount.
+    pub amount: u128,
+    /// Optional MPP declared total amount.
+    pub total_amount: Option<u128>,
+    /// Applied flags at the time of pruning (must include `AppliedFlags::ADD`).
+    pub applied_flags: fiber_types::AppliedFlags,
+    /// Funding UDT type script of the receiving channel (`None` for CKB).
+    pub funding_udt_type_script: Option<ckb_types::packed::Script>,
+    /// Hash algorithm of the received TLC.
+    pub hash_algorithm: fiber_types::HashAlgorithm,
+    /// Fulfilled payment preimage.
+    pub payment_preimage: Hash256,
+}
+
+/// Returns all pruned final-hop fulfilled received TLCs recorded for `(node, payment)`
+/// during the current simulation run.
 pub fn pruned_final_received_fulfills(
     node: Pubkey,
     payment: Hash256,
-) -> Vec<(Hash256, u64, u128, Option<u128>)> {
+) -> Vec<PrunedReceivedFulfill> {
     ENVIRONMENT.with_borrow(|environment| {
         environment
             .as_ref()
             .and_then(|env| env.pruned_final_received_fulfills.get(&(node, payment)))
-            .map(|entries| {
-                entries
-                    .iter()
-                    .map(|((channel, id), (amount, total_amount))| {
-                        (*channel, *id, *amount, *total_amount)
-                    })
-                    .collect()
-            })
+            .map(|entries| entries.values().cloned().collect())
             .unwrap_or_default()
     })
 }
@@ -377,7 +392,7 @@ fn with_settlements<T>(f: impl FnOnce(&mut Vec<TlcSettlement>) -> T) -> Option<T
 
 pub(crate) struct DiffedTlcSettlements {
     pub(crate) settlements: Vec<TlcSettlement>,
-    pub(crate) pruned_final_received: Vec<(Pubkey, Hash256, Hash256, u64, u128, Option<u128>)>,
+    pub(crate) pruned_final_received: Vec<(Pubkey, Hash256, PrunedReceivedFulfill)>,
 }
 
 pub(crate) fn diff_tlc_settlements(
@@ -404,14 +419,24 @@ pub(crate) fn diff_tlc_settlements(
             && tlc.forwarding_tlc.is_none()
             && !previous.waiting_forward_tlc_tasks.contains_key(&tlc.tlc_id)
         {
-            pruned_final_received.push((
-                node,
-                tlc.payment_hash,
-                channel,
-                tlc.id(),
-                tlc.amount,
-                tlc.total_amount,
-            ));
+            if let Some(fiber_types::RemoveTlcReason::RemoveTlcFulfill(fulfill)) =
+                &tlc.removed_reason
+            {
+                pruned_final_received.push((
+                    node,
+                    tlc.payment_hash,
+                    PrunedReceivedFulfill {
+                        channel,
+                        tlc_id: tlc.id(),
+                        amount: tlc.amount,
+                        total_amount: tlc.total_amount,
+                        applied_flags: tlc.applied_flags.clone(),
+                        funding_udt_type_script: previous.funding_udt_type_script.clone(),
+                        hash_algorithm: tlc.hash_algorithm,
+                        payment_preimage: fulfill.payment_preimage,
+                    },
+                ));
+            }
         }
         settlements.push(TlcSettlement {
             node,
@@ -439,12 +464,12 @@ pub(crate) fn publish_tlc_settlements(mut diff: DiffedTlcSettlements) {
                         env.received_settlements.insert((s.channel, s.node, s.id));
                     }
                 }
-                for (node, payment, channel, id, amount, total_amount) in diff.pruned_final_received
-                {
+                for (node, payment, entry) in diff.pruned_final_received {
+                    let key = (entry.channel, entry.tlc_id);
                     env.pruned_final_received_fulfills
                         .entry((node, payment))
                         .or_default()
-                        .insert((channel, id), (amount, total_amount));
+                        .insert(key, entry);
                 }
                 if let Some(settlements) = env.settlements.as_mut() {
                     settlements.append(&mut diff.settlements);

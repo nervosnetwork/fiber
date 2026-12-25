@@ -1856,20 +1856,29 @@ fn audit_store_scope(
         .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} attempt-channel index: {err}"))?;
     simulation::verify_store_index_bijections(store)
         .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} store index bijection: {err}"))?;
-    audit_cch_orders(store, label)?;
+    audit_cch_orders(store, None, label)?;
     audit_payment_sessions_no_invalid_onion(store, label)?;
     audit_no_orphan_hold_tlcs(store, &all_channels, label)?;
     audit_invoice_settlement_integrity(store, node_pubkey, &all_channels, label)?;
     Ok(())
 }
 
-fn audit_cch_orders(store: &fnn::store::Store, label: &str) -> Result<()> {
+pub(crate) fn audit_cch_orders(
+    store: &fnn::store::Store,
+    fiber_store: Option<&fnn::store::Store>,
+    label: &str,
+) -> Result<()> {
     use fnn::cch::CchOrderStore;
     use fnn::fiber_types::{CchOrderStatus, HashAlgorithm};
     for hash in store.get_cch_order_keys_iter() {
         let Ok(order) = store.get_cch_order(&hash) else {
             continue;
         };
+        ensure!(
+            order.payment_hash == hash,
+            "ConsistencyOracle: {label} CchOrder key {hash} does not match order.payment_hash {}",
+            order.payment_hash
+        );
         ensure!(
             store.get_receive_btc_order_creation(&hash).is_err(),
             "ConsistencyOracle: {label} CchOrder {hash} coexists with stale ReceiveBtcOrderCreation intent"
@@ -1890,6 +1899,17 @@ fn audit_cch_orders(store: &fnn::store::Store, label: &str) -> Result<()> {
                     "ConsistencyOracle: {label} succeeded CchOrder {hash} preimage hash mismatch"
                 );
             }
+            CchOrderStatus::OutgoingSuccess => {
+                let preimage = order.payment_preimage.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "ConsistencyOracle: {label} OutgoingSuccess CchOrder {hash} is missing payment_preimage"
+                    )
+                })?;
+                ensure!(
+                    Hash256::from(HashAlgorithm::Sha256.hash(preimage)) == hash,
+                    "ConsistencyOracle: {label} OutgoingSuccess CchOrder {hash} preimage hash mismatch"
+                );
+            }
             CchOrderStatus::Failed => {
                 ensure!(
                     order.payment_preimage.is_none(),
@@ -1898,6 +1918,34 @@ fn audit_cch_orders(store: &fnn::store::Store, label: &str) -> Result<()> {
             }
             _ => {}
         }
+        if let Some(fstore) = fiber_store {
+            if order.status == CchOrderStatus::Failed
+                && matches!(order.incoming_invoice, fnn::fiber_types::CchInvoice::Lightning(_))
+            {
+                if let Some(session) = fstore.get_payment_session(hash) {
+                    ensure!(
+                        session.effective_status(fstore) != PaymentStatus::Success,
+                        "ConsistencyOracle: {label} failed ReceiveBTC CchOrder {hash} has SUCCEEDED Fiber payment session (uncompensated outgoing payout)"
+                    );
+                }
+            }
+            if order.status == CchOrderStatus::Success
+                && matches!(order.incoming_invoice, fnn::fiber_types::CchInvoice::Fiber(_))
+            {
+                if let Some(inv_status) = fstore.get_invoice_status(&hash) {
+                    ensure!(
+                        inv_status == CkbInvoiceStatus::Paid,
+                        "ConsistencyOracle: {label} succeeded SendBTC CchOrder {hash} has non-Paid Fiber invoice status {inv_status:?}"
+                    );
+                }
+            }
+        }
+    }
+    for recv_hash in store.get_receive_btc_order_creation_keys_iter() {
+        ensure!(
+            store.get_send_btc_order_creation(&recv_hash).is_err(),
+            "ConsistencyOracle: {label} payment_hash {recv_hash} exists in BOTH ReceiveBtc and SendBtc creation intents"
+        );
     }
     Ok(())
 }
@@ -2172,10 +2220,35 @@ pub(crate) fn audit_invoice_settlement_integrity(
                 }
                 let mut fulfilled: BTreeMap<(Hash256, u64), (u128, Option<u128>)> = BTreeMap::new();
                 if let Some(pubkey) = node_pubkey {
-                    for (channel_id, tlc_id, amount, total_amount) in
-                        simulation::pruned_final_received_fulfills(pubkey, payment_hash)
-                    {
-                        fulfilled.insert((channel_id, tlc_id), (amount, total_amount));
+                    for entry in simulation::pruned_final_received_fulfills(pubkey, payment_hash) {
+                        ensure!(
+                            entry.applied_flags.contains(fnn::fiber_types::AppliedFlags::ADD),
+                            "ConsistencyOracle: {label} Paid invoice {payment_hash} pruned fulfilled received TLC {} lacked AppliedFlags::ADD ({:?})",
+                            entry.tlc_id,
+                            entry.applied_flags
+                        );
+                        ensure!(
+                            entry.funding_udt_type_script.as_ref() == invoice.udt_type_script(),
+                            "ConsistencyOracle: {label} Paid invoice {payment_hash} pruned fulfilled received TLC {} asset mismatch",
+                            entry.tlc_id
+                        );
+                        ensure!(
+                            entry.hash_algorithm == expected_hash_alg,
+                            "ConsistencyOracle: {label} Paid invoice {payment_hash} pruned fulfilled received TLC {} hash_algorithm {:?} != {:?}",
+                            entry.tlc_id,
+                            entry.hash_algorithm,
+                            expected_hash_alg
+                        );
+                        ensure!(
+                            Hash256::from(expected_hash_alg.hash(entry.payment_preimage))
+                                == payment_hash,
+                            "ConsistencyOracle: {label} Paid invoice {payment_hash} pruned fulfilled received TLC {} has mismatched preimage",
+                            entry.tlc_id
+                        );
+                        fulfilled.insert(
+                            (entry.channel, entry.tlc_id),
+                            (entry.amount, entry.total_amount),
+                        );
                     }
                 }
                 for state in all_channels {
@@ -2186,6 +2259,13 @@ pub(crate) fn audit_invoice_settlement_integrity(
                             && !state.waiting_forward_tlc_tasks.contains_key(&tlc.tlc_id)
                             && tlc_is_fulfilled(store, &channel_id, tlc)
                         {
+                            ensure!(
+                                is_tlc_eligible_for_invoice(state, tlc, &invoice),
+                                "ConsistencyOracle: {label} Paid invoice {payment_hash} fulfilled received TLC {} failed CH-01 eligibility (flags={:?}, hash_alg={:?})",
+                                tlc.id(),
+                                tlc.applied_flags,
+                                tlc.hash_algorithm
+                            );
                             if let Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFulfill(
                                 fulfill,
                             )) = &tlc.removed_reason
@@ -2259,9 +2339,12 @@ pub(crate) fn audit_invoice_settlement_integrity(
             CkbInvoiceStatus::Expired | CkbInvoiceStatus::Cancelled => {
                 if let Some(pubkey) = node_pubkey {
                     let pruned = simulation::pruned_final_received_fulfills(pubkey, payment_hash);
-                    if let Some((channel_id, tlc_id, amount, _)) = pruned.first() {
+                    if let Some(entry) = pruned.first() {
                         bail!(
-                            "ConsistencyOracle: {label} {status:?} invoice {payment_hash} has pruned fulfilled received TLC {tlc_id} on channel {channel_id} (amount={amount}) — rollback violated"
+                            "ConsistencyOracle: {label} {status:?} invoice {payment_hash} has pruned fulfilled received TLC {} on channel {} (amount={}) — rollback violated",
+                            entry.tlc_id,
+                            entry.channel,
+                            entry.amount
                         );
                     }
                 }
@@ -2648,13 +2731,54 @@ impl StorageIntegrityOracle {
                         )
                     })
                     .collect();
+                let lsp_pubkey = harness.peers[lsp_node];
+                let mut seen_tenant_channels: BTreeMap<Hash256, NodeNamespace> = BTreeMap::new();
+                let mut seen_tenant_outpoints: BTreeMap<ckb_types::packed::OutPoint, NodeNamespace> =
+                    BTreeMap::new();
                 for ns in store.hosted_tenant_namespaces() {
                     let tenant_store = store.namespaced(ns.clone());
                     let pk = tenant_pubkeys
                         .iter()
                         .find(|(k, _)| *k == ns)
                         .map(|(_, pk)| *pk);
-                    audit_store_scope(&tenant_store, pk, &format!("tenant {ns:?}"))?;
+                    let tenant_pk = pk.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "StorageIntegrityOracle: orphan hosted tenant namespace {ns:?} has no registered tenant in lsp_metadata"
+                        )
+                    })?;
+                    for ch in tenant_store.get_all_channel_states() {
+                        ensure!(
+                            ch.get_local_pubkey() == tenant_pk,
+                            "StorageIntegrityOracle: hosted tenant {ns:?} channel {} has local_pubkey {:?} != tenant_pubkey {:?}",
+                            ch.get_id(),
+                            ch.get_local_pubkey(),
+                            tenant_pk
+                        );
+                        ensure!(
+                            ch.get_remote_pubkey() == lsp_pubkey,
+                            "StorageIntegrityOracle: hosted tenant {ns:?} channel {} has remote_pubkey {:?} != lsp_pubkey {:?}",
+                            ch.get_id(),
+                            ch.get_remote_pubkey(),
+                            lsp_pubkey
+                        );
+                        if let Some(prev_ns) = seen_tenant_channels.insert(ch.get_id(), ns.clone())
+                        {
+                            bail!(
+                                "StorageIntegrityOracle: cross-tenant channel_id {} collision between {prev_ns:?} and {ns:?}",
+                                ch.get_id()
+                            );
+                        }
+                        if let Some(op) = ch.get_funding_transaction_outpoint() {
+                            if let Some(prev_ns) =
+                                seen_tenant_outpoints.insert(op.clone(), ns.clone())
+                            {
+                                bail!(
+                                    "StorageIntegrityOracle: cross-tenant funding_outpoint {op} collision between {prev_ns:?} and {ns:?}"
+                                );
+                            }
+                        }
+                    }
+                    audit_store_scope(&tenant_store, Some(tenant_pk), &format!("tenant {ns:?}"))?;
                 }
                 for tenant in &tenants {
                     let fetched = lsp_meta.get_tenant(&tenant.tenant_id).map_err(|err| {
@@ -3733,6 +3857,11 @@ impl PublicChannelSymmetryOracle {
             }
         }
         for (channel_id, sides) in by_channel {
+            ensure!(
+                sides.len() <= 2,
+                "PublicChannelSymmetryOracle: channel {channel_id} appeared on {} (>2) public nodes",
+                sides.len()
+            );
             if sides.len() != 2 {
                 continue;
             }
@@ -3748,7 +3877,47 @@ impl PublicChannelSymmetryOracle {
                 NAMES[*node_b],
                 b.state
             );
+            ensure!(
+                a.funding_udt_type_script == b.funding_udt_type_script,
+                "PublicChannelSymmetryOracle: channel {channel_id} funding_udt_type_script mismatch between {} and {}",
+                NAMES[*node_a],
+                NAMES[*node_b]
+            );
+            if a.get_funding_transaction_outpoint().is_some()
+                && b.get_funding_transaction_outpoint().is_some()
+            {
+                ensure!(
+                    a.get_funding_transaction_outpoint() == b.get_funding_transaction_outpoint(),
+                    "PublicChannelSymmetryOracle: channel {channel_id} funding_outpoint mismatch between {} and {}",
+                    NAMES[*node_a],
+                    NAMES[*node_b]
+                );
+            }
+            if let (Some(tx_a), Some(tx_b)) = (
+                a.shutdown_transaction_hash.as_ref(),
+                b.shutdown_transaction_hash.as_ref(),
+            ) {
+                if matches!(a.state, ChannelState::Closed(f) if f.contains(CloseFlags::COOPERATIVE))
+                    && matches!(b.state, ChannelState::Closed(f) if f.contains(CloseFlags::COOPERATIVE))
+                {
+                    ensure!(
+                        tx_a == tx_b,
+                        "PublicChannelSymmetryOracle: cooperatively closed channel {channel_id} disagrees on shutdown_transaction_hash ({tx_a} vs {tx_b})"
+                    );
+                }
+            }
             if a_ready && b_ready {
+                ensure!(
+                    a.local_reserved_ckb_amount == b.remote_reserved_ckb_amount
+                        && a.remote_reserved_ckb_amount == b.local_reserved_ckb_amount,
+                    "PublicChannelSymmetryOracle: channel {channel_id} reserved_ckb mismatch between {} ({}, {}) and {} ({}, {})",
+                    NAMES[*node_a],
+                    a.local_reserved_ckb_amount,
+                    a.remote_reserved_ckb_amount,
+                    NAMES[*node_b],
+                    b.local_reserved_ckb_amount,
+                    b.remote_reserved_ckb_amount
+                );
                 ensure!(
                     a.get_local_balance() == b.get_remote_balance()
                         && a.get_remote_balance() == b.get_local_balance(),
