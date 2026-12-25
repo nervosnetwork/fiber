@@ -3985,7 +3985,7 @@ impl Driver {
             }
         }
         for tx_hash in settlement_chain.iter().rev() {
-            let reorged = self.runtime.chain.reorg_committed_tx(*tx_hash);
+            let reorged = self.runtime.chain.reorg_and_evict_tx(*tx_hash);
             ensure!(
                 reorged,
                 "trampoline-fc-reorg failed to evict settlement tx {tx_hash}"
@@ -4470,7 +4470,7 @@ impl Driver {
             }
         }
         for tx_hash in settlement_chain.iter().rev() {
-            let reorged = self.runtime.chain.reorg_committed_tx(*tx_hash);
+            let reorged = self.runtime.chain.reorg_and_evict_tx(*tx_hash);
             ensure!(
                 reorged,
                 "trampoline-mpp-fc-reorg failed to evict settlement tx {tx_hash}"

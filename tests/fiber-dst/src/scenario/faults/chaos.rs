@@ -1653,8 +1653,11 @@ impl Chaos {
         }
         !self.active.iter().any(|active| {
             active.target == Target::Node(node)
-                && active_label_category(active.label)
-                    .is_some_and(|cat| cat == FaultCategory::Crash || cat == category)
+                && active_label_category(active.label).is_some_and(|cat| {
+                    cat == FaultCategory::Crash
+                        || cat == category
+                        || (category == FaultCategory::Crash && cat == FaultCategory::Storage)
+                })
         })
     }
 
