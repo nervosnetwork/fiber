@@ -1720,6 +1720,30 @@ fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
                 "ConsistencyOracle: {label} succeeded payment {} preimage does not match payment_hash",
                 session.payment_hash()
             );
+            if session
+                .request
+                .trampoline_hops
+                .as_ref()
+                .is_none_or(Vec::is_empty)
+            {
+                if let Some(max_fee) = session.request.max_fee_amount {
+                    let attempts = store.get_attempts(session.session_key());
+                    let total_sent: u128 = attempts
+                        .iter()
+                        .filter(|a| a.is_success())
+                        .fold(0u128, |acc, a| {
+                            acc.saturating_add(
+                                a.route.nodes.first().map_or(0, |n| n.amount),
+                            )
+                        });
+                    let total_fee = total_sent.saturating_sub(session.request.amount);
+                    ensure!(
+                        total_fee <= max_fee,
+                        "ConsistencyOracle: {label} succeeded payment {} overpaid fee (total_fee={total_fee} > max_fee_amount={max_fee})",
+                        session.payment_hash()
+                    );
+                }
+            }
         }
         if session.status == PaymentStatus::Failed {
             ensure!(
@@ -2135,11 +2159,22 @@ pub(crate) fn audit_invoice_settlement_integrity(
                         invoice.amount(),
                         fulfilled_vals.len()
                     );
+                    let min_part = fulfilled_vals
+                        .iter()
+                        .map(|(amount, _)| *amount)
+                        .min()
+                        .unwrap_or(0);
+                    ensure!(
+                        fulfilled_sum.saturating_sub(min_part) < required_total,
+                        "ConsistencyOracle: {label} Paid MPP invoice {payment_hash} settled redundant overpaid shard(s) (sum={fulfilled_sum}, min_part={min_part}, required={required_total}, parts={})",
+                        fulfilled_vals.len()
+                    );
                 } else {
                     let required_total = invoice.amount().unwrap_or(0);
                     ensure!(
-                        fulfilled_sum >= required_total,
-                        "ConsistencyOracle: {label} Paid non-MPP invoice {payment_hash} settled partial TLC set (sum={fulfilled_sum} < required={required_total})"
+                        fulfilled_vals.len() == 1 && fulfilled_sum > 0 && fulfilled_sum >= required_total,
+                        "ConsistencyOracle: {label} Paid non-MPP invoice {payment_hash} settled invalid TLC set (parts={}, sum={fulfilled_sum}, required={required_total})",
+                        fulfilled_vals.len()
                     );
                 }
             }

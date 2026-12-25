@@ -105,8 +105,10 @@ impl InWaveChainFaultScheduler {
             let start = now + Duration::from_millis(slot_start + jitter);
             let duration_ms = rng.random_range(10..=30u64);
             let end = start + Duration::from_millis(duration_ms);
-            let is_node = idx % 2 == 1;
-            let tower = if !is_node && shared_external_tower {
+            // Node CKB faults are owned exclusively by `Chaos::launch_chain_fault` so
+            // `InWaveChainFaultScheduler` never clobbers an active `Chaos` chain rule.
+            let is_node = false;
+            let tower = if shared_external_tower {
                 0
             } else {
                 rng.random_range(0..node_count)
@@ -1049,6 +1051,16 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     &trace.borrow(),
                     &driver.coverage,
                 )?;
+                for (wallet_idx, wallet) in driver.runtime.wallets.borrow().iter().enumerate() {
+                    if let Some(msg) = &wallet.fatal_nonce_reuse {
+                        driver
+                            .coverage
+                            .record_never_violation("never:musig2_nonce_reuse");
+                        anyhow::bail!(
+                            "MuSig2NonceOracle: hosted SDK wallet {wallet_idx} detected fatal nonce reuse: {msg}",
+                        );
+                    }
+                }
                 disk_fault_hit_cell.set(
                     driver
                         .runtime

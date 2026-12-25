@@ -2548,7 +2548,12 @@ impl WalletHost {
                             m.v2.as_ref()
                                 .map(|v2| v2.public_nonce.serialize().to_vec())
                                 .unwrap_or_else(|| m.agg_nonce.serialize().to_vec());
-                        let digest = m.content.signing_message();
+                        // Bind `agg_nonce` together with `signing_message` so reusing a nonce
+                        // across two distinct peer nonces for the same message is caught.
+                        let mut ctx = Vec::with_capacity(66 + 32);
+                        ctx.extend_from_slice(&m.agg_nonce.serialize());
+                        ctx.extend_from_slice(&m.content.signing_message());
+                        let digest = fnn::fiber::HashAlgorithm::CkbHash.hash(&ctx);
                         (pubnonce, digest)
                     })
             }

@@ -91,7 +91,10 @@ fn active_label_category(label: &str) -> Option<FaultCategory> {
     if label == "eclipse-partition-link" {
         return None;
     }
-    if label.starts_with("tower-rpc") || label == "watchtower-sqlite" {
+    if label.starts_with("tower-rpc")
+        || label == "watchtower-sqlite"
+        || label == "watchtower-chain"
+    {
         return Some(FaultCategory::Watchtower);
     }
     if label.starts_with("sqlite") {
@@ -278,6 +281,7 @@ pub(in crate::scenario) fn metadata_batch_write(seed: u64) -> BatchWrite {
 }
 
 struct PaymentWave {
+    wave_start: Duration,
     points: Vec<ProtocolPoint>,
     cut_limit: usize,
     cut_hits: usize,
@@ -458,6 +462,7 @@ impl Chaos {
 
         self.fired_categories.clear();
         self.payment_wave = Some(PaymentWave {
+            wave_start: now,
             points,
             cut_limit,
             cut_hits: 0,
@@ -773,6 +778,10 @@ impl Chaos {
                             fault: injection,
                             label: "tower-rpc-create-preimage-drop",
                         });
+                        // Avoid colliding with `HoldTlcSettledBeforeRelay` on the exact same
+                        // settle call, which would crash `node` synchronously before the async
+                        // `create_preimage` RPC reaches the watchtower interceptor.
+                        return Ok(());
                     }
                 }
 
@@ -830,7 +839,7 @@ impl Chaos {
                 let Some(wave) = self.payment_wave.as_ref() else {
                     return Ok(());
                 };
-                let mut candidates = vec![ProtocolPoint::PeerFailRecordedBeforeAck];
+                let mut candidates = Vec::with_capacity(2);
                 let peer_has_forwarded_tlc = harness
                     .channel(peer_idx, &channel)
                     .is_some_and(|st| {
@@ -841,8 +850,11 @@ impl Chaos {
                             .any(|tlc| tlc.forwarding_tlc.is_some() && tlc.removed_reason.is_none())
                     });
                 if peer_has_forwarded_tlc {
+                    // Prioritize `ForwardRemoveFail` ahead of `PeerFailRecordedBeforeAck` when a
+                    // relayed TLC is present so 0-hit tie-breaking exercises the relay fail path.
                     candidates.push(ProtocolPoint::ForwardRemoveFail);
                 }
+                candidates.push(ProtocolPoint::PeerFailRecordedBeforeAck);
                 let Some(point) = candidates
                     .into_iter()
                     .filter(|&p| wave.can_arm(&self.cuts, p))
@@ -1201,6 +1213,12 @@ impl Chaos {
                             wave.batch_cooldown_until[batch_idx] = now + Duration::from_millis(25);
                         }
                     }
+                    if active.label == "chain-fault" {
+                        coverage.hit("in_wave_ckb_chain_fault");
+                        coverage.hit("in_wave_node_ckb_chain_fault");
+                    } else if active.label == "watchtower-chain" {
+                        coverage.hit("in_wave_ckb_chain_fault");
+                    }
                     if active.label == "tower-rpc-create-preimage-drop" {
                         coverage.record_fired("chaos:tower-create-preimage-drop-on-settle", 1);
                         coverage.record_fired("chaos:tower-rpc", 1);
@@ -1419,7 +1437,12 @@ impl Chaos {
                 cut_idx += 1;
             }
         }
-        if !healing && self.payment_wave.is_some() {
+        if !healing
+            && self
+                .payment_wave
+                .as_ref()
+                .is_some_and(|wave| now >= wave.wave_start)
+        {
             self.arm_payment_cut(harness, coverage, now)?;
             self.arm_payment_batches(harness, coverage, now)?;
         }
@@ -1872,15 +1895,71 @@ impl Chaos {
             .active
             .iter()
             .filter(|active| {
-                active.label.starts_with("tower-rpc") || active.label == "watchtower-sqlite"
+                active.label.starts_with("tower-rpc")
+                    || active.label == "watchtower-sqlite"
+                    || active.label == "watchtower-chain"
             })
             .count();
-        if harness.watchtower_disks.is_empty() || active_tower_faults >= 2 {
+        if active_tower_faults >= 2 {
             return Ok(false);
         }
         let Some(towers) = &harness.watchtowers else {
             return Ok(false);
         };
+        let has_chain_on = |idx: usize| {
+            self.active
+                .iter()
+                .any(|a| a.target == Target::Node(idx) && a.label == "watchtower-chain")
+        };
+        let chain_candidates: Vec<usize> = towers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tower)| {
+                (!has_chain_on(idx)
+                    && *tower.enabled.borrow()
+                    && tower.actor.borrow().is_some())
+                .then_some(idx)
+            })
+            .collect();
+        // In `BuiltIn` tower mode (`watchtower_disks.is_empty()`), or on 1/3 of `External`
+        // watchtower draws, inject a real `WatchtowerChain` fault (Slow/Timeout/IndexerLag/Offline)
+        // so `FaultCategory::Watchtower` stays active on 100% of topologies.
+        let use_wt_chain = !chain_candidates.is_empty()
+            && (harness.watchtower_disks.is_empty() || self.rng.random_ratio(1, 3));
+        if use_wt_chain {
+            let idx = chain_candidates
+                .into_iter()
+                .choose(&mut self.rng)
+                .expect("non-empty watchtower chain candidates");
+            let length = self.rng.random_range(40..=110);
+            let fault = match self.rng.random_range(0..4) {
+                0 => ChainFault::Slow(Duration::from_millis(self.rng.random_range(15..=40))),
+                1 => ChainFault::Timeout(Duration::from_millis(self.rng.random_range(15..=30))),
+                2 => ChainFault::IndexerLag(self.rng.random_range(1..=6)),
+                _ => ChainFault::Offline,
+            };
+            harness.note(format_args!(
+                "chaos watchtower-chain {} {fault:?} duration={length}ms",
+                NAMES[idx]
+            ));
+            coverage.arm("chaos:watchtower-chain");
+            let injection = Fault::WatchtowerChain {
+                node: idx,
+                request: None,
+                fault,
+            }
+            .inject(harness)?;
+            self.active.push(Active {
+                target: Target::Node(idx),
+                ends: now + Duration::from_millis(length),
+                fault: injection,
+                label: "watchtower-chain",
+            });
+            return Ok(true);
+        }
+        if harness.watchtower_disks.is_empty() {
+            return Ok(false);
+        }
         let shared_external = harness.watchtower_disks.len() == 1
             && towers.len() > 1
             && towers[0].mode == TowerMode::External;
@@ -2707,14 +2786,23 @@ fn node_has_active_traffic(harness: &Harness, node: usize) -> bool {
     let Ok(store) = harness.store(node) else {
         return false;
     };
-    store.get_all_channel_states().into_iter().any(|st| {
-        st.any_tlc_pending()
-            || st.tlc_state.waiting_ack
-            || !matches!(
-                st.state,
+    store
+        .get_channel_states(None)
+        .into_iter()
+        .any(|(_, ch_id, ch_state)| {
+            if !matches!(
+                ch_state,
                 fnn::fiber::ChannelState::ChannelReady | fnn::fiber::ChannelState::Closed(_)
-            )
-    })
+            ) {
+                return true;
+            }
+            if matches!(ch_state, fnn::fiber::ChannelState::Closed(_)) {
+                return false;
+            }
+            harness
+                .channel(node, &ch_id)
+                .is_some_and(|st| st.any_tlc_pending() || st.tlc_state.waiting_ack)
+        })
 }
 
 fn find_channel_for_restarting_node(harness: &Harness, node: usize) -> Option<Hash256> {

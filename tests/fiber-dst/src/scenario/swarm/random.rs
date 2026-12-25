@@ -898,6 +898,34 @@ impl Driver {
                             }
                         }
                     }
+                    // Also guarantee >= 2 early-trigger multihop `HoldAction::Cancel` orders
+                    // so `ForwardRemoveFail` is exercised mid-wave before the barrier burst.
+                    let mut early_multihop_cancels = orders
+                        .iter()
+                        .filter(|o| {
+                            o.kind == Kind::Multihop
+                                && o.hold.is_some_and(|h| {
+                                    h.action == HoldAction::Cancel && h.release_after_tick.is_none()
+                                })
+                        })
+                        .count();
+                    for o in &mut orders {
+                        if early_multihop_cancels >= 2 {
+                            break;
+                        }
+                        if o.kind == Kind::Multihop
+                            && o.hold.is_some_and(|h| {
+                                h.action == HoldAction::Cancel && h.release_after_tick.is_some()
+                            })
+                        {
+                            o.hold = Some(HoldPlan {
+                                action: HoldAction::Cancel,
+                                delay_ticks: 2,
+                                release_after_tick: None,
+                            });
+                            early_multihop_cancels += 1;
+                        }
+                    }
                 }
             }
             let orders = crate::shrink::filter_payment_orders(orders);

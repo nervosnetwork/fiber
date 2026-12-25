@@ -30,6 +30,11 @@ pub(in crate::scenario) enum Fault {
         request: Option<(ChainEndpoint, &'static str)>,
         fault: ChainFault,
     },
+    WatchtowerChain {
+        node: usize,
+        request: Option<(ChainEndpoint, &'static str)>,
+        fault: ChainFault,
+    },
     Sqlite {
         node: usize,
         fault: DiskFault,
@@ -155,6 +160,12 @@ pub(in crate::scenario) enum Injection {
         request: Option<(ChainEndpoint, &'static str)>,
         fault: ChainFault,
     },
+    WatchtowerChain {
+        node: usize,
+        first_hit: usize,
+        request: Option<(ChainEndpoint, &'static str)>,
+        fault: ChainFault,
+    },
     Sqlite {
         node: usize,
         fault: DiskFault,
@@ -236,6 +247,33 @@ impl Fault {
                     None => access.set(fault),
                 }
                 Injection::Chain {
+                    node,
+                    first_hit,
+                    request,
+                    fault,
+                }
+            }
+            Self::WatchtowerChain {
+                node,
+                request,
+                fault,
+            } => {
+                let first_hit = harness.tower_hits.get(node).map_or(0, Vec::len);
+                if let Some(tower) = harness
+                    .watchtowers
+                    .as_ref()
+                    .and_then(|towers| towers.get(node))
+                {
+                    match request {
+                        Some((endpoint, name)) => tower.access.set_for(endpoint, name, fault),
+                        None => tower.access.set(fault),
+                    }
+                    if let Some(actor) = tower.actor.borrow().clone() {
+                        let _ =
+                            crate::host::send(&actor, fnn::watchtower::WatchtowerMessage::PeriodicCheck);
+                    }
+                }
+                Injection::WatchtowerChain {
                     node,
                     first_hit,
                     request,
@@ -576,6 +614,22 @@ impl Injection {
         match self {
             Self::Crash(..) | Self::Partition { .. } | Self::Disconnect => true,
             Self::Chain { .. } => self.chain_hit(harness, None),
+            Self::WatchtowerChain {
+                node,
+                first_hit,
+                request,
+                fault,
+            } => harness
+                .tower_hits
+                .get(*node)
+                .is_some_and(|hits| {
+                    hits[*first_hit..].iter().any(|hit| {
+                        hit.fault == *fault
+                            && request.is_none_or(|(endpoint, name)| {
+                                hit.endpoint == endpoint && hit.request == name
+                            })
+                    })
+                }),
             Self::Sqlite { node, fault } => harness.disks[*node].hit() == Some(*fault),
             Self::WatchtowerSqlite { node, fault } => {
                 harness.watchtower_disks[*node].hit() == Some(*fault)
@@ -689,6 +743,15 @@ impl Injection {
                 harness.reset_link(from, to);
             }
             Self::Chain { node, .. } => harness.chain_access[node].set(ChainFault::Healthy),
+            Self::WatchtowerChain { node, .. } => {
+                if let Some(tower) = harness
+                    .watchtowers
+                    .as_ref()
+                    .and_then(|towers| towers.get(node))
+                {
+                    tower.access.set(ChainFault::Healthy);
+                }
+            }
             Self::Sqlite { node, fault } => {
                 if harness.disks[node].fatal_hit() == Some(fault) {
                     self.stop_after_sqlite_fault(harness);

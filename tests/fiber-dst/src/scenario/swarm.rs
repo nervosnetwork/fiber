@@ -925,11 +925,15 @@ impl InWaveChaosScheduler {
                     InWaveUpdateState::Idle { next_tick }
                 } else {
                     let fc_ch = self.force_close_channel();
+                    let hot_link = (tick < self.hot_ramp_ticks).then_some(self.hot_link).flatten();
                     let online_edges: Vec<(usize, usize, Hash256)> = self
                         .edges
                         .iter()
                         .copied()
-                        .filter_map(|(s, r, ch, _)| (fc_ch != Some(ch)).then_some((s, r, ch)))
+                        .filter_map(|(s, r, ch, _)| {
+                            (fc_ch != Some(ch) && hot_link != Some(super::swarm::random::link(s, r)))
+                                .then_some((s, r, ch))
+                        })
                         .filter(|&(sender, receiver, channel)| {
                             driver.runtime.channel_online(sender, receiver, &channel)
                                 && !self.disabled_channels.contains(&(sender, channel))
@@ -2314,7 +2318,10 @@ impl Driver {
                     let Ok(store) = self.runtime.store(node) else {
                         continue;
                     };
-                    for st in store.get_all_channel_states() {
+                    for (_, ch_id, _) in store.get_channel_states(None) {
+                        let Some(st) = self.runtime.channel(node, &ch_id) else {
+                            continue;
+                        };
                         let off = st.tlc_state.offered_tlcs.tlcs.len();
                         let rec = st.tlc_state.received_tlcs.tlcs.len();
                         if !hot_edge_saturated
@@ -2382,7 +2389,9 @@ impl Driver {
                 });
             }
             let completed_count = completed.iter().filter(|&&done| done).count();
-            let onchain_sig = if self.runtime.watchtowers.is_some() {
+            let onchain_sig = if self.runtime.watchtowers.is_some()
+                && (tick >= last_order || tick.is_multiple_of(8))
+            {
                 self.onchain_drain_state()
             } else {
                 (0, 0, false)
@@ -2641,10 +2650,13 @@ impl Driver {
             let Ok(store) = self.runtime.store(node) else {
                 continue;
             };
-            for state in store.get_all_channel_states() {
-                if !state.is_closed() {
+            for (_, channel_id, ch_state) in store.get_channel_states(None) {
+                if !matches!(ch_state, fnn::fiber::ChannelState::Closed(_)) {
                     continue;
                 }
+                let Some(state) = self.runtime.channel(node, &channel_id) else {
+                    continue;
+                };
                 let waiting = state.is_waiting_onchain_settlement();
                 if waiting {
                     any_waiting = true;
@@ -2657,7 +2669,6 @@ impl Driver {
                     settled_txs += self.runtime.chain.commitment_settlements(commitment).len();
                 }
                 if waiting {
-                    let channel_id = state.get_id();
                     if let Some(record) = store.get_shutdown_settlement_record(&channel_id) {
                         if Hash256::from(record.shutdown_tx_hash) == commitment {
                             unresolved_tlcs += record

@@ -91,6 +91,7 @@ impl FaultWindow {
             Fault::WatchtowerSqlite { .. } => "watchtower-sqlite",
             Fault::TowerRpc { .. } => "tower-rpc",
             Fault::Chain { .. } => "chain",
+            Fault::WatchtowerChain { .. } => "watchtower-chain",
             Fault::Tcp { .. } => "tcp",
             Fault::Writer { .. } => "writer",
             Fault::ProtocolPause { .. } => "pause",
