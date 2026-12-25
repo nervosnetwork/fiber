@@ -2289,7 +2289,10 @@ impl Driver {
                     mpp_burst_observed = true;
                 }
             }
-            if (!hot_edge_saturated || !bidir_hot_saturated) && in_flight >= 20 {
+            if (!hot_edge_saturated || !bidir_hot_saturated)
+                && in_flight >= 20
+                && tick.is_multiple_of(16)
+            {
                 for node in 0..self.runtime.peers.len() {
                     let Ok(store) = self.runtime.store(node) else {
                         continue;

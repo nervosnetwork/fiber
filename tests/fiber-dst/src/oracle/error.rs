@@ -156,16 +156,22 @@ impl LogSecrets {
 
     pub(super) fn scan(&mut self, rendered: &str) -> Option<&str> {
         let mut first = None;
-        let mut has_long_hex_run = false;
         if rendered.len() >= 64 {
             for token in rendered.as_bytes().split(|byte| !byte.is_ascii_hexdigit()) {
                 if token.len() > 64 {
-                    has_long_hex_run = true;
                     if let Ok(s) = std::str::from_utf8(token) {
-                        self.logged_long_hex.insert(s.to_ascii_lowercase());
+                        let lower = s.to_ascii_lowercase();
+                        // A registered secret can appear as a substring of a longer hexadecimal
+                        // run (including uppercase `{:X}` formatting). Lowercasing `token` once
+                        // lets us use std's SIMD `str::contains` instead of byte-wise windows.
+                        let matching = self
+                            .registered
+                            .iter()
+                            .position(|(_, secret)| lower.contains(secret.as_str()));
+                        first = first.into_iter().chain(matching).min();
+                        self.logged_long_hex.insert(lower);
                     }
-                }
-                if let Some(bytes) = decode_64_hex(token) {
+                } else if let Some(bytes) = decode_64_hex(token) {
                     self.logged_hex.insert(bytes);
                     if let Some(indices) = self.registered_hex.get(&bytes) {
                         let matching = indices.iter().copied().find(|&index| {
@@ -179,20 +185,13 @@ impl LogSecrets {
                 }
             }
         }
-        // A registered secret can appear as a substring of a longer hexadecimal run (including
-        // uppercase `{:X}` formatting).
-        if has_long_hex_run {
-            let matching = self
-                .registered
-                .iter()
-                .position(|(_, secret)| contains_ascii_case_insensitive(rendered, secret));
-            first = first.into_iter().chain(matching).min();
-        } else {
+        if !self.other.is_empty() {
+            let rendered_lower = rendered.to_ascii_lowercase();
             let matching = self
                 .other
                 .iter()
                 .copied()
-                .find(|&index| contains_ascii_case_insensitive(rendered, &self.registered[index].1));
+                .find(|&index| rendered_lower.contains(self.registered[index].1.as_str()));
             first = first.into_iter().chain(matching).min();
         }
         first.map(|index| self.registered[index].0.as_str())
