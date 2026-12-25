@@ -1488,8 +1488,11 @@ impl ConsistencyOracle {
                         acc.saturating_add(a.route.receiver_amount())
                     });
                     ensure!(
-                        !successful_attempts.is_empty() && settled_amount >= required_amount,
-                        "ConsistencyOracle: paid payment {payment_hash} settled partial value (settled={settled_amount} < required={required_amount}, attempts={})",
+                        !successful_attempts.is_empty()
+                            && settled_amount >= required_amount
+                            && settled_amount <= session.request.amount,
+                        "ConsistencyOracle: paid payment {payment_hash} settled mismatched value (settled={settled_amount}, required={required_amount}, requested={}, attempts={})",
+                        session.request.amount,
                         successful_attempts.len()
                     );
                 } else {

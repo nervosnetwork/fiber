@@ -2205,9 +2205,9 @@ impl Driver {
                 // the real `SendPayment` is actively Inflight (exercises Bug #4 guard under true
                 // same-hash concurrency without mutating the live session or attempts).
                 if active
-                    && payment.order.hold.is_none()
                     && concurrent_dry_run_hashes.len() < 8
-                    && payment.hash.as_ref()[2].is_multiple_of(8)
+                    && (concurrent_dry_run_hashes.is_empty()
+                        || payment.hash.as_ref()[2].is_multiple_of(8))
                     && self.runtime.node_available(payment.order.from)
                     && concurrent_dry_run_hashes.insert(payment.hash)
                 {

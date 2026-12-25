@@ -576,7 +576,7 @@ impl Driver {
                     .map(|e| (e.sender, e.receiver));
 
                 for index in 0..planned_orders {
-                    let mut payment = if let Some((hot_from, hot_to, _, bidir)) =
+                    let payment = if let Some((hot_from, hot_to, _, bidir)) =
                         hot_edge.filter(|_| index < hot_count)
                     {
                         hot_edge_indices.insert(index);
@@ -612,7 +612,6 @@ impl Driver {
                         }
                         p
                     };
-                    payment.tick = index / submit_rate;
                     orders.push(payment);
                 }
                 start = orders.last().map_or(0, |o| o.tick);

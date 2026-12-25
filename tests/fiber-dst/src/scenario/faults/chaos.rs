@@ -2300,12 +2300,9 @@ impl Chaos {
             return Ok(false);
         };
         let (from, to) = if rng.random() { (a, b) } else { (b, a) };
-        let any_node_down = self
-            .active
-            .iter()
-            .any(|window| matches!(window.target, Target::Node(_)));
+        let any_endpoint_down = !harness.node_available(a) || !harness.node_available(b);
         let bidirectional_busy =
-            !any_node_down && link_has_bidirectional_tlc_traffic(harness, a, b);
+            !any_endpoint_down && link_has_bidirectional_tlc_traffic(harness, a, b);
         let online_channel = find_online_channel(harness, from, to);
         let reconnect_matcher = if online_channel.is_some() {
             FrameMatcher::kind(FrameKindFilter::ReestablishChannelV2)

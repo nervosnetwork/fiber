@@ -251,7 +251,9 @@ impl ErrorOracle {
                     );
                 }
             }
-            if entry.message.contains("Actor unexpectedly panicked") {
+            if entry.message.contains("Actor unexpectedly panicked")
+                || entry.message.contains("Watchtower periodic check panicked")
+            {
                 let is_injected_disk_error = entry.message.contains("disk I/O error")
                     || entry.message.contains("database or disk is full")
                     || entry.message.contains("database is locked")
