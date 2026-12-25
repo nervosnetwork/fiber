@@ -54,7 +54,10 @@ impl Driver {
         let mut probe_channels = Vec::with_capacity(relays.len() * 2);
         for relay in relays {
             let first_hop = self.public_edge(payer, relay, capacity, 0)?.channel;
-            let final_hop = self.public_edge(relay, payee, capacity * 2, 0)?.channel;
+            // Size final hops to comfortably fit one shard + relay fee (~106T) while
+            // staying below two shards (~150T), so each of the three probe paths must
+            // carry its own shard even if the payer has older channels to `left`/`right`.
+            let final_hop = self.public_edge(relay, payee, capacity * 6 / 5, 0)?.channel;
             probe_channels.push((payer, relay, first_hop));
             probe_channels.push((relay, payee, final_hop));
             final_channels.push(final_hop);
