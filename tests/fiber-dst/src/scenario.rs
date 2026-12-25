@@ -947,24 +947,55 @@ impl Driver {
         if !has_external {
             return Ok(());
         }
-        self.until("external watchtower RPC queues drained", |s| {
-            let drained =
-                s.runtime
-                    .watchtowers
-                    .as_ref()
-                    .map(|towers| {
-                        towers.iter().enumerate().take(s.runtime.peers.len()).all(
-                            |(node, tower)| {
-                                !s.runtime.node_available(node)
-                                    || tower.mode != TowerMode::External
-                                    || !*tower.enabled.borrow()
-                                    || tower.pending_forwards() == 0
-                            },
-                        )
-                    })
-                    .unwrap_or(true);
-            Ok(drained.then_some(()))
-        })
+        let pending_snapshot = |runtime: &Harness| -> (usize, Vec<(&'static str, usize)>) {
+            let mut total = 0usize;
+            let mut per_node = Vec::new();
+            if let Some(towers) = runtime.watchtowers.as_ref() {
+                for (node, tower) in towers.iter().enumerate().take(runtime.peers.len()) {
+                    if !runtime.node_available(node)
+                        || tower.mode != TowerMode::External
+                        || !*tower.enabled.borrow()
+                    {
+                        continue;
+                    }
+                    let count = tower.pending_forwards();
+                    if count > 0 {
+                        total += count;
+                        per_node.push((crate::host::NAMES[node], count));
+                    }
+                }
+            }
+            (total, per_node)
+        };
+        let (mut best_pending, _) = pending_snapshot(&self.runtime);
+        if best_pending == 0 {
+            return Ok(());
+        }
+        let mut stale_ticks = 0usize;
+        let max_ticks = PHASE_TICKS * 4;
+        for _ in 0..max_ticks {
+            self.step()?;
+            let (total, _) = pending_snapshot(&self.runtime);
+            if total == 0 {
+                return Ok(());
+            }
+            if total < best_pending {
+                best_pending = total;
+                stale_ticks = 0;
+            } else {
+                stale_ticks += 1;
+                if stale_ticks >= PHASE_TICKS {
+                    let (_, per_node) = pending_snapshot(&self.runtime);
+                    bail!(
+                        "stalled waiting for external watchtower RPC queues drained (pending={per_node:?})"
+                    );
+                }
+            }
+        }
+        let (_, per_node) = pending_snapshot(&self.runtime);
+        bail!(
+            "timed out waiting for external watchtower RPC queues drained (pending={per_node:?})"
+        )
     }
 
     fn advance_clock_past(&self, deadline: u64) {

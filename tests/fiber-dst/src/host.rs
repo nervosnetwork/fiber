@@ -1014,8 +1014,24 @@ impl Host {
                         }
                     }
                     if let Some((forward, pending)) = &forward {
-                        pending.fetch_add(1, Ordering::Relaxed);
-                        forward.send(event.clone()).map_err(|_| anyhow!("external watchtower forwarder stopped"))?;
+                        let is_watchtower_event = matches!(
+                            event,
+                            NetworkServiceEvent::RemoteTxComplete(..)
+                                | NetworkServiceEvent::ChannelClosed(..)
+                                | NetworkServiceEvent::ChannelAbandon(..)
+                                | NetworkServiceEvent::ChannelFundingAborted(..)
+                                | NetworkServiceEvent::RevokeAndAckReceived(..)
+                                | NetworkServiceEvent::RemoteCommitmentSigned(..)
+                                | NetworkServiceEvent::LocalCommitmentSigned(..)
+                                | NetworkServiceEvent::PreimageCreated(..)
+                                | NetworkServiceEvent::PreimageRemoved(..)
+                        );
+                        if is_watchtower_event {
+                            pending.fetch_add(1, Ordering::Relaxed);
+                            forward.send(event.clone()).map_err(|_| {
+                                anyhow!("external watchtower forwarder stopped")
+                            })?;
+                        }
                     }
                     match event {
                         NetworkServiceEvent::ChannelPendingToBeAccepted(peer, id) => {
