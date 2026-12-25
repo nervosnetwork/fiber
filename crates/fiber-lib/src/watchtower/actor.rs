@@ -1446,7 +1446,8 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                                             );
                                             error!(
                                                 "Failed to send settlement tx: {:?}, error: {:?}",
-                                                tx, err
+                                                tx.hash(),
+                                                err
                                             );
                                         }
                                     } else {
@@ -1873,7 +1874,8 @@ fn handle_external_settlement_send_error<S: WatchtowerStore>(
                 );
                 error!(
                     "Failed to send settlement tx (-301): {:?}, error: {:?}",
-                    tx, err
+                    tx.hash(),
+                    err
                 );
                 return;
             };
@@ -2026,7 +2028,8 @@ fn handle_external_settlement_send_error<S: WatchtowerStore>(
                             );
                             error!(
                                 "Failed to send settlement tx (-301): {:?}, error: {:?}",
-                                tx, err
+                                tx.hash(),
+                                err
                             );
                         }
                     }
@@ -2045,7 +2048,11 @@ fn handle_external_settlement_send_error<S: WatchtowerStore>(
                 failed_raw.as_slice(),
                 now_ms,
             );
-            error!("Failed to send settlement tx: {:?}, error: {:?}", tx, err);
+            error!(
+                "Failed to send settlement tx: {:?}, error: {:?}",
+                tx.hash(),
+                err
+            );
         }
         _ => {
             // Retryable RPC error (e.g. PoolIsFull / MaxAncestorsCountLimit / Immature /
