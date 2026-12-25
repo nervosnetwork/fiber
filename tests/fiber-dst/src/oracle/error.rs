@@ -119,7 +119,17 @@ pub(super) struct LogSecrets {
     registered_hex: HashMap<[u8; 32], Vec<usize>>,
     other: Vec<usize>,
     pub(super) logged_hex: HashSet<[u8; 32]>,
-    pub(super) logged_long_hex: Vec<String>,
+    pub(super) logged_long_hex: HashSet<String>,
+}
+
+pub(super) fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_lower.len())
+        .any(|win| win.eq_ignore_ascii_case(needle_lower.as_bytes()))
 }
 
 pub(super) fn decode_64_hex(hex: &[u8]) -> Option<[u8; 32]> {
@@ -133,13 +143,14 @@ impl LogSecrets {
             if secret.is_empty() {
                 continue;
             }
+            let lower = secret.to_ascii_lowercase();
             let index = self.registered.len();
-            if let Some(bytes) = decode_64_hex(secret.as_bytes()) {
+            if let Some(bytes) = decode_64_hex(lower.as_bytes()) {
                 self.registered_hex.entry(bytes).or_default().push(index);
             } else {
                 self.other.push(index);
             }
-            self.registered.push((label.clone(), secret.clone()));
+            self.registered.push((label.clone(), lower));
         }
     }
 
@@ -150,37 +161,38 @@ impl LogSecrets {
             for token in rendered.as_bytes().split(|byte| !byte.is_ascii_hexdigit()) {
                 if token.len() > 64 {
                     has_long_hex_run = true;
-                    if self.logged_long_hex.len() < 4096 {
-                        if let Ok(s) = std::str::from_utf8(token) {
-                            self.logged_long_hex.push(s.to_ascii_lowercase());
-                        }
+                    if let Ok(s) = std::str::from_utf8(token) {
+                        self.logged_long_hex.insert(s.to_ascii_lowercase());
                     }
                 }
                 if let Some(bytes) = decode_64_hex(token) {
                     self.logged_hex.insert(bytes);
                     if let Some(indices) = self.registered_hex.get(&bytes) {
-                        let matching = indices
-                            .iter()
-                            .copied()
-                            .find(|&index| self.registered[index].1.as_bytes().eq_ignore_ascii_case(token));
+                        let matching = indices.iter().copied().find(|&index| {
+                            self.registered[index]
+                                .1
+                                .as_bytes()
+                                .eq_ignore_ascii_case(token)
+                        });
                         first = first.into_iter().chain(matching).min();
                     }
                 }
             }
         }
-        // A registered secret can appear as a substring of a longer hexadecimal run.
+        // A registered secret can appear as a substring of a longer hexadecimal run (including
+        // uppercase `{:X}` formatting).
         if has_long_hex_run {
             let matching = self
                 .registered
                 .iter()
-                .position(|(_, secret)| rendered.contains(secret));
+                .position(|(_, secret)| contains_ascii_case_insensitive(rendered, secret));
             first = first.into_iter().chain(matching).min();
         } else {
             let matching = self
                 .other
                 .iter()
                 .copied()
-                .find(|&index| rendered.contains(&self.registered[index].1));
+                .find(|&index| contains_ascii_case_insensitive(rendered, &self.registered[index].1));
             first = first.into_iter().chain(matching).min();
         }
         first.map(|index| self.registered[index].0.as_str())
@@ -315,9 +327,15 @@ impl ErrorOracle {
             }
         }
 
+        let secrets_lower: Vec<(String, String)> = secrets
+            .into_iter()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(label, s)| (label, s.to_ascii_lowercase()))
+            .collect();
+
         for line in trace_lines {
-            for (label, secret_hex) in &secrets {
-                if !secret_hex.is_empty() && line.contains(secret_hex.as_str()) {
+            for (label, secret_hex) in &secrets_lower {
+                if contains_ascii_case_insensitive(line, secret_hex) {
                     coverage.record_never_violation("never:secret_hygiene_violation");
                     bail!("SecretHygieneOracle: secret {label} leaked into trace line");
                 }
@@ -327,8 +345,8 @@ impl ErrorOracle {
         {
             let errors = self.errors.lock().expect("error oracle lock");
             for entry in errors.iter() {
-                for (label, secret_hex) in &secrets {
-                    if !secret_hex.is_empty() && entry.message.contains(secret_hex.as_str()) {
+                for (label, secret_hex) in &secrets_lower {
+                    if contains_ascii_case_insensitive(&entry.message, secret_hex) {
                         coverage.record_never_violation("never:secret_hygiene_violation");
                         bail!(
                             "SecretHygieneOracle: secret {label} leaked into ERROR log [{}]",
@@ -340,15 +358,13 @@ impl ErrorOracle {
         }
         {
             let logged = self.secrets.lock().expect("log secrets lock");
-            for (label, secret_hex) in &secrets {
-                let lower = secret_hex.to_ascii_lowercase();
+            for (label, lower) in &secrets_lower {
                 if decode_64_hex(lower.as_bytes())
                     .is_some_and(|bytes| logged.logged_hex.contains(&bytes))
-                    || (!lower.is_empty()
-                        && logged
-                            .logged_long_hex
-                            .iter()
-                            .any(|blob| blob.contains(lower.as_str())))
+                    || logged
+                        .logged_long_hex
+                        .iter()
+                        .any(|blob| blob.contains(lower.as_str()))
                 {
                     coverage.record_never_violation("never:secret_hygiene_violation");
                     bail!(
@@ -357,13 +373,13 @@ impl ErrorOracle {
                 }
             }
         }
-        // Scan persisted `PaymentSession.last_error` and `Attempt.last_error` across all public
-        // nodes and hosted tenant namespaces.
+        // Scan persisted `PaymentSession.last_error`, `Attempt.last_error`, and
+        // `CchOrder.failure_reason` across all public nodes and hosted tenant namespaces.
         let scan_store_errors = |scope: &str, store: &Store| -> Result<()> {
             for session in store.get_all_payment_sessions() {
                 if let Some(err) = session.last_error.as_deref() {
-                    for (label, secret_hex) in &secrets {
-                        if !secret_hex.is_empty() && err.contains(secret_hex.as_str()) {
+                    for (label, secret_hex) in &secrets_lower {
+                        if contains_ascii_case_insensitive(err, secret_hex) {
                             coverage.record_never_violation("never:secret_hygiene_violation");
                             bail!(
                                 "SecretHygieneOracle: secret {label} leaked into {scope} PaymentSession.last_error"
@@ -373,8 +389,8 @@ impl ErrorOracle {
                 }
                 for attempt in store.get_attempts(session.payment_hash()) {
                     if let Some(err) = attempt.last_error.as_deref() {
-                        for (label, secret_hex) in &secrets {
-                            if !secret_hex.is_empty() && err.contains(secret_hex.as_str()) {
+                        for (label, secret_hex) in &secrets_lower {
+                            if contains_ascii_case_insensitive(err, secret_hex) {
                                 coverage.record_never_violation("never:secret_hygiene_violation");
                                 bail!(
                                     "SecretHygieneOracle: secret {label} leaked into {scope} Attempt.last_error"
@@ -388,8 +404,8 @@ impl ErrorOracle {
             for hash in store.get_cch_order_keys_iter() {
                 if let Ok(order) = store.get_cch_order(&hash) {
                     if let Some(reason) = order.failure_reason.as_deref() {
-                        for (label, secret_hex) in &secrets {
-                            if !secret_hex.is_empty() && reason.contains(secret_hex.as_str()) {
+                        for (label, secret_hex) in &secrets_lower {
+                            if contains_ascii_case_insensitive(reason, secret_hex) {
                                 coverage.record_never_violation("never:secret_hygiene_violation");
                                 bail!(
                                     "SecretHygieneOracle: secret {label} leaked into {scope} CchOrder.failure_reason for {hash}"
@@ -421,10 +437,8 @@ impl ErrorOracle {
                     if let Ok(deliveries) = lsp_meta.list_lsp_payment_deliveries() {
                         for delivery in deliveries {
                             if let LspPaymentDeliveryStatus::Failed { reason } = &delivery.status {
-                                for (label, secret_hex) in &secrets {
-                                    if !secret_hex.is_empty()
-                                        && reason.contains(secret_hex.as_str())
-                                    {
+                                for (label, secret_hex) in &secrets_lower {
+                                    if contains_ascii_case_insensitive(reason, secret_hex) {
                                         coverage.record_never_violation(
                                             "never:secret_hygiene_violation",
                                         );
@@ -443,8 +457,8 @@ impl ErrorOracle {
         for wallet_dir in &harness.wallet_dirs {
             let session_path = wallet_dir.join("session_state.json");
             if let Ok(contents) = std::fs::read_to_string(&session_path) {
-                for (label, secret_hex) in &secrets {
-                    if !secret_hex.is_empty() && contents.contains(secret_hex.as_str()) {
+                for (label, secret_hex) in &secrets_lower {
+                    if contains_ascii_case_insensitive(&contents, secret_hex) {
                         coverage.record_never_violation("never:secret_hygiene_violation");
                         bail!(
                             "SecretHygieneOracle: secret {label} leaked into {}",

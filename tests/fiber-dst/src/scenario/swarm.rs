@@ -1866,6 +1866,8 @@ impl Driver {
         let mut nudged_final_delay = false;
         let mut peak = 0;
         let mut hot_edge_saturated = false;
+        let mut bidir_hot_saturated = false;
+        let mut mpp_burst_observed = false;
         let mut faults_during_payment = false;
         let mut max_concurrent_faults = 0usize;
         let mut completed = vec![false; payments.len()];
@@ -2040,6 +2042,16 @@ impl Driver {
                                 }
                                 _ => {}
                             }
+                        } else if matches!(
+                            inv_status,
+                            Some(
+                                CkbInvoiceStatus::Paid
+                                    | CkbInvoiceStatus::Cancelled
+                                    | CkbInvoiceStatus::Expired
+                            )
+                        ) && matches!(payment.hold_state, HoldState::TriggeredAt(_))
+                        {
+                            payment.hold_state = HoldState::Acknowledged;
                         }
                     }
                 }
@@ -2259,19 +2271,43 @@ impl Driver {
                     !unfinished && !active && self.runtime.node_available(payment.order.from);
             }
             peak = peak.max(in_flight);
-            if !hot_edge_saturated && in_flight >= MAX_TLC_NUMBER_IN_FLIGHT as usize {
-                'sat: for node in 0..self.runtime.peers.len() {
+            if !mpp_burst_observed {
+                let active_mpp_count = payments
+                    .iter()
+                    .zip(completed.iter())
+                    .filter(|(p, done)| {
+                        !**done
+                            && p.order.kind == Kind::Mpp
+                            && matches!(p.admission, Admission::Accepted | Admission::ReplyLost)
+                            && self.swarm_session(p).is_some_and(|session| {
+                                session.attempts().any(|attempt| attempt.is_inflight())
+                            })
+                    })
+                    .count();
+                if active_mpp_count >= 2 {
+                    self.coverage.hit("in_wave_concurrent_mpp_burst");
+                    mpp_burst_observed = true;
+                }
+            }
+            if (!hot_edge_saturated || !bidir_hot_saturated) && in_flight >= 20 {
+                for node in 0..self.runtime.peers.len() {
                     let Ok(store) = self.runtime.store(node) else {
                         continue;
                     };
                     for st in store.get_all_channel_states() {
-                        if st.tlc_state.offered_tlcs.tlcs.len() >= MAX_TLC_NUMBER_IN_FLIGHT as usize
-                            || st.tlc_state.received_tlcs.tlcs.len()
-                                >= MAX_TLC_NUMBER_IN_FLIGHT as usize
+                        let off = st.tlc_state.offered_tlcs.tlcs.len();
+                        let rec = st.tlc_state.received_tlcs.tlcs.len();
+                        if !hot_edge_saturated
+                            && (off >= MAX_TLC_NUMBER_IN_FLIGHT as usize
+                                || rec >= MAX_TLC_NUMBER_IN_FLIGHT as usize)
                         {
                             self.coverage.hit("swarm_hot_edge_tlc_saturated");
                             hot_edge_saturated = true;
-                            break 'sat;
+                        }
+                        if !bidir_hot_saturated && off >= 10 && rec >= 10 {
+                            self.coverage
+                                .hit("in_wave_bidirectional_hot_edge_saturation");
+                            bidir_hot_saturated = true;
                         }
                     }
                 }

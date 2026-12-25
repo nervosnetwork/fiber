@@ -1828,21 +1828,21 @@ impl Chaos {
         }
         if category == FaultCategory::Crash {
             return !self.cuts.iter().any(|cut| cut.node == node)
-                && !self
-                    .active
-                    .iter()
-                    .any(|active| active.target == Target::Node(node));
+                && !self.active.iter().any(|active| {
+                    active.target == Target::Node(node)
+                        && (active.label == "crash"
+                            || (active_label_category(active.label)
+                                == Some(FaultCategory::Storage)
+                                && active.label != "startup-reconcile-sqlite"))
+                });
         }
         if category == FaultCategory::ProtocolPause {
             return !self.cuts.iter().any(|cut| cut.node == node);
         }
         !self.active.iter().any(|active| {
             active.target == Target::Node(node)
-                && active_label_category(active.label).is_some_and(|cat| {
-                    cat == FaultCategory::Crash
-                        || cat == category
-                        || (category == FaultCategory::Crash && cat == FaultCategory::Storage)
-                })
+                && active_label_category(active.label)
+                    .is_some_and(|cat| cat == FaultCategory::Crash || cat == category)
         })
     }
 
@@ -1852,11 +1852,14 @@ impl Chaos {
         coverage: &crate::oracle::CoverageTracker,
         now: Duration,
     ) -> Result<bool> {
-        if harness.watchtower_disks.is_empty()
-            || self.active.iter().any(|active| {
+        let active_tower_faults = self
+            .active
+            .iter()
+            .filter(|active| {
                 active.label.starts_with("tower-rpc") || active.label == "watchtower-sqlite"
             })
-        {
+            .count();
+        if harness.watchtower_disks.is_empty() || active_tower_faults >= 2 {
             return Ok(false);
         }
         let Some(towers) = &harness.watchtowers else {
@@ -1865,9 +1868,23 @@ impl Chaos {
         let shared_external = harness.watchtower_disks.len() == 1
             && towers.len() > 1
             && towers[0].mode == TowerMode::External;
-        let any_inflight = (0..harness.peers.len()).any(|n| node_has_inflight_tlc(harness, n));
+        let any_inflight = (0..harness.peers.len()).any(|n| node_has_active_traffic(harness, n));
+        let has_sqlite_on = |srv: usize| {
+            self.active
+                .iter()
+                .any(|a| a.target == Target::Node(srv) && a.label == "watchtower-sqlite")
+        };
+        let has_rpc_on = |node: usize| {
+            self.active
+                .iter()
+                .any(|a| a.target == Target::Node(node) && a.label.starts_with("tower-rpc"))
+        };
         let server_candidates: Vec<usize> = if shared_external {
-            if *towers[0].enabled.borrow() && towers[0].actor.borrow().is_some() && any_inflight {
+            if !has_sqlite_on(0)
+                && *towers[0].enabled.borrow()
+                && towers[0].actor.borrow().is_some()
+                && any_inflight
+            {
                 vec![0]
             } else {
                 vec![]
@@ -1879,10 +1896,11 @@ impl Chaos {
                 .filter_map(|(node, tower)| {
                     (tower.mode == TowerMode::External
                         && node < harness.watchtower_disks.len()
-                        && self.node_can_fault_for(harness, node, FaultCategory::Watchtower)
+                        && !has_sqlite_on(node)
                         && *tower.enabled.borrow()
                         && tower.actor.borrow().is_some()
-                        && node_has_inflight_tlc(harness, node))
+                        && (node_has_active_traffic(harness, node)
+                            || !harness.node_available(node)))
                     .then_some(node)
                 })
                 .collect()
@@ -1893,12 +1911,13 @@ impl Chaos {
             .filter_map(|(node, tower)| {
                 let server = if shared_external { 0 } else { node };
                 (tower.mode == TowerMode::External
-                    && self.node_can_fault_for(harness, node, FaultCategory::Watchtower)
+                    && !has_rpc_on(node)
+                    && harness.node_available(node)
                     && *tower.enabled.borrow()
                     && towers
                         .get(server)
                         .is_some_and(|srv| srv.actor.borrow().is_some())
-                    && node_has_inflight_tlc(harness, node))
+                    && node_has_active_traffic(harness, node))
                 .then_some(node)
             })
             .collect();
@@ -2679,16 +2698,6 @@ fn node_has_active_traffic(harness: &Harness, node: usize) -> bool {
                 st.state,
                 fnn::fiber::ChannelState::ChannelReady | fnn::fiber::ChannelState::Closed(_)
             )
-    })
-}
-
-fn node_has_inflight_tlc(harness: &Harness, node: usize) -> bool {
-    let Ok(store) = harness.store(node) else {
-        return false;
-    };
-    store.get_all_channel_states().into_iter().any(|st| {
-        matches!(st.state, fnn::fiber::ChannelState::ChannelReady)
-            && (st.any_tlc_pending() || st.tlc_state.waiting_ack)
     })
 }
 

@@ -549,9 +549,6 @@ impl Driver {
                     (fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize * ch_cnt + 25)
                         .min(planned_orders.saturating_sub(24))
                 });
-                if hot_edge.is_some_and(|(_, _, _, bidir)| bidir) && hot_count > 0 {
-                    self.coverage.hit("in_wave_bidirectional_hot_edge_saturation");
-                }
                 let mpp_burst_start = hot_count;
                 let mpp_burst_len = if !multihop.is_empty() && planned_orders > hot_count + 8 {
                     6usize
@@ -559,9 +556,6 @@ impl Driver {
                     0usize
                 };
                 let mpp_burst_tick = (hot_count / submit_rate) + 2;
-                if mpp_burst_len > 0 {
-                    self.coverage.hit("in_wave_concurrent_mpp_burst");
-                }
                 wave_hot_link = hot_link;
                 wave_hot_count = hot_count;
                 osc_pair = edges
@@ -618,7 +612,8 @@ impl Driver {
                 // Overlay 8 large asymmetric `FUNDING_AMOUNT / 4` liquidity-oscillation bounces
                 // (4x a->b, 4x b->a) onto non-hot-edge indices spread across the wave.
                 if let Some((osc_a, osc_b)) = osc_pair {
-                    let osc_candidates: Vec<usize> = (hot_count..orders.len()).collect();
+                    let osc_start = mpp_burst_start + mpp_burst_len;
+                    let osc_candidates: Vec<usize> = (osc_start..orders.len()).collect();
                     let bounce_count = 8.min(osc_candidates.len());
                     if bounce_count >= 2 {
                         let step = (osc_candidates.len() / bounce_count).max(1);
@@ -854,9 +849,9 @@ impl Driver {
                             }
                         }
                     }
-                    // Guarantee >= 2 early-trigger `HoldAction::Cancel` orders (`release_after_tick: None`)
-                    // across ALL tiers so `chaos_wave_manual_hold_cancel` is never starved by barrier delays
-                    // or `InWaveConflictRpcState` consuming the lone Cancel order.
+                    // Guarantee >= 3 early-trigger `HoldAction::Cancel` orders (`release_after_tick: None`)
+                    // preferring non-hot-edge orders so `chaos_wave_manual_hold_cancel` is never starved
+                    // by barrier delays, hot-edge saturation, or `InWaveConflictRpcState`.
                     let mut early_cancels = orders
                         .iter()
                         .filter(|o| {
@@ -865,21 +860,27 @@ impl Driver {
                             })
                         })
                         .count();
-                    for o in &mut orders {
-                        if early_cancels >= 2 {
-                            break;
-                        }
-                        if o.kind == Kind::Direct
-                            && o.hold.is_some_and(|h| {
-                                h.action == HoldAction::Cancel && h.release_after_tick.is_some()
-                            })
-                        {
-                            o.hold = Some(HoldPlan {
-                                action: HoldAction::Cancel,
-                                delay_ticks: 2,
-                                release_after_tick: None,
-                            });
-                            early_cancels += 1;
+                    for prefer_non_hot in [true, false] {
+                        for (idx, o) in orders.iter_mut().enumerate() {
+                            if early_cancels >= 3 {
+                                break;
+                            }
+                            if prefer_non_hot && hot_edge_indices.contains(&idx) {
+                                continue;
+                            }
+                            if o.kind == Kind::Direct
+                                && o.hold.is_some_and(|h| {
+                                    h.action == HoldAction::Cancel
+                                        && h.release_after_tick.is_some()
+                                })
+                            {
+                                o.hold = Some(HoldPlan {
+                                    action: HoldAction::Cancel,
+                                    delay_ticks: 2,
+                                    release_after_tick: None,
+                                });
+                                early_cancels += 1;
+                            }
                         }
                     }
                 }
