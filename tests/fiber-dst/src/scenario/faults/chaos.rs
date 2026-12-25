@@ -717,14 +717,33 @@ impl Chaos {
         let point = ProtocolPoint::HoldTlcSettledBeforeRelay;
         let now = harness.elapsed();
         if self.stop.is_some_and(|stop| now >= stop)
-            || self.cuts.len() >= 3
             || self
                 .payment_wave
                 .as_ref()
                 .is_none_or(|wave| !wave.can_arm(&self.cuts, point))
-            || !self.node_can_fault(harness, node)
+            || !self.node_can_fault_for(harness, node, FaultCategory::ProtocolPause)
         {
             return Ok(());
+        }
+        if self.cuts.len() >= 3 {
+            let need_first_hit = self
+                .payment_wave
+                .as_ref()
+                .is_some_and(|wave| wave.point_hit_count(point) == 0);
+            if need_first_hit {
+                if let Some(evict_idx) = self
+                    .cuts
+                    .iter()
+                    .position(|cut| !is_tier1_payment_cut(cut.point))
+                {
+                    let evicted = self.cuts.remove(evict_idx);
+                    evicted.fault.heal(harness);
+                } else {
+                    return Ok(());
+                }
+            } else {
+                return Ok(());
+            }
         }
         let Ok(store) = harness.store(node) else {
             return Ok(());
@@ -747,7 +766,7 @@ impl Chaos {
                 payment_hash,
                 point,
                 0,
-                now + Duration::from_millis(250),
+                now + Duration::from_millis(1_500),
                 true,
             )?;
         }
@@ -993,16 +1012,24 @@ impl Chaos {
             {
                 let active = self.active.remove(index);
                 let hit = active.fault.hit(harness);
-                if hit
-                    && matches!(
-                        active.fault,
+                if hit {
+                    match &active.fault {
                         Injection::Sqlite {
                             fault: DiskFault::ReadIo,
                             ..
+                        } => coverage.hit("chaos:sqlite:ReadIo"),
+                        Injection::WatchtowerSqlite { fault, .. }
+                            if !matches!(fault, DiskFault::Busy | DiskFault::Locked) =>
+                        {
+                            coverage.hit("chaos:watchtower-sqlite-fatal");
                         }
-                    )
-                {
-                    coverage.hit("chaos:sqlite:ReadIo");
+                        Injection::Partition { one_way: true, .. }
+                            if active.label == "eclipse-partition" =>
+                        {
+                            coverage.hit("chaos:eclipse-one-way");
+                        }
+                        _ => {}
+                    }
                 }
                 active.fault.heal(harness);
                 if hit {
@@ -1760,9 +1787,6 @@ impl Chaos {
                 wt_batch.is_some()
             ));
             coverage.arm("chaos:watchtower-sqlite");
-            if !matches!(wt_fault, DiskFault::Busy | DiskFault::Locked) {
-                coverage.hit("chaos:watchtower-sqlite-fatal");
-            }
             let injection = Fault::WatchtowerSqlite {
                 node: server,
                 fault: wt_fault,
@@ -2044,9 +2068,6 @@ impl Chaos {
             incident.len()
         ));
         coverage.arm("chaos:eclipse-partition");
-        if one_way {
-            coverage.hit("chaos:eclipse-one-way");
-        }
         for (idx, (a, b)) in incident.into_iter().enumerate() {
             let peer = if a == hub { b } else { a };
             let injection = Fault::Partition {

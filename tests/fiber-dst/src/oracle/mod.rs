@@ -2929,6 +2929,13 @@ impl WatchtowerWatchSetOracle {
                                 .collect();
                         let tenant_store = node_store
                             .namespaced(NodeNamespace::hosted_tenant(tenant.tenant_id.as_str()));
+                        audit_watchtower_preimage_preservation(
+                            harness,
+                            &tenant_store,
+                            &node_store,
+                            &tenant_node_id,
+                            &format!("hosted tenant {}", tenant.tenant_id),
+                        )?;
                         for state in tenant_store.get_all_channel_states() {
                             let channel_id = state.get_id();
                             if state.state == ChannelState::ChannelReady {

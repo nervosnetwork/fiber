@@ -399,6 +399,27 @@ impl ErrorOracle {
                         let tstore = store.namespaced(ns.clone());
                         scan_store_errors(&format!("tenant:{ns:?}"), &tstore)?;
                     }
+                    use fnn::lsp::{LspPaymentDeliveryStatus, LspPaymentDeliveryStore};
+                    let lsp_meta = store.namespaced(fnn::store::NodeNamespace::lsp_metadata());
+                    if let Ok(deliveries) = lsp_meta.list_lsp_payment_deliveries() {
+                        for delivery in deliveries {
+                            if let LspPaymentDeliveryStatus::Failed { reason } = &delivery.status {
+                                for (label, secret_hex) in &secrets {
+                                    if !secret_hex.is_empty()
+                                        && reason.contains(secret_hex.as_str())
+                                    {
+                                        coverage.record_never_violation(
+                                            "never:secret_hygiene_violation",
+                                        );
+                                        bail!(
+                                            "SecretHygieneOracle: secret {label} leaked into LspPaymentDeliveryStatus::Failed reason for {}",
+                                            delivery.payment_hash
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

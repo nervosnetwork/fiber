@@ -120,6 +120,11 @@ impl HoldReply {
 
 enum Admission {
     Scheduled,
+    DryRunPending {
+        rx: oneshot::Receiver<Result<SendPaymentResponse, String>>,
+        max_parts: u64,
+        custom_records: Option<fnn::fiber_types::PaymentCustomRecords>,
+    },
     Submitted(oneshot::Receiver<Result<SendPaymentResponse, String>>),
     Accepted,
     Rejected,
@@ -221,6 +226,20 @@ enum InWaveConflictRpcState {
     Done,
 }
 
+struct ForceCloseCompoundFault {
+    partition: super::faults::Injection,
+    closer: usize,
+    peer: usize,
+}
+
+impl ForceCloseCompoundFault {
+    fn heal(self, driver: &mut super::Driver) {
+        self.partition.heal(&mut driver.runtime);
+        driver.set_node_clock_skew(self.closer, 0);
+        driver.set_node_clock_skew(self.peer, 0);
+    }
+}
+
 enum InWaveForceCloseState {
     Idle {
         next_tick: usize,
@@ -232,6 +251,7 @@ enum InWaveForceCloseState {
         funding_tx: Hash256,
         rx: oneshot::Receiver<Result<(), String>>,
         deadline_tick: usize,
+        compound_fault: Option<ForceCloseCompoundFault>,
     },
     AwaitCommitmentConfirmed {
         closer: usize,
@@ -239,6 +259,7 @@ enum InWaveForceCloseState {
         channel: Hash256,
         funding_tx: Hash256,
         deadline_tick: usize,
+        compound_fault: Option<ForceCloseCompoundFault>,
     },
     ReorgHold {
         closer: usize,
@@ -247,6 +268,7 @@ enum InWaveForceCloseState {
         funding_tx: Hash256,
         first_block: u64,
         remine_tick: usize,
+        compound_fault: Option<ForceCloseCompoundFault>,
     },
     Done,
 }
@@ -666,9 +688,41 @@ impl InWaveChaosScheduler {
                                     ),
                                 })
                             }) {
+                                let compound_fault = if driver.runtime.lsp_node != Some(closer)
+                                    && driver.runtime.lsp_node != Some(peer)
+                                    && self.rng.random_bool(0.5)
+                                {
+                                    match (super::faults::Fault::Partition {
+                                        from: closer,
+                                        to: peer,
+                                        one_way: true,
+                                    })
+                                    .inject(&mut driver.runtime)
+                                    {
+                                        Ok(partition) => {
+                                            let mag = self.rng.random_range(25_000i64..=45_000i64);
+                                            let sign = if self.rng.random() { 1 } else { -1 };
+                                            driver.set_node_clock_skew(closer, sign * mag);
+                                            driver.set_node_clock_skew(peer, -sign * mag);
+                                            driver
+                                                .coverage
+                                                .hit("in_wave_force_close_eclipse_opposing_skew");
+                                            Some(ForceCloseCompoundFault {
+                                                partition,
+                                                closer,
+                                                peer,
+                                            })
+                                        }
+                                        Err(_) => None,
+                                    }
+                                } else {
+                                    None
+                                };
                                 driver.runtime.note(format_args!(
-                                    "in-wave mid-flight force-close {}-{} channel={ch}",
-                                    NAMES[closer], NAMES[peer]
+                                    "in-wave mid-flight force-close {}-{} channel={ch} compound_eclipse_skew={}",
+                                    NAMES[closer],
+                                    NAMES[peer],
+                                    compound_fault.is_some()
                                 ));
                                 InWaveForceCloseState::AwaitShutdownReply {
                                     closer,
@@ -677,6 +731,7 @@ impl InWaveChaosScheduler {
                                     funding_tx: ftx,
                                     rx,
                                     deadline_tick: tick + 40,
+                                    compound_fault,
                                 }
                             } else {
                                 InWaveForceCloseState::Idle {
@@ -696,6 +751,7 @@ impl InWaveChaosScheduler {
                 funding_tx,
                 mut rx,
                 deadline_tick,
+                compound_fault,
             } => match rx.try_recv() {
                 Ok(Ok(())) => InWaveForceCloseState::AwaitCommitmentConfirmed {
                     closer,
@@ -703,11 +759,18 @@ impl InWaveChaosScheduler {
                     channel,
                     funding_tx,
                     deadline_tick: tick + 60,
+                    compound_fault,
                 },
                 Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {
+                    if let Some(cf) = compound_fault {
+                        cf.heal(driver);
+                    }
                     InWaveForceCloseState::Done
                 }
                 Err(oneshot::error::TryRecvError::Empty) if tick > deadline_tick => {
+                    if let Some(cf) = compound_fault {
+                        cf.heal(driver);
+                    }
                     InWaveForceCloseState::Done
                 }
                 Err(oneshot::error::TryRecvError::Empty) => {
@@ -718,6 +781,7 @@ impl InWaveChaosScheduler {
                         funding_tx,
                         rx,
                         deadline_tick,
+                        compound_fault,
                     }
                 }
             },
@@ -727,9 +791,13 @@ impl InWaveChaosScheduler {
                 channel,
                 funding_tx,
                 deadline_tick,
+                compound_fault,
             } => {
                 if let Some(commitment) = driver.runtime.chain.funding_spend(funding_tx) {
                     if driver.runtime.chain.commitment_spend(commitment).is_some() {
+                        if let Some(cf) = compound_fault {
+                            cf.heal(driver);
+                        }
                         driver.coverage.hit("in_wave_force_close");
                         InWaveForceCloseState::Done
                     } else if let Some(ckb_types::core::tx_pool::TxStatus::Committed(
@@ -745,15 +813,25 @@ impl InWaveChaosScheduler {
                                 funding_tx,
                                 first_block,
                                 remine_tick: tick + 3,
+                                compound_fault,
                             }
                         } else {
+                            if let Some(cf) = compound_fault {
+                                cf.heal(driver);
+                            }
                             driver.coverage.hit("in_wave_force_close");
                             InWaveForceCloseState::Done
                         }
                     } else {
+                        if let Some(cf) = compound_fault {
+                            cf.heal(driver);
+                        }
                         InWaveForceCloseState::Done
                     }
                 } else if tick > deadline_tick {
+                    if let Some(cf) = compound_fault {
+                        cf.heal(driver);
+                    }
                     InWaveForceCloseState::Done
                 } else {
                     InWaveForceCloseState::AwaitCommitmentConfirmed {
@@ -762,6 +840,7 @@ impl InWaveChaosScheduler {
                         channel,
                         funding_tx,
                         deadline_tick,
+                        compound_fault,
                     }
                 }
             }
@@ -772,6 +851,7 @@ impl InWaveChaosScheduler {
                 funding_tx,
                 first_block,
                 remine_tick,
+                compound_fault,
             } => {
                 if tick < remine_tick {
                     InWaveForceCloseState::ReorgHold {
@@ -781,8 +861,12 @@ impl InWaveChaosScheduler {
                         funding_tx,
                         first_block,
                         remine_tick,
+                        compound_fault,
                     }
                 } else {
+                    if let Some(cf) = compound_fault {
+                        cf.heal(driver);
+                    }
                     if driver.runtime.chain.funding_spend(funding_tx).is_none() {
                         driver.advance_clock_by(10_000);
                         let _ = driver.runtime.chain.propose_staged_tx(commitment);
@@ -1394,20 +1478,32 @@ impl InWaveChaosScheduler {
     }
 
     fn finish(&mut self, driver: &mut Driver) -> Result<()> {
-        if let InWaveForceCloseState::ReorgHold {
-            closer,
-            peer,
-            commitment,
-            funding_tx,
-            ..
-        } = std::mem::replace(&mut self.force_close_state, InWaveForceCloseState::Done)
-        {
-            if driver.runtime.chain.funding_spend(funding_tx).is_none() {
-                driver.advance_clock_by(10_000);
-                let _ = driver.runtime.chain.propose_staged_tx(commitment);
-                let _ = driver.runtime.chain.commit_staged_tx(commitment);
-                let _ = driver.scan_onchain([closer, peer]);
+        match std::mem::replace(&mut self.force_close_state, InWaveForceCloseState::Done) {
+            InWaveForceCloseState::AwaitShutdownReply { compound_fault, .. }
+            | InWaveForceCloseState::AwaitCommitmentConfirmed { compound_fault, .. } => {
+                if let Some(cf) = compound_fault {
+                    cf.heal(driver);
+                }
             }
+            InWaveForceCloseState::ReorgHold {
+                closer,
+                peer,
+                commitment,
+                funding_tx,
+                compound_fault,
+                ..
+            } => {
+                if let Some(cf) = compound_fault {
+                    cf.heal(driver);
+                }
+                if driver.runtime.chain.funding_spend(funding_tx).is_none() {
+                    driver.advance_clock_by(10_000);
+                    let _ = driver.runtime.chain.propose_staged_tx(commitment);
+                    let _ = driver.runtime.chain.commit_staged_tx(commitment);
+                    let _ = driver.scan_onchain([closer, peer]);
+                }
+            }
+            InWaveForceCloseState::Idle { .. } | InWaveForceCloseState::Done => {}
         }
         if let InWaveConflictRpcState::AwaitReplies {
             node,
@@ -1738,6 +1834,9 @@ impl Driver {
         let mut faults_during_payment = false;
         let mut max_concurrent_faults = 0usize;
         let mut completed = vec![false; payments.len()];
+        let mut concurrent_dry_runs: Vec<oneshot::Receiver<Result<SendPaymentResponse, String>>> =
+            Vec::new();
+        let mut concurrent_dry_run_hashes: BTreeSet<Hash256> = BTreeSet::new();
         let mut tick = 0;
         let mut quiet_ticks = 0usize;
         let mut last_progress_sig = (0usize, 0usize, 0usize, 0usize, (0usize, usize::MAX, false));
@@ -1769,9 +1868,9 @@ impl Driver {
                         self.coverage.hit("swarm_variant_expiry_timeout");
                     }
                     // On ~10% of non-hold orders, fire a live `dry_run: true` SendPayment RPC
-                    // right before the real submission to exercise all `is_dry_run()` guards
-                    // against live NetworkGraph / PaymentHistory / in-flight balances and verify
-                    // zero ghost PaymentSession rows are persisted.
+                    // FIRST and wait across ticks for its reply before submitting the real
+                    // payment, verifying that `dry_run` genuinely executes and persists zero ghost
+                    // PaymentSession rows.
                     if order.hold.is_none()
                         && order.max_fee_amount.is_none()
                         && payment.hash.as_ref()[1].is_multiple_of(10)
@@ -1789,15 +1888,12 @@ impl Driver {
                                 reply,
                             )
                         }) {
-                            drop(dry_rx);
-                            if let Ok(store) = self.runtime.store(order.from) {
-                                ensure!(
-                                    store.get_payment_session(payment.hash).is_none(),
-                                    "dry_run SendPayment persisted ghost PaymentSession for {}",
-                                    payment.hash
-                                );
-                            }
-                            self.coverage.hit("in_wave_dry_run_checked");
+                            payment.admission = Admission::DryRunPending {
+                                rx: dry_rx,
+                                max_parts,
+                                custom_records,
+                            };
+                            continue;
                         }
                     }
                     let reply = self.runtime.request(order.from, |reply| {
@@ -1895,10 +1991,67 @@ impl Driver {
             let mut in_flight = 0;
             let mut pending = 0;
             let mut relays = BTreeSet::new();
+            concurrent_dry_runs.retain_mut(|rx| match rx.try_recv() {
+                Ok(_) => {
+                    self.coverage.hit("in_wave_dry_run_concurrent_inflight");
+                    false
+                }
+                Err(oneshot::error::TryRecvError::Closed) => false,
+                Err(oneshot::error::TryRecvError::Empty) => true,
+            });
             for (payment, completed) in payments.iter_mut().zip(&mut completed) {
                 self.observe_hold_reply(payment);
                 if *completed {
                     continue;
+                }
+                if let Admission::DryRunPending { rx, .. } = &mut payment.admission {
+                    match rx.try_recv() {
+                        Ok(_) => {
+                            if let Ok(store) = self.runtime.store(payment.order.from) {
+                                ensure!(
+                                    store.get_payment_session(payment.hash).is_none(),
+                                    "dry_run SendPayment persisted ghost PaymentSession for {}",
+                                    payment.hash
+                                );
+                            }
+                            self.coverage.hit("in_wave_dry_run_checked");
+                            let Admission::DryRunPending {
+                                max_parts,
+                                custom_records,
+                                ..
+                            } = std::mem::replace(&mut payment.admission, Admission::Scheduled)
+                            else {
+                                unreachable!()
+                            };
+                            let order = &payment.order;
+                            if self.runtime.node_available(order.from) {
+                                let reply = self.runtime.request(order.from, |reply| {
+                                    FiberActorCommand::SendPayment(
+                                        SendPaymentCommand {
+                                            invoice: Some(payment.invoice.clone()),
+                                            amount: order.amountless.then_some(order.amount),
+                                            max_parts: Some(max_parts),
+                                            max_fee_rate: Some(5),
+                                            max_fee_amount: order.max_fee_amount,
+                                            custom_records,
+                                            tlc_expiry_limit: order.tlc_expiry_limit,
+                                            timeout: order.timeout,
+                                            ..Default::default()
+                                        },
+                                        reply,
+                                    )
+                                })?;
+                                if max_parts > 2 {
+                                    self.coverage.hit("chaos_wave_mpp_max_parts_gt_2");
+                                }
+                                payment.admission = Admission::Submitted(reply);
+                            }
+                        }
+                        Err(oneshot::error::TryRecvError::Closed) => {
+                            payment.admission = Admission::Scheduled;
+                        }
+                        Err(oneshot::error::TryRecvError::Empty) => {}
+                    }
                 }
                 if let Admission::Submitted(reply) = &mut payment.admission {
                     match reply.try_recv() {
@@ -1916,7 +2069,10 @@ impl Driver {
                         Err(oneshot::error::TryRecvError::Empty) => {}
                     }
                 }
-                let session = if matches!(payment.admission, Admission::Scheduled) {
+                let session = if matches!(
+                    payment.admission,
+                    Admission::Scheduled | Admission::DryRunPending { .. }
+                ) {
                     None
                 } else {
                     self.swarm_session(payment)
@@ -1924,6 +2080,31 @@ impl Driver {
                 let active = session
                     .as_ref()
                     .is_some_and(|session| session.attempts().any(|attempt| attempt.is_inflight()));
+                // Fire a live concurrent `dry_run: true` with the EXACT same `payment_hash` while
+                // the real `SendPayment` is actively Inflight (exercises Bug #4 guard under true
+                // same-hash concurrency without mutating the live session or attempts).
+                if active
+                    && payment.order.hold.is_none()
+                    && concurrent_dry_run_hashes.len() < 8
+                    && payment.hash.as_ref()[2].is_multiple_of(8)
+                    && self.runtime.node_available(payment.order.from)
+                    && concurrent_dry_run_hashes.insert(payment.hash)
+                {
+                    if let Ok(rx) = self.runtime.request(payment.order.from, |reply| {
+                        FiberActorCommand::SendPayment(
+                            SendPaymentCommand {
+                                invoice: Some(payment.invoice.clone()),
+                                amount: payment.order.amountless.then_some(payment.order.amount),
+                                max_fee_rate: Some(5),
+                                dry_run: true,
+                                ..Default::default()
+                            },
+                            reply,
+                        )
+                    }) {
+                        concurrent_dry_runs.push(rx);
+                    }
+                }
                 if let Some(session) = session.as_ref().filter(|_| self.chaos.is_some()) {
                     for attempt in session.attempts().filter(|attempt| attempt.is_inflight()) {
                         let hops = &attempt.route.nodes;
@@ -1942,7 +2123,9 @@ impl Driver {
                 in_flight += usize::from(active);
                 let reply_pending = matches!(
                     payment.admission,
-                    Admission::Scheduled | Admission::Submitted(_)
+                    Admission::Scheduled
+                        | Admission::DryRunPending { .. }
+                        | Admission::Submitted(_)
                 );
                 let status_pending = match session {
                     Some(session) => !self.swarm_status(payment, &session)?.is_final(),

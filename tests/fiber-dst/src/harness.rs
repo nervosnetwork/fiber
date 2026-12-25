@@ -297,6 +297,10 @@ impl Harness {
                 watchtower_disks.push(disk.clone());
                 let chain = chain.clone();
                 let key = if shared_watchtower == Some(node) {
+                    secrets.push((
+                        "shared_watchtower_privkey".to_string(),
+                        hex::encode([0x57; 32]),
+                    ));
                     Privkey::from([0x57; 32])
                 } else {
                     Privkey::from([(node + 1) as u8; 32])
