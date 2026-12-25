@@ -890,14 +890,7 @@ impl Store {
         }
         // Prefix 65 (CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX) must only reference existing channels.
         for kv in self.collect_by_prefix(&[CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX]) {
-            if kv.value.len() != 32 {
-                return Err(format!(
-                    "malformed CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX val len={}",
-                    kv.value.len()
-                ));
-            }
-            let cid =
-                Hash256::from(<[u8; 32]>::try_from(kv.value.as_ref()).expect("32-byte channel id"));
+            let cid: Hash256 = deserialize_from(kv.value.as_ref(), "ChannelId");
             if !actor_channel_ids.contains(&cid) {
                 return Err(format!(
                     "orphan CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX row for missing channel {cid}"
