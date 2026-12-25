@@ -361,14 +361,13 @@ impl Tower {
                     let stop_handle = stop_handle.clone();
                     let disk = disk.clone();
                     requests.spawn_local(async move {
+                        let server_config = fnn::rpc::server::build_rpc_server_config(false);
+                        let mut cached_svc = None;
                         while let Ok(len) = socket.read_u32().await {
                             let length = len as usize;
                             if disk.fatal_hit().is_some() {
                                 break;
                             }
-                            let methods = methods.clone();
-                            let auth = auth.clone();
-                            let stop_handle = stop_handle.clone();
                             let disk_ref = disk.clone();
                             // Bound the lifetime of half-open requests and lost responses while
                             // keeping idle keep-alive connections open across virtual time.
@@ -392,26 +391,36 @@ impl Tower {
                                     );
                                 }
                                 let req = req_builder.body(HttpBody::from(envelope.payload))?;
-                                let headers = req.headers().clone();
-                                let rpc_middleware =
-                                    RpcServiceBuilder::new().layer_fn(move |service| {
-                                        BiscuitAuthMiddleware {
-                                            headers: headers.clone(),
-                                            inner: service,
-                                            auth: auth.clone(),
-                                            enable_auth: true,
-                                        }
-                                    });
-                                let server_config =
-                                    fnn::rpc::server::build_rpc_server_config(false);
-                                let mut svc = jsonrpsee::server::Server::builder()
-                                    .set_config(server_config)
-                                    .to_service_builder()
-                                    .set_rpc_middleware(rpc_middleware)
-                                    .build(methods, stop_handle);
+                                let needs_rebuild = match cached_svc.as_ref() {
+                                    Some((cached_token, _)) => *cached_token != envelope.token,
+                                    None => true,
+                                };
+                                if needs_rebuild {
+                                    let headers = req.headers().clone();
+                                    let auth_ref = auth.clone();
+                                    let rpc_middleware =
+                                        RpcServiceBuilder::new().layer_fn(move |service| {
+                                            BiscuitAuthMiddleware {
+                                                headers: headers.clone(),
+                                                inner: service,
+                                                auth: auth_ref.clone(),
+                                                enable_auth: true,
+                                            }
+                                        });
+                                    let svc = jsonrpsee::server::Server::builder()
+                                        .set_config(server_config.clone())
+                                        .to_service_builder()
+                                        .set_rpc_middleware(rpc_middleware)
+                                        .build(methods.clone(), stop_handle.clone());
+                                    cached_svc = Some((envelope.token, svc));
+                                }
+                                let svc = &mut cached_svc.as_mut().expect("cached rpc svc").1;
                                 let response = svc.call(req).await.map_err(|err| {
                                     anyhow::anyhow!("watchtower RPC service error: {err}")
                                 })?;
+                                if disk_ref.fatal_hit().is_some() {
+                                    return Ok::<_, anyhow::Error>(false);
+                                }
                                 let mut body = response.into_body();
                                 let mut bytes = Vec::new();
                                 while let Some(frame) = std::future::poll_fn(|cx| {
@@ -438,7 +447,13 @@ impl Tower {
                         }
                     });
                 }
-                Some(result) = requests.join_next() => { result?; }
+                Some(result) = requests.join_next() => {
+                    result?;
+                    if disk.fatal_hit().is_some() {
+                        drop(requests);
+                        return future::pending().await;
+                    }
+                }
             }
         }
     }
@@ -560,24 +575,33 @@ impl TowerClient {
     async fn send_once(&self, envelope: &str) -> Result<String, ClientError> {
         let mut guard = self.conn.lock().await;
         if let Some(socket) = guard.as_mut() {
-            let reused = tokio::time::timeout(RPC_TIMEOUT, async {
-                write_message(socket, envelope).await?;
-                read_message(socket).await
-            })
-            .await;
-            match reused {
-                Ok(Ok(resp)) => return Ok(resp),
+            let write_res = tokio::time::timeout(RPC_TIMEOUT, write_message(socket, envelope)).await;
+            match write_res {
+                Ok(Ok(())) => {
+                    // Request was written on the reused socket; do NOT silently replay if reading
+                    // the response fails (server may have committed before crashing).
+                    let read_res = tokio::time::timeout(RPC_TIMEOUT, read_message(socket)).await;
+                    match read_res {
+                        Ok(Ok(resp)) => return Ok(resp),
+                        Ok(Err(error)) => {
+                            *guard = None;
+                            return Err(ClientError::Transport(Box::new(error)));
+                        }
+                        Err(_) => {
+                            *guard = None;
+                            return Err(ClientError::RequestTimeout);
+                        }
+                    }
+                }
                 Ok(Err(err))
                     if matches!(
                         err.kind(),
-                        io::ErrorKind::UnexpectedEof
-                            | io::ErrorKind::BrokenPipe
+                        io::ErrorKind::BrokenPipe
                             | io::ErrorKind::ConnectionReset
                             | io::ErrorKind::ConnectionAborted
                     ) =>
                 {
-                    // Stale keep-alive socket (e.g. server crashed/restarted while idle); drop
-                    // and retry once on a fresh TCP stream.
+                    // Stale idle keep-alive socket closed before request write; reconnect once.
                     *guard = None;
                 }
                 Ok(Err(error)) => {
@@ -636,6 +660,7 @@ impl ClientT for TowerClient {
             }
             Some(TowerRpcFault::DropResponseAfterCommit { .. }) => {
                 let _ = self.send_once(&envelope).await?;
+                *self.conn.lock().await = None;
                 self.rpc.responses_dropped.fetch_add(1, Ordering::Relaxed);
                 Err(ClientError::RequestTimeout)
             }
@@ -681,10 +706,16 @@ impl ClientT for TowerClient {
                     .unwrap_or_else(|| Err(ClientError::RequestTimeout))
             }
             Some(TowerRpcFault::PartialFrameEof { .. }) => {
-                // Send a truncated length-prefixed frame and close socket abruptly, then verify
-                // the server stays healthy by issuing a real request afterwards.
+                // Corrupt the lane's active keep-alive socket (or a fresh socket) with a
+                // truncated length-prefixed frame and close it abruptly, then verify the server
+                // stays healthy by issuing a real request on a freshly established connection.
+                let truncated_socket = self.conn.lock().await.take();
                 let _ = tokio::time::timeout(RPC_TIMEOUT, async {
-                    if let Ok(mut socket) = TcpStream::connect((self.destination, RPC_PORT)).await {
+                    let socket = match truncated_socket {
+                        Some(s) => Ok(s),
+                        None => TcpStream::connect((self.destination, RPC_PORT)).await,
+                    };
+                    if let Ok(mut socket) = socket {
                         let bytes = envelope.as_bytes();
                         let _ = socket.write_u32(bytes.len() as u32).await;
                         let half = (bytes.len() / 2).max(1);

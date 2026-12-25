@@ -99,6 +99,9 @@ impl FaultWindow {
             Fault::DuplicatePeerFrame { .. } => "duplicate-frame",
             Fault::AdversarialDelayPeerFrame { .. } => "adv-delay-ooo",
             Fault::FloodWire { .. } => "protocol-fuzz",
+            Fault::GossipLink { .. } => "gossip-link",
+            Fault::TcpChunking { .. } => "tcp-chunking",
+            Fault::IdleTimeout { .. } => "tcp-idle-timeout",
         }
     }
 

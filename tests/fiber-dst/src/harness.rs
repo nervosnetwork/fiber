@@ -767,7 +767,7 @@ impl Harness {
         }
     }
 
-    pub(crate) fn repair(&mut self, from: usize, to: usize, one_way: bool) {
+    pub(crate) fn repair(&mut self, from: usize, to: usize, one_way: bool) -> bool {
         let repair_fwd = match self.partitioned_links.get_mut(&(from, to)) {
             Some(count) if *count > 1 => {
                 *count -= 1;
@@ -783,6 +783,7 @@ impl Harness {
             if repair_fwd {
                 self.world.repair_oneway(NAMES[from], NAMES[to]);
             }
+            repair_fwd
         } else {
             let repair_rev = match self.partitioned_links.get_mut(&(to, from)) {
                 Some(count) if *count > 1 => {
@@ -801,6 +802,7 @@ impl Harness {
             if repair_rev {
                 self.world.repair_oneway(NAMES[to], NAMES[from]);
             }
+            repair_fwd || repair_rev
         }
     }
 

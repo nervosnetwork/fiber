@@ -800,6 +800,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     Scenario::ProtocolStateMachineFuzz | Scenario::HardeningProbe(_)
                 ) {
                     crate::oracle::LivenessOracle::audit_universal(&driver.runtime)?;
+                    crate::oracle::PublicChannelSymmetryOracle::audit(&driver.runtime)?;
                 }
                 if let Err(err) = crate::oracle::OnChainConservationOracle::audit(&driver.runtime) {
                     driver
@@ -859,6 +860,15 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     &trace.borrow(),
                     &driver.coverage,
                 )?;
+                let prod_nonce_reuses = fnn::simulation::musig2_nonce_reuses();
+                if !prod_nonce_reuses.is_empty() {
+                    driver
+                        .coverage
+                        .record_never_violation("never:musig2_nonce_reuse");
+                    anyhow::bail!(
+                        "MuSig2NonceOracle: production signer reused MuSig2 pubnonce across distinct messages: {prod_nonce_reuses:?}"
+                    );
+                }
                 for (wallet_idx, wallet) in driver.runtime.wallets.borrow().iter().enumerate() {
                     if let Some(msg) = &wallet.fatal_nonce_reuse {
                         driver

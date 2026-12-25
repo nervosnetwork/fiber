@@ -721,6 +721,67 @@ impl Chaos {
         Ok(())
     }
 
+    /// Pre-arm `InvoiceMarkedReceived` on the payee right before submitting a non-hold payment
+    /// when `InvoiceMarkedReceived` still has 0 hits, avoiding the same-tick race where
+    /// `SettleTlcSet` transitions the invoice out of `Open` before `arm_payment_cut` runs.
+    pub(in crate::scenario) fn before_immediate_send(
+        &mut self,
+        harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
+        payee: usize,
+        payment_hash: Hash256,
+    ) -> Result<()> {
+        let now = harness.elapsed();
+        if self.stop.is_some_and(|stop| now >= stop)
+            || self
+                .payment_wave
+                .as_ref()
+                .is_none_or(|wave| now < wave.wave_start)
+            || self
+                .payment_wave
+                .as_ref()
+                .is_some_and(|wave| wave.post_expiry_only_until.is_some_and(|u| now < u))
+        {
+            return Ok(());
+        }
+        let point = ProtocolPoint::InvoiceMarkedReceived;
+        let need_arm = self.payment_wave.as_ref().is_some_and(|wave| {
+            wave.point_hit_count(point) == 0 && wave.can_arm(&self.cuts, point)
+        });
+        if !need_arm
+            || !self.node_can_fault_for(harness, payee, FaultCategory::ProtocolPause)
+            || self
+                .cuts
+                .iter()
+                .any(|c| matches!(c.point, ProtocolPoint::InvoiceMarkedReceived))
+        {
+            return Ok(());
+        }
+        if self.cuts.len() >= 3 {
+            if let Some(evict_idx) = self
+                .cuts
+                .iter()
+                .position(|cut| !is_tier1_payment_cut(cut.point))
+            {
+                let evicted = self.cuts.remove(evict_idx);
+                evicted.fault.heal(harness);
+            } else {
+                return Ok(());
+            }
+        }
+        self.arm_cut(
+            harness,
+            coverage,
+            payee,
+            payment_hash,
+            payment_hash,
+            point,
+            0,
+            now + Duration::from_millis(1_500),
+            true,
+        )
+    }
+
     /// Arm targeted protocol pauses and watchtower RPC drops just before dispatching a manual
     /// hold settle or cancel action.
     pub(in crate::scenario) fn before_hold_removal(
@@ -756,8 +817,8 @@ impl Chaos {
             return Ok(());
         };
 
-        // Unstarve HoldTlc / InvoiceStatus SQLite batch faults right before manual hold
-        // settle/cancel removes the hold row and transitions the invoice status.
+        // Unstarve Preimage / HoldTlc / InvoiceStatus SQLite batch faults right before manual hold
+        // settle/cancel inserts the preimage, removes the hold row, and transitions invoice status.
         if matches!(
             action,
             crate::scenario::swarm::HoldAction::Settle | crate::scenario::swarm::HoldAction::Cancel
@@ -771,9 +832,17 @@ impl Chaos {
             if active_batches < 2 {
                 if let Some(wave) = self.payment_wave.as_ref() {
                     if wave.total_batch_hits() < PAYMENT_BATCH_TOTAL_LIMIT {
-                        let hold_candidates = [BatchWrite::HoldTlc, BatchWrite::InvoiceStatus];
+                        let hold_candidates: &[BatchWrite] = match action {
+                            crate::scenario::swarm::HoldAction::Settle => &[
+                                BatchWrite::Preimage,
+                                BatchWrite::HoldTlc,
+                                BatchWrite::InvoiceStatus,
+                            ],
+                            _ => &[BatchWrite::HoldTlc, BatchWrite::InvoiceStatus],
+                        };
                         let chosen = hold_candidates
-                            .into_iter()
+                            .iter()
+                            .copied()
                             .filter_map(|kind| {
                                 let idx = batch_write_index(kind);
                                 let fault = wave
@@ -792,6 +861,13 @@ impl Chaos {
                             .min_by_key(|(_, _, hits)| *hits);
                         if let Some((kind, fault, _)) = chosen {
                             let (label, batch) = match kind {
+                                BatchWrite::Preimage => (
+                                    "sqlite-batch-preimage",
+                                    BatchTarget {
+                                        put_prefix: Some(vec![PREIMAGE_PREFIX]),
+                                        delete_prefix: None,
+                                    },
+                                ),
                                 BatchWrite::HoldTlc => (
                                     "sqlite-batch-hold-tlc",
                                     BatchTarget {
@@ -1089,7 +1165,9 @@ impl Chaos {
                     })
                     .map(|tlc| tlc.payment_hash)
             }),
-            ProtocolPoint::InvoiceMarkedReceived => Some(key),
+            ProtocolPoint::InvoiceMarkedReceived | ProtocolPoint::HoldTlcSettledBeforeRelay => {
+                Some(key)
+            }
             _ => None,
         };
         coverage.arm(format!("pause:{point:?}"));
@@ -1816,6 +1894,10 @@ impl Chaos {
                                     store.get_invoice_status(&payment_hash),
                                     Some(CkbInvoiceStatus::Received | CkbInvoiceStatus::Paid)
                                 ),
+                                ProtocolPoint::HoldTlcSettledBeforeRelay => {
+                                    store.get_invoice_status(&payment_hash)
+                                        == Some(CkbInvoiceStatus::Paid)
+                                }
                                 _ => {
                                     store.get_persisted_payment_status(
                                         fnn::fiber_types::PaymentSessionKey::from(payment_hash),
@@ -1838,9 +1920,27 @@ impl Chaos {
                 now >= wave.wave_start && wave.post_expiry_only_until.is_none_or(|u| now >= u)
             })
         {
-            let snapshot = LiveMeshSnapshot::capture(harness);
-            self.arm_payment_cut(harness, coverage, now, &snapshot)?;
-            self.arm_payment_batches(harness, coverage, now, &snapshot)?;
+            let need_cut = self
+                .payment_wave
+                .as_ref()
+                .is_some_and(|wave| self.cuts.len() < 3 && wave.cut_hits < wave.cut_limit);
+            let active_batches = self
+                .active
+                .iter()
+                .filter(|a| batch_label_index(a.label).is_some())
+                .count();
+            let need_batch = self.payment_wave.as_ref().is_some_and(|wave| {
+                active_batches < 2 && wave.total_batch_hits() < PAYMENT_BATCH_TOTAL_LIMIT
+            });
+            if need_cut || need_batch {
+                let snapshot = LiveMeshSnapshot::capture(harness);
+                if need_cut {
+                    self.arm_payment_cut(harness, coverage, now, &snapshot)?;
+                }
+                if need_batch {
+                    self.arm_payment_batches(harness, coverage, now, &snapshot)?;
+                }
+            }
         }
         if healing
             || now < self.next
@@ -2106,13 +2206,31 @@ impl Chaos {
             if let Some(node) = busy_nodes.into_iter().choose(&mut self.rng) {
                 let delay_ms = self.rng.random_range(25..=65);
                 let length = delay_ms * 3;
+                // 50% target an individual child actor (e.g. ChannelActor) so sibling channels
+                // keep progressing while one actor stalls; 50% target the whole NetworkActor.
+                let child_target = if self.rng.random_bool(0.5) {
+                    let nodes = harness.nodes.borrow();
+                    let mut children: Vec<_> = nodes[node]
+                        .node
+                        .as_ref()
+                        .map(|live| live.actor.get_cell().get_children())
+                        .unwrap_or_default();
+                    children.sort_by_key(|c| c.get_id().pid());
+                    children.into_iter().choose(&mut self.rng)
+                } else {
+                    None
+                };
+                let (target, label) = match child_target {
+                    Some(cell) => (MailboxTarget::Actor(cell), "mailbox-actor"),
+                    None => (MailboxTarget::Network(node), "mailbox"),
+                };
                 harness.note(format_args!(
-                    "chaos mailbox {} delay={delay_ms}ms duration={length}ms",
+                    "chaos {label} {} delay={delay_ms}ms duration={length}ms",
                     NAMES[node]
                 ));
                 coverage.arm("chaos:mailbox");
                 let injection = Fault::Mailbox {
-                    target: MailboxTarget::Network(node),
+                    target,
                     delay: Duration::from_millis(delay_ms),
                 }
                 .inject(harness)?;
@@ -2181,7 +2299,7 @@ impl Chaos {
                 "partition",
                 self.rng.random_range(25..=120),
             ),
-            (3, _) if link_busy => match self.rng.random_range(0..5) {
+            (3, _) if link_busy => match self.rng.random_range(0..9) {
                 0 => (
                     Fault::Tcp {
                         from,
@@ -2217,6 +2335,52 @@ impl Chaos {
                     "tcp-writer-pause",
                     self.rng.random_range(60..=160),
                 ),
+                4 => (
+                    Fault::Tcp {
+                        from: a.min(b),
+                        to: a.max(b),
+                        fault: TcpFault::Dial,
+                        reconnect: true,
+                    },
+                    "tcp-dial-err",
+                    self.rng.random_range(80..=180),
+                ),
+                5 => (
+                    Fault::TcpChunking {
+                        from,
+                        to,
+                        chunk_size: self.rng.random_range(7..=31),
+                    },
+                    "tcp-chunking",
+                    self.rng.random_range(100..=220),
+                ),
+                6 => (
+                    Fault::IdleTimeout {
+                        from,
+                        to,
+                        timeout: Duration::from_millis(self.rng.random_range(60..=140)),
+                    },
+                    "tcp-idle-timeout",
+                    self.rng.random_range(120..=240),
+                ),
+                7 => {
+                    let gfault = match self.rng.random_range(0..3) {
+                        0 => crate::host::GossipLinkFault::DropFrame,
+                        1 => crate::host::GossipLinkFault::DelayFrame(Duration::from_millis(
+                            self.rng.random_range(20..=80),
+                        )),
+                        _ => crate::host::GossipLinkFault::PartialFrameEof,
+                    };
+                    (
+                        Fault::GossipLink {
+                            from,
+                            to,
+                            fault: gfault,
+                        },
+                        "gossip-link",
+                        self.rng.random_range(120..=260),
+                    )
+                }
                 _ => (
                     Fault::DropPeerFrame {
                         from,
@@ -2898,6 +3062,8 @@ impl Chaos {
         let (fault, label, length): (Fault, &'static str, u64) = match choice {
             0 => {
                 let delay_ms = rng.random_range(25..=250);
+                let out_of_order = rng.random_bool(0.5);
+                let persistent = rng.random_bool(0.35);
                 let matcher = if bidirectional_busy {
                     FrameMatcher::any()
                 } else {
@@ -2911,8 +3077,8 @@ impl Chaos {
                         rule: AdversarialDelayRule {
                             matcher,
                             duration: Duration::from_millis(delay_ms),
-                            out_of_order: true,
-                            persistent: false,
+                            out_of_order,
+                            persistent,
                         },
                     },
                     "adv-delay-ooo",

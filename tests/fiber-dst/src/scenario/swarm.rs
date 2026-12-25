@@ -911,12 +911,6 @@ impl InWaveChaosScheduler {
                         compound_fault,
                     }
                 } else {
-                    if let Some(cf) = compound_fault {
-                        driver
-                            .coverage
-                            .hit("in_wave_force_close_eclipse_opposing_skew");
-                        cf.heal(driver);
-                    }
                     if driver.runtime.chain.funding_spend(funding_tx).is_none() {
                         driver.advance_clock_by(10_000);
                         let _ = driver.runtime.chain.propose_staged_tx(commitment);
@@ -929,6 +923,12 @@ impl InWaveChaosScheduler {
                             }
                         }
                         let _ = driver.scan_onchain([closer, peer]);
+                    }
+                    if let Some(cf) = compound_fault {
+                        driver
+                            .coverage
+                            .hit("in_wave_force_close_eclipse_opposing_skew");
+                        cf.heal(driver);
                     }
                     driver.coverage.hit("in_wave_force_close");
                     InWaveForceCloseState::Done
@@ -1924,6 +1924,8 @@ impl Driver {
         let mut max_concurrent_faults = 0usize;
         let mut completed = vec![false; payments.len()];
         let mut cached_active = vec![false; payments.len()];
+        let mut cached_relays: Vec<Vec<usize>> = vec![Vec::new(); payments.len()];
+        let mut prev_pending = payments.len();
         let mut concurrent_dry_runs: Vec<oneshot::Receiver<Result<SendPaymentResponse, String>>> =
             Vec::new();
         let mut concurrent_dry_run_hashes: BTreeSet<Hash256> = BTreeSet::new();
@@ -2014,6 +2016,16 @@ impl Driver {
                                 custom_records,
                             };
                             continue;
+                        }
+                    }
+                    if order.hold.is_none() {
+                        if let Some(chaos) = self.chaos.as_mut() {
+                            chaos.before_immediate_send(
+                                &mut self.runtime,
+                                &self.coverage,
+                                order.to,
+                                payment.hash,
+                            )?;
                         }
                     }
                     let reply = self.runtime.request(order.from, |reply| {
@@ -2147,21 +2159,31 @@ impl Driver {
                 Err(oneshot::error::TryRecvError::Closed) => false,
                 Err(oneshot::error::TryRecvError::Empty) => true,
             });
-            let throttle_extreme_poll = payments.len() > 256 && tick < last_order;
+            let throttle_extreme_poll = payments.len() > 256 && prev_pending > 64;
             for (idx, (payment, completed)) in payments.iter_mut().zip(&mut completed).enumerate() {
                 self.observe_hold_reply(payment);
                 if *completed {
                     continue;
                 }
                 if throttle_extreme_poll
-                    && payment.order.hold.is_none()
-                    && matches!(payment.admission, Admission::Accepted | Admission::ReplyLost)
-                    && (tick + idx) % 4 != 0
+                    && payment.order.kind != Kind::Mpp
+                    && matches!(payment.admission, Admission::Accepted)
                 {
-                    let active = cached_active[idx];
-                    in_flight += usize::from(active);
-                    pending += 1;
-                    continue;
+                    let stride = match payment.hold_state {
+                        HoldState::TriggeredAt(target) if tick < target => 8,
+                        HoldState::WaitingReceived => 4,
+                        HoldState::None => 4,
+                        _ => 1,
+                    };
+                    if stride > 1 && (tick + idx) % stride != 0 {
+                        let active = cached_active[idx];
+                        in_flight += usize::from(active);
+                        if active {
+                            relays.extend(cached_relays[idx].iter().copied());
+                        }
+                        pending += 1;
+                        continue;
+                    }
                 }
                 if let Admission::DryRunPending { rx, .. } = &mut payment.admission {
                     match rx.try_recv() {
@@ -2184,7 +2206,17 @@ impl Driver {
                             };
                             let order = &payment.order;
                             if self.runtime.node_available(order.from) {
-                                let reply = self.runtime.request(order.from, |reply| {
+                                if order.hold.is_none() {
+                        if let Some(chaos) = self.chaos.as_mut() {
+                            chaos.before_immediate_send(
+                                &mut self.runtime,
+                                &self.coverage,
+                                order.to,
+                                payment.hash,
+                            )?;
+                        }
+                    }
+                    let reply = self.runtime.request(order.from, |reply| {
                                     FiberActorCommand::SendPayment(
                                         SendPaymentCommand {
                                             invoice: Some(payment.invoice.clone()),
@@ -2279,7 +2311,18 @@ impl Driver {
                             );
                             payment.admission = Admission::Accepted;
                         }
-                        Ok(Err(_)) => payment.admission = Admission::Rejected,
+                        Ok(Err(err)) => {
+                            // If `PaymentActor` crashed/stopped (e.g. fatal SQLite fault) after
+                            // persisting `PaymentSession` but before replying, `start_payment_with_rpc_reply`
+                            // translates the dropped oneshot into `Err("payment actor dropped its startup reply: ...")`.
+                            // Treat that ambiguous startup crash as `ReplyLost`, never `Rejected`, so
+                            // hold polling and session tracking stay active across restart.
+                            if err.contains("payment actor dropped its startup reply") {
+                                payment.admission = Admission::ReplyLost;
+                            } else {
+                                payment.admission = Admission::Rejected;
+                            }
+                        }
                         Err(oneshot::error::TryRecvError::Closed) => {
                             payment.admission = Admission::ReplyLost
                         }
@@ -2339,6 +2382,7 @@ impl Driver {
                         concurrent_dry_runs.push(rx);
                     }
                 }
+                cached_relays[idx].clear();
                 if let Some(session) = session.as_ref().filter(|_| self.chaos.is_some()) {
                     for attempt in session.attempts().filter(|attempt| attempt.is_inflight()) {
                         let hops = &attempt.route.nodes;
@@ -2350,6 +2394,9 @@ impl Driver {
                                 .position(|peer| *peer == hop.pubkey)
                             {
                                 relays.insert(node);
+                                if !cached_relays[idx].contains(&node) {
+                                    cached_relays[idx].push(node);
+                                }
                             }
                         }
                     }
@@ -2458,8 +2505,12 @@ impl Driver {
                     distinct_fault_categories,
                 });
             }
+            prev_pending = pending;
             let completed_count = completed.iter().filter(|&&done| done).count();
-            if self.runtime.watchtowers.is_some() && tick.is_multiple_of(8) {
+            if self.runtime.watchtowers.is_some()
+                && tick.is_multiple_of(8)
+                && (!ledger.onchain_endpoints(self).is_empty() || cached_onchain_sig.2)
+            {
                 cached_onchain_sig = self.onchain_drain_state();
             }
             let onchain_sig = if self.runtime.watchtowers.is_some() {

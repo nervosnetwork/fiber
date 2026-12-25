@@ -3300,7 +3300,7 @@ impl Driver {
             .start_paused(true)
             .build()?;
         let cch_dir = self.runtime.storage_root.join("cch-force-close-reorg");
-        let _disk = SimulatedDisk::new(&cch_dir).map_err(|err| anyhow::anyhow!(err))?;
+        let _disk = SimulatedDisk::new_in_memory(&cch_dir).map_err(|err| anyhow::anyhow!(err))?;
         let store =
             open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
                 .map_err(|err| anyhow::anyhow!(err))?;
@@ -3637,7 +3637,7 @@ impl Driver {
             .start_paused(true)
             .build()?;
         let cch_dir = self.runtime.storage_root.join(store_tag);
-        let _disk = SimulatedDisk::new(&cch_dir).map_err(|err| anyhow::anyhow!(err))?;
+        let _disk = SimulatedDisk::new_in_memory(&cch_dir).map_err(|err| anyhow::anyhow!(err))?;
         let store =
             open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
                 .map_err(|err| anyhow::anyhow!(err))?;
@@ -4122,7 +4122,7 @@ impl Driver {
             .build()?;
         let root = tempfile::tempdir()?;
         let cch_dir = root.path().join("cch_chaos_probe");
-        let cch_disk = SimulatedDisk::new(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let cch_disk = SimulatedDisk::new_in_memory(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
         let cch_store =
             open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -4703,7 +4703,7 @@ impl Driver {
             .build()?;
         let root = tempfile::tempdir()?;
         let cch_dir = root.path().join("cch_restart_accepted_eviction");
-        let _cch_disk = SimulatedDisk::new(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
+        let _cch_disk = SimulatedDisk::new_in_memory(&cch_dir).map_err(|e| anyhow::anyhow!(e))?;
         let cch_store =
             open_store_with_migration(&cch_dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
                 .map_err(|e| anyhow::anyhow!(e))?;

@@ -349,9 +349,10 @@ impl Driver {
         // finalize_closed_retryable_tlc_operations copied RemoveTlcFail into tlc.removed_reason
         // WITHOUT setting AppliedFlags::REMOVE, invoice is Cancelled, and channel is Closed (stopped).
         let store1 = self.runtime.store(1)?;
-        let mut ch_state = store1
+        let orig_state = store1
             .get_channel_actor_state(&ch)
             .context("missing ch state on Node 1")?;
+        let mut ch_state = orig_state.clone();
         let tlc = ch_state
             .tlc_state
             .received_tlcs
@@ -387,6 +388,9 @@ impl Driver {
             remaining.is_empty(),
             "BUG REPRODUCED (Review #4): stale hold row survived startup sweep on stopped Closed channel because is_hold_tlc_row_stale_in_channel required AppliedFlags::REMOVE (remaining={remaining:?})"
         );
+        // Restore the synthetic DB-only Closed(UNCOOPERATIVE_LOCAL) mutation so global
+        // OnChainConservationOracle sees consistent on-disk vs on-chain UTXO state.
+        self.runtime.store(1)?.insert_channel_actor_state(orig_state);
         self.runtime
             .note("Probe StoppedChannelHoldExpiryLoop passed");
         Ok(())

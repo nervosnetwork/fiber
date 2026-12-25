@@ -829,6 +829,7 @@ impl LivenessOracle {
                 &store,
                 &NodeId::local(),
                 &label,
+                false,
             )?;
             audit_node_network_graph_closed_channels(harness, node, name, &store)?;
         }
@@ -1220,71 +1221,79 @@ impl OnChainConservationOracle {
         );
         let total_fees = total_in_ckb - terminal_out_ckb;
         // Per-endpoint lock-script attribution on single-tx cooperative closes (CKB & UDT) so
-        // swapped or misattributed closing outputs cannot pass global conservation.
+        // swapped, unauthorized-3rd-output, or misattributed closing outputs cannot pass.
         if matches!(state.state, ChannelState::Closed(flags) if flags.contains(CloseFlags::COOPERATIVE))
             && lineage.len() == 1
         {
-            if let (Some(local_info), Some(remote_info)) = (
-                state.local_shutdown_info.as_ref(),
-                state.remote_shutdown_info.as_ref(),
-            ) {
-                let local_lock_hash: [u8; 32] = local_info.close_script.calc_script_hash().unpack();
-                let remote_lock_hash: [u8; 32] =
-                    remote_info.close_script.calc_script_hash().unpack();
-                if local_lock_hash != remote_lock_hash {
-                    let close_tx = &lineage[0].1;
-                    let mut ckb_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
-                    let mut udt_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
-                    for (idx, output) in close_tx.outputs().into_iter().enumerate() {
-                        let lock_hash: [u8; 32] = output.lock().calc_script_hash().unpack();
-                        let out_ckb = u128::from(Unpack::<u64>::unpack(&output.capacity()));
-                        *ckb_by_lock.entry(lock_hash).or_default() += out_ckb;
-                        let out_data = close_tx
-                            .outputs_data()
-                            .get(idx)
-                            .map(|d| d.raw_data().to_vec())
-                            .unwrap_or_default();
-                        let out_udt = decode_cell_udt_amount(udt_type.as_ref(), &output, &out_data);
-                        *udt_by_lock.entry(lock_hash).or_default() += out_udt;
-                    }
-                    if udt_type.is_some() {
-                        let local_udt = udt_by_lock.get(&local_lock_hash).copied().unwrap_or(0);
-                        let remote_udt = udt_by_lock.get(&remote_lock_hash).copied().unwrap_or(0);
-                        ensure!(
-                            local_udt == state.get_local_balance()
-                                && remote_udt == state.get_remote_balance(),
-                            "OnChainConservationOracle: {scope} cooperative close {channel_id} UDT attribution mismatch (actual=({local_udt}, {remote_udt}) != expected=({}, {}))",
-                            state.get_local_balance(),
-                            state.get_remote_balance()
-                        );
-                        let expected_local_ckb = u128::from(state.local_reserved_ckb_amount);
-                        let expected_remote_ckb = u128::from(state.remote_reserved_ckb_amount);
-                        let local_ckb = ckb_by_lock.get(&local_lock_hash).copied().unwrap_or(0);
-                        let remote_ckb = ckb_by_lock.get(&remote_lock_hash).copied().unwrap_or(0);
-                        ensure!(
-                            local_ckb <= expected_local_ckb
-                                && expected_local_ckb - local_ckb <= max_lineage_fees
-                                && remote_ckb <= expected_remote_ckb
-                                && expected_remote_ckb - remote_ckb <= max_lineage_fees,
-                            "OnChainConservationOracle: {scope} cooperative close {channel_id} UDT CKB-reserve attribution mismatch (actual=({local_ckb}, {remote_ckb}) expected=({expected_local_ckb}, {expected_remote_ckb}) max_fee={max_lineage_fees})"
-                        );
-                    } else {
-                        let expected_local = state
-                            .get_local_balance()
-                            .saturating_add(u128::from(state.local_reserved_ckb_amount));
-                        let expected_remote = state
-                            .get_remote_balance()
-                            .saturating_add(u128::from(state.remote_reserved_ckb_amount));
-                        let local_ckb = ckb_by_lock.get(&local_lock_hash).copied().unwrap_or(0);
-                        let remote_ckb = ckb_by_lock.get(&remote_lock_hash).copied().unwrap_or(0);
-                        ensure!(
-                            local_ckb <= expected_local
-                                && expected_local - local_ckb <= max_lineage_fees
-                                && remote_ckb <= expected_remote
-                                && expected_remote - remote_ckb <= max_lineage_fees,
-                            "OnChainConservationOracle: {scope} cooperative close {channel_id} CKB attribution mismatch (actual=({local_ckb}, {remote_ckb}) expected=({expected_local}, {expected_remote}) max_fee={max_lineage_fees})"
-                        );
-                    }
+            let local_script = state
+                .local_shutdown_info
+                .as_ref()
+                .map(|i| i.close_script.clone())
+                .unwrap_or_else(|| state.get_local_shutdown_script());
+            let remote_script = state
+                .remote_shutdown_info
+                .as_ref()
+                .map(|i| i.close_script.clone())
+                .unwrap_or_else(|| state.get_remote_shutdown_script());
+            let local_lock_hash: [u8; 32] = local_script.calc_script_hash().unpack();
+            let remote_lock_hash: [u8; 32] = remote_script.calc_script_hash().unpack();
+            let close_tx = &lineage[0].1;
+            let mut ckb_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
+            let mut udt_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
+            for (idx, output) in close_tx.outputs().into_iter().enumerate() {
+                let lock_hash: [u8; 32] = output.lock().calc_script_hash().unpack();
+                ensure!(
+                    lock_hash == local_lock_hash || lock_hash == remote_lock_hash,
+                    "OnChainConservationOracle: {scope} cooperative close {channel_id} output #{idx} paid unauthorized lock_hash {lock_hash:?}"
+                );
+                let out_ckb = u128::from(Unpack::<u64>::unpack(&output.capacity()));
+                *ckb_by_lock.entry(lock_hash).or_default() += out_ckb;
+                let out_data = close_tx
+                    .outputs_data()
+                    .get(idx)
+                    .map(|d| d.raw_data().to_vec())
+                    .unwrap_or_default();
+                let out_udt = decode_cell_udt_amount(udt_type.as_ref(), &output, &out_data);
+                *udt_by_lock.entry(lock_hash).or_default() += out_udt;
+            }
+            if local_lock_hash != remote_lock_hash {
+                if udt_type.is_some() {
+                    let local_udt = udt_by_lock.get(&local_lock_hash).copied().unwrap_or(0);
+                    let remote_udt = udt_by_lock.get(&remote_lock_hash).copied().unwrap_or(0);
+                    ensure!(
+                        local_udt == state.get_local_balance()
+                            && remote_udt == state.get_remote_balance(),
+                        "OnChainConservationOracle: {scope} cooperative close {channel_id} UDT attribution mismatch (actual=({local_udt}, {remote_udt}) != expected=({}, {}))",
+                        state.get_local_balance(),
+                        state.get_remote_balance()
+                    );
+                    let expected_local_ckb = u128::from(state.local_reserved_ckb_amount);
+                    let expected_remote_ckb = u128::from(state.remote_reserved_ckb_amount);
+                    let local_ckb = ckb_by_lock.get(&local_lock_hash).copied().unwrap_or(0);
+                    let remote_ckb = ckb_by_lock.get(&remote_lock_hash).copied().unwrap_or(0);
+                    ensure!(
+                        local_ckb <= expected_local_ckb
+                            && expected_local_ckb - local_ckb <= max_lineage_fees
+                            && remote_ckb <= expected_remote_ckb
+                            && expected_remote_ckb - remote_ckb <= max_lineage_fees,
+                        "OnChainConservationOracle: {scope} cooperative close {channel_id} UDT CKB-reserve attribution mismatch (actual=({local_ckb}, {remote_ckb}) expected=({expected_local_ckb}, {expected_remote_ckb}) max_fee={max_lineage_fees})"
+                    );
+                } else {
+                    let expected_local = state
+                        .get_local_balance()
+                        .saturating_add(u128::from(state.local_reserved_ckb_amount));
+                    let expected_remote = state
+                        .get_remote_balance()
+                        .saturating_add(u128::from(state.remote_reserved_ckb_amount));
+                    let local_ckb = ckb_by_lock.get(&local_lock_hash).copied().unwrap_or(0);
+                    let remote_ckb = ckb_by_lock.get(&remote_lock_hash).copied().unwrap_or(0);
+                    ensure!(
+                        local_ckb <= expected_local
+                            && expected_local - local_ckb <= max_lineage_fees
+                            && remote_ckb <= expected_remote
+                            && expected_remote - remote_ckb <= max_lineage_fees,
+                        "OnChainConservationOracle: {scope} cooperative close {channel_id} CKB attribution mismatch (actual=({local_ckb}, {remote_ckb}) expected=({expected_local}, {expected_remote}) max_fee={max_lineage_fees})"
+                    );
                 }
             }
         }
@@ -3198,12 +3207,15 @@ impl WatchtowerWatchSetOracle {
                     );
                 }
             }
+            let require_receipt =
+                server_tower.mode == crate::tower::TowerMode::BuiltIn || tower.rpc.hits() == 0;
             audit_watchtower_preimage_preservation(
                 harness,
                 &node_store,
                 &tower_store,
                 &owner_node_id,
                 &format!("node {}", NAMES[node]),
+                require_receipt,
             )?;
             if harness.lsp_node == Some(node) {
                 use fnn::lsp::TenantRegistryStore;
@@ -3227,6 +3239,7 @@ impl WatchtowerWatchSetOracle {
                             &node_store,
                             &tenant_node_id,
                             &format!("hosted tenant {}", tenant.tenant_id),
+                            true,
                         )?;
                         let tenant_channels = tenant_store.get_all_channel_states();
                         let tenant_known_ids: BTreeSet<Hash256> = tenant_channels
@@ -3430,6 +3443,7 @@ fn audit_watchtower_preimage_preservation(
     watchtower_store: &Store,
     owner_node_id: &NodeId,
     scope: &str,
+    require_receipt: bool,
 ) -> Result<()> {
     let commitment_code_hash = fnn::ckb::contracts::get_script_by_contract(
         fnn::ckb::contracts::Contract::CommitmentLock,
@@ -3441,29 +3455,36 @@ fn audit_watchtower_preimage_preservation(
             continue;
         }
         let channel_id = state.get_id();
-        // Collect every preimage unlocked in any confirmed settlement tx across this channel's
-        // on-chain lineage so both offerer-side (unknown preimage beforehand) and receiver-side
-        // dropped/overwritten preimages are caught.
-        let mut lineage_preimages: Vec<(Hash256, Hash256)> = Vec::new();
+        // Collect every `(tx_hash, preimage, amount, expiry)` unlocked in the commitment-input
+        // settlement witness across this channel's confirmed on-chain lineage so both offerer-side
+        // and receiver-side dropped/overwritten OR completely missing receipts are caught.
+        let mut lineage_preimages: Vec<(Hash256, Hash256, u128, u64)> = Vec::new();
         if let Some(funding_op) = state.get_funding_transaction_outpoint() {
             if let Some(close_tx_hash) = harness.chain.confirmed_spend(&funding_op) {
                 let mut visited = BTreeSet::new();
                 let mut queue = std::collections::VecDeque::new();
                 visited.insert(close_tx_hash);
-                queue.push_back(close_tx_hash);
-                while let Some(tx_hash) = queue.pop_front() {
+                queue.push_back((close_tx_hash, funding_op));
+                while let Some((tx_hash, spent_op)) = queue.pop_front() {
                     let Some(tx) = harness.chain.confirmed_transaction(tx_hash) else {
                         continue;
                     };
-                    for preimage in fnn::simulation::extract_settlement_witness_preimages(&tx) {
-                        lineage_preimages.push((tx_hash, preimage));
+                    if let Some(input_idx) = tx
+                        .input_pts_iter()
+                        .position(|op| op == spent_op)
+                    {
+                        for (preimage, amount, expiry) in
+                            fnn::simulation::extract_settlement_witness_preimages(&tx, input_idx)
+                        {
+                            lineage_preimages.push((tx_hash, preimage, amount, expiry));
+                        }
                     }
                     for (out_idx, output) in tx.outputs().into_iter().enumerate() {
                         if output.lock().code_hash() == commitment_code_hash {
                             let child_op = OutPoint::new(tx.hash(), out_idx as u32);
                             if let Some(next_hash) = harness.chain.confirmed_spend(&child_op) {
                                 if visited.insert(next_hash) {
-                                    queue.push_back(next_hash);
+                                    queue.push_back((next_hash, child_op));
                                 }
                             }
                         }
@@ -3472,7 +3493,7 @@ fn audit_watchtower_preimage_preservation(
             }
         }
         for tlc in state.tlc_state.all_tlcs() {
-            let Some(receipt) = WatchtowerStore::get_onchain_tlc_settlement(
+            let receipt = WatchtowerStore::get_onchain_tlc_settlement(
                 channel_store,
                 &NodeId::local(),
                 &channel_id,
@@ -3487,7 +3508,27 @@ fn audit_watchtower_preimage_preservation(
                     tlc.tlc_id,
                     &tlc.payment_hash,
                 )
-            }) else {
+            });
+            let matching_lineage = lineage_preimages.iter().find(|(_, p, amount, expiry)| {
+                *amount == tlc.amount
+                    && *expiry == tlc.expiry
+                    && Hash256::from(tlc.hash_algorithm.hash(*p)) == tlc.payment_hash
+            });
+            let Some(receipt) = receipt else {
+                if require_receipt
+                    && !state.is_waiting_onchain_settlement()
+                    && !tlc
+                        .applied_flags
+                        .contains(fnn::fiber_types::AppliedFlags::REMOVE)
+                {
+                    if let Some((tx_hash, revealed, _, _)) = matching_lineage {
+                        bail!(
+                            "WatchtowerPreimagePreservationOracle: {scope} channel {channel_id} tlc {:?} ({}) lineage tx {tx_hash} revealed matching preimage {revealed} in settlement witness but OnChainTlcSettlement receipt is completely missing",
+                            tlc.tlc_id,
+                            tlc.payment_hash
+                        );
+                    }
+                }
                 continue;
             };
             if let Some(preimage) = receipt.preimage {
@@ -3499,10 +3540,7 @@ fn audit_watchtower_preimage_preservation(
                     tlc.payment_hash
                 );
             } else {
-                if let Some((tx_hash, revealed)) = lineage_preimages.iter().find(|(_, p)| {
-                    let derived: Hash256 = tlc.hash_algorithm.hash(*p).into();
-                    derived == tlc.payment_hash
-                }) {
+                if let Some((tx_hash, revealed, _, _)) = matching_lineage {
                     bail!(
                         "WatchtowerPreimagePreservationOracle: {scope} channel {channel_id} tlc {:?} ({}) lineage tx {tx_hash} revealed matching preimage {revealed} in settlement witness but receipt recorded preimage=None",
                         tlc.tlc_id,
@@ -3671,6 +3709,76 @@ impl HostedTenantIdleOracle {
             active == 0,
             "HostedTenantIdleOracle: tenant {tenant_id} remained pinned in active LSP runtimes (active_tenants={active}) after all channels finalized"
         );
+        Ok(())
+    }
+}
+
+/// Global oracle checking channel-state symmetry across every pair of online public Fiber nodes
+/// that share a `channel_id`: no `ChannelReady` split-brain, exact mirror balances, commitment
+/// numbers, and next TLC IDs when both sides are `ChannelReady` with no pending TLCs.
+pub(crate) struct PublicChannelSymmetryOracle;
+
+impl PublicChannelSymmetryOracle {
+    pub(crate) fn audit(harness: &Harness) -> Result<()> {
+        let mut by_channel: BTreeMap<Hash256, Vec<(usize, ChannelActorState)>> = BTreeMap::new();
+        for node in 0..harness.peers.len() {
+            if !harness.node_available(node) {
+                continue;
+            }
+            let Ok(store) = harness.store(node) else {
+                continue;
+            };
+            for state in store.get_all_channel_states() {
+                by_channel.entry(state.get_id()).or_default().push((node, state));
+            }
+        }
+        for (channel_id, sides) in by_channel {
+            if sides.len() != 2 {
+                continue;
+            }
+            let (node_a, a) = &sides[0];
+            let (node_b, b) = &sides[1];
+            let a_ready = a.state == ChannelState::ChannelReady;
+            let b_ready = b.state == ChannelState::ChannelReady;
+            ensure!(
+                a_ready == b_ready,
+                "PublicChannelSymmetryOracle: channel {channel_id} split-brain between {} ({:?}) and {} ({:?})",
+                NAMES[*node_a],
+                a.state,
+                NAMES[*node_b],
+                b.state
+            );
+            if a_ready && b_ready {
+                ensure!(
+                    a.get_local_balance() == b.get_remote_balance()
+                        && a.get_remote_balance() == b.get_local_balance(),
+                    "PublicChannelSymmetryOracle: channel {channel_id} balance mismatch between {} ({}, {}) and {} ({}, {})",
+                    NAMES[*node_a],
+                    a.get_local_balance(),
+                    a.get_remote_balance(),
+                    NAMES[*node_b],
+                    b.get_local_balance(),
+                    b.get_remote_balance()
+                );
+                ensure!(
+                    a.get_local_commitment_number() == b.get_remote_commitment_number()
+                        && a.get_remote_commitment_number() == b.get_local_commitment_number(),
+                    "PublicChannelSymmetryOracle: channel {channel_id} commitment number mismatch between {} ({:?}) and {} ({:?})",
+                    NAMES[*node_a],
+                    a.get_current_commitment_numbers(),
+                    NAMES[*node_b],
+                    b.get_current_commitment_numbers()
+                );
+                ensure!(
+                    a.tlc_state.offered_tlcs.next_tlc_id == b.tlc_state.received_tlcs.next_tlc_id
+                        && a.tlc_state.received_tlcs.next_tlc_id
+                            == b.tlc_state.offered_tlcs.next_tlc_id,
+                    "PublicChannelSymmetryOracle: channel {channel_id} next_tlc_id mismatch between {} and {}",
+                    NAMES[*node_a],
+                    NAMES[*node_b]
+                );
+            }
+        }
         Ok(())
     }
 }

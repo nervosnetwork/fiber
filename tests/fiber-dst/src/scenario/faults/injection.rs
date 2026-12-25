@@ -107,6 +107,21 @@ pub(in crate::scenario) enum Fault {
         actions: Vec<InjectedWireAction>,
         allow_malformed_disconnect: bool,
     },
+    GossipLink {
+        from: usize,
+        to: usize,
+        fault: crate::host::GossipLinkFault,
+    },
+    TcpChunking {
+        from: usize,
+        to: usize,
+        chunk_size: usize,
+    },
+    IdleTimeout {
+        from: usize,
+        to: usize,
+        timeout: Duration,
+    },
 }
 
 #[allow(dead_code)]
@@ -213,6 +228,7 @@ pub(in crate::scenario) enum Injection {
     AdversarialDelayPeerFrame {
         control: LinkControl,
         previously_delayed: u64,
+        out_of_order: bool,
     },
     #[allow(dead_code)]
     FloodWire {
@@ -221,6 +237,17 @@ pub(in crate::scenario) enum Injection {
         previously_sent: u64,
         previously_malformed: u64,
         allow_malformed_disconnect: bool,
+    },
+    GossipLink {
+        control: LinkControl,
+        previously_hit: u64,
+    },
+    TcpChunking {
+        control: LinkControl,
+    },
+    IdleTimeout {
+        control: LinkControl,
+        previously_disconnected: u64,
     },
 }
 
@@ -577,10 +604,42 @@ impl Fault {
                     harness.links[&(from, to)].clone()
                 };
                 let previously_delayed = control.adv_delayed_frames();
-                control.set_adv_delay(Some(rule));
+                if rule.out_of_order {
+                    control.set_adv_delay_rx(Some(rule));
+                } else {
+                    control.set_adv_delay_tx(Some(rule));
+                }
                 Injection::AdversarialDelayPeerFrame {
                     control,
                     previously_delayed,
+                    out_of_order: rule.out_of_order,
+                }
+            }
+            Self::GossipLink { from, to, fault } => {
+                let control = harness.links[&(from, to)].clone();
+                let previously_hit = control.gossip_fault_hits();
+                control.set_gossip_fault(Some(fault));
+                Injection::GossipLink {
+                    control,
+                    previously_hit,
+                }
+            }
+            Self::TcpChunking {
+                from,
+                to,
+                chunk_size,
+            } => {
+                let control = harness.links[&(from, to)].clone();
+                control.set_chunk_size(Some(chunk_size));
+                Injection::TcpChunking { control }
+            }
+            Self::IdleTimeout { from, to, timeout } => {
+                let control = harness.links[&(from, to)].clone();
+                let previously_disconnected = control.idle_disconnects();
+                control.set_idle_timeout(Some(timeout));
+                Injection::IdleTimeout {
+                    control,
+                    previously_disconnected,
                 }
             }
             Self::FloodWire {
@@ -669,6 +728,7 @@ impl Injection {
             Self::AdversarialDelayPeerFrame {
                 control,
                 previously_delayed,
+                ..
             } => control.adv_delayed_frames() > *previously_delayed,
             Self::FloodWire {
                 sender,
@@ -680,6 +740,15 @@ impl Injection {
                 sender.injected_sent() > *previously_sent
                     || receiver.malformed_disconnects() > *previously_malformed
             }
+            Self::GossipLink {
+                control,
+                previously_hit,
+            } => control.gossip_fault_hits() > *previously_hit,
+            Self::TcpChunking { .. } => true,
+            Self::IdleTimeout {
+                control,
+                previously_disconnected,
+            } => control.idle_disconnects() > *previously_disconnected,
         }
     }
 
@@ -739,8 +808,9 @@ impl Injection {
                 harness.restart(node);
             }
             Self::Partition { from, to, one_way } => {
-                harness.repair(from, to, one_way);
-                harness.reset_link(from, to);
+                if harness.repair(from, to, one_way) {
+                    harness.reset_link(from, to);
+                }
             }
             Self::Chain { node, .. } => harness.chain_access[node].set(ChainFault::Healthy),
             Self::WatchtowerChain { node, .. } => {
@@ -800,7 +870,17 @@ impl Injection {
             Self::ProtocolPause(pause) => drop(pause),
             Self::BlackholePeer { control, .. } => control.set_blackhole(None),
             Self::DuplicatePeerFrame { control, .. } => control.set_duplicate(None),
-            Self::AdversarialDelayPeerFrame { control, .. } => control.set_adv_delay(None),
+            Self::AdversarialDelayPeerFrame {
+                control,
+                out_of_order,
+                ..
+            } => {
+                if out_of_order {
+                    control.set_adv_delay_rx(None);
+                } else {
+                    control.set_adv_delay_tx(None);
+                }
+            }
             Self::FloodWire {
                 sender,
                 receiver,
@@ -812,6 +892,9 @@ impl Injection {
                     receiver.set_allow_malformed_disconnect(false);
                 }
             }
+            Self::GossipLink { control, .. } => control.set_gossip_fault(None),
+            Self::TcpChunking { control } => control.set_chunk_size(None),
+            Self::IdleTimeout { control, .. } => control.set_idle_timeout(None),
         }
     }
 }

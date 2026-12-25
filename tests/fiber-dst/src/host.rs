@@ -447,7 +447,8 @@ pub(crate) struct LinkControl {
     blackholed_frames: Rc<Cell<u64>>,
     duplicate: Rc<Cell<Option<DuplicateRule>>>,
     duplicated_frames: Rc<Cell<u64>>,
-    adv_delay: Rc<Cell<Option<AdversarialDelayRule>>>,
+    adv_delay_rx: Rc<Cell<Option<AdversarialDelayRule>>>,
+    adv_delay_tx: Rc<Cell<Option<AdversarialDelayRule>>>,
     adv_delayed_frames: Rc<Cell<u64>>,
     allow_malformed_disconnect: Rc<Cell<bool>>,
     malformed_disconnects: Rc<Cell<u64>>,
@@ -528,8 +529,13 @@ impl LinkControl {
     }
 
     #[allow(dead_code)]
-    pub fn set_adv_delay(&self, rule: Option<AdversarialDelayRule>) {
-        self.adv_delay.set(rule);
+    pub fn set_adv_delay_rx(&self, rule: Option<AdversarialDelayRule>) {
+        self.adv_delay_rx.set(rule);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_adv_delay_tx(&self, rule: Option<AdversarialDelayRule>) {
+        self.adv_delay_tx.set(rule);
     }
 
     #[allow(dead_code)]
@@ -651,12 +657,17 @@ impl LinkControl {
     }
 
     fn next_adv_delay(&self, message: &FiberMessage, out_of_order: bool) -> Option<Duration> {
-        let rule = self.adv_delay.get()?;
+        let slot = if out_of_order {
+            &self.adv_delay_rx
+        } else {
+            &self.adv_delay_tx
+        };
+        let rule = slot.get()?;
         if rule.out_of_order != out_of_order || !rule.matcher.matches(message) {
             return None;
         }
         if !rule.persistent {
-            self.adv_delay.set(None);
+            slot.set(None);
         }
         self.adv_delayed_frames
             .set(self.adv_delayed_frames.get() + 1);
@@ -1663,7 +1674,7 @@ impl Host {
                 }
                 let message = (frame_delay.is_some()
                     || control
-                        .adv_delay
+                        .adv_delay_tx
                         .get()
                         .is_some_and(|rule| !rule.out_of_order)
                     || control.duplicate.get().is_some())

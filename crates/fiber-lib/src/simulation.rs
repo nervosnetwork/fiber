@@ -1298,18 +1298,24 @@ pub fn clear_held_cells_for_runtime_id(runtime_id: tokio::runtime::Id) {
     crate::ckb::held_cells::clear_for_runtime_id(runtime_id);
 }
 
-/// Extract all preimages unlocked in Fiber commitment/settlement witnesses of a confirmed tx.
-pub fn extract_settlement_witness_preimages(tx: &ckb_types::core::TransactionView) -> Vec<Hash256> {
+/// Extract `(preimage, payment_amount, htlc_expiry)` entries unlocked in the commitment-input
+/// Fiber settlement witness of a confirmed transaction.
+pub fn extract_settlement_witness_preimages(
+    tx: &ckb_types::core::TransactionView,
+    commitment_input_idx: usize,
+) -> Vec<(Hash256, u128, u64)> {
     use crate::ckb::settlement::SettlementWitness;
     use crate::fiber::channel::XUDT_COMPATIBLE_WITNESS;
     let mut preimages = Vec::new();
-    for witness in tx.witnesses() {
+    if let Some(witness) = tx.witnesses().get(commitment_input_idx) {
         let raw = witness.raw_data();
         if raw.len() > 18 && raw[0..16] == XUDT_COMPATIBLE_WITNESS {
             if let Some(sw) = SettlementWitness::build_from_witness(&raw[16..]) {
                 for unlock in sw.unlocks {
                     if let Some(preimage) = unlock.preimage {
-                        preimages.push(preimage);
+                        if let Some(htlc) = sw.pending_htlcs.get(unlock.unlock_type as usize) {
+                            preimages.push((preimage, htlc.payment_amount, htlc.htlc_expiry));
+                        }
                     }
                 }
             }
