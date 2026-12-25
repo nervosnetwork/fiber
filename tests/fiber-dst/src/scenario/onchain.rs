@@ -3701,19 +3701,6 @@ impl Driver {
         use rand::Rng;
 
         let mut rng = domain_rng(seed, b"trampfc0");
-        let profile = super::faults::FaultProfile::from_seed(seed);
-        let trigger_prob = if matches!(
-            profile,
-            super::faults::FaultProfile::ChainReorgStress
-                | super::faults::FaultProfile::RelayCrashStorm
-        ) {
-            0.85
-        } else {
-            0.5
-        };
-        if !rng.random_bool(trigger_prob) {
-            return Ok(None);
-        }
 
         let n_peers = self.runtime.peers.len();
         let mut triples = Vec::new();

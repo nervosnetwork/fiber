@@ -1634,6 +1634,22 @@ fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
                 eff
             );
         }
+        if session.status == PaymentStatus::Success {
+            use fnn::fiber::payment::SendPaymentDataExt;
+            let preimage = session.payment_preimage();
+            ensure!(
+                preimage.is_some(),
+                "ConsistencyOracle: {label} succeeded payment {} is missing persisted payment_preimage",
+                session.payment_hash()
+            );
+            let preimage = preimage.expect("checked Some");
+            ensure!(
+                Hash256::from(session.request.hash_algorithm().hash(preimage))
+                    == session.payment_hash(),
+                "ConsistencyOracle: {label} succeeded payment {} preimage does not match payment_hash",
+                session.payment_hash()
+            );
+        }
         if session.status == PaymentStatus::Failed {
             ensure!(
                 session.payment_preimage().is_none(),
@@ -2611,10 +2627,10 @@ impl HostedChannelConservationOracle {
                 });
             match &delivery.status {
                 LspPaymentDeliveryStatus::Succeeded => {
-                    if downstream_status == Some(PaymentStatus::Failed) {
+                    if downstream_status != Some(PaymentStatus::Success) {
                         coverage.record_never_violation("never:balance_conservation_violation");
                         bail!(
-                            "HostedChannelConservationOracle: finalized Succeeded LSP delivery {} (tenant={}, upstream=({},{})) has Failed downstream payment session",
+                            "HostedChannelConservationOracle: finalized Succeeded LSP delivery {} (tenant={}, upstream=({},{})) has non-Success downstream payment session ({downstream_status:?})",
                             delivery.payment_hash,
                             delivery.tenant_id,
                             delivery_key.incoming_channel_id,
@@ -2622,13 +2638,10 @@ impl HostedChannelConservationOracle {
                         );
                     }
                     if let Some(tlc) = upstream_tlc.as_ref() {
-                        if matches!(
-                            tlc.removed_reason,
-                            Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFail(_))
-                        ) {
+                        if !tlc_is_fulfilled(&lsp_store, &delivery_key.incoming_channel_id, tlc) {
                             coverage.record_never_violation("never:balance_conservation_violation");
                             bail!(
-                                "HostedChannelConservationOracle: finalized Succeeded LSP delivery {} (tenant={}, upstream=({},{})) has Failed upstream TLC ({:?})",
+                                "HostedChannelConservationOracle: finalized Succeeded LSP delivery {} (tenant={}, upstream=({},{})) has unfulfilled upstream TLC ({:?}) — uncompensated LSP loss",
                                 delivery.payment_hash,
                                 delivery.tenant_id,
                                 delivery_key.incoming_channel_id,
@@ -2638,17 +2651,29 @@ impl HostedChannelConservationOracle {
                         }
                     }
                 }
-                LspPaymentDeliveryStatus::Failed { reason }
-                    if downstream_status == Some(PaymentStatus::Success) =>
-                {
-                    coverage.record_never_violation("never:balance_conservation_violation");
-                    bail!(
-                        "HostedChannelConservationOracle: finalized Failed LSP delivery {} (tenant={}, upstream=({},{}), reason={reason}) has Success downstream payment session — uncompensated LSP loss",
-                        delivery.payment_hash,
-                        delivery.tenant_id,
-                        delivery_key.incoming_channel_id,
-                        delivery_key.incoming_tlc_id,
-                    );
+                LspPaymentDeliveryStatus::Failed { reason } => {
+                    if downstream_status == Some(PaymentStatus::Success) {
+                        coverage.record_never_violation("never:balance_conservation_violation");
+                        bail!(
+                            "HostedChannelConservationOracle: finalized Failed LSP delivery {} (tenant={}, upstream=({},{}), reason={reason}) has Success downstream payment session — uncompensated LSP loss",
+                            delivery.payment_hash,
+                            delivery.tenant_id,
+                            delivery_key.incoming_channel_id,
+                            delivery_key.incoming_tlc_id,
+                        );
+                    }
+                    if let Some(tlc) = upstream_tlc.as_ref() {
+                        if tlc_is_fulfilled(&lsp_store, &delivery_key.incoming_channel_id, tlc) {
+                            coverage.record_never_violation("never:balance_conservation_violation");
+                            bail!(
+                                "HostedChannelConservationOracle: finalized Failed LSP delivery {} (tenant={}, upstream=({},{}), reason={reason}) has fulfilled upstream TLC — LSP retained sender funds without paying tenant",
+                                delivery.payment_hash,
+                                delivery.tenant_id,
+                                delivery_key.incoming_channel_id,
+                                delivery_key.incoming_tlc_id,
+                            );
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -2919,24 +2944,28 @@ fn audit_watchtower_channel_parity(
     }
     if !state.any_tlc_pending() && !state.tlc_state.waiting_ack {
         let pend = &watch_data.pending_remote_settlement_data;
-        let settled_total = pend
-            .local_amount
-            .saturating_add(pend.remote_amount)
-            .saturating_add(pend.tlcs.iter().map(|t| t.payment_amount).sum::<u128>());
-        let expected_total = if state.funding_udt_type_script.is_none() {
-            state
-                .get_local_balance()
-                .saturating_add(state.get_remote_balance())
-                .saturating_add(u128::from(state.local_reserved_ckb_amount))
-                .saturating_add(u128::from(state.remote_reserved_ckb_amount))
+        ensure!(
+            pend.tlcs.is_empty(),
+            "WatchtowerWatchSetOracle: {scope} channel {channel_id} pending_remote_settlement retained {} stale TLC(s) when live channel is idle",
+            pend.tlcs.len()
+        );
+        let (expected_local, expected_remote) = if state.funding_udt_type_script.is_none() {
+            (
+                state
+                    .get_local_balance()
+                    .saturating_add(u128::from(state.local_reserved_ckb_amount)),
+                state
+                    .get_remote_balance()
+                    .saturating_add(u128::from(state.remote_reserved_ckb_amount)),
+            )
         } else {
-            state
-                .get_local_balance()
-                .saturating_add(state.get_remote_balance())
+            (state.get_local_balance(), state.get_remote_balance())
         };
         ensure!(
-            settled_total == expected_total,
-            "WatchtowerWatchSetOracle: {scope} channel {channel_id} pending_remote_settlement total {settled_total} != live channel total {expected_total}"
+            pend.local_amount == expected_local && pend.remote_amount == expected_remote,
+            "WatchtowerWatchSetOracle: {scope} channel {channel_id} pending_remote_settlement balances ({}, {}) != live channel ({expected_local}, {expected_remote})",
+            pend.local_amount,
+            pend.remote_amount
         );
     }
     Ok(())

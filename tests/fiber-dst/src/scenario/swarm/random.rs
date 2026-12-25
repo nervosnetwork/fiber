@@ -56,14 +56,15 @@ impl ConcurrencyTier {
             Self::Normal => 1,
             Self::High => 2,
             Self::Burst => 2,
-            Self::Extreme => 3,
+            Self::Extreme => 4,
         }
     }
 
     fn expansion_channels_per_link(self) -> usize {
         match self {
             Self::Normal | Self::High => 1,
-            Self::Burst | Self::Extreme => 2,
+            Self::Burst => 2,
+            Self::Extreme => 4,
         }
     }
 
@@ -73,7 +74,7 @@ impl ConcurrencyTier {
             Self::Normal => base_payments.max(64),
             Self::High => rng.random_range(120..=260).max(base_payments),
             Self::Burst => rng.random_range(380..=780).max(base_payments),
-            Self::Extreme => rng.random_range(1150..=2100).max(base_payments),
+            Self::Extreme => rng.random_range(1550..=2100).max(base_payments),
         }
     }
 
@@ -82,7 +83,7 @@ impl ConcurrencyTier {
             Self::Normal => 6,
             Self::High => 16,
             Self::Burst => 32,
-            Self::Extreme => 50,
+            Self::Extreme => 80,
         }
     }
 
@@ -91,7 +92,16 @@ impl ConcurrencyTier {
             Self::Normal => (1, 3),
             Self::High => (11, 20),
             Self::Burst => (3, 4),
-            Self::Extreme => (17, 20),
+            Self::Extreme => (19, 20),
+        }
+    }
+
+    fn release_barrier_slack(self) -> usize {
+        match self {
+            Self::Normal => 20,
+            Self::High => 35,
+            Self::Burst => 60,
+            Self::Extreme => 120,
         }
     }
 }
@@ -529,7 +539,7 @@ impl Driver {
                 }
             }
             let release_barrier_tick = if scaled_continuous {
-                Some(start + 20)
+                Some(start + concurrency_tier.release_barrier_slack())
             } else {
                 None
             };
@@ -561,19 +571,31 @@ impl Driver {
                 } else {
                     (1, 4)
                 };
-                let mut expire_budget = if high_tier { 6usize } else { usize::MAX };
-                for order in &mut orders {
+                let mut expire_indices: BTreeSet<usize> = BTreeSet::new();
+                if high_tier && !orders.is_empty() {
+                    let mut all_idx: Vec<usize> = (0..orders.len()).collect();
+                    all_idx.shuffle(&mut hold_rng);
+                    for idx in all_idx.into_iter().take(6) {
+                        expire_indices.insert(idx);
+                    }
+                }
+                for (idx, order) in orders.iter_mut().enumerate() {
                     // Mix manual hold invoices (Settle / Cancel / Expire) directly into the live
                     // continuous chaos wave so crashes, partitions, SQLite faults, clock skew,
                     // and PausePoints compose with hold-invoice recovery organically.
+                    if expire_indices.contains(&idx) {
+                        order.hold = Some(HoldPlan {
+                            action: HoldAction::Expire,
+                            delay_ticks: hold_rng.random_range(2..=15),
+                            release_after_tick: release_barrier_tick,
+                        });
+                        continue;
+                    }
                     if hold_rng.random_ratio(hold_num, hold_den) {
                         let action = match hold_rng.random_range(0..4) {
                             0..=1 => HoldAction::Settle,
                             2 => HoldAction::Cancel,
-                            _ if expire_budget > 0 => {
-                                expire_budget -= 1;
-                                HoldAction::Expire
-                            }
+                            _ if !high_tier => HoldAction::Expire,
                             _ => HoldAction::Settle,
                         };
                         order.hold = Some(HoldPlan {
@@ -646,7 +668,12 @@ impl Driver {
             let now = self.runtime.elapsed();
             let stop_ticks = release_barrier_tick.unwrap_or(start) + 40;
             let stop = now + TICK * u32::try_from(stop_ticks)?;
-            chaos.begin_payment_wave(seed, now, stop, batch.len());
+            let chaos_start = if concurrency_tier == ConcurrencyTier::Extreme {
+                now + TICK * u32::try_from(start / 2)?
+            } else {
+                now
+            };
+            chaos.begin_payment_wave(seed, chaos_start, stop, batch.len());
             self.chaos = Some(chaos);
             self.arm_in_wave_chain_faults(seed, topology.nodes, stop);
             let mut in_wave_chaos = InWaveChaosScheduler::new(seed, &edges);

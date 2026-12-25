@@ -773,7 +773,9 @@ impl Driver {
                 1 => {
                     self.udt_multihop_force_close_reorg_on(seed ^ 0x5345_4545, a, relay, dst)?;
                 }
-                _ => {}
+                _ => {
+                    self.udt_coop_shutdown_on(&ch_ab)?;
+                }
             }
         }
         self.runtime.note(format_args!(
@@ -785,6 +787,61 @@ impl Driver {
             succeeded,
             cancelled,
         })
+    }
+
+    fn udt_coop_shutdown_on(&mut self, ch: &UdtChannel) -> Result<()> {
+        let a = ch.sender;
+        let b = ch.receiver;
+        let channel_id = ch.channel;
+        let state_before = self
+            .runtime
+            .channel(a, &channel_id)
+            .context("UDT coop shutdown channel state")?;
+        let funding = state_before
+            .get_funding_transaction_outpoint()
+            .context("UDT coop shutdown funding outpoint")?;
+        let reply = self.runtime.request(a, |reply| {
+            FiberActorCommand::ControlFiberChannel(fnn::fiber::channel::ChannelCommandWithId {
+                channel_id,
+                command: fnn::fiber::channel::ChannelCommand::Shutdown(
+                    fnn::fiber::channel::ShutdownCommand {
+                        close_script: None,
+                        fee_rate: None,
+                        force: false,
+                    },
+                    reply,
+                ),
+            })
+        })?;
+        self.reply("UDT cooperative shutdown request", reply)?;
+        let tx_hash = self.until("UDT cooperative shutdown confirmed on both peers", |s| {
+            if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                for node in [a, b] {
+                    s.runtime.request(node, |reply| {
+                        FiberActorCommand::CheckChannelShutdown(channel_id, reply)
+                    })?;
+                }
+            }
+            let Some(tx) = s.runtime.chain.confirmed_spend(&funding) else {
+                return Ok(None);
+            };
+            let closed = [a, b].into_iter().all(|node| {
+                s.runtime.channel(node, &channel_id).is_some_and(|st| {
+                    matches!(
+                        st.state,
+                        fnn::fiber::ChannelState::Closed(flags)
+                            if flags.contains(fnn::fiber_types::CloseFlags::COOPERATIVE)
+                    ) && st.shutdown_transaction_hash.clone().map(Hash256::from) == Some(tx)
+                })
+            });
+            Ok(closed.then_some(tx))
+        })?;
+        self.coverage.hit("udt_coop_shutdown_settled");
+        self.runtime.note(format_args!(
+            "UDT cooperative shutdown settled {}-{} channel={channel_id} tx={tx_hash}",
+            NAMES[a], NAMES[b]
+        ));
+        Ok(())
     }
 
     pub(super) fn open_udt_channel(

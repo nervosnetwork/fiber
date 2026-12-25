@@ -662,7 +662,7 @@ impl Chaos {
             return Ok(());
         }
         let mut eligible: Vec<usize> = (0..harness.peers.len())
-            .filter(|&node| self.node_can_fault(harness, node))
+            .filter(|&node| self.node_can_fault_for(harness, node, FaultCategory::ProtocolPause))
             .collect();
         eligible.shuffle(&mut self.rng);
         // Prioritize Tier-1 split-write & rare windows (preferring 0-hit points first) before
@@ -906,7 +906,7 @@ impl Chaos {
                 continue;
             }
             let mut eligible: Vec<usize> = (0..harness.peers.len())
-                .filter(|&node| self.node_can_fault(harness, node))
+                .filter(|&node| self.node_can_fault_for(harness, node, FaultCategory::Storage))
                 .collect();
             eligible.shuffle(&mut self.rng);
             let Some((node, (label, batch))) =
@@ -1005,6 +1005,7 @@ impl Chaos {
                         self.fired_categories.insert(category);
                     }
                     if let Some(batch_idx) = batch_label_index(active.label) {
+                        coverage.hit(format!("chaos:{}", active.label));
                         if let Some(wave) = self.payment_wave.as_mut() {
                             wave.batch_hits[batch_idx] += 1;
                             wave.batch_cooldown_until[batch_idx] = now + Duration::from_millis(25);
@@ -1610,16 +1611,37 @@ impl Chaos {
     }
 
     fn node_can_fault(&self, harness: &Harness, node: usize) -> bool {
-        harness.node_available(node)
-            && self.protected_node != Some(node)
-            && !self.cuts.iter().any(|cut| cut.node == node)
-            && !self
-                .active
-                .iter()
-                .any(|active| active.target == Target::Node(node))
-            && !self
+        self.node_can_fault_for(harness, node, FaultCategory::Crash)
+    }
+
+    /// Domain-scoped node fault eligibility: `Crash` remains exclusive on a node (and no fault
+    /// arms on an offline or opening-protected node), while orthogonal fault domains (`Chain`,
+    /// `Watchtower`, `Mailbox`, `Storage`, `ProtocolPause`, `Partition`) may overlap on the same
+    /// live node (at most 1 active per `(node, category)`).
+    fn node_can_fault_for(&self, harness: &Harness, node: usize, category: FaultCategory) -> bool {
+        if !harness.node_available(node)
+            || self.protected_node == Some(node)
+            || self
                 .protected_open
                 .is_some_and(|(a, b)| node == a || node == b)
+        {
+            return false;
+        }
+        if category == FaultCategory::Crash {
+            return !self.cuts.iter().any(|cut| cut.node == node)
+                && !self
+                    .active
+                    .iter()
+                    .any(|active| active.target == Target::Node(node));
+        }
+        if category == FaultCategory::ProtocolPause {
+            return !self.cuts.iter().any(|cut| cut.node == node);
+        }
+        !self.active.iter().any(|active| {
+            active.target == Target::Node(node)
+                && active_label_category(active.label)
+                    .is_some_and(|cat| cat == FaultCategory::Crash || cat == category)
+        })
     }
 
     fn launch_tower_fault(
@@ -1843,7 +1865,7 @@ impl Chaos {
             return Ok(false);
         }
         let candidates: Vec<_> = (0..harness.peers.len())
-            .filter(|&node| self.node_can_fault(harness, node))
+            .filter(|&node| self.node_can_fault_for(harness, node, FaultCategory::Chain))
             .collect();
         let Some(node) = candidates.into_iter().choose(&mut self.rng) else {
             return Ok(false);
@@ -2278,25 +2300,36 @@ fn batch_target(
         BatchWrite::Channel if state.any_tlc_pending() || state.tlc_state.waiting_ack => {
             ("sqlite-batch", Some(mutable_key(state.id)), None)
         }
-        BatchWrite::InvoiceStatus | BatchWrite::HoldTlc => {
+        BatchWrite::InvoiceStatus => {
+            let has_open = state.tlc_state.received_tlcs.tlcs.iter().any(|tlc| {
+                tlc.removed_reason.is_none()
+                    && store.get_invoice_status(&tlc.payment_hash) == Some(CkbInvoiceStatus::Open)
+            });
+            if !has_open {
+                return None;
+            }
+            (
+                "sqlite-batch-invoice-status",
+                Some(vec![CKB_INVOICE_STATUS_PREFIX]),
+                None,
+            )
+        }
+        BatchWrite::HoldTlc => {
+            // Only target genuine manual hold invoices (`store.get_preimage == None`) so we do
+            // not waste arms waiting for `HOLD_TLC_PREFIX` writes on non-hold invoices.
             let hash = state.tlc_state.received_tlcs.tlcs.iter().find_map(|tlc| {
                 (tlc.removed_reason.is_none()
+                    && store.get_preimage(&tlc.payment_hash).is_none()
                     && matches!(
                         store.get_invoice_status(&tlc.payment_hash),
                         Some(CkbInvoiceStatus::Open | CkbInvoiceStatus::Received)
                     ))
                 .then_some(tlc.payment_hash)
             })?;
-            match kind {
-                BatchWrite::InvoiceStatus => (
-                    "sqlite-batch-invoice-status",
-                    Some(vec![CKB_INVOICE_STATUS_PREFIX]),
-                    None,
-                ),
-                BatchWrite::HoldTlc if store.get_payment_hold_tlcs(hash).is_empty() => {
-                    ("sqlite-batch-hold-tlc", Some(vec![HOLD_TLC_PREFIX]), None)
-                }
-                _ => ("sqlite-batch-hold-tlc", None, Some(vec![HOLD_TLC_PREFIX])),
+            if store.get_payment_hold_tlcs(hash).is_empty() {
+                ("sqlite-batch-hold-tlc", Some(vec![HOLD_TLC_PREFIX]), None)
+            } else {
+                ("sqlite-batch-hold-tlc", None, Some(vec![HOLD_TLC_PREFIX]))
             }
         }
         BatchWrite::Preimage
