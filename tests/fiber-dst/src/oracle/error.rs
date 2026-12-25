@@ -240,6 +240,17 @@ impl ErrorOracle {
             bail!("SecretHygieneOracle caught secret leak in tracing logs: {first}");
         }
         drop(leaks);
+        let nonce_reuses = fnn::simulation::musig2_nonce_reuses();
+        if let Some((pubnonce, first, second)) = nonce_reuses.first() {
+            coverage.record_never_violation("never:musig2_nonce_reuse");
+            bail!(
+                "MuSig2NonceOracle caught {} nonce reuse violation(s): pubnonce=0x{} ctx1=0x{} ctx2=0x{}",
+                nonce_reuses.len(),
+                hex::encode(pubnonce),
+                hex::encode(first),
+                hex::encode(second),
+            );
+        }
         let errors = self.errors.lock().expect("error oracle lock");
         for entry in errors.iter() {
             let is_injected_sqlite_poison_cascade = disk_fault_actually_hit

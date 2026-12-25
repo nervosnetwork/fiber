@@ -38,6 +38,10 @@ struct Environment {
     mailbox_delays: BTreeMap<ActorId, MailboxRule>,
     settlements: Option<Vec<TlcSettlement>>,
     received_settlements: std::collections::BTreeSet<(Hash256, Pubkey, u64)>,
+    pruned_final_received_fulfills:
+        BTreeMap<(Pubkey, Hash256), BTreeMap<(Hash256, u64), (u128, Option<u128>)>>,
+    musig2_nonces: BTreeMap<[u8; 66], [u8; 32]>,
+    musig2_nonce_reuses: Vec<([u8; 66], [u8; 32], [u8; 32])>,
     nonce_rotations: BTreeMap<(Hash256, Pubkey, u64, u8), u64>,
     hold_timers_armed: BTreeMap<(ActorId, Hash256, Hash256, u64), u64>,
 }
@@ -69,6 +73,9 @@ pub fn run<T>(seed: u64, clock: fn() -> Option<u64>, run: impl FnOnce() -> T) ->
             mailbox_delays: BTreeMap::new(),
             settlements: None,
             received_settlements: std::collections::BTreeSet::new(),
+            pruned_final_received_fulfills: BTreeMap::new(),
+            musig2_nonces: BTreeMap::new(),
+            musig2_nonce_reuses: Vec::new(),
             nonce_rotations: BTreeMap::new(),
             hold_timers_armed: BTreeMap::new(),
         });
@@ -314,33 +321,99 @@ pub fn was_received_tlc_fulfilled(channel: Hash256, node: Pubkey, id: u64) -> bo
     })
 }
 
+/// Returns all pruned final-hop fulfilled received TLCs `(channel, tlc_id, amount, total_amount)`
+/// recorded for `(node, payment)` during the current simulation run.
+pub fn pruned_final_received_fulfills(
+    node: Pubkey,
+    payment: Hash256,
+) -> Vec<(Hash256, u64, u128, Option<u128>)> {
+    ENVIRONMENT.with_borrow(|environment| {
+        environment
+            .as_ref()
+            .and_then(|env| env.pruned_final_received_fulfills.get(&(node, payment)))
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|((channel, id), (amount, total_amount))| {
+                        (*channel, *id, *amount, *total_amount)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Record a production `musig2::sign_partial` invocation under simulation and flag any
+/// reuse of the same public nonce with a conflicting signing context.
+pub(crate) fn record_musig2_partial_sign(pubnonce: [u8; 66], context: &[u8]) {
+    let context_digest = ckb_hash::blake2b_256(context);
+    ENVIRONMENT.with_borrow_mut(|environment| {
+        if let Some(env) = environment.as_mut() {
+            if let Some(&previous) = env.musig2_nonces.get(&pubnonce) {
+                if previous != context_digest {
+                    env.musig2_nonce_reuses
+                        .push((pubnonce, previous, context_digest));
+                }
+            } else {
+                env.musig2_nonces.insert(pubnonce, context_digest);
+            }
+        }
+    });
+}
+
+/// Returns any observed MuSig2 nonce reuse violations `(pubnonce, first_digest, second_digest)`.
+pub fn musig2_nonce_reuses() -> Vec<([u8; 66], [u8; 32], [u8; 32])> {
+    ENVIRONMENT.with_borrow(|environment| {
+        environment
+            .as_ref()
+            .map(|env| env.musig2_nonce_reuses.clone())
+            .unwrap_or_default()
+    })
+}
+
 fn with_settlements<T>(f: impl FnOnce(&mut Vec<TlcSettlement>) -> T) -> Option<T> {
     ENVIRONMENT.with_borrow_mut(|environment| environment.as_mut()?.settlements.as_mut().map(f))
 }
 
-pub(crate) fn is_observing_tlc_settlements() -> bool {
-    ENVIRONMENT.with_borrow(|env| env.as_ref().is_some_and(|env| env.settlements.is_some()))
+pub(crate) struct DiffedTlcSettlements {
+    pub(crate) settlements: Vec<TlcSettlement>,
+    pub(crate) pruned_final_received: Vec<(Pubkey, Hash256, Hash256, u64, u128, Option<u128>)>,
 }
 
 pub(crate) fn diff_tlc_settlements(
     previous: Option<&crate::fiber::channel::ChannelActorState>,
     next: &crate::fiber::channel::ChannelActorState,
-) -> Vec<TlcSettlement> {
+) -> DiffedTlcSettlements {
     let Some(previous) = previous else {
-        return Vec::new();
+        return DiffedTlcSettlements {
+            settlements: Vec::new(),
+            pruned_final_received: Vec::new(),
+        };
     };
     let node = next.get_local_pubkey();
     let channel = next.id;
-    previous
-        .tlc_state
-        .all_tlcs()
-        .filter(|tlc| {
-            matches!(
-                tlc.removed_reason,
-                Some(fiber_types::RemoveTlcReason::RemoveTlcFulfill(_))
-            ) && next.tlc_state.get(&tlc.tlc_id).is_none()
-        })
-        .map(|tlc| TlcSettlement {
+    let mut settlements = Vec::new();
+    let mut pruned_final_received = Vec::new();
+    for tlc in previous.tlc_state.all_tlcs().filter(|tlc| {
+        matches!(
+            tlc.removed_reason,
+            Some(fiber_types::RemoveTlcReason::RemoveTlcFulfill(_))
+        ) && next.tlc_state.get(&tlc.tlc_id).is_none()
+    }) {
+        if !tlc.is_offered()
+            && tlc.forwarding_tlc.is_none()
+            && !previous.waiting_forward_tlc_tasks.contains_key(&tlc.tlc_id)
+        {
+            pruned_final_received.push((
+                node,
+                tlc.payment_hash,
+                channel,
+                tlc.id(),
+                tlc.amount,
+                tlc.total_amount,
+            ));
+        }
+        settlements.push(TlcSettlement {
             node,
             channel,
             id: tlc.id(),
@@ -349,21 +422,32 @@ pub(crate) fn diff_tlc_settlements(
             amount: tlc.amount,
             attempt: tlc.attempt_id,
             previous: tlc.forwarding_tlc,
-        })
-        .collect()
+        });
+    }
+    DiffedTlcSettlements {
+        settlements,
+        pruned_final_received,
+    }
 }
 
-pub(crate) fn publish_tlc_settlements(mut settled: Vec<TlcSettlement>) {
-    if !settled.is_empty() {
+pub(crate) fn publish_tlc_settlements(mut diff: DiffedTlcSettlements) {
+    if !diff.settlements.is_empty() || !diff.pruned_final_received.is_empty() {
         ENVIRONMENT.with_borrow_mut(|environment| {
             if let Some(env) = environment.as_mut() {
-                for s in &settled {
+                for s in &diff.settlements {
                     if !s.offered {
                         env.received_settlements.insert((s.channel, s.node, s.id));
                     }
                 }
+                for (node, payment, channel, id, amount, total_amount) in diff.pruned_final_received
+                {
+                    env.pruned_final_received_fulfills
+                        .entry((node, payment))
+                        .or_default()
+                        .insert((channel, id), (amount, total_amount));
+                }
                 if let Some(settlements) = env.settlements.as_mut() {
-                    settlements.append(&mut settled);
+                    settlements.append(&mut diff.settlements);
                 }
             }
         });

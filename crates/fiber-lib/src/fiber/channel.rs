@@ -8193,6 +8193,14 @@ impl ChannelActorState {
         let channel_id = self.get_id();
         let channel_outpoint = self.must_get_funding_transaction_outpoint();
         let partial_signature = if let Some(signer) = self.channel_signer.local_material() {
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            {
+                let mut ctx = Vec::with_capacity(66 + 32 + 32);
+                ctx.extend_from_slice(channel_id.as_ref());
+                ctx.extend_from_slice(&agg_nonce.to_bytes());
+                ctx.extend_from_slice(&message);
+                crate::simulation::record_musig2_partial_sign(local_nonce.serialize(), &ctx);
+            }
             sign_partial(
                 &key_agg_ctx,
                 &signer.funding_key,

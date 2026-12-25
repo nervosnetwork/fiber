@@ -114,6 +114,11 @@ pub(super) fn guarded_sign(
     if record.public_nonce != secnonce.public_nonce() {
         return Err("Invalid persisted V2 nonce seed/key".to_owned());
     }
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    crate::simulation::record_musig2_partial_sign(
+        record.public_nonce.serialize(),
+        record.context.as_deref().unwrap_or(message),
+    );
     let signature = musig2::sign_partial(aggregate, key, secnonce, nonce, message)
         .map_err(|error| error.to_string())?;
     record.signature = Some(signature);

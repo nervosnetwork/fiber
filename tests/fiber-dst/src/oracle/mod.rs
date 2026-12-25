@@ -239,6 +239,7 @@ impl CoverageTracker {
             "never:hold_deadline_regression",
             "never:failed_op_atomicity_violation",
             "never:resource_lifecycle_violation",
+            "never:musig2_nonce_reuse",
         ] {
             self.register_never_gate(gate);
         }
@@ -1464,6 +1465,15 @@ impl ConsistencyOracle {
         payments: &[(Endpoint, Endpoint, Hash256)],
         closed_channels: &[(Endpoint, Endpoint, Hash256)],
     ) -> Result<()> {
+        // 0. Cryptographic MuSig2 nonce non-reuse across all production local/LSP signers.
+        let nonce_reuses = fnn::simulation::musig2_nonce_reuses();
+        ensure!(
+            nonce_reuses.is_empty(),
+            "ConsistencyOracle: detected {} production MuSig2 nonce reuse violation(s) (first pubnonce=0x{})",
+            nonce_reuses.len(),
+            hex::encode(nonce_reuses[0].0),
+        );
+
         // 1. PaymentStatus::Success <-> CkbInvoiceStatus::Paid bijection and all-or-nothing
         //    settled value invariant.
         for (payer, payee, payment_hash) in payments {
@@ -2001,12 +2011,7 @@ pub(crate) fn audit_invoice_settlement_integrity(
         }
     }
 
-    // Check whether all channels still retain every received TLC ever created (no pruning yet),
-    // which gives exact visibility into the complete fulfilled TLC set for `Paid` invoices.
-    let no_channel_pruned_received_tlcs = all_channels.iter().all(|ch| {
-        (ch.core.tlc_state.received_tlcs.tlcs.len() as u64)
-            >= ch.core.tlc_state.received_tlcs.next_tlc_id
-    });
+    let node_pubkey = all_channels.first().map(|ch| ch.get_local_pubkey());
 
     for (payment_hash, status) in simulation::all_invoice_statuses(store) {
         let Some(invoice) = store.get_invoice(&payment_hash) else {
@@ -2074,7 +2079,14 @@ pub(crate) fn audit_invoice_settlement_integrity(
                         "ConsistencyOracle: {label} Paid invoice {payment_hash} has mismatched stored preimage"
                     );
                 }
-                let mut fulfilled: Vec<&fnn::fiber_types::TlcInfo> = Vec::new();
+                let mut fulfilled: BTreeMap<(Hash256, u64), (u128, Option<u128>)> = BTreeMap::new();
+                if let Some(pubkey) = node_pubkey {
+                    for (channel_id, tlc_id, amount, total_amount) in
+                        simulation::pruned_final_received_fulfills(pubkey, payment_hash)
+                    {
+                        fulfilled.insert((channel_id, tlc_id), (amount, total_amount));
+                    }
+                }
                 for state in all_channels {
                     let channel_id = state.get_id();
                     for tlc in &state.core.tlc_state.received_tlcs.tlcs {
@@ -2094,50 +2106,52 @@ pub(crate) fn audit_invoice_settlement_integrity(
                                     tlc.id()
                                 );
                             }
-                            fulfilled.push(tlc);
+                            fulfilled.insert((channel_id, tlc.id()), (tlc.amount, tlc.total_amount));
                         }
                     }
                 }
-                if invoice.allow_mpp() && fulfilled.len() > 1 {
+                let fulfilled_vals: Vec<(u128, Option<u128>)> =
+                    fulfilled.values().copied().collect();
+                if invoice.allow_mpp() && fulfilled_vals.len() > 1 {
                     ensure!(
-                        fulfilled
-                            .windows(2)
-                            .all(|w| w[0].total_amount == w[1].total_amount),
+                        fulfilled_vals.windows(2).all(|w| w[0].1 == w[1].1),
                         "ConsistencyOracle: {label} Paid MPP invoice {payment_hash} has inconsistent total_amount across fulfilled TLCs: {:?}",
                         fulfilled
-                            .iter()
-                            .map(|t| (t.id(), t.amount, t.total_amount))
-                            .collect::<Vec<_>>()
                     );
                 }
-                if no_channel_pruned_received_tlcs {
+                ensure!(
+                    !fulfilled_vals.is_empty(),
+                    "ConsistencyOracle: {label} Paid invoice {payment_hash} has zero fulfilled received TLCs (live + pruned)"
+                );
+                let fulfilled_sum = fulfilled_vals
+                    .iter()
+                    .fold(0u128, |acc, (amount, _)| acc.saturating_add(*amount));
+                if invoice.allow_mpp() {
+                    let declared_total_amount = fulfilled_vals[0].1.unwrap_or(fulfilled_vals[0].0);
+                    let required_total = invoice.amount().unwrap_or(declared_total_amount);
                     ensure!(
-                        !fulfilled.is_empty(),
-                        "ConsistencyOracle: {label} Paid invoice {payment_hash} has zero fulfilled received TLCs (no channel pruned received TLCs)"
+                        fulfilled_sum >= required_total,
+                        "ConsistencyOracle: {label} Paid MPP invoice {payment_hash} settled partial TLC set (sum={fulfilled_sum} < required={required_total}, invoice_amount={:?}, declared_total={declared_total_amount}, parts={})",
+                        invoice.amount(),
+                        fulfilled_vals.len()
                     );
-                    let fulfilled_sum = fulfilled
-                        .iter()
-                        .fold(0u128, |acc, tlc| acc.saturating_add(tlc.amount));
-                    if invoice.allow_mpp() {
-                        let declared_total_amount =
-                            fulfilled[0].total_amount.unwrap_or(fulfilled[0].amount);
-                        let required_total = invoice.amount().unwrap_or(declared_total_amount);
-                        ensure!(
-                            fulfilled_sum >= required_total,
-                            "ConsistencyOracle: {label} Paid MPP invoice {payment_hash} settled partial TLC set (sum={fulfilled_sum} < required={required_total}, invoice_amount={:?}, declared_total={declared_total_amount}, parts={})",
-                            invoice.amount(),
-                            fulfilled.len()
-                        );
-                    } else {
-                        let required_total = invoice.amount().unwrap_or(0);
-                        ensure!(
-                            fulfilled_sum >= required_total,
-                            "ConsistencyOracle: {label} Paid non-MPP invoice {payment_hash} settled partial TLC set (sum={fulfilled_sum} < required={required_total})"
-                        );
-                    }
+                } else {
+                    let required_total = invoice.amount().unwrap_or(0);
+                    ensure!(
+                        fulfilled_sum >= required_total,
+                        "ConsistencyOracle: {label} Paid non-MPP invoice {payment_hash} settled partial TLC set (sum={fulfilled_sum} < required={required_total})"
+                    );
                 }
             }
             CkbInvoiceStatus::Expired | CkbInvoiceStatus::Cancelled => {
+                if let Some(pubkey) = node_pubkey {
+                    let pruned = simulation::pruned_final_received_fulfills(pubkey, payment_hash);
+                    if let Some((channel_id, tlc_id, amount, _)) = pruned.first() {
+                        bail!(
+                            "ConsistencyOracle: {label} {status:?} invoice {payment_hash} has pruned fulfilled received TLC {tlc_id} on channel {channel_id} (amount={amount}) — rollback violated"
+                        );
+                    }
+                }
                 for state in all_channels {
                     let channel_id = state.get_id();
                     for tlc in &state.core.tlc_state.received_tlcs.tlcs {

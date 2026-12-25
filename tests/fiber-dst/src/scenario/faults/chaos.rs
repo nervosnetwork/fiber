@@ -771,7 +771,7 @@ impl Chaos {
                             target: Target::Node(node),
                             ends: now + Duration::from_millis(250),
                             fault: injection,
-                            label: "tower-rpc-drop-request",
+                            label: "tower-rpc-create-preimage-drop",
                         });
                     }
                 }
@@ -830,10 +830,19 @@ impl Chaos {
                 let Some(wave) = self.payment_wave.as_ref() else {
                     return Ok(());
                 };
-                let candidates = [
-                    ProtocolPoint::PeerFailRecordedBeforeAck,
-                    ProtocolPoint::ForwardRemoveFail,
-                ];
+                let mut candidates = vec![ProtocolPoint::PeerFailRecordedBeforeAck];
+                let peer_has_forwarded_tlc = harness
+                    .channel(peer_idx, &channel)
+                    .is_some_and(|st| {
+                        st.tlc_state
+                            .offered_tlcs
+                            .tlcs
+                            .iter()
+                            .any(|tlc| tlc.forwarding_tlc.is_some() && tlc.removed_reason.is_none())
+                    });
+                if peer_has_forwarded_tlc {
+                    candidates.push(ProtocolPoint::ForwardRemoveFail);
+                }
                 let Some(point) = candidates
                     .into_iter()
                     .filter(|&p| wave.can_arm(&self.cuts, p))
@@ -1192,7 +1201,11 @@ impl Chaos {
                             wave.batch_cooldown_until[batch_idx] = now + Duration::from_millis(25);
                         }
                     }
-                    if active.label.starts_with("tower-rpc-") {
+                    if active.label == "tower-rpc-create-preimage-drop" {
+                        coverage.record_fired("chaos:tower-create-preimage-drop-on-settle", 1);
+                        coverage.record_fired("chaos:tower-rpc", 1);
+                        coverage.hit("chaos:tower-create-preimage-drop-on-settle");
+                    } else if active.label.starts_with("tower-rpc-") {
                         coverage.record_fired("chaos:tower-rpc", 1);
                         coverage.hit(format!("chaos:{}", active.label));
                     } else if !matches!(
@@ -1317,11 +1330,25 @@ impl Chaos {
                     | ProtocolPoint::CoopCloseBroadcastBeforePersist
                     | ProtocolPoint::ForceCloseBroadcastBeforePersist
                     | ProtocolPoint::WatchtowerTxSent => true,
-                    ProtocolPoint::PeerFailRecordedBeforeAck | ProtocolPoint::ForwardRemoveFail => {
-                        harness
-                            .channel(cut.node, &cut.channel)
-                            .is_some_and(|state| payment_cut_target_for_channel(&state, cut.point))
-                    }
+                    ProtocolPoint::PeerFailRecordedBeforeAck => harness
+                        .channel(cut.node, &cut.channel)
+                        .is_some_and(|state| {
+                            payment_cut_target_for_channel(&state, cut.point)
+                                || state
+                                    .tlc_state
+                                    .offered_tlcs
+                                    .tlcs
+                                    .iter()
+                                    .any(|tlc| tlc.removed_reason.is_none())
+                        }),
+                    ProtocolPoint::ForwardRemoveFail => harness
+                        .channel(cut.node, &cut.channel)
+                        .is_some_and(|state| {
+                            payment_cut_target_for_channel(&state, cut.point)
+                                || state.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
+                                    tlc.forwarding_tlc.is_some() && tlc.removed_reason.is_none()
+                                })
+                        }),
                     _ => false,
                 };
             if hit || ((healing || cut.in_payment_wave) && !pending_on_cut) || cut.expires <= now {

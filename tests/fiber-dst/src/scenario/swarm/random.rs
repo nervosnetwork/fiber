@@ -545,10 +545,18 @@ impl Driver {
                     None
                 };
                 let hot_link = hot_edge.map(|(u, v, _, _)| link(u, v));
-                let hot_count = hot_edge.map_or(0, |(_, _, ch_cnt, _)| {
-                    (fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize * ch_cnt + 25)
-                        .min(planned_orders.saturating_sub(24))
+                let hot_fwd_count = hot_edge.map_or(0, |(_, _, ch_cnt, _)| {
+                    fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize * ch_cnt + 25
                 });
+                let hot_rev_count = hot_edge.map_or(0, |(_, _, ch_cnt, bidir)| {
+                    if bidir {
+                        16 * ch_cnt
+                    } else {
+                        0
+                    }
+                });
+                let hot_count = (hot_fwd_count + hot_rev_count)
+                    .min(planned_orders.saturating_sub(24));
                 let mpp_burst_start = hot_count;
                 let mpp_burst_len = if !multihop.is_empty() && planned_orders > hot_count + 8 {
                     6usize
@@ -569,16 +577,23 @@ impl Driver {
                     })
                     .map(|e| (e.sender, e.receiver));
 
+                let mut hot_rev_sent = 0usize;
                 for index in 0..planned_orders {
                     let payment = if let Some((hot_from, hot_to, _, bidir)) =
                         hot_edge.filter(|_| index < hot_count)
                     {
                         hot_edge_indices.insert(index);
-                        let (from, to) = if bidir && index % 2 == 1 {
-                            (hot_to, hot_from)
-                        } else {
-                            (hot_from, hot_to)
-                        };
+                        // Keep >= 125*ch_cnt+25 orders in the forward direction so
+                        // `MAX_TLC_NUMBER_IN_FLIGHT = 125` genuinely saturates while
+                        // interleaving `16*ch_cnt` reverse orders every 8th slot to
+                        // exercise concurrent bidirectional commitment updates.
+                        let (from, to) =
+                            if bidir && hot_rev_sent < hot_rev_count && index % 8 == 7 {
+                                hot_rev_sent += 1;
+                                (hot_to, hot_from)
+                            } else {
+                                (hot_from, hot_to)
+                            };
                         let amount = workload.random_range(100_000..300_000);
                         let mut p = order(index / submit_rate, from, to, Kind::Direct, amount);
                         // Forbid 2-hop/3-hop detours (all relays charge RELAY_FEE_PPM=1000) so

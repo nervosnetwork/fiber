@@ -2029,17 +2029,19 @@ impl ChannelActorStateStore for Store {
 
     fn insert_channel_actor_state(&self, state: ChannelActorState) {
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        let settlements = if crate::simulation::is_observing_tlc_settlements() {
-            crate::simulation::diff_tlc_settlements(
+        let settlements = if crate::simulation::is_running() {
+            Some(crate::simulation::diff_tlc_settlements(
                 self.channel_states().get(&state.id).as_ref(),
                 &state,
-            )
+            ))
         } else {
-            Vec::new()
+            None
         };
         self.channel_states().insert(state);
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-        crate::simulation::publish_tlc_settlements(settlements);
+        if let Some(settlements) = settlements {
+            crate::simulation::publish_tlc_settlements(settlements);
+        }
     }
 
     fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState) {
