@@ -1149,7 +1149,8 @@ impl Chaos {
                     let already_armed = self.active.iter().any(|a| {
                         a.target == Target::Node(node) && a.label == "startup-reconcile-sqlite"
                     });
-                    if self.stop.is_none_or(|stop| now < stop)
+                    if self.payment_wave.is_some()
+                        && self.stop.is_none_or(|stop| now < stop)
                         && !already_armed
                         && self
                             .storage_chaos_rng
@@ -1831,9 +1832,8 @@ impl Chaos {
                 && !self.active.iter().any(|active| {
                     active.target == Target::Node(node)
                         && (active.label == "crash"
-                            || (active_label_category(active.label)
-                                == Some(FaultCategory::Storage)
-                                && active.label != "startup-reconcile-sqlite"))
+                            || active_label_category(active.label)
+                                == Some(FaultCategory::Storage))
                 });
         }
         if category == FaultCategory::ProtocolPause {

@@ -40,7 +40,7 @@ impl Driver {
             [right, right, left]
         };
         let capacity = FUNDING_AMOUNT * 10;
-        let amount = capacity * 5 / 2;
+        let amount = capacity * 22 / 10;
 
         self.until("random staggered MPP core links connected", |s| {
             Ok(
