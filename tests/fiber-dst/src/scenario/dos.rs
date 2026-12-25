@@ -3334,19 +3334,12 @@ impl Driver {
             commit_mock_tx(spend_tx);
         };
 
-        // Connect honest active-sync peer first so GossipActor starts active sync with it.
+        // Connect honest active-sync peer first and let GossipActor start active sync with it
+        // before connecting the passive/attacker peers so active sync peer selection is
+        // 100% deterministic.
         let active_session = TentacleSessionId::from(101);
         handle
             .peer_connected(honest_active_pk, active_session, true)
-            .map_err(|e| anyhow::anyhow!(e))?;
-        handle
-            .peer_connected(honest_passive_pk, TentacleSessionId::from(102), false)
-            .map_err(|e| anyhow::anyhow!(e))?;
-        handle
-            .peer_connected(forged_lock_attacker_pk, TentacleSessionId::from(103), false)
-            .map_err(|e| anyhow::anyhow!(e))?;
-        handle
-            .peer_connected(forged_cap_attacker_pk, TentacleSessionId::from(104), false)
             .map_err(|e| anyhow::anyhow!(e))?;
 
         let mut active_req_id = None;
@@ -3368,6 +3361,16 @@ impl Driver {
         }
         let active_req_id = active_req_id
             .context("GossipActor did not issue GetBroadcastMessages for active sync peer")?;
+
+        handle
+            .peer_connected(honest_passive_pk, TentacleSessionId::from(102), false)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        handle
+            .peer_connected(forged_lock_attacker_pk, TentacleSessionId::from(103), false)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        handle
+            .peer_connected(forged_cap_attacker_pk, TentacleSessionId::from(104), false)
+            .map_err(|e| anyhow::anyhow!(e))?;
 
         let mut failures: Vec<String> = Vec::new();
 
