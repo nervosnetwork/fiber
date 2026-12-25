@@ -2259,6 +2259,26 @@ where
                 "refusing to relay a TLC into a hosted tenant channel".to_string(),
             ));
         }
+        // Idempotently deduplicate a re-dispatched or retried forward whose downstream TLC was
+        // already created on this channel. Returning an error here would notify the upstream
+        // channel to fail the incoming TLC while the live downstream TLC can still be fulfilled
+        // by the next hop, causing permanent relay fund loss.
+        if let Some(prev_tlc_info) = command.previous_tlc {
+            if let Some(existing) = state
+                .tlc_state
+                .offered_tlcs
+                .tlcs
+                .iter()
+                .chain(state.session.remove_effects.iter().map(|(tlc, _)| tlc))
+                .find(|tlc| {
+                    tlc.forwarding_tlc
+                        == Some((prev_tlc_info.prev_channel_id, prev_tlc_info.prev_tlc_id))
+                        && tlc.payment_hash == command.payment_hash
+                })
+            {
+                return Ok(u64::from(existing.tlc_id));
+            }
+        }
         let tlc_id = self.add_tlc_update(state, command)?;
         self.handle_commitment_signed_command(myself, state).await?;
         Ok(tlc_id)
@@ -2818,6 +2838,18 @@ where
                 // and just ignore the error here
             }
             Err((_, tlc_err)) => {
+                if state
+                    .tlc_state
+                    .get(&TLCId::Received(result.tlc_id))
+                    .is_some_and(|tlc| tlc.forwarding_tlc.is_some())
+                {
+                    warn!(
+                        "Ignoring late forward error for TLC {:?} on channel {} because a downstream TLC is already linked",
+                        result.tlc_id,
+                        state.get_id()
+                    );
+                    return;
+                }
                 let error = ProcessingChannelError::TlcForwardingError(tlc_err)
                     .with_shared_secret(shared_secret);
                 self.process_add_tlc_error(
