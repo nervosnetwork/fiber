@@ -102,14 +102,10 @@ pub fn with_simulation_musig2_audit<T>(hook: SimulationMusig2Audit, run: impl Fn
     run()
 }
 
+#[cfg(feature = "simulation")]
 pub(crate) fn record_musig2_partial_sign(pubnonce: [u8; 66], context: &[u8]) {
-    #[cfg(feature = "simulation")]
     if let Some(hook) = SIMULATION_MUSIG2_AUDIT.get() {
         hook(pubnonce, context);
-    }
-    #[cfg(not(feature = "simulation"))]
-    {
-        let _ = (pubnonce, context);
     }
 }
 

@@ -1765,27 +1765,39 @@ fn audit_store_scope(
                 session.payment_hash()
             );
             let attempts = store.get_attempts(session.session_key());
+            let all_attempts_final = attempts.iter().all(|a| a.status.is_final());
             let successful_attempts: Vec<_> =
                 attempts.iter().filter(|a| a.is_success()).collect();
-            ensure!(
-                !successful_attempts.is_empty(),
-                "ConsistencyOracle: {label} succeeded payment {} has zero successful attempts",
-                session.payment_hash()
-            );
-            let total_sent: u128 = successful_attempts.iter().fold(0u128, |acc, a| {
-                acc.saturating_add(a.route.nodes.first().map_or(0, |n| n.amount))
-            });
-            ensure!(
-                total_sent >= session.request.amount,
-                "ConsistencyOracle: {label} succeeded payment {} underpaid (total_sent={total_sent} < request.amount={})",
-                session.payment_hash(),
-                session.request.amount
-            );
-            if let Some(max_fee) = session.request.max_fee_amount {
-                let total_fee = total_sent - session.request.amount;
+            if all_attempts_final {
                 ensure!(
-                    total_fee <= max_fee,
-                    "ConsistencyOracle: {label} succeeded payment {} overpaid fee (total_fee={total_fee} > max_fee_amount={max_fee})",
+                    !successful_attempts.is_empty(),
+                    "ConsistencyOracle: {label} succeeded payment {} has zero successful attempts",
+                    session.payment_hash()
+                );
+                let total_sent: u128 = successful_attempts.iter().fold(0u128, |acc, a| {
+                    acc.saturating_add(a.route.nodes.first().map_or(0, |n| n.amount))
+                });
+                ensure!(
+                    total_sent >= session.request.amount,
+                    "ConsistencyOracle: {label} succeeded payment {} underpaid (total_sent={total_sent} < request.amount={})",
+                    session.payment_hash(),
+                    session.request.amount
+                );
+                if let Some(max_fee) = session.request.max_fee_amount {
+                    let total_fee = total_sent - session.request.amount;
+                    ensure!(
+                        total_fee <= max_fee,
+                        "ConsistencyOracle: {label} succeeded payment {} overpaid fee (total_fee={total_fee} > max_fee_amount={max_fee})",
+                        session.payment_hash()
+                    );
+                }
+            } else {
+                // `observe_tlc_preimages` can mark `PaymentStatus::Success` before all shard
+                // `OnRemoveTlcEvent` completions settle; still require at least one attempt with
+                // a matching preimage or success status.
+                ensure!(
+                    attempts.iter().any(|a| a.is_success() || a.preimage.is_some()),
+                    "ConsistencyOracle: {label} succeeded payment {} has neither successful nor preimage-bearing attempts",
                     session.payment_hash()
                 );
             }

@@ -682,12 +682,19 @@ impl Driver {
                 .then_some(()))
         })?;
         if outcome == PaymentStatus::Success {
+            use fnn::fiber::graph::NetworkGraphStateStore;
             self.until(
-                "successful recovered MPP payment marks its invoice Paid",
+                "successful recovered MPP payment marks its invoice Paid and finalizes attempts",
                 |s| {
-                    Ok((s.runtime.store(1)?.get_invoice_status(&payment_hash)
-                        == Some(CkbInvoiceStatus::Paid))
-                    .then_some(()))
+                    let paid = s.runtime.store(1)?.get_invoice_status(&payment_hash)
+                        == Some(CkbInvoiceStatus::Paid);
+                    let attempts_final = s
+                        .runtime
+                        .store(0)?
+                        .get_attempts(fnn::fiber_types::PaymentSessionKey::from(payment_hash))
+                        .into_iter()
+                        .all(|a| a.status.is_final());
+                    Ok((paid && attempts_final).then_some(()))
                 },
             )?;
         }

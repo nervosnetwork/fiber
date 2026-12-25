@@ -1707,9 +1707,13 @@ impl Chaos {
                             let _ = harness.watchtower_disks[server_idx].begin_power_loss();
                             harness.crash_watchtower(server_idx);
                             let _ = harness.watchtower_disks[server_idx].complete_power_loss();
+                            harness.watchtower_disks[server_idx].clear();
                             coverage.hit("chaos:watchtower-power-loss-wal-crash");
                         } else {
                             harness.crash_watchtower(server_idx);
+                            if server_idx < harness.watchtower_disks.len() {
+                                harness.watchtower_disks[server_idx].clear();
+                            }
                         }
                         harness.restart_watchtower(server_idx);
                     } else {
@@ -2233,7 +2237,7 @@ impl Chaos {
                                 && !matches!(
                                     active.fault,
                                     Injection::Sqlite {
-                                        fault: DiskFault::Busy | DiskFault::ReadIo,
+                                        fault: DiskFault::Busy,
                                         ..
                                     } if harness.disks[node].fatal_hit().is_none()
                                 )))
