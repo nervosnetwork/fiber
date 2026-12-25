@@ -379,12 +379,19 @@ impl Driver {
         })?;
 
         // Send p2 in the reverse direction (B->A) while A's variant-1 CS is still held.
+        // Wait until A commits p2 AND B receives A's RevokeAndAckV2 for p2 before resetting
+        // the link so B is not still waiting_ack when A resigns variant 2.
         send_direct(self, b, a, inv2, amount2, p2)?;
         self.until("A commits incoming p2 while variant-1 CS is held", |s| {
-            Ok(s.runtime
+            let a_committed = s
+                .runtime
                 .channel(a, &channel)
-                .is_some_and(|state| state.tlc_state.all_tlcs().any(|tlc| tlc.payment_hash == p2))
-                .then_some(()))
+                .is_some_and(|state| state.tlc_state.all_tlcs().any(|tlc| tlc.payment_hash == p2));
+            let b_acked = s
+                .runtime
+                .channel(b, &channel)
+                .is_some_and(|state| !state.tlc_state.waiting_ack);
+            Ok((a_committed && b_acked).then_some(()))
         })?;
         hold_cs.heal(&mut self.runtime);
 
