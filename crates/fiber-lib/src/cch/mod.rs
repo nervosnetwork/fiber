@@ -1,5 +1,7 @@
 mod actor;
 pub use actor::{CchActor, CchArgs, CchMessage, ReceiveBTC, SendBTC};
+#[cfg(feature = "simulation")]
+pub use trackers::map_lnd_payment_changed_event;
 pub use trackers::{
     CchTrackingEvent, InvoiceSource, LndInvoiceStream, LndInvoicesRpcClient, LndPaymentStream,
     LndRouterRpcClient,

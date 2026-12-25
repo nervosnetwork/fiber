@@ -4519,18 +4519,20 @@ impl Driver {
                 Ok(sim_lnd.has_payment_subscriber(&opp_hash).then_some(()))
             },
         )?;
-        // First emit a forged-preimage `Succeeded` event and verify `CchOrderStateMachine`
-        // rejects `PreimageHashMismatch` without recording the bad preimage.
+        // First deliver a forged-preimage `PaymentChanged(Success)` directly to `CchActor` and
+        // verify `CchOrderStateMachine` rejects `PreimageHashMismatch` without recording the bad
+        // preimage (keeping `PaymentTracker`'s LND stream alive for the reordered delivery below).
         let mut forged_bytes: [u8; 32] = opp_preimage.into();
         forged_bytes[0] ^= 0xff;
-        sim_lnd.emit_payment_update(
-            opp_hash,
-            lnd_lnrpc::payment::PaymentStatus::Succeeded,
-            Some(Hash256::from(forged_bytes)),
-        );
-        let mut flushed_total = 0usize;
-        for _ in 0..(delay_ticks + 2) {
-            flushed_total += sim_lnd.tick_events();
+        let forged_event = fnn::cch::map_lnd_payment_changed_event(lnd_lnrpc::Payment {
+            payment_hash: hex::encode(opp_hash.as_ref()),
+            payment_preimage: hex::encode(forged_bytes),
+            status: lnd_lnrpc::payment::PaymentStatus::Succeeded as i32,
+            ..Default::default()
+        })
+        .map_err(|e| anyhow::anyhow!(e))?;
+        cch_actor.send_message(CchMessage::TrackingEvent(forged_event))?;
+        for _ in 0..4 {
             tick_rt(&rt, Duration::from_millis(10));
         }
         let opp_before_real = cch_store
@@ -4550,12 +4552,13 @@ impl Driver {
             Some(opp_preimage),
         );
 
+        let mut flushed_total = 0usize;
         for _ in 0..(delay_ticks + 4) {
             flushed_total += sim_lnd.tick_events();
             tick_rt(&rt, Duration::from_millis(15));
         }
         ensure!(
-            flushed_total >= 4 && sim_lnd.pending_event_count() == 0,
+            flushed_total >= 3 && sim_lnd.pending_event_count() == 0,
             "SimLndBackend delayed/reordered queue did not drain cleanly (flushed={flushed_total}, pending={})",
             sim_lnd.pending_event_count()
         );
