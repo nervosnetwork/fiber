@@ -48,6 +48,7 @@ pub struct SimulatedChain {
     tx_mutator: OnChainTxMutator,
     funded_wallets: Arc<Mutex<BTreeSet<[u8; 20]>>>,
     auto_topup: Arc<AtomicBool>,
+    stage_next_watchtower_tx: Arc<AtomicBool>,
 }
 
 impl Default for SimulatedChain {
@@ -65,6 +66,7 @@ impl Default for SimulatedChain {
             tx_mutator: OnChainTxMutator::default(),
             funded_wallets: Arc::default(),
             auto_topup: Arc::new(AtomicBool::new(true)),
+            stage_next_watchtower_tx: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -216,6 +218,7 @@ impl SimulatedChain {
             signer,
             self.tx_mutator.clone(),
             can_submit,
+            self.stage_next_watchtower_tx.clone(),
         )?;
         let signer = chain.signer();
         let chain: Arc<dyn WatchtowerChain> = if can_submit {
@@ -244,6 +247,25 @@ impl SimulatedChain {
     ) -> anyhow::Result<()> {
         let state = self.state.read().unwrap();
         self.clock.verify_inputs_maturity(&state, inputs)
+    }
+
+    /// Arm a one-shot hook causing the next watchtower `send_transaction` to stage the tx in
+    /// `TxStatus::Pending` instead of immediately committing it to a block.
+    pub fn arm_stage_next_watchtower_tx(&self) {
+        self.stage_next_watchtower_tx.store(true, Ordering::Release);
+    }
+
+    /// Return the hash of a non-committed (`Pending`/`Proposed`) transaction spending `outpoint`.
+    pub fn pending_tx_spending(&self, outpoint: &OutPoint) -> Option<Hash256> {
+        let state = self.state.read().unwrap();
+        state.txs.iter().find_map(|(hash, record)| {
+            (!matches!(record.tx_status, TxStatus::Committed(..))
+                && record
+                    .transaction
+                    .as_ref()
+                    .is_some_and(|tx| tx.input_pts_iter().any(|op| op == *outpoint)))
+            .then_some(*hash)
+        })
     }
 
     /// Stage a transaction in `Pending` mempool state before proposal and confirmation.

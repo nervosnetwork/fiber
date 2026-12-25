@@ -254,6 +254,7 @@ pub(crate) struct SimulatedWatchtowerChain {
     signer_privkey: Privkey,
     tx_mutator: OnChainTxMutator,
     can_submit: bool,
+    stage_next_tx: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SimulatedWatchtowerChain {
@@ -264,6 +265,7 @@ impl SimulatedWatchtowerChain {
         key: Privkey,
         tx_mutator: OnChainTxMutator,
         can_submit: bool,
+        stage_next_tx: Arc<std::sync::atomic::AtomicBool>,
     ) -> anyhow::Result<Self> {
         let signer_privkey = key.clone();
         let signer = LocalSigner::new(key.into());
@@ -290,6 +292,7 @@ impl SimulatedWatchtowerChain {
             signer_privkey,
             tx_mutator,
             can_submit,
+            stage_next_tx,
         })
     }
 
@@ -664,6 +667,15 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
         self.before("send_transaction").await?;
         let tx: Transaction = tx.into();
         let tx = tx.into_view();
+        if self
+            .stage_next_tx
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.clock.activate();
+            let hash = tx.hash();
+            self.state.write().unwrap().stage_pending_tx(tx);
+            return Ok(hash.into());
+        }
         let committed = self.tx_mutator.submit_with_mutation(
             &mut self.state.write().unwrap(),
             tx,

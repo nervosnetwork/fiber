@@ -69,6 +69,10 @@ pub const SWARM_COVERAGE_PROBES: &[&str] = &[
     "chaos_staggered_mpp_deadline_restart",
     "swarm_dynamic_min_fee_rate_1104",
     "resource_oracle_hold_timers_observed",
+    "in_wave_dry_run_checked",
+    "in_wave_dry_run_concurrent_inflight",
+    "cch_lnd_forged_preimage_rejected",
+    "in_wave_gossip_maintenance_tick",
 ];
 
 /// Machine-readable report emitted by `--report-json` for mechanical telemetry and determinism gates.
@@ -1733,9 +1737,51 @@ fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
         .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} payment-hash index: {err}"))?;
     simulation::verify_attempt_channel_index(store)
         .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} attempt-channel index: {err}"))?;
+    simulation::verify_store_index_bijections(store)
+        .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} store index bijection: {err}"))?;
+    audit_cch_orders(store, label)?;
     audit_payment_sessions_no_invalid_onion(store, label)?;
     audit_no_orphan_hold_tlcs(store, &all_channels, label)?;
     audit_invoice_settlement_integrity(store, &all_channels, label)?;
+    Ok(())
+}
+
+fn audit_cch_orders(store: &fnn::store::Store, label: &str) -> Result<()> {
+    use fnn::cch::CchOrderStore;
+    use fnn::fiber_types::{CchOrderStatus, HashAlgorithm};
+    for hash in store.get_cch_order_keys_iter() {
+        let Ok(order) = store.get_cch_order(&hash) else {
+            continue;
+        };
+        ensure!(
+            store.get_receive_btc_order_creation(&hash).is_err(),
+            "ConsistencyOracle: {label} CchOrder {hash} coexists with stale ReceiveBtcOrderCreation intent"
+        );
+        ensure!(
+            store.get_send_btc_order_creation(&hash).is_err(),
+            "ConsistencyOracle: {label} CchOrder {hash} coexists with stale SendBtcOrderCreation intent"
+        );
+        match order.status {
+            CchOrderStatus::Success => {
+                let preimage = order.payment_preimage.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "ConsistencyOracle: {label} succeeded CchOrder {hash} is missing payment_preimage"
+                    )
+                })?;
+                ensure!(
+                    Hash256::from(HashAlgorithm::Sha256.hash(preimage)) == hash,
+                    "ConsistencyOracle: {label} succeeded CchOrder {hash} preimage hash mismatch"
+                );
+            }
+            CchOrderStatus::Failed => {
+                ensure!(
+                    order.payment_preimage.is_none(),
+                    "ConsistencyOracle: {label} failed CchOrder {hash} leaked payment_preimage"
+                );
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 

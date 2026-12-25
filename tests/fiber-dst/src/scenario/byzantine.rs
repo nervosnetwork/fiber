@@ -1368,11 +1368,49 @@ impl Driver {
                         && self.runtime.chain.live_cell(&breach_1_outpoint).is_some(),
                     "breach tx #1 commitment output must be live again after Variant A 1-block reorg"
                 );
-                // Mine competing empty block(s) and let nodes/watchtower step.
+                // Mine competing empty block(s) and exercise real watchtower mempool staging
+                // (`Pending` -> `Proposed` across `PeriodicCheck` ticks) followed by mempool
+                // eviction (`drop_reorged_tx` -> `TxStatus::Unknown`), proving
+                // `reconcile_watchtower_held_cells` retains holds during `Pending`/`Proposed`,
+                // releases them on `Unknown`, and cleanly re-sweeps on-chain.
+                self.runtime.chain.arm_stage_next_watchtower_tx();
                 self.advance_clock_by(20);
                 for _ in 0..3 {
                     self.step()?;
                 }
+                let staged_hash = self.until(
+                    "watchtower re-sweep staged in Pending mempool after Variant A reorg",
+                    |s| {
+                        if s.runtime.elapsed().as_millis().is_multiple_of(25) {
+                            s.scan_onchain([victim])?;
+                        }
+                        Ok(s.runtime.chain.pending_tx_spending(&breach_1_outpoint))
+                    },
+                )?;
+                ensure!(
+                    matches!(
+                        self.runtime.chain.tx_status(staged_hash),
+                        Some(TxStatus::Pending)
+                    ),
+                    "expected staged watchtower re-sweep {staged_hash} to be Pending"
+                );
+                self.scan_onchain([victim])?;
+                for _ in 0..3 {
+                    self.step()?;
+                }
+                ensure!(
+                    self.runtime.chain.propose_staged_tx(staged_hash),
+                    "failed to promote staged watchtower re-sweep {staged_hash} to Proposed"
+                );
+                self.scan_onchain([victim])?;
+                for _ in 0..3 {
+                    self.step()?;
+                }
+                ensure!(
+                    self.runtime.chain.drop_reorged_tx(staged_hash),
+                    "failed to evict Proposed watchtower re-sweep {staged_hash} from mempool"
+                );
+                self.coverage.hit("watchtower_mempool_staging_evict_resweep");
 
                 let resweep_hash = self.until(
                     "watchtower re-sweeps breach tx #1 after 1-block penalty reorg",

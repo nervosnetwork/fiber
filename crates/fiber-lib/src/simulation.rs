@@ -254,6 +254,11 @@ pub fn verify_attempt_channel_index(store: &Store) -> Result<(), String> {
     store.simulation_verify_attempt_channel_index()
 }
 
+/// Verify secondary-index bijections (channel immutable/pubkey/outpoint & watchtower preimage).
+pub fn verify_store_index_bijections(store: &Store) -> Result<(), String> {
+    store.simulation_verify_store_index_bijections()
+}
+
 /// Return all persisted invoice statuses sorted by payment hash.
 pub fn all_invoice_statuses(store: &Store) -> Vec<(Hash256, crate::invoice::CkbInvoiceStatus)> {
     store.simulation_all_invoice_statuses()

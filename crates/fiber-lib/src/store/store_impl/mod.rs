@@ -845,6 +845,110 @@ impl Store {
     }
 
     #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub(crate) fn simulation_verify_store_index_bijections(&self) -> Result<(), String> {
+        use std::collections::BTreeSet;
+
+        let mut actor_channel_ids: BTreeSet<Hash256> = BTreeSet::new();
+        for kv in self.collect_by_prefix(&[CHANNEL_ACTOR_STATE_PREFIX]) {
+            if kv.key.len() == 33 {
+                actor_channel_ids.insert(Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte channel id"),
+                ));
+            }
+        }
+        // Prefix 1 (CHANNEL_IMMUTABLE_STATE_PREFIX) must never outlive prefix 0.
+        for kv in self.collect_by_prefix(&[CHANNEL_IMMUTABLE_STATE_PREFIX]) {
+            if kv.key.len() != 33 {
+                return Err(format!(
+                    "malformed CHANNEL_IMMUTABLE_STATE_PREFIX key len={}",
+                    kv.key.len()
+                ));
+            }
+            let cid =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte channel id"));
+            if !actor_channel_ids.contains(&cid) {
+                return Err(format!(
+                    "orphan CHANNEL_IMMUTABLE_STATE_PREFIX row for missing channel {cid}"
+                ));
+            }
+        }
+        // Prefix 64 (PUBKEY_CHANNEL_ID_PREFIX) must only reference existing channels.
+        for kv in self.collect_by_prefix(&[PUBKEY_CHANNEL_ID_PREFIX]) {
+            if kv.key.len() != 66 {
+                return Err(format!(
+                    "malformed PUBKEY_CHANNEL_ID_PREFIX key len={}",
+                    kv.key.len()
+                ));
+            }
+            let cid =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[34..66]).expect("32-byte channel id"));
+            if !actor_channel_ids.contains(&cid) {
+                return Err(format!(
+                    "orphan PUBKEY_CHANNEL_ID_PREFIX row for missing channel {cid}"
+                ));
+            }
+        }
+        // Prefix 65 (CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX) must only reference existing channels.
+        for kv in self.collect_by_prefix(&[CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX]) {
+            if kv.value.len() != 32 {
+                return Err(format!(
+                    "malformed CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX val len={}",
+                    kv.value.len()
+                ));
+            }
+            let cid =
+                Hash256::from(<[u8; 32]>::try_from(kv.value.as_ref()).expect("32-byte channel id"));
+            if !actor_channel_ids.contains(&cid) {
+                return Err(format!(
+                    "orphan CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX row for missing channel {cid}"
+                ));
+            }
+        }
+        // Watchtower preimage primary (225: [225, payment_hash(32), node_id(..)]) and reverse
+        // index (226: [226, node_id(..), payment_hash(32)]) must be in exact bijection.
+        #[cfg(feature = "watchtower")]
+        {
+            let mut primary_pairs: BTreeSet<(Vec<u8>, Hash256)> = BTreeSet::new();
+            for kv in self.collect_by_prefix(&[WATCHTOWER_PREIMAGE_PREFIX]) {
+                if kv.key.len() < 33 {
+                    return Err(format!(
+                        "malformed WATCHTOWER_PREIMAGE_PREFIX key len={}",
+                        kv.key.len()
+                    ));
+                }
+                let hash = Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte payment hash"),
+                );
+                let node_id = kv.key[33..].to_vec();
+                primary_pairs.insert((node_id, hash));
+            }
+            let mut reverse_pairs: BTreeSet<(Vec<u8>, Hash256)> = BTreeSet::new();
+            for kv in self.collect_by_prefix(&[WATCHTOWER_NODE_PAYMENTHASH_PREFIX]) {
+                if kv.key.len() < 33 {
+                    return Err(format!(
+                        "malformed WATCHTOWER_NODE_PAYMENTHASH_PREFIX key len={}",
+                        kv.key.len()
+                    ));
+                }
+                let split = kv.key.len() - 32;
+                let node_id = kv.key[1..split].to_vec();
+                let hash = Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[split..]).expect("32-byte payment hash"),
+                );
+                reverse_pairs.insert((node_id, hash));
+            }
+            if primary_pairs != reverse_pairs {
+                return Err(format!(
+                    "WATCHTOWER_PREIMAGE_PREFIX / WATCHTOWER_NODE_PAYMENTHASH_PREFIX mismatch: primary={} reverse={}",
+                    primary_pairs.len(),
+                    reverse_pairs.len()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
     pub(crate) fn simulation_verify_attempt_channel_index(&self) -> Result<(), String> {
         use fiber_types::PaymentSessionKey;
 
