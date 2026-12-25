@@ -87,6 +87,7 @@ struct Order {
     with_custom_records: bool,
     tlc_expiry_limit: Option<u64>,
     timeout: Option<u64>,
+    max_fee_amount: Option<u128>,
 }
 
 struct Payment {
@@ -205,6 +206,51 @@ enum InWaveOfferState {
     Done,
 }
 
+enum InWaveConflictRpcState {
+    Idle,
+    AwaitReplies {
+        payment_idx: usize,
+        node: usize,
+        hash: Hash256,
+        settle_rx: Option<oneshot::Receiver<Result<(), SettleInvoiceError>>>,
+        cancel_rx: Option<oneshot::Receiver<Result<(), CancelInvoiceError>>>,
+        settle_ok: Option<bool>,
+        cancel_ok: Option<bool>,
+        deadline_tick: usize,
+    },
+    Done,
+}
+
+enum InWaveForceCloseState {
+    Idle {
+        next_tick: usize,
+    },
+    AwaitShutdownReply {
+        closer: usize,
+        peer: usize,
+        channel: Hash256,
+        funding_tx: Hash256,
+        rx: oneshot::Receiver<Result<(), String>>,
+        deadline_tick: usize,
+    },
+    AwaitCommitmentConfirmed {
+        closer: usize,
+        peer: usize,
+        channel: Hash256,
+        funding_tx: Hash256,
+        deadline_tick: usize,
+    },
+    ReorgHold {
+        closer: usize,
+        peer: usize,
+        commitment: Hash256,
+        funding_tx: Hash256,
+        first_block: u64,
+        remine_tick: usize,
+    },
+    Done,
+}
+
 /// Reusable deterministic scheduler that fires concurrent subsystem chaos operations
 /// (`UpdateChannel` fee-overflow + disable/enable, gossip `BroadcastMessagesFilter(Cursor::max())`
 /// Non-blocking tick-driven scheduler that injects concurrent subsystem chaos ops (`UpdateChannel`
@@ -212,15 +258,16 @@ enum InWaveOfferState {
 /// payments, crashes, partitions, and disk faults are actively in flight.
 pub(super) struct InWaveChaosScheduler {
     rng: StdRng,
-    edges: Vec<(usize, usize, Hash256)>,
+    edges: Vec<(usize, usize, Hash256, Hash256)>,
     update_state: InWaveUpdateState,
     disabled_channels: BTreeSet<(usize, Hash256)>,
     offer_state: InWaveOfferState,
+    conflict_rpc_state: InWaveConflictRpcState,
+    force_close_state: InWaveForceCloseState,
     in_flight_ops: usize,
     gossip_flood_done: bool,
     clock_skew_applied: bool,
     clock_jump_done: bool,
-    conflict_rpc_done: bool,
 }
 
 impl InWaveChaosScheduler {
@@ -228,11 +275,12 @@ impl InWaveChaosScheduler {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x696e_7761_7665_6368);
         let update_tick = rng.random_range(2..=8);
         let offer_tick = rng.random_range(3..=10);
+        let fc_tick = rng.random_range(6..=14);
         Self {
             rng,
             edges: edges
                 .iter()
-                .map(|e| (e.sender, e.receiver, e.channel))
+                .map(|e| (e.sender, e.receiver, e.channel, e.funding_tx))
                 .collect(),
             update_state: InWaveUpdateState::Idle {
                 next_tick: update_tick,
@@ -241,18 +289,34 @@ impl InWaveChaosScheduler {
             offer_state: InWaveOfferState::Idle {
                 next_tick: offer_tick,
             },
+            conflict_rpc_state: InWaveConflictRpcState::Idle,
+            force_close_state: InWaveForceCloseState::Idle { next_tick: fc_tick },
             in_flight_ops: 0,
             gossip_flood_done: false,
             clock_skew_applied: false,
             clock_jump_done: false,
-            conflict_rpc_done: false,
         }
     }
 
-    fn advance(&mut self, driver: &mut Driver, tick: usize, in_flight: usize) -> Result<()> {
+    fn force_close_channel(&self) -> Option<Hash256> {
+        match &self.force_close_state {
+            InWaveForceCloseState::AwaitShutdownReply { channel, .. }
+            | InWaveForceCloseState::AwaitCommitmentConfirmed { channel, .. } => Some(*channel),
+            _ => None,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        driver: &mut Driver,
+        tick: usize,
+        in_flight: usize,
+        payments: &mut [Payment],
+    ) -> Result<()> {
         self.advance_update_channel(driver, tick, in_flight)?;
         self.advance_pending_offer(driver, tick, in_flight)?;
-        self.advance_compound_adversarial(driver, tick, in_flight)?;
+        self.advance_compound_adversarial(driver, tick, in_flight, payments)?;
+        self.advance_force_close(driver, tick, in_flight)?;
         Ok(())
     }
 
@@ -261,6 +325,7 @@ impl InWaveChaosScheduler {
         driver: &mut Driver,
         tick: usize,
         in_flight: usize,
+        payments: &mut [Payment],
     ) -> Result<()> {
         // 1. In-wave Gossip / channel-state broadcast check while payments & Chaos are in flight.
         if !self.gossip_flood_done && (in_flight > 0 || tick >= 12) {
@@ -316,33 +381,379 @@ impl InWaveChaosScheduler {
             driver.coverage.hit("in_wave_clock_skew_jump");
         }
 
-        // 3. Same-tick conflicting RPC burst: SettleInvoice + CancelInvoice on a fresh hold invoice
-        //    while payments & Chaos are active.
-        if !self.conflict_rpc_done && tick >= 8 {
-            if let Some(&(sender, receiver, _)) = self
-                .edges
-                .iter()
-                .find(|&&(s, r, ch)| driver.runtime.channel_online(s, r, &ch))
-            {
-                let _ = sender;
-                self.conflict_rpc_done = true;
-                let pre = Hash256::from(self.rng.random::<[u8; 32]>());
-                let hash: Hash256 = fnn::fiber::HashAlgorithm::CkbHash.hash(pre).into();
-                if driver
-                    .create_public_hold_invoice(receiver, 10_000, hash)
-                    .is_ok()
+        // 3. Same-tick conflicting RPC race: SettleInvoice + CancelInvoice on a REAL active
+        //    non-Expire manual hold TLC in `Received` state, asserting they never BOTH succeed.
+        let current = std::mem::replace(&mut self.conflict_rpc_state, InWaveConflictRpcState::Done);
+        self.conflict_rpc_state = match current {
+            InWaveConflictRpcState::Done => InWaveConflictRpcState::Done,
+            InWaveConflictRpcState::Idle => {
+                if tick < 8 {
+                    InWaveConflictRpcState::Idle
+                } else if let Some((idx, node, hash, pre)) =
+                    payments.iter().enumerate().find_map(|(idx, p)| {
+                        let hold = p.order.hold?;
+                        if !matches!(hold.action, HoldAction::Settle | HoldAction::Cancel) {
+                            return None;
+                        }
+                        let pre = p.preimage?;
+                        if p.hold_reply.is_some()
+                            || !matches!(
+                                p.hold_state,
+                                HoldState::WaitingReceived | HoldState::TriggeredAt(_)
+                            )
+                            || !driver.runtime.node_available(p.order.to)
+                        {
+                            return None;
+                        }
+                        let inv_status = driver
+                            .runtime
+                            .store(p.order.to)
+                            .ok()
+                            .and_then(|s| s.get_invoice_status(&p.hash));
+                        (inv_status == Some(CkbInvoiceStatus::Received))
+                            .then_some((idx, p.order.to, p.hash, pre))
+                    })
                 {
-                    // Dispatch conflicting SettleInvoice & CancelInvoice in the same simulation tick.
-                    let _ = driver.runtime.request(receiver, |reply| {
-                        FiberActorCommand::SettleInvoice(hash, pre, reply)
-                    });
-                    let _ = driver.runtime.request(receiver, |reply| {
-                        FiberActorCommand::CancelInvoice(hash, reply)
-                    });
+                    let settle_first: bool = self.rng.random();
+                    let (settle_rx, cancel_rx) = if settle_first {
+                        let s = driver
+                            .runtime
+                            .request(node, |reply| {
+                                FiberActorCommand::SettleInvoice(hash, pre, reply)
+                            })
+                            .ok();
+                        let c = driver
+                            .runtime
+                            .request(node, |reply| FiberActorCommand::CancelInvoice(hash, reply))
+                            .ok();
+                        (s, c)
+                    } else {
+                        let c = driver
+                            .runtime
+                            .request(node, |reply| FiberActorCommand::CancelInvoice(hash, reply))
+                            .ok();
+                        let s = driver
+                            .runtime
+                            .request(node, |reply| {
+                                FiberActorCommand::SettleInvoice(hash, pre, reply)
+                            })
+                            .ok();
+                        (s, c)
+                    };
+                    payments[idx].hold_state = HoldState::Dispatched(tick);
                     driver.coverage.hit("in_wave_conflicting_rpc");
+                    InWaveConflictRpcState::AwaitReplies {
+                        payment_idx: idx,
+                        node,
+                        hash,
+                        settle_rx,
+                        cancel_rx,
+                        settle_ok: None,
+                        cancel_ok: None,
+                        deadline_tick: tick + 40,
+                    }
+                } else if tick >= 30
+                    && !payments.iter().any(|p| {
+                        matches!(
+                            p.order.hold,
+                            Some(HoldPlan {
+                                action: HoldAction::Settle | HoldAction::Cancel,
+                                ..
+                            })
+                        )
+                    })
+                {
+                    InWaveConflictRpcState::Done
+                } else {
+                    InWaveConflictRpcState::Idle
                 }
             }
-        }
+            InWaveConflictRpcState::AwaitReplies {
+                payment_idx,
+                node,
+                hash,
+                mut settle_rx,
+                mut cancel_rx,
+                mut settle_ok,
+                mut cancel_ok,
+                deadline_tick,
+            } => {
+                if let Some(rx) = settle_rx.as_mut() {
+                    match rx.try_recv() {
+                        Ok(Ok(())) => {
+                            settle_ok = Some(true);
+                            settle_rx = None;
+                        }
+                        Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {
+                            settle_ok = Some(false);
+                            settle_rx = None;
+                        }
+                        Err(oneshot::error::TryRecvError::Empty) => {}
+                    }
+                } else if settle_ok.is_none() {
+                    settle_ok = Some(false);
+                }
+                if let Some(rx) = cancel_rx.as_mut() {
+                    match rx.try_recv() {
+                        Ok(Ok(())) => {
+                            cancel_ok = Some(true);
+                            cancel_rx = None;
+                        }
+                        Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {
+                            cancel_ok = Some(false);
+                            cancel_rx = None;
+                        }
+                        Err(oneshot::error::TryRecvError::Empty) => {}
+                    }
+                } else if cancel_ok.is_none() {
+                    cancel_ok = Some(false);
+                }
+                if settle_ok == Some(true) && cancel_ok == Some(true) {
+                    driver
+                        .coverage
+                        .record_never_violation("never:double_settlement");
+                    bail!(
+                        "in-wave conflicting RPC double-settlement on {} hash={hash}: SettleInvoice and CancelInvoice BOTH succeeded",
+                        NAMES[node]
+                    );
+                }
+                if (settle_ok.is_some() && cancel_ok.is_some()) || tick > deadline_tick {
+                    if settle_ok == Some(true) || cancel_ok == Some(true) {
+                        payments[payment_idx].hold_state = HoldState::Acknowledged;
+                        driver.coverage.hit("in_wave_conflicting_rpc_real_hold_tlc");
+                        InWaveConflictRpcState::Done
+                    } else if tick > deadline_tick {
+                        InWaveConflictRpcState::Done
+                    } else {
+                        InWaveConflictRpcState::Idle
+                    }
+                } else {
+                    InWaveConflictRpcState::AwaitReplies {
+                        payment_idx,
+                        node,
+                        hash,
+                        settle_rx,
+                        cancel_rx,
+                        settle_ok,
+                        cancel_ok,
+                        deadline_tick,
+                    }
+                }
+            }
+        };
+        Ok(())
+    }
+
+    fn advance_force_close(
+        &mut self,
+        driver: &mut Driver,
+        tick: usize,
+        in_flight: usize,
+    ) -> Result<()> {
+        let current = std::mem::replace(&mut self.force_close_state, InWaveForceCloseState::Done);
+        self.force_close_state = match current {
+            InWaveForceCloseState::Done => InWaveForceCloseState::Done,
+            InWaveForceCloseState::Idle { next_tick } => {
+                if driver.runtime.watchtowers.is_none() || tick < next_tick || in_flight == 0 {
+                    InWaveForceCloseState::Idle { next_tick }
+                } else {
+                    let mut total_per_link: std::collections::BTreeMap<(usize, usize), usize> =
+                        std::collections::BTreeMap::new();
+                    let mut online_per_link: std::collections::BTreeMap<(usize, usize), usize> =
+                        std::collections::BTreeMap::new();
+                    for &(s, r, ch, _) in &self.edges {
+                        let key = (s.min(r), s.max(r));
+                        *total_per_link.entry(key).or_default() += 1;
+                        if driver.runtime.channel_online(s, r, &ch) {
+                            *online_per_link.entry(key).or_default() += 1;
+                        }
+                    }
+                    if total_per_link.values().all(|&cnt| cnt < 2) {
+                        InWaveForceCloseState::Done
+                    } else {
+                        let update_ch = match &self.update_state {
+                            InWaveUpdateState::AwaitOverflow { channel, .. }
+                            | InWaveUpdateState::AwaitDisable { channel, .. }
+                            | InWaveUpdateState::AwaitEnable { channel, .. } => Some(*channel),
+                            _ => None,
+                        };
+                        let candidates: Vec<(usize, usize, Hash256, Hash256, bool)> = self
+                            .edges
+                            .iter()
+                            .copied()
+                            .filter_map(|(s, r, ch, ftx)| {
+                                let key = (s.min(r), s.max(r));
+                                if online_per_link.get(&key).copied().unwrap_or(0) < 2
+                                    || self.disabled_channels.contains(&(s, ch))
+                                    || update_ch == Some(ch)
+                                    || !driver.runtime.channel_online(s, r, &ch)
+                                    || !driver.runtime.node_available(s)
+                                    || !driver.runtime.node_available(r)
+                                {
+                                    return None;
+                                }
+                                let has_tlc = driver
+                                    .runtime
+                                    .channel(s, &ch)
+                                    .is_some_and(|st| st.any_tlc_pending());
+                                Some((s, r, ch, ftx, has_tlc))
+                            })
+                            .collect();
+                        let picked = candidates.iter().copied().find(|c| c.4).or_else(|| {
+                            (tick >= next_tick + 12)
+                                .then(|| candidates.first().copied())
+                                .flatten()
+                        });
+                        if let Some((s, r, ch, ftx, _)) = picked {
+                            let (closer, peer) = if self.rng.random() { (s, r) } else { (r, s) };
+                            if let Ok(rx) = driver.runtime.request(closer, |reply| {
+                                FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                                    channel_id: ch,
+                                    command: ChannelCommand::Shutdown(
+                                        fnn::fiber::channel::ShutdownCommand {
+                                            close_script: None,
+                                            fee_rate: None,
+                                            force: true,
+                                        },
+                                        reply,
+                                    ),
+                                })
+                            }) {
+                                driver.runtime.note(format_args!(
+                                    "in-wave mid-flight force-close {}-{} channel={ch}",
+                                    NAMES[closer], NAMES[peer]
+                                ));
+                                InWaveForceCloseState::AwaitShutdownReply {
+                                    closer,
+                                    peer,
+                                    channel: ch,
+                                    funding_tx: ftx,
+                                    rx,
+                                    deadline_tick: tick + 40,
+                                }
+                            } else {
+                                InWaveForceCloseState::Idle {
+                                    next_tick: tick + 4,
+                                }
+                            }
+                        } else {
+                            InWaveForceCloseState::Idle { next_tick }
+                        }
+                    }
+                }
+            }
+            InWaveForceCloseState::AwaitShutdownReply {
+                closer,
+                peer,
+                channel,
+                funding_tx,
+                mut rx,
+                deadline_tick,
+            } => match rx.try_recv() {
+                Ok(Ok(())) => InWaveForceCloseState::AwaitCommitmentConfirmed {
+                    closer,
+                    peer,
+                    channel,
+                    funding_tx,
+                    deadline_tick: tick + 60,
+                },
+                Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {
+                    InWaveForceCloseState::Done
+                }
+                Err(oneshot::error::TryRecvError::Empty) if tick > deadline_tick => {
+                    InWaveForceCloseState::Done
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    InWaveForceCloseState::AwaitShutdownReply {
+                        closer,
+                        peer,
+                        channel,
+                        funding_tx,
+                        rx,
+                        deadline_tick,
+                    }
+                }
+            },
+            InWaveForceCloseState::AwaitCommitmentConfirmed {
+                closer,
+                peer,
+                channel,
+                funding_tx,
+                deadline_tick,
+            } => {
+                if let Some(commitment) = driver.runtime.chain.funding_spend(funding_tx) {
+                    if driver.runtime.chain.commitment_spend(commitment).is_some() {
+                        driver.coverage.hit("in_wave_force_close");
+                        InWaveForceCloseState::Done
+                    } else if let Some(ckb_types::core::tx_pool::TxStatus::Committed(
+                        first_block,
+                        ..,
+                    )) = driver.runtime.chain.tx_status(commitment)
+                    {
+                        if driver.runtime.chain.reorg_committed_tx(commitment) {
+                            InWaveForceCloseState::ReorgHold {
+                                closer,
+                                peer,
+                                commitment,
+                                funding_tx,
+                                first_block,
+                                remine_tick: tick + 3,
+                            }
+                        } else {
+                            driver.coverage.hit("in_wave_force_close");
+                            InWaveForceCloseState::Done
+                        }
+                    } else {
+                        InWaveForceCloseState::Done
+                    }
+                } else if tick > deadline_tick {
+                    InWaveForceCloseState::Done
+                } else {
+                    InWaveForceCloseState::AwaitCommitmentConfirmed {
+                        closer,
+                        peer,
+                        channel,
+                        funding_tx,
+                        deadline_tick,
+                    }
+                }
+            }
+            InWaveForceCloseState::ReorgHold {
+                closer,
+                peer,
+                commitment,
+                funding_tx,
+                first_block,
+                remine_tick,
+            } => {
+                if tick < remine_tick {
+                    InWaveForceCloseState::ReorgHold {
+                        closer,
+                        peer,
+                        commitment,
+                        funding_tx,
+                        first_block,
+                        remine_tick,
+                    }
+                } else {
+                    if driver.runtime.chain.funding_spend(funding_tx).is_none() {
+                        driver.advance_clock_by(10_000);
+                        let _ = driver.runtime.chain.propose_staged_tx(commitment);
+                        let _ = driver.runtime.chain.commit_staged_tx(commitment);
+                        if let Some(ckb_types::core::tx_pool::TxStatus::Committed(remined, ..)) =
+                            driver.runtime.chain.tx_status(commitment)
+                        {
+                            if remined > first_block {
+                                driver.coverage.hit("in_wave_force_close_reorg");
+                            }
+                        }
+                        let _ = driver.scan_onchain([closer, peer]);
+                    }
+                    driver.coverage.hit("in_wave_force_close");
+                    InWaveForceCloseState::Done
+                }
+            }
+        };
         Ok(())
     }
 
@@ -359,10 +770,12 @@ impl InWaveChaosScheduler {
                 if tick < next_tick || (in_flight == 0 && tick < next_tick + 25) {
                     InWaveUpdateState::Idle { next_tick }
                 } else {
+                    let fc_ch = self.force_close_channel();
                     let online_edges: Vec<(usize, usize, Hash256)> = self
                         .edges
                         .iter()
                         .copied()
+                        .filter_map(|(s, r, ch, _)| (fc_ch != Some(ch)).then_some((s, r, ch)))
                         .filter(|&(sender, receiver, channel)| {
                             driver.runtime.channel_online(sender, receiver, &channel)
                                 && !self.disabled_channels.contains(&(sender, channel))
@@ -644,10 +1057,9 @@ impl InWaveChaosScheduler {
                             break;
                         }
                     }
-                    let template_ch = self
-                        .edges
-                        .iter()
-                        .find_map(|&(sender, _, channel)| driver.runtime.channel(sender, &channel));
+                    let template_ch = self.edges.iter().find_map(|&(sender, _, channel, _)| {
+                        driver.runtime.channel(sender, &channel)
+                    });
                     let Some(((from, to), ch_state)) = chosen_pair.zip(template_ch) else {
                         self.offer_state = InWaveOfferState::Idle {
                             next_tick: tick + 5,
@@ -935,6 +1347,51 @@ impl InWaveChaosScheduler {
     }
 
     fn finish(&mut self, driver: &mut Driver) -> Result<()> {
+        if let InWaveForceCloseState::ReorgHold {
+            closer,
+            peer,
+            commitment,
+            funding_tx,
+            ..
+        } = std::mem::replace(&mut self.force_close_state, InWaveForceCloseState::Done)
+        {
+            if driver.runtime.chain.funding_spend(funding_tx).is_none() {
+                driver.advance_clock_by(10_000);
+                let _ = driver.runtime.chain.propose_staged_tx(commitment);
+                let _ = driver.runtime.chain.commit_staged_tx(commitment);
+                let _ = driver.scan_onchain([closer, peer]);
+            }
+        }
+        if let InWaveConflictRpcState::AwaitReplies {
+            node,
+            hash,
+            mut settle_rx,
+            mut cancel_rx,
+            mut settle_ok,
+            mut cancel_ok,
+            ..
+        } = std::mem::replace(&mut self.conflict_rpc_state, InWaveConflictRpcState::Done)
+        {
+            if let Some(rx) = settle_rx.as_mut() {
+                if let Ok(Ok(())) = rx.try_recv() {
+                    settle_ok = Some(true);
+                }
+            }
+            if let Some(rx) = cancel_rx.as_mut() {
+                if let Ok(Ok(())) = rx.try_recv() {
+                    cancel_ok = Some(true);
+                }
+            }
+            if settle_ok == Some(true) && cancel_ok == Some(true) {
+                driver
+                    .coverage
+                    .record_never_violation("never:double_settlement");
+                bail!(
+                    "in-wave conflicting RPC double-settlement on {} hash={hash}: SettleInvoice and CancelInvoice BOTH succeeded",
+                    NAMES[node]
+                );
+            }
+        }
         if self.clock_skew_applied {
             driver.clear_node_clock_skews();
             self.clock_skew_applied = false;
@@ -1230,6 +1687,7 @@ impl Driver {
         let mut last_onchain_state = (0usize, usize::MAX, false);
         let mut nudged_final_delay = false;
         let mut peak = 0;
+        let mut hot_edge_saturated = false;
         let mut faults_during_payment = false;
         let mut max_concurrent_faults = 0usize;
         let mut completed = vec![false; payments.len()];
@@ -1270,6 +1728,7 @@ impl Driver {
                                 amount: order.amountless.then_some(order.amount),
                                 max_parts: Some(max_parts),
                                 max_fee_rate: Some(5),
+                                max_fee_amount: order.max_fee_amount,
                                 custom_records,
                                 tlc_expiry_limit: order.tlc_expiry_limit,
                                 timeout: order.timeout,
@@ -1416,7 +1875,7 @@ impl Driver {
                     !unfinished && !active && self.runtime.node_available(payment.order.from);
             }
             peak = peak.max(in_flight);
-            if in_flight >= MAX_TLC_NUMBER_IN_FLIGHT as usize && tick.is_multiple_of(5) {
+            if !hot_edge_saturated && in_flight >= MAX_TLC_NUMBER_IN_FLIGHT as usize {
                 'sat: for node in 0..self.runtime.peers.len() {
                     let Ok(store) = self.runtime.store(node) else {
                         continue;
@@ -1427,13 +1886,14 @@ impl Driver {
                                 >= MAX_TLC_NUMBER_IN_FLIGHT as usize
                         {
                             self.coverage.hit("swarm_hot_edge_tlc_saturated");
+                            hot_edge_saturated = true;
                             break 'sat;
                         }
                     }
                 }
             }
             if let Some(scheduler) = in_wave_chaos.as_deref_mut() {
-                scheduler.advance(self, tick, in_flight)?;
+                scheduler.advance(self, tick, in_flight, payments)?;
             }
             let (chaos_active_count, chaos_drained) =
                 self.chaos.as_mut().map_or((0usize, true), |chaos| {
@@ -1799,5 +2259,6 @@ fn order(tick: usize, from: usize, kind: Kind, amount: u128) -> Order {
         with_custom_records: false,
         tlc_expiry_limit: None,
         timeout: None,
+        max_fee_amount: None,
     }
 }

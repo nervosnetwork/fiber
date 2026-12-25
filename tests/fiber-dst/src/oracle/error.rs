@@ -30,6 +30,26 @@ const FORBIDDEN_ERROR_PATTERNS: &[(&str, &str)] = &[
         "lock poisoned",
         "unexpected poisoned mutex in production store or registry",
     ),
+    (
+        "invalid watch channel signing keys",
+        "watchtower store rejected internal watch channel signing keys",
+    ),
+    (
+        "invalid remote settlement signing keys",
+        "watchtower store rejected internal remote settlement signing keys",
+    ),
+    (
+        "invalid local settlement signing keys",
+        "watchtower store rejected internal local settlement signing keys",
+    ),
+    (
+        "Failed to retain remote settlement",
+        "watchtower failed to persist pending remote settlement snapshot",
+    ),
+    (
+        "CreatePreimage with wrong preimage",
+        "internal actor submitted mismatched preimage to watchtower",
+    ),
 ];
 
 /// Collected `ERROR` event captured during a single deterministic simulation run.

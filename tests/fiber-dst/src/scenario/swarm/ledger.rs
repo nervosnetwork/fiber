@@ -573,7 +573,12 @@ impl<'a> Ledger<'a> {
                 );
             }
 
-            // Per-endpoint (or shared-watchtower combined) lock-script payout check for CKB channels.
+            ensure!(
+                states[0].funding_udt_type_script == states[1].funding_udt_type_script,
+                "Ledger::audit_close: endpoints disagree on funding_udt_type_script for channel {}",
+                edge.channel
+            );
+            // Per-endpoint (or shared-watchtower combined) lock-script payout check for CKB & UDT channels.
             if states[0].funding_udt_type_script.is_none() {
                 if driver.is_shared_external_watchtower() {
                     let wallet_lock = crate::chain::SimulatedChain::wallet_lock_script(
@@ -651,6 +656,200 @@ impl<'a> Ledger<'a> {
                                 .record_never_violation("never:balance_conservation_violation");
                             anyhow::bail!(
                                 "Ledger::audit_close: per-endpoint payout mismatch for node {} channel {} commitment={commitment}: net_payout={net_payout} expected={expected}",
+                                NAMES[node],
+                                edge.channel
+                            );
+                        }
+                    }
+                }
+            } else if let Some(udt_type) = states[0].funding_udt_type_script.as_ref() {
+                let decode_udt = |output: &ckb_types::packed::CellOutput, data: &[u8]| -> u128 {
+                    if output.type_().to_opt().as_ref() != Some(udt_type) {
+                        return 0;
+                    }
+                    data.get(..16)
+                        .and_then(|slice| <[u8; 16]>::try_from(slice).ok())
+                        .map(u128::from_le_bytes)
+                        .unwrap_or(0)
+                };
+                let commit_udt_outputs: u128 = commit_tx
+                    .outputs()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, output)| {
+                        let data = commit_tx
+                            .outputs_data()
+                            .get(idx)
+                            .map(|d| d.raw_data().to_vec())
+                            .unwrap_or_default();
+                        decode_udt(&output, &data)
+                    })
+                    .sum();
+                let mut external_udt_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
+                let mut total_external_udt = 0u128;
+                for &tx_hash in &settlements {
+                    let tx = driver
+                        .runtime
+                        .chain
+                        .confirmed_transaction(tx_hash)
+                        .with_context(|| {
+                            format!("missing settlement tx {tx_hash} for UDT audit")
+                        })?;
+                    let mut tx_in_udt = 0u128;
+                    for input_pt in tx.input_pts_iter() {
+                        let prev_tx: Hash256 = input_pt.tx_hash().into();
+                        let prev_idx: u32 = input_pt.index().unpack();
+                        let prev_view = driver
+                            .runtime
+                            .chain
+                            .confirmed_transaction(prev_tx)
+                            .with_context(|| format!("missing prev tx {prev_tx} for UDT audit"))?;
+                        let prev_out = prev_view
+                            .outputs()
+                            .get(prev_idx as usize)
+                            .with_context(|| format!("missing prev output {prev_tx}:{prev_idx}"))?;
+                        let prev_data = prev_view
+                            .outputs_data()
+                            .get(prev_idx as usize)
+                            .map(|d| d.raw_data().to_vec())
+                            .unwrap_or_default();
+                        let amt = decode_udt(&prev_out, &prev_data);
+                        tx_in_udt = tx_in_udt.saturating_add(amt);
+                        if !tx_set.contains(&prev_tx) && amt > 0 {
+                            let lock_hash: [u8; 32] = prev_out
+                                .lock()
+                                .calc_script_hash()
+                                .as_slice()
+                                .try_into()
+                                .expect("32-byte script hash");
+                            *external_udt_by_lock.entry(lock_hash).or_default() += amt;
+                            total_external_udt = total_external_udt.saturating_add(amt);
+                        }
+                    }
+                    let tx_out_udt: u128 = tx
+                        .outputs()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, output)| {
+                            let data = tx
+                                .outputs_data()
+                                .get(idx)
+                                .map(|d| d.raw_data().to_vec())
+                                .unwrap_or_default();
+                            decode_udt(&output, &data)
+                        })
+                        .sum();
+                    if tx_out_udt != tx_in_udt {
+                        driver
+                            .coverage
+                            .record_never_violation("never:balance_conservation_violation");
+                        anyhow::bail!(
+                            "Ledger::audit_close: UDT settlement tx {tx_hash} conservation violated (in={tx_in_udt} != out={tx_out_udt}) on channel {}",
+                            edge.channel
+                        );
+                    }
+                }
+                let mut terminal_udt_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
+                let mut total_terminal_udt = 0u128;
+                for &tx_hash in &tx_set {
+                    let tx = driver
+                        .runtime
+                        .chain
+                        .confirmed_transaction(tx_hash)
+                        .with_context(|| format!("missing lineage tx {tx_hash} for UDT audit"))?;
+                    for (idx, output) in tx.outputs().into_iter().enumerate() {
+                        if consumed_internal.contains(&(tx_hash, idx as u32)) {
+                            continue;
+                        }
+                        let data = tx
+                            .outputs_data()
+                            .get(idx)
+                            .map(|d| d.raw_data().to_vec())
+                            .unwrap_or_default();
+                        let amt = decode_udt(&output, &data);
+                        if amt > 0 {
+                            let lock_hash: [u8; 32] = output
+                                .lock()
+                                .calc_script_hash()
+                                .as_slice()
+                                .try_into()
+                                .expect("32-byte script hash");
+                            *terminal_udt_by_lock.entry(lock_hash).or_default() += amt;
+                            total_terminal_udt = total_terminal_udt.saturating_add(amt);
+                        }
+                    }
+                }
+                let expected_global_udt = commit_udt_outputs.saturating_add(total_external_udt);
+                if total_terminal_udt != expected_global_udt {
+                    driver
+                        .coverage
+                        .record_never_violation("never:balance_conservation_violation");
+                    anyhow::bail!(
+                        "Ledger::audit_close: global UDT conservation mismatch on channel {} commitment={commitment}: terminal={total_terminal_udt} != expected={expected_global_udt}",
+                        edge.channel
+                    );
+                }
+                if driver.is_shared_external_watchtower() {
+                    let wallet_lock = crate::chain::SimulatedChain::wallet_lock_script(
+                        fnn::fiber::Privkey::from([0x57; 32]),
+                    );
+                    let lock_hash: [u8; 32] = wallet_lock
+                        .calc_script_hash()
+                        .as_slice()
+                        .try_into()
+                        .expect("32-byte script hash");
+                    let received = terminal_udt_by_lock.get(&lock_hash).copied().unwrap_or(0);
+                    let contributed = external_udt_by_lock.get(&lock_hash).copied().unwrap_or(0);
+                    let Some(net_udt) = received.checked_sub(contributed) else {
+                        driver
+                            .coverage
+                            .record_never_violation("never:balance_conservation_violation");
+                        anyhow::bail!(
+                            "Ledger::audit_close: shared watchtower UDT payout underflowed (received={received} < contributed={contributed}) on channel {}",
+                            edge.channel
+                        );
+                    };
+                    let expected_total =
+                        self.balances[edge_index][0].saturating_add(self.balances[edge_index][1]);
+                    if net_udt != expected_total {
+                        driver
+                            .coverage
+                            .record_never_violation("never:balance_conservation_violation");
+                        anyhow::bail!(
+                            "Ledger::audit_close: shared watchtower UDT payout mismatch on channel {} commitment={commitment}: net_udt={net_udt} != expected_total={expected_total}",
+                            edge.channel
+                        );
+                    }
+                } else {
+                    for (side, &node) in endpoints.iter().enumerate() {
+                        let wallet_lock = crate::chain::SimulatedChain::wallet_lock_script(
+                            fnn::fiber::Privkey::from([(node + 1) as u8; 32]),
+                        );
+                        let lock_hash: [u8; 32] = wallet_lock
+                            .calc_script_hash()
+                            .as_slice()
+                            .try_into()
+                            .expect("32-byte script hash");
+                        let received = terminal_udt_by_lock.get(&lock_hash).copied().unwrap_or(0);
+                        let contributed =
+                            external_udt_by_lock.get(&lock_hash).copied().unwrap_or(0);
+                        let Some(net_udt) = received.checked_sub(contributed) else {
+                            driver
+                                .coverage
+                                .record_never_violation("never:balance_conservation_violation");
+                            anyhow::bail!(
+                                "Ledger::audit_close: node {} UDT payout underflowed (received={received} < contributed={contributed}) on channel {}",
+                                NAMES[node],
+                                edge.channel
+                            );
+                        };
+                        let expected = self.balances[edge_index][side];
+                        if net_udt != expected {
+                            driver
+                                .coverage
+                                .record_never_violation("never:balance_conservation_violation");
+                            anyhow::bail!(
+                                "Ledger::audit_close: per-endpoint UDT payout mismatch for node {} channel {} commitment={commitment}: net_udt={net_udt} != expected={expected}",
                                 NAMES[node],
                                 edge.channel
                             );

@@ -14,7 +14,7 @@ use fnn::watchtower::{WatchtowerMessage, WatchtowerStore};
 
 use super::faults::Fault;
 use super::{domain_rng, receive, Driver};
-use crate::host::{FrameDelay, FrameLoss, NAMES};
+use crate::host::{FrameLoss, NAMES};
 use crate::tower::{Tower, TowerMode, TowerRpcFault};
 
 impl Driver {
@@ -213,11 +213,72 @@ impl Driver {
     }
 
     pub(super) fn watchtower_superseded(&mut self) -> Result<()> {
-        self.start_watchtowers([0, 1])?;
-        let channel = self.open_channel()?;
+        self.watchtower_superseded_between(
+            0,
+            1,
+            [
+                Hash256::from([20; 32]),
+                Hash256::from([21; 32]),
+                Hash256::from([22; 32]),
+            ],
+        )
+    }
+
+    pub(super) fn run_seeded_superseded_multi_tlc_probe(&mut self, seed: u64) -> Result<()> {
+        use rand::seq::IndexedRandom;
+        use rand::Rng;
+
+        let mut rng = domain_rng(seed, b"supersed");
+        if !rng.random_bool(0.5) {
+            return Ok(());
+        }
+        let n_peers = self.runtime.peers.len();
+        let mut pairs = Vec::new();
+        for u in 0..n_peers {
+            if self.runtime.lsp_node == Some(u) || !self.runtime.node_available(u) {
+                continue;
+            }
+            for v in 0..n_peers {
+                if u != v
+                    && self.runtime.lsp_node != Some(v)
+                    && self.runtime.node_available(v)
+                    && self.runtime.link(u, v)
+                {
+                    pairs.push((u, v));
+                }
+            }
+        }
+        let Some(&(a, b)) = pairs.choose(&mut rng) else {
+            return Ok(());
+        };
+        let preimages = [
+            Hash256::from(rng.random::<[u8; 32]>()),
+            Hash256::from(rng.random::<[u8; 32]>()),
+            Hash256::from(rng.random::<[u8; 32]>()),
+        ];
+        self.watchtower_superseded_between(a, b, preimages)
+    }
+
+    fn watchtower_superseded_between(
+        &mut self,
+        a: usize,
+        b: usize,
+        [pre0, pre1, pre2]: [Hash256; 3],
+    ) -> Result<()> {
+        self.start_watchtowers([a, b])?;
+        let channel = self
+            .open_between(
+                a,
+                b,
+                super::FUNDING_AMOUNT,
+                0,
+                false,
+                super::funding::OpeningFault::None,
+            )?
+            .channel;
         let from = self
             .runtime
-            .channel(0, &channel)
+            .channel(a, &channel)
             .context("missing opener channel state")?;
         let funding = from
             .get_funding_transaction_outpoint()
@@ -274,92 +335,81 @@ impl Driver {
             Ok(())
         };
 
-        let pre0 = Hash256::from([20; 32]);
-        let pre1 = Hash256::from([21; 32]);
-        let pre2 = Hash256::from([22; 32]);
         let amount0 = 400 * 100_000_000;
         let amount1 = 1_000 * 100_000_000;
         let amount2 = 500 * 100_000_000;
-        let (p0, inv0) = add_invoice(self, 0, pre0, false, amount0)?;
-        let (p1, inv1) = add_invoice(self, 1, pre1, false, amount1)?;
-        let (p2, inv2) = add_invoice(self, 0, pre2, false, amount2)?;
+        let (p0, inv0) = add_invoice(self, a, pre0, false, amount0)?;
+        let (p1, inv1) = add_invoice(self, b, pre1, false, amount1)?;
+        let (p2, inv2) = add_invoice(self, a, pre2, false, amount2)?;
 
         // First commit hold invoice p0 (B->A) cleanly so A can reveal pre0 after force close.
-        send_direct(self, 1, 0, inv0, amount0, p0)?;
+        send_direct(self, b, a, inv0, amount0, p0)?;
         self.until("baseline hold invoice p0 committed on both sides", |s| {
-            let received = s.runtime.nodes.borrow()[0]
+            let received = s.runtime.nodes.borrow()[a]
                 .node
                 .as_ref()
                 .and_then(|node| node.store.get_invoice_status(&p0))
                 == Some(CkbInvoiceStatus::Received);
-            let [a, b] = [0, 1].map(|n| s.runtime.channel(n, &channel));
+            let [sa, sb] = [a, b].map(|n| s.runtime.channel(n, &channel));
             Ok((received
-                && a.zip(b)
-                    .is_some_and(|(a, b)| !a.tlc_state.waiting_ack && !b.tlc_state.waiting_ack))
+                && sa.zip(sb).is_some_and(|(sa, sb)| {
+                    !sa.tlc_state.waiting_ack && !sb.tlc_state.waiting_ack
+                }))
             .then_some(()))
         })?;
 
-        // Delay A's CommitmentSignedV2 for the next round (frame after AddTlc) so the link stays
-        // up while A is waiting_ack on variant 1 ([p0, p1]) and B concurrently commits p2 (B->A).
-        let delay_cs = Fault::DelayPeerFrame {
-            from: 0,
-            to: 1,
-            rule: FrameDelay {
-                after: 1,
-                duration: Duration::from_secs(5),
-            },
+        // Blackhole A's CommitmentSignedV2 for this channel so the link stays up while A is
+        // waiting_ack on variant 1 ([p0, p1]) and B concurrently commits p2 (B->A).
+        let hold_cs = Fault::BlackholePeer {
+            from: a,
+            to: b,
+            matcher: crate::host::FrameMatcher::channel(
+                crate::host::FrameKindFilter::CommitmentSignedV2,
+                channel,
+            ),
         }
         .inject(&mut self.runtime)?;
-        send_direct(self, 0, 1, inv1, amount1, p1)?;
-        self.until(
-            "A signs variant 1 while CommitmentSignedV2 is delayed in transit",
-            |s| {
-                let a_waiting = s.runtime.channel(0, &channel).is_some_and(|state| {
-                    state.tlc_state.waiting_ack
-                        && state.tlc_state.all_tlcs().any(|tlc| tlc.payment_hash == p1)
-                });
-                Ok((delay_cs.hit(&s.runtime) && a_waiting).then_some(()))
-            },
-        )?;
+        send_direct(self, a, b, inv1, amount1, p1)?;
+        self.until("A signs variant 1 while CommitmentSignedV2 is held", |s| {
+            let a_waiting = s.runtime.channel(a, &channel).is_some_and(|state| {
+                state.tlc_state.waiting_ack
+                    && state.tlc_state.all_tlcs().any(|tlc| tlc.payment_hash == p1)
+            });
+            Ok((hold_cs.hit(&s.runtime) && a_waiting).then_some(()))
+        })?;
 
-        // Send p2 in the reverse direction (B->A) while A's variant-1 CS is still delayed.
-        // Once A accepts B's CommitmentSignedV2 for p2, p2 enters A's remote commitment
-        // state, changing A's pending round settlement for B from [p0, p1] to [p0, p1, p2].
-        send_direct(self, 1, 0, inv2, amount2, p2)?;
-        self.until(
-            "A commits incoming p2 while variant-1 CS is still delayed",
-            |s| {
-                Ok(s.runtime
-                    .channel(0, &channel)
-                    .is_some_and(|state| {
-                        state.tlc_state.all_tlcs().any(|tlc| tlc.payment_hash == p2)
-                    })
-                    .then_some(()))
-            },
-        )?;
-        delay_cs.heal(&mut self.runtime);
+        // Send p2 in the reverse direction (B->A) while A's variant-1 CS is still held.
+        send_direct(self, b, a, inv2, amount2, p2)?;
+        self.until("A commits incoming p2 while variant-1 CS is held", |s| {
+            Ok(s.runtime
+                .channel(a, &channel)
+                .is_some_and(|state| state.tlc_state.all_tlcs().any(|tlc| tlc.payment_hash == p2))
+                .then_some(()))
+        })?;
+        hold_cs.heal(&mut self.runtime);
 
         let drop_ack = Fault::DropPeerFrame {
-            from: 1,
-            to: 0,
+            from: b,
+            to: a,
             rule: FrameLoss::RevokeAndAck(channel),
         }
         .inject(&mut self.runtime)?;
-        self.runtime.reset_link(0, 1);
+        self.runtime.reset_link(a, b);
 
         self.until(
             "A resigns the round with variant 2 and B's RevokeAndAckV2 is dropped",
             |s| {
-                let b_committed = s.runtime.channel(1, &channel).is_some_and(|state| {
+                let b_committed = s.runtime.channel(b, &channel).is_some_and(|state| {
                     state.tlc_state.all_tlcs().any(|tlc| tlc.payment_hash == p1)
                 });
                 Ok((drop_ack.hit(&s.runtime) && b_committed).then_some(()))
             },
         )?;
-        self.runtime.partition(0, 1, false);
+        self.runtime.partition(a, b, false);
         drop_ack.heal(&mut self.runtime);
 
-        let tower_a = self.tower(0)?.clone();
+        let tower_a = self.server_tower(a)?.clone();
+        let owner_a = self.tower_owner_node_id(a);
         let superseded_count = self.until(
             "A watchtower records superseded settlement variant for the round",
             |_| {
@@ -368,7 +418,7 @@ impl Driver {
                     .as_ref()
                     .map(|store| {
                         store
-                            .get_superseded_remote_settlements(&NodeId::local(), &channel)
+                            .get_superseded_remote_settlements(&owner_a, &channel)
                             .len()
                     })
                     .unwrap_or(0);
@@ -377,43 +427,45 @@ impl Driver {
         )?;
         let a_state = self
             .runtime
-            .channel(0, &channel)
+            .channel(a, &channel)
             .context("missing A channel state")?;
         ensure!(
             a_state.tlc_state.waiting_ack && !a_state.session.superseded_settlements.is_empty(),
             "A did not retain superseded settlement while awaiting ACK"
         );
+        self.coverage.hit("swarm_superseded_same_number_commitment");
         self.runtime.note(format_args!(
             "watchtower recorded superseded settlement count={superseded_count} channel={channel}"
         ));
 
-        // B force-closes with variant 2 ([p0, p1, p2]) while A still holds both
-        // variant 1 (superseded) and variant 2 (pending) for the same round.
-        let commitment = self.confirm_force_close(channel, 1, 0)?;
+        let commitment = self.confirm_force_close(channel, b, a)?;
         ensure!(self.runtime.chain.confirmed_spend(&funding) == Some(commitment));
 
-        // Settle p0 on-chain by revealing pre0 on A (whose watchtower holds the superseded
-        // variants), and let p1 and p2 time out on-chain after advancing the virtual clock.
-        self.reveal_preimage(0, p0, pre0)?;
+        self.reveal_preimage(a, p0, pre0)?;
         self.until(
             "watchtower settles fulfilled TLC p0 on superseded round",
             |s| {
                 if s.runtime.elapsed().as_millis().is_multiple_of(50) {
-                    s.scan_onchain([0, 1])?;
+                    s.scan_onchain([a, b])?;
                 }
-                let fulfilled = s.runtime.nodes.borrow()[0]
+                let fulfilled = s.runtime.nodes.borrow()[a]
                     .node
                     .as_ref()
                     .and_then(|node| node.store.get_invoice_status(&p0))
                     == Some(CkbInvoiceStatus::Paid)
-                    && s.runtime.payment_status(1, p0) == Some(PaymentStatus::Success);
+                    && s.runtime.payment_status(b, p0) == Some(PaymentStatus::Success);
                 Ok(fulfilled.then_some(()))
             },
         )?;
+        ensure!(
+            self.runtime.chain.commitment_spend(commitment).is_some()
+                && !self.runtime.chain.commitment_settled(commitment),
+            "p0 preimage claim did not leave successor commitment cell for pending p1/p2"
+        );
 
         let max_expiry = self
             .runtime
-            .channel(0, &channel)
+            .channel(a, &channel)
             .context("missing A closed channel")?
             .tlc_state
             .all_tlcs()
@@ -423,35 +475,42 @@ impl Driver {
             .context("missing p1/p2 TLCs on A")?;
         self.advance_clock_past(max_expiry);
 
-        let spend = self.finish_onchain_close([0, 1], channel, commitment)?;
+        let spend = self.finish_onchain_close([a, b], channel, commitment)?;
+        ensure!(
+            self.runtime.chain.commitment_settled(commitment),
+            "chained multi-TLC timeout sweep did not settle successor commitment cell"
+        );
         self.until(
             "both endpoints reconcile timed-out TLCs on superseded round",
             |s| {
                 Ok(
-                    (s.runtime.payment_status(0, p1) == Some(PaymentStatus::Failed)
-                        && s.runtime.payment_status(1, p2) == Some(PaymentStatus::Failed))
+                    (s.runtime.payment_status(a, p1) == Some(PaymentStatus::Failed)
+                        && s.runtime.payment_status(b, p2) == Some(PaymentStatus::Failed))
                     .then_some(()),
                 )
             },
         )?;
         ensure!(
-            self.runtime.nodes.borrow()[1]
+            self.runtime.nodes.borrow()[b]
                 .node
                 .as_ref()
                 .and_then(|node| node.store.get_invoice_status(&p1))
                 != Some(CkbInvoiceStatus::Paid)
-                && self.runtime.nodes.borrow()[0]
+                && self.runtime.nodes.borrow()[a]
                     .node
                     .as_ref()
                     .and_then(|node| node.store.get_invoice_status(&p2))
                     != Some(CkbInvoiceStatus::Paid),
             "timed-out invoice was marked Paid"
         );
-        for node in [0, 1] {
+        for node in [a, b] {
             let store = self.runtime.store(node)?;
             fnn::simulation::verify_payment_hash_index(&store)
                 .map_err(|error| anyhow::anyhow!("{} payment-hash index: {error}", NAMES[node]))?;
         }
+        self.runtime.repair(a, b, false);
+        self.coverage
+            .hit("swarm_multi_tlc_chained_onchain_settlement");
         self.runtime.note(format_args!(
             "watchtower settled superseded-round commitment={commitment} spend={spend}"
         ));

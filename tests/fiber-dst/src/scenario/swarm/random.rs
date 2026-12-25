@@ -540,8 +540,8 @@ impl Driver {
                 };
                 let hot_link = hot_edge.map(|(u, v, _)| link(u, v));
                 let hot_count = hot_edge.map_or(0, |(_, _, ch_cnt)| {
-                    (fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize * ch_cnt + 15)
-                        .min(planned_orders / 2)
+                    (fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize * ch_cnt + 25)
+                        .min(planned_orders.saturating_sub(24))
                 });
                 osc_pair = edges
                     .iter()
@@ -560,7 +560,12 @@ impl Driver {
                     {
                         hot_edge_indices.insert(index);
                         let amount = workload.random_range(100_000..300_000);
-                        order(index / submit_rate, hot_from, hot_to, Kind::Direct, amount)
+                        let mut p =
+                            order(index / submit_rate, hot_from, hot_to, Kind::Direct, amount);
+                        // Forbid 2-hop/3-hop detours (all relays charge RELAY_FEE_PPM=1000) so
+                        // hot-edge orders genuinely saturate `MAX_TLC_NUMBER_IN_FLIGHT = 125`.
+                        p.max_fee_amount = Some(0);
+                        p
                     } else if high_tier && workload.random_ratio(4, 5) {
                         let (from, to) = direct[index % direct.len()];
                         let amount = workload.random_range(100_000..1_000_000);
@@ -758,18 +763,47 @@ impl Driver {
                             .iter()
                             .enumerate()
                             .filter_map(|(idx, o)| {
-                                (o.kind == Kind::Direct && o.hold.is_none()).then_some(idx)
+                                (o.kind == Kind::Direct
+                                    && o.hold.is_none()
+                                    && !osc_indices.contains(&idx)
+                                    && edges
+                                        .iter()
+                                        .any(|e| e.sender == o.from && e.receiver == o.to))
+                                .then_some(idx)
                             })
                             .collect();
+                        if direct_candidates.is_empty() {
+                            direct_candidates = orders
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, o)| {
+                                    (o.kind == Kind::Direct
+                                        && o.hold.is_none()
+                                        && !osc_indices.contains(&idx))
+                                    .then_some(idx)
+                                })
+                                .collect();
+                        }
                         direct_candidates.shuffle(&mut hold_rng);
-                        for idx in direct_candidates {
+                        for (early_assigned, idx) in direct_candidates.into_iter().enumerate() {
                             if direct_count >= min_direct_per_action {
                                 break;
                             }
+                            let immediate_trigger = action == HoldAction::Expire
+                                || (concurrency_tier == ConcurrencyTier::Normal
+                                    && early_assigned < 2);
                             orders[idx].hold = Some(HoldPlan {
                                 action,
-                                delay_ticks: hold_rng.random_range(2..=10),
-                                release_after_tick: release_barrier_tick,
+                                delay_ticks: if immediate_trigger {
+                                    2
+                                } else {
+                                    hold_rng.random_range(2..=10)
+                                },
+                                release_after_tick: if immediate_trigger {
+                                    None
+                                } else {
+                                    release_barrier_tick
+                                },
                             });
                             direct_count += 1;
                         }
@@ -1135,6 +1169,7 @@ impl Driver {
             self.run_seeded_funding_reorg_probe(seed)?;
             self.run_seeded_external_funding_input_spent_probe(seed)?;
             self.run_seeded_mutual_shutdown_race_probe(seed)?;
+            self.run_seeded_superseded_multi_tlc_probe(seed)?;
         }
         // Pillar 4 Global Oracles: Failed-Op Atomicity + Resource & Lifecycle invariants.
         crate::oracle::FailedOpAtomicityOracle::audit(&self.runtime, &self.coverage)?;
@@ -1601,6 +1636,7 @@ fn order(tick: usize, from: usize, to: usize, kind: Kind, amount: u128) -> Order
         with_custom_records: false,
         tlc_expiry_limit: None,
         timeout: None,
+        max_fee_amount: None,
     }
 }
 
