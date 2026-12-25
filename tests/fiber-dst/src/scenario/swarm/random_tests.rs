@@ -26,7 +26,7 @@ fn swarm_samples_each_tower_skew_and_metadata_combination() {
         })
         .collect();
 
-    assert_eq!(combinations.len(), 2 * 2 * 4, "{combinations:?}");
+    assert_eq!(combinations.len(), 2 * 2 * 5, "{combinations:?}");
 }
 
 #[test]

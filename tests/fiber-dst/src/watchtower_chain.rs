@@ -503,23 +503,31 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
             .txs
             .get(&Hash256::from(hash))
             .and_then(|record| {
-                let TxStatus::Committed(block, ref hash, index) = record.tx_status else {
-                    return None;
+                let tx_status = match &record.tx_status {
+                    TxStatus::Committed(block, block_hash, index) => {
+                        if visible_tip.is_some_and(|tip_num| *block > tip_num) {
+                            return None;
+                        }
+                        ckb_jsonrpc_types::TxStatus::committed(
+                            (*block).into(),
+                            block_hash.clone(),
+                            (*index).into(),
+                        )
+                    }
+                    TxStatus::Pending => ckb_jsonrpc_types::TxStatus::pending(),
+                    TxStatus::Proposed => ckb_jsonrpc_types::TxStatus::proposed(),
+                    TxStatus::Rejected(reason) => {
+                        ckb_jsonrpc_types::TxStatus::rejected(reason.clone())
+                    }
+                    TxStatus::Unknown => return None,
                 };
-                if visible_tip.is_some_and(|tip_num| block > tip_num) {
-                    return None;
-                }
                 Some(TransactionWithStatusResponse {
                     transaction: record.transaction.clone().map(|tx| {
                         ckb_jsonrpc_types::ResponseFormat::json(
                             ckb_jsonrpc_types::TransactionView::from(tx),
                         )
                     }),
-                    tx_status: ckb_jsonrpc_types::TxStatus::committed(
-                        block.into(),
-                        hash.clone(),
-                        index.into(),
-                    ),
+                    tx_status,
                     cycles: None,
                     time_added_to_pool: None,
                     fee: None,

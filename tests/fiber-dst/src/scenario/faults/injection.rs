@@ -38,6 +38,7 @@ pub(in crate::scenario) enum Fault {
     WatchtowerSqlite {
         node: usize,
         fault: DiskFault,
+        batch: Option<BatchTarget>,
     },
     TowerRpc {
         node: usize,
@@ -252,8 +253,15 @@ impl Fault {
                 }
                 Injection::Sqlite { node, fault }
             }
-            Self::WatchtowerSqlite { node, fault } => {
-                harness.watchtower_disks[node].arm(fault);
+            Self::WatchtowerSqlite {
+                node,
+                fault,
+                ref batch,
+            } => {
+                match batch {
+                    Some(target) => harness.watchtower_disks[node].arm_batch(fault, target.clone()),
+                    None => harness.watchtower_disks[node].arm(fault),
+                }
                 Injection::WatchtowerSqlite { node, fault }
             }
             Self::TowerRpc { node, ref fault } => {
@@ -686,7 +694,9 @@ impl Injection {
             }
             Self::WatchtowerSqlite { node, fault } => {
                 if harness.watchtower_disks[node].fatal_hit() == Some(fault) {
+                    let _ = harness.watchtower_disks[node].begin_power_loss();
                     harness.crash_watchtower(node);
+                    let _ = harness.watchtower_disks[node].complete_power_loss();
                     harness.watchtower_disks[node].clear();
                     harness.restart_watchtower(node);
                 } else if harness.watchtower_disks[node].fatal_hit().is_none() {

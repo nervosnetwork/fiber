@@ -133,6 +133,7 @@ fn batch_write_index(kind: BatchWrite) -> usize {
         BatchWrite::HoldTlc => 2,
         BatchWrite::Preimage => 3,
         BatchWrite::PaymentSession => 4,
+        BatchWrite::AttemptIndex => 5,
     }
 }
 
@@ -143,6 +144,7 @@ fn batch_label_index(label: &str) -> Option<usize> {
         "sqlite-batch-hold-tlc" => Some(2),
         "sqlite-batch-preimage" => Some(3),
         "sqlite-batch-payment-session" => Some(4),
+        "sqlite-batch-attempt-index" => Some(5),
         _ => None,
     }
 }
@@ -261,14 +263,16 @@ pub(in crate::scenario) enum BatchWrite {
     HoldTlc,
     Preimage,
     PaymentSession,
+    AttemptIndex,
 }
 
 pub(in crate::scenario) fn metadata_batch_write(seed: u64) -> BatchWrite {
-    const METADATA: [BatchWrite; 4] = [
+    const METADATA: [BatchWrite; 5] = [
         BatchWrite::InvoiceStatus,
         BatchWrite::HoldTlc,
         BatchWrite::Preimage,
         BatchWrite::PaymentSession,
+        BatchWrite::AttemptIndex,
     ];
     METADATA[domain_rng(seed, b"metawave").random_range(0..METADATA.len())]
 }
@@ -279,7 +283,7 @@ struct PaymentWave {
     cut_hits: usize,
     point_hits: [usize; PAYMENT_POINTS.len()],
     batch_kinds: Vec<(BatchWrite, DiskFault)>,
-    batch_hits: [usize; 5],
+    batch_hits: [usize; 6],
     batch_cooldown_until: [Duration; 5],
     close_points: Vec<ProtocolPoint>,
 }
@@ -419,10 +423,11 @@ impl Chaos {
             BatchWrite::InvoiceStatus,
             BatchWrite::Preimage,
             BatchWrite::Channel,
+            BatchWrite::AttemptIndex,
         ];
         rest_batches.retain(|&kind| kind != primary_meta);
         rest_batches.shuffle(&mut metadata_rng);
-        let mut batch_kinds = Vec::with_capacity(5);
+        let mut batch_kinds = Vec::with_capacity(6);
         batch_kinds.push((
             primary_meta,
             BATCH_FAULTS[metadata_rng.random_range(0..BATCH_FAULTS.len())],
@@ -458,7 +463,7 @@ impl Chaos {
             cut_hits: 0,
             point_hits: [0; PAYMENT_POINTS.len()],
             batch_kinds,
-            batch_hits: [0; 5],
+            batch_hits: [0; 6],
             batch_cooldown_until: [Duration::ZERO; 5],
             close_points,
         });
@@ -1166,7 +1171,15 @@ impl Chaos {
                             .as_ref()
                             .is_some_and(|towers| towers[cut.node].mode == TowerMode::External)
                     {
-                        harness.crash_watchtower(cut.node);
+                        let power_loss = self.rng.random_ratio(2, 5);
+                        if power_loss && cut.node < harness.watchtower_disks.len() {
+                            let _ = harness.watchtower_disks[cut.node].begin_power_loss();
+                            harness.crash_watchtower(cut.node);
+                            let _ = harness.watchtower_disks[cut.node].complete_power_loss();
+                            coverage.hit("chaos:watchtower-power-loss-wal-crash");
+                        } else {
+                            harness.crash_watchtower(cut.node);
+                        }
                         harness.restart_watchtower(cut.node);
                     } else {
                         self.crash(harness, coverage, cut.node, now)?;
@@ -1715,14 +1728,42 @@ impl Chaos {
                 .choose(rng)
                 .expect("non-empty servers");
             let length = rng.random_range(120..=260);
+            let wt_fault = match rng.random_range(0..6) {
+                0 => DiskFault::Busy,
+                1 => DiskFault::Locked,
+                2 => DiskFault::WriteIo,
+                3 => DiskFault::TornWrite,
+                4 => DiskFault::DiskFull,
+                _ => DiskFault::SyncIo,
+            };
+            let wt_batch = if matches!(wt_fault, DiskFault::Busy | DiskFault::Locked)
+                || rng.random_bool(0.5)
+            {
+                None
+            } else {
+                let prefix = match rng.random_range(0..3) {
+                    0 => fnn::fiber_types::schema::WATCHTOWER_CHANNEL_PREFIX,
+                    1 => fnn::fiber_types::schema::WATCHTOWER_PREIMAGE_PREFIX,
+                    _ => fnn::fiber_types::schema::WATCHTOWER_NUMBERED_SETTLEMENT_PREFIX,
+                };
+                Some(BatchTarget {
+                    put_prefix: Some(vec![prefix]),
+                    delete_prefix: None,
+                })
+            };
             harness.note(format_args!(
-                "chaos watchtower-sqlite {} Busy duration={length}ms",
-                NAMES[server]
+                "chaos watchtower-sqlite {} {wt_fault:?} batch={} duration={length}ms",
+                NAMES[server],
+                wt_batch.is_some()
             ));
             coverage.arm("chaos:watchtower-sqlite");
+            if !matches!(wt_fault, DiskFault::Busy | DiskFault::Locked) {
+                coverage.hit("chaos:watchtower-sqlite-fatal");
+            }
             let injection = Fault::WatchtowerSqlite {
                 node: server,
-                fault: DiskFault::Busy,
+                fault: wt_fault,
+                batch: wt_batch,
             }
             .inject(harness)?;
             self.active.push(Active {
@@ -2376,6 +2417,11 @@ fn batch_target(
         BatchWrite::PaymentSession if has_payer_attempt_work(state) => (
             "sqlite-batch-payment-session",
             Some(vec![PAYMENT_SESSION_PREFIX]),
+            None,
+        ),
+        BatchWrite::AttemptIndex if has_payer_attempt_work(state) => (
+            "sqlite-batch-attempt-index",
+            Some(vec![fnn::fiber_types::schema::ATTEMPT_CHANNEL_INDEX_PREFIX]),
             None,
         ),
         _ => return None,

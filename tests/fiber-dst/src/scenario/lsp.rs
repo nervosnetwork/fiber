@@ -5097,10 +5097,23 @@ impl Driver {
         self.runtime
             .note("lsp-random cleared Watchtower send_transaction Timeout after hit");
 
+        // On half the seeds, also inject a definitive `-1111` RBF rejection on the
+        // externally-funded settlement tx to exercise `handle_external_settlement_send_error_on_chain`,
+        // `evict_failed_signed_settlement_tx`, `WatchtowerSigningStatus::Backoff`, and SDK re-signing.
+        let armed_rbf = seed % 2 == 1;
+        if armed_rbf {
+            self.runtime.chain.arm_rbf_storm(1);
+            self.coverage.arm("lsp_watchtower_definitive_rbf_recovered");
+        }
+
         self.until(
             "random SDK-0 self-funds and settles multi-TLC hosted commitment on-chain via watchtower",
             |s| {
                 if s.runtime.elapsed().as_millis().is_multiple_of(50) {
+                    // Advance past external-signer retry backoff (~1-5s) when RBF rejection fired.
+                    if armed_rbf && !s.runtime.chain.commitment_settled(commitment) {
+                        s.advance_clock_past(s.clock_ms() + 6_000);
+                    }
                     s.scan_onchain([lsp_node])?;
                     tenant_ctx.check_channels_shutdown();
                 }
@@ -5120,6 +5133,10 @@ impl Driver {
                 Ok((settled && all_payers_ok && signed && lsp_closed && tenant_closed).then_some(()))
             },
         )?;
+        if armed_rbf {
+            self.coverage
+                .record_fired("lsp_watchtower_definitive_rbf_recovered", 1);
+        }
         drop(tenant_ctx);
         self.clear_sdk_policies();
         let wt_rejections_delta = self.runtime.wallets.borrow()[0]

@@ -326,6 +326,30 @@ impl InWaveChaosScheduler {
         self.advance_pending_offer(driver, tick, in_flight)?;
         self.advance_compound_adversarial(driver, tick, in_flight, payments)?;
         self.advance_force_close(driver, tick, in_flight)?;
+        // Drive live GossipActor maintenance (`ChannelUpdate` & `BroadcastMessagesFilter` active
+        // sync over real Turmoil TCP) periodically during active payment waves.
+        if in_flight > 0 && tick > 0 && tick.is_multiple_of(10) {
+            let mut ticked = false;
+            let node_count = driver.runtime.peers.len();
+            for n in 0..node_count {
+                if driver.runtime.node_available(n) {
+                    if let Some(gossip) = driver
+                        .runtime
+                        .nodes
+                        .borrow()
+                        .get(n)
+                        .and_then(|s| s.node.as_ref())
+                        .and_then(|live| live.gossip.clone())
+                    {
+                        let _ = gossip.tick_maintenance();
+                        ticked = true;
+                    }
+                }
+            }
+            if ticked {
+                driver.coverage.hit("in_wave_gossip_maintenance_tick");
+            }
+        }
         Ok(())
     }
 
