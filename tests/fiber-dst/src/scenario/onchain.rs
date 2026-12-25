@@ -516,6 +516,24 @@ impl Driver {
                 .map_err(|error| anyhow::anyhow!("{} payment-hash index: {error}", NAMES[node]))?;
         }
         self.runtime.repair(a, b, false);
+        self.until(
+            "endpoints finish reestablishing sibling channels after superseded-round probe",
+            |s| {
+                let done = [a, b].into_iter().all(|node| {
+                    s.runtime
+                        .store(node)
+                        .map(|store| {
+                            fnn::fiber::channel::ChannelActorStateStore::get_all_channel_states(
+                                &store,
+                            )
+                            .into_iter()
+                            .all(|st| st.is_closed() || !st.reestablishing)
+                        })
+                        .unwrap_or(false)
+                });
+                Ok(done.then_some(()))
+            },
+        )?;
         self.coverage
             .hit("swarm_multi_tlc_chained_onchain_settlement");
         self.runtime.note(format_args!(

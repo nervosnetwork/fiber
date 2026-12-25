@@ -592,6 +592,19 @@ impl InWaveChaosScheduler {
                                 {
                                     return None;
                                 }
+                                let towers_drained =
+                                    driver.runtime.watchtowers.as_ref().is_none_or(|towers| {
+                                        [s, r].into_iter().all(|node| {
+                                            towers.get(node).is_none_or(|tower| {
+                                                tower.mode != crate::tower::TowerMode::External
+                                                    || !*tower.enabled.borrow()
+                                                    || tower.pending_forwards() == 0
+                                            })
+                                        })
+                                    });
+                                if !towers_drained {
+                                    return None;
+                                }
                                 let has_tlc = driver
                                     .runtime
                                     .channel(s, &ch)
