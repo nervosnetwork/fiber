@@ -518,7 +518,7 @@ impl Chaos {
                     .active
                     .iter()
                     .any(|w| w.label == "opening-chain-timeout");
-            let ext_choice = (harness.lsp_node.is_some() && self.funding_cuts > 0)
+            let ext_choice = (self.funding_cuts > 0)
                 .then(|| self.eclipse_rng.as_mut().map(|rng| rng.random_range(0..6)))
                 .flatten();
             if ext_choice == Some(0) && can_abort_cut {
@@ -582,8 +582,7 @@ impl Chaos {
         // Optional opening-phase `AnnouncementSignatures` drop + reconnect fault on public
         // channels to stress one-sided opening recovery (#1797) under `AnnouncementReplayOracle`.
         let link = (a.min(b), a.max(b));
-        if harness.lsp_node.is_some()
-            && !armed_abort_cut
+        if !armed_abort_cut
             && !self.gentle_funding
             && channel_is_public(harness, a, b, channel)
             && harness.link(link.0, link.1)
@@ -1543,8 +1542,7 @@ impl Chaos {
                 Ok(false)
             }
             FaultCategory::Partition => {
-                if harness.lsp_node.is_some()
-                    && self.launched >= 1
+                if self.launched >= 1
                     && self
                         .eclipse_rng
                         .as_mut()

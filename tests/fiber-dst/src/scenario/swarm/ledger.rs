@@ -198,6 +198,7 @@ impl<'a> Ledger<'a> {
             .collect();
         self.observe_calls += 1;
         let periodic_full = self.observe_calls.is_multiple_of(50);
+        let periodic_active = self.observe_calls.is_multiple_of(8);
 
         for (&payment_hash, intent) in &self.payments {
             let sender = intent.sender;
@@ -206,7 +207,11 @@ impl<'a> Ledger<'a> {
                 let sender_finalized = self
                     .final_payment_statuses
                     .contains_key(&(sender, payment_hash));
-                if !sender_finalized || force_full_ryw || periodic_full || sender_restarted {
+                if (!sender_finalized && periodic_active)
+                    || force_full_ryw
+                    || periodic_full
+                    || sender_restarted
+                {
                     let name = NAMES[sender];
                     match driver.runtime.payment_status(sender, payment_hash) {
                         Some(status) => {

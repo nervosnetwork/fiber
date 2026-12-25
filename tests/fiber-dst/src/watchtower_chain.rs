@@ -230,7 +230,7 @@ impl SimulatedChainDriver for SimulatedChainClock {
         limit: u32,
         after: Option<JsonBytes>,
     ) -> Pagination<Cell> {
-        simulated_cells(state, key, order, limit, after)
+        simulated_cells(state, key, order, limit, after, None)
     }
 
     fn query_transactions(
@@ -344,15 +344,35 @@ pub(crate) fn live_cells(state: &MockChainState) -> Vec<LiveCell> {
     cells
 }
 
+fn cell_spent_by_block(state: &MockChainState, outpoint: &OutPoint, visible_tip: u64) -> bool {
+    confirmed_transactions(state)
+        .any(|(block, _, tx)| block <= visible_tip && tx.input_pts_iter().any(|pt| pt == *outpoint))
+}
+
+fn live_cells_as_of(state: &MockChainState, visible_tip: u64) -> Vec<LiveCell> {
+    let mut cells: Vec<_> = confirmed_transactions(state)
+        .filter(|(block, _, _)| *block <= visible_tip)
+        .flat_map(|(_, _, tx)| tx.output_pts())
+        .filter(|outpoint| !cell_spent_by_block(state, outpoint, visible_tip))
+        .filter_map(|outpoint| confirmed_cell(state, &outpoint))
+        .collect();
+    cells.sort_by_key(|cell| (cell.block_number, cell.tx_index, cell.out_point.clone()));
+    cells
+}
+
 fn simulated_cells(
     state: &MockChainState,
     key: &SearchKey,
     order: Order,
     limit: u32,
     after: Option<JsonBytes>,
+    visible_tip: Option<u64>,
 ) -> Pagination<Cell> {
-    let cells = live_cells(state)
-        .into_iter()
+    let cells = match visible_tip {
+        Some(vtip) => live_cells_as_of(state, vtip),
+        None => live_cells(state),
+    }
+    .into_iter()
         .filter(|cell| matches_block(key, cell.block_number) && matches_script(key, &cell.output))
         .map(|cell| Cell {
             output: cell.output.into(),
@@ -561,6 +581,13 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
         number: BlockNumber,
     ) -> Result<Option<HeaderView>, RpcError> {
         self.before("get_header_by_number").await?;
+        let lag = self.access.indexer_lag_blocks();
+        if lag > 0 {
+            let visible_tip = self.clock.tip().number().saturating_sub(lag);
+            if number.value() > visible_tip {
+                return Ok(None);
+            }
+        }
         Ok(Some(self.clock.header(number.value()).into()))
     }
 
@@ -585,7 +612,18 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
         self.before("get_live_cell").await?;
         let state = self.state.read().unwrap();
         let outpoint: OutPoint = outpoint.into();
-        let status = if state.cell_status.get(&outpoint) == Some(&CellStatus::Consumed) {
+        let lag = self.access.indexer_lag_blocks();
+        let status = if lag > 0 {
+            let visible_tip = self.clock.tip().number().saturating_sub(lag);
+            if confirmed_cell(&state, &outpoint)
+                .is_some_and(|cell| cell.block_number <= visible_tip)
+                && !cell_spent_by_block(&state, &outpoint, visible_tip)
+            {
+                "live"
+            } else {
+                "unknown"
+            }
+        } else if state.cell_status.get(&outpoint) == Some(&CellStatus::Consumed) {
             // Real CKB `get_live_cell` returns "unknown" for both spent and nonexistent cells.
             "unknown"
         } else if confirmed_cell(&state, &outpoint).is_some() {
@@ -608,12 +646,15 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
         after: Option<JsonBytes>,
     ) -> Result<Pagination<Cell>, RpcError> {
         self.before("get_cells").await?;
+        let lag = self.access.indexer_lag_blocks();
+        let visible_tip = (lag > 0).then(|| self.clock.tip().number().saturating_sub(lag));
         Ok(simulated_cells(
             &self.state.read().unwrap(),
             &key,
             order,
             limit.value(),
             after,
+            visible_tip,
         ))
     }
 

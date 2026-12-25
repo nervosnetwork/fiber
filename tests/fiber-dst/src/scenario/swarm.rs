@@ -712,9 +712,6 @@ impl InWaveChaosScheduler {
                                             let sign = if self.rng.random() { 1 } else { -1 };
                                             driver.set_node_clock_skew(closer, sign * mag);
                                             driver.set_node_clock_skew(peer, -sign * mag);
-                                            driver
-                                                .coverage
-                                                .hit("in_wave_force_close_eclipse_opposing_skew");
                                             Some(ForceCloseCompoundFault {
                                                 partition,
                                                 closer,
@@ -804,6 +801,9 @@ impl InWaveChaosScheduler {
                 if let Some(commitment) = driver.runtime.chain.funding_spend(funding_tx) {
                     if driver.runtime.chain.commitment_spend(commitment).is_some() {
                         if let Some(cf) = compound_fault {
+                            driver
+                                .coverage
+                                .hit("in_wave_force_close_eclipse_opposing_skew");
                             cf.heal(driver);
                         }
                         driver.coverage.hit("in_wave_force_close");
@@ -825,6 +825,9 @@ impl InWaveChaosScheduler {
                             }
                         } else {
                             if let Some(cf) = compound_fault {
+                                driver
+                                    .coverage
+                                    .hit("in_wave_force_close_eclipse_opposing_skew");
                                 cf.heal(driver);
                             }
                             driver.coverage.hit("in_wave_force_close");
@@ -873,6 +876,9 @@ impl InWaveChaosScheduler {
                     }
                 } else {
                     if let Some(cf) = compound_fault {
+                        driver
+                            .coverage
+                            .hit("in_wave_force_close_eclipse_opposing_skew");
                         cf.heal(driver);
                     }
                     if driver.runtime.chain.funding_spend(funding_tx).is_none() {
@@ -1868,6 +1874,8 @@ impl Driver {
         let mut hot_edge_saturated = false;
         let mut bidir_hot_saturated = false;
         let mut mpp_burst_observed = false;
+        let mut dry_run_dispatched = false;
+        let mut build_router_dispatched = false;
         let mut faults_during_payment = false;
         let mut max_concurrent_faults = 0usize;
         let mut completed = vec![false; payments.len()];
@@ -1904,13 +1912,11 @@ impl Driver {
                     if order.tlc_expiry_limit.is_some() || order.timeout.is_some() {
                         self.coverage.hit("swarm_variant_expiry_timeout");
                     }
-                    // On ~10% of non-hold orders, fire a live `dry_run: true` SendPayment RPC
-                    // FIRST and wait across ticks for its reply before submitting the real
-                    // payment, verifying that `dry_run` genuinely executes and persists zero ghost
-                    // PaymentSession rows.
-                    if order.hold.is_none()
-                        && order.max_fee_amount.is_none()
-                        && payment.hash.as_ref()[1].is_multiple_of(10)
+                    // Fire a live `dry_run: true` SendPayment RPC FIRST (guaranteed on the first
+                    // eligible order plus ~10% sampling thereafter) and wait across ticks for its
+                    // reply before submitting the real payment.
+                    if order.max_fee_amount.is_none()
+                        && (!dry_run_dispatched || payment.hash.as_ref()[1].is_multiple_of(10))
                     {
                         if let Ok(dry_rx) = self.runtime.request(order.from, |reply| {
                             FiberActorCommand::SendPayment(
@@ -1925,6 +1931,7 @@ impl Driver {
                                 reply,
                             )
                         }) {
+                            dry_run_dispatched = true;
                             payment.admission = Admission::DryRunPending {
                                 rx: dry_rx,
                                 max_parts,
@@ -1938,7 +1945,7 @@ impl Driver {
                         && order.max_fee_amount.is_none()
                         && order.tlc_expiry_limit.is_none()
                         && order.timeout.is_none()
-                        && payment.hash.as_ref()[1] % 10 == 3
+                        && (!build_router_dispatched || payment.hash.as_ref()[1] % 10 == 3)
                     {
                         if let Ok(router_rx) = self.runtime.request(order.from, |reply| {
                             FiberActorCommand::BuildPaymentRouter(
@@ -1954,6 +1961,7 @@ impl Driver {
                                 reply,
                             )
                         }) {
+                            build_router_dispatched = true;
                             payment.admission = Admission::BuildRouterPending {
                                 rx: router_rx,
                                 max_parts,
@@ -2336,6 +2344,7 @@ impl Driver {
                 && chaos_drained
                 && pending == 0
                 && in_flight == 0
+                && concurrent_dry_runs.is_empty()
                 && payments.iter().all(|payment| payment.hold_reply.is_none())
                 && ledger.channels_drained(self)
             {

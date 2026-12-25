@@ -71,6 +71,8 @@ pub const SWARM_COVERAGE_PROBES: &[&str] = &[
     "resource_oracle_hold_timers_observed",
     "in_wave_dry_run_checked",
     "in_wave_dry_run_concurrent_inflight",
+    "in_wave_build_and_send_with_router",
+    "in_wave_force_close",
     "cch_lnd_forged_preimage_rejected",
     "in_wave_gossip_maintenance_tick",
 ];
