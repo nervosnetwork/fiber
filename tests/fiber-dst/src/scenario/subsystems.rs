@@ -4528,8 +4528,9 @@ impl Driver {
             lnd_lnrpc::payment::PaymentStatus::Succeeded,
             Some(Hash256::from(forged_bytes)),
         );
+        let mut flushed_total = 0usize;
         for _ in 0..(delay_ticks + 2) {
-            let _ = sim_lnd.tick_events();
+            flushed_total += sim_lnd.tick_events();
             tick_rt(&rt, Duration::from_millis(10));
         }
         let opp_before_real = cch_store
@@ -4549,13 +4550,12 @@ impl Driver {
             Some(opp_preimage),
         );
 
-        let mut flushed_total = 0usize;
         for _ in 0..(delay_ticks + 4) {
             flushed_total += sim_lnd.tick_events();
             tick_rt(&rt, Duration::from_millis(15));
         }
         ensure!(
-            flushed_total >= 3 && sim_lnd.pending_event_count() == 0,
+            flushed_total >= 4 && sim_lnd.pending_event_count() == 0,
             "SimLndBackend delayed/reordered queue did not drain cleanly (flushed={flushed_total}, pending={})",
             sim_lnd.pending_event_count()
         );
