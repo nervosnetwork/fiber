@@ -1134,7 +1134,59 @@ impl Chaos {
                         _ => {}
                     }
                 }
+                let crashed_node = match active.fault {
+                    Injection::Crash(node) if harness.disks[node].fatal_hit().is_none() => {
+                        Some(node)
+                    }
+                    _ => None,
+                };
                 active.fault.heal(harness);
+                // R10-B2: With 35% probability on crash recovery, arm a short-lived transient
+                // Busy/Locked SQLite fault on startup-reconciliation prefixes immediately after
+                // `world.bounce(node)` so the restarting node's startup reconciliation runs under
+                // real storage contention.
+                if let Some(node) = crashed_node {
+                    if self.stop.is_none_or(|stop| now < stop)
+                        && self.node_can_fault_for(harness, node, FaultCategory::Storage)
+                        && self
+                            .storage_chaos_rng
+                            .as_mut()
+                            .is_some_and(|rng| rng.random_bool(0.35))
+                    {
+                        let (fault, prefix) = {
+                            let rng = self.storage_chaos_rng.as_mut().expect("storage rng");
+                            let fault = if rng.random_bool(0.5) {
+                                DiskFault::Busy
+                            } else {
+                                DiskFault::Locked
+                            };
+                            let prefix = if rng.random_bool(0.5) {
+                                fnn::fiber_types::schema::ATTEMPT_CHANNEL_INDEX_PREFIX
+                            } else {
+                                fnn::fiber_types::schema::PAYMENT_SESSION_PREFIX
+                            };
+                            (fault, prefix)
+                        };
+                        let batch = Some(BatchTarget {
+                            put_prefix: Some(vec![prefix]),
+                            delete_prefix: None,
+                        });
+                        harness.note(format_args!(
+                            "chaos startup-reconcile-sqlite {} {fault:?} prefix={prefix}",
+                            NAMES[node]
+                        ));
+                        coverage.arm("chaos:startup-reconcile-sqlite");
+                        let sqlite_fault = Fault::Sqlite { node, fault, batch };
+                        if let Ok(injection) = sqlite_fault.inject(harness) {
+                            self.active.push(Active {
+                                target: Target::Node(node),
+                                ends: now + Duration::from_millis(60),
+                                fault: injection,
+                                label: "startup-reconcile-sqlite",
+                            });
+                        }
+                    }
+                }
                 if hit {
                     if let Some(category) = active_label_category(active.label) {
                         self.fired_categories.insert(category);

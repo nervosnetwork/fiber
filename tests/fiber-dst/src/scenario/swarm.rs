@@ -42,6 +42,9 @@ mod random_tests;
 use ledger::Ledger;
 
 const RELAY_FEE_PPM: u128 = 1_000;
+pub(super) const MUTATED_RELAY_FEE_PPM: u128 = RELAY_FEE_PPM + 500;
+const MUTATED_TLC_EXPIRY_DELTA_MS: u64 = 18 * 3600 * 1000;
+const MUTATED_TLC_MIN_VALUE: u128 = 1_000;
 const MPP_AMOUNT: u128 = FUNDING_AMOUNT * 6 / 5;
 const MAX_ONCHAIN_DRAIN_MS: u128 = 2_000_000;
 
@@ -1080,9 +1083,9 @@ impl InWaveChaosScheduler {
                             command: ChannelCommand::Update(
                                 UpdateCommand {
                                     enabled: Some(true),
-                                    tlc_expiry_delta: None,
-                                    tlc_minimum_value: None,
-                                    tlc_fee_proportional_millionths: None,
+                                    tlc_expiry_delta: Some(MUTATED_TLC_EXPIRY_DELTA_MS),
+                                    tlc_minimum_value: Some(MUTATED_TLC_MIN_VALUE),
+                                    tlc_fee_proportional_millionths: Some(MUTATED_RELAY_FEE_PPM),
                                 },
                                 reply,
                             ),
@@ -1131,10 +1134,24 @@ impl InWaveChaosScheduler {
                             "in-wave UpdateChannel: subsequent re-enable did not propagate on {} ch={channel}",
                             NAMES[sender]
                         );
+                        ensure!(
+                            ch.local_tlc_info.tlc_fee_proportional_millionths
+                                == MUTATED_RELAY_FEE_PPM
+                                && ch.local_tlc_info.tlc_expiry_delta == MUTATED_TLC_EXPIRY_DELTA_MS
+                                && ch.local_tlc_info.tlc_minimum_value == MUTATED_TLC_MIN_VALUE,
+                            "in-wave UpdateChannel: numeric policy mutation did not propagate on {} ch={channel} (fee={}, expiry={}, min={})",
+                            NAMES[sender],
+                            ch.local_tlc_info.tlc_fee_proportional_millionths,
+                            ch.local_tlc_info.tlc_expiry_delta,
+                            ch.local_tlc_info.tlc_minimum_value,
+                        );
                     }
                     driver
                         .coverage
                         .hit("in_wave_update_channel_disable_enable_propagated");
+                    driver
+                        .coverage
+                        .hit("in_wave_update_channel_numeric_policy");
                     driver.runtime.note(format_args!(
                         "in-wave chaos UpdateChannel passed {}->{} ch={channel}",
                         NAMES[sender], NAMES[receiver]

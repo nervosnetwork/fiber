@@ -1437,11 +1437,13 @@ impl<'a> Ledger<'a> {
                 "wrong amount for TLC {key:?}: {sent:?}"
             );
             if let Some((_, incoming)) = previous {
-                let fee_ppm = if sender == edge.sender { edge.fee } else { 0 };
-                let fee = (sent.amount * fee_ppm).div_ceil(1_000_000);
+                let base_fee_ppm = if sender == edge.sender { edge.fee } else { 0 };
+                let base_fee = (sent.amount * base_fee_ppm).div_ceil(1_000_000);
+                let mutated_fee =
+                    (sent.amount * super::MUTATED_RELAY_FEE_PPM).div_ceil(1_000_000);
                 ensure!(
-                    incoming == sent.amount + fee,
-                    "wrong relay fee for TLC {key:?}: {incoming} -> {} expected fee {fee}",
+                    incoming == sent.amount + base_fee || incoming == sent.amount + mutated_fee,
+                    "wrong relay fee for TLC {key:?}: {incoming} -> {} expected fee {base_fee} or {mutated_fee}",
                     sent.amount
                 );
             }

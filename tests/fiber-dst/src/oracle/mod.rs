@@ -911,7 +911,7 @@ impl AnnouncementReplayOracle {
 /// Every valid CKB cell requires at least 61 CKB (`6_100_000_000` shannons), so any dropped
 /// output cell or unexpected CKB destruction immediately violates this bound while still
 /// accommodating legitimate high-fee-rate closing and settlement transactions.
-const MAX_ONCHAIN_TX_FEE_SHANNONS: u128 = 1_000_000_000;
+const MAX_ONCHAIN_TX_FEE_SHANNONS: u128 = 200_000_000;
 
 /// Universal On-Chain UTXO Liquidation Conservation Oracle.
 ///
