@@ -40,7 +40,7 @@ impl Driver {
             [right, right, left]
         };
         let capacity = FUNDING_AMOUNT * 10;
-        let amount = capacity * 22 / 10;
+        let amount = capacity * 5 / 2;
 
         self.until("random staggered MPP core links connected", |s| {
             Ok(
@@ -54,7 +54,7 @@ impl Driver {
         let mut probe_channels = Vec::with_capacity(relays.len() * 2);
         for relay in relays {
             let first_hop = self.public_edge(payer, relay, capacity, 0)?.channel;
-            let final_hop = self.public_edge(relay, payee, capacity, 0)?.channel;
+            let final_hop = self.public_edge(relay, payee, capacity * 2, 0)?.channel;
             probe_channels.push((payer, relay, first_hop));
             probe_channels.push((relay, payee, final_hop));
             final_channels.push(final_hop);

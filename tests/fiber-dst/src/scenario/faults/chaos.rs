@@ -1157,30 +1157,27 @@ impl Chaos {
                             .as_mut()
                             .is_some_and(|rng| rng.random_bool(0.35))
                     {
-                        let (fault, prefix) = {
+                        let fault = {
                             let rng = self.storage_chaos_rng.as_mut().expect("storage rng");
-                            let fault = if rng.random_bool(0.5) {
+                            if rng.random_bool(0.5) {
                                 DiskFault::Busy
                             } else {
                                 DiskFault::Locked
-                            };
-                            let prefix = if rng.random_bool(0.5) {
-                                fnn::fiber_types::schema::ATTEMPT_CHANNEL_INDEX_PREFIX
-                            } else {
-                                fnn::fiber_types::schema::PAYMENT_SESSION_PREFIX
-                            };
-                            (fault, prefix)
+                            }
                         };
-                        let batch = Some(BatchTarget {
-                            put_prefix: Some(vec![prefix]),
-                            delete_prefix: None,
-                        });
                         harness.note(format_args!(
-                            "chaos startup-reconcile-sqlite {} {fault:?} prefix={prefix}",
+                            "chaos startup-reconcile-sqlite {} {fault:?}",
                             NAMES[node]
                         ));
                         coverage.arm("chaos:startup-reconcile-sqlite");
-                        let sqlite_fault = Fault::Sqlite { node, fault, batch };
+                        // `Busy` / `Locked` must use `batch: None` so SQLite intercepts them at
+                        // the VFS `xLock` layer instead of panicking inside `Batch::put` and
+                        // poisoning the store mutex without a fatal crash restart.
+                        let sqlite_fault = Fault::Sqlite {
+                            node,
+                            fault,
+                            batch: None,
+                        };
                         if let Ok(injection) = sqlite_fault.inject(harness) {
                             self.active.push(Active {
                                 target: Target::Node(node),
