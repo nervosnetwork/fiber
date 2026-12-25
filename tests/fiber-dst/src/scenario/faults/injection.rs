@@ -678,7 +678,12 @@ impl Injection {
 
     pub(in crate::scenario) fn heal(self, harness: &mut Harness) {
         match self {
-            Self::Crash(node) => harness.restart(node),
+            Self::Crash(node) => {
+                if harness.disks[node].fatal_hit().is_none() {
+                    harness.disks[node].clear();
+                }
+                harness.restart(node);
+            }
             Self::Partition { from, to, one_way } => {
                 harness.repair(from, to, one_way);
                 harness.reset_link(from, to);
