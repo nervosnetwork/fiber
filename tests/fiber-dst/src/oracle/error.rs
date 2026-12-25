@@ -204,9 +204,13 @@ impl ErrorOracle {
         let errors = self.errors.lock().expect("error oracle lock");
         for entry in errors.iter() {
             let is_injected_sqlite_poison_cascade = disk_fault_actually_hit
-                && entry.target.starts_with("fnn::actors")
-                && entry.message.contains("Actor unexpectedly panicked")
-                && entry.message.contains("lock poisoned");
+                && entry.message.contains("lock poisoned")
+                && ((entry.target.starts_with("fnn::actors")
+                    && entry.message.contains("Actor unexpectedly panicked"))
+                    || (entry.target == "fnn::watchtower::actor"
+                        && entry.message.contains(
+                            "Watchtower periodic check panicked while processing channel:",
+                        )));
             for &(pattern, reason) in FORBIDDEN_ERROR_PATTERNS {
                 if entry.message.contains(pattern)
                     && !(pattern == "lock poisoned" && is_injected_sqlite_poison_cascade)

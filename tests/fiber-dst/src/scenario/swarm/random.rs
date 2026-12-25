@@ -1157,9 +1157,29 @@ impl Driver {
             } else {
                 OpeningFault::None
             };
-            let edge = self
-                .open_between(from, to, amount, RELAY_FEE_PPM, true, fault)
-                .with_context(|| format!("opening {}-{}", NAMES[from], NAMES[to]))?;
+            let max_attempts = if self.chaos.is_some() { 3 } else { 1 };
+            let mut attempt = 0;
+            let edge = loop {
+                attempt += 1;
+                match self
+                    .open_between(from, to, amount, RELAY_FEE_PPM, true, fault)
+                    .with_context(|| format!("opening {}-{}", NAMES[from], NAMES[to]))
+                {
+                    Ok(edge) => break edge,
+                    Err(err)
+                        if attempt < max_attempts
+                            && err.chain().any(|c| {
+                                c.to_string().contains("funding aborted on both endpoints")
+                            }) =>
+                    {
+                        self.runtime.note(format_args!(
+                            "random single open {}-{} cleanly aborted under chaos (attempt {attempt}/{max_attempts}); retrying",
+                            NAMES[from], NAMES[to]
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
             self.check_funded_pair(from, to, std::slice::from_ref(&edge), funding_txs)?;
             self.runtime.note(format_args!(
                 "random funded {}-{} ckb_fault={inject_ckb} {}",
