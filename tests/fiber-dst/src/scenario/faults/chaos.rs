@@ -1146,8 +1146,11 @@ impl Chaos {
                 // `world.bounce(node)` so the restarting node's startup reconciliation runs under
                 // real storage contention.
                 if let Some(node) = crashed_node {
+                    let already_armed = self.active.iter().any(|a| {
+                        a.target == Target::Node(node) && a.label == "startup-reconcile-sqlite"
+                    });
                     if self.stop.is_none_or(|stop| now < stop)
-                        && self.node_can_fault_for(harness, node, FaultCategory::Storage)
+                        && !already_armed
                         && self
                             .storage_chaos_rng
                             .as_mut()

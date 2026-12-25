@@ -535,16 +535,33 @@ impl Driver {
                                 .get(&link(e.sender, e.receiver))
                                 .copied()
                                 .unwrap_or(1);
-                            (e.sender, e.receiver, ch_cnt)
+                            let bidir = self
+                                .runtime
+                                .channel(e.receiver, &e.channel)
+                                .is_some_and(|st| st.get_local_balance() >= FUNDING_AMOUNT / 2);
+                            (e.sender, e.receiver, ch_cnt, bidir)
                         })
                 } else {
                     None
                 };
-                let hot_link = hot_edge.map(|(u, v, _)| link(u, v));
-                let hot_count = hot_edge.map_or(0, |(_, _, ch_cnt)| {
+                let hot_link = hot_edge.map(|(u, v, _, _)| link(u, v));
+                let hot_count = hot_edge.map_or(0, |(_, _, ch_cnt, _)| {
                     (fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize * ch_cnt + 25)
                         .min(planned_orders.saturating_sub(24))
                 });
+                if hot_edge.is_some_and(|(_, _, _, bidir)| bidir) && hot_count > 0 {
+                    self.coverage.hit("in_wave_bidirectional_hot_edge_saturation");
+                }
+                let mpp_burst_start = hot_count;
+                let mpp_burst_len = if !multihop.is_empty() && planned_orders > hot_count + 8 {
+                    6usize
+                } else {
+                    0usize
+                };
+                let mpp_burst_tick = (hot_count / submit_rate) + 2;
+                if mpp_burst_len > 0 {
+                    self.coverage.hit("in_wave_concurrent_mpp_burst");
+                }
                 wave_hot_link = hot_link;
                 wave_hot_count = hot_count;
                 osc_pair = edges
@@ -559,17 +576,25 @@ impl Driver {
                     .map(|e| (e.sender, e.receiver));
 
                 for index in 0..planned_orders {
-                    let mut payment = if let Some((hot_from, hot_to, _)) =
+                    let mut payment = if let Some((hot_from, hot_to, _, bidir)) =
                         hot_edge.filter(|_| index < hot_count)
                     {
                         hot_edge_indices.insert(index);
+                        let (from, to) = if bidir && index % 2 == 1 {
+                            (hot_to, hot_from)
+                        } else {
+                            (hot_from, hot_to)
+                        };
                         let amount = workload.random_range(100_000..300_000);
-                        let mut p =
-                            order(index / submit_rate, hot_from, hot_to, Kind::Direct, amount);
+                        let mut p = order(index / submit_rate, from, to, Kind::Direct, amount);
                         // Forbid 2-hop/3-hop detours (all relays charge RELAY_FEE_PPM=1000) so
                         // hot-edge orders genuinely saturate `MAX_TLC_NUMBER_IN_FLIGHT = 125`.
                         p.max_fee_amount = Some(0);
                         p
+                    } else if index >= mpp_burst_start && index < mpp_burst_start + mpp_burst_len {
+                        let (from, to) = multihop[(index - mpp_burst_start) % multihop.len()];
+                        let amount = workload.random_range(350_000..850_000);
+                        order(mpp_burst_tick, from, to, Kind::Mpp, amount)
                     } else if high_tier && workload.random_ratio(4, 5) {
                         let (from, to) = direct[index % direct.len()];
                         let amount = workload.random_range(100_000..1_000_000);
