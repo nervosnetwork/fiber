@@ -4027,7 +4027,8 @@ impl Driver {
             .storage_root
             .join(format!("swarm-gossip-stale-{seed}"));
         std::fs::create_dir_all(&dir)?;
-        let _disk = crate::sqlite_vfs::SimulatedDisk::new(&dir).map_err(|e| anyhow::anyhow!(e))?;
+        let _disk =
+            crate::sqlite_vfs::SimulatedDisk::new_in_memory(&dir).map_err(|e| anyhow::anyhow!(e))?;
         let store = open_store_with_migration(&dir, true, 0, Box::new(|_| true), Box::new(|_| {}))
             .map_err(|e| anyhow::anyhow!(e))?;
 

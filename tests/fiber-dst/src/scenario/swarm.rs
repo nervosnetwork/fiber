@@ -782,7 +782,7 @@ impl InWaveChaosScheduler {
                     if let Some(cf) = compound_fault {
                         cf.heal(driver);
                     }
-                    if retries < 4 {
+                    if retries < 8 {
                         InWaveForceCloseState::Idle {
                             next_tick: tick + 5,
                             retries: retries + 1,
@@ -795,7 +795,7 @@ impl InWaveChaosScheduler {
                     if let Some(cf) = compound_fault {
                         cf.heal(driver);
                     }
-                    if retries < 4 {
+                    if retries < 8 {
                         InWaveForceCloseState::Idle {
                             next_tick: tick + 5,
                             retries: retries + 1,
@@ -1923,6 +1923,7 @@ impl Driver {
         let mut faults_during_payment = false;
         let mut max_concurrent_faults = 0usize;
         let mut completed = vec![false; payments.len()];
+        let mut cached_active = vec![false; payments.len()];
         let mut concurrent_dry_runs: Vec<oneshot::Receiver<Result<SendPaymentResponse, String>>> =
             Vec::new();
         let mut concurrent_dry_run_hashes: BTreeSet<Hash256> = BTreeSet::new();
@@ -2146,9 +2147,20 @@ impl Driver {
                 Err(oneshot::error::TryRecvError::Closed) => false,
                 Err(oneshot::error::TryRecvError::Empty) => true,
             });
-            for (payment, completed) in payments.iter_mut().zip(&mut completed) {
+            let throttle_extreme_poll = payments.len() > 256 && tick < last_order;
+            for (idx, (payment, completed)) in payments.iter_mut().zip(&mut completed).enumerate() {
                 self.observe_hold_reply(payment);
                 if *completed {
+                    continue;
+                }
+                if throttle_extreme_poll
+                    && payment.order.hold.is_none()
+                    && matches!(payment.admission, Admission::Accepted | Admission::ReplyLost)
+                    && (tick + idx) % 4 != 0
+                {
+                    let active = cached_active[idx];
+                    in_flight += usize::from(active);
+                    pending += 1;
                     continue;
                 }
                 if let Admission::DryRunPending { rx, .. } = &mut payment.admission {
@@ -2291,6 +2303,7 @@ impl Driver {
                         .count()
                 });
                 let active = inflight_attempts > 0;
+                cached_active[idx] = active;
                 if active
                     && payment.order.kind == Kind::Mpp
                     && matches!(payment.admission, Admission::Accepted | Admission::ReplyLost)
@@ -2570,7 +2583,6 @@ impl Driver {
                         last_onchain_state = self.onchain_drain_state();
                         nudged_final_delay = false;
                         self.advance_clock_past(target_ms);
-                        self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
                         let focus_nodes: Vec<usize> =
                             ledger.onchain_endpoints(self).into_iter().collect();
                         let focus_ch = ledger.onchain_channels(self).first().copied();
@@ -2585,6 +2597,7 @@ impl Driver {
                             self.chaos = Some(chaos);
                             burst_res?;
                         }
+                        self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
                         quiet_ticks = 0;
                         max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
                     } else if tick == max_ticks {
@@ -2619,6 +2632,17 @@ impl Driver {
                     self.swarm_session(payment)
                 };
                 let status = session.as_ref().map(|session| session.status);
+                let inv_status = self
+                    .runtime
+                    .store(payment.order.to)
+                    .ok()
+                    .and_then(|s| s.get_invoice_status(&payment.hash));
+                let hold_rows = self
+                    .runtime
+                    .store(payment.order.to)
+                    .ok()
+                    .map(|s| s.get_payment_hold_tlcs(payment.hash).len())
+                    .unwrap_or(0);
                 let unfinished_attempts =
                     session
                         .filter(|session| !session.status.is_final())
@@ -2630,7 +2654,17 @@ impl Driver {
                                 })
                                 .collect::<Vec<_>>()
                         });
-                (payment.hash, status, unfinished_attempts)
+                let hold_diag = if unfinished_attempts.is_some() && payment.order.hold.is_some() {
+                    Some((
+                        format!("{:?}", payment.hold_state),
+                        inv_status,
+                        hold_rows,
+                        matches!(payment.admission, Admission::Rejected),
+                    ))
+                } else {
+                    None
+                };
+                (payment.hash, status, unfinished_attempts, hold_diag)
             })
             .collect();
         bail!(

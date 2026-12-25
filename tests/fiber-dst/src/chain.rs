@@ -1,7 +1,7 @@
 //! Shared in-memory CKB chain wrapper and inspection helpers for Fiber DST.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 
 use ckb_jsonrpc_types::{
@@ -49,12 +49,14 @@ pub struct SimulatedChain {
     funded_wallets: Arc<Mutex<BTreeSet<[u8; 20]>>>,
     auto_topup: Arc<AtomicBool>,
     stage_next_watchtower_tx: Arc<AtomicBool>,
+    peak_min_fee_rate: Arc<AtomicU64>,
 }
 
 impl Default for SimulatedChain {
     fn default() -> Self {
         let clock = Arc::new(SimulatedChainClock::default());
         let mut state = MockChainState::default();
+        let initial_min_fee_rate = state.min_fee_rate;
         state.driver = Some(clock.clone());
         Self {
             state: Arc::new(StdRwLock::new(state)),
@@ -67,6 +69,7 @@ impl Default for SimulatedChain {
             funded_wallets: Arc::default(),
             auto_topup: Arc::new(AtomicBool::new(true)),
             stage_next_watchtower_tx: Arc::new(AtomicBool::new(false)),
+            peak_min_fee_rate: Arc::new(AtomicU64::new(initial_min_fee_rate)),
         }
     }
 }
@@ -356,11 +359,18 @@ impl SimulatedChain {
     /// fee-rate rejection; e.g. `1000` is CKB's default, `2000..=5000` simulates fee spikes).
     pub fn set_min_fee_rate(&self, rate_shannons_per_kb: u64) {
         self.state.write().unwrap().min_fee_rate = rate_shannons_per_kb;
+        self.peak_min_fee_rate
+            .fetch_max(rate_shannons_per_kb, Ordering::Relaxed);
     }
 
     /// Return the current simulated mempool minimum fee rate in shannons/KB.
     pub fn min_fee_rate(&self) -> u64 {
         self.state.read().unwrap().min_fee_rate
+    }
+
+    /// Return the peak simulated mempool minimum fee rate observed during this run (shannons/KB).
+    pub fn peak_min_fee_rate(&self) -> u64 {
+        self.peak_min_fee_rate.load(Ordering::Relaxed)
     }
 
     /// Return the cumulative count of `-1104` (`PoolRejectedTransactionByMinFeeRate`) rejections.

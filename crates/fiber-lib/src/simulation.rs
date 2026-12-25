@@ -1297,3 +1297,23 @@ pub fn held_funding_cell_outpoints() -> Vec<ckb_types::packed::OutPoint> {
 pub fn clear_held_cells_for_runtime_id(runtime_id: tokio::runtime::Id) {
     crate::ckb::held_cells::clear_for_runtime_id(runtime_id);
 }
+
+/// Extract all preimages unlocked in Fiber commitment/settlement witnesses of a confirmed tx.
+pub fn extract_settlement_witness_preimages(tx: &ckb_types::core::TransactionView) -> Vec<Hash256> {
+    use crate::ckb::settlement::SettlementWitness;
+    use crate::fiber::channel::XUDT_COMPATIBLE_WITNESS;
+    let mut preimages = Vec::new();
+    for witness in tx.witnesses() {
+        let raw = witness.raw_data();
+        if raw.len() > 18 && raw[0..16] == XUDT_COMPATIBLE_WITNESS {
+            if let Some(sw) = SettlementWitness::build_from_witness(&raw[16..]) {
+                for unlock in sw.unlocks {
+                    if let Some(preimage) = unlock.preimage {
+                        preimages.push(preimage);
+                    }
+                }
+            }
+        }
+    }
+    preimages
+}

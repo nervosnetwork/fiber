@@ -1188,7 +1188,7 @@ impl OnChainConservationOracle {
             } else {
                 harness
                     .chain
-                    .min_fee_rate()
+                    .peak_min_fee_rate()
                     .max(fnn::fiber::channel::DEFAULT_FEE_RATE)
                     .max(state.commitment_fee_rate)
                     .saturating_mul(2)
@@ -3431,11 +3431,46 @@ fn audit_watchtower_preimage_preservation(
     owner_node_id: &NodeId,
     scope: &str,
 ) -> Result<()> {
+    let commitment_code_hash = fnn::ckb::contracts::get_script_by_contract(
+        fnn::ckb::contracts::Contract::CommitmentLock,
+        &[],
+    )
+    .code_hash();
     for state in channel_store.get_all_channel_states() {
         if !state.is_closed() {
             continue;
         }
         let channel_id = state.get_id();
+        // Collect every preimage unlocked in any confirmed settlement tx across this channel's
+        // on-chain lineage so both offerer-side (unknown preimage beforehand) and receiver-side
+        // dropped/overwritten preimages are caught.
+        let mut lineage_preimages: Vec<(Hash256, Hash256)> = Vec::new();
+        if let Some(funding_op) = state.get_funding_transaction_outpoint() {
+            if let Some(close_tx_hash) = harness.chain.confirmed_spend(&funding_op) {
+                let mut visited = BTreeSet::new();
+                let mut queue = std::collections::VecDeque::new();
+                visited.insert(close_tx_hash);
+                queue.push_back(close_tx_hash);
+                while let Some(tx_hash) = queue.pop_front() {
+                    let Some(tx) = harness.chain.confirmed_transaction(tx_hash) else {
+                        continue;
+                    };
+                    for preimage in fnn::simulation::extract_settlement_witness_preimages(&tx) {
+                        lineage_preimages.push((tx_hash, preimage));
+                    }
+                    for (out_idx, output) in tx.outputs().into_iter().enumerate() {
+                        if output.lock().code_hash() == commitment_code_hash {
+                            let child_op = OutPoint::new(tx.hash(), out_idx as u32);
+                            if let Some(next_hash) = harness.chain.confirmed_spend(&child_op) {
+                                if visited.insert(next_hash) {
+                                    queue.push_back(next_hash);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for tlc in state.tlc_state.all_tlcs() {
             let Some(receipt) = WatchtowerStore::get_onchain_tlc_settlement(
                 channel_store,
@@ -3463,26 +3498,38 @@ fn audit_watchtower_preimage_preservation(
                     tlc.tlc_id,
                     tlc.payment_hash
                 );
-            } else if let Some(watch_preimage) = watchtower_store
-                .get_watch_preimage(owner_node_id, &tlc.payment_hash)
-                .or_else(|| channel_store.get_preimage(&tlc.payment_hash))
-            {
-                // If the on-chain settlement tx itself revealed `watch_preimage` in any witness,
-                // recording `preimage: None` indicates a dropped/overwritten preimage proof!
-                if let Some(tx) = harness.chain.confirmed_transaction(receipt.tx_hash) {
-                    let needle: &[u8] = watch_preimage.as_ref();
-                    let witness_has_preimage = tx.witnesses().into_iter().any(|witness| {
-                        witness
-                            .raw_data()
-                            .windows(needle.len())
-                            .any(|win| win == needle)
-                    });
-                    ensure!(
-                        !witness_has_preimage,
-                        "WatchtowerPreimagePreservationOracle: {scope} channel {channel_id} tlc {:?} settlement tx {} contains preimage in witness but receipt recorded preimage=None",
+            } else {
+                if let Some((tx_hash, revealed)) = lineage_preimages.iter().find(|(_, p)| {
+                    let derived: Hash256 = tlc.hash_algorithm.hash(*p).into();
+                    derived == tlc.payment_hash
+                }) {
+                    bail!(
+                        "WatchtowerPreimagePreservationOracle: {scope} channel {channel_id} tlc {:?} ({}) lineage tx {tx_hash} revealed matching preimage {revealed} in settlement witness but receipt recorded preimage=None",
                         tlc.tlc_id,
-                        receipt.tx_hash
+                        tlc.payment_hash
                     );
+                }
+                if let Some(watch_preimage) = watchtower_store
+                    .get_watch_preimage(owner_node_id, &tlc.payment_hash)
+                    .or_else(|| channel_store.get_preimage(&tlc.payment_hash))
+                {
+                    // If the on-chain settlement tx itself revealed `watch_preimage` in any witness,
+                    // recording `preimage: None` indicates a dropped/overwritten preimage proof!
+                    if let Some(tx) = harness.chain.confirmed_transaction(receipt.tx_hash) {
+                        let needle: &[u8] = watch_preimage.as_ref();
+                        let witness_has_preimage = tx.witnesses().into_iter().any(|witness| {
+                            witness
+                                .raw_data()
+                                .windows(needle.len())
+                                .any(|win| win == needle)
+                        });
+                        ensure!(
+                            !witness_has_preimage,
+                            "WatchtowerPreimagePreservationOracle: {scope} channel {channel_id} tlc {:?} settlement tx {} contains preimage in witness but receipt recorded preimage=None",
+                            tlc.tlc_id,
+                            receipt.tx_hash
+                        );
+                    }
                 }
             }
         }
@@ -3645,6 +3692,16 @@ impl FailedOpAtomicityOracle {
                         state.local_tlc_info.tlc_fee_proportional_millionths
                     );
                 }
+                if state.local_tlc_info.tlc_expiry_delta
+                    > fnn::fiber::config::MAX_PAYMENT_TLC_EXPIRY_LIMIT
+                {
+                    coverage.record_never_violation("never:failed_op_atomicity_violation");
+                    bail!(
+                        "FailedOpAtomicityOracle: {scope} channel {} persisted oversized local_tlc_info.tlc_expiry_delta={}",
+                        state.get_id(),
+                        state.local_tlc_info.tlc_expiry_delta
+                    );
+                }
                 if let Some(remote) = state.remote_tlc_info.as_ref() {
                     if remote.tlc_fee_proportional_millionths > u128::from(u64::MAX) {
                         coverage.record_never_violation("never:failed_op_atomicity_violation");
@@ -3652,6 +3709,14 @@ impl FailedOpAtomicityOracle {
                             "FailedOpAtomicityOracle: {scope} channel {} persisted unrepresentable remote_tlc_info.tlc_fee_proportional_millionths={}",
                             state.get_id(),
                             remote.tlc_fee_proportional_millionths
+                        );
+                    }
+                    if remote.tlc_expiry_delta > fnn::fiber::config::MAX_PAYMENT_TLC_EXPIRY_LIMIT {
+                        coverage.record_never_violation("never:failed_op_atomicity_violation");
+                        bail!(
+                            "FailedOpAtomicityOracle: {scope} channel {} persisted oversized remote_tlc_info.tlc_expiry_delta={}",
+                            state.get_id(),
+                            remote.tlc_expiry_delta
                         );
                     }
                 }

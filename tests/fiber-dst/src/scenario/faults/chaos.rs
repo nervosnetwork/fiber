@@ -673,6 +673,7 @@ impl Chaos {
         harness: &mut Harness,
         coverage: &crate::oracle::CoverageTracker,
         now: Duration,
+        snapshot: &LiveMeshSnapshot,
     ) -> Result<()> {
         let Some(wave) = &self.payment_wave else {
             return Ok(());
@@ -684,17 +685,17 @@ impl Chaos {
             .filter(|&node| self.node_can_fault_for(harness, node, FaultCategory::ProtocolPause))
             .collect();
         eligible.shuffle(&mut self.rng);
-        // Prioritize Tier-1 split-write & rare windows (preferring 0-hit points first) before
-        // broad Tier-2 commitment windows, allowing up to 3 concurrent cuts across nodes.
-        let target = [true, false].into_iter().find_map(|tier1| {
-            [0usize, 1usize].into_iter().find_map(|max_hits| {
-                find_live_channel(harness, eligible.iter().copied(), |store, state| {
+        // Prefer 0-hit points across BOTH Tier-1 and Tier-2 before arming 1-hit repeats, so rare
+        // Tier-2 commitment/ack cuts are never starved behind 1-hit Tier-1 repeats.
+        let target = [0usize, 1usize].into_iter().find_map(|exact_hits| {
+            [true, false].into_iter().find_map(|tier1| {
+                snapshot.find_live_channel(eligible.iter().copied(), |store, state| {
                     wave.points
                         .iter()
                         .copied()
                         .filter(|&point| {
                             is_tier1_payment_cut(point) == tier1
-                                && wave.point_hit_count(point) <= max_hits
+                                && wave.point_hit_count(point) == exact_hits
                                 && wave.can_arm(&self.cuts, point)
                         })
                         .find_map(|point| {
@@ -754,6 +755,81 @@ impl Chaos {
         }) else {
             return Ok(());
         };
+
+        // Unstarve HoldTlc / InvoiceStatus SQLite batch faults right before manual hold
+        // settle/cancel removes the hold row and transitions the invoice status.
+        if matches!(
+            action,
+            crate::scenario::swarm::HoldAction::Settle | crate::scenario::swarm::HoldAction::Cancel
+        ) && self.node_can_fault_for(harness, node, FaultCategory::Storage)
+        {
+            let active_batches = self
+                .active
+                .iter()
+                .filter(|a| batch_label_index(a.label).is_some())
+                .count();
+            if active_batches < 2 {
+                if let Some(wave) = self.payment_wave.as_ref() {
+                    if wave.total_batch_hits() < PAYMENT_BATCH_TOTAL_LIMIT {
+                        let hold_candidates = [BatchWrite::HoldTlc, BatchWrite::InvoiceStatus];
+                        let chosen = hold_candidates
+                            .into_iter()
+                            .filter_map(|kind| {
+                                let idx = batch_write_index(kind);
+                                let fault = wave
+                                    .batch_kinds
+                                    .iter()
+                                    .find_map(|(k, f)| (*k == kind).then_some(*f))?;
+                                let already_active = self
+                                    .active
+                                    .iter()
+                                    .any(|a| batch_label_index(a.label) == Some(idx));
+                                (!already_active
+                                    && wave.batch_hits[idx] < PAYMENT_BATCH_MAX_HITS_PER_KIND
+                                    && now >= wave.batch_cooldown_until[idx])
+                                    .then_some((kind, fault, wave.batch_hits[idx]))
+                            })
+                            .min_by_key(|(_, _, hits)| *hits);
+                        if let Some((kind, fault, _)) = chosen {
+                            let (label, batch) = match kind {
+                                BatchWrite::HoldTlc => (
+                                    "sqlite-batch-hold-tlc",
+                                    BatchTarget {
+                                        put_prefix: None,
+                                        delete_prefix: Some(vec![HOLD_TLC_PREFIX]),
+                                    },
+                                ),
+                                BatchWrite::InvoiceStatus => (
+                                    "sqlite-batch-invoice-status",
+                                    BatchTarget {
+                                        put_prefix: Some(vec![CKB_INVOICE_STATUS_PREFIX]),
+                                        delete_prefix: None,
+                                    },
+                                ),
+                                _ => unreachable!(),
+                            };
+                            harness.note(format_args!(
+                                "chaos arm-hold {label} {} {fault:?}",
+                                NAMES[node]
+                            ));
+                            let injection = Fault::Sqlite {
+                                node,
+                                fault,
+                                batch: Some(batch),
+                            }
+                            .inject(harness)?;
+                            coverage.arm(format!("chaos:{label}"));
+                            self.active.push(Active {
+                                target: Target::Node(node),
+                                ends: now + Duration::from_millis(320),
+                                fault: injection,
+                                label,
+                            });
+                        }
+                    }
+                }
+            }
+        }
 
         match action {
             crate::scenario::swarm::HoldAction::Settle => {
@@ -1040,6 +1116,7 @@ impl Chaos {
         harness: &mut Harness,
         coverage: &crate::oracle::CoverageTracker,
         now: Duration,
+        snapshot: &LiveMeshSnapshot,
     ) -> Result<()> {
         let Some(wave) = &self.payment_wave else {
             return Ok(());
@@ -1057,10 +1134,10 @@ impl Chaos {
         }
         let candidates: Vec<(BatchWrite, DiskFault)> = [0usize, 1usize]
             .into_iter()
-            .flat_map(|max_hits| {
+            .flat_map(|exact_hits| {
                 wave.batch_kinds.iter().copied().filter(move |(kind, _)| {
                     let idx = batch_write_index(*kind);
-                    wave.batch_hits[idx] <= max_hits
+                    wave.batch_hits[idx] == exact_hits
                         && wave.batch_hits[idx] < PAYMENT_BATCH_MAX_HITS_PER_KIND
                         && now >= wave.batch_cooldown_until[idx]
                 })
@@ -1083,7 +1160,7 @@ impl Chaos {
                 .collect();
             eligible.shuffle(&mut self.rng);
             let Some((node, (label, batch))) =
-                find_live_channel(harness, eligible.into_iter(), |store, state| {
+                snapshot.find_live_channel(eligible.into_iter(), |store, state| {
                     batch_target(kind, store, state)
                 })
             else {
@@ -1459,7 +1536,12 @@ impl Chaos {
                     });
                     if self.payment_wave.is_some()
                         && self.stop.is_none_or(|stop| now < stop)
+                        && self
+                            .payment_wave
+                            .as_ref()
+                            .is_none_or(|w| w.post_expiry_only_until.is_none_or(|u| now >= u))
                         && !already_armed
+                        && self.node_can_fault_for(harness, node, FaultCategory::Storage)
                         && self
                             .storage_chaos_rng
                             .as_mut()
@@ -1756,8 +1838,9 @@ impl Chaos {
                 now >= wave.wave_start && wave.post_expiry_only_until.is_none_or(|u| now >= u)
             })
         {
-            self.arm_payment_cut(harness, coverage, now)?;
-            self.arm_payment_batches(harness, coverage, now)?;
+            let snapshot = LiveMeshSnapshot::capture(harness);
+            self.arm_payment_cut(harness, coverage, now, &snapshot)?;
+            self.arm_payment_batches(harness, coverage, now, &snapshot)?;
         }
         if healing
             || now < self.next
@@ -1840,15 +1923,28 @@ impl Chaos {
                     }
                 }
                 // Prefer categories not currently active so concurrent faults span diverse
-                // failure domains rather than stacking identical fault types.
+                // failure domains, while allowing non-Balanced profiles to stack their signature
+                // stress category 40% of the time.
+                let primary_stack = match self.profile {
+                    FaultProfile::Balanced => None,
+                    FaultProfile::WatchtowerHostile => Some(FaultCategory::Watchtower),
+                    FaultProfile::RelayCrashStorm => Some(FaultCategory::Crash),
+                    FaultProfile::ChainReorgStress => Some(FaultCategory::Chain),
+                }
+                .filter(|_| self.rng.random_bool(0.40));
                 let mut ordered = Vec::with_capacity(deck.len());
+                if let Some(primary) = primary_stack {
+                    if deck.contains(&primary) {
+                        ordered.push(primary);
+                    }
+                }
                 for &cat in &deck {
-                    if !active_cats.contains(&cat) {
+                    if !active_cats.contains(&cat) && !ordered.contains(&cat) {
                         ordered.push(cat);
                     }
                 }
                 for &cat in &deck {
-                    if active_cats.contains(&cat) {
+                    if active_cats.contains(&cat) && !ordered.contains(&cat) {
                         ordered.push(cat);
                     }
                 }
@@ -2939,6 +3035,52 @@ fn find_negotiating_temp_channel(
     })
 }
 
+/// Per-tick snapshot of live, online `ChannelReady` channels across available nodes so
+/// `arm_payment_cut` and `arm_payment_batches` avoid scanning SQLite repeatedly in one tick.
+struct LiveMeshSnapshot {
+    nodes: Vec<Option<(Store, Vec<std::rc::Rc<ChannelActorState>>)>>,
+}
+
+impl LiveMeshSnapshot {
+    fn capture(harness: &Harness) -> Self {
+        let mut nodes = Vec::with_capacity(harness.peers.len());
+        for node in 0..harness.peers.len() {
+            let entry = harness.store(node).ok().map(|store| {
+                let mut channels = store.get_channel_states(None);
+                channels.sort_unstable_by_key(|(_, channel, _)| *channel);
+                let live: Vec<std::rc::Rc<ChannelActorState>> = channels
+                    .into_iter()
+                    .filter(|(_, _, state)| *state == ChannelState::ChannelReady)
+                    .filter_map(|(_, channel, _)| harness.channel(node, &channel))
+                    .filter(|state| state.connectivity_state == ChannelConnectivityState::Online)
+                    .collect();
+                (store, live)
+            });
+            nodes.push(entry);
+        }
+        Self { nodes }
+    }
+
+    fn find_live_channel<T>(
+        &self,
+        nodes: impl Iterator<Item = usize>,
+        mut find: impl FnMut(&Store, &ChannelActorState) -> Option<T>,
+    ) -> Option<(usize, T)> {
+        for node in nodes {
+            let Some(Some((store, channels))) = self.nodes.get(node) else {
+                continue;
+            };
+            for state in channels {
+                if let Some(target) = find(store, state) {
+                    return Some((node, target));
+                }
+            }
+        }
+        None
+    }
+}
+
+#[allow(dead_code)]
 fn find_live_channel<T>(
     harness: &Harness,
     nodes: impl Iterator<Item = usize>,

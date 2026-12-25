@@ -361,62 +361,81 @@ impl Tower {
                     let stop_handle = stop_handle.clone();
                     let disk = disk.clone();
                     requests.spawn_local(async move {
-                        // Bound the lifetime of half-open requests and lost responses.
-                        let _ = tokio::time::timeout(RPC_TIMEOUT, async {
-                            let raw = read_message(&mut socket).await?;
+                        while let Ok(len) = socket.read_u32().await {
+                            let length = len as usize;
                             if disk.fatal_hit().is_some() {
-                                return Ok::<_, anyhow::Error>(());
+                                break;
                             }
-                            let envelope: TowerWireEnvelope = serde_json::from_str(&raw)?;
-                            let mut req_builder = hyper::Request::builder()
-                                .method(hyper::Method::POST)
-                                .uri("/")
-                                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                            if let Some(token) = envelope.token.as_deref() {
-                                req_builder = req_builder.header(
-                                    AUTHORIZATION,
-                                    HeaderValue::from_str(&format!("Bearer {token}"))?,
-                                );
-                            }
-                            let req = req_builder.body(HttpBody::from(envelope.payload))?;
-                            let headers = req.headers().clone();
-                            let rpc_middleware =
-                                RpcServiceBuilder::new().layer_fn(move |service| {
-                                    BiscuitAuthMiddleware {
-                                        headers: headers.clone(),
-                                        inner: service,
-                                        auth: auth.clone(),
-                                        enable_auth: true,
-                                    }
-                                });
-                            let server_config = fnn::rpc::server::build_rpc_server_config(false);
-                            let mut svc = jsonrpsee::server::Server::builder()
-                                .set_config(server_config)
-                                .to_service_builder()
-                                .set_rpc_middleware(rpc_middleware)
-                                .build(methods, stop_handle);
-                            let response = svc
-                                .call(req)
-                                .await
-                                .map_err(|err| anyhow::anyhow!("watchtower RPC service error: {err}"))?;
-                            let mut body = response.into_body();
-                            let mut bytes = Vec::new();
-                            while let Some(frame) = std::future::poll_fn(|cx| {
-                                hyper::body::Body::poll_frame(std::pin::Pin::new(&mut body), cx)
-                            })
-                            .await
-                            {
-                                let frame = frame.map_err(|err| {
-                                    anyhow::anyhow!("read watchtower RPC response body: {err}")
-                                })?;
-                                if let Ok(data) = frame.into_data() {
-                                    bytes.extend_from_slice(&data);
+                            let methods = methods.clone();
+                            let auth = auth.clone();
+                            let stop_handle = stop_handle.clone();
+                            let disk_ref = disk.clone();
+                            // Bound the lifetime of half-open requests and lost responses while
+                            // keeping idle keep-alive connections open across virtual time.
+                            let step = tokio::time::timeout(RPC_TIMEOUT, async {
+                                let raw = read_message_body(&mut socket, length).await?;
+                                if disk_ref.fatal_hit().is_some() {
+                                    return Ok::<_, anyhow::Error>(false);
                                 }
+                                let envelope: TowerWireEnvelope = serde_json::from_str(&raw)?;
+                                let mut req_builder = hyper::Request::builder()
+                                    .method(hyper::Method::POST)
+                                    .uri("/")
+                                    .header(
+                                        CONTENT_TYPE,
+                                        HeaderValue::from_static("application/json"),
+                                    );
+                                if let Some(token) = envelope.token.as_deref() {
+                                    req_builder = req_builder.header(
+                                        AUTHORIZATION,
+                                        HeaderValue::from_str(&format!("Bearer {token}"))?,
+                                    );
+                                }
+                                let req = req_builder.body(HttpBody::from(envelope.payload))?;
+                                let headers = req.headers().clone();
+                                let rpc_middleware =
+                                    RpcServiceBuilder::new().layer_fn(move |service| {
+                                        BiscuitAuthMiddleware {
+                                            headers: headers.clone(),
+                                            inner: service,
+                                            auth: auth.clone(),
+                                            enable_auth: true,
+                                        }
+                                    });
+                                let server_config =
+                                    fnn::rpc::server::build_rpc_server_config(false);
+                                let mut svc = jsonrpsee::server::Server::builder()
+                                    .set_config(server_config)
+                                    .to_service_builder()
+                                    .set_rpc_middleware(rpc_middleware)
+                                    .build(methods, stop_handle);
+                                let response = svc.call(req).await.map_err(|err| {
+                                    anyhow::anyhow!("watchtower RPC service error: {err}")
+                                })?;
+                                let mut body = response.into_body();
+                                let mut bytes = Vec::new();
+                                while let Some(frame) = std::future::poll_fn(|cx| {
+                                    hyper::body::Body::poll_frame(std::pin::Pin::new(&mut body), cx)
+                                })
+                                .await
+                                {
+                                    let frame = frame.map_err(|err| {
+                                        anyhow::anyhow!("read watchtower RPC response body: {err}")
+                                    })?;
+                                    if let Ok(data) = frame.into_data() {
+                                        bytes.extend_from_slice(&data);
+                                    }
+                                }
+                                let response_text = String::from_utf8(bytes)?;
+                                write_message(&mut socket, &response_text).await?;
+                                Ok::<_, anyhow::Error>(true)
+                            })
+                            .await;
+                            match step {
+                                Ok(Ok(true)) => {}
+                                _ => break,
                             }
-                            let response_text = String::from_utf8(bytes)?;
-                            write_message(&mut socket, &response_text).await?;
-                            Ok::<_, anyhow::Error>(())
-                        }).await;
+                        }
                     });
                 }
                 Some(result) = requests.join_next() => { result?; }
@@ -453,36 +472,79 @@ impl Tower {
             .map_err(|err| anyhow::anyhow!("build watchtower biscuit: {err}"))?
             .to_base64()
             .map_err(|err| anyhow::anyhow!("encode watchtower biscuit: {err}"))?;
-        let client = TowerClient {
-            destination: self.name(),
-            bearer_token: token,
-            preimage_failures: self.preimage_failures.clone(),
-            rpc: self.rpc.clone(),
-        };
-        while let Some(event) = events.recv().await {
-            let is_removal = matches!(
-                event,
-                NetworkServiceEvent::ChannelClosed(..)
-                    | NetworkServiceEvent::ChannelAbandon(..)
-                    | NetworkServiceEvent::ChannelFundingAborted(..)
-            );
-            let result = forward_event_to_client(event, &client).await;
-            pending.fetch_sub(1, Ordering::Relaxed);
-            if is_removal {
-                pending_removals.fetch_sub(1, Ordering::Relaxed);
-            }
-            if let Err(error) = result {
-                record(
-                    &self.trace,
-                    format_args!(
-                        "{} failed to forward event to external watchtower: {error}",
-                        NAMES[self.owner],
-                    ),
-                );
-            }
+        // Shard forwarded events deterministically across K=8 keep-alive lanes keyed by
+        // channel_id / payment_hash so per-channel and per-preimage ordering stays strictly FIFO
+        // while high-concurrency waves avoid head-of-line blocking on a single TCP connection.
+        const FORWARD_LANES: usize = 8;
+        let mut lane_txs = Vec::with_capacity(FORWARD_LANES);
+        let mut workers = JoinSet::new();
+        for _ in 0..FORWARD_LANES {
+            let (tx, mut rx) = mpsc::unbounded_channel::<NetworkServiceEvent>();
+            lane_txs.push(tx);
+            let client = TowerClient {
+                destination: self.name(),
+                bearer_token: token.clone(),
+                preimage_failures: self.preimage_failures.clone(),
+                rpc: self.rpc.clone(),
+                conn: tokio::sync::Mutex::new(None),
+            };
+            let pending = pending.clone();
+            let pending_removals = pending_removals.clone();
+            let trace = self.trace.clone();
+            let owner = self.owner;
+            workers.spawn_local(async move {
+                while let Some(event) = rx.recv().await {
+                    let is_removal = matches!(
+                        event,
+                        NetworkServiceEvent::ChannelClosed(..)
+                            | NetworkServiceEvent::ChannelAbandon(..)
+                            | NetworkServiceEvent::ChannelFundingAborted(..)
+                    );
+                    let result = forward_event_to_client(event, &client).await;
+                    pending.fetch_sub(1, Ordering::Relaxed);
+                    if is_removal {
+                        pending_removals.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    if let Err(error) = result {
+                        record(
+                            &trace,
+                            format_args!(
+                                "{} failed to forward event to external watchtower: {error}",
+                                NAMES[owner],
+                            ),
+                        );
+                    }
+                }
+            });
         }
+        while let Some(event) = events.recv().await {
+            let shard = event_shard_key(&event) % FORWARD_LANES;
+            let _ = lane_txs[shard].send(event);
+        }
+        drop(lane_txs);
+        while workers.join_next().await.is_some() {}
         future::pending().await
     }
+}
+
+fn event_shard_key(event: &NetworkServiceEvent) -> usize {
+    let bytes: &[u8] = match event {
+        NetworkServiceEvent::RemoteTxComplete(_, channel_id, ..)
+        | NetworkServiceEvent::ChannelClosed(_, channel_id, _)
+        | NetworkServiceEvent::ChannelAbandon(channel_id)
+        | NetworkServiceEvent::ChannelFundingAborted(channel_id)
+        | NetworkServiceEvent::RevokeAndAckReceived(_, channel_id, ..)
+        | NetworkServiceEvent::RemoteCommitmentSigned(_, channel_id, ..)
+        | NetworkServiceEvent::LocalCommitmentSigned(channel_id, ..) => channel_id.as_ref(),
+        NetworkServiceEvent::PreimageCreated(payment_hash, _)
+        | NetworkServiceEvent::PreimageRemoved(payment_hash) => payment_hash.as_ref(),
+        _ => &[0u8],
+    };
+    let mut acc = 0usize;
+    for &b in bytes.iter().take(4) {
+        acc = acc.wrapping_mul(31).wrapping_add(b as usize);
+    }
+    acc
 }
 
 /// Carry Fiber's existing JSON-RPC methods over a length-prefixed Turmoil TCP stream.
@@ -491,19 +553,58 @@ struct TowerClient {
     bearer_token: String,
     preimage_failures: Arc<AtomicU64>,
     rpc: TowerRpcControl,
+    conn: tokio::sync::Mutex<Option<TcpStream>>,
 }
 
 impl TowerClient {
     async fn send_once(&self, envelope: &str) -> Result<String, ClientError> {
+        let mut guard = self.conn.lock().await;
+        if let Some(socket) = guard.as_mut() {
+            let reused = tokio::time::timeout(RPC_TIMEOUT, async {
+                write_message(socket, envelope).await?;
+                read_message(socket).await
+            })
+            .await;
+            match reused {
+                Ok(Ok(resp)) => return Ok(resp),
+                Ok(Err(err))
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    // Stale keep-alive socket (e.g. server crashed/restarted while idle); drop
+                    // and retry once on a fresh TCP stream.
+                    *guard = None;
+                }
+                Ok(Err(error)) => {
+                    *guard = None;
+                    return Err(ClientError::Transport(Box::new(error)));
+                }
+                Err(_) => {
+                    *guard = None;
+                    return Err(ClientError::RequestTimeout);
+                }
+            }
+        }
         let result = tokio::time::timeout(RPC_TIMEOUT, async {
             let mut socket = TcpStream::connect((self.destination, RPC_PORT)).await?;
             write_message(&mut socket, envelope).await?;
-            read_message(&mut socket).await
+            let resp = read_message(&mut socket).await?;
+            Ok::<_, io::Error>((socket, resp))
         })
         .await;
-        result
-            .map_err(|_| ClientError::RequestTimeout)
-            .and_then(|result| result.map_err(|error| ClientError::Transport(Box::new(error))))
+        match result {
+            Ok(Ok((socket, resp))) => {
+                *guard = Some(socket);
+                Ok(resp)
+            }
+            Ok(Err(error)) => Err(ClientError::Transport(Box::new(error))),
+            Err(_) => Err(ClientError::RequestTimeout),
+        }
     }
 }
 
@@ -682,6 +783,10 @@ async fn write_message(socket: &mut TcpStream, value: &str) -> io::Result<()> {
 
 async fn read_message(socket: &mut TcpStream) -> io::Result<String> {
     let length = socket.read_u32().await? as usize;
+    read_message_body(socket, length).await
+}
+
+async fn read_message_body(socket: &mut TcpStream, length: usize) -> io::Result<String> {
     if length > MAX_RPC_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

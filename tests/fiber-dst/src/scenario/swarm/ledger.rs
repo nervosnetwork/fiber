@@ -969,7 +969,7 @@ impl<'a> Ledger<'a> {
                         .runtime
                         .chain
                         .funding_spend(edge.funding_tx)
-                        .is_some()
+                        .is_some_and(|spend| !driver.runtime.chain.commitment_settled(spend))
             })
             .map(|edge| edge.channel)
             .collect()

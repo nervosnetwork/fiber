@@ -820,6 +820,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         .record_never_violation("never:watchtower_watch_set_missing");
                     return Err(err);
                 }
+                crate::oracle::FailedOpAtomicityOracle::audit(&driver.runtime, &driver.coverage)?;
                 if let Err(err) =
                     crate::oracle::ChannelCloseNotificationOracle::audit(&driver.runtime)
                 {

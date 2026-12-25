@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -60,7 +60,7 @@ pub(crate) struct Harness {
     pub(crate) wallet_dirs: Vec<PathBuf>,
     pub(crate) secrets: Vec<(String, String)>,
     pub(crate) step_count: u64,
-    partitioned_links: BTreeSet<(usize, usize)>,
+    partitioned_links: BTreeMap<(usize, usize), usize>,
     // A fixture can take ownership of peer advertisement delivery.
     pub(crate) captured_gossip: Option<Vec<(usize, BroadcastMessageWithTimestamp)>>,
 }
@@ -338,7 +338,7 @@ impl Harness {
             wallet_dirs,
             secrets,
             step_count: 0,
-            partitioned_links: BTreeSet::new(),
+            partitioned_links: BTreeMap::new(),
             captured_gossip: None,
         })
     }
@@ -743,22 +743,64 @@ impl Harness {
     }
 
     pub(crate) fn partition(&mut self, from: usize, to: usize, one_way: bool) {
-        self.partitioned_links.insert((from, to));
+        let first_fwd = {
+            let count = self.partitioned_links.entry((from, to)).or_insert(0);
+            *count += 1;
+            *count == 1
+        };
         if one_way {
-            self.world.partition_oneway(NAMES[from], NAMES[to]);
+            if first_fwd {
+                self.world.partition_oneway(NAMES[from], NAMES[to]);
+            }
         } else {
-            self.partitioned_links.insert((to, from));
-            self.world.partition(NAMES[from], NAMES[to]);
+            let first_rev = {
+                let count = self.partitioned_links.entry((to, from)).or_insert(0);
+                *count += 1;
+                *count == 1
+            };
+            if first_fwd {
+                self.world.partition_oneway(NAMES[from], NAMES[to]);
+            }
+            if first_rev {
+                self.world.partition_oneway(NAMES[to], NAMES[from]);
+            }
         }
     }
 
     pub(crate) fn repair(&mut self, from: usize, to: usize, one_way: bool) {
-        self.partitioned_links.remove(&(from, to));
+        let repair_fwd = match self.partitioned_links.get_mut(&(from, to)) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => {
+                self.partitioned_links.remove(&(from, to));
+                true
+            }
+            None => false,
+        };
         if one_way {
-            self.world.repair_oneway(NAMES[from], NAMES[to]);
+            if repair_fwd {
+                self.world.repair_oneway(NAMES[from], NAMES[to]);
+            }
         } else {
-            self.partitioned_links.remove(&(to, from));
-            self.world.repair(NAMES[from], NAMES[to]);
+            let repair_rev = match self.partitioned_links.get_mut(&(to, from)) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    self.partitioned_links.remove(&(to, from));
+                    true
+                }
+                None => false,
+            };
+            if repair_fwd {
+                self.world.repair_oneway(NAMES[from], NAMES[to]);
+            }
+            if repair_rev {
+                self.world.repair_oneway(NAMES[to], NAMES[from]);
+            }
         }
     }
 
