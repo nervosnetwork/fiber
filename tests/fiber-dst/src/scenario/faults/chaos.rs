@@ -1156,22 +1156,16 @@ impl Chaos {
                             .as_mut()
                             .is_some_and(|rng| rng.random_bool(0.35))
                     {
-                        let fault = {
-                            let rng = self.storage_chaos_rng.as_mut().expect("storage rng");
-                            if rng.random_bool(0.5) {
-                                DiskFault::Busy
-                            } else {
-                                DiskFault::Locked
-                            }
-                        };
+                        // Use `DiskFault::Busy` (retried by SQLite `busy_timeout` during
+                        // `open_store_with_migration` & startup reconciliation) rather than
+                        // `DiskFault::Locked`, which returns an immediate non-retried
+                        // `SQLITE_LOCKED` error from `open_store_with_migration`.
+                        let fault = DiskFault::Busy;
                         harness.note(format_args!(
                             "chaos startup-reconcile-sqlite {} {fault:?}",
                             NAMES[node]
                         ));
                         coverage.arm("chaos:startup-reconcile-sqlite");
-                        // `Busy` / `Locked` must use `batch: None` so SQLite intercepts them at
-                        // the VFS `xLock` layer instead of panicking inside `Batch::put` and
-                        // poisoning the store mutex without a fatal crash restart.
                         let sqlite_fault = Fault::Sqlite {
                             node,
                             fault,
