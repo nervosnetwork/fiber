@@ -161,6 +161,13 @@ impl TowerRpcControl {
         self.dropped_remove_watch_channel.load(Ordering::Relaxed)
     }
 
+    pub fn record_dropped_remove_watch_channel(&self, count: u64) {
+        if count > 0 {
+            self.dropped_remove_watch_channel
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
     fn take_matching_fault(&self, method: &str) -> Option<TowerRpcFault> {
         let mut slot = self.fault.lock().unwrap();
         let fault = slot.as_ref()?.clone();
@@ -187,6 +194,7 @@ pub(crate) struct Tower {
     shared_server: Option<usize>,
     preimage_failures: Arc<AtomicU64>,
     pending_forwards: Rc<RefCell<Arc<AtomicUsize>>>,
+    pending_removals: Rc<RefCell<Arc<AtomicUsize>>>,
     trace: Trace,
 }
 
@@ -198,6 +206,7 @@ impl Tower {
             shared_server: None,
             preimage_failures: Default::default(),
             pending_forwards: Rc::new(RefCell::new(Arc::new(AtomicUsize::new(0)))),
+            pending_removals: Rc::new(RefCell::new(Arc::new(AtomicUsize::new(0)))),
             trace,
             enabled: watch::Sender::new(false),
             actor: Default::default(),
@@ -217,11 +226,18 @@ impl Tower {
         mpsc::UnboundedSender<NetworkServiceEvent>,
         mpsc::UnboundedReceiver<NetworkServiceEvent>,
         Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
     ) {
         let pending = Arc::new(AtomicUsize::new(0));
         self.pending_forwards.replace(pending.clone());
+        let pending_removals = Arc::new(AtomicUsize::new(0));
+        let prev_removals = self.pending_removals.replace(pending_removals.clone());
+        let dropped = prev_removals.load(Ordering::Relaxed);
+        if dropped > 0 {
+            self.rpc.record_dropped_remove_watch_channel(dropped as u64);
+        }
         let (sender, receiver) = mpsc::unbounded_channel();
-        (sender, receiver, pending)
+        (sender, receiver, pending, pending_removals)
     }
 
     pub(crate) fn use_external_server(&mut self, server: usize) {
@@ -412,6 +428,7 @@ impl Tower {
         &self,
         mut events: mpsc::UnboundedReceiver<NetworkServiceEvent>,
         pending: Arc<AtomicUsize>,
+        pending_removals: Arc<AtomicUsize>,
     ) -> Result<()> {
         let root = tower_biscuit_root(self.shared_server.unwrap_or(self.owner))?;
         let builder = if self.shared_server.is_some() {
@@ -443,8 +460,17 @@ impl Tower {
             rpc: self.rpc.clone(),
         };
         while let Some(event) = events.recv().await {
+            let is_removal = matches!(
+                event,
+                NetworkServiceEvent::ChannelClosed(..)
+                    | NetworkServiceEvent::ChannelAbandon(..)
+                    | NetworkServiceEvent::ChannelFundingAborted(..)
+            );
             let result = forward_event_to_client(event, &client).await;
             pending.fetch_sub(1, Ordering::Relaxed);
+            if is_removal {
+                pending_removals.fetch_sub(1, Ordering::Relaxed);
+            }
             if let Err(error) = result {
                 record(
                     &self.trace,
@@ -500,16 +526,9 @@ impl ClientT for TowerClient {
         })?;
         let fault = self.rpc.take_matching_fault(method);
         let response = match fault {
-            Some(TowerRpcFault::DropRequest { .. }) => {
-                if method == "remove_watch_channel" {
-                    self.rpc
-                        .dropped_remove_watch_channel
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Err(ClientError::Custom(format!(
-                    "simulated dropped watchtower RPC request {method}"
-                )))
-            }
+            Some(TowerRpcFault::DropRequest { .. }) => Err(ClientError::Custom(format!(
+                "simulated dropped watchtower RPC request {method}"
+            ))),
             Some(TowerRpcFault::DelayRequest { duration, .. }) => {
                 tokio::time::sleep(duration).await;
                 self.send_once(&envelope).await
@@ -615,6 +634,9 @@ impl ClientT for TowerClient {
         };
         if response.is_err() && method == "create_preimage" {
             self.preimage_failures.fetch_add(1, Ordering::Relaxed);
+        }
+        if response.is_err() && method == "remove_watch_channel" {
+            self.rpc.record_dropped_remove_watch_channel(1);
         }
         let response = response?;
         let response: Value = serde_json::from_str(&response)?;

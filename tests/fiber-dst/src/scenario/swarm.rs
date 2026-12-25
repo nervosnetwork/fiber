@@ -1935,7 +1935,7 @@ impl Driver {
                 window.advance(tick, &mut self.runtime, &self.coverage)?;
             }
             let payments_len = payments.len();
-            for (payment, &done) in payments.iter_mut().zip(&completed) {
+            for payment in payments.iter_mut() {
                 let order = &payment.order;
                 if matches!(payment.admission, Admission::Scheduled)
                     && tick >= order.tick
@@ -2048,15 +2048,13 @@ impl Driver {
                 }
                 if let Some(plan) = order.hold {
                     let wait_poll_stride = if payments_len > 256 { 4 } else { 2 };
-                    let skip_hold_poll = done
-                        || matches!(
-                            payment.admission,
-                            Admission::Scheduled
-                                | Admission::Rejected
-                                | Admission::DryRunPending { .. }
-                                | Admission::BuildRouterPending { .. }
-                        )
-                        || matches!(payment.hold_state, HoldState::TriggeredAt(target) if tick < target)
+                    let skip_hold_poll = matches!(
+                        payment.admission,
+                        Admission::Scheduled
+                            | Admission::Rejected
+                            | Admission::DryRunPending { .. }
+                            | Admission::BuildRouterPending { .. }
+                    ) || matches!(payment.hold_state, HoldState::TriggeredAt(target) if tick < target)
                         || matches!(payment.hold_state, HoldState::Acknowledged)
                         || matches!(payment.hold_state, HoldState::Dispatched(sent_at) if payment.hold_reply.is_some() || tick < sent_at + 40)
                         || (matches!(payment.hold_state, HoldState::WaitingReceived)
@@ -2353,7 +2351,11 @@ impl Driver {
                 );
                 let status_pending = match session {
                     Some(session) => !self.swarm_status(payment, &session)?.is_final(),
-                    None => matches!(payment.admission, Admission::Accepted),
+                    None => {
+                        matches!(payment.admission, Admission::Accepted)
+                            || (matches!(payment.admission, Admission::ReplyLost)
+                                && self.runtime.store(payment.order.from).is_err())
+                    }
                 };
                 let unfinished = reply_pending || status_pending;
                 pending += usize::from(unfinished);

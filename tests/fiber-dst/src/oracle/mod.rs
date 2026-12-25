@@ -2360,6 +2360,7 @@ fn audit_opening_records_for_scope(
     scope: &str,
     store: &fnn::store::Store,
     wt_channels: &BTreeSet<Hash256>,
+    enforce_removals: bool,
     now_ms: u64,
     expiry_ms: u64,
 ) -> Result<()> {
@@ -2389,7 +2390,8 @@ fn audit_opening_records_for_scope(
                 );
             }
         }
-        if record.status == ChannelOpeningStatus::Failed
+        if enforce_removals
+            && record.status == ChannelOpeningStatus::Failed
             && actor_state.is_none()
             && wt_channels.contains(&record.channel_id)
         {
@@ -2448,10 +2450,19 @@ impl OpeningRecordOracle {
                 })
                 .unwrap_or_default();
 
+            let enforce_removals = harness
+                .watchtowers
+                .as_ref()
+                .and_then(|towers| towers.get(node))
+                .is_none_or(|tower| {
+                    tower.mode == crate::tower::TowerMode::BuiltIn
+                        || tower.rpc.dropped_remove_watch_channel() == 0
+                });
             audit_opening_records_for_scope(
                 &format!("node {}", NAMES[node]),
                 &live.store,
                 &wt_channels,
+                enforce_removals,
                 now_ms,
                 expiry_ms,
             )?;
@@ -2475,6 +2486,7 @@ impl OpeningRecordOracle {
                             &format!("hosted tenant {}", tenant.tenant_id),
                             &tenant_store,
                             &tenant_wt_channels,
+                            true,
                             now_ms,
                             expiry_ms,
                         )?;

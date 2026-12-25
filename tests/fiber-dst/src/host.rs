@@ -901,7 +901,7 @@ impl Host {
                 None
             }
             Some(tower) => {
-                let (sender, receiver, pending) = tower.start_forward_queue();
+                let (sender, receiver, pending, pending_removals) = tower.start_forward_queue();
                 let (observer, task) = self
                     .chain
                     .start_watchtower(
@@ -915,12 +915,17 @@ impl Host {
                 self.nodes.borrow_mut()[self.index].settlement_observer = Some(observer);
                 let tower = tower.clone();
                 let forward_pending = pending.clone();
-                tasks.spawn_local(async move { tower.forward(receiver, forward_pending).await });
+                let forward_removals = pending_removals.clone();
+                tasks.spawn_local(async move {
+                    tower
+                        .forward(receiver, forward_pending, forward_removals)
+                        .await
+                });
                 tasks.spawn_local(async move {
                     task.await.context("settlement observer task failed")?;
                     bail!("settlement observer exited");
                 });
-                Some((sender, pending))
+                Some((sender, pending, pending_removals))
             }
             None => None,
         };
@@ -1013,21 +1018,28 @@ impl Host {
                             std::panic::resume_unwind(payload);
                         }
                     }
-                    if let Some((forward, pending)) = &forward {
-                        let is_watchtower_event = matches!(
+                    if let Some((forward, pending, pending_removals)) = &forward {
+                        let is_removal = matches!(
                             event,
-                            NetworkServiceEvent::RemoteTxComplete(..)
-                                | NetworkServiceEvent::ChannelClosed(..)
+                            NetworkServiceEvent::ChannelClosed(..)
                                 | NetworkServiceEvent::ChannelAbandon(..)
                                 | NetworkServiceEvent::ChannelFundingAborted(..)
-                                | NetworkServiceEvent::RevokeAndAckReceived(..)
-                                | NetworkServiceEvent::RemoteCommitmentSigned(..)
-                                | NetworkServiceEvent::LocalCommitmentSigned(..)
-                                | NetworkServiceEvent::PreimageCreated(..)
-                                | NetworkServiceEvent::PreimageRemoved(..)
                         );
+                        let is_watchtower_event = is_removal
+                            || matches!(
+                                event,
+                                NetworkServiceEvent::RemoteTxComplete(..)
+                                    | NetworkServiceEvent::RevokeAndAckReceived(..)
+                                    | NetworkServiceEvent::RemoteCommitmentSigned(..)
+                                    | NetworkServiceEvent::LocalCommitmentSigned(..)
+                                    | NetworkServiceEvent::PreimageCreated(..)
+                                    | NetworkServiceEvent::PreimageRemoved(..)
+                            );
                         if is_watchtower_event {
                             pending.fetch_add(1, Ordering::Relaxed);
+                            if is_removal {
+                                pending_removals.fetch_add(1, Ordering::Relaxed);
+                            }
                             forward.send(event.clone()).map_err(|_| {
                                 anyhow!("external watchtower forwarder stopped")
                             })?;
