@@ -706,6 +706,10 @@ fn check_invoice_liveness(
     if status != CkbInvoiceStatus::Received {
         return Ok(());
     }
+    ensure!(
+        store.get_preimage(&payment_hash).is_none(),
+        "LivenessOracle: {scope_label} preimage-bearing invoice {payment_hash} remained stuck in Received at quiescence"
+    );
 
     let holds = store.get_payment_hold_tlcs(payment_hash);
     let channel_states = store.get_all_channel_states();
@@ -1758,7 +1762,7 @@ fn audit_store_scope(
                 eff
             );
         }
-        if session.status == PaymentStatus::Success {
+        if eff == PaymentStatus::Success {
             use fnn::fiber::payment::SendPaymentDataExt;
             let preimage = session.payment_preimage();
             ensure!(
@@ -1786,14 +1790,22 @@ fn audit_store_scope(
                 let total_sent: u128 = successful_attempts.iter().fold(0u128, |acc, a| {
                     acc.saturating_add(a.route.nodes.first().map_or(0, |n| n.amount))
                 });
+                let receiver_delivered: u128 = successful_attempts.iter().fold(0u128, |acc, a| {
+                    acc.saturating_add(a.route.nodes.last().map_or(0, |n| n.amount))
+                });
                 ensure!(
-                    total_sent >= session.request.amount,
-                    "ConsistencyOracle: {label} succeeded payment {} underpaid (total_sent={total_sent} < request.amount={})",
+                    receiver_delivered >= session.request.amount,
+                    "ConsistencyOracle: {label} succeeded payment {} underpaid receiver (receiver_delivered={receiver_delivered} < request.amount={})",
                     session.payment_hash(),
                     session.request.amount
                 );
+                ensure!(
+                    total_sent >= receiver_delivered,
+                    "ConsistencyOracle: {label} succeeded payment {} sent less than delivered (total_sent={total_sent} < receiver_delivered={receiver_delivered})",
+                    session.payment_hash()
+                );
                 if let Some(max_fee) = session.request.max_fee_amount {
-                    let total_fee = total_sent - session.request.amount;
+                    let total_fee = total_sent.saturating_sub(receiver_delivered);
                     ensure!(
                         total_fee <= max_fee,
                         "ConsistencyOracle: {label} succeeded payment {} overpaid fee (total_fee={total_fee} > max_fee_amount={max_fee})",
@@ -1811,7 +1823,7 @@ fn audit_store_scope(
                 );
             }
         }
-        if session.status == PaymentStatus::Failed {
+        if eff == PaymentStatus::Failed {
             ensure!(
                 session.payment_preimage().is_none(),
                 "ConsistencyOracle: {label} failed payment {} leaked preimage in persisted session",
@@ -1823,6 +1835,35 @@ fn audit_store_scope(
                 "ConsistencyOracle: {label} failed payment {} retained a successful attempt — rollback violated",
                 session.payment_hash()
             );
+            if let Some(pubkey) = node_pubkey {
+                let all_sessions = store.get_all_payment_sessions();
+                let sibling_succeeded = all_sessions.iter().any(|other| {
+                    other.payment_hash() == session.payment_hash()
+                        && other.session_key() != session.session_key()
+                        && other.effective_status(store) == PaymentStatus::Success
+                });
+                for pruned in
+                    simulation::pruned_payer_offered_fulfills(pubkey, session.payment_hash())
+                {
+                    let matches_attempt = attempts.iter().any(|a| {
+                        a.id == pruned.attempt_id
+                            && match (&pruned.funding_outpoint, a.route.nodes.first()) {
+                                (Some(op), Some(first_hop)) => &first_hop.channel_outpoint == op,
+                                _ => !sibling_succeeded,
+                            }
+                    });
+                    if matches_attempt || (attempts.is_empty() && !sibling_succeeded) {
+                        bail!(
+                            "ConsistencyOracle: {label} failed payment {} has pruned fulfilled offered TLC {} (attempt={}) on channel {} (amount={}) — rollback violated",
+                            session.payment_hash(),
+                            pruned.tlc_id,
+                            pruned.attempt_id,
+                            pruned.channel,
+                            pruned.amount
+                        );
+                    }
+                }
+            }
             for state in &all_channels {
                 let channel_id = state.get_id();
                 for tlc in &state.core.tlc_state.offered_tlcs.tlcs {
@@ -1840,7 +1881,7 @@ fn audit_store_scope(
                 }
             }
         }
-        if session.status == PaymentStatus::Created {
+        if eff == PaymentStatus::Created {
             let attempts = store.get_attempts(session.session_key());
             ensure!(
                 attempts.is_empty() || !attempts.iter().all(|a| a.is_failed()),
@@ -1856,7 +1897,7 @@ fn audit_store_scope(
         .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} attempt-channel index: {err}"))?;
     simulation::verify_store_index_bijections(store)
         .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} store index bijection: {err}"))?;
-    audit_cch_orders(store, None, label)?;
+    audit_cch_orders(store, Some(store), label)?;
     audit_payment_sessions_no_invalid_onion(store, label)?;
     audit_no_orphan_hold_tlcs(store, &all_channels, label)?;
     audit_invoice_settlement_integrity(store, node_pubkey, &all_channels, label)?;
@@ -1869,11 +1910,11 @@ pub(crate) fn audit_cch_orders(
     label: &str,
 ) -> Result<()> {
     use fnn::cch::CchOrderStore;
-    use fnn::fiber_types::{CchOrderStatus, HashAlgorithm};
+    use fnn::fiber_types::{CchInvoice, CchOrderStatus, HashAlgorithm};
     for hash in store.get_cch_order_keys_iter() {
-        let Ok(order) = store.get_cch_order(&hash) else {
-            continue;
-        };
+        let order = store.get_cch_order(&hash).map_err(|err| {
+            anyhow::anyhow!("ConsistencyOracle: {label} failed to decode CchOrder {hash}: {err}")
+        })?;
         ensure!(
             order.payment_hash == hash,
             "ConsistencyOracle: {label} CchOrder key {hash} does not match order.payment_hash {}",
@@ -1919,25 +1960,53 @@ pub(crate) fn audit_cch_orders(
             _ => {}
         }
         if let Some(fstore) = fiber_store {
-            if order.status == CchOrderStatus::Failed
-                && matches!(order.incoming_invoice, fnn::fiber_types::CchInvoice::Lightning(_))
-            {
-                if let Some(session) = fstore.get_payment_session(hash) {
+            match (&order.incoming_invoice, order.status) {
+                (CchInvoice::Lightning(_), CchOrderStatus::Failed) => {
+                    if let Some(session) = fstore.get_payment_session(hash) {
+                        ensure!(
+                            session.effective_status(fstore) != PaymentStatus::Success,
+                            "ConsistencyOracle: {label} failed ReceiveBTC CchOrder {hash} has SUCCEEDED Fiber payment session (uncompensated outgoing payout)"
+                        );
+                    }
+                }
+                (
+                    CchInvoice::Lightning(_),
+                    CchOrderStatus::Success | CchOrderStatus::OutgoingSuccess,
+                ) => {
+                    let session = fstore.get_payment_session(hash).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "ConsistencyOracle: {label} {:?} ReceiveBTC CchOrder {hash} has missing outgoing Fiber payment session",
+                            order.status
+                        )
+                    })?;
                     ensure!(
-                        session.effective_status(fstore) != PaymentStatus::Success,
-                        "ConsistencyOracle: {label} failed ReceiveBTC CchOrder {hash} has SUCCEEDED Fiber payment session (uncompensated outgoing payout)"
+                        session.effective_status(fstore) == PaymentStatus::Success,
+                        "ConsistencyOracle: {label} {:?} ReceiveBTC CchOrder {hash} has non-Success Fiber payment session {:?}",
+                        order.status,
+                        session.effective_status(fstore)
+                    );
+                    ensure!(
+                        session.payment_preimage() == order.payment_preimage,
+                        "ConsistencyOracle: {label} {:?} ReceiveBTC CchOrder {hash} preimage disagrees with Fiber payment session",
+                        order.status
                     );
                 }
-            }
-            if order.status == CchOrderStatus::Success
-                && matches!(order.incoming_invoice, fnn::fiber_types::CchInvoice::Fiber(_))
-            {
-                if let Some(inv_status) = fstore.get_invoice_status(&hash) {
+                (CchInvoice::Fiber(_), CchOrderStatus::Failed) => {
+                    if let Some(inv_status) = fstore.get_invoice_status(&hash) {
+                        ensure!(
+                            inv_status != CkbInvoiceStatus::Paid,
+                            "ConsistencyOracle: {label} failed SendBTC CchOrder {hash} has PAID incoming Fiber invoice (uncompensated incoming capture)"
+                        );
+                    }
+                }
+                (CchInvoice::Fiber(_), CchOrderStatus::Success) => {
+                    let inv_status = fstore.get_invoice_status(&hash);
                     ensure!(
-                        inv_status == CkbInvoiceStatus::Paid,
+                        inv_status == Some(CkbInvoiceStatus::Paid),
                         "ConsistencyOracle: {label} succeeded SendBTC CchOrder {hash} has non-Paid Fiber invoice status {inv_status:?}"
                     );
                 }
+                _ => {}
             }
         }
     }
@@ -2153,9 +2222,11 @@ pub(crate) fn audit_invoice_settlement_integrity(
     let node_pubkey = node_pubkey.or_else(|| all_channels.first().map(|ch| ch.get_local_pubkey()));
 
     for (payment_hash, status) in simulation::all_invoice_statuses(store) {
-        let Some(invoice) = store.get_invoice(&payment_hash) else {
-            continue;
-        };
+        let invoice = store.get_invoice(&payment_hash).ok_or_else(|| {
+            anyhow::anyhow!(
+                "ConsistencyOracle: {label} orphan invoice status {status:?} for {payment_hash} missing invoice payload"
+            )
+        })?;
         match status {
             CkbInvoiceStatus::Received if store.get_preimage(&payment_hash).is_none() => {
                 let mut claimable: Vec<&fnn::fiber_types::TlcInfo> = Vec::new();
@@ -2336,7 +2407,7 @@ pub(crate) fn audit_invoice_settlement_integrity(
                     );
                 }
             }
-            CkbInvoiceStatus::Expired | CkbInvoiceStatus::Cancelled => {
+            CkbInvoiceStatus::Open | CkbInvoiceStatus::Expired | CkbInvoiceStatus::Cancelled => {
                 if let Some(pubkey) = node_pubkey {
                     let pruned = simulation::pruned_final_received_fulfills(pubkey, payment_hash);
                     if let Some(entry) = pruned.first() {
@@ -2365,7 +2436,25 @@ pub(crate) fn audit_invoice_settlement_integrity(
                     }
                 }
             }
-            CkbInvoiceStatus::Open | CkbInvoiceStatus::Received => {}
+            CkbInvoiceStatus::Received => {
+                // Preimage-bearing `Received` invoice (transient state between receive and
+                // immediate/settled `Paid`): must still have at least one non-failed received TLC
+                // or pruned fulfill (never silently abandoned with zero backing TLCs).
+                let has_live_backing = all_channels.iter().any(|state| {
+                    state.core.tlc_state.received_tlcs.tlcs.iter().any(|tlc| {
+                        tlc.payment_hash == payment_hash
+                            && tlc.forwarding_tlc.is_none()
+                            && !is_tlc_failed_or_queued_fail(state, tlc)
+                    })
+                });
+                let has_pruned_backing = node_pubkey.is_some_and(|pk| {
+                    !simulation::pruned_final_received_fulfills(pk, payment_hash).is_empty()
+                });
+                ensure!(
+                    has_live_backing || has_pruned_backing,
+                    "ConsistencyOracle: {label} preimage-bearing Received invoice {payment_hash} has zero live or pruned backing received TLCs"
+                );
+            }
         }
     }
 
@@ -2598,22 +2687,30 @@ impl HoldDeadlinePreservationOracle {
     pub(crate) fn audit(harness: &Harness) -> Result<()> {
         use fnn::fiber::channel::ChannelActorStateStore;
 
-        let recorded = harness.recorded_hold_deadlines.borrow();
+        let mut recorded = harness.recorded_hold_deadlines.borrow_mut();
         if recorded.is_empty() {
             return Ok(());
         }
+        let nodes_with_records: BTreeSet<usize> = recorded.keys().map(|(n, ..)| *n).collect();
         let slots = harness.nodes.borrow();
-        for (node, slot) in slots.iter().enumerate().take(harness.peers.len()) {
+        let mut to_prune = Vec::new();
+        for node in nodes_with_records {
+            if node >= harness.peers.len() {
+                continue;
+            }
+            let slot = &slots[node];
             if slot.storage_failed || harness.disks[node].fatal_hit().is_some() {
                 continue;
             }
             let Some(live) = slot.node.as_ref() else {
                 continue;
             };
-            let check_store = |scope: &str, store: &Store| -> Result<()> {
+            let mut present_keys: BTreeSet<(usize, Hash256, Hash256, u64)> = BTreeSet::new();
+            let mut check_store = |scope: &str, store: &Store| -> Result<()> {
                 for (payment_hash, hold_tlcs) in store.get_node_hold_tlcs() {
                     for hold in hold_tlcs {
                         let key = (node, payment_hash, hold.channel_id, hold.tlc_id);
+                        present_keys.insert(key);
                         if let Some(&orig_deadline) = recorded.get(&key) {
                             ensure!(
                                 hold.hold_expire_at == orig_deadline,
@@ -2636,6 +2733,14 @@ impl HoldDeadlinePreservationOracle {
                     check_store(&format!("{} tenant:{ns:?}", NAMES[node]), &tstore)?;
                 }
             }
+            for &key in recorded.keys() {
+                if key.0 == node && !present_keys.contains(&key) {
+                    to_prune.push(key);
+                }
+            }
+        }
+        for key in to_prune {
+            recorded.remove(&key);
         }
         Ok(())
     }
@@ -3226,9 +3331,7 @@ pub(crate) struct WatchtowerWatchSetOracle;
 
 impl WatchtowerWatchSetOracle {
     pub(crate) fn audit(harness: &Harness) -> Result<()> {
-        let Some(towers) = &harness.watchtowers else {
-            return Ok(());
-        };
+        if let Some(towers) = &harness.watchtowers {
         let shared_external = harness.watchtower_disks.len() == 1
             && towers.len() > 1
             && towers[0].mode == crate::tower::TowerMode::External;
@@ -3341,10 +3444,17 @@ impl WatchtowerWatchSetOracle {
                 &format!("node {}", NAMES[node]),
                 require_receipt,
             )?;
-            if harness.lsp_node == Some(node) {
+        }
+        }
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                let node_store = harness.store(lsp_node)?;
+                let hosted_watched_rows = node_store.get_watch_channels_with_nodes();
+                let should_audit_hosted = harness.watchtowers.is_some()
+                    || !hosted_watched_rows.is_empty();
+                if should_audit_hosted {
                 use fnn::lsp::TenantRegistryStore;
                 let lsp_meta = node_store.namespaced(NodeNamespace::lsp_metadata());
-                let hosted_watched_rows = node_store.get_watch_channels_with_nodes();
                 if let Ok(tenants) = lsp_meta.list_tenants() {
                     for tenant in tenants {
                         let tenant_node_id =
@@ -3434,6 +3544,7 @@ impl WatchtowerWatchSetOracle {
                             );
                         }
                     }
+                }
                 }
             }
         }

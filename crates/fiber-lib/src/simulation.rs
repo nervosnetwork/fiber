@@ -40,6 +40,8 @@ struct Environment {
     received_settlements: std::collections::BTreeSet<(Hash256, Pubkey, u64)>,
     pruned_final_received_fulfills:
         BTreeMap<(Pubkey, Hash256), BTreeMap<(Hash256, u64), PrunedReceivedFulfill>>,
+    pruned_payer_offered_fulfills:
+        BTreeMap<(Pubkey, Hash256), BTreeMap<(Hash256, u64), PrunedPayerOfferedFulfill>>,
     musig2_nonces: BTreeMap<[u8; 66], [u8; 32]>,
     musig2_nonce_reuses: Vec<([u8; 66], [u8; 32], [u8; 32])>,
     nonce_rotations: BTreeMap<(Hash256, Pubkey, u64, u8), u64>,
@@ -74,6 +76,7 @@ pub fn run<T>(seed: u64, clock: fn() -> Option<u64>, run: impl FnOnce() -> T) ->
             settlements: None,
             received_settlements: std::collections::BTreeSet::new(),
             pruned_final_received_fulfills: BTreeMap::new(),
+            pruned_payer_offered_fulfills: BTreeMap::new(),
             musig2_nonces: BTreeMap::new(),
             musig2_nonce_reuses: Vec::new(),
             nonce_rotations: BTreeMap::new(),
@@ -358,6 +361,39 @@ pub fn pruned_final_received_fulfills(
     })
 }
 
+/// Preserved metadata for a payer-originated offered TLC that was durably fulfilled and
+/// subsequently pruned from live `ChannelActorState::tlc_state`.
+#[derive(Clone, Debug)]
+pub struct PrunedPayerOfferedFulfill {
+    /// Channel on which the TLC was offered.
+    pub channel: Hash256,
+    /// Offered TLC ID.
+    pub tlc_id: u64,
+    /// Funding outpoint of the channel on which the TLC was offered.
+    pub funding_outpoint: Option<ckb_types::packed::OutPoint>,
+    /// Payer attempt ID.
+    pub attempt_id: u64,
+    /// TLC amount.
+    pub amount: u128,
+    /// Fulfilled payment preimage.
+    pub payment_preimage: Hash256,
+}
+
+/// Returns all pruned payer-originated fulfilled offered TLCs recorded for `(node, payment)`
+/// during the current simulation run.
+pub fn pruned_payer_offered_fulfills(
+    node: Pubkey,
+    payment: Hash256,
+) -> Vec<PrunedPayerOfferedFulfill> {
+    ENVIRONMENT.with_borrow(|environment| {
+        environment
+            .as_ref()
+            .and_then(|env| env.pruned_payer_offered_fulfills.get(&(node, payment)))
+            .map(|entries| entries.values().cloned().collect())
+            .unwrap_or_default()
+    })
+}
+
 /// Record a production `musig2::sign_partial` invocation under simulation and flag any
 /// reuse of the same public nonce with a conflicting signing context.
 pub fn record_musig2_partial_sign(pubnonce: [u8; 66], context: &[u8]) {
@@ -393,6 +429,7 @@ fn with_settlements<T>(f: impl FnOnce(&mut Vec<TlcSettlement>) -> T) -> Option<T
 pub(crate) struct DiffedTlcSettlements {
     pub(crate) settlements: Vec<TlcSettlement>,
     pub(crate) pruned_final_received: Vec<(Pubkey, Hash256, PrunedReceivedFulfill)>,
+    pub(crate) pruned_payer_offered: Vec<(Pubkey, Hash256, PrunedPayerOfferedFulfill)>,
 }
 
 pub(crate) fn diff_tlc_settlements(
@@ -403,24 +440,24 @@ pub(crate) fn diff_tlc_settlements(
         return DiffedTlcSettlements {
             settlements: Vec::new(),
             pruned_final_received: Vec::new(),
+            pruned_payer_offered: Vec::new(),
         };
     };
     let node = next.get_local_pubkey();
     let channel = next.id;
     let mut settlements = Vec::new();
     let mut pruned_final_received = Vec::new();
+    let mut pruned_payer_offered = Vec::new();
     for tlc in previous.tlc_state.all_tlcs().filter(|tlc| {
         matches!(
             tlc.removed_reason,
             Some(fiber_types::RemoveTlcReason::RemoveTlcFulfill(_))
         ) && next.tlc_state.get(&tlc.tlc_id).is_none()
     }) {
-        if !tlc.is_offered()
-            && tlc.forwarding_tlc.is_none()
-            && !previous.waiting_forward_tlc_tasks.contains_key(&tlc.tlc_id)
-        {
-            if let Some(fiber_types::RemoveTlcReason::RemoveTlcFulfill(fulfill)) =
-                &tlc.removed_reason
+        if let Some(fiber_types::RemoveTlcReason::RemoveTlcFulfill(fulfill)) = &tlc.removed_reason {
+            if !tlc.is_offered()
+                && tlc.forwarding_tlc.is_none()
+                && !previous.waiting_forward_tlc_tasks.contains_key(&tlc.tlc_id)
             {
                 pruned_final_received.push((
                     node,
@@ -436,6 +473,21 @@ pub(crate) fn diff_tlc_settlements(
                         payment_preimage: fulfill.payment_preimage,
                     },
                 ));
+            } else if tlc.is_offered() && tlc.forwarding_tlc.is_none() {
+                if let Some(attempt_id) = tlc.attempt_id {
+                    pruned_payer_offered.push((
+                        node,
+                        tlc.payment_hash,
+                        PrunedPayerOfferedFulfill {
+                            channel,
+                            tlc_id: tlc.id(),
+                            funding_outpoint: previous.get_funding_transaction_outpoint(),
+                            attempt_id,
+                            amount: tlc.amount,
+                            payment_preimage: fulfill.payment_preimage,
+                        },
+                    ));
+                }
             }
         }
         settlements.push(TlcSettlement {
@@ -452,11 +504,15 @@ pub(crate) fn diff_tlc_settlements(
     DiffedTlcSettlements {
         settlements,
         pruned_final_received,
+        pruned_payer_offered,
     }
 }
 
 pub(crate) fn publish_tlc_settlements(mut diff: DiffedTlcSettlements) {
-    if !diff.settlements.is_empty() || !diff.pruned_final_received.is_empty() {
+    if !diff.settlements.is_empty()
+        || !diff.pruned_final_received.is_empty()
+        || !diff.pruned_payer_offered.is_empty()
+    {
         ENVIRONMENT.with_borrow_mut(|environment| {
             if let Some(env) = environment.as_mut() {
                 for s in &diff.settlements {
@@ -467,6 +523,13 @@ pub(crate) fn publish_tlc_settlements(mut diff: DiffedTlcSettlements) {
                 for (node, payment, entry) in diff.pruned_final_received {
                     let key = (entry.channel, entry.tlc_id);
                     env.pruned_final_received_fulfills
+                        .entry((node, payment))
+                        .or_default()
+                        .insert(key, entry);
+                }
+                for (node, payment, entry) in diff.pruned_payer_offered {
+                    let key = (entry.channel, entry.tlc_id);
+                    env.pruned_payer_offered_fulfills
                         .entry((node, payment))
                         .or_default()
                         .insert(key, entry);

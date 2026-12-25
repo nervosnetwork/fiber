@@ -626,12 +626,8 @@ impl Fault {
                 let previously_hit = control.gossip_fault_hits();
                 control.set_gossip_fault(Some(fault));
                 control.reset_gossip();
-                if let Some(gossip) = harness.nodes.borrow()[from]
-                    .node
-                    .as_ref()
-                    .and_then(|live| live.gossip.as_ref())
-                {
-                    let _ = gossip.tick_maintenance();
+                if let Some(rev) = harness.links.get(&(to, from)) {
+                    rev.reset_gossip();
                 }
                 Injection::GossipLink {
                     control,

@@ -641,8 +641,10 @@ impl Harness {
     pub(crate) fn crash(&mut self, node: usize) {
         self.note(format_args!("crash {}", NAMES[node]));
         // Snapshot active hold-TLC deadlines before tearing down the node so
-        // `HoldDeadlinePreservationOracle` can verify restart preserves original deadlines.
-        if !self.nodes.borrow()[node].storage_failed && self.disks[node].fatal_hit().is_none() {
+        // `HoldDeadlinePreservationOracle` can verify restart preserves original deadlines
+        // (including across fatal SQLite faults via `DriverFaultGuard`).
+        if !self.nodes.borrow()[node].storage_failed {
+            let _fault_guard = crate::sqlite_vfs::DriverFaultGuard::new();
             if let Some(live) = self.nodes.borrow()[node].node.as_ref() {
                 use fnn::fiber::channel::ChannelActorStateStore;
                 let mut deadlines = self.recorded_hold_deadlines.borrow_mut();

@@ -2215,8 +2215,9 @@ impl Driver {
                     let msg = ca.message_to_sign();
                     ca.node1_signature = Some(n1.sign(msg));
                     ca.node2_signature = Some(n2.sign(msg));
-                    ca.ckb_signature =
-                        Some(SchnorrSignature(SECP256K1.sign_schnorr(&msg, &ckb_kp)));
+                    ca.ckb_signature = Some(SchnorrSignature(
+                        SECP256K1.sign_schnorr_no_aux_rand(&msg, &ckb_kp),
+                    ));
                     store.save_channel_announcement(now_ms.saturating_sub(500), ca);
 
                     let flood_batches = rng.random_range(3..=6u32);
@@ -2478,8 +2479,9 @@ impl Driver {
                     let m = spent_ca.message_to_sign();
                     spent_ca.node1_signature = Some(n1.sign(m));
                     spent_ca.node2_signature = Some(n2.sign(m));
-                    spent_ca.ckb_signature =
-                        Some(SchnorrSignature(SECP256K1.sign_schnorr(&m, &ckb_kp)));
+                    spent_ca.ckb_signature = Some(SchnorrSignature(
+                        SECP256K1.sign_schnorr_no_aux_rand(&m, &ckb_kp),
+                    ));
                     handle
                         .receive_message(
                             phantom_pk,
@@ -2610,11 +2612,14 @@ impl Driver {
                         task: tokio::task::JoinHandle<()>,
                         events: tokio::sync::mpsc::Receiver<NetworkServiceEvent>,
                         tracker: TaskTracker,
+                        _disk: crate::sqlite_vfs::SimulatedDisk,
                     }
 
                     let spawn_node = |dir: &std::path::Path, budget| -> Result<LoopbackNode> {
                         rt.block_on(async {
                             std::fs::create_dir_all(dir)?;
+                            let _disk = crate::sqlite_vfs::SimulatedDisk::new_in_memory(dir)
+                                .map_err(|e| anyhow::anyhow!("mem disk failed: {e}"))?;
                             let store = open_store_with_migration(
                                 dir,
                                 true,
@@ -2683,6 +2688,7 @@ impl Driver {
                                 task,
                                 events: event_rx,
                                 tracker,
+                                _disk,
                             })
                         })
                     };
@@ -2969,6 +2975,8 @@ impl Driver {
                         .build()
                         .context("swarm TM-03 runtime")?;
                     let tmp = tempfile::tempdir().context("swarm TM-03 tempdir")?;
+                    let _tm03_disk = crate::sqlite_vfs::SimulatedDisk::new_in_memory(tmp.path())
+                        .map_err(|e| anyhow::anyhow!("TM-03 mem disk failed: {e}"))?;
                     let store = open_store_with_migration(
                         tmp.path(),
                         true,
@@ -3955,7 +3963,22 @@ impl Driver {
             if let Some(c) = third_node {
                 let h_pre = Hash256::from(rng.random::<[u8; 32]>());
                 let h_hash: Hash256 = HashAlgorithm::CkbHash.hash(h_pre).into();
-                let h_inv = self.create_public_hold_invoice(b, 40_000, h_hash)?;
+                let b_key = Privkey::from([(b + 1) as u8; 32]);
+                let h_invoice = InvoiceBuilder::new(Currency::Fibd)
+                    .amount(Some(40_000))
+                    .payment_hash(h_hash)
+                    .payee_pub_key(self.runtime.peers[b].into())
+                    .allow_trampoline_routing(true)
+                    .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &b_key.0))?;
+                let h_inv = h_invoice.to_string();
+                let mut add_inv_reply = self.runtime.request(b, |reply| {
+                    FiberActorCommand::AddInvoice(h_invoice, None, reply)
+                })?;
+                self.until("M3 private hop_hints invoice added", |_| {
+                    crate::scenario::receive(&mut add_inv_reply)?
+                        .transpose()
+                        .map_err(|e| anyhow::anyhow!("add hop_hints invoice: {e:?}"))
+                })?;
                 let hinted_reply = self.runtime.request(c, |reply| {
                     FiberActorCommand::SendPayment(
                         SendPaymentCommand {
@@ -4390,6 +4413,186 @@ impl Driver {
                     "list_invoices RPC probe missed freshly created invoice {created_hash}"
                 );
                 self.coverage.hit("swarm_variant_rpc_invoice_lifecycle");
+            }
+        }
+
+        // 5. 2-hop Trampoline (`trampoline_hops.len() == 2`) on the live mesh:
+        //    find a 3-hop funded public path `s -> t1 -> t2 -> r` and route an explicit
+        //    2-hop trampoline payment through `[t1, t2]`.
+        {
+            let num_nodes = self.runtime.peers.len();
+            let has_funded_pub = |u: usize, v: usize| -> bool {
+                u != v
+                    && self.runtime.node_available(u)
+                    && self.runtime.node_available(v)
+                    && self.runtime.link(u, v)
+                    && self.runtime.store(u).ok().is_some_and(|st| {
+                        st.get_all_channel_states().into_iter().any(|ch| {
+                            ch.state == fnn::fiber::ChannelState::ChannelReady
+                                && ch.is_public()
+                                && ch.get_remote_pubkey() == self.runtime.peers[v]
+                                && ch.get_local_balance() >= 200_000
+                        })
+                    })
+            };
+            let mut quad = None;
+            'search: for s in 0..num_nodes {
+                for t1 in 0..num_nodes {
+                    if !has_funded_pub(s, t1) {
+                        continue;
+                    }
+                    for t2 in 0..num_nodes {
+                        if t2 == s || !has_funded_pub(t1, t2) {
+                            continue;
+                        }
+                        for r in 0..num_nodes {
+                            if r == s || r == t1 || !has_funded_pub(t2, r) {
+                                continue;
+                            }
+                            quad = Some((s, t1, t2, r));
+                            break 'search;
+                        }
+                    }
+                }
+            }
+            if let Some((s, t1, t2, r)) = quad {
+                let t_pre = Hash256::from(rng.random::<[u8; 32]>());
+                let t_hash: Hash256 = HashAlgorithm::CkbHash.hash(t_pre).into();
+                let r_key = Privkey::from([(r + 1) as u8; 32]);
+                let t_invoice = InvoiceBuilder::new(Currency::Fibd)
+                    .amount(Some(40_000))
+                    .payment_hash(t_hash)
+                    .payee_pub_key(self.runtime.peers[r].into())
+                    .allow_trampoline_routing(true)
+                    .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &r_key.0))?;
+                let t_inv_str = t_invoice.to_string();
+                let mut add_reply = self.runtime.request(r, |reply| {
+                    FiberActorCommand::AddInvoice(t_invoice, Some(t_pre), reply)
+                })?;
+                self.until("M3 2-hop trampoline invoice added", |_| {
+                    crate::scenario::receive(&mut add_reply)?
+                        .transpose()
+                        .map_err(|e| anyhow::anyhow!("add trampoline invoice: {e:?}"))
+                })?;
+                let pay_reply = self.runtime.request(s, |reply| {
+                    FiberActorCommand::SendPayment(
+                        SendPaymentCommand {
+                            invoice: Some(t_inv_str),
+                            trampoline_hops: Some(vec![
+                                self.runtime.peers[t1],
+                                self.runtime.peers[t2],
+                            ]),
+                            max_fee_amount: Some(100_000),
+                            ..Default::default()
+                        },
+                        reply,
+                    )
+                })?;
+                if self.reply("M3 2-hop trampoline submit", pay_reply).is_ok() {
+                    let status = self.until("M3 2-hop trampoline terminal", |drv| {
+                        Ok(drv
+                            .runtime
+                            .payment_status(s, t_hash)
+                            .filter(|st| {
+                                matches!(st, PaymentStatus::Success | PaymentStatus::Failed)
+                            }))
+                    })?;
+                    if status == PaymentStatus::Success {
+                        self.coverage.hit("swarm_variant_trampoline_2hop");
+                    }
+                }
+            }
+        }
+
+        // 6. Live backup-restored `ChannelState::Stale` peer reconnect + remote force-close
+        //    reconciliation (verifying Prod Bug #13): restored stale node must remain quarantined
+        //    from broadcasting any local commitment, yet cleanly observe the live peer's on-chain
+        //    force-close via `CheckChannelsShutdown` and converge both sides to `Closed`.
+        if self.runtime.watchtowers.is_some()
+            && self.runtime.node_available(a)
+            && self.runtime.node_available(b)
+            && self.runtime.link(a, b)
+        {
+            if let Ok(stale_edge) = self.public_edge(a, b, FUNDING_AMOUNT, 0) {
+                let stale_ch = stale_edge.channel;
+                let stale_funding_tx = stale_edge.funding_tx;
+                let pre = Hash256::from(rng.random::<[u8; 32]>());
+                let hash: Hash256 = HashAlgorithm::CkbHash.hash(pre).into();
+                let inv = self.create_public_hold_invoice(b, 20_000, hash)?;
+                if let Some(op) = self
+                    .runtime
+                    .channel(a, &stale_ch)
+                    .and_then(|st| st.get_funding_transaction_outpoint())
+                {
+                    let _ = self.send_direct_routed_payment(a, b, op, inv, 20_000, hash);
+                    let _ = self.until("stale probe payment Received", |s| {
+                        Ok((s.runtime.store(b)?.get_invoice_status(&hash)
+                            == Some(CkbInvoiceStatus::Received))
+                        .then_some(()))
+                    });
+                    if let Ok(mut settle) = self.runtime.request(b, |reply| {
+                        FiberActorCommand::SettleInvoice(hash, pre, reply)
+                    }) {
+                        let _ = self.until("stale probe settle", |_| {
+                            crate::scenario::receive(&mut settle)?
+                                .transpose()
+                                .map_err(|e| anyhow::anyhow!("stale settle: {e:?}"))
+                        });
+                    }
+                    let _ = self.until("stale probe payment settled", |s| {
+                        Ok((s.runtime.payment_status(a, hash) == Some(PaymentStatus::Success)
+                            && [a, b].into_iter().all(|n| {
+                                s.runtime.channel(n, &stale_ch).is_some_and(|st| {
+                                    !st.any_tlc_pending() && !st.tlc_state.waiting_ack
+                                })
+                            }))
+                        .then_some(()))
+                    });
+                }
+
+                self.runtime.crash(a);
+                {
+                    let store_a = self.runtime.reopen_offline_store(a)?;
+                    if let Some(mut st) = store_a.get_channel_actor_state(&stale_ch) {
+                        st.state = fnn::fiber::ChannelState::Stale;
+                        store_a.insert_channel_actor_state(st);
+                    }
+                }
+                self.runtime.restart(a);
+                self.until("stale node A restarted and linked to B", |s| {
+                    Ok((s.runtime.node_available(a) && s.runtime.link(a, b)).then_some(()))
+                })?;
+                ensure!(
+                    self.runtime.chain.funding_spend(stale_funding_tx).is_none(),
+                    "quarantined Stale node A unexpectedly broadcast a close tx for {stale_ch}"
+                );
+                let mut fc_reply = self.runtime.request(b, |reply| {
+                    FiberActorCommand::ControlFiberChannel(
+                        fnn::fiber::channel::ChannelCommandWithId {
+                            channel_id: stale_ch,
+                            command: fnn::fiber::channel::ChannelCommand::Shutdown(
+                                fnn::fiber::channel::ShutdownCommand {
+                                    close_script: None,
+                                    fee_rate: None,
+                                    force: true,
+                                },
+                                reply,
+                            ),
+                        },
+                    )
+                })?;
+                self.until("stale probe B force-close accepted", |_| {
+                    crate::scenario::receive(&mut fc_reply)?
+                        .transpose()
+                        .map_err(|e| anyhow::anyhow!("stale B force-close: {e}"))
+                })?;
+                let commitment = self.until("stale probe B commitment confirmed", |s| {
+                    Ok(s.runtime.chain.funding_spend(stale_funding_tx))
+                })?;
+                self.scan_onchain([a, b])?;
+                let _spend = self.finish_onchain_close([a, b], stale_ch, commitment)?;
+                self.coverage
+                    .hit("stale_backup_remote_force_close_reconciles");
             }
         }
 

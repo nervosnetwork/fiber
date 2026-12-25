@@ -726,47 +726,57 @@ impl InWaveChaosScheduler {
                                             let sign = if self.rng.random() { 1 } else { -1 };
                                             driver.set_node_clock_skew(closer, sign * mag);
                                             driver.set_node_clock_skew(peer, -sign * mag);
-                                            let secondary_fault = match self.rng.random_range(0..3) {
-                                                0 if driver.runtime.watchtowers.is_some() => {
-                                                    super::faults::Fault::WatchtowerChain {
-                                                        node: peer,
-                                                        request: None,
-                                                        fault: crate::chain_fault::ChainFault::IndexerLag(
-                                                            self.rng.random_range(1..=4),
-                                                        ),
-                                                    }
-                                                    .inject(&mut driver.runtime)
-                                                    .ok()
-                                                }
-                                                1 if driver
-                                                    .runtime
-                                                    .watchtowers
-                                                    .as_ref()
-                                                    .and_then(|t| t.get(peer))
-                                                    .is_some_and(|t| {
-                                                        t.mode == crate::tower::TowerMode::External
-                                                    }) =>
-                                                {
-                                                    super::faults::Fault::TowerRpc {
-                                                        node: peer,
-                                                        fault: crate::tower::TowerRpcFault::DelayRequest {
-                                                            method: None,
-                                                            duration: Duration::from_millis(
-                                                                self.rng.random_range(20..=60),
+                                            let chaos_busy_on_peer = driver
+                                                .chaos
+                                                .as_ref()
+                                                .is_some_and(|c| {
+                                                    c.has_active_node_or_watchtower_fault(peer)
+                                                });
+                                            let secondary_fault = if chaos_busy_on_peer {
+                                                None
+                                            } else {
+                                                match self.rng.random_range(0..3) {
+                                                    0 if driver.runtime.watchtowers.is_some() => {
+                                                        super::faults::Fault::WatchtowerChain {
+                                                            node: peer,
+                                                            request: None,
+                                                            fault: crate::chain_fault::ChainFault::IndexerLag(
+                                                                self.rng.random_range(1..=4),
                                                             ),
-                                                            once: true,
-                                                        },
+                                                        }
+                                                        .inject(&mut driver.runtime)
+                                                        .ok()
+                                                    }
+                                                    1 if driver
+                                                        .runtime
+                                                        .watchtowers
+                                                        .as_ref()
+                                                        .and_then(|t| t.get(peer))
+                                                        .is_some_and(|t| {
+                                                            t.mode == crate::tower::TowerMode::External
+                                                        }) =>
+                                                    {
+                                                        super::faults::Fault::TowerRpc {
+                                                            node: peer,
+                                                            fault: crate::tower::TowerRpcFault::DelayRequest {
+                                                                method: None,
+                                                                duration: Duration::from_millis(
+                                                                    self.rng.random_range(20..=60),
+                                                                ),
+                                                                once: true,
+                                                            },
+                                                        }
+                                                        .inject(&mut driver.runtime)
+                                                        .ok()
+                                                    }
+                                                    _ => super::faults::Fault::Sqlite {
+                                                        node: peer,
+                                                        fault: crate::sqlite_vfs::DiskFault::Busy,
+                                                        batch: None,
                                                     }
                                                     .inject(&mut driver.runtime)
-                                                    .ok()
+                                                    .ok(),
                                                 }
-                                                _ => super::faults::Fault::Sqlite {
-                                                    node: peer,
-                                                    fault: crate::sqlite_vfs::DiskFault::Busy,
-                                                    batch: None,
-                                                }
-                                                .inject(&mut driver.runtime)
-                                                .ok(),
                                             };
                                             Some(ForceCloseCompoundFault {
                                                 partition,
@@ -2141,7 +2151,8 @@ impl Driver {
                         || matches!(payment.hold_state, HoldState::Acknowledged)
                         || matches!(payment.hold_state, HoldState::Dispatched(sent_at) if payment.hold_reply.is_some() || tick < sent_at + 40)
                         || (matches!(payment.hold_state, HoldState::WaitingReceived)
-                            && !tick.is_multiple_of(wait_poll_stride));
+                            && !(tick + payment.hash.as_ref()[0] as usize)
+                                .is_multiple_of(wait_poll_stride));
                     if !skip_hold_poll && self.runtime.node_available(order.to) {
                         let inv_status = self
                             .runtime
@@ -2237,12 +2248,17 @@ impl Driver {
                 }
                 if throttle_extreme_poll
                     && payment.order.kind != Kind::Mpp
-                    && matches!(payment.admission, Admission::Accepted)
+                    && matches!(
+                        payment.admission,
+                        Admission::Accepted | Admission::ReplyLost
+                    )
                 {
                     let stride = match payment.hold_state {
                         HoldState::TriggeredAt(target) if tick < target => 8,
-                        HoldState::WaitingReceived => 4,
-                        HoldState::None => 4,
+                        HoldState::WaitingReceived
+                        | HoldState::None
+                        | HoldState::Dispatched(_)
+                        | HoldState::Acknowledged => 4,
                         _ => 1,
                     };
                     if stride > 1 && (tick + idx) % stride != 0 {

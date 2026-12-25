@@ -196,6 +196,8 @@ impl<'a> Ledger<'a> {
         let node_available_now: Vec<bool> = (0..peer_count)
             .map(|node| driver.runtime.node_available(node))
             .collect();
+        let any_node_restarted = (0..peer_count)
+            .any(|node| node_available_now[node] && !self.node_available_prev[node]);
         self.observe_calls += 1;
         let large_wave = self.payments.len() > 256;
         let periodic_full = self
@@ -204,6 +206,10 @@ impl<'a> Ledger<'a> {
         let periodic_active = self
             .observe_calls
             .is_multiple_of(if large_wave { 16 } else { 8 });
+        if !force_full_ryw && !periodic_full && !periodic_active && !any_node_restarted {
+            self.node_available_prev = node_available_now;
+            return Ok(());
+        }
         let stores: Vec<Option<fnn::store::Store>> = (0..peer_count)
             .map(|node| {
                 if node_available_now[node] {
@@ -492,7 +498,17 @@ impl<'a> Ledger<'a> {
         // Verify exact on-chain value conservation and per-endpoint lock-script payouts across
         // confirmed commitment and settlement spends (accounting for watchtower fee inputs and
         // bounded CKB fees).
-        if let Some(commit_tx) = driver.runtime.chain.confirmed_transaction(commitment) {
+        {
+            let commit_tx = driver
+                .runtime
+                .chain
+                .confirmed_transaction(commitment)
+                .with_context(|| {
+                    format!(
+                        "Ledger::audit_close: missing confirmed commitment tx {commitment} for channel {}",
+                        edge.channel
+                    )
+                })?;
             use ckb_types::prelude::{Entity, Unpack};
             let mut tx_set = settlements.clone();
             tx_set.insert(commitment);
@@ -571,21 +587,26 @@ impl<'a> Ledger<'a> {
             let mut terminal_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
             let mut total_terminal_outputs: u128 = 0;
             for &tx_hash in &tx_set {
-                if let Some(tx) = driver.runtime.chain.confirmed_transaction(tx_hash) {
-                    for (idx, output) in tx.outputs().into_iter().enumerate() {
-                        if consumed_internal.contains(&(tx_hash, idx as u32)) {
-                            continue;
-                        }
-                        let cap = u128::from(Unpack::<u64>::unpack(&output.capacity()));
-                        let lock_hash: [u8; 32] = output
-                            .lock()
-                            .calc_script_hash()
-                            .as_slice()
-                            .try_into()
-                            .expect("32-byte script hash");
-                        *terminal_by_lock.entry(lock_hash).or_default() += cap;
-                        total_terminal_outputs = total_terminal_outputs.saturating_add(cap);
+                let tx = driver
+                    .runtime
+                    .chain
+                    .confirmed_transaction(tx_hash)
+                    .with_context(|| {
+                        format!("Ledger::audit_close: missing confirmed lineage tx {tx_hash}")
+                    })?;
+                for (idx, output) in tx.outputs().into_iter().enumerate() {
+                    if consumed_internal.contains(&(tx_hash, idx as u32)) {
+                        continue;
                     }
+                    let cap = u128::from(Unpack::<u64>::unpack(&output.capacity()));
+                    let lock_hash: [u8; 32] = output
+                        .lock()
+                        .calc_script_hash()
+                        .as_slice()
+                        .try_into()
+                        .expect("32-byte script hash");
+                    *terminal_by_lock.entry(lock_hash).or_default() += cap;
+                    total_terminal_outputs = total_terminal_outputs.saturating_add(cap);
                 }
             }
 

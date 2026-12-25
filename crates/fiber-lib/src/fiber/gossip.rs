@@ -5035,7 +5035,16 @@ where
                     .is_banned(&pubkey, now_timestamp_as_millis_u64())
                 {
                     state.disconnect_banned_peer_if_needed(&pubkey).await;
-                } else if state.control.is_some() {
+                } else if state.control.is_some() || {
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    {
+                        state.simulated_transport.is_some()
+                    }
+                    #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+                    {
+                        false
+                    }
+                } {
                     // Immediately trigger network maintenance to start syncing with
                     // the new peer, rather than waiting for the next periodic
                     // TickNetworkMaintenance (up to 60s in production).

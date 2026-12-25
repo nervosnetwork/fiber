@@ -290,7 +290,21 @@ impl Tower {
                     signing_events.clone(),
                 )
                 .await?;
+            struct ActorDropGuard {
+                actor: ActorRef<WatchtowerMessage>,
+                slot: Rc<RefCell<Option<ActorRef<WatchtowerMessage>>>>,
+            }
+            impl Drop for ActorDropGuard {
+                fn drop(&mut self) {
+                    self.actor.kill();
+                    self.slot.take();
+                }
+            }
             self.actor.replace(Some(actor.clone()));
+            let _actor_guard = ActorDropGuard {
+                actor: actor.clone(),
+                slot: self.actor.clone(),
+            };
             record(
                 &self.trace,
                 format_args!("{} watchtower started", self.name()),
@@ -303,9 +317,8 @@ impl Tower {
                 }
                 result = enabled.wait_for(|active| !*active) => { result?; }
             }
-            actor.kill();
+            drop(_actor_guard);
             task.await.context("watchtower task failed")?;
-            self.actor.take();
             record(
                 &self.trace,
                 format_args!("{} watchtower stopped", self.name()),
@@ -334,6 +347,8 @@ impl Tower {
             self.serve_rpc(store, signing_events, disk.clone()),
         );
         if let Some(fault) = disk.fatal_hit() {
+            self.actor.take();
+            self.store.take();
             record(
                 &self.trace,
                 format_args!("{} SQLite fault {fault:?} stopped watchtower", self.name()),
@@ -468,12 +483,12 @@ impl Tower {
                     });
                 }
                 Some(result) = requests.join_next() => {
-                    result?;
                     if disk.fatal_hit().is_some() {
                         self.server_generation.fetch_add(1, Ordering::Release);
                         drop(requests);
                         return future::pending().await;
                     }
+                    result?;
                 }
             }
         }

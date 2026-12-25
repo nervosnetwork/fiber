@@ -72,7 +72,7 @@ impl ConcurrencyTier {
         let mut rng = domain_rng(seed, b"concsize");
         match self {
             Self::Normal => base_payments.max(64),
-            Self::High => rng.random_range(160..=260).max(base_payments),
+            Self::High => rng.random_range(185..=260).max(base_payments),
             Self::Burst => rng.random_range(380..=780).max(base_payments),
             Self::Extreme => rng.random_range(1550..=2100).max(base_payments),
         }
@@ -979,14 +979,21 @@ impl Driver {
                     .with_storage_chaos(seed)
             });
             let now = self.runtime.elapsed();
-            let stop_ticks = release_barrier_tick.unwrap_or(start) + 40;
+            let tail_ticks = match concurrency_tier {
+                ConcurrencyTier::Normal => 40,
+                ConcurrencyTier::High => 60,
+                ConcurrencyTier::Burst => 100,
+                ConcurrencyTier::Extreme => 180,
+            };
+            let stop_ticks = release_barrier_tick.unwrap_or(start) + tail_ticks;
             let stop = now + TICK * u32::try_from(stop_ticks)?;
             let hot_ramp_ticks = match concurrency_tier {
                 ConcurrencyTier::Extreme => start / 2,
                 ConcurrencyTier::Burst => ((wave_hot_count / submit_rate.max(1)) + 6)
                     .min(start / 2)
                     .max(10),
-                _ => 0,
+                ConcurrencyTier::High => ((wave_hot_count / submit_rate.max(1)) + 4).min(16),
+                ConcurrencyTier::Normal => 0,
             };
             let chaos_start = now + TICK * u32::try_from(hot_ramp_ticks)?;
             chaos.begin_payment_wave(seed, chaos_start, stop, batch.len());

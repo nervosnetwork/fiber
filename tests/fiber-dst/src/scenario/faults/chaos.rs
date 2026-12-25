@@ -103,7 +103,7 @@ fn active_label_category(label: &str) -> Option<FaultCategory> {
     match label {
         "crash" => Some(FaultCategory::Crash),
         "partition" | "eclipse-partition" => Some(FaultCategory::Partition),
-        "mailbox" => Some(FaultCategory::Mailbox),
+        "mailbox" | "mailbox-actor" => Some(FaultCategory::Mailbox),
         "chain-fault" | "opening-chain-timeout" => Some(FaultCategory::Chain),
         _ => Some(FaultCategory::NetworkFrame),
     }
@@ -653,6 +653,16 @@ impl Chaos {
     /// Release all currently armed protocol pause cuts before temporarily suspending `Chaos`.
     /// Without this, a channel actor paused on a cut (e.g. `ReestablishBeforePersist`) would
     /// remain frozen while `self.chaos` is taken out of the driver.
+    pub(in crate::scenario) fn has_active_node_or_watchtower_fault(&self, node: usize) -> bool {
+        self.active.iter().any(|a| {
+            a.target == Target::Node(node)
+                && matches!(
+                    active_label_category(a.label),
+                    Some(FaultCategory::Storage | FaultCategory::Watchtower | FaultCategory::Crash)
+                )
+        })
+    }
+
     pub(in crate::scenario) fn release_cuts(&mut self, harness: &mut Harness) {
         for cut in self.cuts.drain(..) {
             cut.fault.heal(harness);
@@ -1639,7 +1649,16 @@ impl Chaos {
                             .as_ref()
                             .is_none_or(|w| w.post_expiry_only_until.is_none_or(|u| now >= u))
                         && !already_armed
-                        && self.node_can_fault_for(harness, node, FaultCategory::Storage)
+                        && self.protected_node != Some(node)
+                        && !self.protected_open.is_some_and(|(a, b)| node == a || node == b)
+                        && harness.disks[node].fatal_hit().is_none()
+                        && !self.active.iter().any(|a| {
+                            a.target == Target::Node(node)
+                                && matches!(
+                                    active_label_category(a.label),
+                                    Some(FaultCategory::Crash | FaultCategory::Storage)
+                                )
+                        })
                         && self
                             .storage_chaos_rng
                             .as_mut()
@@ -1855,7 +1874,25 @@ impl Chaos {
                 };
             if hit || ((healing || cut.in_payment_wave) && !pending_on_cut) || cut.expires <= now {
                 let cut = self.cuts.remove(cut_idx);
-                if hit && harness.node_available(cut.node) {
+                let is_external_wt_cut = matches!(cut.point, ProtocolPoint::WatchtowerTxSent)
+                    && harness
+                        .watchtowers
+                        .as_ref()
+                        .and_then(|towers| towers.get(cut.node))
+                        .is_some_and(|t| t.mode == TowerMode::External);
+                let target_alive = if is_external_wt_cut {
+                    harness
+                        .watchtowers
+                        .as_ref()
+                        .and_then(|towers| {
+                            let server_idx = towers.get(cut.node)?.server_index();
+                            towers.get(server_idx)
+                        })
+                        .is_some_and(|t| t.actor.borrow().is_some())
+                } else {
+                    harness.node_available(cut.node)
+                };
+                if hit && target_alive {
                     self.fired_categories.insert(FaultCategory::ProtocolPause);
                     if let Some(wave) = self.payment_wave.as_mut().filter(|_| cut.in_payment_wave) {
                         wave.cut_hits += 1;

@@ -397,7 +397,7 @@ impl ErrorOracle {
                         }
                     }
                 }
-                for attempt in store.get_attempts(session.payment_hash()) {
+                for attempt in store.get_attempts(session.session_key()) {
                     if let Some(err) = attempt.last_error.as_deref() {
                         for (label, secret_hex) in &secrets_lower {
                             if contains_ascii_case_insensitive(err, secret_hex) {
