@@ -703,6 +703,15 @@ where
                 self.channel_stats.lock().remove_channel(&channel_outpoint);
             }
             OwnedChannelUpdateEvent::Updated(channel_outpoint, node, channel_update) => {
+                if channel_update.tlc_expiry_delta > MAX_PAYMENT_TLC_EXPIRY_LIMIT {
+                    error!(
+                        "Owned channel update has too large expiry delta: {} > {}, outpoint: {:?}",
+                        channel_update.tlc_expiry_delta,
+                        MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+                        &channel_outpoint
+                    );
+                    return;
+                }
                 if let Some(channel) = self.channels.get_mut(&channel_outpoint) {
                     if node == channel.node2() {
                         channel.update_of_node2 = Some(channel_update);

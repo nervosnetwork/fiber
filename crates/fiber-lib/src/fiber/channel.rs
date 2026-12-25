@@ -1191,6 +1191,44 @@ where
                 Ok(())
             }
             FiberChannelMessage::UpdateTlcInfo(update_tlc_info) => {
+                if state.is_closed() || matches!(state.state, ChannelState::ShuttingDown(_)) {
+                    warn!(
+                        "[Channel {}] Ignoring UpdateTlcInfo while channel is {:?}",
+                        state.get_id(),
+                        state.state
+                    );
+                    return Ok(());
+                }
+                if update_tlc_info.tlc_expiry_delta > MAX_PAYMENT_TLC_EXPIRY_LIMIT {
+                    warn!(
+                        "[Channel {}] Ignoring UpdateTlcInfo with too large tlc_expiry_delta: {} > {}",
+                        state.get_id(),
+                        update_tlc_info.tlc_expiry_delta,
+                        MAX_PAYMENT_TLC_EXPIRY_LIMIT
+                    );
+                    return Ok(());
+                }
+                if let Err(err) = check_tlc_fee_proportional_millionths(
+                    update_tlc_info.tlc_fee_proportional_millionths,
+                ) {
+                    warn!(
+                        "[Channel {}] Ignoring invalid UpdateTlcInfo: {}",
+                        state.get_id(),
+                        err
+                    );
+                    return Ok(());
+                }
+                if let Some(existing) = state.remote_tlc_info.as_ref() {
+                    if update_tlc_info.timestamp < existing.timestamp {
+                        warn!(
+                            "[Channel {}] Ignoring stale UpdateTlcInfo: timestamp {} < {}",
+                            state.get_id(),
+                            update_tlc_info.timestamp,
+                            existing.timestamp
+                        );
+                        return Ok(());
+                    }
+                }
                 state.remote_tlc_info = Some(update_tlc_info.into());
                 state.update_graph_for_remote_channel_change();
                 Ok(())
