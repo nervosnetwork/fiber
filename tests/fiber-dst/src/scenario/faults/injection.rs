@@ -814,6 +814,7 @@ impl Injection {
         assert!(self.hit(harness), "SQLite fault must hit before crashing");
         harness.crash(node);
         harness.disks[node].clear();
+        harness.snapshot_offline_hold_deadlines(node);
     }
 
     pub(in crate::scenario) fn heal(self, harness: &mut Harness) {

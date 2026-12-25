@@ -641,9 +641,10 @@ impl Harness {
     pub(crate) fn crash(&mut self, node: usize) {
         self.note(format_args!("crash {}", NAMES[node]));
         // Snapshot active hold-TLC deadlines before tearing down the node so
-        // `HoldDeadlinePreservationOracle` can verify restart preserves original deadlines
-        // (including across fatal SQLite faults via `DriverFaultGuard`).
-        if !self.nodes.borrow()[node].storage_failed {
+        // `HoldDeadlinePreservationOracle` can verify restart preserves original deadlines.
+        // Skip reading `live.store` when a fatal SQLite fault already poisoned its mutex;
+        // `stop_after_sqlite_fault` snapshots the clean reopened DB right after `disks[node].clear()`.
+        if !self.nodes.borrow()[node].storage_failed && self.disks[node].fatal_hit().is_none() {
             let _fault_guard = crate::sqlite_vfs::DriverFaultGuard::new();
             if let Some(live) = self.nodes.borrow()[node].node.as_ref() {
                 use fnn::fiber::channel::ChannelActorStateStore;
@@ -699,6 +700,34 @@ impl Harness {
         for (&(local, remote), control) in &self.links {
             if remote == node && !connected.contains(&local) {
                 control.reset();
+            }
+        }
+    }
+
+    pub(crate) fn snapshot_offline_hold_deadlines(&self, node: usize) {
+        let _fault_guard = crate::sqlite_vfs::DriverFaultGuard::new();
+        let Ok(store) = self.reopen_offline_store(node) else {
+            return;
+        };
+        use fnn::fiber::channel::ChannelActorStateStore;
+        let mut deadlines = self.recorded_hold_deadlines.borrow_mut();
+        for (payment_hash, hold_tlcs) in store.get_node_hold_tlcs() {
+            for hold in hold_tlcs {
+                deadlines
+                    .entry((node, payment_hash, hold.channel_id, hold.tlc_id))
+                    .or_insert(hold.hold_expire_at);
+            }
+        }
+        if self.lsp_node == Some(node) {
+            for ns in store.hosted_tenant_namespaces() {
+                let tstore = store.namespaced(ns);
+                for (payment_hash, hold_tlcs) in tstore.get_node_hold_tlcs() {
+                    for hold in hold_tlcs {
+                        deadlines
+                            .entry((node, payment_hash, hold.channel_id, hold.tlc_id))
+                            .or_insert(hold.hold_expire_at);
+                    }
+                }
             }
         }
     }
