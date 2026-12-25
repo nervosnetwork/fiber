@@ -5354,7 +5354,19 @@ where
                 continue;
             };
             for tlc in &actor_state.tlc_state.received_tlcs.tlcs {
-                if !published.insert(tlc.payment_hash) {
+                let should_republish = match &tlc.removed_reason {
+                    Some(RemoveTlcReason::RemoveTlcFulfill(_)) => true,
+                    Some(RemoveTlcReason::RemoveTlcFail(_)) => false,
+                    None => !matches!(
+                        self.store.get_invoice_status(&tlc.payment_hash),
+                        Some(
+                            CkbInvoiceStatus::Open
+                                | CkbInvoiceStatus::Cancelled
+                                | CkbInvoiceStatus::Expired
+                        )
+                    ),
+                };
+                if !should_republish || !published.insert(tlc.payment_hash) {
                     continue;
                 }
                 if let Some(preimage) = self.store.get_preimage(&tlc.payment_hash) {
