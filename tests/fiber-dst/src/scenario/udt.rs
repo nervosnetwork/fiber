@@ -917,7 +917,11 @@ impl Driver {
             .lock_udt_balance(&cheater_lock, &udt_script);
         let expected_total_udt = ch.before[0] + ch.before[1];
         let victim_delta = victim_udt_after.saturating_sub(victim_udt_before);
-        let cheater_delta = cheater_udt_after.saturating_sub(cheater_udt_before);
+        let cheater_delta = if cheater_lock != victim_lock {
+            cheater_udt_after.saturating_sub(cheater_udt_before)
+        } else {
+            0
+        };
         if victim_delta != expected_total_udt || cheater_delta != 0 {
             self.coverage
                 .record_never_violation("never:balance_conservation_violation");

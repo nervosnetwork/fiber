@@ -4117,25 +4117,38 @@ impl Driver {
                     parsed.invoice.data.payment_hash == created_hash,
                     "parse_invoice RPC probe payment_hash mismatch"
                 );
-                let listed = poll_ready_rpc(
-                    inv_rpc.list_invoices(
-                        &ext,
-                        ListInvoicesParams {
-                            statuses: Some(vec![fiber_json_types::CkbInvoiceStatus::Open]),
-                            limit: Some(100),
-                            after: None,
-                            created_at_start: None,
-                            created_at_end: None,
-                            tenant_id: None,
-                        },
-                    ),
-                    "list_invoices",
-                )?;
-                ensure!(
-                    listed
+                let mut after = None;
+                let mut found_created = false;
+                for _ in 0..64 {
+                    let listed = poll_ready_rpc(
+                        inv_rpc.list_invoices(
+                            &ext,
+                            ListInvoicesParams {
+                                statuses: Some(vec![fiber_json_types::CkbInvoiceStatus::Open]),
+                                limit: Some(100),
+                                after,
+                                created_at_start: None,
+                                created_at_end: None,
+                                tenant_id: None,
+                            },
+                        ),
+                        "list_invoices",
+                    )?;
+                    if listed
                         .invoices
                         .iter()
-                        .any(|inv| inv.invoice.data.payment_hash == created_hash),
+                        .any(|inv| inv.invoice.data.payment_hash == created_hash)
+                    {
+                        found_created = true;
+                        break;
+                    }
+                    if listed.invoices.is_empty() || listed.last_cursor == after {
+                        break;
+                    }
+                    after = listed.last_cursor;
+                }
+                ensure!(
+                    found_created,
                     "list_invoices RPC probe missed freshly created invoice {created_hash}"
                 );
                 self.coverage.hit("swarm_variant_rpc_invoice_lifecycle");
