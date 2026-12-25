@@ -72,7 +72,7 @@ impl ConcurrencyTier {
         let mut rng = domain_rng(seed, b"concsize");
         match self {
             Self::Normal => base_payments.max(64),
-            Self::High => rng.random_range(120..=260).max(base_payments),
+            Self::High => rng.random_range(160..=260).max(base_payments),
             Self::Burst => rng.random_range(380..=780).max(base_payments),
             Self::Extreme => rng.random_range(1550..=2100).max(base_payments),
         }
@@ -496,10 +496,72 @@ impl Driver {
             );
             let mut orders = Vec::with_capacity(planned_orders);
             let mut start = 0;
+            let mut hot_edge_indices: BTreeSet<usize> = BTreeSet::new();
+            let mut osc_indices: BTreeSet<usize> = BTreeSet::new();
+            let mut osc_pair: Option<(usize, usize)> = None;
             if scaled_continuous {
                 let mut mpp_large_budget = if high_tier { 2usize } else { 4usize };
+                // Pick a hot-edge for 125-TLC per-channel saturation (High/Burst/Extreme) and
+                // a distinct oscillation link for `FUNDING_AMOUNT / 4` liquidity bounces.
+                let mut link_counts: std::collections::BTreeMap<(usize, usize), usize> =
+                    std::collections::BTreeMap::new();
+                for e in &edges {
+                    *link_counts.entry(link(e.sender, e.receiver)).or_default() += 1;
+                }
+                let hot_edge = if matches!(
+                    concurrency_tier,
+                    ConcurrencyTier::High | ConcurrencyTier::Burst | ConcurrencyTier::Extreme
+                ) {
+                    edges
+                        .iter()
+                        .filter(|e| {
+                            self.runtime
+                                .channel(e.sender, &e.channel)
+                                .is_some_and(|st| st.get_local_balance() >= FUNDING_AMOUNT / 2)
+                        })
+                        .min_by_key(|e| {
+                            (
+                                link_counts
+                                    .get(&link(e.sender, e.receiver))
+                                    .copied()
+                                    .unwrap_or(1),
+                                e.channel,
+                            )
+                        })
+                        .map(|e| {
+                            let ch_cnt = link_counts
+                                .get(&link(e.sender, e.receiver))
+                                .copied()
+                                .unwrap_or(1);
+                            (e.sender, e.receiver, ch_cnt)
+                        })
+                } else {
+                    None
+                };
+                let hot_link = hot_edge.map(|(u, v, _)| link(u, v));
+                let hot_count = hot_edge.map_or(0, |(_, _, ch_cnt)| {
+                    (fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize * ch_cnt + 15)
+                        .min(planned_orders / 2)
+                });
+                osc_pair = edges
+                    .iter()
+                    .find(|e| {
+                        Some(link(e.sender, e.receiver)) != hot_link
+                            && self
+                                .runtime
+                                .channel(e.sender, &e.channel)
+                                .is_some_and(|st| st.get_local_balance() >= FUNDING_AMOUNT * 3 / 4)
+                    })
+                    .map(|e| (e.sender, e.receiver));
+
                 for index in 0..planned_orders {
-                    let mut payment = if high_tier && workload.random_ratio(4, 5) {
+                    let mut payment = if let Some((hot_from, hot_to, _)) =
+                        hot_edge.filter(|_| index < hot_count)
+                    {
+                        hot_edge_indices.insert(index);
+                        let amount = workload.random_range(100_000..300_000);
+                        order(index / submit_rate, hot_from, hot_to, Kind::Direct, amount)
+                    } else if high_tier && workload.random_ratio(4, 5) {
                         let (from, to) = direct[index % direct.len()];
                         let amount = workload.random_range(100_000..1_000_000);
                         order(index / submit_rate, from, to, Kind::Direct, amount)
@@ -520,6 +582,27 @@ impl Driver {
                     orders.push(payment);
                 }
                 start = orders.last().map_or(0, |o| o.tick);
+                // Overlay 8 large asymmetric `FUNDING_AMOUNT / 4` liquidity-oscillation bounces
+                // (4x a->b, 4x b->a) onto non-hot-edge indices spread across the wave.
+                if let Some((osc_a, osc_b)) = osc_pair {
+                    let osc_candidates: Vec<usize> = (hot_count..orders.len()).collect();
+                    let bounce_count = 8.min(osc_candidates.len());
+                    if bounce_count >= 2 {
+                        let step = (osc_candidates.len() / bounce_count).max(1);
+                        for k in 0..bounce_count {
+                            let idx = osc_candidates[(k * step).min(osc_candidates.len() - 1)];
+                            let (from, to) = if k < bounce_count / 2 {
+                                (osc_a, osc_b)
+                            } else {
+                                (osc_b, osc_a)
+                            };
+                            let osc_tick = k * (start.max(16) / bounce_count).max(2);
+                            orders[idx] =
+                                order(osc_tick, from, to, Kind::Direct, FUNDING_AMOUNT / 4);
+                            osc_indices.insert(idx);
+                        }
+                    }
+                }
             } else {
                 for phase in 0..phases {
                     let count = payments / phases + usize::from(phase < payments % phases);
@@ -572,25 +655,67 @@ impl Driver {
                     (1, 4)
                 };
                 let mut expire_indices: BTreeSet<usize> = BTreeSet::new();
-                if high_tier && !orders.is_empty() {
-                    let mut all_idx: Vec<usize> = (0..orders.len()).collect();
-                    all_idx.shuffle(&mut hold_rng);
-                    for idx in all_idx.into_iter().take(6) {
+                if !orders.is_empty() {
+                    // Guarantee >=4 `Kind::Direct` Expire orders covering early ticks (empty TLC
+                    // slots, pre-chaos in Extreme) plus mid-wave ticks, excluding osc_indices.
+                    let early_limit = direct.len().min(orders.len());
+                    for (idx, o) in orders.iter().enumerate().take(early_limit) {
+                        if expire_indices.len() >= 2 {
+                            break;
+                        }
+                        if o.kind == Kind::Direct && !osc_indices.contains(&idx) {
+                            expire_indices.insert(idx);
+                        }
+                    }
+                    let mut rest_direct: Vec<usize> = orders
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, o)| {
+                            (o.kind == Kind::Direct
+                                && !osc_indices.contains(&idx)
+                                && !expire_indices.contains(&idx))
+                            .then_some(idx)
+                        })
+                        .collect();
+                    rest_direct.shuffle(&mut hold_rng);
+                    for idx in rest_direct.into_iter().take(4) {
                         expire_indices.insert(idx);
                     }
                 }
                 for (idx, order) in orders.iter_mut().enumerate() {
-                    // Mix manual hold invoices (Settle / Cancel / Expire) directly into the live
-                    // continuous chaos wave so crashes, partitions, SQLite faults, clock skew,
-                    // and PausePoints compose with hold-invoice recovery organically.
+                    // Liquidity-oscillation bounces stay immediate so they actually shift settled
+                    // balances back and forth under live chaos.
+                    if osc_indices.contains(&idx) {
+                        continue;
+                    }
+                    // `HoldAction::Expire` never releases its TLC early, so omit
+                    // `release_after_tick` and trigger telemetry 2 ticks after `Received`.
                     if expire_indices.contains(&idx) {
                         order.hold = Some(HoldPlan {
                             action: HoldAction::Expire,
-                            delay_ticks: hold_rng.random_range(2..=15),
+                            delay_ticks: 2,
+                            release_after_tick: None,
+                        });
+                        continue;
+                    }
+                    // Hot-edge burst orders are forced to hold until `release_barrier_tick` so
+                    // they pile up simultaneously to saturate `MAX_TLC_NUMBER_IN_FLIGHT = 125`.
+                    if hot_edge_indices.contains(&idx) {
+                        let action = if hold_rng.random_ratio(3, 4) {
+                            HoldAction::Settle
+                        } else {
+                            HoldAction::Cancel
+                        };
+                        order.hold = Some(HoldPlan {
+                            action,
+                            delay_ticks: hold_rng.random_range(2..=10),
                             release_after_tick: release_barrier_tick,
                         });
                         continue;
                     }
+                    // Mix manual hold invoices (Settle / Cancel / Expire) directly into the live
+                    // continuous chaos wave so crashes, partitions, SQLite faults, clock skew,
+                    // and PausePoints compose with hold-invoice recovery organically.
                     if hold_rng.random_ratio(hold_num, hold_den) {
                         let action = match hold_rng.random_range(0..4) {
                             0..=1 => HoldAction::Settle,
@@ -600,8 +725,16 @@ impl Driver {
                         };
                         order.hold = Some(HoldPlan {
                             action,
-                            delay_ticks: hold_rng.random_range(2..=15),
-                            release_after_tick: release_barrier_tick,
+                            delay_ticks: if action == HoldAction::Expire {
+                                2
+                            } else {
+                                hold_rng.random_range(2..=15)
+                            },
+                            release_after_tick: if action == HoldAction::Expire {
+                                None
+                            } else {
+                                release_barrier_tick
+                            },
                         });
                     }
                 }
@@ -687,6 +820,25 @@ impl Driver {
             self.clear_in_wave_chain_faults();
             let outcome = outcome?;
             settled = ledger.check_payments(self, &batch, false)?;
+            if let Some((osc_a, osc_b)) = osc_pair {
+                let fwd_ok = batch.iter().any(|p| {
+                    p.order.from == osc_a
+                        && p.order.to == osc_b
+                        && p.order.amount == FUNDING_AMOUNT / 4
+                        && self.runtime.payment_status(osc_a, p.hash)
+                            == Some(fnn::fiber::PaymentStatus::Success)
+                });
+                let rev_ok = batch.iter().any(|p| {
+                    p.order.from == osc_b
+                        && p.order.to == osc_a
+                        && p.order.amount == FUNDING_AMOUNT / 4
+                        && self.runtime.payment_status(osc_b, p.hash)
+                            == Some(fnn::fiber::PaymentStatus::Success)
+                });
+                if fwd_ok && rev_ok {
+                    self.coverage.hit("swarm_liquidity_oscillation_settled");
+                }
+            }
             reconciled = batch.len();
             overlaps = outcome.max_concurrent_faults;
             distinct_fault_categories = outcome.distinct_fault_categories;
@@ -896,7 +1048,7 @@ impl Driver {
             self.run_random_abandon_channel_restart(topology.nodes, &mut post_rng)?;
             self.run_wave_opening_cut(seed)?;
             if let Some(coop_ch) =
-                self.run_random_coop_close_reorg(&edges, &excluded, &mut post_rng)?
+                self.run_random_coop_close_reorg(&edges, links, &excluded, &mut post_rng)?
             {
                 excluded.push(coop_ch);
             }
@@ -914,7 +1066,12 @@ impl Driver {
             {
                 excluded.push(tramp_mpp_ch);
             }
-            self.run_random_double_adjacent_force_close(&edges, &excluded, &mut post_rng)?;
+            self.run_random_double_adjacent_force_close(
+                &edges,
+                topology.core,
+                &excluded,
+                &mut post_rng,
+            )?;
             self.run_random_watchtower_early_sweep_and_combined_terminal(
                 &edges,
                 &excluded,

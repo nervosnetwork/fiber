@@ -1416,6 +1416,22 @@ impl Driver {
                     !unfinished && !active && self.runtime.node_available(payment.order.from);
             }
             peak = peak.max(in_flight);
+            if in_flight >= MAX_TLC_NUMBER_IN_FLIGHT as usize && tick.is_multiple_of(5) {
+                'sat: for node in 0..self.runtime.peers.len() {
+                    let Ok(store) = self.runtime.store(node) else {
+                        continue;
+                    };
+                    for st in store.get_all_channel_states() {
+                        if st.tlc_state.offered_tlcs.tlcs.len() >= MAX_TLC_NUMBER_IN_FLIGHT as usize
+                            || st.tlc_state.received_tlcs.tlcs.len()
+                                >= MAX_TLC_NUMBER_IN_FLIGHT as usize
+                        {
+                            self.coverage.hit("swarm_hot_edge_tlc_saturated");
+                            break 'sat;
+                        }
+                    }
+                }
+            }
             if let Some(scheduler) = in_wave_chaos.as_deref_mut() {
                 scheduler.advance(self, tick, in_flight)?;
             }

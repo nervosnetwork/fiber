@@ -766,12 +766,15 @@ impl Driver {
         }
         if seeded_force_close && inject_faults {
             let mut fc_rng = StdRng::seed_from_u64(seed ^ 0x7564_745f_6663_7365);
-            match fc_rng.random_range(0..3u8) {
+            match fc_rng.random_range(0..4u8) {
                 0 => {
                     self.udt_force_close_watchtower_settlement_on(seed ^ 0x5345_4544, a, relay)?;
                 }
                 1 => {
                     self.udt_multihop_force_close_reorg_on(seed ^ 0x5345_4545, a, relay, dst)?;
+                }
+                2 => {
+                    self.udt_revoked_commitment_breach_on(seed ^ 0x5345_4546, a, relay)?;
                 }
                 _ => {
                     self.udt_coop_shutdown_on(&ch_ab)?;
@@ -787,6 +790,153 @@ impl Driver {
             succeeded,
             cancelled,
         })
+    }
+
+    fn udt_revoked_commitment_breach_on(
+        &mut self,
+        seed: u64,
+        cheater: usize,
+        victim: usize,
+    ) -> Result<()> {
+        let udt_script = fnn::ckb::contracts::get_script_by_contract(
+            fnn::ckb::contracts::Contract::SimpleUDT,
+            &[0x3bu8; 32],
+        );
+        let ch =
+            self.open_udt_channel(cheater, victim, UDT_FUNDING_AMOUNT, 0, udt_script.clone())?;
+        self.start_watchtowers([cheater, victim])?;
+        self.drain_external_watchtowers()?;
+        let stale_tx = self.runtime.snapshot_commitment_tx(cheater, &ch.channel)?;
+        let lock_args = stale_tx
+            .output(0)
+            .context("UDT stale commitment output 0")?
+            .lock()
+            .args()
+            .raw_data();
+        ensure!(
+            lock_args.len() >= 36,
+            "UDT commitment lock args too short: {}",
+            lock_args.len()
+        );
+        let stale_commit_num = u64::from_be_bytes(lock_args[28..36].try_into().expect("8 bytes"));
+
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x7564_7462_7265_6163);
+        let preimage = Hash256::from(rng.random::<[u8; 32]>());
+        let pay_amount = 10_000u128;
+        let pay_hash: Hash256 = fnn::fiber_types::HashAlgorithm::CkbHash
+            .hash(preimage)
+            .into();
+        let invoice =
+            self.add_udt_invoice(victim, pay_amount, preimage, true, udt_script.clone())?;
+        let sent_hash = self.pay(
+            cheater,
+            SendPaymentCommand {
+                invoice: Some(invoice),
+                ..Default::default()
+            },
+        )?;
+        ensure!(sent_hash == pay_hash);
+        self.until("UDT breach setup payment settled", |s| {
+            Ok(
+                (s.runtime.payment_status(cheater, pay_hash) == Some(PaymentStatus::Success))
+                    .then_some(()),
+            )
+        })?;
+        self.wait_udt_channels_drained(&[&ch])?;
+
+        let victim_tower_idx = if self.is_shared_external_watchtower() {
+            0
+        } else {
+            victim
+        };
+        self.until("UDT victim watchtower recorded revocation", |s| {
+            use fnn::watchtower::WatchtowerStore;
+            let towers = s
+                .runtime
+                .watchtowers
+                .as_ref()
+                .context("watchtower controls missing")?;
+            let store = towers[victim_tower_idx].store.borrow();
+            let recorded = store.as_ref().is_some_and(|store| {
+                store
+                    .get_watch_channels_with_nodes()
+                    .into_iter()
+                    .any(|(_, item)| {
+                        item.channel_id == ch.channel
+                            && item
+                                .revocation_data
+                                .as_ref()
+                                .is_some_and(|r| r.commitment_number >= stale_commit_num)
+                    })
+            });
+            Ok(recorded.then_some(()))
+        })?;
+        self.drain_external_watchtowers()?;
+
+        let victim_lock = self
+            .runtime
+            .channel(victim, &ch.channel)
+            .context("UDT victim channel before breach")?
+            .get_local_shutdown_script();
+        let cheater_lock = self
+            .runtime
+            .channel(cheater, &ch.channel)
+            .context("UDT cheater channel before breach")?
+            .get_local_shutdown_script();
+        let victim_udt_before = self
+            .runtime
+            .chain
+            .lock_udt_balance(&victim_lock, &udt_script);
+        let cheater_udt_before = self
+            .runtime
+            .chain
+            .lock_udt_balance(&cheater_lock, &udt_script);
+
+        let stale_hash = self.runtime.chain.submit_raw_transaction(stale_tx)?;
+        self.until("UDT revoked commitment swept by watchtower", |s| {
+            s.scan_onchain([victim])?;
+            let settled = s.runtime.chain.commitment_settled(stale_hash);
+            let closed = s.runtime.channel(victim, &ch.channel).is_some_and(|st| {
+                matches!(
+                    st.state,
+                    fnn::fiber::ChannelState::Closed(flags)
+                        if flags.contains(fnn::fiber_types::CloseFlags::UNCOOPERATIVE_REMOTE)
+                            && !flags.contains(fnn::fiber_types::CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+                )
+            });
+            Ok((settled && closed).then_some(()))
+        })?;
+
+        let victim_udt_after = self
+            .runtime
+            .chain
+            .lock_udt_balance(&victim_lock, &udt_script);
+        let cheater_udt_after = self
+            .runtime
+            .chain
+            .lock_udt_balance(&cheater_lock, &udt_script);
+        let expected_total_udt = ch.before[0] + ch.before[1];
+        let victim_delta = victim_udt_after.saturating_sub(victim_udt_before);
+        let cheater_delta = cheater_udt_after.saturating_sub(cheater_udt_before);
+        if victim_delta != expected_total_udt || cheater_delta != 0 {
+            self.coverage
+                .record_never_violation("never:balance_conservation_violation");
+            anyhow::bail!(
+                "UDT revoked-commitment breach sweep mismatch: victim_delta={victim_delta} expected={expected_total_udt} cheater_delta={cheater_delta}"
+            );
+        }
+        for node in [cheater, victim] {
+            let store = self.runtime.store(node)?;
+            simulation::verify_payment_hash_index(&store).map_err(|err| {
+                anyhow::anyhow!("{} UDT breach payment-hash index: {err}", NAMES[node])
+            })?;
+        }
+        self.coverage.hit("udt_revoked_commitment_breach_swept");
+        self.runtime.note(format_args!(
+            "UDT revoked-commitment breach swept cheater={} victim={} channel={} commit={} udt={victim_delta}",
+            NAMES[cheater], NAMES[victim], ch.channel, stale_commit_num
+        ));
+        Ok(())
     }
 
     fn udt_coop_shutdown_on(&mut self, ch: &UdtChannel) -> Result<()> {

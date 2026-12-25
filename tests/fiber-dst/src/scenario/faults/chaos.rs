@@ -1660,14 +1660,42 @@ impl Chaos {
         let Some(towers) = &harness.watchtowers else {
             return Ok(false);
         };
-        let candidates: Vec<_> = towers
+        let shared_external = harness.watchtower_disks.len() == 1
+            && towers.len() > 1
+            && towers[0].mode == TowerMode::External;
+        let any_inflight = (0..harness.peers.len()).any(|n| node_has_inflight_tlc(harness, n));
+        let server_candidates: Vec<usize> = if shared_external {
+            if *towers[0].enabled.borrow() && towers[0].actor.borrow().is_some() && any_inflight {
+                vec![0]
+            } else {
+                vec![]
+            }
+        } else {
+            towers
+                .iter()
+                .enumerate()
+                .filter_map(|(node, tower)| {
+                    (tower.mode == TowerMode::External
+                        && node < harness.watchtower_disks.len()
+                        && self.node_can_fault_for(harness, node, FaultCategory::Watchtower)
+                        && *tower.enabled.borrow()
+                        && tower.actor.borrow().is_some()
+                        && node_has_inflight_tlc(harness, node))
+                    .then_some(node)
+                })
+                .collect()
+        };
+        let rpc_candidates: Vec<usize> = towers
             .iter()
             .enumerate()
             .filter_map(|(node, tower)| {
+                let server = if shared_external { 0 } else { node };
                 (tower.mode == TowerMode::External
-                    && self.node_can_fault(harness, node)
+                    && self.node_can_fault_for(harness, node, FaultCategory::Watchtower)
                     && *tower.enabled.borrow()
-                    && tower.actor.borrow().is_some()
+                    && towers
+                        .get(server)
+                        .is_some_and(|srv| srv.actor.borrow().is_some())
                     && node_has_inflight_tlc(harness, node))
                 .then_some(node)
             })
@@ -1675,34 +1703,38 @@ impl Chaos {
         let Some(rng) = &mut self.storage_chaos_rng else {
             return Ok(false);
         };
-        let Some(node) = candidates.into_iter().choose(rng) else {
-            return Ok(false);
-        };
         let sqlite_prob = if self.profile == FaultProfile::WatchtowerHostile {
             0.25
         } else {
             0.5
         };
-        if rng.random_bool(sqlite_prob) && node < harness.watchtower_disks.len() {
+        if rng.random_bool(sqlite_prob) && !server_candidates.is_empty() {
+            let server = server_candidates
+                .into_iter()
+                .choose(rng)
+                .expect("non-empty servers");
             let length = rng.random_range(120..=260);
             harness.note(format_args!(
                 "chaos watchtower-sqlite {} Busy duration={length}ms",
-                NAMES[node]
+                NAMES[server]
             ));
             coverage.arm("chaos:watchtower-sqlite");
             let injection = Fault::WatchtowerSqlite {
-                node,
+                node: server,
                 fault: DiskFault::Busy,
             }
             .inject(harness)?;
             self.active.push(Active {
-                target: Target::Node(node),
+                target: Target::Node(server),
                 ends: now + Duration::from_millis(length),
                 fault: injection,
                 label: "watchtower-sqlite",
             });
             return Ok(true);
         }
+        let Some(node) = rpc_candidates.into_iter().choose(rng) else {
+            return Ok(false);
+        };
         let tower_fault = if self.profile == FaultProfile::WatchtowerHostile {
             match rng.random_range(0..11) {
                 0..=2 => TowerRpcFault::DropRequest {

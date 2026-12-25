@@ -817,6 +817,7 @@ impl LivenessOracle {
                 check_invoice_liveness(&store, &label, inv_hash, inv_status)?;
             }
             audit_watchtower_preimage_preservation(harness, &store, &label)?;
+            audit_node_network_graph_closed_channels(harness, node, name, &store)?;
         }
 
         if let Some(lsp_node) = harness.lsp_node {
@@ -1193,6 +1194,64 @@ impl OnChainConservationOracle {
             "OnChainConservationOracle: {scope} channel {channel_id} lineage inflated CKB (funding={funding_ckb}, extra_in={extra_in_ckb}, terminal_out={terminal_out_ckb})"
         );
         let total_fees = total_in_ckb - terminal_out_ckb;
+        // Per-endpoint lock-script attribution on single-tx cooperative closes (CKB & UDT) so
+        // swapped or misattributed closing outputs cannot pass global conservation.
+        if matches!(state.state, ChannelState::Closed(flags) if flags.contains(CloseFlags::COOPERATIVE))
+            && lineage.len() == 1
+        {
+            if let (Some(local_info), Some(remote_info)) = (
+                state.local_shutdown_info.as_ref(),
+                state.remote_shutdown_info.as_ref(),
+            ) {
+                let local_lock_hash: [u8; 32] = local_info.close_script.calc_script_hash().unpack();
+                let remote_lock_hash: [u8; 32] =
+                    remote_info.close_script.calc_script_hash().unpack();
+                if local_lock_hash != remote_lock_hash {
+                    let close_tx = &lineage[0].1;
+                    let mut ckb_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
+                    let mut udt_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
+                    for (idx, output) in close_tx.outputs().into_iter().enumerate() {
+                        let lock_hash: [u8; 32] = output.lock().calc_script_hash().unpack();
+                        let out_ckb = u128::from(Unpack::<u64>::unpack(&output.capacity()));
+                        *ckb_by_lock.entry(lock_hash).or_default() += out_ckb;
+                        let out_data = close_tx
+                            .outputs_data()
+                            .get(idx)
+                            .map(|d| d.raw_data().to_vec())
+                            .unwrap_or_default();
+                        let out_udt = decode_cell_udt_amount(udt_type.as_ref(), &output, &out_data);
+                        *udt_by_lock.entry(lock_hash).or_default() += out_udt;
+                    }
+                    if udt_type.is_some() {
+                        let local_udt = udt_by_lock.get(&local_lock_hash).copied().unwrap_or(0);
+                        let remote_udt = udt_by_lock.get(&remote_lock_hash).copied().unwrap_or(0);
+                        ensure!(
+                            local_udt == state.get_local_balance()
+                                && remote_udt == state.get_remote_balance(),
+                            "OnChainConservationOracle: {scope} cooperative close {channel_id} UDT attribution mismatch (actual=({local_udt}, {remote_udt}) != expected=({}, {}))",
+                            state.get_local_balance(),
+                            state.get_remote_balance()
+                        );
+                    } else {
+                        let expected_local = state
+                            .get_local_balance()
+                            .saturating_add(u128::from(state.local_reserved_ckb_amount));
+                        let expected_remote = state
+                            .get_remote_balance()
+                            .saturating_add(u128::from(state.remote_reserved_ckb_amount));
+                        let local_ckb = ckb_by_lock.get(&local_lock_hash).copied().unwrap_or(0);
+                        let remote_ckb = ckb_by_lock.get(&remote_lock_hash).copied().unwrap_or(0);
+                        ensure!(
+                            local_ckb <= expected_local
+                                && expected_local - local_ckb <= max_lineage_fees
+                                && remote_ckb <= expected_remote
+                                && expected_remote - remote_ckb <= max_lineage_fees,
+                            "OnChainConservationOracle: {scope} cooperative close {channel_id} CKB attribution mismatch (actual=({local_ckb}, {remote_ckb}) expected=({expected_local}, {expected_remote}) max_fee={max_lineage_fees})"
+                        );
+                    }
+                }
+            }
+        }
         ensure!(
             total_fees <= max_lineage_fees,
             "OnChainConservationOracle: {scope} channel {channel_id} lineage fees {total_fees} exceeded bound {max_lineage_fees} across {} tx(s)",
@@ -1540,32 +1599,7 @@ impl ConsistencyOracle {
             let store = harness.store(node)?;
             let label = format!("node {name}");
             audit_store_scope(&store, &label)?;
-            // 4b. Closed channels must be marked down (removed from active `node_channels`)
-            // in the node's local `NetworkGraph` so routing never selects closed channels (0c550e02).
-            let peer_pubkey = harness.peers[node];
-            let graph_arc = harness.nodes.borrow()[node]
-                .node
-                .as_ref()
-                .map(|n| n.network_graph.clone());
-            if let Some(graph_arc) = graph_arc {
-                if let Ok(graph) = graph_arc.try_read() {
-                    let active_outpoints: BTreeSet<_> = graph
-                        .get_channels_by_peer(peer_pubkey)
-                        .map(|ch| ch.out_point().clone())
-                        .collect();
-                    for state in store.get_all_channel_states() {
-                        if state.is_closed() {
-                            if let Some(outpoint) = state.get_funding_transaction_outpoint() {
-                                ensure!(
-                                    !active_outpoints.contains(&outpoint),
-                                    "ConsistencyOracle: node {name} closed channel {} (outpoint {outpoint}) still active in NetworkGraph",
-                                    state.get_id()
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            audit_node_network_graph_closed_channels(harness, node, name, &store)?;
         }
         if let Some(lsp_node) = harness.lsp_node {
             if harness.node_available(lsp_node) {
@@ -1962,6 +1996,13 @@ pub(crate) fn audit_invoice_settlement_integrity(
                 }
             }
             CkbInvoiceStatus::Paid => {
+                let expected_hash_alg = invoice.hash_algorithm().copied().unwrap_or_default();
+                if let Some(preimage) = store.get_preimage(&payment_hash) {
+                    ensure!(
+                        Hash256::from(expected_hash_alg.hash(preimage)) == payment_hash,
+                        "ConsistencyOracle: {label} Paid invoice {payment_hash} has mismatched stored preimage"
+                    );
+                }
                 let mut fulfilled: Vec<&fnn::fiber_types::TlcInfo> = Vec::new();
                 for state in all_channels {
                     let channel_id = state.get_id();
@@ -1971,6 +2012,17 @@ pub(crate) fn audit_invoice_settlement_integrity(
                             && !state.waiting_forward_tlc_tasks.contains_key(&tlc.tlc_id)
                             && tlc_is_fulfilled(store, &channel_id, tlc)
                         {
+                            if let Some(fnn::fiber_types::RemoveTlcReason::RemoveTlcFulfill(
+                                fulfill,
+                            )) = &tlc.removed_reason
+                            {
+                                ensure!(
+                                    Hash256::from(expected_hash_alg.hash(fulfill.payment_preimage))
+                                        == payment_hash,
+                                    "ConsistencyOracle: {label} Paid invoice {payment_hash} fulfilled received TLC {} has mismatched preimage",
+                                    tlc.id()
+                                );
+                            }
                             fulfilled.push(tlc);
                         }
                     }
@@ -1987,7 +2039,11 @@ pub(crate) fn audit_invoice_settlement_integrity(
                             .collect::<Vec<_>>()
                     );
                 }
-                if no_channel_pruned_received_tlcs && !fulfilled.is_empty() {
+                if no_channel_pruned_received_tlcs {
+                    ensure!(
+                        !fulfilled.is_empty(),
+                        "ConsistencyOracle: {label} Paid invoice {payment_hash} has zero fulfilled received TLCs (no channel pruned received TLCs)"
+                    );
                     let fulfilled_sum = fulfilled
                         .iter()
                         .fold(0u128, |acc, tlc| acc.saturating_add(tlc.amount));
@@ -2918,6 +2974,41 @@ fn is_hosted_tenant_peer(store: &fnn::store::Store, peer: &fnn::fiber::Pubkey) -
         .ok()
         .flatten()
         .is_some()
+}
+
+fn audit_node_network_graph_closed_channels(
+    harness: &Harness,
+    node: usize,
+    name: &str,
+    store: &fnn::store::Store,
+) -> Result<()> {
+    // Closed channels must be marked down (removed from active `node_channels`) in the node's
+    // local `NetworkGraph` so routing never selects closed channels (0c550e02).
+    let peer_pubkey = harness.peers[node];
+    let graph_arc = harness.nodes.borrow()[node]
+        .node
+        .as_ref()
+        .map(|n| n.network_graph.clone());
+    if let Some(graph_arc) = graph_arc {
+        if let Ok(graph) = graph_arc.try_read() {
+            let active_outpoints: BTreeSet<_> = graph
+                .get_channels_by_peer(peer_pubkey)
+                .map(|ch| ch.out_point().clone())
+                .collect();
+            for state in store.get_all_channel_states() {
+                if state.is_closed() {
+                    if let Some(outpoint) = state.get_funding_transaction_outpoint() {
+                        ensure!(
+                            !active_outpoints.contains(&outpoint),
+                            "ConsistencyOracle: node {name} closed channel {} (outpoint {outpoint}) still active in NetworkGraph",
+                            state.get_id()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn audit_watchtower_channel_parity(

@@ -750,6 +750,7 @@ impl Driver {
     pub(super) fn run_random_coop_close_reorg(
         &mut self,
         edges: &[Edge],
+        links: &[(usize, usize)],
         excluded: &[Hash256],
         rng: &mut StdRng,
     ) -> Result<Option<Hash256>> {
@@ -770,15 +771,29 @@ impl Driver {
                         .is_some_and(|st| !st.any_tlc_pending() && !st.tlc_state.waiting_ack)
             })
             .collect();
-        let Some(&edge) = candidates.choose(rng) else {
-            return Ok(None);
-        };
-        let (closer, peer) = if rng.random() {
-            (edge.sender, edge.receiver)
+        let (closer, peer, ch) = if let Some(&edge) = candidates.choose(rng) {
+            let (closer, peer) = if rng.random() {
+                (edge.sender, edge.receiver)
+            } else {
+                (edge.receiver, edge.sender)
+            };
+            (closer, peer, edge.channel)
         } else {
-            (edge.receiver, edge.sender)
+            let live_links: Vec<_> = links
+                .iter()
+                .copied()
+                .filter(|&(a, b)| {
+                    self.runtime.node_available(a)
+                        && self.runtime.node_available(b)
+                        && self.runtime.link(a, b)
+                })
+                .collect();
+            let Some(&(a, b)) = live_links.choose(rng) else {
+                return Ok(None);
+            };
+            let fresh = self.public_edge(a, b, FUNDING_AMOUNT, 0)?;
+            (a, b, fresh.channel)
         };
-        let ch = edge.channel;
         self.start_watchtowers([closer, peer])?;
         self.drain_external_watchtowers()?;
         self.runtime.note(format_args!(
@@ -952,6 +967,7 @@ impl Driver {
     pub(super) fn run_random_double_adjacent_force_close(
         &mut self,
         edges: &[Edge],
+        core: [usize; 4],
         excluded: &[Hash256],
         rng: &mut StdRng,
     ) -> Result<()> {
@@ -976,14 +992,16 @@ impl Driver {
                 for (u1, v1) in [(e1.sender, e1.receiver), (e1.receiver, e1.sender)] {
                     for (u2, v2) in [(e2.sender, e2.receiver), (e2.receiver, e2.sender)] {
                         if v1 == u2 && u1 != v2 && !direct.contains(&link(u1, v2)) {
-                            let ok1 = self
-                                .runtime
-                                .channel(u1, &e1.channel)
-                                .is_some_and(|st| st.get_local_balance() >= min_bal);
-                            let ok2 = self
-                                .runtime
-                                .channel(v1, &e2.channel)
-                                .is_some_and(|st| st.get_local_balance() >= min_bal);
+                            let ok1 = self.runtime.channel(u1, &e1.channel).is_some_and(|st| {
+                                st.get_local_balance() >= min_bal
+                                    && st.local_tlc_info.enabled
+                                    && st.get_funding_transaction_outpoint().is_some()
+                            });
+                            let ok2 = self.runtime.channel(v1, &e2.channel).is_some_and(|st| {
+                                st.get_local_balance() >= min_bal
+                                    && st.local_tlc_info.enabled
+                                    && st.get_funding_transaction_outpoint().is_some()
+                            });
                             if ok1 && ok2 {
                                 pairs.push((u1, v1, v2, e1.channel, e2.channel));
                             }
@@ -992,9 +1010,23 @@ impl Driver {
                 }
             }
         }
-        let Some(&(payer, relay, payee, ch_up, ch_down)) = pairs.choose(rng) else {
-            return Ok(());
-        };
+        let (payer, relay, payee, ch_up, ch_down) =
+            if let Some(&(p, r, t, cu, cd)) = pairs.choose(rng) {
+                (p, r, t, cu, cd)
+            } else {
+                let [p, r, _, t] = core;
+                if !self.runtime.node_available(p)
+                    || !self.runtime.node_available(r)
+                    || !self.runtime.node_available(t)
+                    || !self.runtime.link(p, r)
+                    || !self.runtime.link(r, t)
+                {
+                    return Ok(());
+                }
+                let cu = self.public_edge(p, r, FUNDING_AMOUNT, 0)?.channel;
+                let cd = self.public_edge(r, t, FUNDING_AMOUNT, 0)?.channel;
+                (p, r, t, cu, cd)
+            };
         self.start_watchtowers([payer, relay])?;
         self.start_watchtowers([relay, payee])?;
         self.drain_external_watchtowers()?;
@@ -1003,18 +1035,57 @@ impl Driver {
             .hash(preimage)
             .into();
         let invoice = self.create_public_hold_invoice(payee, amount, payment_hash)?;
+        let up_outpoint = self
+            .runtime
+            .channel(payer, &ch_up)
+            .and_then(|st| st.get_funding_transaction_outpoint())
+            .context("double-fc up channel outpoint")?;
+        let down_state = self
+            .runtime
+            .channel(relay, &ch_down)
+            .context("double-fc down channel state")?;
+        let down_outpoint = down_state
+            .get_funding_transaction_outpoint()
+            .context("double-fc down channel outpoint")?;
+        let relay_fee = amount
+            .saturating_mul(down_state.local_tlc_info.tlc_fee_proportional_millionths)
+            .div_ceil(1_000_000);
+        let final_expiry = fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
+        let first_expiry = final_expiry.saturating_add(
+            down_state
+                .local_tlc_info
+                .tlc_expiry_delta
+                .max(fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA),
+        );
         self.runtime.note(format_args!(
             "random double-adjacent-force-close {}->{}->{} up={ch_up} down={ch_down}",
             NAMES[payer], NAMES[relay], NAMES[payee]
         ));
-        let sent_hash = self.pay(
-            payer,
-            fnn::fiber::payment::SendPaymentCommand {
-                invoice: Some(invoice),
-                ..Default::default()
-            },
-        )?;
-        ensure!(sent_hash == payment_hash);
+        let sent_reply = self.runtime.request(payer, |reply| {
+            FiberActorCommand::SendPaymentWithRouter(
+                fnn::fiber::payment::SendPaymentWithRouterCommand {
+                    router: vec![
+                        fnn::fiber_types::RouterHop {
+                            target: self.runtime.peers[relay],
+                            channel_outpoint: up_outpoint,
+                            amount_received: amount.saturating_add(relay_fee),
+                            incoming_tlc_expiry: first_expiry,
+                        },
+                        fnn::fiber_types::RouterHop {
+                            target: self.runtime.peers[payee],
+                            channel_outpoint: down_outpoint,
+                            amount_received: amount,
+                            incoming_tlc_expiry: final_expiry,
+                        },
+                    ],
+                    invoice: Some(invoice),
+                    ..Default::default()
+                },
+                reply,
+            )
+        })?;
+        let sent_resp = self.reply("double-fc SendPaymentWithRouter", sent_reply)?;
+        ensure!(sent_resp.payment_hash == payment_hash);
 
         let received = self.until("random double-fc payee commits hold TLC", |s| {
             use fnn::invoice::InvoiceStore;
