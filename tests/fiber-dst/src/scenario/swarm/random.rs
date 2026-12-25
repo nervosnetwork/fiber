@@ -53,7 +53,7 @@ impl ConcurrencyTier {
 
     fn core_channels_per_link(self) -> usize {
         match self {
-            Self::Normal => 1,
+            Self::Normal => 2,
             Self::High => 2,
             Self::Burst => 2,
             Self::Extreme => 4,

@@ -706,69 +706,172 @@ impl Chaos {
         Ok(())
     }
 
-    /// Arm the invoice-keyed pause just before dispatching a manual hold action.
+    /// Arm targeted protocol pauses and watchtower RPC drops just before dispatching a manual
+    /// hold settle or cancel action.
     pub(in crate::scenario) fn before_hold_removal(
         &mut self,
         harness: &mut Harness,
         coverage: &crate::oracle::CoverageTracker,
         node: usize,
         payment_hash: Hash256,
+        action: crate::scenario::swarm::HoldAction,
     ) -> Result<()> {
-        let point = ProtocolPoint::HoldTlcSettledBeforeRelay;
         let now = harness.elapsed();
-        if self.stop.is_some_and(|stop| now >= stop)
-            || self
-                .payment_wave
-                .as_ref()
-                .is_none_or(|wave| !wave.can_arm(&self.cuts, point))
-            || !self.node_can_fault_for(harness, node, FaultCategory::ProtocolPause)
-        {
+        if self.stop.is_some_and(|stop| now >= stop) {
             return Ok(());
-        }
-        if self.cuts.len() >= 3 {
-            let need_first_hit = self
-                .payment_wave
-                .as_ref()
-                .is_some_and(|wave| wave.point_hit_count(point) == 0);
-            if need_first_hit {
-                if let Some(evict_idx) = self
-                    .cuts
-                    .iter()
-                    .position(|cut| !is_tier1_payment_cut(cut.point))
-                {
-                    let evicted = self.cuts.remove(evict_idx);
-                    evicted.fault.heal(harness);
-                } else {
-                    return Ok(());
-                }
-            } else {
-                return Ok(());
-            }
         }
         let Ok(store) = harness.store(node) else {
             return Ok(());
         };
         let mut holds = store.get_payment_hold_tlcs(payment_hash);
         holds.sort_unstable_by_key(|hold| (hold.channel_id, hold.tlc_id));
-        if let Some(channel) = holds.iter().find_map(|hold| {
+        let Some((channel, remote_pubkey)) = holds.iter().find_map(|hold| {
             let state = harness.channel(node, &hold.channel_id)?;
             (state.connectivity_state == ChannelConnectivityState::Online
                 && state
                     .get_received_tlc(fnn::fiber_types::TLCId::Received(hold.tlc_id))
                     .is_some_and(|tlc| tlc.removed_reason.is_none()))
-            .then_some(hold.channel_id)
-        }) {
-            self.arm_cut(
-                harness,
-                coverage,
-                node,
-                channel,
-                payment_hash,
-                point,
-                0,
-                now + Duration::from_millis(1_500),
-                true,
-            )?;
+            .then_some((hold.channel_id, state.get_remote_pubkey()))
+        }) else {
+            return Ok(());
+        };
+
+        match action {
+            crate::scenario::swarm::HoldAction::Settle => {
+                // Targeted R10-B3 fault: drop the external watchtower `create_preimage` RPC on
+                // settlement so a concurrent/subsequent crash exercises startup preimage
+                // republication (`republish_live_tlc_preimages`).
+                let has_external_tower = harness
+                    .watchtowers
+                    .as_ref()
+                    .and_then(|towers| towers.get(node))
+                    .is_some_and(|t| t.mode == TowerMode::External && *t.enabled.borrow());
+                if has_external_tower
+                    && self.node_can_fault_for(harness, node, FaultCategory::Watchtower)
+                {
+                    let should_drop = self
+                        .storage_chaos_rng
+                        .as_mut()
+                        .is_some_and(|rng| rng.random_bool(0.35));
+                    if should_drop {
+                        let tower_fault = TowerRpcFault::DropRequest {
+                            method: Some("create_preimage"),
+                            once: true,
+                        };
+                        harness.note(format_args!(
+                            "chaos tower-create-preimage-drop-on-settle {} hash={payment_hash}",
+                            NAMES[node]
+                        ));
+                        coverage.arm("chaos:tower-create-preimage-drop-on-settle");
+                        let injection = Fault::TowerRpc {
+                            node,
+                            fault: tower_fault,
+                        }
+                        .inject(harness)?;
+                        self.active.push(Active {
+                            target: Target::Node(node),
+                            ends: now + Duration::from_millis(250),
+                            fault: injection,
+                            label: "tower-rpc-drop-request",
+                        });
+                    }
+                }
+
+                let point = ProtocolPoint::HoldTlcSettledBeforeRelay;
+                if self
+                    .payment_wave
+                    .as_ref()
+                    .is_none_or(|wave| !wave.can_arm(&self.cuts, point))
+                    || !self.node_can_fault_for(harness, node, FaultCategory::ProtocolPause)
+                {
+                    return Ok(());
+                }
+                if self.cuts.len() >= 3 {
+                    let need_first_hit = self
+                        .payment_wave
+                        .as_ref()
+                        .is_some_and(|wave| wave.point_hit_count(point) == 0);
+                    if need_first_hit {
+                        if let Some(evict_idx) = self
+                            .cuts
+                            .iter()
+                            .position(|cut| !is_tier1_payment_cut(cut.point))
+                        {
+                            let evicted = self.cuts.remove(evict_idx);
+                            evicted.fault.heal(harness);
+                        } else {
+                            return Ok(());
+                        }
+                    } else {
+                        return Ok(());
+                    }
+                }
+                self.arm_cut(
+                    harness,
+                    coverage,
+                    node,
+                    channel,
+                    payment_hash,
+                    point,
+                    0,
+                    now + Duration::from_millis(1_500),
+                    true,
+                )?;
+            }
+            crate::scenario::swarm::HoldAction::Cancel => {
+                // Targeted R10-D3 fault: pre-arm upstream fail-path pause points right before
+                // `CancelInvoice` sends `RemoveTlc(Fail)` + `CommitmentSigned` to the upstream
+                // peer.
+                let Some(peer_idx) = harness.peers.iter().position(|pk| *pk == remote_pubkey) else {
+                    return Ok(());
+                };
+                if !self.node_can_fault_for(harness, peer_idx, FaultCategory::ProtocolPause) {
+                    return Ok(());
+                }
+                let Some(wave) = self.payment_wave.as_ref() else {
+                    return Ok(());
+                };
+                let candidates = [
+                    ProtocolPoint::PeerFailRecordedBeforeAck,
+                    ProtocolPoint::ForwardRemoveFail,
+                ];
+                let Some(point) = candidates
+                    .into_iter()
+                    .filter(|&p| wave.can_arm(&self.cuts, p))
+                    .min_by_key(|&p| wave.point_hit_count(p))
+                else {
+                    return Ok(());
+                };
+                if self.cuts.len() >= 3 {
+                    let need_first_hit = wave.point_hit_count(point) == 0;
+                    if need_first_hit {
+                        if let Some(evict_idx) = self
+                            .cuts
+                            .iter()
+                            .position(|cut| !is_tier1_payment_cut(cut.point))
+                        {
+                            let evicted = self.cuts.remove(evict_idx);
+                            evicted.fault.heal(harness);
+                        } else {
+                            return Ok(());
+                        }
+                    } else {
+                        return Ok(());
+                    }
+                }
+                self.arm_cut(
+                    harness,
+                    coverage,
+                    peer_idx,
+                    channel,
+                    channel,
+                    point,
+                    0,
+                    now + Duration::from_millis(1_500),
+                    true,
+                )?;
+            }
+            crate::scenario::swarm::HoldAction::Expire => {}
         }
         Ok(())
     }
@@ -1805,9 +1908,13 @@ impl Chaos {
             return Ok(false);
         };
         let tower_fault = if self.profile == FaultProfile::WatchtowerHostile {
-            match rng.random_range(0..11) {
-                0..=2 => TowerRpcFault::DropRequest {
+            match rng.random_range(0..12) {
+                0..=1 => TowerRpcFault::DropRequest {
                     method: None,
+                    once: true,
+                },
+                2 => TowerRpcFault::DropRequest {
+                    method: Some("create_preimage"),
                     once: true,
                 },
                 3..=5 => TowerRpcFault::AuthRejectionProbe {
@@ -1839,7 +1946,7 @@ impl Chaos {
                 },
             }
         } else {
-            match rng.random_range(0..7) {
+            match rng.random_range(0..8) {
                 0 => TowerRpcFault::DelayRequest {
                     method: None,
                     duration: Duration::from_millis(rng.random_range(15..=45)),
@@ -1865,6 +1972,10 @@ impl Chaos {
                 },
                 5 => TowerRpcFault::DropRequest {
                     method: None,
+                    once: true,
+                },
+                6 => TowerRpcFault::DropRequest {
+                    method: Some("create_preimage"),
                     once: true,
                 },
                 _ => TowerRpcFault::AuthRejectionProbe {

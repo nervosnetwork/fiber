@@ -382,6 +382,21 @@ impl ErrorOracle {
                     }
                 }
             }
+            use fnn::cch::CchOrderStore;
+            for hash in store.get_cch_order_keys_iter() {
+                if let Ok(order) = store.get_cch_order(&hash) {
+                    if let Some(reason) = order.failure_reason.as_deref() {
+                        for (label, secret_hex) in &secrets {
+                            if !secret_hex.is_empty() && reason.contains(secret_hex.as_str()) {
+                                coverage.record_never_violation("never:secret_hygiene_violation");
+                                bail!(
+                                    "SecretHygieneOracle: secret {label} leaked into {scope} CchOrder.failure_reason for {hash}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             Ok(())
         };
         for (node, name) in NAMES.iter().enumerate().take(harness.peers.len()) {

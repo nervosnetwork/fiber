@@ -53,7 +53,7 @@ enum Kind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HoldAction {
+pub(in crate::scenario) enum HoldAction {
     Settle,
     Cancel,
     Expire,
@@ -1730,7 +1730,13 @@ impl Driver {
     fn dispatch_hold_action(&mut self, payment: &mut Payment, action: HoldAction) -> Result<()> {
         let node = payment.order.to;
         if let Some(chaos) = self.chaos.as_mut() {
-            chaos.before_hold_removal(&mut self.runtime, &self.coverage, node, payment.hash)?;
+            chaos.before_hold_removal(
+                &mut self.runtime,
+                &self.coverage,
+                node,
+                payment.hash,
+                action,
+            )?;
         }
         let reply = match action {
             HoldAction::Settle => {

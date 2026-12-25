@@ -3091,6 +3091,18 @@ fn audit_watchtower_channel_parity(
     watch_data: &fnn::watchtower::ChannelData,
 ) -> Result<()> {
     let channel_id = state.get_id();
+    ensure!(
+        watch_data.local_funding_pubkey == *state.get_local_funding_pubkey(),
+        "WatchtowerWatchSetOracle: {scope} channel {channel_id} local_funding_pubkey mismatch"
+    );
+    ensure!(
+        watch_data.remote_funding_pubkey == *state.get_remote_funding_pubkey(),
+        "WatchtowerWatchSetOracle: {scope} channel {channel_id} remote_funding_pubkey mismatch"
+    );
+    ensure!(
+        watch_data.funding_udt_type_script == state.funding_udt_type_script,
+        "WatchtowerWatchSetOracle: {scope} channel {channel_id} funding_udt_type_script mismatch"
+    );
     let cn = state.get_current_commitment_numbers();
     // Fiber V2 `CommitmentNumbers::local` tracks the next commitment number we build for remote
     // (`INITIAL_COMMITMENT_NUMBER + 2 == 2` on a newly opened channel with zero revocations).
@@ -3108,12 +3120,6 @@ fn audit_watchtower_channel_parity(
         );
     }
     if !state.any_tlc_pending() && !state.tlc_state.waiting_ack {
-        let pend = &watch_data.pending_remote_settlement_data;
-        ensure!(
-            pend.tlcs.is_empty(),
-            "WatchtowerWatchSetOracle: {scope} channel {channel_id} pending_remote_settlement retained {} stale TLC(s) when live channel is idle",
-            pend.tlcs.len()
-        );
         let (expected_local, expected_remote) = if state.funding_udt_type_script.is_none() {
             (
                 state
@@ -3126,12 +3132,24 @@ fn audit_watchtower_channel_parity(
         } else {
             (state.get_local_balance(), state.get_remote_balance())
         };
-        ensure!(
-            pend.local_amount == expected_local && pend.remote_amount == expected_remote,
-            "WatchtowerWatchSetOracle: {scope} channel {channel_id} pending_remote_settlement balances ({}, {}) != live channel ({expected_local}, {expected_remote})",
-            pend.local_amount,
-            pend.remote_amount
-        );
+        for (slot_name, settlement) in [
+            ("pending_remote_settlement", &watch_data.pending_remote_settlement_data),
+            ("remote_settlement", &watch_data.remote_settlement_data),
+            ("local_settlement", &watch_data.local_settlement_data),
+        ] {
+            ensure!(
+                settlement.tlcs.is_empty(),
+                "WatchtowerWatchSetOracle: {scope} channel {channel_id} {slot_name} retained {} stale TLC(s) when live channel is idle",
+                settlement.tlcs.len()
+            );
+            ensure!(
+                settlement.local_amount == expected_local
+                    && settlement.remote_amount == expected_remote,
+                "WatchtowerWatchSetOracle: {scope} channel {channel_id} {slot_name} balances ({}, {}) != live channel ({expected_local}, {expected_remote})",
+                settlement.local_amount,
+                settlement.remote_amount
+            );
+        }
     }
     Ok(())
 }
