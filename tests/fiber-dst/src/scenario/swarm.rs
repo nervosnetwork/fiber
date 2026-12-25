@@ -833,11 +833,20 @@ impl InWaveChaosScheduler {
                             driver.coverage.hit("in_wave_force_close");
                             InWaveForceCloseState::Done
                         }
-                    } else {
+                    } else if tick > deadline_tick {
                         if let Some(cf) = compound_fault {
                             cf.heal(driver);
                         }
                         InWaveForceCloseState::Done
+                    } else {
+                        InWaveForceCloseState::AwaitCommitmentConfirmed {
+                            closer,
+                            peer,
+                            channel,
+                            funding_tx,
+                            deadline_tick,
+                            compound_fault,
+                        }
                     }
                 } else if tick > deadline_tick {
                     if let Some(cf) = compound_fault {

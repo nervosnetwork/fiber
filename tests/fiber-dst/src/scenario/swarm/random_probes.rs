@@ -96,7 +96,7 @@ impl Driver {
             from: relays[delayed_second],
             to: payee,
             matcher: crate::host::FrameMatcher::channel(
-                crate::host::FrameKindFilter::AddTlc,
+                crate::host::FrameKindFilter::Any,
                 final_channels[delayed_second],
             ),
         }
@@ -105,7 +105,7 @@ impl Driver {
             from: relays[delayed_third],
             to: payee,
             matcher: crate::host::FrameMatcher::channel(
-                crate::host::FrameKindFilter::AddTlc,
+                crate::host::FrameKindFilter::Any,
                 final_channels[delayed_third],
             ),
         }
@@ -170,8 +170,10 @@ impl Driver {
                 && relays.iter().all(|&relay| s.runtime.link(relay, payee)))
             .then_some(()))
         })?;
-        for (relay, channel) in relays.into_iter().zip(final_channels.iter()) {
-            self.wait_online(relay, payee, channel)?;
+        for (idx, (relay, channel)) in relays.into_iter().zip(final_channels.iter()).enumerate() {
+            if idx != delayed_third {
+                self.wait_online(relay, payee, channel)?;
+            }
         }
         crate::oracle::HoldDeadlinePreservationOracle::audit(&self.runtime)?;
         let recovered = self
