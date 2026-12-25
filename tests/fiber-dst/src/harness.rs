@@ -158,15 +158,16 @@ impl Harness {
             .map(|_| SimulatedChainAccess::default())
             .collect();
         let watchtowers = tower_mode.map(|mode| {
-            (0..count)
-                .map(|node| {
-                    let mut tower = Tower::new(node, mode, trace.clone());
-                    if let Some(server) = shared_watchtower {
-                        tower.use_external_server(server);
-                    }
-                    tower
-                })
-                .collect::<Vec<_>>()
+            let mut towers = (0..count)
+                .map(|node| Tower::new(node, mode, trace.clone()))
+                .collect::<Vec<_>>();
+            if let Some(server) = shared_watchtower {
+                let server_gen = towers[server].server_generation();
+                for tower in &mut towers {
+                    tower.use_external_server(server, server_gen.clone());
+                }
+            }
+            towers
         });
         let lsp_slot: LspSlot = Default::default();
         let lsp_node = lsp.as_ref().map(|setup| setup.lsp_node);

@@ -192,6 +192,7 @@ pub(crate) struct Tower {
     pub rpc: TowerRpcControl,
     owner: usize,
     shared_server: Option<usize>,
+    server_generation: Arc<AtomicU64>,
     preimage_failures: Arc<AtomicU64>,
     pending_forwards: Rc<RefCell<Arc<AtomicUsize>>>,
     pending_removals: Rc<RefCell<Arc<AtomicUsize>>>,
@@ -204,6 +205,7 @@ impl Tower {
             mode,
             owner,
             shared_server: None,
+            server_generation: Arc::new(AtomicU64::new(0)),
             preimage_failures: Default::default(),
             pending_forwards: Rc::new(RefCell::new(Arc::new(AtomicUsize::new(0)))),
             pending_removals: Rc::new(RefCell::new(Arc::new(AtomicUsize::new(0)))),
@@ -240,8 +242,13 @@ impl Tower {
         (sender, receiver, pending, pending_removals)
     }
 
-    pub(crate) fn use_external_server(&mut self, server: usize) {
+    pub(crate) fn server_generation(&self) -> Arc<AtomicU64> {
+        self.server_generation.clone()
+    }
+
+    pub(crate) fn use_external_server(&mut self, server: usize, server_generation: Arc<AtomicU64>) {
         self.shared_server = Some(server);
+        self.server_generation = server_generation;
     }
 
     pub fn server_index(&self) -> usize {
@@ -347,6 +354,7 @@ impl Tower {
             .into();
         let (stop_handle, _server_handle) = jsonrpsee::server::stop_channel();
         let listener = TcpListener::bind(("0.0.0.0", RPC_PORT)).await?;
+        self.server_generation.fetch_add(1, Ordering::Release);
         let mut requests = JoinSet::new();
         loop {
             tokio::select! {
@@ -501,6 +509,7 @@ impl Tower {
                 bearer_token: token.clone(),
                 preimage_failures: self.preimage_failures.clone(),
                 rpc: self.rpc.clone(),
+                server_generation: self.server_generation.clone(),
                 conn: tokio::sync::Mutex::new(None),
             };
             let pending = pending.clone();
@@ -568,13 +577,20 @@ struct TowerClient {
     bearer_token: String,
     preimage_failures: Arc<AtomicU64>,
     rpc: TowerRpcControl,
-    conn: tokio::sync::Mutex<Option<TcpStream>>,
+    server_generation: Arc<AtomicU64>,
+    conn: tokio::sync::Mutex<Option<(u64, TcpStream)>>,
 }
 
 impl TowerClient {
     async fn send_once(&self, envelope: &str) -> Result<String, ClientError> {
         let mut guard = self.conn.lock().await;
-        if let Some(socket) = guard.as_mut() {
+        let cur_gen = self.server_generation.load(Ordering::Acquire);
+        if guard.as_ref().is_some_and(|(conn_gen, _)| *conn_gen != cur_gen) {
+            // Watchtower server restarted while this keep-alive socket was idle; discard before
+            // writing so the first post-restart RPC never hits a dead socket.
+            *guard = None;
+        }
+        if let Some((_, socket)) = guard.as_mut() {
             let write_res = tokio::time::timeout(RPC_TIMEOUT, write_message(socket, envelope)).await;
             match write_res {
                 Ok(Ok(())) => {
@@ -614,6 +630,7 @@ impl TowerClient {
                 }
             }
         }
+        let connect_gen = self.server_generation.load(Ordering::Acquire);
         let result = tokio::time::timeout(RPC_TIMEOUT, async {
             let mut socket = TcpStream::connect((self.destination, RPC_PORT)).await?;
             write_message(&mut socket, envelope).await?;
@@ -623,7 +640,7 @@ impl TowerClient {
         .await;
         match result {
             Ok(Ok((socket, resp))) => {
-                *guard = Some(socket);
+                *guard = Some((connect_gen, socket));
                 Ok(resp)
             }
             Ok(Err(error)) => Err(ClientError::Transport(Box::new(error))),
@@ -709,7 +726,7 @@ impl ClientT for TowerClient {
                 // Corrupt the lane's active keep-alive socket (or a fresh socket) with a
                 // truncated length-prefixed frame and close it abruptly, then verify the server
                 // stays healthy by issuing a real request on a freshly established connection.
-                let truncated_socket = self.conn.lock().await.take();
+                let truncated_socket = self.conn.lock().await.take().map(|(_, s)| s);
                 let _ = tokio::time::timeout(RPC_TIMEOUT, async {
                     let socket = match truncated_socket {
                         Some(s) => Ok(s),

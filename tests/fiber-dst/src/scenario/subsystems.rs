@@ -4621,13 +4621,11 @@ impl Driver {
 
         token.cancel();
         cch_actor.stop(None);
-        for _ in 0..5 {
-            tick_rt(&rt, Duration::from_millis(10));
-        }
-        drop(cch_handle);
+        let _ = rt.block_on(tokio::time::timeout(Duration::from_millis(500), cch_handle));
         // Exercise real SQLite WAL power-loss crash recovery on `CchOrderStore` and verify the
         // persisted `opp_hash` order + preimage survive intact with zero intent corruption.
         let _ = cch_disk.begin_power_loss();
+        drop(rt);
         drop(cch_store);
         let _ = cch_disk.complete_power_loss();
         cch_disk.clear();

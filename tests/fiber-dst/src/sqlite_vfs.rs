@@ -158,6 +158,10 @@ struct DiskState {
     wal_path: Option<PathBuf>,
     images: HashMap<PathBuf, FileImage>,
     mem_files: HashMap<PathBuf, MemFile>,
+    /// Retired WAL-index (`-shm`) regions kept alive until `DiskState` itself drops (after all
+    /// `MemFileHandle`s release their `Arc<Mutex<DiskState>>`) so SQLite never dereferences a
+    /// freed SHM pointer if a connection closes after `complete_power_loss` or `xShmUnmap`.
+    retired_shm_regions: Vec<Box<[u8]>>,
     power_loss_active: bool,
     pending_power_loss: Option<(bool, u64)>,
     active_rw_handles: u32,
@@ -696,7 +700,12 @@ impl SimulatedDisk {
                     compute_unsynced_mem_bytes(&state.mem_files, &wal_path),
                 ),
             };
-            restore_synced_mem_files(&mut state.mem_files, &wal_path);
+            let DiskState {
+                mem_files,
+                retired_shm_regions,
+                ..
+            } = &mut *state;
+            restore_synced_mem_files(mem_files, retired_shm_regions, &wal_path);
             state.power_loss_active = false;
             state.pending_power_loss = None;
             return Ok(summary);
@@ -762,9 +771,13 @@ fn compute_unsynced_mem_bytes(mem_files: &HashMap<PathBuf, MemFile>, wal_path: &
     total
 }
 
-fn restore_synced_mem_files(mem_files: &mut HashMap<PathBuf, MemFile>, wal_path: &Path) {
+fn restore_synced_mem_files(
+    mem_files: &mut HashMap<PathBuf, MemFile>,
+    retired_shm_regions: &mut Vec<Box<[u8]>>,
+    wal_path: &Path,
+) {
     mem_files.retain(|path, file| {
-        file.shm_regions.clear();
+        retired_shm_regions.append(&mut file.shm_regions);
         file.shm_locks = [0; 8];
         file.shared_locks = 0;
         file.reserved_locked = false;
@@ -2292,8 +2305,14 @@ unsafe extern "C" fn mem_shm_barrier(_: *mut sqlite3_file) {
 unsafe extern "C" fn mem_shm_unmap(file: *mut sqlite3_file, delete_flag: c_int) -> c_int {
     let handle = unsafe { &mut *file.cast::<MemFileHandle>() };
     let mut state = lock(&handle.disk);
-    let power_loss_active = state.power_loss_active;
-    if let Some(mem_file) = state.mem_files.get_mut(&handle.path) {
+    let DiskState {
+        mem_files,
+        retired_shm_regions,
+        power_loss_active,
+        ..
+    } = &mut *state;
+    let power_loss_active = *power_loss_active;
+    if let Some(mem_file) = mem_files.get_mut(&handle.path) {
         for slot in 0..8usize {
             let bit = 1u8 << slot;
             if (handle.shm_excl_mask & bit) != 0 {
@@ -2310,7 +2329,7 @@ unsafe extern "C" fn mem_shm_unmap(file: *mut sqlite3_file, delete_flag: c_int) 
             }
         }
         if delete_flag != 0 && !power_loss_active {
-            mem_file.shm_regions.clear();
+            retired_shm_regions.append(&mut mem_file.shm_regions);
             mem_file.shm_locks = [0; 8];
         }
     }
