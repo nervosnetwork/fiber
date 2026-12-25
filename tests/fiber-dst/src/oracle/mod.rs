@@ -1487,12 +1487,24 @@ impl ConsistencyOracle {
                     let settled_amount: u128 = successful_attempts.iter().fold(0u128, |acc, a| {
                         acc.saturating_add(a.route.receiver_amount())
                     });
+                    let max_allowed = if session
+                        .request
+                        .trampoline_hops
+                        .as_ref()
+                        .is_none_or(Vec::is_empty)
+                    {
+                        session.request.amount
+                    } else {
+                        session
+                            .request
+                            .amount
+                            .saturating_add(session.request.max_fee_amount.unwrap_or(session.request.amount))
+                    };
                     ensure!(
                         !successful_attempts.is_empty()
                             && settled_amount >= required_amount
-                            && settled_amount <= session.request.amount,
-                        "ConsistencyOracle: paid payment {payment_hash} settled mismatched value (settled={settled_amount}, required={required_amount}, requested={}, attempts={})",
-                        session.request.amount,
+                            && settled_amount <= max_allowed,
+                        "ConsistencyOracle: paid payment {payment_hash} settled mismatched value (settled={settled_amount}, required={required_amount}, max_allowed={max_allowed}, attempts={})",
                         successful_attempts.len()
                     );
                 } else {
