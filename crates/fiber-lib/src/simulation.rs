@@ -37,6 +37,7 @@ struct Environment {
     pauses: BTreeMap<(PausePoint, Option<Pubkey>, Hash256), Pause>,
     mailbox_delays: BTreeMap<ActorId, MailboxRule>,
     settlements: Option<Vec<TlcSettlement>>,
+    received_settlements: std::collections::BTreeSet<(Hash256, Pubkey, u64)>,
     nonce_rotations: BTreeMap<(Hash256, Pubkey, u64, u8), u64>,
     hold_timers_armed: BTreeMap<(ActorId, Hash256, Hash256, u64), u64>,
 }
@@ -67,6 +68,7 @@ pub fn run<T>(seed: u64, clock: fn() -> Option<u64>, run: impl FnOnce() -> T) ->
             pauses: BTreeMap::new(),
             mailbox_delays: BTreeMap::new(),
             settlements: None,
+            received_settlements: std::collections::BTreeSet::new(),
             nonce_rotations: BTreeMap::new(),
             hold_timers_armed: BTreeMap::new(),
         });
@@ -292,6 +294,16 @@ pub fn take_tlc_settlements() -> Vec<TlcSettlement> {
     with_settlements(std::mem::take).unwrap_or_default()
 }
 
+/// Returns whether a received TLC `(channel, node, id)` was durably fulfilled at any point
+/// during the current simulation run (survives `take_tlc_settlements()` drains and TLC pruning).
+pub fn was_received_tlc_fulfilled(channel: Hash256, node: Pubkey, id: u64) -> bool {
+    ENVIRONMENT.with_borrow(|environment| {
+        environment
+            .as_ref()
+            .is_some_and(|env| env.received_settlements.contains(&(channel, node, id)))
+    })
+}
+
 fn with_settlements<T>(f: impl FnOnce(&mut Vec<TlcSettlement>) -> T) -> Option<T> {
     ENVIRONMENT.with_borrow_mut(|environment| environment.as_mut()?.settlements.as_mut().map(f))
 }
@@ -333,8 +345,17 @@ pub(crate) fn diff_tlc_settlements(
 
 pub(crate) fn publish_tlc_settlements(mut settled: Vec<TlcSettlement>) {
     if !settled.is_empty() {
-        with_settlements(|settlements| {
-            settlements.append(&mut settled);
+        ENVIRONMENT.with_borrow_mut(|environment| {
+            if let Some(env) = environment.as_mut() {
+                for s in &settled {
+                    if !s.offered {
+                        env.received_settlements.insert((s.channel, s.node, s.id));
+                    }
+                }
+                if let Some(settlements) = env.settlements.as_mut() {
+                    settlements.append(&mut settled);
+                }
+            }
         });
     }
 }

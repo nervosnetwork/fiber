@@ -2040,12 +2040,18 @@ impl Driver {
                     }
                 } else if self.runtime.watchtowers.is_some() {
                     if let Some(expiry) = ledger.next_onchain_expiry(self) {
+                        // Never teleport past an earlier live downstream hop's TLC expiry, or an
+                        // upstream force-closed channel can time out before its downstream hop.
+                        let target_ms = self
+                            .earliest_live_tlc_expiry()
+                            .map_or(expiry, |earliest| earliest.min(expiry));
                         // The fault schedule uses Turmoil elapsed time. Only the Unix clock
                         // shared by Fiber and the synthetic CKB advances between faults.
                         self.drain_external_watchtowers()?;
                         last_onchain_state = self.onchain_drain_state();
                         nudged_final_delay = false;
-                        self.advance_clock_past(expiry);
+                        self.advance_clock_past(target_ms);
+                        self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
                         quiet_ticks = 0;
                         max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
                     } else if tick == max_ticks {

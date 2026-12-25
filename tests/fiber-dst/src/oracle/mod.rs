@@ -2692,7 +2692,11 @@ impl HostedChannelConservationOracle {
                 delivery_key.incoming_channel_id,
                 lsp_pubkey,
                 delivery_key.incoming_tlc_id,
-            )) || ChannelActorStateStore::get_onchain_tlc_settlement(
+            )) || simulation::was_received_tlc_fulfilled(
+                delivery_key.incoming_channel_id,
+                lsp_pubkey,
+                delivery_key.incoming_tlc_id,
+            ) || ChannelActorStateStore::get_onchain_tlc_settlement(
                 &lsp_store,
                 &delivery_key.incoming_channel_id,
                 fnn::fiber_types::TLCId::Received(delivery_key.incoming_tlc_id),
