@@ -3251,6 +3251,7 @@ where
                         ChannelState::ChannelReady
                             | ChannelState::ShuttingDown(..)
                             | ChannelState::AwaitingChannelReady(_)
+                            | ChannelState::Stale
                     ) {
                         if let Some(actor_state) = self.store.get_channel_actor_state(&channel_id) {
                             let funding_lock_script = state
@@ -5925,6 +5926,7 @@ where
             ChannelState::ChannelReady
                 | ChannelState::ShuttingDown(..)
                 | ChannelState::AwaitingChannelReady(_)
+                | ChannelState::Stale
         ) && !waiting_settlement
         {
             return;

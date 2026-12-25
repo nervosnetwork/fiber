@@ -4633,7 +4633,7 @@ where
                     self.apply_settled_remove_tlcs(myself, state, false).await;
                 }
                 let now = now_timestamp_as_millis_u64();
-                if state.is_reestablish_stalled(now) {
+                if state.ensure_v2_not_quarantined().is_ok() && state.is_reestablish_stalled(now) {
                     error!(
                         "Channel {} from peer {:?} has spent over {} ms waiting for channel recovery, shutting down it forcefully",
                         state.get_id(),
@@ -10855,6 +10855,7 @@ impl ChannelActorState {
             | ChannelState::ShuttingDown(..)
             | ChannelState::AwaitingChannelReady(_)
                 if force => {}
+            ChannelState::Stale if force && !close_by_us => {}
             ChannelState::Closed(flags)
                 if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
                     && self.shutdown_transaction_hash.as_ref() != Some(&tx_hash) => {}
