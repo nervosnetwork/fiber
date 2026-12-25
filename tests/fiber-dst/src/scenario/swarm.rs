@@ -1935,7 +1935,7 @@ impl Driver {
                 window.advance(tick, &mut self.runtime, &self.coverage)?;
             }
             let payments_len = payments.len();
-            for payment in payments.iter_mut() {
+            for (payment, &done) in payments.iter_mut().zip(&completed) {
                 let order = &payment.order;
                 if matches!(payment.admission, Admission::Scheduled)
                     && tick >= order.tick
@@ -2048,7 +2048,14 @@ impl Driver {
                 }
                 if let Some(plan) = order.hold {
                     let wait_poll_stride = if payments_len > 256 { 4 } else { 2 };
-                    let skip_hold_poll = matches!(payment.admission, Admission::Scheduled)
+                    let skip_hold_poll = done
+                        || matches!(
+                            payment.admission,
+                            Admission::Scheduled
+                                | Admission::Rejected
+                                | Admission::DryRunPending { .. }
+                                | Admission::BuildRouterPending { .. }
+                        )
                         || matches!(payment.hold_state, HoldState::TriggeredAt(target) if tick < target)
                         || matches!(payment.hold_state, HoldState::Acknowledged)
                         || matches!(payment.hold_state, HoldState::Dispatched(sent_at) if payment.hold_reply.is_some() || tick < sent_at + 40)
@@ -2086,7 +2093,11 @@ impl Driver {
                                             }
                                         }
                                     }
-                                    payment.hold_state = HoldState::Dispatched(tick);
+                                    payment.hold_state = if plan.action == HoldAction::Expire {
+                                        HoldState::Acknowledged
+                                    } else {
+                                        HoldState::Dispatched(tick)
+                                    };
                                 }
                                 HoldState::Dispatched(sent_at)
                                     if plan.action != HoldAction::Expire
@@ -2106,8 +2117,12 @@ impl Driver {
                                     | CkbInvoiceStatus::Cancelled
                                     | CkbInvoiceStatus::Expired
                             )
-                        ) && matches!(payment.hold_state, HoldState::TriggeredAt(_))
-                        {
+                        ) && matches!(
+                            payment.hold_state,
+                            HoldState::WaitingReceived
+                                | HoldState::TriggeredAt(_)
+                                | HoldState::Dispatched(_)
+                        ) {
                             payment.hold_state = HoldState::Acknowledged;
                         }
                     }
@@ -2484,7 +2499,6 @@ impl Driver {
                             .earliest_live_tlc_expiry()
                             .map_or(hold_target_ms, |earliest| earliest.min(hold_target_ms));
                         self.advance_clock_past(target_ms);
-                        self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
                         if let Some(mut chaos) = self.chaos.take() {
                             let focus: Vec<usize> = payments
                                 .iter()
@@ -2502,6 +2516,7 @@ impl Driver {
                             self.chaos = Some(chaos);
                             burst_res?;
                         }
+                        self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
                         quiet_ticks = 0;
                         max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
                         self.runtime.note(format_args!(
@@ -2516,7 +2531,6 @@ impl Driver {
                             .earliest_live_tlc_expiry()
                             .map_or(hold_target_ms, |earliest| earliest.min(hold_target_ms));
                         self.advance_clock_past(target_ms);
-                        self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
                         if let Some(mut chaos) = self.chaos.take() {
                             let focus: Vec<usize> = payments
                                 .iter()
@@ -2534,6 +2548,7 @@ impl Driver {
                             self.chaos = Some(chaos);
                             burst_res?;
                         }
+                        self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
                         quiet_ticks = 0;
                         max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
                         self.runtime.note(format_args!(
@@ -2556,9 +2571,7 @@ impl Driver {
                         self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
                         let focus_nodes: Vec<usize> =
                             ledger.onchain_endpoints(self).into_iter().collect();
-                        let focus_ch = in_wave_chaos
-                            .as_deref()
-                            .and_then(|s| s.force_close_channel());
+                        let focus_ch = ledger.onchain_channels(self).first().copied();
                         if let Some(mut chaos) = self.chaos.take() {
                             let burst_res = chaos.arm_post_expiry_burst(
                                 &mut self.runtime,

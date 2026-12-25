@@ -331,7 +331,7 @@ impl BiscuitAuth {
         {
             return Err(anyhow::anyhow!("Token is in revocation list"));
         }
-        AuthorizerBuilder::new()
+        authorizer_builder()
             .code("allow if true;")?
             .fact(Fact::new(
                 "time".to_string(),

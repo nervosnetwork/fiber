@@ -1350,12 +1350,23 @@ impl<S: SignerStore> ChannelSigner<S> {
     ) -> Result<ChannelSignature, SignerError> {
         match content {
             ChannelSigningContent::Musig2(content) => {
+                let secnonce = secret_nonce
+                    .ok_or_else(|| crate::commitment::invalid("missing fresh V2 secret nonce"))?;
+                #[cfg(feature = "simulation")]
+                {
+                    let key_agg = content.key_agg_ctx.serialize();
+                    let agg_nonce = content.agg_nonce.serialize();
+                    let mut ctx =
+                        Vec::with_capacity(key_agg.len() + agg_nonce.len() + signing_message.len());
+                    ctx.extend_from_slice(&key_agg);
+                    ctx.extend_from_slice(&agg_nonce);
+                    ctx.extend_from_slice(&signing_message);
+                    crate::record_musig2_partial_sign(secnonce.public_nonce().serialize(), &ctx);
+                }
                 let partial_signature = sign_partial(
                     &content.key_agg_ctx,
                     &self.key_material.funding_key,
-                    secret_nonce.ok_or_else(|| {
-                        crate::commitment::invalid("missing fresh V2 secret nonce")
-                    })?,
+                    secnonce,
                     &content.agg_nonce,
                     signing_message,
                 )

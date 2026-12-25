@@ -960,6 +960,21 @@ impl<'a> Ledger<'a> {
             .collect()
     }
 
+    pub(super) fn onchain_channels(&self, driver: &Driver) -> Vec<Hash256> {
+        self.edges
+            .iter()
+            .filter(|edge| {
+                !self.closed.contains(&edge.channel)
+                    && driver
+                        .runtime
+                        .chain
+                        .funding_spend(edge.funding_tx)
+                        .is_some()
+            })
+            .map(|edge| edge.channel)
+            .collect()
+    }
+
     pub(super) fn next_onchain_expiry(&self, driver: &Driver) -> Option<u64> {
         let now = driver.clock_ms();
         self.edges
@@ -1172,7 +1187,12 @@ impl<'a> Ledger<'a> {
                 simulation::verify_payment_hash_index(&store)
                     .map_err(|error| anyhow::anyhow!("{name} payment-hash index: {error}"))?;
                 let all_channels = store.get_all_channel_states();
-                crate::oracle::audit_invoice_settlement_integrity(&store, &all_channels, name)?;
+                crate::oracle::audit_invoice_settlement_integrity(
+                    &store,
+                    Some(driver.runtime.peers[node]),
+                    &all_channels,
+                    name,
+                )?;
             }
         }
         for (&hash, intent) in &self.payments {

@@ -875,8 +875,6 @@ impl LivenessOracle {
                 );
             }
         }
-        OnChainConservationOracle::audit(harness)?;
-        AnnouncementReplayOracle::audit(harness)?;
         Ok(())
     }
 }
@@ -910,11 +908,9 @@ impl AnnouncementReplayOracle {
     }
 }
 
-/// Maximum tolerated on-chain fee per closing/settlement/penalty transaction (10 CKB).
-/// Every valid CKB cell requires at least 61 CKB (`6_100_000_000` shannons), so any dropped
-/// output cell or unexpected CKB destruction immediately violates this bound while still
-/// accommodating legitimate high-fee-rate closing and settlement transactions.
-const MAX_ONCHAIN_TX_FEE_SHANNONS: u128 = 200_000_000;
+/// Tight rounding/RBF headroom per closing/settlement/penalty transaction (0.01 CKB),
+/// replacing the legacy 2 CKB flat slack so fee-rate or dropped-change bugs cannot hide.
+const TX_FEE_ROUNDING_SLACK_SHANNONS: u128 = 1_000_000;
 
 /// Universal On-Chain UTXO Liquidation Conservation Oracle.
 ///
@@ -1091,22 +1087,20 @@ impl OnChainConservationOracle {
             }
         }
 
-        let authorized_fee_rate = state
-            .commitment_fee_rate
-            .max(
-                state
-                    .local_shutdown_info
-                    .as_ref()
-                    .map(|info| info.fee_rate)
-                    .unwrap_or(0),
-            )
-            .max(
-                state
-                    .remote_shutdown_info
-                    .as_ref()
-                    .map(|info| info.fee_rate)
-                    .unwrap_or(0),
-            );
+        let local_shutdown_fee_rate = state
+            .local_shutdown_info
+            .as_ref()
+            .map(|info| info.fee_rate)
+            .unwrap_or(0);
+        let remote_shutdown_fee_rate = state
+            .remote_shutdown_info
+            .as_ref()
+            .map(|info| info.fee_rate)
+            .unwrap_or(0);
+        let is_coop_single = matches!(
+            state.state,
+            ChannelState::Closed(flags) if flags.contains(CloseFlags::COOPERATIVE)
+        ) && lineage.len() == 1;
         let mut max_lineage_fees: u128 = 0;
 
         let mut extra_in_ckb: u128 = 0;
@@ -1114,7 +1108,7 @@ impl OnChainConservationOracle {
         let mut terminal_out_ckb: u128 = 0;
         let mut terminal_out_udt: u128 = 0;
 
-        for (tx_hash, tx) in &lineage {
+        for (tx_idx, (tx_hash, tx)) in lineage.iter().enumerate() {
             let mut tx_in_ckb: u128 = 0;
             let mut tx_in_udt: u128 = 0;
             for input in tx.inputs() {
@@ -1181,14 +1175,32 @@ impl OnChainConservationOracle {
             );
             let tx_fee = tx_in_ckb - tx_out_ckb;
             let tx_size_bytes = tx.data().serialized_size_in_block() as u128;
-            let authorized_tx_fee = u128::from(authorized_fee_rate)
-                .saturating_mul(tx_size_bytes)
+            let tx_authorized_rate = if is_coop_single {
+                // `build_shutdown_tx` charges BOTH `local_shutdown_fee` and `remote_shutdown_fee`.
+                local_shutdown_fee_rate
+                    .saturating_add(remote_shutdown_fee_rate)
+                    .max(state.commitment_fee_rate)
+                    .max(fnn::fiber::channel::DEFAULT_FEE_RATE)
+            } else if tx_idx == 0 {
+                state
+                    .commitment_fee_rate
+                    .max(fnn::fiber::channel::DEFAULT_FEE_RATE)
+            } else {
+                harness
+                    .chain
+                    .min_fee_rate()
+                    .max(fnn::fiber::channel::DEFAULT_FEE_RATE)
+                    .max(state.commitment_fee_rate)
+                    .saturating_mul(2)
+            };
+            let authorized_tx_fee = u128::from(tx_authorized_rate)
+                .saturating_mul(tx_size_bytes.saturating_add(512))
                 .div_ceil(1_000)
-                .saturating_add(MAX_ONCHAIN_TX_FEE_SHANNONS);
+                .saturating_add(TX_FEE_ROUNDING_SLACK_SHANNONS);
             max_lineage_fees = max_lineage_fees.saturating_add(authorized_tx_fee);
             ensure!(
                 tx_fee <= authorized_tx_fee,
-                "OnChainConservationOracle: {scope} channel {channel_id} tx {tx_hash} excessive CKB fee/destruction {tx_fee} > authorized {authorized_tx_fee} (rate={authorized_fee_rate}, size={tx_size_bytes})"
+                "OnChainConservationOracle: {scope} channel {channel_id} tx {tx_hash} excessive CKB fee/destruction {tx_fee} > authorized {authorized_tx_fee} (rate={tx_authorized_rate}, size={tx_size_bytes})"
             );
             ensure!(
                 tx_out_udt == tx_in_udt,
@@ -1244,6 +1256,17 @@ impl OnChainConservationOracle {
                             "OnChainConservationOracle: {scope} cooperative close {channel_id} UDT attribution mismatch (actual=({local_udt}, {remote_udt}) != expected=({}, {}))",
                             state.get_local_balance(),
                             state.get_remote_balance()
+                        );
+                        let expected_local_ckb = u128::from(state.local_reserved_ckb_amount);
+                        let expected_remote_ckb = u128::from(state.remote_reserved_ckb_amount);
+                        let local_ckb = ckb_by_lock.get(&local_lock_hash).copied().unwrap_or(0);
+                        let remote_ckb = ckb_by_lock.get(&remote_lock_hash).copied().unwrap_or(0);
+                        ensure!(
+                            local_ckb <= expected_local_ckb
+                                && expected_local_ckb - local_ckb <= max_lineage_fees
+                                && remote_ckb <= expected_remote_ckb
+                                && expected_remote_ckb - remote_ckb <= max_lineage_fees,
+                            "OnChainConservationOracle: {scope} cooperative close {channel_id} UDT CKB-reserve attribution mismatch (actual=({local_ckb}, {remote_ckb}) expected=({expected_local_ckb}, {expected_remote_ckb}) max_fee={max_lineage_fees})"
                         );
                     } else {
                         let expected_local = state
@@ -1635,16 +1658,33 @@ impl ConsistencyOracle {
             }
             let store = harness.store(node)?;
             let label = format!("node {name}");
-            audit_store_scope(&store, &label)?;
+            audit_store_scope(&store, Some(harness.peers[node]), &label)?;
             audit_node_network_graph_closed_channels(harness, node, name, &store)?;
         }
         if let Some(lsp_node) = harness.lsp_node {
             if harness.node_available(lsp_node) {
+                use fnn::lsp::TenantRegistryStore;
                 let store = harness.store(lsp_node)?;
+                let lsp_meta = store.namespaced(NodeNamespace::lsp_metadata());
+                let tenant_pubkeys: Vec<(NodeNamespace, fnn::fiber::Pubkey)> = lsp_meta
+                    .list_tenants()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|t| {
+                        (
+                            NodeNamespace::hosted_tenant(t.tenant_id.as_str()),
+                            t.tenant_pubkey,
+                        )
+                    })
+                    .collect();
                 for ns in store.hosted_tenant_namespaces() {
                     let tenant_store = store.namespaced(ns.clone());
                     let label = format!("tenant {ns:?}");
-                    audit_store_scope(&tenant_store, &label)?;
+                    let pk = tenant_pubkeys
+                        .iter()
+                        .find(|(k, _)| *k == ns)
+                        .map(|(_, pk)| *pk);
+                    audit_store_scope(&tenant_store, pk, &label)?;
                 }
             }
         }
@@ -1653,7 +1693,11 @@ impl ConsistencyOracle {
     }
 }
 
-fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
+fn audit_store_scope(
+    store: &fnn::store::Store,
+    node_pubkey: Option<fnn::fiber::Pubkey>,
+    label: &str,
+) -> Result<()> {
     let all_channels = store.get_all_channel_states();
     let mut channel_ids: BTreeSet<Hash256> = BTreeSet::new();
     let mut peers_seen: BTreeSet<fnn::fiber::Pubkey> = BTreeSet::new();
@@ -1720,29 +1764,30 @@ fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
                 "ConsistencyOracle: {label} succeeded payment {} preimage does not match payment_hash",
                 session.payment_hash()
             );
-            if session
-                .request
-                .trampoline_hops
-                .as_ref()
-                .is_none_or(Vec::is_empty)
-            {
-                if let Some(max_fee) = session.request.max_fee_amount {
-                    let attempts = store.get_attempts(session.session_key());
-                    let total_sent: u128 = attempts
-                        .iter()
-                        .filter(|a| a.is_success())
-                        .fold(0u128, |acc, a| {
-                            acc.saturating_add(
-                                a.route.nodes.first().map_or(0, |n| n.amount),
-                            )
-                        });
-                    let total_fee = total_sent.saturating_sub(session.request.amount);
-                    ensure!(
-                        total_fee <= max_fee,
-                        "ConsistencyOracle: {label} succeeded payment {} overpaid fee (total_fee={total_fee} > max_fee_amount={max_fee})",
-                        session.payment_hash()
-                    );
-                }
+            let attempts = store.get_attempts(session.session_key());
+            let successful_attempts: Vec<_> =
+                attempts.iter().filter(|a| a.is_success()).collect();
+            ensure!(
+                !successful_attempts.is_empty(),
+                "ConsistencyOracle: {label} succeeded payment {} has zero successful attempts",
+                session.payment_hash()
+            );
+            let total_sent: u128 = successful_attempts.iter().fold(0u128, |acc, a| {
+                acc.saturating_add(a.route.nodes.first().map_or(0, |n| n.amount))
+            });
+            ensure!(
+                total_sent >= session.request.amount,
+                "ConsistencyOracle: {label} succeeded payment {} underpaid (total_sent={total_sent} < request.amount={})",
+                session.payment_hash(),
+                session.request.amount
+            );
+            if let Some(max_fee) = session.request.max_fee_amount {
+                let total_fee = total_sent - session.request.amount;
+                ensure!(
+                    total_fee <= max_fee,
+                    "ConsistencyOracle: {label} succeeded payment {} overpaid fee (total_fee={total_fee} > max_fee_amount={max_fee})",
+                    session.payment_hash()
+                );
             }
         }
         if session.status == PaymentStatus::Failed {
@@ -1793,7 +1838,7 @@ fn audit_store_scope(store: &fnn::store::Store, label: &str) -> Result<()> {
     audit_cch_orders(store, label)?;
     audit_payment_sessions_no_invalid_onion(store, label)?;
     audit_no_orphan_hold_tlcs(store, &all_channels, label)?;
-    audit_invoice_settlement_integrity(store, &all_channels, label)?;
+    audit_invoice_settlement_integrity(store, node_pubkey, &all_channels, label)?;
     Ok(())
 }
 
@@ -1957,6 +2002,7 @@ fn is_tlc_claimable_for_received_invoice(
 ///    or on-chain).
 pub(crate) fn audit_invoice_settlement_integrity(
     store: &fnn::store::Store,
+    node_pubkey: Option<fnn::fiber::Pubkey>,
     all_channels: &[fnn::fiber::channel::ChannelActorState],
     label: &str,
 ) -> Result<()> {
@@ -2035,7 +2081,7 @@ pub(crate) fn audit_invoice_settlement_integrity(
         }
     }
 
-    let node_pubkey = all_channels.first().map(|ch| ch.get_local_pubkey());
+    let node_pubkey = node_pubkey.or_else(|| all_channels.first().map(|ch| ch.get_local_pubkey()));
 
     for (payment_hash, status) in simulation::all_invoice_statuses(store) {
         let Some(invoice) = store.get_invoice(&payment_hash) else {
@@ -2152,6 +2198,17 @@ pub(crate) fn audit_invoice_settlement_integrity(
                     .fold(0u128, |acc, (amount, _)| acc.saturating_add(*amount));
                 if invoice.allow_mpp() {
                     let declared_total_amount = fulfilled_vals[0].1.unwrap_or(fulfilled_vals[0].0);
+                    ensure!(
+                        declared_total_amount >= invoice.amount().unwrap_or(0),
+                        "ConsistencyOracle: {label} Paid MPP invoice {payment_hash} declared_total_amount={declared_total_amount} < invoice.amount={:?}",
+                        invoice.amount()
+                    );
+                    if invoice.amount().is_none() {
+                        ensure!(
+                            declared_total_amount > 0,
+                            "ConsistencyOracle: {label} Paid amountless MPP invoice {payment_hash} has zero declared_total_amount"
+                        );
+                    }
                     let required_total = invoice.amount().unwrap_or(declared_total_amount);
                     ensure!(
                         fulfilled_sum >= required_total,
@@ -2287,14 +2344,64 @@ impl ChannelCloseNotificationOracle {
 ///    watch entry consuming watchtower quota.
 pub(crate) struct OpeningRecordOracle;
 
+fn audit_opening_records_for_scope(
+    scope: &str,
+    store: &fnn::store::Store,
+    wt_channels: &BTreeSet<Hash256>,
+    now_ms: u64,
+    expiry_ms: u64,
+) -> Result<()> {
+    use fnn::fiber::channel::{ChannelActorStateStore, ChannelOpenRecordStore};
+    use fnn::fiber_types::{ChannelOpeningStatus, ChannelState, CloseFlags};
+
+    for record in store.get_channel_open_records() {
+        let actor_state = store.get_channel_actor_state(&record.channel_id);
+        if record.status == ChannelOpeningStatus::WaitingForPeer {
+            if let Some(state) = actor_state.as_ref() {
+                if let ChannelState::Closed(flags) = state.state {
+                    if flags.contains(CloseFlags::ABANDONED)
+                        || flags.contains(CloseFlags::FUNDING_ABORTED)
+                    {
+                        bail!(
+                            "OpeningRecordOracle: {scope} channel {} is Closed({flags:?}) yet opening record is stuck in WaitingForPeer",
+                            record.channel_id
+                        );
+                    }
+                }
+            } else if record.is_acceptor && now_ms.saturating_sub(record.created_at) > expiry_ms {
+                bail!(
+                    "OpeningRecordOracle: {scope} expired inbound opening record {} lingered in WaitingForPeer (age={}ms > {}ms)",
+                    record.channel_id,
+                    now_ms.saturating_sub(record.created_at),
+                    expiry_ms
+                );
+            }
+        }
+        if record.status == ChannelOpeningStatus::Failed
+            && actor_state.is_none()
+            && wt_channels.contains(&record.channel_id)
+        {
+            bail!(
+                "OpeningRecordOracle: {scope} aborted/abandoned channel {} leaked watch in watchtower store",
+                record.channel_id
+            );
+        }
+    }
+    Ok(())
+}
+
 impl OpeningRecordOracle {
     pub(crate) fn audit(harness: &Harness) -> Result<()> {
-        use fnn::fiber::channel::{ChannelActorStateStore, ChannelOpenRecordStore};
-        use fnn::fiber_types::{ChannelOpeningStatus, ChannelState, CloseFlags};
+        use fnn::lsp::TenantRegistryStore;
         use fnn::watchtower::WatchtowerStore;
 
         let now_ms = fnn::now_timestamp_as_millis_u64();
         let expiry_ms = fnn::fiber::config::DEFAULT_FUNDING_TIMEOUT_SECONDS * 1_000;
+        let shared_external = harness.watchtowers.as_ref().is_some_and(|towers| {
+            harness.watchtower_disks.len() == 1
+                && towers.len() > 1
+                && towers[0].mode == crate::tower::TowerMode::External
+        });
         let slots = harness.nodes.borrow();
         for (node, slot) in slots.iter().enumerate().take(harness.peers.len()) {
             if slot.storage_failed || harness.disks[node].fatal_hit().is_some() {
@@ -2303,56 +2410,63 @@ impl OpeningRecordOracle {
             let Some(live) = slot.node.as_ref() else {
                 continue;
             };
+            let owner_node_id = if shared_external {
+                NodeId::from_bytes(vec![node as u8 + 1])
+            } else {
+                NodeId::local()
+            };
             let wt_channels: BTreeSet<Hash256> = harness
                 .watchtowers
                 .as_ref()
-                .and_then(|towers| towers.get(node))
+                .and_then(|towers| {
+                    if shared_external {
+                        towers.first()
+                    } else {
+                        towers.get(node)
+                    }
+                })
                 .and_then(|tower| tower.store.borrow().clone())
                 .map(|store| {
                     store
-                        .get_watch_channels()
+                        .get_watch_channels_with_nodes()
                         .into_iter()
-                        .map(|item| item.channel_id)
+                        .filter(|(owner, _)| *owner == owner_node_id)
+                        .map(|(_, item)| item.channel_id)
                         .collect()
                 })
                 .unwrap_or_default();
 
-            for record in live.store.get_channel_open_records() {
-                let actor_state = live.store.get_channel_actor_state(&record.channel_id);
-                if record.status == ChannelOpeningStatus::WaitingForPeer {
-                    if let Some(state) = actor_state.as_ref() {
-                        if let ChannelState::Closed(flags) = state.state {
-                            if flags.contains(CloseFlags::ABANDONED)
-                                || flags.contains(CloseFlags::FUNDING_ABORTED)
-                            {
-                                bail!(
-                                    "OpeningRecordOracle: node {} channel {} is Closed({flags:?}) yet opening record is stuck in WaitingForPeer",
-                                    NAMES[node],
-                                    record.channel_id
-                                );
-                            }
-                        }
-                    } else if record.is_acceptor
-                        && now_ms.saturating_sub(record.created_at) > expiry_ms
-                    {
-                        bail!(
-                            "OpeningRecordOracle: node {} expired inbound opening record {} lingered in WaitingForPeer (age={}ms > {}ms)",
-                            NAMES[node],
-                            record.channel_id,
-                            now_ms.saturating_sub(record.created_at),
-                            expiry_ms
-                        );
+            audit_opening_records_for_scope(
+                &format!("node {}", NAMES[node]),
+                &live.store,
+                &wt_channels,
+                now_ms,
+                expiry_ms,
+            )?;
+
+            if harness.lsp_node == Some(node) {
+                let lsp_meta = live.store.namespaced(NodeNamespace::lsp_metadata());
+                let hosted_watched = live.store.get_watch_channels_with_nodes();
+                if let Ok(tenants) = lsp_meta.list_tenants() {
+                    for tenant in tenants {
+                        let tenant_node_id =
+                            fnn::lsp::tenant_watchtower_node_id(&tenant.tenant_pubkey);
+                        let tenant_wt_channels: BTreeSet<Hash256> = hosted_watched
+                            .iter()
+                            .filter(|(owner, _)| *owner == tenant_node_id)
+                            .map(|(_, item)| item.channel_id)
+                            .collect();
+                        let tenant_store = live
+                            .store
+                            .namespaced(NodeNamespace::hosted_tenant(tenant.tenant_id.as_str()));
+                        audit_opening_records_for_scope(
+                            &format!("hosted tenant {}", tenant.tenant_id),
+                            &tenant_store,
+                            &tenant_wt_channels,
+                            now_ms,
+                            expiry_ms,
+                        )?;
                     }
-                }
-                if record.status == ChannelOpeningStatus::Failed
-                    && actor_state.is_none()
-                    && wt_channels.contains(&record.channel_id)
-                {
-                    bail!(
-                        "OpeningRecordOracle: node {} aborted/abandoned channel {} leaked watch in external watchtower store",
-                        NAMES[node],
-                        record.channel_id
-                    );
                 }
             }
         }
@@ -2465,7 +2579,7 @@ impl StorageIntegrityOracle {
             check_sqlite_integrity(&db_path, &format!("node {name}"), full_check)?;
             if harness.node_available(node) {
                 let store = harness.store(node)?;
-                audit_store_scope(&store, &format!("node {name}"))?;
+                audit_store_scope(&store, Some(harness.peers[node]), &format!("node {name}"))?;
             }
         }
         if let Some(towers) = &harness.watchtowers {
@@ -2488,14 +2602,27 @@ impl StorageIntegrityOracle {
         if let Some(lsp_node) = harness.lsp_node {
             if harness.node_available(lsp_node) {
                 let store = harness.store(lsp_node)?;
-                for ns in store.hosted_tenant_namespaces() {
-                    let tenant_store = store.namespaced(ns.clone());
-                    audit_store_scope(&tenant_store, &format!("tenant {ns:?}"))?;
-                }
                 let lsp_meta = store.namespaced(NodeNamespace::lsp_metadata());
                 let tenants = lsp_meta.list_tenants().map_err(|err| {
                     anyhow::anyhow!("StorageIntegrityOracle: list_tenants: {err}")
                 })?;
+                let tenant_pubkeys: Vec<(NodeNamespace, fnn::fiber::Pubkey)> = tenants
+                    .iter()
+                    .map(|t| {
+                        (
+                            NodeNamespace::hosted_tenant(t.tenant_id.as_str()),
+                            t.tenant_pubkey,
+                        )
+                    })
+                    .collect();
+                for ns in store.hosted_tenant_namespaces() {
+                    let tenant_store = store.namespaced(ns.clone());
+                    let pk = tenant_pubkeys
+                        .iter()
+                        .find(|(k, _)| *k == ns)
+                        .map(|(_, pk)| *pk);
+                    audit_store_scope(&tenant_store, pk, &format!("tenant {ns:?}"))?;
+                }
                 for tenant in &tenants {
                     let fetched = lsp_meta.get_tenant(&tenant.tenant_id).map_err(|err| {
                         anyhow::anyhow!("StorageIntegrityOracle: get_tenant: {err}")
@@ -2949,13 +3076,22 @@ impl WatchtowerWatchSetOracle {
             && towers.len() > 1
             && towers[0].mode == crate::tower::TowerMode::External;
         for (node, tower) in towers.iter().enumerate().take(harness.peers.len()) {
-            let server_tower = if shared_external { &towers[0] } else { tower };
-            if !harness.node_available(node) || !*server_tower.enabled.borrow() {
+            let server_idx = if shared_external { 0 } else { node };
+            let server_tower = &towers[server_idx];
+            if !harness.node_available(node)
+                || !*server_tower.enabled.borrow()
+                || harness
+                    .watchtower_disks
+                    .get(server_idx)
+                    .is_some_and(|disk| disk.fatal_hit().is_some())
+            {
                 continue;
             }
             let Some(tower_store) = server_tower.store.borrow().clone() else {
                 continue;
             };
+            let enforce_removals = tower.mode == crate::tower::TowerMode::BuiltIn
+                || tower.rpc.dropped_remove_watch_channel() == 0;
             let owner_node_id = if shared_external {
                 NodeId::from_bytes(vec![node as u8 + 1])
             } else {
@@ -2968,7 +3104,10 @@ impl WatchtowerWatchSetOracle {
                 .map(|(_, data)| (data.channel_id, data))
                 .collect();
             let node_store = harness.store(node)?;
-            for state in node_store.get_all_channel_states() {
+            let node_channels = node_store.get_all_channel_states();
+            let known_ids: BTreeSet<Hash256> =
+                node_channels.iter().map(|state| state.get_id()).collect();
+            for state in &node_channels {
                 let channel_id = state.get_id();
                 if state.state == ChannelState::ChannelReady {
                     let Some(watch_data) = watched_map.get(&channel_id) else {
@@ -2980,7 +3119,7 @@ impl WatchtowerWatchSetOracle {
                     };
                     audit_watchtower_channel_parity(
                         &format!("node {}", NAMES[node]),
-                        &state,
+                        state,
                         watch_data,
                     )?;
                 } else if matches!(
@@ -3001,18 +3140,35 @@ impl WatchtowerWatchSetOracle {
                     );
                     audit_closing_channel_watch_preimages(
                         &format!("node {}", NAMES[node]),
-                        &state,
+                        state,
                         &node_store,
                         &tower_store,
                         &owner_node_id,
                     )?;
-                } else if matches!(
-                    state.state,
-                    ChannelState::Closed(flags) if flags.contains(CloseFlags::FUNDING_ABORTED)
-                ) {
+                } else if enforce_removals
+                    && matches!(
+                        state.state,
+                        ChannelState::Closed(flags)
+                            if flags.contains(CloseFlags::FUNDING_ABORTED)
+                                || flags.contains(CloseFlags::ABANDONED)
+                                || (flags.contains(CloseFlags::COOPERATIVE)
+                                    && !flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT))
+                    )
+                {
                     ensure!(
                         !watched_map.contains_key(&channel_id),
-                        "WatchtowerWatchSetOracle: node {} aborted channel {channel_id} left orphan watchtower row in {}",
+                        "WatchtowerWatchSetOracle: node {} closed channel {channel_id} ({:?}) left orphan watchtower row in {}",
+                        NAMES[node],
+                        state.state,
+                        server_tower.name(),
+                    );
+                }
+            }
+            if enforce_removals {
+                for &watched_id in watched_map.keys() {
+                    ensure!(
+                        known_ids.contains(&watched_id),
+                        "WatchtowerWatchSetOracle: node {} orphan watchtower row {watched_id} has no matching ChannelActorState in {}",
                         NAMES[node],
                         server_tower.name(),
                     );
@@ -3048,7 +3204,12 @@ impl WatchtowerWatchSetOracle {
                             &tenant_node_id,
                             &format!("hosted tenant {}", tenant.tenant_id),
                         )?;
-                        for state in tenant_store.get_all_channel_states() {
+                        let tenant_channels = tenant_store.get_all_channel_states();
+                        let tenant_known_ids: BTreeSet<Hash256> = tenant_channels
+                            .iter()
+                            .map(|state| state.get_id())
+                            .collect();
+                        for state in &tenant_channels {
                             let channel_id = state.get_id();
                             if state.state == ChannelState::ChannelReady {
                                 let Some(watch_data) = tenant_watched.get(&channel_id) else {
@@ -3059,7 +3220,7 @@ impl WatchtowerWatchSetOracle {
                                 };
                                 audit_watchtower_channel_parity(
                                     &format!("hosted tenant {}", tenant.tenant_id),
-                                    &state,
+                                    state,
                                     watch_data,
                                 )?;
                             } else if matches!(
@@ -3081,7 +3242,7 @@ impl WatchtowerWatchSetOracle {
                                 );
                                 audit_closing_channel_watch_preimages(
                                     &format!("hosted tenant {}", tenant.tenant_id),
-                                    &state,
+                                    state,
                                     &tenant_store,
                                     &node_store,
                                     &tenant_node_id,
@@ -3090,13 +3251,26 @@ impl WatchtowerWatchSetOracle {
                                 state.state,
                                 ChannelState::Closed(flags)
                                     if flags.contains(CloseFlags::FUNDING_ABORTED)
+                                        || flags.contains(CloseFlags::ABANDONED)
+                                        || (flags.contains(CloseFlags::COOPERATIVE)
+                                            && !flags.contains(
+                                                CloseFlags::WAITING_ONCHAIN_SETTLEMENT
+                                            ))
                             ) {
                                 ensure!(
                                     !tenant_watched.contains_key(&channel_id),
-                                    "WatchtowerWatchSetOracle: hosted tenant {} aborted channel {channel_id} left orphan watchtower row",
+                                    "WatchtowerWatchSetOracle: hosted tenant {} closed channel {channel_id} ({:?}) left orphan watchtower row",
                                     tenant.tenant_id,
+                                    state.state,
                                 );
                             }
+                        }
+                        for &watched_id in tenant_watched.keys() {
+                            ensure!(
+                                tenant_known_ids.contains(&watched_id),
+                                "WatchtowerWatchSetOracle: hosted tenant {} orphan watchtower row {watched_id} has no matching ChannelActorState",
+                                tenant.tenant_id,
+                            );
                         }
                     }
                 }

@@ -359,6 +359,9 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
     let result: Result<()> = crate::oracle::with_error_oracle(|error_oracle| {
         let run_result = simulation::run(seed ^ 0x0066_6962_6572, virtual_time, || {
             fiber_lsp_sdk::with_simulation_rng(simulation::fill_random, || {
+                fiber_lsp_sdk::with_simulation_musig2_audit(
+                    simulation::record_musig2_partial_sign,
+                    || {
                 struct ResetClock;
                 impl Drop for ResetClock {
                     fn drop(&mut self) {
@@ -798,6 +801,13 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                 ) {
                     crate::oracle::LivenessOracle::audit_universal(&driver.runtime)?;
                 }
+                if let Err(err) = crate::oracle::OnChainConservationOracle::audit(&driver.runtime) {
+                    driver
+                        .coverage
+                        .record_never_violation("never:balance_conservation_violation");
+                    return Err(err);
+                }
+                crate::oracle::AnnouncementReplayOracle::audit(&driver.runtime)?;
                 if let Err(err) = crate::oracle::StorageIntegrityOracle::audit(&driver.runtime) {
                     driver
                         .coverage
@@ -869,6 +879,8 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                 *state_digest_cell.borrow_mut() =
                     crate::oracle::compute_state_digest(&driver.runtime);
                 Ok(())
+                    },
+                )
             })
         });
         run_result?;

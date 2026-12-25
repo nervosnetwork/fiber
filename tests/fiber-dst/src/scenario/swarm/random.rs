@@ -910,7 +910,17 @@ impl Driver {
                         }
                     }
                     // Also guarantee >= 2 early-trigger multihop `HoldAction::Cancel` orders
-                    // so `ForwardRemoveFail` is exercised mid-wave before the barrier burst.
+                    // so `ForwardRemoveFail` is exercised mid-wave right after `hot_ramp_ticks`.
+                    let early_release_tick = match concurrency_tier {
+                        ConcurrencyTier::Extreme => Some(start / 2 + 4),
+                        ConcurrencyTier::Burst => Some(
+                            ((wave_hot_count / submit_rate.max(1)) + 6)
+                                .min(start / 2)
+                                .max(10)
+                                + 4,
+                        ),
+                        _ => None,
+                    };
                     let mut early_multihop_cancels = orders
                         .iter()
                         .filter(|o| {
@@ -932,7 +942,7 @@ impl Driver {
                             o.hold = Some(HoldPlan {
                                 action: HoldAction::Cancel,
                                 delay_ticks: 2,
-                                release_after_tick: None,
+                                release_after_tick: early_release_tick,
                             });
                             early_multihop_cancels += 1;
                         }

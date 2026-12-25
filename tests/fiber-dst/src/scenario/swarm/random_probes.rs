@@ -526,6 +526,10 @@ impl Driver {
                                 ((e.sender == payer && e.receiver == relay)
                                     || (e.sender == relay && e.receiver == payer))
                                     && self.runtime.channel_online(payer, relay, &e.channel)
+                                    && self.runtime.channel(payer, &e.channel).is_some_and(|st| {
+                                        st.get_local_balance()
+                                            >= amount.saturating_add(amount / 100)
+                                    })
                             });
                             let pinned_hops = stalled_down.zip(online_up).and_then(|(down, up)| {
                                 let up_outpoint = self
@@ -3201,7 +3205,13 @@ impl Driver {
             let Some(r_st) = self.runtime.channel(e.receiver, &e.channel) else {
                 continue;
             };
-            if !s_st.is_ready() || !r_st.is_ready() || s_st.funding_udt_type_script.is_some() {
+            if !s_st.is_ready()
+                || !r_st.is_ready()
+                || s_st.funding_udt_type_script.is_some()
+                || !self.runtime.channel_online(e.sender, e.receiver, &e.channel)
+                || s_st.any_tlc_pending()
+                || r_st.any_tlc_pending()
+            {
                 continue;
             }
             if s_st.get_local_balance() >= 1_000 * 100_000_000 {

@@ -297,6 +297,7 @@ struct PaymentWave {
     batch_cooldown_until: [Duration; 6],
     close_points: Vec<ProtocolPoint>,
     post_expiry_bursts: usize,
+    post_expiry_only_until: Option<Duration>,
 }
 
 impl PaymentWave {
@@ -479,6 +480,7 @@ impl Chaos {
             batch_cooldown_until: [Duration::ZERO; 6],
             close_points,
             post_expiry_bursts: 0,
+            post_expiry_only_until: None,
         });
         self.next = now + Duration::from_millis(self.rng.random_range(15..=35));
         self.stop_at(stop);
@@ -761,10 +763,25 @@ impl Chaos {
                 let has_external_tower = harness
                     .watchtowers
                     .as_ref()
-                    .and_then(|towers| towers.get(node))
-                    .is_some_and(|t| t.mode == TowerMode::External && *t.enabled.borrow());
+                    .and_then(|towers| {
+                        let t = towers.get(node)?;
+                        let srv = towers.get(t.server_index())?;
+                        Some(
+                            t.mode == TowerMode::External
+                                && *t.enabled.borrow()
+                                && *srv.enabled.borrow()
+                                && srv.actor.borrow().is_some(),
+                        )
+                    })
+                    .unwrap_or(false);
+                let has_rpc_on = self
+                    .active
+                    .iter()
+                    .any(|a| a.target == Target::Node(node) && a.label.starts_with("tower-rpc"));
                 if has_external_tower
-                    && self.node_can_fault_for(harness, node, FaultCategory::Watchtower)
+                    && !has_rpc_on
+                    && harness.node_available(node)
+                    && self.protected_node != Some(node)
                 {
                     let should_drop = self
                         .storage_chaos_rng
@@ -787,7 +804,7 @@ impl Chaos {
                         .inject(harness)?;
                         self.active.push(Active {
                             target: Target::Node(node),
-                            ends: now + Duration::from_millis(250),
+                            ends: now + Duration::from_millis(350),
                             fault: injection,
                             label: "tower-rpc-create-preimage-drop",
                         });
@@ -1120,7 +1137,9 @@ impl Chaos {
 
         match kind {
             PostExpiryBurstKind::OnchainSweep => {
-                // 1) Watchtower chain fault on a live watchtower serving the closing endpoints.
+                // 1) Watchtower chain or watchtower SQLite fault on a live watchtower serving
+                //    the closing endpoints.
+                let mut watchtower_chain_offline = false;
                 if let Some(towers) = &harness.watchtowers {
                     let shared = harness.watchtower_disks.len() == 1
                         && towers.len() > 1
@@ -1138,38 +1157,91 @@ impl Chaos {
                             .is_some_and(|t| *t.enabled.borrow() && t.actor.borrow().is_some())
                     });
                     if let Some(idx) = tower_candidates.into_iter().choose(&mut self.rng) {
-                        let fault = match self.rng.random_range(0..3) {
-                            0 => ChainFault::Timeout(Duration::from_millis(
-                                self.rng.random_range(15..=35),
-                            )),
-                            1 => ChainFault::IndexerLag(self.rng.random_range(1..=5)),
-                            _ => ChainFault::Offline,
-                        };
-                        harness.note(format_args!(
-                            "chaos post-expiry watchtower-chain {} {fault:?} dur={dur_ms}ms",
-                            NAMES[idx]
-                        ));
-                        coverage.arm("chaos:watchtower-chain");
-                        let injection = Fault::WatchtowerChain {
-                            node: idx,
-                            request: None,
-                            fault,
+                        let use_wt_sqlite = !harness.watchtower_disks.is_empty()
+                            && idx < harness.watchtower_disks.len()
+                            && self.rng.random_bool(0.5);
+                        if use_wt_sqlite {
+                            let fault = match self.rng.random_range(0..4) {
+                                0 => DiskFault::Busy,
+                                1 => DiskFault::WriteIo,
+                                2 => DiskFault::TornWrite,
+                                _ => DiskFault::SyncIo,
+                            };
+                            harness.note(format_args!(
+                                "chaos post-expiry watchtower-sqlite {} {fault:?} dur={dur_ms}ms",
+                                NAMES[idx]
+                            ));
+                            coverage.arm("chaos:watchtower-sqlite");
+                            let injection = Fault::WatchtowerSqlite {
+                                node: idx,
+                                fault,
+                                batch: None,
+                            }
+                            .inject(harness)?;
+                            self.active.push(Active {
+                                target: Target::Node(idx),
+                                ends: now + dur,
+                                fault: injection,
+                                label: "watchtower-sqlite",
+                            });
+                            armed_any = true;
+                        } else {
+                            let fault = match self.rng.random_range(0..3) {
+                                0 => ChainFault::Timeout(Duration::from_millis(
+                                    self.rng.random_range(15..=35),
+                                )),
+                                1 => ChainFault::IndexerLag(self.rng.random_range(1..=5)),
+                                _ => {
+                                    watchtower_chain_offline = true;
+                                    ChainFault::Offline
+                                }
+                            };
+                            harness.note(format_args!(
+                                "chaos post-expiry watchtower-chain {} {fault:?} dur={dur_ms}ms",
+                                NAMES[idx]
+                            ));
+                            coverage.arm("chaos:watchtower-chain");
+                            let injection = Fault::WatchtowerChain {
+                                node: idx,
+                                request: None,
+                                fault,
+                            }
+                            .inject(harness)?;
+                            self.active.push(Active {
+                                target: Target::Node(idx),
+                                ends: now + dur,
+                                fault: injection,
+                                label: "watchtower-chain",
+                            });
+                            armed_any = true;
                         }
-                        .inject(harness)?;
-                        self.active.push(Active {
-                            target: Target::Node(idx),
-                            ends: now + dur,
-                            fault: injection,
-                            label: "watchtower-chain",
-                        });
-                        armed_any = true;
+                        if let Some(actor) = harness
+                            .watchtowers
+                            .as_ref()
+                            .and_then(|t| t.get(idx))
+                            .and_then(|t| t.actor.borrow().clone())
+                        {
+                            let _ = crate::host::send(
+                                &actor,
+                                fnn::watchtower::WatchtowerMessage::PeriodicCheck,
+                            );
+                        }
                     }
                 }
-                // 2) Optionally pair with a `WatchtowerTxSent` cut on the force-closed channel
-                //    or a node `Chain(IndexerLag)` on a closing endpoint.
+                // 2) Pair with `WatchtowerTxSent` (outliving any `Offline` burst by +600ms) on
+                //    the force-closed channel, and/or node `Chain(IndexerLag)` + `CheckChannelsShutdown`.
                 if let Some(channel) = focus_channel {
                     if let Some(&node) = focus_nodes.iter().choose(&mut self.rng) {
-                        if harness.node_available(node) && self.cuts.len() < 3 {
+                        let already_has_wt_cut = self.cuts.iter().any(|c| {
+                            c.node == node
+                                && c.channel == channel
+                                && matches!(c.point, ProtocolPoint::WatchtowerTxSent)
+                        });
+                        if !watchtower_chain_offline
+                            && !already_has_wt_cut
+                            && harness.node_available(node)
+                            && self.cuts.len() < 3
+                        {
                             let point = ProtocolPoint::WatchtowerTxSent;
                             let injection = Fault::ProtocolPause {
                                 node,
@@ -1184,15 +1256,21 @@ impl Chaos {
                                 channel,
                                 watched_payment: None,
                                 point,
-                                expires: now + dur,
+                                expires: now + dur + Duration::from_millis(600),
                                 fault: injection,
                                 in_payment_wave: false,
                             });
                             armed_any = true;
                         }
                     }
-                } else if let Some(&node) = focus_nodes.iter().choose(&mut self.rng) {
-                    if harness.node_available(node) {
+                }
+                if let Some(&node) = focus_nodes.iter().choose(&mut self.rng) {
+                    let has_node_chain = self
+                        .active
+                        .iter()
+                        .any(|a| a.target == Target::Node(node) && a.label == "chain-fault");
+                    if !has_node_chain && harness.node_available(node) && self.rng.random_bool(0.5)
+                    {
                         let fault = ChainFault::IndexerLag(self.rng.random_range(1..=4));
                         harness.note(format_args!(
                             "chaos post-expiry chain-fault {} {fault:?} dur={dur_ms}ms",
@@ -1211,13 +1289,24 @@ impl Chaos {
                             fault: injection,
                             label: "chain-fault",
                         });
+                        if let Some(live) = harness
+                            .nodes
+                            .borrow()
+                            .get(node)
+                            .and_then(|slot| slot.node.as_ref())
+                        {
+                            let _ = crate::host::send(
+                                &live.actor,
+                                fnn::fiber::NetworkActorMessage::new_command(
+                                    fnn::fiber::FiberActorCommand::CheckChannelsShutdown,
+                                ),
+                            );
+                        }
                         armed_any = true;
                     }
                 }
             }
             PostExpiryBurstKind::HoldExpire => {
-                // Inject a brief crash or partition on one non-LSP expiring endpoint right as
-                // hold/partial-MPP timeouts fire.
                 let mut candidates: Vec<usize> = focus_nodes
                     .iter()
                     .copied()
@@ -1230,53 +1319,54 @@ impl Chaos {
                 candidates.sort_unstable();
                 candidates.dedup();
                 if let Some(node) = candidates.into_iter().choose(&mut self.rng) {
-                    if self.rng.random_bool(0.6) && self.online_node_count(harness) > 2 {
-                        harness.note(format_args!(
-                            "chaos post-expiry crash {} dur={dur_ms}ms",
-                            NAMES[node]
-                        ));
-                        coverage.arm("chaos:crash");
-                        let injection = Fault::Crash(node).inject(harness)?;
-                        self.active.push(Active {
-                            target: Target::Node(node),
-                            ends: now + dur,
-                            fault: injection,
-                            label: "crash",
-                        });
-                        armed_any = true;
-                    } else if let Some(peer) = (0..harness.peers.len())
-                        .find(|&p| p != node && harness.link(node, p) && harness.node_available(p))
+                    if self.rng.random_bool(0.6)
+                        && self.online_node_count(harness) > 2
+                        && self.node_can_fault_for(harness, node, FaultCategory::Crash)
                     {
-                        harness.note(format_args!(
-                            "chaos post-expiry partition {}-{} dur={dur_ms}ms",
-                            NAMES[node], NAMES[peer]
-                        ));
-                        coverage.arm("chaos:partition");
-                        let injection = Fault::Partition {
-                            from: node,
-                            to: peer,
-                            one_way: true,
-                        }
-                        .inject(harness)?;
-                        self.active.push(Active {
-                            target: Target::Link(node.min(peer), node.max(peer)),
-                            ends: now + dur,
-                            fault: injection,
-                            label: "partition",
-                        });
+                        self.crash(harness, coverage, node, now)?;
                         armed_any = true;
+                    } else {
+                        let peers: Vec<usize> = (0..harness.peers.len())
+                            .filter(|&p| {
+                                p != node && harness.link(node, p) && harness.node_available(p)
+                            })
+                            .collect();
+                        if let Some(peer) = peers.into_iter().choose(&mut self.rng) {
+                            harness.note(format_args!(
+                                "chaos post-expiry partition {}-{} dur={dur_ms}ms",
+                                NAMES[node], NAMES[peer]
+                            ));
+                            coverage.arm("chaos:partition");
+                            let injection = Fault::Partition {
+                                from: node,
+                                to: peer,
+                                one_way: true,
+                            }
+                            .inject(harness)?;
+                            self.active.push(Active {
+                                target: Target::Link(node.min(peer), node.max(peer)),
+                                ends: now + dur,
+                                fault: injection,
+                                label: "partition",
+                            });
+                            armed_any = true;
+                        }
                     }
                 }
             }
         }
 
         if armed_any {
+            let burst_end = now + dur;
             if let Some(wave) = self.payment_wave.as_mut() {
                 wave.post_expiry_bursts += 1;
+                wave.post_expiry_only_until = Some(
+                    wave.post_expiry_only_until
+                        .map_or(burst_end, |prev| prev.max(burst_end)),
+                );
             }
-            // Keep `stop` past `now` only for the duration of the burst (without re-opening
-            // full wave chaos, since `self.next` is pushed past the new `stop`).
-            let burst_end = now + dur;
+            // Keep `stop` past `now` only for the duration of the burst without re-opening
+            // full wave chaos (`post_expiry_only_until` suppresses `arm_payment_cut`/`batches`).
             self.stop = Some(self.stop.map_or(burst_end, |s| s.max(burst_end)));
             self.next = self.next.max(burst_end + Duration::from_millis(10));
             coverage.hit("chaos_post_expiry_burst_armed");
@@ -1446,20 +1536,37 @@ impl Chaos {
                 }
                 if active.label == "crash"
                     && self.stop.is_none_or(|stop| now < stop)
-                    && self.cuts.len() < 2
+                    && self
+                        .payment_wave
+                        .as_ref()
+                        .is_none_or(|w| w.post_expiry_only_until.is_none_or(|u| now >= u))
                     && self.rng.random_ratio(1, 3)
                 {
                     if let Target::Node(node) = active.target {
-                        if let Some(channel) = find_channel_for_restarting_node(harness, node) {
-                            self.arm_extra_cut(
-                                harness,
-                                coverage,
-                                node,
-                                channel,
-                                ProtocolPoint::ReestablishBeforePersist,
-                                0,
-                                now + Duration::from_secs(3),
-                            )?;
+                        let has_reest = self.cuts.iter().any(|c| {
+                            matches!(c.point, ProtocolPoint::ReestablishBeforePersist)
+                        });
+                        if !has_reest && self.cuts.len() >= 3 {
+                            if let Some(evict_idx) = self.cuts.iter().position(|c| {
+                                !is_tier1_payment_cut(c.point)
+                                    && !matches!(c.point, ProtocolPoint::ReestablishBeforePersist)
+                            }) {
+                                let evicted = self.cuts.remove(evict_idx);
+                                evicted.fault.heal(harness);
+                            }
+                        }
+                        if !has_reest && self.cuts.len() < 3 {
+                            if let Some(channel) = find_channel_for_restarting_node(harness, node) {
+                                self.arm_extra_cut(
+                                    harness,
+                                    coverage,
+                                    node,
+                                    channel,
+                                    ProtocolPoint::ReestablishBeforePersist,
+                                    0,
+                                    now + Duration::from_secs(3),
+                                )?;
+                            }
                         }
                     }
                 }
@@ -1590,16 +1697,21 @@ impl Chaos {
                             .as_ref()
                             .is_some_and(|towers| towers[cut.node].mode == TowerMode::External)
                     {
+                        let server_idx = harness
+                            .watchtowers
+                            .as_ref()
+                            .and_then(|towers| towers.get(cut.node))
+                            .map_or(cut.node, |t| t.server_index());
                         let power_loss = self.rng.random_ratio(2, 5);
-                        if power_loss && cut.node < harness.watchtower_disks.len() {
-                            let _ = harness.watchtower_disks[cut.node].begin_power_loss();
-                            harness.crash_watchtower(cut.node);
-                            let _ = harness.watchtower_disks[cut.node].complete_power_loss();
+                        if power_loss && server_idx < harness.watchtower_disks.len() {
+                            let _ = harness.watchtower_disks[server_idx].begin_power_loss();
+                            harness.crash_watchtower(server_idx);
+                            let _ = harness.watchtower_disks[server_idx].complete_power_loss();
                             coverage.hit("chaos:watchtower-power-loss-wal-crash");
                         } else {
-                            harness.crash_watchtower(cut.node);
+                            harness.crash_watchtower(server_idx);
                         }
-                        harness.restart_watchtower(cut.node);
+                        harness.restart_watchtower(server_idx);
                     } else {
                         self.crash(harness, coverage, cut.node, now)?;
                     }
@@ -1636,10 +1748,9 @@ impl Chaos {
             }
         }
         if !healing
-            && self
-                .payment_wave
-                .as_ref()
-                .is_some_and(|wave| now >= wave.wave_start)
+            && self.payment_wave.as_ref().is_some_and(|wave| {
+                now >= wave.wave_start && wave.post_expiry_only_until.is_none_or(|u| now >= u)
+            })
         {
             self.arm_payment_cut(harness, coverage, now)?;
             self.arm_payment_batches(harness, coverage, now)?;
@@ -1666,25 +1777,73 @@ impl Chaos {
             let mut launched_this_tick = 0usize;
             while self.active_fault_count() < target_concurrency && launched_this_tick < 3 {
                 let active_cats = self.active_categories();
-                let mut deck = [
-                    FaultCategory::Crash,
-                    FaultCategory::Partition,
-                    FaultCategory::Storage,
-                    FaultCategory::NetworkFrame,
-                    FaultCategory::Mailbox,
-                    FaultCategory::Chain,
-                    FaultCategory::Watchtower,
-                ];
-                deck.shuffle(&mut self.rng);
+                let mut weighted_deck: Vec<FaultCategory> = match self.profile {
+                    FaultProfile::Balanced => vec![
+                        FaultCategory::Crash,
+                        FaultCategory::Partition,
+                        FaultCategory::Storage,
+                        FaultCategory::NetworkFrame,
+                        FaultCategory::Mailbox,
+                        FaultCategory::Chain,
+                        FaultCategory::Watchtower,
+                    ],
+                    FaultProfile::WatchtowerHostile => vec![
+                        FaultCategory::Watchtower,
+                        FaultCategory::Watchtower,
+                        FaultCategory::Watchtower,
+                        FaultCategory::Chain,
+                        FaultCategory::Chain,
+                        FaultCategory::Storage,
+                        FaultCategory::Storage,
+                        FaultCategory::Crash,
+                        FaultCategory::Partition,
+                        FaultCategory::NetworkFrame,
+                        FaultCategory::Mailbox,
+                    ],
+                    FaultProfile::RelayCrashStorm => vec![
+                        FaultCategory::Crash,
+                        FaultCategory::Crash,
+                        FaultCategory::Crash,
+                        FaultCategory::Partition,
+                        FaultCategory::Partition,
+                        FaultCategory::Storage,
+                        FaultCategory::Storage,
+                        FaultCategory::NetworkFrame,
+                        FaultCategory::NetworkFrame,
+                        FaultCategory::Mailbox,
+                        FaultCategory::Chain,
+                        FaultCategory::Watchtower,
+                    ],
+                    FaultProfile::ChainReorgStress => vec![
+                        FaultCategory::Chain,
+                        FaultCategory::Chain,
+                        FaultCategory::Chain,
+                        FaultCategory::Watchtower,
+                        FaultCategory::Watchtower,
+                        FaultCategory::Crash,
+                        FaultCategory::Crash,
+                        FaultCategory::Partition,
+                        FaultCategory::Storage,
+                        FaultCategory::NetworkFrame,
+                        FaultCategory::Mailbox,
+                    ],
+                };
+                weighted_deck.shuffle(&mut self.rng);
+                let mut deck = Vec::with_capacity(7);
+                for cat in weighted_deck {
+                    if !deck.contains(&cat) {
+                        deck.push(cat);
+                    }
+                }
                 // Prefer categories not currently active so concurrent faults span diverse
                 // failure domains rather than stacking identical fault types.
                 let mut ordered = Vec::with_capacity(deck.len());
-                for cat in deck {
+                for &cat in &deck {
                     if !active_cats.contains(&cat) {
                         ordered.push(cat);
                     }
                 }
-                for cat in deck {
+                for &cat in &deck {
                     if active_cats.contains(&cat) {
                         ordered.push(cat);
                     }
@@ -2069,8 +2228,15 @@ impl Chaos {
                 && !self.active.iter().any(|active| {
                     active.target == Target::Node(node)
                         && (active.label == "crash"
-                            || active_label_category(active.label)
-                                == Some(FaultCategory::Storage))
+                            || (active_label_category(active.label)
+                                == Some(FaultCategory::Storage)
+                                && !matches!(
+                                    active.fault,
+                                    Injection::Sqlite {
+                                        fault: DiskFault::Busy | DiskFault::ReadIo,
+                                        ..
+                                    } if harness.disks[node].fatal_hit().is_none()
+                                )))
                 });
         }
         if category == FaultCategory::ProtocolPause {
@@ -2098,7 +2264,12 @@ impl Chaos {
                     || active.label == "watchtower-chain"
             })
             .count();
-        if active_tower_faults >= 2 {
+        let max_tower_faults = if self.profile == FaultProfile::WatchtowerHostile {
+            3
+        } else {
+            2
+        };
+        if active_tower_faults >= max_tower_faults {
             return Ok(false);
         }
         let Some(towers) = &harness.watchtowers else {
@@ -2920,8 +3091,8 @@ fn batch_target(
         ),
         BatchWrite::AttemptIndex if has_payer_attempt_work(state) => (
             "sqlite-batch-attempt-index",
-            Some(vec![fnn::fiber_types::schema::ATTEMPT_CHANNEL_INDEX_PREFIX]),
             None,
+            Some(vec![fnn::fiber_types::schema::ATTEMPT_CHANNEL_INDEX_PREFIX]),
         ),
         _ => return None,
     };

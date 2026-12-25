@@ -136,6 +136,7 @@ pub(crate) struct TowerRpcControl {
     hits: Arc<AtomicU64>,
     duplicates_sent: Arc<AtomicU64>,
     responses_dropped: Arc<AtomicU64>,
+    dropped_remove_watch_channel: Arc<AtomicU64>,
 }
 
 #[allow(dead_code)]
@@ -154,6 +155,10 @@ impl TowerRpcControl {
 
     pub fn responses_dropped(&self) -> u64 {
         self.responses_dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn dropped_remove_watch_channel(&self) -> u64 {
+        self.dropped_remove_watch_channel.load(Ordering::Relaxed)
     }
 
     fn take_matching_fault(&self, method: &str) -> Option<TowerRpcFault> {
@@ -495,9 +500,16 @@ impl ClientT for TowerClient {
         })?;
         let fault = self.rpc.take_matching_fault(method);
         let response = match fault {
-            Some(TowerRpcFault::DropRequest { .. }) => Err(ClientError::Custom(format!(
-                "simulated dropped watchtower RPC request {method}"
-            ))),
+            Some(TowerRpcFault::DropRequest { .. }) => {
+                if method == "remove_watch_channel" {
+                    self.rpc
+                        .dropped_remove_watch_channel
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Err(ClientError::Custom(format!(
+                    "simulated dropped watchtower RPC request {method}"
+                )))
+            }
             Some(TowerRpcFault::DelayRequest { duration, .. }) => {
                 tokio::time::sleep(duration).await;
                 self.send_once(&envelope).await

@@ -345,7 +345,7 @@ pub fn pruned_final_received_fulfills(
 
 /// Record a production `musig2::sign_partial` invocation under simulation and flag any
 /// reuse of the same public nonce with a conflicting signing context.
-pub(crate) fn record_musig2_partial_sign(pubnonce: [u8; 66], context: &[u8]) {
+pub fn record_musig2_partial_sign(pubnonce: [u8; 66], context: &[u8]) {
     let context_digest = ckb_hash::blake2b_256(context);
     ENVIRONMENT.with_borrow_mut(|environment| {
         if let Some(env) = environment.as_mut() {
