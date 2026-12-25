@@ -1056,6 +1056,7 @@ impl Driver {
             endpoints,
             Hash256::from(faults.random::<[u8; 32]>()),
         )?;
+        let mut udt_deferred_breach_pair: Option<(usize, usize)> = None;
         if let Some(lsp_state) = &random_lsp {
             if continuous {
                 let settled_onchain =
@@ -1071,6 +1072,9 @@ impl Driver {
                 // Exercise UDT multi-hop channels, relay crash recovery, and hold-invoice cancel
                 // on the same seeded topology without perturbing earlier CKB RNG streams.
                 let _udt = self.run_udt_multihop_workload(seed, [a, b, d], true)?;
+                if StdRng::seed_from_u64(seed ^ 0x7564_745f_6663_7365).random_range(0..4u8) == 2 {
+                    udt_deferred_breach_pair = Some((a, b));
+                }
             }
             let public_nodes: Vec<usize> = (0..topology.nodes).collect();
             self.verify_lsp_indexes(&public_nodes, &lsp_state.tenant_ids)?;
@@ -1170,6 +1174,13 @@ impl Driver {
             self.run_seeded_external_funding_input_spent_probe(seed)?;
             self.run_seeded_mutual_shutdown_race_probe(seed)?;
             self.run_seeded_superseded_multi_tlc_probe(seed)?;
+            if let Some(udt_breach_pair) = udt_deferred_breach_pair {
+                self.udt_revoked_commitment_breach_on(
+                    seed ^ 0x5345_4546,
+                    udt_breach_pair.0,
+                    udt_breach_pair.1,
+                )?;
+            }
         }
         // Pillar 4 Global Oracles: Failed-Op Atomicity + Resource & Lifecycle invariants.
         crate::oracle::FailedOpAtomicityOracle::audit(&self.runtime, &self.coverage)?;

@@ -774,7 +774,9 @@ impl Driver {
                     self.udt_multihop_force_close_reorg_on(seed ^ 0x5345_4545, a, relay, dst)?;
                 }
                 2 => {
-                    self.udt_revoked_commitment_breach_on(seed ^ 0x5345_4546, a, relay)?;
+                    // Deferred to end of `random` (after all node-restart probes) so the
+                    // out-of-band cheater channel is never put into `reestablishing` by a
+                    // subsequent crash/restart of `a`.
                 }
                 _ => {
                     self.udt_coop_shutdown_on(&ch_ab)?;
@@ -792,7 +794,7 @@ impl Driver {
         })
     }
 
-    fn udt_revoked_commitment_breach_on(
+    pub(super) fn udt_revoked_commitment_breach_on(
         &mut self,
         seed: u64,
         cheater: usize,
