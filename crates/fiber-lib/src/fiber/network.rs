@@ -5338,12 +5338,44 @@ where
         }
     }
 
+    fn republish_live_tlc_preimages(&self, myself: &FiberActorRef) {
+        let mut published = std::collections::BTreeSet::new();
+        for (_pubkey, channel_id, channel_state) in self.store.get_channel_states(None) {
+            let needs_watchtower = match channel_state {
+                ChannelState::Closed(flags) => {
+                    flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+                }
+                _ => true,
+            };
+            if !needs_watchtower {
+                continue;
+            }
+            let Some(actor_state) = self.store.get_channel_actor_state(&channel_id) else {
+                continue;
+            };
+            for tlc in &actor_state.tlc_state.received_tlcs.tlcs {
+                if !published.insert(tlc.payment_hash) {
+                    continue;
+                }
+                if let Some(preimage) = self.store.get_preimage(&tlc.payment_hash) {
+                    let _ = myself.send_message(FiberActorMessage::new_notification(
+                        NetworkServiceEvent::PreimageCreated(tlc.payment_hash, preimage),
+                    ));
+                }
+            }
+        }
+    }
+
     async fn recover_persisted_payments(
         &self,
         myself: &FiberActorRef,
         state: &mut FiberActorState<S, C>,
         payment_hashes: HashSet<PaymentSessionKey>,
     ) {
+        // Re-sync persisted preimages for any open or on-chain-settling received TLCs so an
+        // external watchtower that missed `PreimageCreated` due to a pre-crash drop can still
+        // claim them if the channel later force-closes.
+        self.republish_live_tlc_preimages(myself);
         // Trigger hold tlc fulfill retry and timeout checks at startup.
         self.retry_hold_tlc_sets(myself);
         // Recover only channel-owned work and indexed attempts. Scanning payment
