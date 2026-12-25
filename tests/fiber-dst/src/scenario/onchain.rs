@@ -673,6 +673,7 @@ impl Driver {
                     Ok(Some(()))
                 },
             )?;
+            self.drain_external_watchtowers()?;
             self.runtime.set_tower_partition(payee, true)?;
         }
         self.reveal_preimage(payee, payment, preimage)?;
