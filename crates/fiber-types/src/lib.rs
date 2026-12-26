@@ -30,6 +30,7 @@ pub mod primitives;
 pub mod protocol;
 pub mod schema;
 pub mod serde_utils;
+pub mod sweeper;
 
 #[cfg(feature = "sample")]
 pub mod sample;
@@ -48,6 +49,7 @@ pub use onion::*;
 pub use payment::*;
 pub use primitives::{Hash256, NodeId, Privkey, Pubkey};
 pub use protocol::*;
+pub use sweeper::{BumpTarget, ChildBumpState, ExtraFeeInput};
 
 pub use watchtower::{
     commitment_lock_settlement_hash, external_funding_watchtower_tx_hash,

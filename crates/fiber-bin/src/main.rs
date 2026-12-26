@@ -7,7 +7,10 @@ use fnn::ckb::client::CkbRpcClient;
 use fnn::ckb::contracts::TypeIDResolver;
 #[cfg(debug_assertions)]
 use fnn::ckb::contracts::{get_cell_deps, Contract};
-use fnn::ckb::{contracts::try_init_contracts_context, CkbChainActor};
+use fnn::ckb::{
+    contracts::try_init_contracts_context, CkbChainActor, CkbChainMessage, SweeperActor,
+    SweeperMessage,
+};
 use fnn::event_handler::forward_event_to_client;
 #[cfg(feature = "lsp")]
 use fnn::fiber::network::PublicNetworkCommand;
@@ -314,6 +317,27 @@ async fn run_node(
             .map_err(|err| ExitMessage(format!("failed to start ckb actor: {}", err)))?
             .0;
 
+            let sweeper_actor = if ckb_config.sweeper_enabled {
+                let sweeper_actor = Actor::spawn_linked(
+                    Some("sweeper".to_string()),
+                    SweeperActor::new(store.clone()),
+                    ckb_config.clone(),
+                    root_actor.get_cell(),
+                )
+                .await
+                .map_err(|err| ExitMessage(format!("failed to start sweeper actor: {}", err)))?
+                .0;
+
+                let tick_secs = ckb_config.sweeper_bump_interval_seconds.clamp(1, 15);
+                sweeper_actor
+                    .send_interval(Duration::from_secs(tick_secs), || SweeperMessage::SweepTick);
+                let _ = ckb_chain_actor
+                    .send_message(CkbChainMessage::SetSweeper(sweeper_actor.clone()));
+                Some(sweeper_actor)
+            } else {
+                None
+            };
+
             const CHANNEL_SIZE: usize = 4000;
             let (event_sender, mut event_receiver) = mpsc::channel(CHANNEL_SIZE);
 
@@ -389,9 +413,14 @@ async fn run_node(
             let watchtower_actor = if fiber_config.disable_built_in_watchtower.unwrap_or_default() {
                 None
             } else {
+                let mut watchtower =
+                    WatchtowerActor::new(store.clone()).with_signing_events(signing_events.clone());
+                if let Some(sweeper_actor) = sweeper_actor.clone() {
+                    watchtower = watchtower.with_sweeper(sweeper_actor, Arc::new(store.clone()));
+                }
                 let watchtower_actor = Actor::spawn_linked(
                     Some("watchtower".to_string()),
-                    WatchtowerActor::new(store.clone()).with_signing_events(signing_events.clone()),
+                    watchtower,
                     ckb_config.clone(),
                     root_actor.get_cell(),
                 )

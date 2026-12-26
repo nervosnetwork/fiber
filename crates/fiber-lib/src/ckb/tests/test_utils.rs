@@ -887,7 +887,7 @@ impl Actor for MockChainActor {
                 }
             }
 
-            ReportSendTxError(_, _) => {
+            ReportSendTxError(_, _) | SetSweeper(_) => {
                 // ignore
             }
 
