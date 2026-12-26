@@ -2850,6 +2850,38 @@ where
                     );
                     return;
                 }
+                match self.forwarded_tlc_index().get(&(
+                    state.get_id(),
+                    result.tlc_id,
+                    result.payment_hash,
+                )) {
+                    Some(ForwardTlcRecovery::Created { channel_id, tlc_id }) => {
+                        warn!(
+                            "Ignoring forward error for TLC {:?} on channel {} because downstream channel {} TLC {} already exists",
+                            result.tlc_id,
+                            state.get_id(),
+                            channel_id,
+                            tlc_id
+                        );
+                        if let Some(tlc) = state.tlc_state.get_mut(&TLCId::Received(result.tlc_id))
+                        {
+                            tlc.forwarding_tlc = Some((*channel_id, *tlc_id));
+                        }
+                        return;
+                    }
+                    Some(ForwardTlcRecovery::Queued) => {
+                        warn!(
+                            "Ignoring forward error for TLC {:?} on channel {} because downstream AddTlc is already queued",
+                            result.tlc_id,
+                            state.get_id()
+                        );
+                        state
+                            .waiting_forward_tlc_tasks
+                            .insert(TLCId::Received(result.tlc_id), shared_secret);
+                        return;
+                    }
+                    None => {}
+                }
                 let error = ProcessingChannelError::TlcForwardingError(tlc_err)
                     .with_shared_secret(shared_secret);
                 self.process_add_tlc_error(
