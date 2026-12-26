@@ -1330,6 +1330,17 @@ impl OnChainConservationOracle {
             if let Some(info) = &state.remote_shutdown_info {
                 authorized_endpoint_locks.insert(info.close_script.calc_script_hash().unpack());
             }
+            for settle_pk in [
+                state.get_local_channel_public_keys().tlc_base_key,
+                state.get_remote_channel_public_keys().tlc_base_key,
+            ] {
+                let pkh = fnn::fiber_types::HashAlgorithm::CkbHash.hash(settle_pk.serialize());
+                let settle_lock = fnn::ckb::contracts::get_script_by_contract(
+                    fnn::ckb::contracts::Contract::Secp256k1Lock,
+                    &pkh[0..20],
+                );
+                authorized_endpoint_locks.insert(settle_lock.calc_script_hash().unpack());
+            }
             for pk in [state.local_pubkey, state.remote_pubkey] {
                 if let Some(node_idx) = harness.peers.iter().position(|peer| *peer == pk) {
                     let wallet_lock = crate::chain::SimulatedChain::wallet_lock_script(
