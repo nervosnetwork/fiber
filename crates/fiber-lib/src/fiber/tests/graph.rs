@@ -3845,3 +3845,48 @@ fn test_graph_channel_stat_aggregates_bidirectional_pending_count() {
     assert_eq!(route.len(), 1);
     assert_eq!(route[0].channel_outpoint, channel);
 }
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_owned_channel_update_rejects_oversized_tlc_expiry_delta() {
+    let mut network = MockNetworkGraph::new(3);
+    network.add_edge(1, 2, Some(100_000_000_000), Some(1));
+    network.add_edge(2, 3, Some(100_000_000_000), Some(1));
+    let node1: Pubkey = network.keys[1].into();
+    let node2: Pubkey = network.keys[2].into();
+    let node3: Pubkey = network.keys[3].into();
+    let edge12 = network.edges[0].2.clone();
+
+    network
+        .graph
+        .process_owned_channel_update_event(OwnedChannelUpdateEvent::Updated(
+            edge12,
+            node2,
+            ChannelUpdateInfo {
+                version: 99,
+                enabled: true,
+                outbound_liquidity: Some(100_000_000_000),
+                tlc_expiry_delta: u64::MAX,
+                tlc_minimum_value: 0,
+                fee_rate: 1,
+            },
+        ));
+
+    let route = network
+        .graph
+        .find_path(
+            node1,
+            node3,
+            Some(100_000),
+            Some(10_000),
+            None,
+            FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+            MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+            false,
+            &[],
+            &Default::default(),
+            false,
+        )
+        .expect("oversized owned channel update must not poison routing with Overflow");
+    assert_eq!(route.len(), 2);
+}

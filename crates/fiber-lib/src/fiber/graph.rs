@@ -703,6 +703,15 @@ where
                 self.channel_stats.lock().remove_channel(&channel_outpoint);
             }
             OwnedChannelUpdateEvent::Updated(channel_outpoint, node, channel_update) => {
+                if channel_update.tlc_expiry_delta > MAX_PAYMENT_TLC_EXPIRY_LIMIT {
+                    error!(
+                        "Owned channel update has too large expiry delta: {} > {}, outpoint: {:?}",
+                        channel_update.tlc_expiry_delta,
+                        MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+                        &channel_outpoint
+                    );
+                    return;
+                }
                 if let Some(channel) = self.channels.get_mut(&channel_outpoint) {
                     if node == channel.node2() {
                         channel.update_of_node2 = Some(channel_update);
@@ -3141,6 +3150,11 @@ pub trait NetworkGraphStateStore {
         status: Option<PaymentStatus>,
     ) -> Vec<PaymentSession>;
     fn insert_payment_session(&self, session: PaymentSession);
+    /// Atomically persists a payment session together with an attempt and its channel index.
+    fn insert_payment_session_and_attempt(&self, session: PaymentSession, attempt: Attempt) {
+        self.insert_payment_session(session);
+        self.insert_attempt(attempt);
+    }
     /// Publish the current effective result without rewriting the session record.
     fn publish_payment_result(&self, payment_hash: impl Into<PaymentSessionKey>);
     fn insert_payment_history_result(
