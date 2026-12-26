@@ -8876,10 +8876,16 @@ impl ChannelActorState {
             .collect()
     }
 
-    pub fn any_tlc_pending(&self) -> bool {
+    /// Failed TLCs can remain in the channel until a later commitment round.
+    /// Only local application of the removal, not the peer's ack, ends pending status.
+    pub(crate) fn pending_tlcs(&self) -> impl Iterator<Item = &TlcInfo> {
         self.tlc_state
             .all_tlcs()
-            .any(|tlc| !tlc.applied_flags.contains(AppliedFlags::REMOVE))
+            .filter(|tlc| !tlc.applied_flags.contains(AppliedFlags::REMOVE))
+    }
+
+    pub fn any_tlc_pending(&self) -> bool {
+        self.pending_tlcs().next().is_some()
     }
 
     pub fn get_local_funding_pubkey(&self) -> &Pubkey {

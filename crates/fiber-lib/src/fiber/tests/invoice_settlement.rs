@@ -10,6 +10,7 @@ use crate::invoice::{
     CancelInvoiceError, CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore, PreimageStore,
     SettleInvoiceError,
 };
+use crate::rpc::channel::{ChannelRpcServerImpl, ListChannelsParams};
 use crate::rpc::invoice::{InvoiceParams, InvoiceRpcServerImpl, NewInvoiceParams};
 use crate::tests::test_utils::{
     create_n_nodes_network, create_n_nodes_network_with_params, establish_channel_between_nodes,
@@ -665,7 +666,7 @@ async fn test_send_payment_with_hold_invoice_workflow() {
 #[tokio::test]
 async fn test_cancel_hold_invoice_fails_pending_tlcs() {
     init_tracing();
-    let (nodes, _channels) = create_n_nodes_network_with_params(
+    let (nodes, channels) = create_n_nodes_network_with_params(
         &[(
             (0, 1),
             ChannelParameters {
@@ -718,6 +719,20 @@ async fn test_cancel_hold_invoice_fails_pending_tlcs() {
     );
     assert_eq!(node_1.store.get_preimage(&payment_hash), None);
 
+    let channel_rpc = ChannelRpcServerImpl::new(node_1.network_actor.clone(), node_1.store.clone())
+        .public_handler();
+    let list_channels = || {
+        channel_rpc.list_channels(ListChannelsParams {
+            pubkey: None,
+            include_closed: None,
+            only_pending: None,
+        })
+    };
+    let before = list_channels().await.unwrap();
+    let pending = &before.channels[0].pending_tlcs;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].payment_hash, payment_hash.into());
+
     let rpc = InvoiceRpcServerImpl::new(
         node_1.store.clone(),
         Some(node_1.network_actor.clone()),
@@ -736,6 +751,17 @@ async fn test_cancel_hold_invoice_fails_pending_tlcs() {
     );
 
     node_0.wait_until_failed(payment_hash).await;
+
+    // Wait for the receiver to apply the removal, without starting another
+    // commitment round that could clean up the failed TLC.
+    wait_until_timeout(10_000, || {
+        !node_1
+            .get_channel_actor_state(channels[0])
+            .any_tlc_pending()
+    })
+    .await;
+    let after = list_channels().await.unwrap();
+    assert!(after.channels[0].pending_tlcs.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
