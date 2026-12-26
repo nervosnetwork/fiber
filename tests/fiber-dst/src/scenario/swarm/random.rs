@@ -612,9 +612,11 @@ impl Driver {
             }
             self.chaos = saved_chaos;
         }
-        // Always enable TLC settlement observation before constructing the workload `Ledger`
-        // (including non-diamond topologies running without `--chaos`).
-        simulation::observe_tlc_settlements();
+        // Ensure TLC settlement observation is enabled when neither the diamond-core baseline nor
+        // the funding-chaos branch armed it (i.e. non-diamond topologies running without `--chaos`).
+        if self.chaos.is_none() && !topology.has_diamond_core() {
+            simulation::observe_tlc_settlements();
+        }
         let mut ledger = Ledger::new(&edges);
 
         let direct = topology.pairs(true);
