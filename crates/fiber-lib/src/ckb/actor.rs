@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use ckb_sdk::RpcError;
-use ckb_types::{core::TransactionView, packed, prelude::IntoTransactionView as _};
+use ckb_types::{packed, prelude::IntoTransactionView as _};
 use ractor::{concurrency::Duration, Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 use strum::AsRefStr;
 use tracing::{debug, trace};
@@ -21,6 +21,7 @@ use serde_with::serde_as;
 
 use super::{
     funding::{FundingContext, LiveCellsExclusionMap},
+    invariants::CheckedTx,
     signer::LocalSigner,
     tx_tracing_actor::{
         CkbTxTracer, CkbTxTracingActor, CkbTxTracingArguments, CkbTxTracingMessage,
@@ -90,7 +91,7 @@ pub enum CkbChainMessage {
     /// CommitFundingTx(tx_hash, commit_block_number),
     CommitFundingTx(Hash256, u64),
     Sign(FundingTx, RpcReplyPort<Result<FundingTx, FundingError>>),
-    SendTx(TransactionView, RpcReplyPort<Result<(), RpcError>>),
+    SendTx(CheckedTx, RpcReplyPort<Result<(), RpcError>>),
     CreateTxTracer(CkbTxTracer),
     RemoveTxTracers(Hash256),
     ReportSendTxError(Hash256, RpcError),
@@ -384,12 +385,14 @@ impl Actor for CkbChainActor {
                     }
                 }
             }
-            CkbChainMessage::SendTx(tx, reply_port) => {
+            CkbChainMessage::SendTx(checked_tx, reply_port) => {
+                let tx = checked_tx.as_tx();
                 let ckb_client = state.config.ckb_rpc_client();
                 trace!(
-                    "[{}] Sending tx {} to CKB node",
+                    "[{}] Sending tx {} ({:?}) to CKB node",
                     myself.get_name().unwrap_or_default(),
                     tx.hash(),
+                    checked_tx.kind(),
                 );
                 let result = match ckb_client.send_transaction(tx.data().into(), None).await {
                     Ok(_) => {

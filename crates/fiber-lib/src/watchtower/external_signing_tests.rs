@@ -276,6 +276,7 @@ impl Fixture {
             collector,
             &self.store,
         )
+        .map(|opt| opt.map(CheckedTx::into_tx))
     }
 
     fn pending(&self) -> (Hash256, OnchainSigningContent) {
@@ -878,7 +879,7 @@ fn external_final_settlement_uses_base_key_through_transaction_builder() {
             let output: CellOutput = fixture.cell.output.clone().into();
             let mut args = output.lock().args().raw_data()[..36].to_vec();
             args.extend_from_slice(blake160(&witness_bytes).as_ref());
-            args.extend_from_slice(&[0, ChannelFeatures::V2.bits()]);
+            args.extend_from_slice(&[u8::from(subsequent), ChannelFeatures::V2.bits()]);
             let lock = output.lock().as_builder().args(args.pack()).build();
             fixture.tracked =
                 crate::tests::verified_tracked_settlement_tlcs(&lock, &fixture.channel, for_remote)
@@ -2706,6 +2707,7 @@ fn external_funding_scan_race_with_submit_preserves_accepted_funded_tx() {
             &fee_signer,
             existing_id,
             Some(required_expiry),
+            Ok,
         )
         .unwrap()
         .expect("racing scan must apply accepted funded tx");
@@ -2753,6 +2755,7 @@ fn external_funding_scan_race_with_submit_preserves_accepted_funded_tx() {
         request_id,
         &funded_content,
         false,
+        Ok,
     )
     .unwrap()
     .is_none());
@@ -3806,6 +3809,7 @@ fn external_removed_request_id_is_never_resurrected_after_channel_reregistration
         &signer,
         Some(retired_id),
         pending.required_expiry_since,
+        Ok,
     )
     .expect("build_signed_settlement_tx");
     assert!(res.is_none());
@@ -3855,7 +3859,7 @@ fn external_revocation_path_expires_obsolete_unsigned_requests_without_backoff()
 }
 
 #[test]
-fn external_mature_ckb_balance_reachable_despite_expired_timeout_tlc() {
+fn external_timeout_tlc_not_bypassed_by_mature_ckb_balance() {
     for for_remote in [true, false] {
         let base_key = Privkey::from([42; 32]);
         let tlc_key =
@@ -3868,7 +3872,7 @@ fn external_mature_ckb_balance_reachable_despite_expired_timeout_tlc() {
             } else {
                 TLCId::Received(1)
             },
-            payment_amount: 5_000_000_000, // 50 CKB timeout TLC (requires spare timestamped wallet input)
+            payment_amount: 100_000_000_000, // 1,000 CKB expired timeout TLC owned by local party
             payment_hash,
             hash_algorithm: HashAlgorithm::Sha256,
             expiry: 100_000,
@@ -3880,8 +3884,8 @@ fn external_mature_ckb_balance_reachable_despite_expired_timeout_tlc() {
         let fixture = build_custom_ckb_fixture(
             for_remote,
             false,
-            20_000_000_000, // 200 CKB mature balance (self-fundable with 0 spare cells)
-            10_000_000_000,
+            20_000_000_000, // 200 CKB mature balance
+            10_000_000_000, // 100 CKB unsettled counterparty balance
             tlcs,
             vec![],
             false,
@@ -3894,8 +3898,6 @@ fn external_mature_ckb_balance_reachable_despite_expired_timeout_tlc() {
         let signer =
             LocalSigner::new(secp256k1::SecretKey::from_slice(&[21; 32]).expect("fee key"));
 
-        // At epoch 12 (2/3 of delay_epoch=3 after cell_header_epoch=10), only the expired timeout
-        // TLC is eligible; balance delay (epoch 13) has not matured yet.
         assert!(build_settlement_tx(
             &fixture.events,
             fixture.cell.clone(),
@@ -3923,153 +3925,29 @@ fn external_mature_ckb_balance_reachable_despite_expired_timeout_tlc() {
             }
         );
 
-        // At epoch 14 (full balance delay matured, all TLCs expired), the watchtower must offer the
-        // self-fundable 200-CKB balance as a separate pending request, AND `first_pending()` must
-        // expose it ahead of the stuck timeout TLC regardless of random request_id ordering.
-        assert!(fixture.build_at(150_000).expect("queue balance").is_none());
+        assert!(fixture
+            .build_at(150_000)
+            .expect("recheck at epoch 14")
+            .is_none());
         let (exposed_id, exposed_req) = fixture.pending_request();
-        assert_ne!(exposed_id, timeout_id);
+        assert_eq!(exposed_id, timeout_id);
         assert_eq!(
             exposed_req.content.key_purpose,
-            OnchainKeyPurpose::Settlement
-        );
-        assert_eq!(exposed_req.required_expiry_since, None);
-
-        // Self-fund and sign the balance withdrawal with 0 extra wallet cells (even though the
-        // expired timeout TLC remains in `pending_htlcs` of witness[0]).
-        let template = &exposed_req.content.transaction;
-        let payout = template.raw().outputs().get(1).unwrap();
-        let payout_cap: u64 = payout.capacity().unpack();
-        assert_eq!(payout_cap, 20_000_000_000);
-        let funded_tx = template
-            .clone()
-            .into_view()
-            .as_advanced_builder()
-            .set_outputs(vec![
-                template.raw().outputs().get(0).unwrap(),
-                payout
-                    .as_builder()
-                    .lock(test_custom_payout_lock())
-                    .capacity(payout_cap - 1_000)
-                    .build(),
-            ])
-            .build()
-            .data();
-        sign_and_submit_funded(
-            &fixture,
-            exposed_id,
-            &base_key,
-            OnchainKeyPurpose::Settlement,
-            &funded_tx,
-        );
-        let built = fixture
-            .build_at(150_000)
-            .expect("broadcast balance")
-            .expect("signed balance tx");
-        assert_eq!(built.data().raw().as_slice(), funded_tx.raw().as_slice());
-
-        // Simulate confirming the 200-CKB balance tx on-chain: prune spent requests for the
-        // initial commitment cell and construct the successor commitment cell + SettlementWitness
-        // carrying unlock_type 0xFF (for_remote) or 0xFE (!for_remote), which zeroes our local
-        // settlement pubkey hash while leaving the 50-CKB expired timeout TLC in `pending_htlcs`.
-        prune_spent_signing_requests(
-            &fixture.events,
-            &fixture.store,
-            &fixture.node_id,
-            &fixture.channel.channel_id,
-            &HashSet::from([OutPoint::from(fixture.cell.out_point.clone())]),
-        );
-        let successor_witness_raw = built.witnesses().get(0).unwrap().raw_data();
-        let successor_witness = SettlementWitness::build_from_witness(&successor_witness_raw[16..])
-            .expect("decode balance unlock witness");
-        let mut check_sw = successor_witness.clone();
-        assert!(check_sw.update());
-        if for_remote {
-            assert_eq!(check_sw.settlement_local_pubkey_hash, [0u8; 20]);
-        } else {
-            assert_eq!(check_sw.settlement_remote_pubkey_hash, [0u8; 20]);
-        }
-        assert_eq!(check_sw.pending_htlcs.len(), 1);
-
-        let successor_cell = Cell {
-            output: built.outputs().get(0).unwrap().into(),
-            output_data: Some(ckb_jsonrpc_types::JsonBytes::default()),
-            out_point: OutPoint::new(built.hash(), 0).into(),
-            block_number: 1u64.into(),
-            tx_index: 0u32.into(),
-        };
-
-        // The successor scan must NOT return Ok(None) just because our balance slot is zeroed:
-        // it must offer and settle the remaining 50-CKB timeout TLC!
-        assert!(build_settlement_tx(
-            &fixture.events,
-            successor_cell.clone(),
-            EpochNumberWithFraction::new(14, 0, 1),
-            EpochNumberWithFraction::new(14, 0, 1),
-            150_000,
-            &fixture.node_id,
-            fixture.for_remote,
-            fixture.channel.clone(),
-            settlement_data,
-            Some(successor_witness.clone()),
-            &fixture.tracked,
-            &signer,
-            &mut FeeCells,
-            &fixture.store,
-        )
-        .expect("queue remaining timeout TLC on successor")
-        .is_none());
-        let (tlc_req_id, tlc_req) = fixture.pending_request();
-        assert_eq!(
-            tlc_req.content.key_purpose,
             OnchainKeyPurpose::Tlc {
                 commitment_number: 1
             }
         );
-        assert!(tlc_req.required_expiry_since.is_some());
-        let tlc_payout_cap: u64 = tlc_req
-            .content
-            .transaction
-            .raw()
-            .outputs()
-            .get(1)
-            .unwrap()
-            .capacity()
-            .unpack();
-        assert_eq!(tlc_payout_cap, 5_000_000_000);
-
-        // Wallet funds the remaining 50-CKB timeout TLC with a spare cell (e.g. from its freshly
-        // withdrawn 200-CKB balance), signs, and watchtower broadcasts it.
-        let funded_tlc = fund_pending(&tlc_req);
-        sign_and_submit_funded(
-            &fixture,
-            tlc_req_id,
-            &tlc_key,
-            tlc_req.content.key_purpose,
-            &funded_tlc.transaction,
-        );
-        let settled_tlc_tx = build_settlement_tx(
-            &fixture.events,
-            successor_cell,
-            EpochNumberWithFraction::new(14, 0, 1),
-            EpochNumberWithFraction::new(14, 0, 1),
-            150_000,
-            &fixture.node_id,
-            fixture.for_remote,
-            fixture.channel.clone(),
-            settlement_data,
-            Some(successor_witness),
-            &fixture.tracked,
-            &signer,
-            &mut FeeCells,
-            &fixture.store,
-        )
-        .expect("broadcast remaining timeout TLC")
-        .expect("signed timeout TLC tx");
-        assert_eq!(
-            settled_tlc_tx.data().raw().as_slice(),
-            funded_tlc.transaction.raw().as_slice()
-        );
+        let WatchtowerSignerState::External(ext) = fixture
+            .store
+            .get_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id)
+        else {
+            panic!("external signer");
+        };
+        assert_eq!(ext.pending_requests.len(), 1);
+        assert!(ext
+            .pending_requests
+            .values()
+            .all(|req| req.content.key_purpose != OnchainKeyPurpose::Settlement));
     }
 }
 
@@ -4237,7 +4115,7 @@ fn external_broadcasts_already_signed_superseded_snapshot_tlc_even_if_higher_pri
     .expect("broadcast superseded signed TLC")
     .expect("already-signed superseded TLC tx must be broadcast");
     assert_eq!(
-        built.data().raw().as_slice(),
+        built.as_tx().data().raw().as_slice(),
         funded.transaction.raw().as_slice()
     );
 }
@@ -4440,6 +4318,7 @@ fn external_cap_reached_displaces_lowest_priority_unsigned_pending_preserving_si
         &signer,
         None,
         None,
+        Ok,
     )
     .expect("displace last unsigned entry")
     .is_none());
@@ -4511,6 +4390,7 @@ fn external_cap_reached_displaces_lowest_priority_unsigned_pending_preserving_si
         &signer,
         None,
         None,
+        Ok,
     )
     .expect("must not evict signed_signatures")
     .is_none());
@@ -4525,18 +4405,16 @@ fn external_cap_reached_displaces_lowest_priority_unsigned_pending_preserving_si
 }
 
 #[test]
-fn external_barely_above_61_ckb_preimage_does_not_hide_mature_balance_and_larger_lock_fallback() {
+fn external_small_preimage_tlc_not_bypassed_by_mature_ckb_balance() {
     let base_key = Privkey::from([42; 32]);
     let tlc_key =
         fiber_types::channel::derive_private_key(&base_key, &Privkey::from([7; 32]).pubkey());
     let preimage = Hash256::from([0x44; 32]);
     let payment_hash: Hash256 = HashAlgorithm::Sha256.hash(preimage.as_ref()).into();
 
-    // Case A: 61 CKB + 1 shannon preimage TLC lacks the fee buffer (< EXTERNAL_SELF_FUNDABLE_CKB_MIN_CAPACITY),
-    // so it must NOT hide a mature 200-CKB balance on the very first scan.
     let barely_above_61_tlcs = vec![SettlementTlc {
         tlc_id: TLCId::Received(1),
-        payment_amount: 6_100_000_001, // 61 CKB + 1 shannon (< 6_100_010_000)
+        payment_amount: 6_100_000_001,
         payment_hash,
         hash_algorithm: HashAlgorithm::Sha256,
         expiry: 100_000,
@@ -4548,7 +4426,7 @@ fn external_barely_above_61_ckb_preimage_does_not_hide_mature_balance_and_larger
     let fixture_a = build_custom_ckb_fixture(
         true,
         false,
-        20_000_000_000, // 200 CKB mature balance
+        20_000_000_000,
         10_000_000_000,
         barely_above_61_tlcs,
         vec![(payment_hash, preimage)],
@@ -4558,27 +4436,14 @@ fn external_barely_above_61_ckb_preimage_does_not_hide_mature_balance_and_larger
     let (_, exposed_a) = fixture_a.pending_request();
     assert_eq!(
         exposed_a.content.key_purpose,
-        OnchainKeyPurpose::Settlement,
-        "61 CKB + 1 shannon preimage TLC must not hide a mature 200-CKB balance"
+        OnchainKeyPurpose::Tlc {
+            commitment_number: 1
+        }
     );
-    let payout_cap_a: u64 = exposed_a
-        .content
-        .transaction
-        .raw()
-        .outputs()
-        .get(1)
-        .unwrap()
-        .capacity()
-        .unpack();
-    assert_eq!(payout_cap_a, 20_000_000_000);
 
-    // Case B: 70-CKB preimage TLC (>= EXTERNAL_SELF_FUNDABLE_CKB_MIN_CAPACITY for secp256k1,
-    // but potentially too small for a larger lock like Omnilock/JoyID) + mature 200-CKB balance.
-    // Scan 1 offers the 70-CKB TLC; if the wallet leaves it unsigned, Scan 2 offers the larger
-    // mature 200-CKB balance as an alternative claim and `first_pending()` exposes the 200-CKB balance.
     let larger_lock_tlcs = vec![SettlementTlc {
         tlc_id: TLCId::Received(1),
-        payment_amount: 7_000_000_000, // 70 CKB
+        payment_amount: 7_000_000_000,
         payment_hash,
         hash_algorithm: HashAlgorithm::Sha256,
         expiry: 100_000,
@@ -4590,7 +4455,7 @@ fn external_barely_above_61_ckb_preimage_does_not_hide_mature_balance_and_larger
     let fixture_b = build_custom_ckb_fixture(
         true,
         false,
-        20_000_000_000, // 200 CKB mature balance
+        20_000_000_000,
         10_000_000_000,
         larger_lock_tlcs,
         vec![(payment_hash, preimage)],
@@ -4605,23 +4470,108 @@ fn external_barely_above_61_ckb_preimage_does_not_hide_mature_balance_and_larger
         }
     );
     assert!(fixture_b.build_at(150_000).expect("scan 2").is_none());
-    let (id_200, req_200) = fixture_b.pending_request();
-    assert_ne!(id_200, id_70);
+    let (id_after, req_after) = fixture_b.pending_request();
+    assert_eq!(id_after, id_70);
     assert_eq!(
-        req_200.content.key_purpose,
-        OnchainKeyPurpose::Settlement,
-        "larger mature CKB balance must be offered when smaller TLC sits unsigned"
+        req_after.content.key_purpose,
+        OnchainKeyPurpose::Tlc {
+            commitment_number: 1
+        }
     );
-    // Scan 3 reuses the existing 200-CKB balance request without creating duplicates.
-    assert!(fixture_b.build_at(150_000).expect("scan 3").is_none());
     let WatchtowerSignerState::External(ext_b) = fixture_b
         .store
         .get_watchtower_signer(&fixture_b.node_id, &fixture_b.channel.channel_id)
     else {
         panic!("external signer");
     };
-    assert_eq!(ext_b.pending_requests.len(), 2);
-    assert_eq!(fixture_b.pending_request().0, id_200);
+    assert_eq!(ext_b.pending_requests.len(), 1);
+}
+
+#[test]
+fn external_signed_party_settlement_skipped_when_preimage_arrives_before_broadcast() {
+    let base_key = Privkey::from([42; 32]);
+    let tlc_key =
+        fiber_types::channel::derive_private_key(&base_key, &Privkey::from([7; 32]).pubkey());
+    let preimage = Hash256::from([0x66; 32]);
+    let payment_hash: Hash256 = HashAlgorithm::Sha256.hash(preimage.as_ref()).into();
+    let tlcs = vec![SettlementTlc {
+        tlc_id: TLCId::Received(1),
+        payment_amount: 5_000_000_000,
+        payment_hash,
+        hash_algorithm: HashAlgorithm::Sha256,
+        expiry: 100_000,
+        local_key: None,
+        local_key_pubkey: Some(tlc_key.pubkey()),
+        local_key_commitment_number: Some(1),
+        remote_key: Privkey::from([15; 32]).pubkey(),
+    }];
+    let fixture = build_custom_ckb_fixture(
+        true,
+        false,
+        20_000_000_000,
+        10_000_000_000,
+        tlcs,
+        vec![],
+        false,
+    );
+    assert!(fixture.build_at(150_000).expect("queue balance").is_none());
+    let (settlement_id, settlement_req) = fixture.pending_request();
+    assert_eq!(
+        settlement_req.content.key_purpose,
+        OnchainKeyPurpose::Settlement
+    );
+    let template = &settlement_req.content.transaction;
+    let payout = template.raw().outputs().get(1).unwrap();
+    let payout_cap: u64 = payout.capacity().unpack();
+    let funded_tx = template
+        .clone()
+        .into_view()
+        .as_advanced_builder()
+        .set_outputs(vec![
+            template.raw().outputs().get(0).unwrap(),
+            payout
+                .as_builder()
+                .lock(test_custom_payout_lock())
+                .capacity(payout_cap - 1_000)
+                .build(),
+        ])
+        .build()
+        .data();
+    sign_and_submit_funded(
+        &fixture,
+        settlement_id,
+        &base_key,
+        OnchainKeyPurpose::Settlement,
+        &funded_tx,
+    );
+
+    fixture
+        .store
+        .insert_watch_preimage(fixture.node_id.clone(), payment_hash, preimage);
+    assert!(fixture
+        .build_at(150_000)
+        .expect("skip unsafe signed balance tx")
+        .is_none());
+    let (_, next_req) = fixture.pending_request();
+    assert_eq!(
+        next_req.content.key_purpose,
+        OnchainKeyPurpose::Tlc {
+            commitment_number: 1
+        }
+    );
+    // The unsafe signed 0xFF entry must be retired so it does not consume external signing
+    // quota or arm retry backoff on expiry.
+    let WatchtowerSignerState::External(ext_after) = fixture
+        .store
+        .get_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id)
+    else {
+        panic!("external signer");
+    };
+    assert!(
+        !ext_after.signed_signatures.contains_key(&settlement_id),
+        "unsafe signed 0xFF settlement must be retired from signed_signatures"
+    );
+    assert_eq!(ext_after.retry_after_ms, 0);
 }
 
 #[test]
@@ -5332,6 +5282,7 @@ fn external_unchanged_rebroadcast_and_unobserved_updates_skip_stats_scan_and_eve
         request_id,
         &signed_content,
         false,
+        Ok,
     )
     .expect("apply unobserved")
     .is_some());
@@ -5382,6 +5333,7 @@ fn external_unchanged_rebroadcast_and_unobserved_updates_skip_stats_scan_and_eve
             request_id,
             &signed_content,
             false,
+            Ok,
         )
         .expect("rebroadcast apply")
         .expect("signed tx");
@@ -5401,6 +5353,7 @@ fn external_unchanged_rebroadcast_and_unobserved_updates_skip_stats_scan_and_eve
         &signer,
         Some(request_id),
         pending.required_expiry_since,
+        Ok,
     )
     .expect("build_signed_settlement_tx existing")
     .expect("signed tx");
@@ -5431,6 +5384,7 @@ fn external_unchanged_rebroadcast_and_unobserved_updates_skip_stats_scan_and_eve
         &signer,
         None,
         pending.required_expiry_since,
+        Ok,
     )
     .expect("build_signed_settlement_tx concurrent signed hit")
     .expect("signed tx");
@@ -5464,6 +5418,7 @@ fn external_unchanged_rebroadcast_and_unobserved_updates_skip_stats_scan_and_eve
         request_id,
         &signed_content,
         false,
+        Ok,
     )
     .expect("apply when last_applied changed")
     .is_some());
@@ -6243,4 +6198,600 @@ fn external_websocket_sibling_channel_receives_tenant_backoff_arm_and_early_clea
         } if retry_after_ms > now_ms
     ));
     assert_eq!(b_event_evict, rpc_status_b());
+}
+
+#[test]
+fn signed_signature_failing_finalized_verification_is_skipped_without_dos() {
+    let fixture = Fixture::new(true, false, true, false);
+    assert!(fixture.build_at(50_000).expect("queue template").is_none());
+    let (_req_id, req) = fixture.pending_request();
+
+    // Craft a signed entry that passes `verify_settlement_template` (which permits sub-occupied
+    // payout outputs on unsigned templates) but fails finalized `CheckedTx::verify_settlement`.
+    let template = req.content.transaction.clone().into_view();
+    let mut outputs: Vec<_> = template.outputs().into_iter().collect();
+    let payout_idx = outputs.len() - 1;
+    outputs[payout_idx] = outputs[payout_idx]
+        .clone()
+        .as_builder()
+        .capacity(1_000u64)
+        .build();
+    let bad_tx = template
+        .as_advanced_builder()
+        .set_outputs(outputs)
+        .build()
+        .data();
+    let bad_content = OnchainSigningContent {
+        key_purpose: req.content.key_purpose,
+        transaction: bad_tx,
+    };
+    let bad_sig = sign_onchain_request(&fixture.tlc_key, &bad_content).expect("sign bad tx");
+    let bad_id = Hash256::from([0x01; 32]);
+
+    fixture
+        .store
+        .update_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id, |state| {
+            if let WatchtowerSignerState::External(ext) = state {
+                ext.signed_signatures.insert(
+                    bad_id,
+                    fiber_types::SignedWatchtowerRequest {
+                        content: bad_content.clone(),
+                        signature: bad_sig,
+                        created_at_ms: 50_000,
+                    },
+                );
+            }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+
+    // Must skip the bad signed entry gracefully (returning Ok(None) instead of Err) and must not
+    // persist `last_applied`.
+    assert!(
+        fixture
+            .build_at(50_000)
+            .expect("must skip invalid finalized signed entry instead of returning Err")
+            .is_none(),
+        "no valid signed tx yet, should fall through to pending template"
+    );
+    let WatchtowerSignerState::External(ext_after_bad) = fixture
+        .store
+        .get_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id)
+    else {
+        panic!("expected external state");
+    };
+    assert!(
+        ext_after_bad.last_applied.is_none(),
+        "last_applied must not be mutated for a signed entry rejected by verify_settlement"
+    );
+
+    // Also test with `pending_requests` cleared (mirroring `submit_watchtower_signature`), so
+    // execution reaches `build_signed_settlement_tx`'s concurrent signed lookup: must still skip
+    // `bad_id` without returning Err or mutating `last_applied`.
+    fixture
+        .store
+        .update_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id, |state| {
+            if let WatchtowerSignerState::External(ext) = state {
+                ext.pending_requests.clear();
+            }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+    assert!(
+        fixture
+            .build_at(50_000)
+            .expect("must skip invalid finalized signed entry even when pending_requests is empty")
+            .is_none(),
+        "should queue fresh template instead of applying bad signed entry"
+    );
+    let WatchtowerSignerState::External(ext_after_cleared) = fixture
+        .store
+        .get_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id)
+    else {
+        panic!("expected external state");
+    };
+    assert!(
+        ext_after_cleared.last_applied.is_none(),
+        "last_applied must remain None when bad signed entry is skipped in build_signed_settlement_tx"
+    );
+
+    // Adding a valid funded signed entry alongside the bad one must still succeed and broadcast.
+    let good_content = fund_pending(&req);
+    let good_sig = sign_onchain_request(&fixture.tlc_key, &good_content).expect("sign good tx");
+    let good_id = Hash256::from([0x02; 32]);
+    fixture
+        .store
+        .update_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id, |state| {
+            if let WatchtowerSignerState::External(ext) = state {
+                ext.signed_signatures.insert(
+                    good_id,
+                    fiber_types::SignedWatchtowerRequest {
+                        content: good_content.clone(),
+                        signature: good_sig,
+                        created_at_ms: 50_000,
+                    },
+                );
+            }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+
+    let built = fixture
+        .build_at(50_000)
+        .expect("must skip bad entry and return valid signed tx")
+        .expect("valid signed tx must be returned");
+    assert_eq!(
+        built.outputs().len(),
+        good_content.transaction.raw().outputs().len()
+    );
+}
+
+#[test]
+fn signed_timeout_tx_preserved_across_transient_tip_lag_and_broadcasts_when_mature() {
+    // Remote commitment with timeout TLC (expiry = 100_000 ms), external signer.
+    let fixture = Fixture::new(true, false, false, false);
+    assert!(fixture
+        .build_at(150_000)
+        .expect("queue timeout template")
+        .is_none());
+    let (req_id, req) = fixture.pending_request();
+    let funded = fund_pending(&req);
+    let sig = sign_onchain_request(&fixture.tlc_key, &funded).expect("sign timeout tx");
+    assert_eq!(
+        fixture
+            .submit_with_tx(req_id, sig, funded.transaction.clone())
+            .expect("submit timeout tx"),
+        SubmitWatchtowerSignatureResult::Applied
+    );
+
+    // Simulate a brief tip lag / reorg where current_time <= expiry_ms (90_000 <= 100_000):
+    // must defer without evicting the valid offline wallet signature from `signed_signatures`.
+    assert!(
+        fixture
+            .build_at(90_000)
+            .expect("transient tip lag must not return Err")
+            .is_none(),
+        "immature timeout tx must be deferred while current_time <= expiry_ms"
+    );
+    let WatchtowerSignerState::External(ext_during_lag) = fixture
+        .store
+        .get_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id)
+    else {
+        panic!("expected external state");
+    };
+    assert!(
+        ext_during_lag.signed_signatures.contains_key(&req_id),
+        "valid signed timeout tx must NOT be evicted on transient tip lag / reorg"
+    );
+
+    // Once chain median time advances past expiry_ms (150_000 > 100_000), the preserved signed tx
+    // must broadcast immediately.
+    let built = fixture
+        .build_at(150_000)
+        .expect("mature timeout tx must succeed")
+        .expect("preserved signed timeout tx must broadcast once mature");
+    assert_applied_signature(&built, &funded, &fixture.tlc_key);
+}
+
+fn build_expired_received_tlc_fixture(preimage_byte: u8) -> (Privkey, Hash256, Hash256, Fixture) {
+    let base_key = Privkey::from([42; 32]);
+    let tlc_key =
+        fiber_types::channel::derive_private_key(&base_key, &Privkey::from([7; 32]).pubkey());
+    let preimage = Hash256::from([preimage_byte; 32]);
+    let payment_hash: Hash256 = HashAlgorithm::Sha256.hash(preimage.as_ref()).into();
+    let tlcs = vec![SettlementTlc {
+        tlc_id: TLCId::Received(1),
+        payment_amount: 5_000_000_000,
+        payment_hash,
+        hash_algorithm: HashAlgorithm::Sha256,
+        expiry: 100_000,
+        local_key: None,
+        local_key_pubkey: Some(tlc_key.pubkey()),
+        local_key_commitment_number: Some(1),
+        remote_key: Privkey::from([15; 32]).pubkey(),
+    }];
+    let fixture = build_custom_ckb_fixture(
+        true,
+        false,
+        20_000_000_000,
+        10_000_000_000,
+        tlcs,
+        vec![],
+        false,
+    );
+    (base_key, payment_hash, preimage, fixture)
+}
+
+#[test]
+fn obsolete_unsigned_party_balance_pending_request_retired_when_preimage_arrives() {
+    let (base_key, payment_hash, preimage, fixture) = build_expired_received_tlc_fixture(0x77);
+
+    // Queue 200 CKB party-balance request while the expired 50 CKB Received TLC has no preimage.
+    assert!(fixture.build_at(150_000).expect("queue balance").is_none());
+    let (settlement_id, settlement_req) = fixture.pending_request();
+    assert_eq!(
+        settlement_req.content.key_purpose,
+        OnchainKeyPurpose::Settlement
+    );
+
+    // Preimage arrives before the wallet signs the party-balance request.
+    fixture
+        .store
+        .insert_watch_preimage(fixture.node_id.clone(), payment_hash, preimage);
+    assert!(fixture
+        .build_at(150_000)
+        .expect("evict obsolete balance pending request and queue TLC")
+        .is_none());
+
+    let WatchtowerSignerState::External(ext_after) = fixture
+        .store
+        .get_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id)
+    else {
+        panic!("expected external signer state");
+    };
+    assert!(
+        !ext_after.pending_requests.contains_key(&settlement_id),
+        "obsolete unsigned party-balance request must be evicted from pending_requests"
+    );
+    assert_eq!(ext_after.retry_after_ms, 0);
+
+    // `first_pending()` must immediately expose the 50 CKB TLC request.
+    let (_tlc_req_id, tlc_req) = fixture.pending_request();
+    assert_eq!(
+        tlc_req.content.key_purpose,
+        OnchainKeyPurpose::Tlc {
+            commitment_number: 1
+        }
+    );
+
+    // Submitting a signature for the retired balance request ID must be rejected.
+    let funded_balance = fund_pending(&settlement_req);
+    let balance_sig =
+        sign_onchain_request(&base_key, &funded_balance).expect("sign obsolete balance tx");
+    assert!(
+        fixture
+            .submit_with_tx(settlement_id, balance_sig, funded_balance.transaction)
+            .is_err(),
+        "submitting signature for evicted obsolete party-balance request must be rejected"
+    );
+}
+
+#[test]
+fn toctou_preimage_inserted_before_apply_existing_signed_settlement_tx_rejects_under_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct PreimageRacingWatchtowerStore {
+        inner: Store,
+        payment_hash: Hash256,
+        preimage: Hash256,
+        injected: Arc<AtomicBool>,
+    }
+
+    impl WatchtowerStore for PreimageRacingWatchtowerStore {
+        fn get_watch_channels_with_nodes(&self) -> Vec<(NodeId, ChannelData)> {
+            self.inner.get_watch_channels_with_nodes()
+        }
+        fn get_watch_channels_for_node(&self, node_id: &NodeId) -> Vec<ChannelData> {
+            self.inner.get_watch_channels_for_node(node_id)
+        }
+        fn insert_watch_channel(
+            &self,
+            node_id: NodeId,
+            channel_id: Hash256,
+            funding_udt_type_script: Option<Script>,
+            keys: WatchChannelKeys,
+            settlement_data: SettlementData,
+            channel_features: ChannelFeatures,
+        ) -> bool {
+            self.inner.insert_watch_channel(
+                node_id,
+                channel_id,
+                funding_udt_type_script,
+                keys,
+                settlement_data,
+                channel_features,
+            )
+        }
+        fn remove_watch_channel(&self, node_id: NodeId, channel_id: Hash256) -> bool {
+            self.inner.remove_watch_channel(node_id, channel_id)
+        }
+        fn get_watch_channel(&self, node_id: &NodeId, channel_id: &Hash256) -> Option<ChannelData> {
+            self.inner.get_watch_channel(node_id, channel_id)
+        }
+        fn update_revocation(
+            &self,
+            node_id: NodeId,
+            channel_id: Hash256,
+            revocation_data: RevocationData,
+            remote_settlement_data: SettlementData,
+        ) {
+            self.inner.update_revocation(
+                node_id,
+                channel_id,
+                revocation_data,
+                remote_settlement_data,
+            )
+        }
+        fn update_pending_remote_settlement(
+            &self,
+            node_id: NodeId,
+            channel_id: Hash256,
+            commitment_number: u64,
+            pending_remote_settlement_data: SettlementData,
+        ) -> Result<(), String> {
+            self.inner.update_pending_remote_settlement(
+                node_id,
+                channel_id,
+                commitment_number,
+                pending_remote_settlement_data,
+            )
+        }
+        fn get_superseded_remote_settlements(
+            &self,
+            node_id: &NodeId,
+            channel_id: &Hash256,
+        ) -> Vec<SettlementData> {
+            self.inner
+                .get_superseded_remote_settlements(node_id, channel_id)
+        }
+        fn update_local_settlement(
+            &self,
+            node_id: NodeId,
+            channel_id: Hash256,
+            local_settlement_data: SettlementData,
+        ) {
+            self.inner
+                .update_local_settlement(node_id, channel_id, local_settlement_data)
+        }
+        fn insert_watch_preimage(&self, node_id: NodeId, payment_hash: Hash256, preimage: Hash256) {
+            self.inner
+                .insert_watch_preimage(node_id, payment_hash, preimage)
+        }
+        fn remove_watch_preimage(&self, node_id: NodeId, payment_hash: Hash256) {
+            self.inner.remove_watch_preimage(node_id, payment_hash)
+        }
+        fn get_watchtower_signer(
+            &self,
+            node_id: &NodeId,
+            channel_id: &Hash256,
+        ) -> WatchtowerSignerState {
+            self.inner.get_watchtower_signer(node_id, channel_id)
+        }
+        fn put_watchtower_signer(
+            &self,
+            node_id: &NodeId,
+            channel_id: &Hash256,
+            state: WatchtowerSignerState,
+        ) {
+            self.inner.put_watchtower_signer(node_id, channel_id, state)
+        }
+        fn update_watchtower_signer<R, E>(
+            &self,
+            node_id: &NodeId,
+            channel_id: &Hash256,
+            update: impl FnOnce(&mut WatchtowerSignerState) -> Result<R, E>,
+        ) -> Result<R, E> {
+            if !self.injected.swap(true, Ordering::SeqCst) {
+                // Simulate a concurrent preimage arrival between the off-lock `verify_finalized`
+                // check and `apply_existing_signed_settlement_tx` acquiring the write lock.
+                self.inner
+                    .insert_watch_preimage(node_id.clone(), self.payment_hash, self.preimage);
+            }
+            self.inner
+                .update_watchtower_signer(node_id, channel_id, update)
+        }
+        fn watchtower_external_signing_stats(&self, node_id: &NodeId) -> (usize, usize, u64) {
+            self.inner.watchtower_external_signing_stats(node_id)
+        }
+        fn get_watch_preimage(&self, node_id: &NodeId, payment_hash: &Hash256) -> Option<Hash256> {
+            self.inner.get_watch_preimage(node_id, payment_hash)
+        }
+        fn insert_onchain_tlc_settlement(
+            &self,
+            node_id: &NodeId,
+            channel_id: &Hash256,
+            tlc_id: TLCId,
+            settlement: crate::fiber::onchain_tlc_reconcile::OnChainTlcSettlement,
+        ) {
+            self.inner
+                .insert_onchain_tlc_settlement(node_id, channel_id, tlc_id, settlement)
+        }
+        fn get_onchain_tlc_settlement(
+            &self,
+            node_id: &NodeId,
+            channel_id: &Hash256,
+            tlc_id: TLCId,
+            payment_hash: &Hash256,
+        ) -> Option<crate::fiber::onchain_tlc_reconcile::OnChainTlcSettlement> {
+            self.inner
+                .get_onchain_tlc_settlement(node_id, channel_id, tlc_id, payment_hash)
+        }
+    }
+
+    let (base_key, payment_hash, preimage, fixture) = build_expired_received_tlc_fixture(0x88);
+
+    assert!(fixture.build_at(150_000).expect("queue balance").is_none());
+    let (settlement_id, settlement_req) = fixture.pending_request();
+    assert_eq!(
+        settlement_req.content.key_purpose,
+        OnchainKeyPurpose::Settlement
+    );
+    let funded_balance = fund_pending(&settlement_req);
+    sign_and_submit_funded(
+        &fixture,
+        settlement_id,
+        &base_key,
+        OnchainKeyPurpose::Settlement,
+        &funded_balance.transaction,
+    );
+
+    let racing_store = PreimageRacingWatchtowerStore {
+        inner: fixture.store.clone(),
+        payment_hash,
+        preimage,
+        injected: Arc::new(AtomicBool::new(false)),
+    };
+    let signer = LocalSigner::new(secp256k1::SecretKey::from_slice(&[21; 32]).expect("fee key"));
+    let built = build_settlement_tx(
+        &fixture.events,
+        fixture.cell.clone(),
+        EpochNumberWithFraction::new(10, 0, 1),
+        EpochNumberWithFraction::new(14, 0, 1),
+        150_000,
+        &fixture.node_id,
+        fixture.for_remote,
+        fixture.channel.clone(),
+        &fixture.channel.remote_settlement_data,
+        fixture.witness.clone(),
+        &fixture.tracked,
+        &signer,
+        &mut FeeCells,
+        &racing_store,
+    )
+    .expect("TOCTOU race must not return Err");
+
+    assert!(
+        built.is_none(),
+        "under-lock recheck must reject signed party-balance tx after concurrent preimage insert"
+    );
+    let WatchtowerSignerState::External(ext_after) = fixture
+        .store
+        .get_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id)
+    else {
+        panic!("expected external signer state");
+    };
+    assert!(
+        ext_after.last_applied.is_none(),
+        "last_applied must remain None when under-lock verify_finalized rejects the signed tx"
+    );
+    assert!(
+        !ext_after.signed_signatures.contains_key(&settlement_id),
+        "stale signed party-balance entry must be evicted under lock on non-transient rejection"
+    );
+    assert_eq!(
+        ext_after.retry_after_ms, 0,
+        "evicting stale signed entry under lock must not arm retry backoff"
+    );
+}
+
+#[test]
+fn concurrent_mixed_signed_entries_in_build_signed_settlement_tx_skips_bad_and_applies_good() {
+    let fixture = Fixture::new(true, false, true, false);
+    assert!(fixture.build_at(50_000).expect("queue template").is_none());
+    let (_req_id, req) = fixture.pending_request();
+
+    let good_content = fund_pending(&req);
+    let good_sig = sign_onchain_request(&fixture.tlc_key, &good_content).expect("sign good tx");
+    let good_id = Hash256::from([0x02; 32]);
+
+    // Craft `bad_id` (`0x01..`, sorts before `good_id`) that passes `same_unlock` and
+    // `validate_and_normalize_external_funding_watchtower_tx`, but fails finalized
+    // `CheckedTx::verify_settlement` due to an all-zero unlock signature.
+    let bad_tx = fund_wallet_tx(
+        &req.content.transaction,
+        OutPoint::new(Byte32::from([0xbb; 32]), 0),
+        0,
+        test_custom_payout_lock(),
+        &[0xde, 0xad],
+    );
+    assert!(
+        fiber_types::validate_and_normalize_external_funding_watchtower_tx(
+            &req.content.transaction,
+            &bad_tx,
+            req.required_expiry_since,
+            None,
+        )
+        .is_ok(),
+        "bad_tx must pass external-funding validation so verify_finalized is what rejects it"
+    );
+    let bad_content = OnchainSigningContent {
+        key_purpose: req.content.key_purpose,
+        transaction: bad_tx,
+    };
+    let bad_sig = [0u8; 65];
+    let bad_id = Hash256::from([0x01; 32]);
+
+    fixture
+        .store
+        .update_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id, |state| {
+            if let WatchtowerSignerState::External(ext) = state {
+                ext.pending_requests.clear();
+                ext.signed_signatures.insert(
+                    bad_id,
+                    fiber_types::SignedWatchtowerRequest {
+                        content: bad_content.clone(),
+                        signature: bad_sig,
+                        created_at_ms: 50_000,
+                    },
+                );
+                ext.signed_signatures.insert(
+                    good_id,
+                    fiber_types::SignedWatchtowerRequest {
+                        content: good_content.clone(),
+                        signature: good_sig,
+                        created_at_ms: 50_000,
+                    },
+                );
+            }
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap();
+
+    let cell_output: CellOutput = fixture.cell.output.clone().into();
+    let input_data = fixture
+        .cell
+        .output_data
+        .as_ref()
+        .map(|d| d.as_bytes())
+        .unwrap_or(&[]);
+    let verify_finalized = |tx: TransactionView| {
+        CheckedTx::verify_settlement(
+            tx,
+            SettlementTxInvariantContext {
+                for_remote: fixture.for_remote,
+                current_time: 50_000,
+                expected_pending_tlc_count: fixture.tracked.len(),
+                input_output: &cell_output,
+                input_data,
+                has_verified_preimage: |i: usize| {
+                    fixture.tracked.get(i).is_some_and(|tlc| {
+                        verified_watch_preimage(&fixture.store, &fixture.node_id, tlc).is_some()
+                    })
+                },
+            },
+        )
+    };
+    let signer = LocalSigner::new(secp256k1::SecretKey::from_slice(&[21; 32]).expect("fee key"));
+    let built = build_signed_settlement_tx(
+        &fixture.events,
+        &fixture.store,
+        &fixture.node_id,
+        fixture.channel.channel_id,
+        req.content.transaction.clone().into_view(),
+        req.content.key_purpose,
+        true,
+        None,
+        &signer,
+        None,
+        req.required_expiry_since,
+        verify_finalized,
+    )
+    .expect("mixed signed entries must not return Err")
+    .expect("must skip bad_id and return good_id tx");
+
+    let good_tx = built.into_tx();
+    assert_applied_signature(&good_tx, &good_content, &fixture.tlc_key);
+    let WatchtowerSignerState::External(ext_after) = fixture
+        .store
+        .get_watchtower_signer(&fixture.node_id, &fixture.channel.channel_id)
+    else {
+        panic!("expected external signer state");
+    };
+    assert_eq!(
+        ext_after.last_applied.as_ref().map(|a| a.request_id),
+        Some(good_id),
+        "last_applied must record good_id after skipping bad_id"
+    );
 }
