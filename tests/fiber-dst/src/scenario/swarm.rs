@@ -335,6 +335,7 @@ pub(super) struct InWaveChaosScheduler {
     hot_link: Option<(usize, usize)>,
     hot_ramp_ticks: usize,
     update_state: InWaveUpdateState,
+    update_cycles_done: u8,
     disabled_channels: BTreeSet<(usize, Hash256)>,
     offer_state: InWaveOfferState,
     conflict_rpc_state: InWaveConflictRpcState,
@@ -369,6 +370,7 @@ impl InWaveChaosScheduler {
             update_state: InWaveUpdateState::Idle {
                 next_tick: update_tick,
             },
+            update_cycles_done: 0,
             disabled_channels: BTreeSet::new(),
             offer_state: InWaveOfferState::Idle {
                 next_tick: offer_tick,
@@ -1708,7 +1710,14 @@ impl InWaveChaosScheduler {
                         "in-wave chaos UpdateChannel passed {}->{} ch={channel}",
                         NAMES[sender], NAMES[receiver]
                     ));
-                    InWaveUpdateState::Done
+                    self.update_cycles_done = self.update_cycles_done.saturating_add(1);
+                    if self.update_cycles_done < 3 {
+                        InWaveUpdateState::Idle {
+                            next_tick: tick + 80,
+                        }
+                    } else {
+                        InWaveUpdateState::Done
+                    }
                 }
                 Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => InWaveUpdateState::Idle {
                     next_tick: tick + 5,
@@ -2735,6 +2744,20 @@ impl Driver {
             });
             let throttle_extreme_poll = payments.len() > 256 && prev_pending > 64;
             let ultra_large = payments.len() > 1000 && prev_pending > 128;
+            let raw_stores: Vec<Option<fnn::store::Store>> = (0..self.runtime.peers.len())
+                .map(|n| {
+                    self.runtime
+                        .node_available(n)
+                        .then(|| self.runtime.store(n).ok())
+                        .flatten()
+                })
+                .collect();
+            let cached_stores: Vec<
+                Option<crate::oracle::CachedChannelStore<'_, fnn::store::Store>>,
+            > = raw_stores
+                .iter()
+                .map(|opt| opt.as_ref().map(crate::oracle::CachedChannelStore::new))
+                .collect();
             for (idx, (payment, completed)) in payments.iter_mut().zip(&mut completed).enumerate() {
                 self.observe_hold_reply(payment);
                 if *completed {
@@ -2994,7 +3017,16 @@ impl Driver {
                         | Admission::Submitted(_)
                 );
                 let status_pending = match session {
-                    Some(session) => !self.swarm_status(payment, &session)?.is_final(),
+                    Some(session) => {
+                        let status = if let Some(cached) =
+                            cached_stores.get(payment.order.from).and_then(|c| c.as_ref())
+                        {
+                            session.effective_status(cached)
+                        } else {
+                            self.swarm_status(payment, &session)?
+                        };
+                        !status.is_final()
+                    }
                     None => {
                         matches!(payment.admission, Admission::Accepted)
                             || (matches!(payment.admission, Admission::ReplyLost)
@@ -3378,7 +3410,8 @@ impl Driver {
 
     fn next_expiring_hold_tlc_target(&self, payments: &[Payment]) -> Option<u64> {
         let now = self.clock_ms();
-        let mut target: Option<u64> = None;
+        let mut by_receiver: std::collections::BTreeMap<usize, BTreeSet<Hash256>> =
+            std::collections::BTreeMap::new();
         for payment in payments {
             if !matches!(
                 payment.order.hold,
@@ -3389,20 +3422,44 @@ impl Driver {
             ) {
                 continue;
             }
-            let Ok(store) = self.runtime.store(payment.order.to) else {
+            by_receiver
+                .entry(payment.order.to)
+                .or_default()
+                .insert(payment.hash);
+        }
+        let mut target: Option<u64> = None;
+        let half_safety = fnn::fiber::config::MIN_TLC_EXPIRY_DELTA / 2;
+        for (receiver, mut hashes) in by_receiver {
+            let Ok(store) = self.runtime.store(receiver) else {
                 continue;
             };
+            hashes.retain(|h| {
+                !matches!(
+                    store.get_invoice_status(h),
+                    Some(
+                        CkbInvoiceStatus::Paid
+                            | CkbInvoiceStatus::Cancelled
+                            | CkbInvoiceStatus::Expired
+                    )
+                )
+            });
+            if hashes.is_empty() {
+                continue;
+            }
             for state in store.get_all_channel_states() {
-                if !state.is_ready() {
+                if !matches!(
+                    state.state,
+                    fnn::fiber::ChannelState::ChannelReady
+                        | fnn::fiber::ChannelState::ShuttingDown(_)
+                ) {
                     continue;
                 }
                 // `2/3 * commitment_delay_epoch > MIN_TLC_EXPIRY_DELTA` (see `fiber/config.rs`),
                 // so `tlc.expiry - MIN_TLC_EXPIRY_DELTA / 2` lands strictly inside the receiver's
                 // off-chain `ExpiryTooSoon` maintenance window without crossing `tlc.expiry`
                 // (where the sender would force-close).
-                let half_safety = fnn::fiber::config::MIN_TLC_EXPIRY_DELTA / 2;
                 for tlc in state.tlc_state.get_committed_received_tlcs() {
-                    if tlc.payment_hash == payment.hash && tlc.forwarding_tlc.is_none() {
+                    if hashes.contains(&tlc.payment_hash) && tlc.forwarding_tlc.is_none() {
                         let wake_at = tlc.expiry.saturating_sub(half_safety);
                         if wake_at > now {
                             target = Some(target.map_or(wake_at, |cur| cur.min(wake_at)));

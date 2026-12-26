@@ -518,6 +518,8 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
     fn cell_collector(&self) -> Box<dyn CellCollector + Send> {
         Box::new(SimulatedFeeCollector {
             state: self.state.clone(),
+            clock: self.clock.clone(),
+            access: self.access.clone(),
             locked: BTreeSet::new(),
         })
     }
@@ -727,29 +729,33 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
                 tx,
                 Some(&self.signer_privkey),
             )
-            .map_err(|err| {
-                let msg = err.to_string();
-                if msg.contains("already consumed")
-                    || msg.contains("already spent")
-                    || msg.contains("Unknown")
-                {
-                    let rpc_err = serde_json::from_value(serde_json::json!({
-                        "code": -301,
-                        "message": format!("TransactionFailedToResolve: {msg}"),
-                    }))
-                    .expect("valid jsonrpc Error");
-                    RpcError::Rpc(rpc_err)
-                } else {
-                    err
-                }
-            })?;
+            .map_err(map_submit_error_301)?;
         Ok(committed.hash().into())
+    }
+}
+
+fn map_submit_error_301(err: RpcError) -> RpcError {
+    let msg = err.to_string();
+    if msg.contains("already consumed")
+        || msg.contains("already spent")
+        || msg.contains("Unknown")
+    {
+        let rpc_err = serde_json::from_value(serde_json::json!({
+            "code": -301,
+            "message": format!("TransactionFailedToResolve: {msg}"),
+        }))
+        .expect("valid jsonrpc Error");
+        RpcError::Rpc(rpc_err)
+    } else {
+        err
     }
 }
 
 #[derive(Clone)]
 struct SimulatedFeeCollector {
     state: Arc<RwLock<MockChainState>>,
+    clock: Arc<SimulatedChainClock>,
+    access: SimulatedChainAccess,
     locked: BTreeSet<OutPoint>,
 }
 
@@ -770,7 +776,15 @@ impl CellCollector for SimulatedFeeCollector {
     ) -> Result<(Vec<LiveCell>, u64), CellCollectorError> {
         let mut selected = Vec::new();
         let mut capacity = 0u64;
-        for cell in live_cells(&self.state.read().unwrap()) {
+        let lag = self.access.indexer_lag_blocks();
+        let state = self.state.read().unwrap();
+        let candidates = if lag > 0 {
+            let visible_tip = self.clock.tip().number().saturating_sub(lag);
+            live_cells_as_of(&state, visible_tip)
+        } else {
+            live_cells(&state)
+        };
+        for cell in candidates {
             if self.locked.contains(&cell.out_point) || !query.match_cell(&cell, u64::MAX) {
                 continue;
             }
@@ -839,6 +853,7 @@ impl CellDepResolver for SimulatedCellDepResolver {
 pub(crate) struct SimulatedHeaderDepResolver {
     state: Arc<RwLock<MockChainState>>,
     clock: Arc<SimulatedChainClock>,
+    access: SimulatedChainAccess,
 }
 
 #[async_trait::async_trait]
@@ -858,18 +873,30 @@ impl HeaderDepResolver for SimulatedHeaderDepResolver {
     }
 
     fn resolve_by_tx(&self, tx_hash: &Byte32) -> Result<Option<ChainHeader>, anyhow::Error> {
+        let lag = self.access.indexer_lag_blocks();
+        let visible_tip = (lag > 0).then(|| self.clock.tip().number().saturating_sub(lag));
         let state = self.state.read().unwrap();
         let hash: Hash256 = tx_hash.clone().into();
         let Some(record) = state.txs.get(&hash) else {
             return Ok(None);
         };
         match record.tx_status {
-            TxStatus::Committed(number, _, _) => Ok(Some(self.clock.header(number))),
+            TxStatus::Committed(number, _, _) => {
+                if visible_tip.is_some_and(|vtip| number > vtip) {
+                    Ok(None)
+                } else {
+                    Ok(Some(self.clock.header(number)))
+                }
+            }
             _ => Ok(None),
         }
     }
 
     fn resolve_by_number(&self, number: u64) -> Result<Option<ChainHeader>, anyhow::Error> {
+        let lag = self.access.indexer_lag_blocks();
+        if lag > 0 && number > self.clock.tip().number().saturating_sub(lag) {
+            return Ok(None);
+        }
         Ok(Some(self.clock.header(number)))
     }
 }
@@ -879,6 +906,7 @@ impl HeaderDepResolver for SimulatedHeaderDepResolver {
 pub(crate) struct SimulatedTxDepProvider {
     state: Arc<RwLock<MockChainState>>,
     clock: Arc<SimulatedChainClock>,
+    access: SimulatedChainAccess,
 }
 
 #[async_trait::async_trait]
@@ -922,22 +950,38 @@ impl TransactionDependencyProvider for SimulatedTxDepProvider {
         &self,
         tx_hash: &Byte32,
     ) -> Result<TransactionView, TransactionDependencyError> {
+        let lag = self.access.indexer_lag_blocks();
+        let visible_tip = (lag > 0).then(|| self.clock.tip().number().saturating_sub(lag));
         let state = self.state.read().unwrap();
         let hash: Hash256 = tx_hash.clone().into();
         state
             .txs
             .get(&hash)
+            .filter(|resp| {
+                !matches!(
+                    resp.tx_status,
+                    TxStatus::Committed(block, _, _) if visible_tip.is_some_and(|vtip| block > vtip)
+                )
+            })
             .and_then(|resp| resp.transaction.clone())
             .ok_or_else(|| TransactionDependencyError::NotFound(format!("tx {hash}")))
     }
 
     fn get_cell(&self, out_point: &OutPoint) -> Result<CellOutput, TransactionDependencyError> {
+        let lag = self.access.indexer_lag_blocks();
+        let visible_tip = (lag > 0).then(|| self.clock.tip().number().saturating_sub(lag));
         let state = self.state.read().unwrap();
         let hash: Hash256 = out_point.tx_hash().into();
         let idx: u32 = out_point.index().unpack();
         state
             .txs
             .get(&hash)
+            .filter(|resp| {
+                !matches!(
+                    resp.tx_status,
+                    TxStatus::Committed(block, _, _) if visible_tip.is_some_and(|vtip| block > vtip)
+                )
+            })
             .and_then(|resp| resp.transaction.as_ref())
             .and_then(|tx| tx.outputs().get(idx as usize))
             .ok_or_else(|| TransactionDependencyError::NotFound(format!("cell {out_point}")))
@@ -947,12 +991,20 @@ impl TransactionDependencyProvider for SimulatedTxDepProvider {
         &self,
         out_point: &OutPoint,
     ) -> Result<ckb_types::bytes::Bytes, TransactionDependencyError> {
+        let lag = self.access.indexer_lag_blocks();
+        let visible_tip = (lag > 0).then(|| self.clock.tip().number().saturating_sub(lag));
         let state = self.state.read().unwrap();
         let hash: Hash256 = out_point.tx_hash().into();
         let idx: u32 = out_point.index().unpack();
         state
             .txs
             .get(&hash)
+            .filter(|resp| {
+                !matches!(
+                    resp.tx_status,
+                    TxStatus::Committed(block, _, _) if visible_tip.is_some_and(|vtip| block > vtip)
+                )
+            })
             .and_then(|resp| resp.transaction.as_ref())
             .and_then(|tx| tx.outputs_data().get(idx as usize))
             .map(|d| d.raw_data())
@@ -960,16 +1012,26 @@ impl TransactionDependencyProvider for SimulatedTxDepProvider {
     }
 
     fn get_header(&self, block_hash: &Byte32) -> Result<ChainHeader, TransactionDependencyError> {
+        let lag = self.access.indexer_lag_blocks();
+        let visible_tip = (lag > 0).then(|| self.clock.tip().number().saturating_sub(lag));
         let state = self.state.read().unwrap();
         let target: H256 = block_hash.unpack();
         for record in state.txs.values() {
             if let TxStatus::Committed(number, ref hash, _) = record.tx_status {
                 if hash == &target {
+                    if visible_tip.is_some_and(|vtip| number > vtip) {
+                        return Err(TransactionDependencyError::NotFound(format!(
+                            "header {block_hash}"
+                        )));
+                    }
                     return Ok(self.clock.header(number));
                 }
             }
         }
-        Ok(self.clock.tip())
+        Ok(match visible_tip {
+            Some(vtip) => self.clock.header(vtip),
+            None => self.clock.tip(),
+        })
     }
 
     fn get_block_extension(
@@ -986,6 +1048,7 @@ impl TransactionDependencyProvider for SimulatedTxDepProvider {
 pub(crate) struct SimulatedNodeCellCollector {
     state: Arc<RwLock<MockChainState>>,
     clock: Arc<SimulatedChainClock>,
+    access: SimulatedChainAccess,
     auto_topup: Arc<std::sync::atomic::AtomicBool>,
     locked: BTreeSet<OutPoint>,
 }
@@ -1078,7 +1141,15 @@ impl CellCollector for SimulatedNodeCellCollector {
         self.maybe_topup(query);
         let mut selected = Vec::new();
         let mut capacity = 0u64;
-        for cell in live_cells(&self.state.read().unwrap()) {
+        let lag = self.access.indexer_lag_blocks();
+        let state = self.state.read().unwrap();
+        let candidates = if lag > 0 {
+            let visible_tip = self.clock.tip().number().saturating_sub(lag);
+            live_cells_as_of(&state, visible_tip)
+        } else {
+            live_cells(&state)
+        };
+        for cell in candidates {
             if self.locked.contains(&cell.out_point) || !query.match_cell(&cell, u64::MAX) {
                 continue;
             }
@@ -1168,6 +1239,7 @@ impl SimulatedCkbActorBackend for SimulatedNodeCkbBackend {
         Box::new(SimulatedHeaderDepResolver {
             state: self.state.clone(),
             clock: self.clock.clone(),
+            access: self.access.clone(),
         })
     }
 
@@ -1175,6 +1247,7 @@ impl SimulatedCkbActorBackend for SimulatedNodeCkbBackend {
         Box::new(SimulatedNodeCellCollector {
             state: self.state.clone(),
             clock: self.clock.clone(),
+            access: self.access.clone(),
             auto_topup: self.auto_topup.clone(),
             locked: BTreeSet::new(),
         })
@@ -1184,11 +1257,18 @@ impl SimulatedCkbActorBackend for SimulatedNodeCkbBackend {
         Box::new(SimulatedTxDepProvider {
             state: self.state.clone(),
             clock: self.clock.clone(),
+            access: self.access.clone(),
         })
     }
 
     fn is_cell_spent_sync(&self, out_point: &OutPoint) -> bool {
         let state = self.state.read().unwrap();
+        let lag = self.access.indexer_lag_blocks();
+        if lag > 0 {
+            let visible_tip = self.clock.tip().number().saturating_sub(lag);
+            return cell_spent_by_block(&state, out_point, visible_tip)
+                || confirmed_cell(&state, out_point).is_none_or(|c| c.block_number > visible_tip);
+        }
         state.cell_status.get(out_point) == Some(&CellStatus::Consumed)
             || confirmed_cell(&state, out_point).is_none()
     }
@@ -1202,5 +1282,6 @@ impl SimulatedCkbActorBackend for SimulatedNodeCkbBackend {
                 Some(&self.node_privkey),
             )
             .map(|_| ())
+            .map_err(map_submit_error_301)
     }
 }

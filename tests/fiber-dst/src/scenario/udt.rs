@@ -769,17 +769,20 @@ impl Driver {
             match fc_rng.random_range(0..4u8) {
                 0 => {
                     self.udt_force_close_watchtower_settlement_on(seed ^ 0x5345_4544, a, relay)?;
+                    self.udt_coop_shutdown_on(&ch_ab)?;
                 }
                 1 => {
                     self.udt_multihop_force_close_reorg_on(seed ^ 0x5345_4545, a, relay, dst)?;
+                    self.udt_coop_shutdown_on(&ch_ab)?;
                 }
                 2 => {
-                    // Deferred to end of `random` (after all node-restart probes) so the
-                    // out-of-band cheater channel is never put into `reestablishing` by a
-                    // subsequent crash/restart of `a`.
+                    // Breach on `(a, b)` is deferred to end of `random`; also exercise coop close
+                    // on the second hop `&ch_bd` now so every seed runs 2 UDT close variants.
+                    self.udt_coop_shutdown_on(&ch_bd)?;
                 }
                 _ => {
                     self.udt_coop_shutdown_on(&ch_ab)?;
+                    self.udt_force_close_watchtower_settlement_on(seed ^ 0x5345_4546, a, relay)?;
                 }
             }
         }

@@ -512,7 +512,10 @@ impl Driver {
                 }
                 let hot_edge = if matches!(
                     concurrency_tier,
-                    ConcurrencyTier::High | ConcurrencyTier::Burst | ConcurrencyTier::Extreme
+                    ConcurrencyTier::Normal
+                        | ConcurrencyTier::High
+                        | ConcurrencyTier::Burst
+                        | ConcurrencyTier::Extreme
                 ) {
                     edges
                         .iter()
@@ -520,6 +523,13 @@ impl Driver {
                             self.runtime
                                 .channel(e.sender, &e.channel)
                                 .is_some_and(|st| st.get_local_balance() >= FUNDING_AMOUNT / 2)
+                                && (concurrency_tier != ConcurrencyTier::Normal
+                                    || self
+                                        .runtime
+                                        .channel(e.receiver, &e.channel)
+                                        .is_some_and(|st| {
+                                            st.get_local_balance() >= FUNDING_AMOUNT / 2
+                                        }))
                         })
                         .min_by_key(|e| {
                             (
@@ -550,7 +560,9 @@ impl Driver {
                 };
                 let hot_link = hot_edge.as_ref().map(|(u, v, ..)| link(*u, *v));
                 let hot_fwd_count = hot_edge.as_ref().map_or(0, |(_, _, ch_cnt, _, outpoint)| {
-                    if outpoint.is_some() {
+                    if concurrency_tier == ConcurrencyTier::Normal {
+                        14
+                    } else if outpoint.is_some() {
                         fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize + 15
                     } else {
                         fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize * ch_cnt + 25
@@ -559,6 +571,8 @@ impl Driver {
                 let hot_rev_count = hot_edge.as_ref().map_or(0, |(_, _, ch_cnt, bidir, outpoint)| {
                     if !*bidir {
                         0
+                    } else if concurrency_tier == ConcurrencyTier::Normal {
+                        14
                     } else if outpoint.is_some() {
                         16
                     } else {
@@ -597,7 +611,10 @@ impl Driver {
                         // Pin all hot-edge orders (140 forward + 16 reverse) to the single
                         // `hot_outpoint` so `MAX_TLC_NUMBER_IN_FLIGHT = 125` and bidirectional
                         // >=10/<>=10 TLC saturation both fire reliably regardless of `ch_cnt`.
-                        let (from, to) = if bidir && hot_rev_sent < hot_rev_count && index % 8 == 7
+                        let (from, to) = if bidir
+                            && hot_rev_sent < hot_rev_count
+                            && ((concurrency_tier == ConcurrencyTier::Normal && index % 2 == 1)
+                                || (concurrency_tier != ConcurrencyTier::Normal && index % 8 == 7))
                         {
                             hot_rev_sent += 1;
                             (hot_to, hot_from)
@@ -1214,15 +1231,17 @@ impl Driver {
                     lsp_state,
                     topology.nodes,
                 )?;
-                // Exercise UDT multi-hop channels, relay crash recovery, and hold-invoice cancel
-                // on the same seeded topology without perturbing earlier CKB RNG streams.
-                let _udt = self.run_udt_multihop_workload(seed, [a, b, d], true)?;
-                if StdRng::seed_from_u64(seed ^ 0x7564_745f_6663_7365).random_range(0..4u8) == 2 {
-                    udt_deferred_breach_pair = Some((a, b));
-                }
             }
             let public_nodes: Vec<usize> = (0..topology.nodes).collect();
             self.verify_lsp_indexes(&public_nodes, &lsp_state.tenant_ids)?;
+        }
+        if continuous {
+            // Exercise UDT multi-hop channels, relay crash recovery, hold-invoice cancel, and 2
+            // close variants unconditionally on every continuous seed (independent of LSP flag).
+            let _udt = self.run_udt_multihop_workload(seed, [a, b, d], true)?;
+            if StdRng::seed_from_u64(seed ^ 0x7564_745f_6663_7365).random_range(0..4u8) == 2 {
+                udt_deferred_breach_pair = Some((a, b));
+            }
         }
         if continuous {
             let mut post_rng = StdRng::seed_from_u64(seed ^ 0x0072_6576_6965_7731);
@@ -1279,6 +1298,7 @@ impl Driver {
             )?;
             self.run_random_adversarial_gossip_chaos(seed)?;
             self.run_random_bug20_preimage_oracle_probe(seed, &edges)?;
+            self.run_random_bug28_and_bug29_mpp_probes(seed, topology.core)?;
             self.run_random_network_types_chaos(seed, topology, &edges)?;
             self.run_seeded_cch_chaos_probe(seed)?;
             self.run_seeded_gossip_stale_spent_chaos_probe(seed)?;

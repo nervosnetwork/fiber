@@ -124,7 +124,9 @@ fn active_label_category(label: &str) -> Option<FaultCategory> {
     }
     match label {
         "crash" => Some(FaultCategory::Crash),
-        "partition" | "eclipse-partition" => Some(FaultCategory::Partition),
+        "partition" | "eclipse-partition" | "nontransitive-partition" => {
+            Some(FaultCategory::Partition)
+        }
         "mailbox" | "mailbox-actor" => Some(FaultCategory::Mailbox),
         "chain-fault" | "opening-chain-timeout" => Some(FaultCategory::Chain),
         _ => Some(FaultCategory::NetworkFrame),
@@ -635,7 +637,7 @@ impl Chaos {
             && !self
                 .active
                 .iter()
-                .any(|w| w.target == Target::Link(link.0, link.1))
+                .any(|w| w.target.touches_unordered_link(link.0, link.1))
         {
             if let Some(rng) = self.eclipse_rng.as_mut() {
                 if rng.random_ratio(1, 3) {
@@ -750,10 +752,10 @@ impl Chaos {
             return None;
         }
         if category == FaultCategory::Watchtower
-            && self
-                .active
-                .iter()
-                .any(|a| a.target == Target::Node(node) && a.label.starts_with("tower-rpc"))
+            && self.active.iter().any(|a| {
+                a.target == Target::Node(node)
+                    && (a.label.starts_with("tower-rpc") || a.label == "tower-partition")
+            })
         {
             return None;
         }
@@ -2317,14 +2319,21 @@ impl Chaos {
                 Ok(false)
             }
             FaultCategory::Partition => {
-                if self.launched >= 1
-                    && self
+                if self.launched >= 1 {
+                    let roll = self
                         .eclipse_rng
                         .as_mut()
-                        .is_some_and(|rng| rng.random_ratio(1, 3))
-                    && self.launch_eclipse_partition(harness, coverage, now)?
-                {
-                    return Ok(true);
+                        .map(|rng| rng.random_range(0..6u8));
+                    if matches!(roll, Some(0..=1))
+                        && self.launch_eclipse_partition(harness, coverage, now)?
+                    {
+                        return Ok(true);
+                    }
+                    if matches!(roll, Some(2))
+                        && self.launch_nontransitive_partition(harness, coverage, now)?
+                    {
+                        return Ok(true);
+                    }
                 }
                 self.launch_legacy_action(2, harness, coverage, now)
             }
@@ -2651,7 +2660,12 @@ impl Chaos {
         coverage.arm(format!("chaos:{label}"));
         let target = if matches!(
             fault,
-            Fault::Disconnect(..) | Fault::Partition { one_way: false, .. }
+            Fault::Disconnect(..)
+                | Fault::Partition { one_way: false, .. }
+                | Fault::Tcp {
+                    fault: TcpFault::Dial,
+                    ..
+                }
         ) {
             Target::Link(a, b)
         } else {
@@ -2799,6 +2813,7 @@ impl Chaos {
             .iter()
             .filter(|active| {
                 active.label.starts_with("tower-rpc")
+                    || active.label == "tower-partition"
                     || active.label == "watchtower-sqlite"
                     || active.label == "watchtower-chain"
             })
@@ -2881,9 +2896,10 @@ impl Chaos {
                 .any(|a| a.target == Target::Node(srv) && a.label == "watchtower-sqlite")
         };
         let has_rpc_on = |node: usize| {
-            self.active
-                .iter()
-                .any(|a| a.target == Target::Node(node) && a.label.starts_with("tower-rpc"))
+            self.active.iter().any(|a| {
+                a.target == Target::Node(node)
+                    && (a.label.starts_with("tower-rpc") || a.label == "tower-partition")
+            })
         };
         let server_candidates: Vec<usize> = if shared_external {
             if !has_sqlite_on(0)
@@ -2956,8 +2972,10 @@ impl Chaos {
                 5 => DiskFault::ReadIo,
                 _ => DiskFault::SyncIo,
             };
-            let wt_batch = if matches!(wt_fault, DiskFault::Busy | DiskFault::Locked)
-                || rng.random_bool(0.5)
+            let wt_batch = if matches!(
+                wt_fault,
+                DiskFault::Busy | DiskFault::Locked | DiskFault::ReadIo
+            ) || rng.random_bool(0.5)
             {
                 None
             } else {
@@ -3259,7 +3277,7 @@ impl Chaos {
                             && !self
                                 .active
                                 .iter()
-                                .any(|window| window.target == Target::Link(a, b))
+                                .any(|window| window.target.touches_unordered_link(a, b))
                     });
                     all_eligible.then_some((hub, incident))
                 })
@@ -3313,6 +3331,80 @@ impl Chaos {
         Ok(true)
     }
 
+    /// Partial non-transitive partition: partition a single edge `(u, v)` (bidirectional or
+    /// one-way) while verifying a live bridge node `w` keeps both `(u, w)` and `(w, v)` up so
+    /// gossip/routing/onion traffic still bridges across the split.
+    fn launch_nontransitive_partition(
+        &mut self,
+        harness: &mut Harness,
+        coverage: &crate::oracle::CoverageTracker,
+        now: Duration,
+    ) -> Result<bool> {
+        let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
+        for &(a, b) in harness.links.keys() {
+            if a >= b
+                || !harness.link(a, b)
+                || self.protected_open == Some((a, b))
+                || self.protected_node == Some(a)
+                || self.protected_node == Some(b)
+                || !self.node_can_fault_for(harness, a, FaultCategory::Partition)
+                || !self.node_can_fault_for(harness, b, FaultCategory::Partition)
+                || self
+                    .active
+                    .iter()
+                    .any(|w| w.target.touches_unordered_link(a, b))
+            {
+                continue;
+            }
+            let bridge = (0..harness.peers.len()).find(|&w| {
+                w != a
+                    && w != b
+                    && harness.node_available(w)
+                    && harness.links.contains_key(&(a, w))
+                    && harness.links.contains_key(&(b, w))
+                    && harness.link(a, w)
+                    && harness.link(b, w)
+                    && !self
+                        .active
+                        .iter()
+                        .any(|win| win.target.touches_unordered_link(a.min(w), a.max(w)))
+                    && !self
+                        .active
+                        .iter()
+                        .any(|win| win.target.touches_unordered_link(b.min(w), b.max(w)))
+            });
+            if let Some(w) = bridge {
+                candidates.push((a, b, w));
+            }
+        }
+        let Some(rng) = self.eclipse_rng.as_mut() else {
+            return Ok(false);
+        };
+        let Some((a, b, bridge)) = candidates.into_iter().choose(rng) else {
+            return Ok(false);
+        };
+        let one_way = rng.random_bool(0.5);
+        let (from, to) = if rng.random() { (a, b) } else { (b, a) };
+        let length = rng.random_range(250..=500);
+        harness.note(format_args!(
+            "chaos nontransitive-partition {}->{} bridge={} one_way={one_way} duration={length}ms",
+            NAMES[from], NAMES[to], NAMES[bridge]
+        ));
+        coverage.arm("chaos:nontransitive-partition");
+        let injection = Fault::Partition { from, to, one_way }.inject(harness)?;
+        self.active.push(Active {
+            target: if one_way {
+                Target::DirectedLink(from, to)
+            } else {
+                Target::Link(a, b)
+            },
+            ends: now + Duration::from_millis(length),
+            fault: injection,
+            label: "nontransitive-partition",
+        });
+        Ok(true)
+    }
+
     fn launch_adversarial(
         &mut self,
         harness: &mut Harness,
@@ -3336,7 +3428,7 @@ impl Chaos {
                     && !self
                         .active
                         .iter()
-                        .any(|window| window.target == Target::Link(a, b))
+                        .any(|window| window.target.touches_unordered_link(a, b))
             })
             .collect::<Vec<_>>();
         let active_links: Vec<_> = links

@@ -412,7 +412,8 @@ impl BatchCommitHook for BatchFaults {
         if faults_suppressed_for_driver() {
             return false;
         }
-        matches!(lock(&self.0).armed, Some(DiskFault::ReadIo))
+        let state = lock(&self.0);
+        state.batch.is_none() && matches!(state.armed, Some(DiskFault::ReadIo))
     }
 }
 

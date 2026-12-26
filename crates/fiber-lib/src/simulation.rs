@@ -37,7 +37,7 @@ struct Environment {
     pauses: BTreeMap<(PausePoint, Option<Pubkey>, Hash256), Pause>,
     mailbox_delays: BTreeMap<ActorId, MailboxRule>,
     settlements: Option<Vec<TlcSettlement>>,
-    received_settlements: std::collections::BTreeSet<(Hash256, Pubkey, u64)>,
+    received_settlements: BTreeMap<(Hash256, Pubkey, u64), ReceivedTlcFulfillRecord>,
     pruned_final_received_fulfills:
         BTreeMap<(Pubkey, Hash256), BTreeMap<(Hash256, u64), PrunedReceivedFulfill>>,
     pruned_payer_offered_fulfills:
@@ -76,7 +76,7 @@ pub fn run<T>(seed: u64, clock: fn() -> Option<u64>, run: impl FnOnce() -> T) ->
             pauses: BTreeMap::new(),
             mailbox_delays: BTreeMap::new(),
             settlements: None,
-            received_settlements: std::collections::BTreeSet::new(),
+            received_settlements: BTreeMap::new(),
             pruned_final_received_fulfills: BTreeMap::new(),
             pruned_payer_offered_fulfills: BTreeMap::new(),
             pruned_relay_offered_fulfills: BTreeMap::new(),
@@ -317,14 +317,35 @@ pub fn take_tlc_settlements() -> Vec<TlcSettlement> {
     with_settlements(std::mem::take).unwrap_or_default()
 }
 
-/// Returns whether a received TLC `(channel, node, id)` was durably fulfilled at any point
-/// during the current simulation run (survives `take_tlc_settlements()` drains and TLC pruning).
-pub fn was_received_tlc_fulfilled(channel: Hash256, node: Pubkey, id: u64) -> bool {
+/// Recorded durable fulfillment of a received TLC `(channel, node, id)` for cross-hop relay
+/// conservation checks (survives `take_tlc_settlements()` drains and TLC pruning).
+#[derive(Clone, Debug)]
+pub struct ReceivedTlcFulfillRecord {
+    /// Payment hash of the fulfilled received TLC.
+    pub payment_hash: Hash256,
+    /// Amount of the fulfilled received TLC.
+    pub amount: u128,
+    /// Fulfilling preimage (always present when pruned via `RemoveTlcFulfill`).
+    pub payment_preimage: Option<Hash256>,
+}
+
+/// Returns the recorded durable fulfillment metadata for a received TLC `(channel, node, id)`.
+pub fn received_tlc_fulfill(
+    channel: Hash256,
+    node: Pubkey,
+    id: u64,
+) -> Option<ReceivedTlcFulfillRecord> {
     ENVIRONMENT.with_borrow(|environment| {
         environment
             .as_ref()
-            .is_some_and(|env| env.received_settlements.contains(&(channel, node, id)))
+            .and_then(|env| env.received_settlements.get(&(channel, node, id)).cloned())
     })
+}
+
+/// Returns whether a received TLC `(channel, node, id)` was durably fulfilled at any point
+/// during the current simulation run (survives `take_tlc_settlements()` drains and TLC pruning).
+pub fn was_received_tlc_fulfilled(channel: Hash256, node: Pubkey, id: u64) -> bool {
+    received_tlc_fulfill(channel, node, id).is_some()
 }
 
 /// Preserved CH-01 metadata for a final-hop received TLC that was fulfilled and subsequently
@@ -463,6 +484,7 @@ fn with_settlements<T>(f: impl FnOnce(&mut Vec<TlcSettlement>) -> T) -> Option<T
 
 pub(crate) struct DiffedTlcSettlements {
     pub(crate) settlements: Vec<TlcSettlement>,
+    pub(crate) received_fulfills: Vec<((Hash256, Pubkey, u64), ReceivedTlcFulfillRecord)>,
     pub(crate) pruned_final_received: Vec<(Pubkey, Hash256, PrunedReceivedFulfill)>,
     pub(crate) pruned_payer_offered: Vec<(Pubkey, Hash256, PrunedPayerOfferedFulfill)>,
     pub(crate) pruned_relay_offered: Vec<(Pubkey, PrunedRelayOfferedFulfill)>,
@@ -475,6 +497,7 @@ pub(crate) fn diff_tlc_settlements(
     let Some(previous) = previous else {
         return DiffedTlcSettlements {
             settlements: Vec::new(),
+            received_fulfills: Vec::new(),
             pruned_final_received: Vec::new(),
             pruned_payer_offered: Vec::new(),
             pruned_relay_offered: Vec::new(),
@@ -483,6 +506,7 @@ pub(crate) fn diff_tlc_settlements(
     let node = next.get_local_pubkey();
     let channel = next.id;
     let mut settlements = Vec::new();
+    let mut received_fulfills = Vec::new();
     let mut pruned_final_received = Vec::new();
     let mut pruned_payer_offered = Vec::new();
     let mut pruned_relay_offered = Vec::new();
@@ -543,6 +567,20 @@ pub(crate) fn diff_tlc_settlements(
                 }
             }
         }
+        if !tlc.is_offered() {
+            let payment_preimage = match &tlc.removed_reason {
+                Some(fiber_types::RemoveTlcReason::RemoveTlcFulfill(f)) => Some(f.payment_preimage),
+                _ => None,
+            };
+            received_fulfills.push((
+                (channel, node, tlc.id()),
+                ReceivedTlcFulfillRecord {
+                    payment_hash: tlc.payment_hash,
+                    amount: tlc.amount,
+                    payment_preimage,
+                },
+            ));
+        }
         settlements.push(TlcSettlement {
             node,
             channel,
@@ -556,6 +594,7 @@ pub(crate) fn diff_tlc_settlements(
     }
     DiffedTlcSettlements {
         settlements,
+        received_fulfills,
         pruned_final_received,
         pruned_payer_offered,
         pruned_relay_offered,
@@ -564,16 +603,15 @@ pub(crate) fn diff_tlc_settlements(
 
 pub(crate) fn publish_tlc_settlements(mut diff: DiffedTlcSettlements) {
     if !diff.settlements.is_empty()
+        || !diff.received_fulfills.is_empty()
         || !diff.pruned_final_received.is_empty()
         || !diff.pruned_payer_offered.is_empty()
         || !diff.pruned_relay_offered.is_empty()
     {
         ENVIRONMENT.with_borrow_mut(|environment| {
             if let Some(env) = environment.as_mut() {
-                for s in &diff.settlements {
-                    if !s.offered {
-                        env.received_settlements.insert((s.channel, s.node, s.id));
-                    }
+                for (key, rec) in diff.received_fulfills {
+                    env.received_settlements.insert(key, rec);
                 }
                 for (node, payment, entry) in diff.pruned_final_received {
                     let key = (entry.channel, entry.tlc_id);

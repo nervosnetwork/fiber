@@ -64,6 +64,7 @@ pub(crate) struct Harness {
     pub(crate) secrets: Vec<(String, String)>,
     pub(crate) step_count: u64,
     partitioned_links: BTreeMap<(usize, usize), usize>,
+    partitioned_towers: RefCell<BTreeMap<(usize, bool), usize>>,
     // A fixture can take ownership of peer advertisement delivery.
     pub(crate) captured_gossip: Option<Vec<(usize, BroadcastMessageWithTimestamp)>>,
 }
@@ -357,6 +358,7 @@ impl Harness {
             secrets,
             step_count: 0,
             partitioned_links: BTreeMap::new(),
+            partitioned_towers: RefCell::new(BTreeMap::new()),
             captured_gossip: None,
         })
     }
@@ -829,29 +831,80 @@ impl Harness {
         );
         let owner = NAMES[node];
         let name = tower.name();
+        let mut counts = self.partitioned_towers.borrow_mut();
         if partition {
+            let first_fwd = {
+                let c = counts.entry((node, true)).or_insert(0);
+                *c += 1;
+                *c == 1
+            };
             if one_way {
-                self.world.partition_oneway(owner, name);
-                self.note(format_args!(
-                    "partition {owner}->{name} external watchtower RPC (one-way)"
-                ));
+                if first_fwd {
+                    self.world.partition_oneway(owner, name);
+                    self.note(format_args!(
+                        "partition {owner}->{name} external watchtower RPC (one-way)"
+                    ));
+                }
             } else {
-                self.world.partition(owner, name);
-                self.note(format_args!(
-                    "partition {owner}<->{name} external watchtower RPC"
-                ));
+                let first_rev = {
+                    let c = counts.entry((node, false)).or_insert(0);
+                    *c += 1;
+                    *c == 1
+                };
+                if first_fwd {
+                    self.world.partition_oneway(owner, name);
+                }
+                if first_rev {
+                    self.world.partition_oneway(name, owner);
+                }
+                if first_fwd || first_rev {
+                    self.note(format_args!(
+                        "partition {owner}<->{name} external watchtower RPC"
+                    ));
+                }
             }
         } else {
+            let repair_fwd = match counts.get_mut(&(node, true)) {
+                Some(c) if *c > 1 => {
+                    *c -= 1;
+                    false
+                }
+                Some(_) => {
+                    counts.remove(&(node, true));
+                    true
+                }
+                None => false,
+            };
             if one_way {
-                self.world.repair_oneway(owner, name);
-                self.note(format_args!(
-                    "repair {owner}->{name} external watchtower RPC (one-way)"
-                ));
+                if repair_fwd {
+                    self.world.repair_oneway(owner, name);
+                    self.note(format_args!(
+                        "repair {owner}->{name} external watchtower RPC (one-way)"
+                    ));
+                }
             } else {
-                self.world.repair(owner, name);
-                self.note(format_args!(
-                    "repair {owner}<->{name} external watchtower RPC"
-                ));
+                let repair_rev = match counts.get_mut(&(node, false)) {
+                    Some(c) if *c > 1 => {
+                        *c -= 1;
+                        false
+                    }
+                    Some(_) => {
+                        counts.remove(&(node, false));
+                        true
+                    }
+                    None => false,
+                };
+                if repair_fwd {
+                    self.world.repair_oneway(owner, name);
+                }
+                if repair_rev {
+                    self.world.repair_oneway(name, owner);
+                }
+                if repair_fwd || repair_rev {
+                    self.note(format_args!(
+                        "repair {owner}<->{name} external watchtower RPC"
+                    ));
+                }
             }
         }
         Ok(())

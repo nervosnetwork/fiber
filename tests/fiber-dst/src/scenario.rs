@@ -802,6 +802,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     crate::oracle::LivenessOracle::audit_universal(&driver.runtime)?;
                     crate::oracle::UniversalPaymentAndRelayOracle::audit(&driver.runtime)?;
                     crate::oracle::PublicChannelSymmetryOracle::audit(&driver.runtime)?;
+                    crate::oracle::GossipConvergenceOracle::audit(&driver.runtime)?;
                     crate::oracle::HostedChannelConservationOracle::audit_universal(
                         &driver.runtime,
                         &driver.coverage,
