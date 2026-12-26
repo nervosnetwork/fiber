@@ -494,13 +494,15 @@ impl Driver {
                                 {
                                     return Ok(Some(false));
                                 }
-                                let any_waiting = live.iter().any(|e| {
-                                    ((e.sender == relay && e.receiver == payee)
-                                        || (e.sender == payee && e.receiver == relay))
-                                        && s.runtime
-                                            .channel(relay, &e.channel)
-                                            .is_some_and(|st| st.tlc_state.waiting_ack)
-                                });
+                                let any_waiting = s
+                                    .runtime
+                                    .store(relay)?
+                                    .get_all_channel_states()
+                                    .iter()
+                                    .any(|st| {
+                                        st.remote_pubkey == s.runtime.peers[payee]
+                                            && st.tlc_state.waiting_ack
+                                    });
                                 Ok(any_waiting.then_some(true))
                             })?;
                         if down_waiting {
