@@ -39,8 +39,88 @@ struct Held {
     watchtower: HashMap<OutPoint, u64>,
 }
 
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+static HELD: LazyLock<Mutex<HashMap<Option<tokio::runtime::Id>, Held>>> =
+    LazyLock::new(Default::default);
+#[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
 static HELD: LazyLock<Mutex<Held>> = LazyLock::new(Default::default);
 static NEXT_HOLDER: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+fn current_sim_scope() -> Option<tokio::runtime::Id> {
+    if crate::simulation::is_running() {
+        tokio::runtime::Handle::try_current().ok().map(|h| h.id())
+    } else {
+        None
+    }
+}
+
+fn with_held_mut<R>(f: impl FnOnce(&mut Held) -> R) -> Option<R> {
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    {
+        let scope = current_sim_scope();
+        HELD.lock()
+            .ok()
+            .map(|mut map| f(map.entry(scope).or_default()))
+    }
+    #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+    {
+        HELD.lock().ok().map(|mut held| f(&mut held))
+    }
+}
+
+fn with_held<R>(f: impl FnOnce(&Held) -> R) -> Option<R> {
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    {
+        let scope = current_sim_scope();
+        let default_held = Held::default();
+        HELD.lock()
+            .ok()
+            .map(|map| f(map.get(&scope).unwrap_or(&default_held)))
+    }
+    #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+    {
+        HELD.lock().ok().map(|held| f(&held))
+    }
+}
+
+/// Reset process-global held cell reservations between deterministic simulation runs.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub(crate) fn reset_for_simulation() {
+    if let Ok(mut held) = HELD.lock() {
+        held.clear();
+    }
+    NEXT_HOLDER.store(1, Ordering::Relaxed);
+}
+
+/// Clear held cell reservations owned by a crashed simulated host runtime.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub(crate) fn clear_for_runtime_id(runtime_id: tokio::runtime::Id) {
+    if let Ok(mut held) = HELD.lock() {
+        held.remove(&Some(runtime_id));
+    }
+}
+
+/// Return the currently held funding cell outpoints across all actors.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub(crate) fn held_funding_outpoints() -> Vec<OutPoint> {
+    HELD.lock()
+        .map(|scopes| {
+            scopes
+                .values()
+                .flat_map(|held| held.funding.values())
+                .flatten()
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Return the number of currently held funding cell reservations across all actors.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub(crate) fn held_funding_count() -> usize {
+    held_funding_outpoints().len()
+}
 
 /// A holder for one chain actor's funding inputs.
 pub(crate) fn new_holder() -> u64 {
@@ -50,34 +130,34 @@ pub(crate) fn new_holder() -> u64 {
 /// The funding inputs `holder` holds now, in place of the ones it held before.
 pub(crate) fn hold_funding(holder: u64, cells: Vec<OutPoint>) {
     // A lock that cannot be taken holds nothing more, as before this module.
-    if let Ok(mut held) = HELD.lock() {
+    with_held_mut(|held| {
         if cells.is_empty() {
             held.funding.remove(&holder);
         } else {
             held.funding.insert(holder, cells);
         }
-    }
+    });
 }
 
 /// The cells of a transaction the watchtower sent, held until `WATCHTOWER_HOLD_MS` after `now_ms`.
 #[cfg(feature = "watchtower")]
 pub(crate) fn hold_for_watchtower(cells: impl IntoIterator<Item = OutPoint>, now_ms: u64) {
-    if let Ok(mut held) = HELD.lock() {
+    with_held_mut(|held| {
         let until = now_ms.saturating_add(WATCHTOWER_HOLD_MS);
         for cell in cells {
             held.watchtower.insert(cell, until);
         }
-    }
+    });
 }
 
 /// The cells of a transaction the watchtower could not send, free again.
 #[cfg(feature = "watchtower")]
 pub(crate) fn release_for_watchtower(cells: impl IntoIterator<Item = OutPoint>) {
-    if let Ok(mut held) = HELD.lock() {
+    with_held_mut(|held| {
         for cell in cells {
             held.watchtower.remove(&cell);
         }
-    }
+    });
 }
 
 /// Who takes cells: the chain actor that builds an opening's funding, by its holder, or the
@@ -100,34 +180,36 @@ pub(crate) fn take(
     now_ms: u64,
 ) -> (Vec<OutPoint>, Vec<OutPoint>) {
     // A lock that cannot be taken refuses nothing and holds nothing, as before this module.
-    let Ok(mut held) = HELD.lock() else {
-        return (picked, vec![]);
-    };
-    held.watchtower.retain(|_, until| *until > now_ms);
-    let busy: HashSet<OutPoint> = held
-        .funding
-        .values()
-        .flatten()
-        .chain(held.watchtower.keys())
-        .cloned()
-        .collect();
-    let (mut taken, mut refused) = (Vec::new(), Vec::new());
-    for cell in picked {
-        if busy.contains(&cell) || spent.contains(&cell) || taken.contains(&cell) {
-            refused.push(cell);
-            continue;
-        }
-        match taker {
-            Taker::Funding(holder) => held.funding.entry(holder).or_default().push(cell.clone()),
-            #[cfg(feature = "watchtower")]
-            Taker::Watchtower => {
-                held.watchtower
-                    .insert(cell.clone(), now_ms.saturating_add(WATCHTOWER_PICK_HOLD_MS));
+    with_held_mut(|held| {
+        held.watchtower.retain(|_, until| *until > now_ms);
+        let busy: HashSet<OutPoint> = held
+            .funding
+            .values()
+            .flatten()
+            .chain(held.watchtower.keys())
+            .cloned()
+            .collect();
+        let (mut taken, mut refused) = (Vec::new(), Vec::new());
+        for cell in picked.clone() {
+            if busy.contains(&cell) || spent.contains(&cell) || taken.contains(&cell) {
+                refused.push(cell);
+                continue;
             }
+            match taker {
+                Taker::Funding(holder) => {
+                    held.funding.entry(holder).or_default().push(cell.clone())
+                }
+                #[cfg(feature = "watchtower")]
+                Taker::Watchtower => {
+                    held.watchtower
+                        .insert(cell.clone(), now_ms.saturating_add(WATCHTOWER_PICK_HOLD_MS));
+                }
+            }
+            taken.push(cell);
         }
-        taken.push(cell);
-    }
-    (taken, refused)
+        (taken, refused)
+    })
+    .unwrap_or((picked, vec![]))
 }
 
 /// The cells of `picked` that `take` would refuse now (held here, or in `spent`), without holding
@@ -137,20 +219,20 @@ fn unavailable<'a>(
     spent: &HashSet<OutPoint>,
     now_ms: u64,
 ) -> HashSet<OutPoint> {
-    let Ok(held) = HELD.lock() else {
-        return HashSet::new();
-    };
-    picked
-        .filter(|cell| {
-            spent.contains(*cell)
-                || held.funding.values().flatten().any(|held| held == *cell)
-                || held
-                    .watchtower
-                    .get(*cell)
-                    .is_some_and(|until| *until > now_ms)
-        })
-        .cloned()
-        .collect()
+    with_held(|held| {
+        picked
+            .filter(|cell| {
+                spent.contains(*cell)
+                    || held.funding.values().flatten().any(|held| held == *cell)
+                    || held
+                        .watchtower
+                        .get(*cell)
+                        .is_some_and(|until| *until > now_ms)
+            })
+            .cloned()
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Where `TakingCollector` learns whether a transaction in the node's pool already spends a cell.
@@ -158,6 +240,9 @@ fn unavailable<'a>(
 pub(crate) enum PoolCheck {
     /// The node at this RPC address.
     Node(String),
+    /// Synchronous spent-cell predicate for in-memory deterministic simulation.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    Sync(std::sync::Arc<dyn Fn(&OutPoint) -> bool + Send + Sync>),
     /// These cells, and no others.
     #[cfg(test)]
     Spent(HashSet<OutPoint>),
@@ -177,6 +262,8 @@ impl PoolCheck {
                     Err(_) => false,
                 }
             }
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            PoolCheck::Sync(check) => check(cell),
             #[cfg(test)]
             PoolCheck::Spent(cells) => cells.contains(cell),
         }
@@ -260,6 +347,85 @@ impl<C: CellCollector + Clone> TakingCollector<C> {
 
 #[async_trait::async_trait]
 impl<C: CellCollector + Clone> CellCollector for TakingCollector<C> {
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    fn collect_live_cells(
+        &mut self,
+        query: &CellQueryOptions,
+        apply_changes: bool,
+    ) -> Result<(Vec<LiveCell>, u64), CellCollectorError> {
+        let PoolCheck::Sync(ref check) = self.pool else {
+            return futures::executor::block_on(
+                self.collect_live_cells_async(query, apply_changes),
+            );
+        };
+        if !apply_changes {
+            let mut answer = (Vec::new(), 0u64);
+            for _ in 0..TAKE_ROUNDS {
+                let (picked, _) = self.inner.collect_live_cells(query, false)?;
+                let spent: HashSet<OutPoint> = picked
+                    .iter()
+                    .filter(|cell| check(&cell.out_point))
+                    .map(|cell| cell.out_point.clone())
+                    .collect();
+                let refused = unavailable(
+                    picked.iter().map(|cell| &cell.out_point),
+                    &spent,
+                    crate::now_timestamp_as_millis_u64(),
+                );
+                let cells: Vec<LiveCell> = picked
+                    .into_iter()
+                    .filter(|cell| !refused.contains(&cell.out_point))
+                    .collect();
+                let capacity = cells.iter().fold(0u64, |sum, cell| {
+                    sum.saturating_add(Unpack::<u64>::unpack(&cell.output.capacity()))
+                });
+                answer = (cells, capacity);
+                if refused.is_empty() {
+                    break;
+                }
+                for cell in refused {
+                    self.inner.lock_cell(cell, u64::MAX)?;
+                }
+            }
+            return Ok(answer);
+        }
+        let need = query.min_total_capacity;
+        let mut query = query.clone();
+        let (mut cells, mut capacity) = (Vec::new(), 0u64);
+        for _ in 0..TAKE_ROUNDS {
+            let (picked, _) = self.inner.collect_live_cells(&query, true)?;
+            if picked.is_empty() {
+                break;
+            }
+            let spent: HashSet<OutPoint> = picked
+                .iter()
+                .filter(|cell| check(&cell.out_point))
+                .map(|cell| cell.out_point.clone())
+                .collect();
+            let (taken, refused) = take(
+                picked.iter().map(|cell| cell.out_point.clone()).collect(),
+                &spent,
+                self.taker,
+                crate::now_timestamp_as_millis_u64(),
+            );
+            for cell in &refused {
+                self.inner.lock_cell(cell.clone(), u64::MAX)?;
+            }
+            for cell in picked {
+                if taken.contains(&cell.out_point) {
+                    let cell_capacity: u64 = cell.output.capacity().unpack();
+                    capacity = capacity.saturating_add(cell_capacity);
+                    cells.push(cell);
+                }
+            }
+            if refused.is_empty() || capacity >= need {
+                break;
+            }
+            query.min_total_capacity = need - capacity;
+        }
+        Ok((cells, capacity))
+    }
+
     async fn collect_live_cells_async(
         &mut self,
         query: &CellQueryOptions,
@@ -328,17 +494,16 @@ pub(crate) fn lock_held(
     collector: &mut dyn CellCollector,
     now_ms: u64,
 ) -> Result<(), CellCollectorError> {
-    let cells: Vec<OutPoint> = match HELD.lock() {
-        Ok(mut held) => {
-            held.watchtower.retain(|_, until| *until > now_ms);
-            held.funding
-                .values()
-                .flatten()
-                .chain(held.watchtower.keys())
-                .cloned()
-                .collect()
-        }
-        Err(_) => return Ok(()),
+    let Some(cells): Option<Vec<OutPoint>> = with_held_mut(|held| {
+        held.watchtower.retain(|_, until| *until > now_ms);
+        held.funding
+            .values()
+            .flatten()
+            .chain(held.watchtower.keys())
+            .cloned()
+            .collect()
+    }) else {
+        return Ok(());
     };
     for cell in cells {
         collector.lock_cell(cell, u64::MAX)?;

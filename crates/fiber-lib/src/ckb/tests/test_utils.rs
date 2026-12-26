@@ -56,7 +56,7 @@ pub enum CellStatus {
 // and we use this context to guarantee that the block timestamp is the same across all nodes.
 pub static BLOCK_TIMESTAMP_CONTEXT: OnceCell<TokioRwLock<BlockTimestampContext>> = OnceCell::new();
 
-#[derive(Default)]
+#[derive(Default, Clone, Debug)]
 pub struct BlockTimestampContext {
     pub timestamps: HashMap<H256, u64>,
     // If non empty, we will use this as the timestamp for the next block.
@@ -95,6 +95,14 @@ impl BlockTimestampContext {
 }
 
 pub static MOCK_CONTEXT: Lazy<RwLock<MockContext>> = Lazy::new(|| RwLock::new(MockContext::new()));
+
+/// Simulation-only [`MockContext`] deploying the real RISC-V
+/// `secp256k1_blake160_sighash_all` lock script and `secp256k1_data` dep group
+/// at `SIGHASH_TYPE_HASH`, so every funding, commitment, settlement, and
+/// revocation transaction undergoes full `ckb-script` cryptographic verification.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub static SIMULATION_MOCK_CONTEXT: Lazy<RwLock<MockContext>> =
+    Lazy::new(|| RwLock::new(MockContext::new_for_simulation()));
 
 pub struct MockContext {
     pub context: Context,
@@ -175,12 +183,235 @@ impl MockContext {
             script_cell_deps.insert(contract, cell_deps);
         }
 
-        let mock_udt_infos = UdtCfgInfos(vec![UdtArgInfo {
-            name: "Mock UDT".to_string(),
-            script: UdtScript::default(),
-            auto_accept_amount: None,
-            cell_deps: vec![],
-        }]);
+        let simple_udt_script = contract_default_scripts
+            .get(&Contract::SimpleUDT)
+            .expect("SimpleUDT script");
+        let simple_udt_cell_deps: Vec<crate::fiber::UdtDep> = script_cell_deps
+            .get(&Contract::SimpleUDT)
+            .into_iter()
+            .flatten()
+            .filter_map(|dep| match dep {
+                ScriptCellDep::CellDep(cell_dep) => Some(crate::fiber::UdtDep::with_cell_dep(
+                    crate::fiber::UdtCellDep {
+                        dep_type: DepType::try_from(cell_dep.dep_type()).unwrap_or(DepType::Code),
+                        out_point: cell_dep.out_point().into(),
+                    },
+                )),
+                ScriptCellDep::TypeID(_) => None,
+            })
+            .collect();
+        let mock_udt_infos = UdtCfgInfos(vec![
+            UdtArgInfo {
+                name: "Mock UDT".to_string(),
+                script: UdtScript::default(),
+                auto_accept_amount: None,
+                cell_deps: vec![],
+            },
+            UdtArgInfo {
+                name: "SimpleUDT".to_string(),
+                script: UdtScript {
+                    code_hash: simple_udt_script.code_hash().unpack(),
+                    hash_type: ckb_types::core::ScriptHashType::try_from(
+                        simple_udt_script.hash_type(),
+                    )
+                    .expect("valid SimpleUDT hash type"),
+                    args: "0x.*".to_string(),
+                },
+                auto_accept_amount: None,
+                cell_deps: simple_udt_cell_deps,
+            },
+        ]);
+
+        let contracts = ContractsInfo {
+            contract_default_scripts,
+            script_cell_deps,
+            udt_whitelist: mock_udt_infos,
+        };
+        let contracts_context = ContractsContext {
+            contracts,
+            type_id_resolver: None,
+        };
+        MockContext {
+            context,
+            contracts_context,
+        }
+    }
+
+    /// Build a deterministic [`MockContext`] using the real RISC-V
+    /// `secp256k1_blake160_sighash_all` lock script and `secp256k1_data` dep group
+    /// bound to `ckb_sdk::constants::SIGHASH_TYPE_HASH`.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn new_for_simulation() -> Self {
+        use ckb_sdk::constants::{SIGHASH_TYPE_HASH, TYPE_ID_CODE_HASH};
+        use ckb_types::core::ScriptHashType;
+
+        let binaries = [
+            (
+                Contract::CkbAuth,
+                Bytes::from_static(include_bytes!("../../../../../tests/deploy/contracts/auth")),
+            ),
+            (
+                Contract::FundingLock,
+                Bytes::from_static(include_bytes!(
+                    "../../../../../tests/deploy/contracts/funding-lock"
+                )),
+            ),
+            (
+                Contract::CommitmentLock,
+                Bytes::from_static(include_bytes!(
+                    "../../../../../tests/deploy/contracts/commitment-lock"
+                )),
+            ),
+            (
+                Contract::SimpleUDT,
+                Bytes::from_static(include_bytes!(
+                    "../../../../../tests/deploy/contracts/simple_udt"
+                )),
+            ),
+        ];
+        let mut context = Context::new_with_deterministic_rng();
+        let mut contract_default_scripts: HashMap<Contract, Script> = HashMap::new();
+        let mut script_cell_deps: HashMap<Contract, Vec<ScriptCellDep>> = HashMap::new();
+
+        for (contract, binary) in binaries.into_iter() {
+            let out_point = context.deploy_cell(binary);
+            let script = context
+                .build_script(&out_point, Default::default())
+                .expect("valid script");
+            contract_default_scripts.insert(contract, script);
+            let cell_dep = CellDep::new_builder()
+                .out_point(out_point)
+                .dep_type(DepType::Code)
+                .build();
+
+            let cell_deps = if matches!(contract, Contract::FundingLock)
+                || matches!(contract, Contract::CommitmentLock)
+            {
+                vec![
+                    cell_dep.into(),
+                    script_cell_deps
+                        .get(&Contract::CkbAuth)
+                        .unwrap()
+                        .clone()
+                        .first()
+                        .unwrap()
+                        .clone(),
+                ]
+            } else {
+                vec![cell_dep.into()]
+            };
+            script_cell_deps.insert(contract, cell_deps);
+        }
+
+        // Deploy real RISC-V secp256k1_blake160_sighash_all + secp256k1_data + DepGroup
+        // with the canonical CKB genesis TYPE_ID script whose script hash is SIGHASH_TYPE_HASH.
+        let secp_code_bytes = Bytes::copy_from_slice(
+            ckb_system_scripts::BUNDLED_CELL
+                .get("specs/cells/secp256k1_blake160_sighash_all")
+                .expect("bundled secp256k1_blake160_sighash_all")
+                .as_ref(),
+        );
+        let secp_data_bytes = Bytes::copy_from_slice(
+            ckb_system_scripts::BUNDLED_CELL
+                .get("specs/cells/secp256k1_data")
+                .expect("bundled secp256k1_data")
+                .as_ref(),
+        );
+        let secp_type_args =
+            hex::decode("8536c9d5d908bd89fc70099e4284870708b6632356aad98734fcf43f6f71c304")
+                .expect("valid secp256k1 type_id args");
+        let secp_type_script = Script::new_builder()
+            .code_hash(TYPE_ID_CODE_HASH.pack())
+            .hash_type(ScriptHashType::Type)
+            .args(secp_type_args.pack())
+            .build();
+        debug_assert_eq!(
+            secp_type_script.calc_script_hash(),
+            SIGHASH_TYPE_HASH.pack(),
+            "secp256k1 type script hash must equal SIGHASH_TYPE_HASH"
+        );
+        let secp_code_out_point = OutPoint::new(H256::from([0x51; 32]).pack(), 0);
+        context.create_cell_with_out_point(
+            secp_code_out_point.clone(),
+            CellOutput::new_builder()
+                .capacity(Capacity::bytes(secp_code_bytes.len() + 200).unwrap().pack())
+                .type_(Some(secp_type_script).pack())
+                .build(),
+            secp_code_bytes,
+        );
+        let secp_data_out_point = OutPoint::new(H256::from([0x51; 32]).pack(), 1);
+        context.create_cell_with_out_point(
+            secp_data_out_point.clone(),
+            CellOutput::new_builder()
+                .capacity(Capacity::bytes(secp_data_bytes.len() + 200).unwrap().pack())
+                .build(),
+            secp_data_bytes,
+        );
+        let dep_group_data: Bytes = vec![secp_code_out_point, secp_data_out_point]
+            .pack()
+            .as_bytes();
+        let dep_group_out_point = OutPoint::new(H256::from([0x52; 32]).pack(), 0);
+        context.create_cell_with_out_point(
+            dep_group_out_point.clone(),
+            CellOutput::new_builder()
+                .capacity(Capacity::bytes(dep_group_data.len() + 200).unwrap().pack())
+                .build(),
+            dep_group_data,
+        );
+        contract_default_scripts.insert(
+            Contract::Secp256k1Lock,
+            Script::new_builder()
+                .code_hash(SIGHASH_TYPE_HASH.pack())
+                .hash_type(ScriptHashType::Type)
+                .build(),
+        );
+        script_cell_deps.insert(
+            Contract::Secp256k1Lock,
+            vec![CellDep::new_builder()
+                .out_point(dep_group_out_point)
+                .dep_type(DepType::DepGroup)
+                .build()
+                .into()],
+        );
+
+        let simple_udt_script = contract_default_scripts
+            .get(&Contract::SimpleUDT)
+            .expect("SimpleUDT script");
+        let simple_udt_cell_deps: Vec<crate::fiber::UdtDep> = script_cell_deps
+            .get(&Contract::SimpleUDT)
+            .into_iter()
+            .flatten()
+            .filter_map(|dep| match dep {
+                ScriptCellDep::CellDep(cell_dep) => Some(crate::fiber::UdtDep::with_cell_dep(
+                    crate::fiber::UdtCellDep {
+                        dep_type: DepType::try_from(cell_dep.dep_type()).unwrap_or(DepType::Code),
+                        out_point: cell_dep.out_point().into(),
+                    },
+                )),
+                ScriptCellDep::TypeID(_) => None,
+            })
+            .collect();
+        let mock_udt_infos = UdtCfgInfos(vec![
+            UdtArgInfo {
+                name: "Mock UDT".to_string(),
+                script: UdtScript::default(),
+                auto_accept_amount: None,
+                cell_deps: vec![],
+            },
+            UdtArgInfo {
+                name: "SimpleUDT".to_string(),
+                script: UdtScript {
+                    code_hash: simple_udt_script.code_hash().unpack(),
+                    hash_type: ckb_types::core::ScriptHashType::try_from(
+                        simple_udt_script.hash_type(),
+                    )
+                    .expect("valid SimpleUDT hash type"),
+                    args: "0x.*".to_string(),
+                },
+                auto_accept_amount: None,
+                cell_deps: simple_udt_cell_deps,
+            },
+        ]);
 
         let contracts = ContractsInfo {
             contract_default_scripts,
@@ -285,6 +516,8 @@ impl Actor for TraceTxReplier {
         message: Self::Msg,
         reply_port: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::before_actor_message(myself.get_id()).await;
         if let Some(reply_port) = reply_port.take() {
             let _ = reply_port.send(message);
         }
@@ -308,6 +541,48 @@ pub trait MockChainActorMiddleware: Send + std::fmt::Debug {
     fn clone_box(&self) -> Box<dyn MockChainActorMiddleware>;
 }
 
+/// Minimal simulation chain driver seam injected by `fiber-dst` into `MockChainState`.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub trait SimulatedChainDriver: Send + Sync + std::fmt::Debug {
+    /// Whether settlement clock validation and simulated block headers are active.
+    fn is_active(&self) -> bool;
+    /// Validate inputs, relative/absolute `since` maturity, and capacity conservation.
+    fn validate_spend(&self, state: &MockChainState, tx: &TransactionView) -> anyhow::Result<()>;
+    /// Current simulated block header derived from the virtual clock.
+    fn current_tip(&self, state: &MockChainState) -> ckb_types::core::HeaderView;
+    /// Query live cells from `MockChainState` using CKB indexer semantics.
+    fn query_cells(
+        &self,
+        state: &MockChainState,
+        key: &ckb_sdk::rpc::ckb_indexer::SearchKey,
+        order: ckb_sdk::rpc::ckb_indexer::Order,
+        limit: u32,
+        after: Option<ckb_jsonrpc_types::JsonBytes>,
+        visible_tip: Option<u64>,
+    ) -> ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Cell>;
+    /// Query committed transactions from `MockChainState` using full CKB indexer semantics.
+    fn query_transactions(
+        &self,
+        state: &MockChainState,
+        key: &ckb_sdk::rpc::ckb_indexer::SearchKey,
+        order: ckb_sdk::rpc::ckb_indexer::Order,
+        limit: u32,
+        after: Option<ckb_jsonrpc_types::JsonBytes>,
+        visible_tip: Option<u64>,
+    ) -> ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Tx>;
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+struct SimulationMockContext(Arc<RwLock<MockContext>>);
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+impl std::fmt::Debug for SimulationMockContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SimulationMockContext(..)")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MockChainState {
     pub txs: HashMap<Hash256, GetTxResponse>,
@@ -315,6 +590,20 @@ pub struct MockChainState {
     pub tx_notifications: Arc<OutputPort<MockTxNotification>>,
     pub cell_status: HashMap<OutPoint, CellStatus>,
     pub indexer_cells: Vec<ckb_sdk::rpc::ckb_indexer::Cell>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulation_timestamps: BlockTimestampContext,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub driver: Option<Arc<dyn SimulatedChainDriver>>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    sim_context: Option<SimulationMockContext>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    tx_pool_conflicts: std::collections::HashSet<Hash256>,
+    /// Dynamic mempool minimum fee rate in shannons/KB (`0` disables fee-rate rejection).
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub min_fee_rate: u64,
+    /// Count of transactions rejected with `-1104` (`PoolRejectedTransactionByMinFeeRate`).
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub min_fee_rate_rejections: u64,
 }
 
 impl Default for MockChainState {
@@ -331,7 +620,319 @@ impl MockChainState {
             tx_notifications: Arc::new(OutputPort::default()),
             cell_status: HashMap::new(),
             indexer_cells: Vec::new(),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulation_timestamps: BlockTimestampContext::default(),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            driver: None,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            sim_context: crate::simulation::is_running().then(|| {
+                SimulationMockContext(Arc::new(RwLock::new(MockContext::new_for_simulation())))
+            }),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            tx_pool_conflicts: std::collections::HashSet::new(),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            min_fee_rate: 0,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            min_fee_rate_rejections: 0,
         }
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn arm_tx_pool_conflict(&mut self, tx_hash: Hash256) {
+        self.tx_pool_conflicts.insert(tx_hash);
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn stage_pending_tx(&mut self, tx: TransactionView) {
+        let hash: Hash256 = tx.hash().into();
+        self.txs.insert(
+            hash,
+            GetTxResponse {
+                transaction: Some(tx),
+                tx_status: TxStatus::Pending,
+            },
+        );
+        self.tx_notifications
+            .send(MockTxNotification::Tx(CkbTxTracingResult::new(
+                hash,
+                TxStatus::Pending,
+            )));
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn propose_staged_tx(&mut self, hash: Hash256) -> bool {
+        let Some(record) = self.txs.get_mut(&hash) else {
+            return false;
+        };
+        if !matches!(record.tx_status, TxStatus::Pending) {
+            return false;
+        }
+        record.tx_status = TxStatus::Proposed;
+        self.tx_notifications
+            .send(MockTxNotification::Tx(CkbTxTracingResult::new(
+                hash,
+                TxStatus::Proposed,
+            )));
+        true
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn commit_staged_tx(&mut self, hash: Hash256) -> Result<(), ckb_sdk::RpcError> {
+        let tx = self
+            .txs
+            .get(&hash)
+            .and_then(|r| r.transaction.clone())
+            .ok_or_else(|| ckb_sdk::RpcError::Other(anyhow!("staged tx {hash} not found")))?;
+        self.submit_transaction(tx)
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn reorg_committed_tx(&mut self, hash: Hash256) -> bool {
+        let Some(record) = self.txs.get_mut(&hash) else {
+            return false;
+        };
+        if !matches!(record.tx_status, TxStatus::Committed(..)) {
+            return false;
+        }
+        let inputs: Vec<OutPoint> = record
+            .transaction
+            .as_ref()
+            .map(|tx| tx.input_pts_iter().collect())
+            .unwrap_or_default();
+        record.tx_status = TxStatus::Pending;
+        for input in inputs {
+            self.cell_status.remove(&input);
+        }
+        self.tx_notifications
+            .send(MockTxNotification::Tx(CkbTxTracingResult::new(
+                hash,
+                TxStatus::Pending,
+            )));
+        true
+    }
+
+    /// Harness-only faucet/coinbase helper that mints initial UTXO cells (e.g. node
+    /// wallets, watchtower fee cells, or adversary cells) directly into the simulated
+    /// chain state without going through `submit_transaction`.
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn mint_genesis_tx(&mut self, tx: TransactionView) {
+        let hash: Hash256 = tx.hash().into();
+        if self
+            .txs
+            .get(&hash)
+            .is_some_and(|record| matches!(record.tx_status, TxStatus::Committed(..)))
+        {
+            return;
+        }
+        {
+            let mut context_guard = self
+                .sim_context
+                .as_ref()
+                .map(|ctx| ctx.0.write().unwrap())
+                .unwrap_or_else(|| SIMULATION_MOCK_CONTEXT.write().unwrap());
+            let context = &mut context_guard.context;
+            for (outpoint, (output, data)) in tx
+                .output_pts()
+                .into_iter()
+                .zip(tx.outputs().into_iter().zip(tx.outputs_data()))
+            {
+                context.create_cell_with_out_point(outpoint, output, data.raw_data());
+            }
+        }
+        let status = if let Some(driver) = self.driver.as_ref().filter(|driver| driver.is_active())
+        {
+            let header = driver.current_tip(self);
+            let block_hash = H256::from(header.hash());
+            self.simulation_timestamps
+                .timestamps
+                .insert(block_hash.clone(), header.timestamp());
+            TxStatus::Committed(header.number(), block_hash, 0)
+        } else {
+            TxStatus::Committed(0, H256::default(), 0)
+        };
+        self.txs.insert(
+            hash,
+            GetTxResponse {
+                transaction: Some(tx),
+                tx_status: status,
+            },
+        );
+    }
+
+    pub fn submit_transaction(&mut self, tx: TransactionView) -> Result<(), ckb_sdk::RpcError> {
+        const MAX_CYCLES: u64 = 100_000_000;
+        let hash = tx.hash().into();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if self.tx_pool_conflicts.remove(&hash) {
+            let err = serde_json::from_value(serde_json::json!({
+                "code": -1111,
+                "message": "PoolRejectedRBF: transaction conflict in tx pool",
+            }))
+            .expect("valid jsonrpc Error");
+            return Err(ckb_sdk::RpcError::Rpc(err));
+        }
+        if self
+            .txs
+            .get(&hash)
+            .is_some_and(|record| matches!(record.tx_status, TxStatus::Committed(..)))
+        {
+            return Ok(());
+        }
+
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let mut fee_rate_err: Option<ckb_sdk::RpcError> = None;
+
+        let inputs: Vec<_> = tx.input_pts_iter().collect();
+        let result: anyhow::Result<()> = (|| {
+            let mut unique = std::collections::HashSet::new();
+            for input in &inputs {
+                anyhow::ensure!(
+                    unique.insert(input)
+                        && self.cell_status.get(input) != Some(&CellStatus::Consumed),
+                    "Cell {input:?} already consumed",
+                );
+            }
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            if let Some(driver) = self.driver.as_ref().filter(|driver| driver.is_active()) {
+                driver.validate_spend(self, &tx)?;
+            }
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            let mut context_guard = self
+                .sim_context
+                .as_ref()
+                .map(|ctx| ctx.0.write().unwrap())
+                .unwrap_or_else(|| MOCK_CONTEXT.write().unwrap());
+            #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+            let mut context_guard = MOCK_CONTEXT.write().unwrap();
+            let context = &mut context_guard.context;
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            if crate::simulation::is_running() {
+                anyhow::ensure!(
+                    !inputs.is_empty(),
+                    "simulated transaction {} must have at least one input (no empty-input verification bypass)",
+                    hash
+                );
+                context
+                    .verify_tx(&tx, MAX_CYCLES)
+                    .map_err(|err| anyhow!("Failed to verify transaction: {err:?}"))?;
+            } else if !inputs.is_empty() {
+                context
+                    .verify_tx(&tx, MAX_CYCLES)
+                    .map_err(|err| anyhow!("Failed to verify transaction: {err:?}"))?;
+            }
+            #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+            if !inputs.is_empty() {
+                context
+                    .verify_tx(&tx, MAX_CYCLES)
+                    .map_err(|err| anyhow!("Failed to verify transaction: {err:?}"))?;
+            }
+
+            // Enforce CKB capacity conservation and dynamic mempool `min_fee_rate` (-1104)
+            // after script/double-spend verification and before mutating UTXO state.
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            if self.min_fee_rate > 0 && !inputs.is_empty() {
+                let mut input_capacity: u128 = 0;
+                let mut resolved_all = true;
+                for input in &inputs {
+                    let prev_hash: Hash256 = input.tx_hash().into();
+                    let idx: u32 = input.index().unpack();
+                    if let Some(cap) = self
+                        .txs
+                        .get(&prev_hash)
+                        .filter(|rec| matches!(rec.tx_status, TxStatus::Committed(..)))
+                        .and_then(|rec| rec.transaction.as_ref())
+                        .and_then(|prev_tx| prev_tx.outputs().get(idx as usize))
+                        .map(|out| Unpack::<u64>::unpack(&out.capacity()) as u128)
+                    {
+                        input_capacity = input_capacity.saturating_add(cap);
+                    } else {
+                        resolved_all = false;
+                        break;
+                    }
+                }
+                if resolved_all {
+                    let output_capacity: u128 = tx
+                        .outputs()
+                        .into_iter()
+                        .map(|out| Unpack::<u64>::unpack(&out.capacity()) as u128)
+                        .sum();
+                    let Some(fee) = input_capacity.checked_sub(output_capacity) else {
+                        anyhow::bail!(
+                            "Transaction output capacity {output_capacity} exceeds input capacity {input_capacity}"
+                        );
+                    };
+                    let tx_size = tx.data().serialized_size_in_block() as u128;
+                    // Match CKB `FeeRate::fee` and Fiber `calculate_transaction_fee` floor division.
+                    let min_fee = tx_size.saturating_mul(self.min_fee_rate as u128) / 1000;
+                    if fee < min_fee {
+                        let err = serde_json::from_value(serde_json::json!({
+                            "code": -1104,
+                            "message": format!(
+                                "PoolRejectedTransactionByMinFeeRate: The min fee rate is {} shannons/KB, so the transaction fee should be {} shannons at least, but only got {}",
+                                self.min_fee_rate, min_fee, fee
+                            ),
+                        }))
+                        .expect("valid jsonrpc Error");
+                        fee_rate_err = Some(ckb_sdk::RpcError::Rpc(err));
+                        return Ok(());
+                    }
+                }
+            }
+
+            for (outpoint, (output, data)) in tx
+                .output_pts()
+                .into_iter()
+                .zip(tx.outputs().into_iter().zip(tx.outputs_data()))
+            {
+                context.create_cell_with_out_point(outpoint, output, data.raw_data());
+            }
+            for input in &inputs {
+                self.cell_status.insert(input.clone(), CellStatus::Consumed);
+            }
+            Ok(())
+        })();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(err) = fee_rate_err {
+            self.min_fee_rate_rejections = self.min_fee_rate_rejections.saturating_add(1);
+            return Err(err);
+        }
+        let status = match &result {
+            Ok(()) => {
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if let Some(driver) = self.driver.as_ref().filter(|driver| driver.is_active()) {
+                    let header = driver.current_tip(self);
+                    let hash = H256::from(header.hash());
+                    self.simulation_timestamps
+                        .timestamps
+                        .insert(hash.clone(), header.timestamp());
+                    TxStatus::Committed(header.number(), hash, 0)
+                } else {
+                    TxStatus::Committed(0, H256::default(), 0)
+                }
+                #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+                TxStatus::Committed(0, H256::default(), 0)
+            }
+            Err(error) => TxStatus::Rejected(error.to_string()),
+        };
+        self.txs.insert(
+            hash,
+            GetTxResponse {
+                transaction: Some(tx),
+                tx_status: status.clone(),
+            },
+        );
+        self.tx_notifications
+            .send(MockTxNotification::Tx(CkbTxTracingResult::new(
+                hash, status,
+            )));
+        if result.is_ok() && !inputs.is_empty() {
+            self.tx_notifications
+                .send(MockTxNotification::ConsumedInputs {
+                    spending_tx_hash: hash,
+                    inputs,
+                });
+        }
+        result.map_err(ckb_sdk::RpcError::Other)
     }
 
     pub fn is_input_spent_by_other_committed_tx(
@@ -434,6 +1035,8 @@ impl Actor for MockChainActor {
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::before_actor_message(myself.get_id()).await;
         let message = if let Some(mut middleware) = state.middleware.take() {
             let handled = middleware.handle(myself.clone(), message, state).await;
             state.middleware = Some(middleware);
@@ -615,111 +1218,8 @@ impl Actor for MockChainActor {
                 }
             }
             SendTx(tx, reply_port) => {
-                const MAX_CYCLES: u64 = 100_000_000;
-                let f = || {
-                    // Mark the inputs as consumed
-                    for input in tx.input_pts_iter() {
-                        let mut state_guard = state.shared.write().unwrap();
-                        match state_guard.cell_status.entry(input.clone()) {
-                            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                                if *entry.get() == CellStatus::Consumed {
-                                    return (
-                                        TxStatus::Rejected("Cell already consumed".to_string()),
-                                        Err(ckb_sdk::RpcError::Other(anyhow!(
-                                            "Cell {:?} already consumed",
-                                            &input
-                                        ))),
-                                    );
-                                }
-                                *entry.get_mut() = CellStatus::Consumed;
-                            }
-                            std::collections::hash_map::Entry::Vacant(entry) => {
-                                debug!("Consuming cell {:?}", &input);
-                                entry.insert(CellStatus::Consumed);
-                            }
-                        }
-                    }
-
-                    // The inputs will always not empty for production environment, but it may empty for test environment,
-                    // `MockChainActor` only used in testing, so we skip VM verification for these synthetic transactions
-                    let has_inputs = !tx.inputs().is_empty();
-                    let context = &mut MOCK_CONTEXT.write().unwrap().context;
-                    let verify_result = if has_inputs {
-                        context.verify_tx(&tx, MAX_CYCLES).map(Some)
-                    } else {
-                        Ok(None)
-                    };
-                    match verify_result {
-                        Ok(cycles) => {
-                            if let Some(c) = cycles {
-                                debug!("Verified transaction: {:?} with {} CPU cycles", tx, c);
-                            } else {
-                                debug!(
-                                    "Funding transaction {:?} committed without script verification",
-                                    tx
-                                );
-                            }
-                            // Also save the outputs to the context, so that we can refer to
-                            // these out points later.
-                            for outpoint in tx.output_pts().into_iter() {
-                                let index: u32 = outpoint.index().unpack();
-                                let index = index as usize;
-                                let cell = tx.outputs().get(index).unwrap();
-                                let data = tx.outputs_data().get(index).unwrap();
-                                context.create_cell_with_out_point(
-                                    outpoint.clone(),
-                                    cell,
-                                    data.as_bytes(),
-                                );
-                            }
-                            (TxStatus::Committed(0, H256::default(), 0), Ok(()))
-                        }
-                        Err(e) => (
-                            TxStatus::Rejected("Failed to verify transaction".to_string()),
-                            Err(ckb_sdk::RpcError::Other(anyhow!(
-                                "Failed to verify transaction: {:?}, error: {:?}",
-                                tx,
-                                e
-                            ))),
-                        ),
-                    }
-                };
-                let (tx_status, result) = f();
-                debug!(
-                    "Transaction verification result: tx {:?}, status: {:?}",
-                    &tx, &tx_status
-                );
-                let tx_hash: Hash256 = tx.hash().into();
-                let consumed_inputs: Vec<OutPoint> = tx.input_pts_iter().collect();
-                let mut state_guard = state.shared.write().unwrap();
-                state_guard
-                    .tx_notifications
-                    .send(MockTxNotification::Tx(CkbTxTracingResult::new(
-                        tx_hash,
-                        tx_status.clone(),
-                    )));
-                if matches!(tx_status, TxStatus::Committed(..)) && !consumed_inputs.is_empty() {
-                    state_guard
-                        .tx_notifications
-                        .send(MockTxNotification::ConsumedInputs {
-                            spending_tx_hash: tx_hash,
-                            inputs: consumed_inputs,
-                        });
-                }
-                state_guard.txs.insert(
-                    tx_hash,
-                    GetTxResponse {
-                        transaction: Some(tx),
-                        tx_status,
-                    },
-                );
-                if let Err(e) = reply_port.send(result) {
-                    error!(
-                        "[{}] send reply failed: {:?}",
-                        myself.get_name().unwrap_or_default(),
-                        e
-                    );
-                }
+                let result = state.shared.write().unwrap().submit_transaction(tx);
+                let _ = reply_port.send(result);
             }
 
             CreateTxTracer(tracer) => {
@@ -965,38 +1465,123 @@ async fn test_set_and_get_block_timestamp() {
 #[derive(Clone, Debug)]
 pub struct MockCkbChainClient {
     pub state: Arc<RwLock<MockChainState>>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub simulation_hook: Option<Arc<dyn crate::simulation::SimulatedChainClientHook>>,
 }
 
 impl MockCkbChainClient {
     pub fn new(state: Arc<RwLock<MockChainState>>) -> Self {
-        Self { state }
+        Self {
+            state,
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulation_hook: None,
+        }
     }
-}
 
-fn unknown_live_cell() -> ckb_jsonrpc_types::CellWithStatus {
-    ckb_jsonrpc_types::CellWithStatus {
-        cell: None,
-        status: "unknown".to_owned(),
-        block_hash: None,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    fn visible_tip_limit(&self, state: &MockChainState) -> Option<u64> {
+        let lag = self
+            .simulation_hook
+            .as_ref()
+            .map_or(0, |hook| hook.indexer_lag_blocks());
+        if lag == 0 {
+            return None;
+        }
+        let tip = state
+            .driver
+            .as_ref()
+            .filter(|driver| driver.is_active())
+            .map(|driver| driver.current_tip(state).number())
+            .unwrap_or_else(|| {
+                state
+                    .txs
+                    .values()
+                    .filter_map(|resp| match resp.tx_status {
+                        TxStatus::Committed(number, _, _) => Some(number),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0)
+            });
+        Some(tip.saturating_sub(lag))
     }
 }
 
 #[async_trait::async_trait]
 impl CkbChainClient for MockCkbChainClient {
     async fn get_transaction(&self, hash: ckb_types::H256) -> Result<GetTxResponse, anyhow::Error> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(hook) = &self.simulation_hook {
+            hook.before_client_request("get_transaction").await?;
+        }
         let hash: Hash256 = hash.into();
         let state = self.state.read().unwrap();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let visible_tip = self.visible_tip_limit(&state);
+        // Match real CkbRpcClient::get_transaction (`only_committed = true`): skip tx-pool
+        // states (`Pending`, `Proposed`, `Rejected`) and return `TxStatus::Unknown`.
         Ok(state
             .txs
             .get(&hash)
-            .map(|response| {
+            .and_then(|response| {
+                let TxStatus::Committed(number, block_hash, index) = &response.tx_status else {
+                    return None;
+                };
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                if let Some(limit) = visible_tip {
+                    if *number > limit {
+                        return None;
+                    }
+                }
+                Some(ckb_jsonrpc_types::TransactionWithStatusResponse {
+                    transaction: response
+                        .transaction
+                        .clone()
+                        .map(ckb_jsonrpc_types::TransactionView::from)
+                        .map(ckb_jsonrpc_types::ResponseFormat::json),
+                    tx_status: ckb_jsonrpc_types::TxStatus::committed(
+                        (*number).into(),
+                        block_hash.clone(),
+                        (*index).into(),
+                    ),
+                    cycles: None,
+                    time_added_to_pool: None,
+                    min_replace_fee: None,
+                    fee: None,
+                })
+            })
+            .into())
+    }
+
+    async fn get_transaction_status(
+        &self,
+        hash: ckb_types::H256,
+    ) -> Result<GetTxResponse, anyhow::Error> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(hook) = &self.simulation_hook {
+            hook.before_client_request("get_transaction_status").await?;
+        }
+        let hash: Hash256 = hash.into();
+        let state = self.state.read().unwrap();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let visible_tip = self.visible_tip_limit(&state);
+        // Match real CkbRpcClient::get_transaction_status (`verbosity = 1`, pool-aware):
+        // returns full mempool & committed status with `transaction: None`.
+        Ok(state
+            .txs
+            .get(&hash)
+            .and_then(|response| {
                 let tx_status = match &response.tx_status {
                     TxStatus::Pending => ckb_jsonrpc_types::TxStatus::pending(),
                     TxStatus::Proposed => ckb_jsonrpc_types::TxStatus::proposed(),
-                    TxStatus::Committed(number, hash, index) => {
+                    TxStatus::Committed(number, block_hash, index) => {
+                        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                        if visible_tip.is_some_and(|limit| *number > limit) {
+                            return None;
+                        }
                         ckb_jsonrpc_types::TxStatus::committed(
                             (*number).into(),
-                            hash.clone(),
+                            block_hash.clone(),
                             (*index).into(),
                         )
                     }
@@ -1005,44 +1590,140 @@ impl CkbChainClient for MockCkbChainClient {
                     }
                     TxStatus::Unknown => ckb_jsonrpc_types::TxStatus::unknown(),
                 };
-                ckb_jsonrpc_types::TransactionWithStatusResponse {
-                    transaction: response
-                        .transaction
-                        .clone()
-                        .map(ckb_jsonrpc_types::TransactionView::from)
-                        .map(ckb_jsonrpc_types::ResponseFormat::json),
+                Some(ckb_jsonrpc_types::TransactionWithStatusResponse {
+                    transaction: None,
                     tx_status,
                     cycles: None,
                     time_added_to_pool: None,
                     min_replace_fee: None,
                     fee: None,
-                }
+                })
             })
             .into())
     }
 
     async fn get_cells(
         &self,
-        _search_key: ckb_sdk::rpc::ckb_indexer::SearchKey,
-        _order: ckb_sdk::rpc::ckb_indexer::Order,
-        _limit: u32,
-        _after: Option<ckb_jsonrpc_types::JsonBytes>,
+        search_key: ckb_sdk::rpc::ckb_indexer::SearchKey,
+        order: ckb_sdk::rpc::ckb_indexer::Order,
+        limit: u32,
+        after: Option<ckb_jsonrpc_types::JsonBytes>,
     ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Cell>, anyhow::Error>
     {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(hook) = &self.simulation_hook {
+            hook.before_client_request("get_cells").await?;
+        }
+        let state = self.state.read().unwrap();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(driver) = state.driver.as_ref().filter(|driver| driver.is_active()) {
+            let visible_tip = self.visible_tip_limit(&state);
+            return Ok(driver.query_cells(&state, &search_key, order, limit, after, visible_tip));
+        }
+        let _ = (search_key, order, limit, after);
         Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
-            objects: self.state.read().unwrap().indexer_cells.clone(),
+            objects: state.indexer_cells.clone(),
             last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
         })
+    }
+
+    async fn get_block_timestamp(&self, block_hash: Hash256) -> Result<Option<u64>, anyhow::Error> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(hook) = &self.simulation_hook {
+            hook.before_client_request("get_block_timestamp").await?;
+        }
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if crate::simulation::is_running() {
+            let mut state = self.state.write().expect("shared mock chain");
+            return Ok(Some(
+                state
+                    .simulation_timestamps
+                    .get_block_timestamp(block_hash.into()),
+            ));
+        }
+        let timestamp = get_block_timestamp(block_hash.into()).await;
+        Ok(Some(timestamp))
+    }
+
+    async fn get_shutdown_tx(
+        &self,
+        _funding_lock_script: ckb_types::packed::Script,
+    ) -> Result<Option<crate::ckb::client::GetShutdownTxResponse>, anyhow::Error> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(hook) = &self.simulation_hook {
+            hook.before_client_request("get_shutdown_tx").await?;
+        }
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if crate::simulation::is_running() {
+            let state = self.state.read().expect("shared mock chain");
+            let visible_tip = self.visible_tip_limit(&state);
+            // Discover a confirmed spend of the actual funding output, as the
+            // production indexer would. Unconfirmed spends are not shutdown evidence.
+            return Ok(state
+                .txs
+                .iter()
+                .filter(|(_, response)| match response.tx_status {
+                    TxStatus::Committed(number, ..) => {
+                        visible_tip.is_none_or(|limit| number <= limit)
+                    }
+                    _ => false,
+                })
+                .filter(|(_, response)| {
+                    response.transaction.as_ref().is_some_and(|tx| {
+                        tx.input_pts_iter().any(|input| {
+                            let output_index: u32 = input.index().unpack();
+                            state
+                                .txs
+                                .get(&Hash256::from(input.tx_hash()))
+                                .and_then(|funding| funding.transaction.as_ref())
+                                .and_then(|funding| funding.outputs().get(output_index as usize))
+                                .is_some_and(|output| output.lock() == _funding_lock_script)
+                        })
+                    })
+                })
+                .min_by_key(|(hash, _)| *hash)
+                .map(|(_, response)| crate::ckb::client::GetShutdownTxResponse {
+                    transaction: response.transaction.clone(),
+                    tx_status: response.tx_status.clone(),
+                }));
+        }
+        Ok(None)
     }
 
     async fn get_transactions(
         &self,
         search_key: ckb_sdk::rpc::ckb_indexer::SearchKey,
-        _order: ckb_sdk::rpc::ckb_indexer::Order,
-        _limit: u32,
-        _after: Option<ckb_jsonrpc_types::JsonBytes>,
+        order: ckb_sdk::rpc::ckb_indexer::Order,
+        limit: u32,
+        after: Option<ckb_jsonrpc_types::JsonBytes>,
     ) -> Result<ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Tx>, anyhow::Error>
     {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(hook) = &self.simulation_hook {
+            hook.before_client_request("get_transactions").await?;
+        }
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        {
+            let state = self.state.read().unwrap();
+            if let Some(driver) = state.driver.as_ref().filter(|driver| driver.is_active()) {
+                let visible_tip = self.visible_tip_limit(&state);
+                return Ok(driver.query_transactions(
+                    &state,
+                    &search_key,
+                    order,
+                    limit,
+                    after,
+                    visible_tip,
+                ));
+            }
+        }
+        let _ = (order, limit);
+        if after.is_some() {
+            return Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
+                objects: Vec::new(),
+                last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
+            });
+        }
         let state = self.state.read().unwrap();
         let target_script: ckb_types::packed::Script = search_key.script.into();
         let target_args = target_script.args().raw_data();
@@ -1104,22 +1785,27 @@ impl CkbChainClient for MockCkbChainClient {
                 }
             }
         }
+        objects.sort_by(|a, b| {
+            let key = |tx: &ckb_sdk::rpc::ckb_indexer::Tx| match tx {
+                ckb_sdk::rpc::ckb_indexer::Tx::Ungrouped(u) => (
+                    u.block_number.value(),
+                    u.tx_index.value(),
+                    u.io_index.value(),
+                    u.tx_hash.clone(),
+                ),
+                ckb_sdk::rpc::ckb_indexer::Tx::Grouped(g) => (
+                    g.block_number.value(),
+                    g.tx_index.value(),
+                    0,
+                    g.tx_hash.clone(),
+                ),
+            };
+            key(a).cmp(&key(b))
+        });
         Ok(ckb_sdk::rpc::ckb_indexer::Pagination {
             objects,
             last_cursor: ckb_jsonrpc_types::JsonBytes::default(),
         })
-    }
-
-    async fn get_block_timestamp(&self, block_hash: Hash256) -> Result<Option<u64>, anyhow::Error> {
-        let timestamp = get_block_timestamp(block_hash.into()).await;
-        Ok(Some(timestamp))
-    }
-
-    async fn get_shutdown_tx(
-        &self,
-        _funding_lock_script: ckb_types::packed::Script,
-    ) -> Result<Option<crate::ckb::client::GetShutdownTxResponse>, anyhow::Error> {
-        Ok(None)
     }
 
     async fn get_live_cell(
@@ -1127,30 +1813,61 @@ impl CkbChainClient for MockCkbChainClient {
         out_point: ckb_types::packed::OutPoint,
         with_data: bool,
     ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(hook) = &self.simulation_hook {
+            hook.before_client_request("get_live_cell").await?;
+        }
+        let unknown = || ckb_jsonrpc_types::CellWithStatus {
+            cell: None,
+            status: "unknown".to_owned(),
+            block_hash: None,
+        };
         let state = self.state.read().unwrap();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let visible_tip = self.visible_tip_limit(&state);
         let tx_hash: Hash256 = out_point.tx_hash().into();
         let output_index: u32 = out_point.index().unpack();
         let Some(response) = state.txs.get(&tx_hash) else {
-            return Ok(unknown_live_cell());
+            return Ok(unknown());
         };
-        let TxStatus::Committed(_, block_hash, _) = &response.tx_status else {
-            return Ok(unknown_live_cell());
+        let TxStatus::Committed(created_block, block_hash, _) = &response.tx_status else {
+            return Ok(unknown());
         };
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if visible_tip.is_some_and(|limit| *created_block > limit) {
+            return Ok(unknown());
+        }
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+        let _ = created_block;
         let Some(tx) = &response.transaction else {
-            return Ok(unknown_live_cell());
+            return Ok(unknown());
         };
         let Some(output) = tx.outputs().get(output_index as usize) else {
-            return Ok(unknown_live_cell());
+            return Ok(unknown());
         };
         let spent_committed = state.txs.values().any(|response| {
-            matches!(response.tx_status, TxStatus::Committed(..))
+            let committed_visible = match response.tx_status {
+                TxStatus::Committed(block, ..) => {
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    {
+                        visible_tip.is_none_or(|limit| block <= limit)
+                    }
+                    #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+                    {
+                        let _ = block;
+                        true
+                    }
+                }
+                _ => false,
+            };
+            committed_visible
                 && response
                     .transaction
                     .as_ref()
                     .is_some_and(|tx| tx.input_pts_iter().any(|input| input == out_point))
         });
         if spent_committed {
-            return Ok(unknown_live_cell());
+            return Ok(unknown());
         }
         let data = if with_data {
             tx.outputs_data().get(output_index as usize).map(|data| {
@@ -1171,5 +1888,30 @@ impl CkbChainClient for MockCkbChainClient {
             status: "live".to_owned(),
             block_hash: Some(block_hash.clone()),
         })
+    }
+
+    async fn get_tip_block_number(&self) -> Result<u64, anyhow::Error> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(hook) = &self.simulation_hook {
+            hook.before_client_request("get_tip_block_number").await?;
+        }
+        let state = self.state.read().unwrap();
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(visible_tip) = self.visible_tip_limit(&state) {
+            return Ok(visible_tip);
+        }
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(driver) = state.driver.as_ref() {
+            return Ok(driver.current_tip(&state).number());
+        }
+        Ok(state
+            .txs
+            .values()
+            .filter_map(|resp| match resp.tx_status {
+                TxStatus::Committed(n, _, _) => Some(n),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0))
     }
 }

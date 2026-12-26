@@ -106,7 +106,7 @@ impl From<Pagination<Cell>> for GetCellsResponse {
     }
 }
 
-fn first_input_tx_hash(txs: &[Tx]) -> Option<H256> {
+pub(crate) fn first_input_tx_hash(txs: &[Tx]) -> Option<H256> {
     txs.iter().find_map(|tx_item| match tx_item {
         Tx::Ungrouped(tx) if matches!(tx.io_type, CellType::Input) => Some(tx.tx_hash.clone()),
         _ => None,
@@ -116,6 +116,12 @@ fn first_input_tx_hash(txs: &[Tx]) -> Option<H256> {
 #[async_trait::async_trait]
 pub trait CkbChainClient: Send + Sync {
     async fn get_transaction(&self, hash: H256) -> Result<GetTxResponse, anyhow::Error>;
+
+    /// Query transaction status including CKB tx-pool (`Pending`, `Proposed`, `Rejected`)
+    /// states without `only_committed = true`.
+    async fn get_transaction_status(&self, hash: H256) -> Result<GetTxResponse, anyhow::Error> {
+        self.get_transaction(hash).await
+    }
     async fn get_cells(
         &self,
         search_key: SearchKey,
@@ -142,6 +148,13 @@ pub trait CkbChainClient: Send + Sync {
         out_point: ckb_types::packed::OutPoint,
         with_data: bool,
     ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error>;
+
+    /// Fetch the current tip block number.
+    async fn get_tip_block_number(&self) -> Result<u64, anyhow::Error> {
+        Err(anyhow::anyhow!(
+            "get_tip_block_number is not implemented for this CkbChainClient"
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -155,9 +168,15 @@ impl CkbRpcClient {
             client: Arc::new(config.ckb_rpc_client()),
         }
     }
+
+    pub fn from_rpc_url(rpc_url: String) -> Self {
+        Self {
+            client: Arc::new(crate::ckb::config::new_ckb_rpc_async_client(&rpc_url)),
+        }
+    }
 }
 
-fn new_shutdown_tx_search_key(funding_lock_script: &Script) -> SearchKey {
+pub(crate) fn new_shutdown_tx_search_key(funding_lock_script: &Script) -> SearchKey {
     SearchKey {
         script: funding_lock_script.clone().into(),
         script_type: ScriptType::Lock,
@@ -172,6 +191,7 @@ fn new_shutdown_tx_search_key(funding_lock_script: &Script) -> SearchKey {
 /// `CellType::Input` for the given funding lock script. Returns `None` if no
 /// such transaction exists.
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "watchtower", test)))]
+#[allow(dead_code)]
 pub(crate) fn find_first_input_tx_hash(
     client: &ckb_sdk::CkbRpcClient,
     funding_lock_script: &Script,
@@ -300,6 +320,12 @@ impl CkbChainClient for CkbRpcClient {
             .map(|resp| GetTxResponse::from(Some(resp)))
     }
 
+    async fn get_transaction_status(&self, hash: H256) -> Result<GetTxResponse, anyhow::Error> {
+        with_ckb_rpc_timeout(self.client.get_transaction_status(hash))
+            .await
+            .map(|resp| GetTxResponse::from(Some(resp)))
+    }
+
     async fn get_cells(
         &self,
         search_key: SearchKey,
@@ -367,6 +393,12 @@ impl CkbChainClient for CkbRpcClient {
         with_data: bool,
     ) -> Result<ckb_jsonrpc_types::CellWithStatus, anyhow::Error> {
         with_ckb_rpc_timeout(self.client.get_live_cell(out_point.into(), with_data)).await
+    }
+
+    async fn get_tip_block_number(&self) -> Result<u64, anyhow::Error> {
+        with_ckb_rpc_timeout(self.client.get_tip_block_number())
+            .await
+            .map(Into::into)
     }
 }
 

@@ -4,6 +4,7 @@ pub use event::{CchTrackingEvent, InvoiceSource, RedactedCchTrackingEvent};
 mod lnd_trackers;
 pub use lnd_trackers::{
     map_lnd_payment_changed_event, InvoiceTrackingReservationResult, LndConnectionInfo,
-    LndTrackerActor, LndTrackerArgs, LndTrackerMessage, PaymentTrackingReservationResult,
+    LndInvoiceStream, LndInvoicesRpcClient, LndPaymentStream, LndRouterRpcClient, LndTrackerActor,
+    LndTrackerArgs, LndTrackerMessage, PaymentTrackingReservationResult,
 };
 pub(crate) use lnd_trackers::{MAX_TRACKED_INVOICES, MAX_TRACKED_PAYMENTS};

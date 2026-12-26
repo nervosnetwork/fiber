@@ -1,5 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+use std::sync::Arc;
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+use ckb_sdk::traits::{
+    CellCollector, CellDepResolver, HeaderDepResolver, TransactionDependencyProvider,
+};
 use ckb_sdk::RpcError;
 use ckb_types::{core::TransactionView, packed, prelude::IntoTransactionView as _};
 use ractor::{concurrency::Duration, Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
@@ -30,6 +37,201 @@ use super::{
 
 pub struct CkbChainActor {}
 
+/// Minimal in-memory CKB RPC/indexer backend seam for running the real
+/// production [`CkbChainActor`] inside deterministic simulations.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[async_trait::async_trait]
+pub trait SimulatedCkbActorBackend: Send + Sync + std::fmt::Debug {
+    /// Optional per-node actor fault injection hook (`Slow` / `Timeout` / `Offline`).
+    async fn before_actor_request(&self, request: &'static str) -> anyhow::Result<()> {
+        let _ = request;
+        Ok(())
+    }
+    /// CKB RPC client shared with [`CkbTxTracingActor`] and [`FundingTx::update_for_peer`].
+    fn chain_client(&self) -> Arc<dyn super::client::CkbChainClient>;
+    /// Cell dep resolver for funding transaction balancing.
+    fn cell_dep_resolver(&self) -> Box<dyn CellDepResolver + Send + Sync>;
+    /// Header dep resolver for funding transaction balancing.
+    fn header_dep_resolver(&self) -> Box<dyn HeaderDepResolver + Send + Sync>;
+    /// Cell collector for funding transaction balancing (wrapped by production `TakingCollector`).
+    fn cell_collector(&self) -> Box<dyn CellCollector + Send + Sync>;
+    /// Transaction dependency provider for funding balancing and `LocalSigner`.
+    fn tx_dep_provider(&self) -> Box<dyn TransactionDependencyProvider + Send + Sync>;
+    /// Synchronous pool/chain spent check for `TakingCollector::collect_live_cells`
+    /// without invoking `tokio::task::block_in_place` on single-threaded Turmoil runtimes.
+    fn is_cell_spent_sync(&self, out_point: &packed::OutPoint) -> bool;
+    /// Submit a signed transaction to the simulated CKB chain.
+    async fn send_transaction(&self, tx: TransactionView) -> Result<(), RpcError>;
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+struct BoxedTxDepProvider(Box<dyn TransactionDependencyProvider + Send + Sync>);
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[async_trait::async_trait]
+impl TransactionDependencyProvider for BoxedTxDepProvider {
+    async fn get_transaction_async(
+        &self,
+        tx_hash: &packed::Byte32,
+    ) -> Result<TransactionView, ckb_sdk::traits::TransactionDependencyError> {
+        self.0.get_transaction_async(tx_hash).await
+    }
+
+    async fn get_cell_async(
+        &self,
+        out_point: &packed::OutPoint,
+    ) -> Result<packed::CellOutput, ckb_sdk::traits::TransactionDependencyError> {
+        self.0.get_cell_async(out_point).await
+    }
+
+    async fn get_cell_data_async(
+        &self,
+        out_point: &packed::OutPoint,
+    ) -> Result<ckb_types::bytes::Bytes, ckb_sdk::traits::TransactionDependencyError> {
+        self.0.get_cell_data_async(out_point).await
+    }
+
+    async fn get_header_async(
+        &self,
+        block_hash: &packed::Byte32,
+    ) -> Result<ckb_types::core::HeaderView, ckb_sdk::traits::TransactionDependencyError> {
+        self.0.get_header_async(block_hash).await
+    }
+
+    async fn get_block_extension_async(
+        &self,
+        block_hash: &packed::Byte32,
+    ) -> Result<Option<packed::Bytes>, ckb_sdk::traits::TransactionDependencyError> {
+        self.0.get_block_extension_async(block_hash).await
+    }
+
+    fn get_transaction(
+        &self,
+        tx_hash: &packed::Byte32,
+    ) -> Result<TransactionView, ckb_sdk::traits::TransactionDependencyError> {
+        self.0.get_transaction(tx_hash)
+    }
+
+    fn get_cell(
+        &self,
+        out_point: &packed::OutPoint,
+    ) -> Result<packed::CellOutput, ckb_sdk::traits::TransactionDependencyError> {
+        self.0.get_cell(out_point)
+    }
+
+    fn get_cell_data(
+        &self,
+        out_point: &packed::OutPoint,
+    ) -> Result<ckb_types::bytes::Bytes, ckb_sdk::traits::TransactionDependencyError> {
+        self.0.get_cell_data(out_point)
+    }
+
+    fn get_header(
+        &self,
+        block_hash: &packed::Byte32,
+    ) -> Result<ckb_types::core::HeaderView, ckb_sdk::traits::TransactionDependencyError> {
+        self.0.get_header(block_hash)
+    }
+
+    fn get_block_extension(
+        &self,
+        block_hash: &packed::Byte32,
+    ) -> Result<Option<packed::Bytes>, ckb_sdk::traits::TransactionDependencyError> {
+        self.0.get_block_extension(block_hash)
+    }
+}
+
+/// Simulation wrapper that boots the real production [`CkbChainActor`] logic
+/// against an in-memory [`SimulatedCkbActorBackend`] and in-memory `SecretKey`.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub struct SimulatedCkbChainActor {
+    secret_key: secp256k1::SecretKey,
+    backend: Arc<dyn SimulatedCkbActorBackend>,
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+impl SimulatedCkbChainActor {
+    pub fn new(
+        secret_key: secp256k1::SecretKey,
+        backend: Arc<dyn SimulatedCkbActorBackend>,
+    ) -> Self {
+        Self {
+            secret_key,
+            backend,
+        }
+    }
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[async_trait::async_trait]
+impl Actor for SimulatedCkbChainActor {
+    type Msg = CkbChainMessage;
+    type State = CkbChainState;
+    type Arguments = CkbConfig;
+
+    async fn pre_start(
+        &self,
+        myself: ActorRef<Self::Msg>,
+        config: Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        let signer = LocalSigner::new(self.secret_key);
+        let funding_source_lock_script =
+            get_script_by_contract(Contract::Secp256k1Lock, signer.pubkey_hash());
+        let ckb_tx_tracing_actor = Actor::spawn_linked(
+            None,
+            CkbTxTracingActor::with_client(self.backend.chain_client()),
+            CkbTxTracingArguments {
+                rpc_url: config.rpc_url.clone(),
+                polling_interval: Duration::from_millis(config.tx_tracing_polling_interval_ms),
+            },
+            myself.into(),
+        )
+        .await?
+        .0;
+        Ok(CkbChainState {
+            config,
+            signer,
+            funding_source_lock_script,
+            ckb_tx_tracing_actor,
+            live_cells_exclusion_map: Default::default(),
+            local_funded_inputs_by_tx: Default::default(),
+            simulated_backend: Some(self.backend.clone()),
+        })
+    }
+
+    async fn post_stop(
+        &self,
+        myself: ActorRef<Self::Msg>,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        CkbChainActor {}.post_stop(myself, state).await
+    }
+
+    async fn handle(
+        &self,
+        myself: ActorRef<Self::Msg>,
+        message: Self::Msg,
+        state: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        crate::simulation::before_actor_message(myself.get_id()).await;
+        let request = match &message {
+            CkbChainMessage::Fund(..) => Some("Fund"),
+            CkbChainMessage::BuildUnsignedFundingTx { .. } => Some("BuildUnsignedFundingTx"),
+            CkbChainMessage::VerifyFundingTx { .. } => Some("VerifyFundingTx"),
+            CkbChainMessage::Sign(..) => Some("Sign"),
+            CkbChainMessage::SendTx(..) => Some("SendTx"),
+            CkbChainMessage::CreateTxTracer(..) => Some("CreateTxTracer"),
+            _ => None,
+        };
+        if let Some(request) = request {
+            if self.backend.before_actor_request(request).await.is_err() {
+                return Ok(());
+            }
+        }
+        CkbChainActor {}.handle(myself, message, state).await
+    }
+}
+
 const ACTOR_HANDLE_WARN_THRESHOLD_MS: u64 = 15_000;
 
 #[derive(Clone, Debug)]
@@ -40,6 +242,8 @@ pub struct CkbChainState {
     funding_source_lock_script: packed::Script,
     live_cells_exclusion_map: LiveCellsExclusionMap,
     local_funded_inputs_by_tx: HashMap<packed::Byte32, HashSet<packed::OutPoint>>,
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    simulated_backend: Option<Arc<dyn SimulatedCkbActorBackend>>,
 }
 
 impl CkbChainState {
@@ -133,6 +337,8 @@ impl Actor for CkbChainActor {
             ckb_tx_tracing_actor,
             live_cells_exclusion_map: Default::default(),
             local_funded_inputs_by_tx: Default::default(),
+            #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+            simulated_backend: None,
         })
     }
 
@@ -186,8 +392,24 @@ impl Actor for CkbChainActor {
                 );
                 let result = match state.config.funding_tx_shell_builder_as_deref() {
                     None => {
-                        tx.fulfill(request, context, &mut state.live_cells_exclusion_map)
+                        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                        if let Some(backend) = state.simulated_backend.clone() {
+                            tx.fulfill_with_backend(
+                                request,
+                                context,
+                                &mut state.live_cells_exclusion_map,
+                                backend,
+                            )
                             .await
+                        } else {
+                            tx.fulfill(request, context, &mut state.live_cells_exclusion_map)
+                                .await
+                        }
+                        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+                        {
+                            tx.fulfill(request, context, &mut state.live_cells_exclusion_map)
+                                .await
+                        }
                     }
                     Some(shell_script) => fund_via_shell(shell_script, tx, request, context).await,
                 };
@@ -246,6 +468,26 @@ impl Actor for CkbChainActor {
                     funding_cell_lock_script,
                     funding_udt_type_script: request.udt_type_script.clone(),
                 };
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                let result = if let Some(backend) = state.simulated_backend.clone() {
+                    funding_tx
+                        .fulfill_with_backend(
+                            request,
+                            context,
+                            &mut state.live_cells_exclusion_map,
+                            backend,
+                        )
+                        .await
+                } else {
+                    funding_tx
+                        .build_unsigned_for_external_funding(
+                            request,
+                            context,
+                            &mut state.live_cells_exclusion_map,
+                        )
+                        .await
+                };
+                #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
                 let result = funding_tx
                     .build_unsigned_for_external_funding(
                         request,
@@ -286,6 +528,22 @@ impl Actor for CkbChainActor {
                     funding_udt_type_script,
                     funding_source_lock_script,
                 );
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                let result = if let Some(backend) = state.simulated_backend.clone() {
+                    funding_tx
+                        .update_for_peer_with_backend(
+                            remote_tx.into_view(),
+                            context,
+                            funding_fee_rate,
+                            backend,
+                        )
+                        .await
+                } else {
+                    funding_tx
+                        .update_for_peer(remote_tx.into_view(), context, funding_fee_rate)
+                        .await
+                };
+                #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
                 let result = funding_tx
                     .update_for_peer(remote_tx.into_view(), context, funding_fee_rate)
                     .await;
@@ -356,6 +614,30 @@ impl Actor for CkbChainActor {
                         tx_hash,
                     );
                     let rpc_url = state.config.rpc_url.clone();
+                    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                    let result = if let Some(backend) = state.simulated_backend.as_ref() {
+                        let tx_dep_provider = BoxedTxDepProvider(backend.tx_dep_provider());
+                        state
+                            .signer
+                            .sign_funding_tx_with_provider(
+                                tx,
+                                &tx_dep_provider,
+                                &state.funding_source_lock_script,
+                                allowed_local_inputs.as_ref(),
+                            )
+                            .await
+                    } else {
+                        state
+                            .signer
+                            .sign_funding_tx(
+                                tx,
+                                rpc_url,
+                                &state.funding_source_lock_script,
+                                allowed_local_inputs.as_ref(),
+                            )
+                            .await
+                    };
+                    #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
                     let result = state
                         .signer
                         .sign_funding_tx(
@@ -385,14 +667,31 @@ impl Actor for CkbChainActor {
                 }
             }
             CkbChainMessage::SendTx(tx, reply_port) => {
-                let ckb_client = state.config.ckb_rpc_client();
                 trace!(
                     "[{}] Sending tx {} to CKB node",
                     myself.get_name().unwrap_or_default(),
                     tx.hash(),
                 );
-                let result = match ckb_client.send_transaction(tx.data().into(), None).await {
-                    Ok(_) => {
+                #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+                let send_result = if let Some(backend) = state.simulated_backend.as_ref() {
+                    backend.send_transaction(tx.clone()).await
+                } else {
+                    let ckb_client = state.config.ckb_rpc_client();
+                    ckb_client
+                        .send_transaction(tx.data().into(), None)
+                        .await
+                        .map(|_| ())
+                };
+                #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+                let send_result = {
+                    let ckb_client = state.config.ckb_rpc_client();
+                    ckb_client
+                        .send_transaction(tx.data().into(), None)
+                        .await
+                        .map(|_| ())
+                };
+                let result = match send_result {
+                    Ok(()) => {
                         debug!(
                             "[{}] Tx {} accepted by CKB node",
                             myself.get_name().unwrap_or_default(),
@@ -509,6 +808,14 @@ async fn fund_via_shell(
     request: FundingRequest,
     context: FundingContext,
 ) -> Result<FundingTx, FundingError> {
+    #[cfg(feature = "simulation")]
+    if crate::simulation::is_running() {
+        return Err(FundingError::CkbTxBuilderError(
+            ckb_sdk::tx_builder::TxBuilderError::Other(anyhow::anyhow!(
+                "fund_via_shell is disabled during deterministic simulation"
+            )),
+        ));
+    }
     use std::process::Stdio;
     use tokio::{io::AsyncWriteExt, process::Command};
     let (executable, arg) = if cfg!(target_os = "windows") {

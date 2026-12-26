@@ -1,0 +1,1814 @@
+use std::cell::{Cell, RefCell};
+use std::collections::{hash_map::DefaultHasher, BTreeSet, HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::io;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use fnn::fiber::gossip::{SimulatedGossipHandle, SimulatedGossipTransport};
+use fnn::fiber::network::{
+    P2pMultiaddr, P2pProtocolId, P2pServiceControl, P2pSessionId, P2pTargetProtocol,
+    PeerFrameBytes, PeerSession,
+};
+use fnn::fiber::types::{
+    BroadcastMessageWithTimestamp, FiberChannelMessage, FiberMessage, GossipMessage,
+};
+use fnn::fiber::{
+    FiberActorCommand, FiberConfig, NetworkActorMessage, NetworkServiceEvent, Privkey, Pubkey,
+    PublicNetworkEvent,
+};
+use fnn::fiber_types::Hash256;
+use fnn::store::{open_store_with_migration, Store};
+use fnn::watchtower::WatchtowerMessage;
+use ractor::ActorRef;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, watch};
+use turmoil::net::{TcpListener, TcpStream};
+
+use crate::chain::SimulatedChain;
+use crate::chain_fault::SimulatedChainAccess;
+use crate::lsp::{serve_lsp_rpc, LspHandle, LspHostConfig};
+use crate::lsp_runtime::start_lsp_runtime;
+use crate::sqlite_vfs::SimulatedDisk;
+use crate::tower::{Tower, TowerMode};
+
+struct SimulatedSessionHandle {
+    sender: mpsc::Sender<PeerFrameBytes>,
+    blocked: Arc<AtomicU64>,
+    reset: watch::Sender<()>,
+}
+
+#[derive(Default)]
+struct SimulatedP2pControl {
+    next_session_id: AtomicU64,
+    sessions: Mutex<HashMap<P2pSessionId, SimulatedSessionHandle>>,
+}
+
+impl SimulatedP2pControl {
+    fn register_session(
+        &self,
+        sender: mpsc::Sender<PeerFrameBytes>,
+        blocked: Arc<AtomicU64>,
+        reset: watch::Sender<()>,
+    ) -> P2pSessionId {
+        let id =
+            P2pSessionId::from(self.next_session_id.fetch_add(1, Ordering::Relaxed) as usize + 1);
+        self.sessions
+            .lock()
+            .expect("simulated p2p sessions lock")
+            .insert(
+                id,
+                SimulatedSessionHandle {
+                    sender,
+                    blocked,
+                    reset,
+                },
+            );
+        id
+    }
+
+    fn unregister_session(&self, id: P2pSessionId) {
+        self.sessions
+            .lock()
+            .expect("simulated p2p sessions lock")
+            .remove(&id);
+    }
+}
+
+#[async_trait::async_trait]
+impl P2pServiceControl for SimulatedP2pControl {
+    async fn send_message_to(
+        &self,
+        session_id: P2pSessionId,
+        _proto_id: P2pProtocolId,
+        data: PeerFrameBytes,
+    ) -> fnn::Result<()> {
+        let target = {
+            let sessions = self.sessions.lock().expect("simulated p2p sessions lock");
+            sessions
+                .get(&session_id)
+                .map(|s| (s.sender.clone(), s.blocked.clone()))
+        };
+        let Some((sender, blocked)) = target else {
+            // Match Tentacle's async ServiceAsyncControl: sending to a concurrently-closed
+            // session before PeerDisconnected is processed does not error the actor.
+            return Ok(());
+        };
+        match sender.try_send(data) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(data)) => {
+                blocked.fetch_add(1, Ordering::Relaxed);
+                let _ = sender.send(data).await;
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
+        }
+    }
+
+    async fn disconnect(&self, session_id: P2pSessionId) -> fnn::Result<()> {
+        let reset = {
+            let sessions = self.sessions.lock().expect("simulated p2p sessions lock");
+            sessions.get(&session_id).map(|s| s.reset.clone())
+        };
+        if let Some(reset) = reset {
+            let _ = reset.send(());
+        }
+        Ok(())
+    }
+
+    async fn dial(&self, _address: P2pMultiaddr, _target: P2pTargetProtocol) -> fnn::Result<()> {
+        Ok(())
+    }
+
+    async fn close(&self) -> fnn::Result<()> {
+        let resets: Vec<_> = {
+            let mut sessions = self.sessions.lock().expect("simulated p2p sessions lock");
+            sessions.drain().map(|(_, s)| s.reset).collect()
+        };
+        for reset in resets {
+            let _ = reset.send(());
+        }
+        Ok(())
+    }
+}
+
+const PORT: u16 = 7100;
+const GOSSIP_PORT: u16 = 7400;
+const RECONNECT_DELAY: Duration = Duration::from_millis(25);
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
+const MAX_FRAME_SIZE: usize = fnn::fiber::network::MAX_SERVICE_PROTOCOAL_DATA_SIZE;
+const QUEUE_FRAMES: usize = 1;
+
+#[derive(Default)]
+struct SimulatedGossipLinkTransport {
+    next_session_id: AtomicU64,
+    sessions: Mutex<HashMap<usize, mpsc::UnboundedSender<Vec<u8>>>>,
+}
+
+impl SimulatedGossipLinkTransport {
+    fn register_session(&self, sender: mpsc::UnboundedSender<Vec<u8>>) -> usize {
+        let id = self.next_session_id.fetch_add(1, Ordering::Relaxed) as usize + 1;
+        self.sessions
+            .lock()
+            .expect("simulated gossip sessions lock")
+            .insert(id, sender);
+        id
+    }
+
+    fn unregister_session(&self, id: usize) {
+        self.sessions
+            .lock()
+            .expect("simulated gossip sessions lock")
+            .remove(&id);
+    }
+}
+
+impl SimulatedGossipTransport for SimulatedGossipLinkTransport {
+    fn send_gossip(&self, session_id: P2pSessionId, message: GossipMessage) -> fnn::Result<()> {
+        let sender = self
+            .sessions
+            .lock()
+            .expect("simulated gossip sessions lock")
+            .get(&session_id.value())
+            .cloned();
+        if let Some(sender) = sender {
+            let bytes = message.to_molecule_bytes().to_vec();
+            let _ = sender.send(bytes);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) type Trace = Rc<RefCell<Vec<String>>>;
+pub(crate) type Nodes = Rc<RefCell<Vec<Slot>>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AnnouncementSignatureEvent {
+    pub peer: usize,
+    pub channel_id: Hash256,
+    pub peer_already_ready: bool,
+    pub peer_had_received_announcement: bool,
+    pub send_count_for_channel: usize,
+    pub elapsed_ms: u128,
+}
+
+#[derive(Default)]
+pub(crate) struct Slot {
+    pub generation: u64,
+    pub node: Option<Node>,
+    pub settlement_observer: Option<ActorRef<WatchtowerMessage>>,
+    pub connected: BTreeSet<usize>,
+    pub pending_channels: BTreeSet<Hash256>,
+    pub expired_pending_offers: BTreeSet<Hash256>,
+    pub aborted_channels: BTreeSet<Hash256>,
+    pub closed_events: Vec<(Hash256, Hash256)>,
+    pub storage_failed: bool,
+    pub broadcasts: Vec<BroadcastMessageWithTimestamp>,
+    pub ready_channels: BTreeSet<Hash256>,
+    pub received_announcement_signatures: BTreeSet<(usize, Hash256)>,
+    pub sent_announcement_signatures: Vec<AnnouncementSignatureEvent>,
+}
+
+pub(crate) struct Node {
+    pub actor: ActorRef<NetworkActorMessage>,
+    pub store: Store,
+    pub store_change_port: Arc<fnn::store::store_impl::StoreChangePort>,
+    pub chain_actor: ActorRef<fnn::ckb::CkbChainMessage>,
+    pub chain_client: fnn::ckb::tests::test_utils::MockCkbChainClient,
+    pub signing_events: fnn::simulation::SigningEvents,
+    pub gossip: Option<SimulatedGossipHandle>,
+    pub network_graph: Arc<tokio::sync::RwLock<fnn::fiber::graph::NetworkGraph<Store>>>,
+}
+
+pub(crate) const NAMES: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
+
+pub(crate) fn record(trace: &Trace, message: impl std::fmt::Display) {
+    let ms = turmoil::sim_elapsed().unwrap_or_default().as_millis();
+    trace
+        .borrow_mut()
+        .push(format!("host +{ms:05}ms {message}"));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TcpFault {
+    Dial,
+    Read,
+    Write,
+    MidFrameEof,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FrameLoss {
+    After(usize),
+    FundingUpdate(Hash256),
+    FundingSignatures(Hash256),
+    RevokeAndAck(Hash256),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FrameDelay {
+    pub after: usize,
+    pub duration: Duration,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameKindFilter {
+    Any,
+    OpenChannelV2,
+    AcceptChannelV2,
+    TxUpdate,
+    TxSignatures,
+    TxCompleteV2,
+    TxAbort,
+    AddTlc,
+    RemoveTlc,
+    CommitmentSignedV2,
+    RevokeAndAckV2,
+    ChannelReadyV2,
+    ReestablishChannelV2,
+    ShutdownV2,
+    ClosingSignedV2,
+    AnnouncementSignatures,
+    UpdateTlcInfo,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FrameMatcher {
+    pub kind: FrameKindFilter,
+    pub channel_id: Option<Hash256>,
+}
+
+#[allow(dead_code)]
+impl FrameMatcher {
+    pub fn any() -> Self {
+        Self {
+            kind: FrameKindFilter::Any,
+            channel_id: None,
+        }
+    }
+
+    pub fn kind(kind: FrameKindFilter) -> Self {
+        Self {
+            kind,
+            channel_id: None,
+        }
+    }
+
+    pub fn channel(kind: FrameKindFilter, channel_id: Hash256) -> Self {
+        Self {
+            kind,
+            channel_id: Some(channel_id),
+        }
+    }
+
+    pub fn matches(&self, message: &FiberMessage) -> bool {
+        let kind_matches = match self.kind {
+            FrameKindFilter::Any => true,
+            FrameKindFilter::OpenChannelV2 => {
+                matches!(message, FiberMessage::ChannelInitializationV2(_))
+            }
+            FrameKindFilter::AcceptChannelV2 => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::AcceptChannelV2(_))
+            ),
+            FrameKindFilter::TxUpdate => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::TxUpdate(_))
+            ),
+            FrameKindFilter::TxSignatures => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::TxSignatures(_))
+            ),
+            FrameKindFilter::TxCompleteV2 => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::TxCompleteV2(_))
+            ),
+            FrameKindFilter::TxAbort => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::TxAbort(_))
+            ),
+            FrameKindFilter::AddTlc => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::AddTlc(_))
+            ),
+            FrameKindFilter::RemoveTlc => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::RemoveTlc(_))
+            ),
+            FrameKindFilter::CommitmentSignedV2 => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::CommitmentSignedV2(_))
+            ),
+            FrameKindFilter::RevokeAndAckV2 => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::RevokeAndAckV2(_))
+            ),
+            FrameKindFilter::ChannelReadyV2 => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::ChannelReadyV2(_))
+            ),
+            FrameKindFilter::ReestablishChannelV2 => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::ReestablishChannelV2(_))
+            ),
+            FrameKindFilter::ShutdownV2 => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::ShutdownV2(_))
+            ),
+            FrameKindFilter::ClosingSignedV2 => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::ClosingSignedV2(_))
+            ),
+            FrameKindFilter::AnnouncementSignatures => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::AnnouncementSignatures(
+                    _
+                ))
+            ),
+            FrameKindFilter::UpdateTlcInfo => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::UpdateTlcInfo(_))
+            ),
+        };
+        if !kind_matches {
+            return false;
+        }
+        let Some(expected_channel) = self.channel_id else {
+            return true;
+        };
+        match message {
+            FiberMessage::ChannelInitializationV2(open) => open.channel_id == expected_channel,
+            FiberMessage::ChannelNormalOperation(channel_msg) => {
+                channel_msg.get_channel_id() == expected_channel
+            }
+            FiberMessage::Init(_) => false,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BlackholeRule {
+    pub matcher: FrameMatcher,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DuplicateRule {
+    pub matcher: FrameMatcher,
+    pub copies: usize,
+    pub remaining: Option<usize>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AdversarialDelayRule {
+    pub matcher: FrameMatcher,
+    pub duration: Duration,
+    pub out_of_order: bool,
+    pub persistent: bool,
+}
+
+#[allow(dead_code, clippy::large_enum_variant)]
+#[derive(Clone, Debug)]
+pub(crate) enum InjectedWireAction {
+    SendFrame(FiberMessage),
+    SendRawFrame { declared_len: u32, payload: Vec<u8> },
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GossipLinkFault {
+    DropFrame,
+    Blackhole,
+    DelayFrame(Duration),
+    PartialFrameEof,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct LinkControl {
+    reset: watch::Sender<()>,
+    gossip_reset: watch::Sender<()>,
+    paused: watch::Sender<bool>,
+    fault: Rc<RefCell<Option<TcpFault>>>,
+    hits: Rc<RefCell<Vec<TcpFault>>>,
+    gossip_fault: Rc<Cell<Option<GossipLinkFault>>>,
+    gossip_fault_hits: Rc<Cell<u64>>,
+    blocked: Arc<AtomicU64>,
+    frame_loss: Rc<Cell<Option<FrameLoss>>>,
+    dropped_frames: Rc<Cell<u64>>,
+    frame_delay: Rc<Cell<Option<FrameDelay>>>,
+    delayed_frames: Rc<Cell<u64>>,
+    blackhole: Rc<Cell<Option<BlackholeRule>>>,
+    blackholed_frames: Rc<Cell<u64>>,
+    duplicate: Rc<Cell<Option<DuplicateRule>>>,
+    duplicated_frames: Rc<Cell<u64>>,
+    adv_delay_rx: Rc<Cell<Option<AdversarialDelayRule>>>,
+    adv_delay_tx: Rc<Cell<Option<AdversarialDelayRule>>>,
+    adv_delayed_frames: Rc<Cell<u64>>,
+    allow_malformed_disconnect: Rc<Cell<bool>>,
+    malformed_disconnects: Rc<Cell<u64>>,
+    frame_capture: Rc<Cell<bool>>,
+    last_captured: Rc<RefCell<Option<FiberMessage>>>,
+    injected_queue: Rc<RefCell<VecDeque<InjectedWireAction>>>,
+    injected_notify: watch::Sender<u64>,
+    injected_sent: Rc<Cell<u64>>,
+    chunk_size: Rc<Cell<Option<usize>>>,
+    chunked_frames: Rc<Cell<u64>>,
+    idle_timeout: watch::Sender<Option<Duration>>,
+    idle_disconnects: Rc<Cell<u64>>,
+}
+
+impl LinkControl {
+    #[allow(dead_code)]
+    pub fn set_gossip_fault(&self, fault: Option<GossipLinkFault>) {
+        self.gossip_fault.set(fault);
+    }
+
+    #[allow(dead_code)]
+    pub fn gossip_fault_hits(&self) -> u64 {
+        self.gossip_fault_hits.get()
+    }
+
+    fn take_gossip_fault(&self) -> Option<GossipLinkFault> {
+        let fault = match self.gossip_fault.get()? {
+            GossipLinkFault::Blackhole => GossipLinkFault::Blackhole,
+            _ => self.gossip_fault.take()?,
+        };
+        self.gossip_fault_hits
+            .set(self.gossip_fault_hits.get().saturating_add(1));
+        Some(fault)
+    }
+
+    pub fn reset(&self) {
+        self.reset.send_modify(|_| ());
+    }
+
+    pub fn reset_gossip(&self) {
+        self.gossip_reset.send_modify(|_| ());
+    }
+
+    pub fn pause_writer(&self, pause: bool) {
+        self.paused.send_replace(pause);
+    }
+
+    pub fn blocked(&self) -> u64 {
+        self.blocked.load(Ordering::Relaxed)
+    }
+
+    pub fn set_frame_loss(&self, rule: Option<FrameLoss>) {
+        self.frame_loss.set(rule);
+    }
+
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.get()
+    }
+
+    pub fn set_frame_delay(&self, rule: Option<FrameDelay>) {
+        self.frame_delay.set(rule);
+    }
+
+    pub fn delayed_frames(&self) -> u64 {
+        self.delayed_frames.get()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_blackhole(&self, rule: Option<BlackholeRule>) {
+        self.blackhole.set(rule);
+    }
+
+    #[allow(dead_code)]
+    pub fn blackholed_frames(&self) -> u64 {
+        self.blackholed_frames.get()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_duplicate(&self, rule: Option<DuplicateRule>) {
+        self.duplicate.set(rule);
+    }
+
+    #[allow(dead_code)]
+    pub fn duplicated_frames(&self) -> u64 {
+        self.duplicated_frames.get()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_adv_delay_rx(&self, rule: Option<AdversarialDelayRule>) {
+        self.adv_delay_rx.set(rule);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_adv_delay_tx(&self, rule: Option<AdversarialDelayRule>) {
+        self.adv_delay_tx.set(rule);
+    }
+
+    #[allow(dead_code)]
+    pub fn adv_delayed_frames(&self) -> u64 {
+        self.adv_delayed_frames.get()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_allow_malformed_disconnect(&self, allow: bool) {
+        self.allow_malformed_disconnect.set(allow);
+    }
+
+    #[allow(dead_code)]
+    pub fn malformed_disconnects(&self) -> u64 {
+        self.malformed_disconnects.get()
+    }
+
+    /// Enable or disable capturing future inbound frames on this link.
+    #[allow(dead_code)]
+    pub fn set_frame_capture(&self, enabled: bool) {
+        self.frame_capture.set(enabled);
+    }
+
+    #[allow(dead_code)]
+    pub fn last_captured(&self) -> Option<FiberMessage> {
+        self.last_captured.borrow().clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn push_wire_action(&self, action: InjectedWireAction) {
+        self.injected_queue.borrow_mut().push_back(action);
+        self.injected_notify
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    #[allow(dead_code)]
+    pub fn push_wire_actions(&self, actions: impl IntoIterator<Item = InjectedWireAction>) {
+        let mut queue = self.injected_queue.borrow_mut();
+        let before = queue.len();
+        queue.extend(actions);
+        if queue.len() > before {
+            drop(queue);
+            self.injected_notify
+                .send_modify(|seq| *seq = seq.wrapping_add(1));
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_wire_actions(&self) {
+        self.injected_queue.borrow_mut().clear();
+    }
+
+    #[allow(dead_code)]
+    pub fn injected_sent(&self) -> u64 {
+        self.injected_sent.get()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_chunk_size(&self, size: Option<usize>) {
+        self.chunk_size.set(size.filter(|&s| s > 0));
+    }
+
+    #[allow(dead_code)]
+    pub fn chunked_frames(&self) -> u64 {
+        self.chunked_frames.get()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_idle_timeout(&self, timeout: Option<Duration>) {
+        self.idle_timeout.send_replace(timeout);
+    }
+
+    #[allow(dead_code)]
+    pub fn idle_disconnects(&self) -> u64 {
+        self.idle_disconnects.get()
+    }
+
+    fn pop_wire_action(&self) -> Option<InjectedWireAction> {
+        self.injected_queue.borrow_mut().pop_front()
+    }
+
+    fn capture_received_frame(&self, message: &FiberMessage) {
+        if self.frame_capture.get() {
+            *self.last_captured.borrow_mut() = Some(message.clone());
+        }
+    }
+
+    fn blackhole_received_frame(&self, message: &FiberMessage) -> bool {
+        let hit = self
+            .blackhole
+            .get()
+            .is_some_and(|rule| rule.matcher.matches(message));
+        if hit {
+            self.blackholed_frames.set(self.blackholed_frames.get() + 1);
+        }
+        hit
+    }
+
+    fn duplicate_copies(&self, message: &FiberMessage) -> usize {
+        let Some(mut rule) = self.duplicate.get() else {
+            return 1;
+        };
+        if rule.remaining == Some(0) {
+            self.duplicate.set(None);
+            return 1;
+        }
+        if !rule.matcher.matches(message) {
+            return 1;
+        }
+        let copies = rule.copies.max(1);
+        if let Some(remaining) = rule.remaining.as_mut() {
+            if *remaining <= 1 {
+                self.duplicate.set(None);
+            } else {
+                *remaining -= 1;
+                self.duplicate.set(Some(rule));
+            }
+        }
+        if copies > 1 {
+            self.duplicated_frames
+                .set(self.duplicated_frames.get() + (copies - 1) as u64);
+        }
+        copies
+    }
+
+    fn next_adv_delay(&self, message: &FiberMessage, out_of_order: bool) -> Option<Duration> {
+        let slot = if out_of_order {
+            &self.adv_delay_rx
+        } else {
+            &self.adv_delay_tx
+        };
+        let rule = slot.get()?;
+        if rule.out_of_order != out_of_order || !rule.matcher.matches(message) {
+            return None;
+        }
+        if !rule.persistent {
+            slot.set(None);
+        }
+        self.adv_delayed_frames
+            .set(self.adv_delayed_frames.get() + 1);
+        Some(rule.duration)
+    }
+
+    fn next_frame_delay(&self) -> Option<Duration> {
+        let mut rule = self.frame_delay.get()?;
+        if rule.after != 0 {
+            rule.after -= 1;
+            self.frame_delay.set(Some(rule));
+            return None;
+        }
+        self.frame_delay.set(None);
+        self.delayed_frames.set(self.delayed_frames.get() + 1);
+        Some(rule.duration)
+    }
+
+    fn drop_received_frame(&self, message: &FiberMessage) -> bool {
+        let hit = match self.frame_loss.get() {
+            Some(FrameLoss::After(0)) => true,
+            Some(FrameLoss::After(remaining)) => {
+                self.frame_loss.set(Some(FrameLoss::After(remaining - 1)));
+                false
+            }
+            Some(FrameLoss::FundingUpdate(channel)) => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::TxUpdate(update))
+                    if update.channel_id == channel
+            ),
+            Some(FrameLoss::FundingSignatures(channel)) => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::TxSignatures(signatures))
+                    if signatures.channel_id == channel
+            ),
+            Some(FrameLoss::RevokeAndAck(channel)) => matches!(
+                message,
+                FiberMessage::ChannelNormalOperation(FiberChannelMessage::RevokeAndAckV2(ack))
+                    if ack.channel_id == channel
+            ),
+            None => false,
+        };
+        if hit {
+            self.frame_loss.set(None);
+            self.dropped_frames.set(self.dropped_frames.get() + 1);
+        }
+        hit
+    }
+
+    pub fn arm(&self, fault: TcpFault) {
+        self.hits.borrow_mut().clear();
+        self.fault.replace(Some(fault));
+    }
+
+    pub fn disarm(&self) {
+        self.fault.take();
+    }
+
+    pub fn hit(&self, fault: TcpFault) -> bool {
+        self.hits.borrow().contains(&fault)
+    }
+
+    fn fail(&self, operation: TcpFault) -> io::Result<()> {
+        if *self.fault.borrow() != Some(operation) {
+            return Ok(());
+        }
+        self.fault.take();
+        self.hits.borrow_mut().push(operation);
+        let kind = if operation == TcpFault::Dial {
+            io::ErrorKind::ConnectionRefused
+        } else {
+            io::ErrorKind::ConnectionReset
+        };
+        Err(io::Error::new(kind, format!("simulated TCP {operation:?}")))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Peer {
+    pub index: usize,
+    pub key: Pubkey,
+    pub control: LinkControl,
+}
+
+#[derive(Clone)]
+pub(crate) struct Host {
+    pub index: usize,
+    pub key: Privkey,
+    pub peers: Vec<Peer>,
+    pub entropy: [u8; 32],
+    pub path: PathBuf,
+    pub chain: SimulatedChain,
+    pub access: SimulatedChainAccess,
+    pub disk: SimulatedDisk,
+    pub nodes: Nodes,
+    pub trace: Trace,
+    pub watchtower: Option<Tower>,
+    pub funding_timeout_seconds: Option<u64>,
+    pub store_channel_cache_capacity: Option<usize>,
+    pub diversify_node_config: bool,
+    pub lsp: Option<LspHostConfig>,
+}
+
+impl Host {
+    pub async fn run(self) -> Result<()> {
+        struct ClearHeldCellsOnDrop(tokio::runtime::Id);
+        impl Drop for ClearHeldCellsOnDrop {
+            fn drop(&mut self) {
+                fnn::simulation::clear_held_cells_for_runtime_id(self.0);
+            }
+        }
+        let _clear_held_cells = ClearHeldCellsOnDrop(tokio::runtime::Handle::current().id());
+        crate::scenario::register_host_runtime(self.index);
+        let mut store = open_store_with_migration(
+            &self.path,
+            true,
+            self.store_channel_cache_capacity
+                .unwrap_or(fnn::fiber::config::DEFAULT_STORE_CHANNEL_CACHE_CAPACITY),
+            Box::new(|_| true),
+            Box::new(|_| {}),
+        )
+        .map_err(|error| anyhow!(error))?;
+        let store_change_port = Arc::new(fnn::store::store_impl::StoreChangePort::default());
+        {
+            let port = store_change_port.clone();
+            store.set_watcher(Arc::new(move |change| port.send(change)));
+        }
+        let mut config = FiberConfig::default();
+        config.auto_accept_channel_ckb_funding_amount = Some(0);
+        if self.diversify_node_config {
+            let selector = self.index ^ (self.entropy[0] as usize);
+            config.tlc_min_value = Some(if selector & 1 == 0 { 0 } else { 1_000 });
+            config.tlc_expiry_delta = Some(if selector & 2 == 0 {
+                fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA
+            } else {
+                fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA - 60_000
+            });
+            if self.lsp.is_none() {
+                let auto_announce = selector & 4 == 0;
+                config.auto_announce_node = Some(auto_announce);
+                if auto_announce {
+                    config.set_simulation_announced_addr(
+                        format!("/ip4/1.2.3.{}/tcp/8228", self.index + 1),
+                        3600,
+                    );
+                }
+            }
+        }
+        if let Some(timeout) = self.funding_timeout_seconds {
+            config.funding_timeout_seconds = timeout;
+        }
+        if self.lsp.is_some() {
+            config.set_simulation_announced_addr(
+                format!("/ip4/1.2.3.{}/tcp/8228", self.index + 1),
+                1,
+            );
+        }
+        let generation = {
+            let mut nodes = self.nodes.borrow_mut();
+            nodes[self.index].generation += 1;
+            nodes[self.index].generation
+        };
+        let mut entropy = self.entropy;
+        for (byte, generation_byte) in entropy.iter_mut().zip(generation.to_le_bytes()) {
+            *byte ^= generation_byte;
+        }
+        let p2p_control = Arc::new(SimulatedP2pControl::default());
+        let gossip_transport = Arc::new(SimulatedGossipLinkTransport::default());
+        let mut runtime = self
+            .chain
+            .start_node(
+                config.clone(),
+                self.key.clone(),
+                entropy,
+                store.clone(),
+                self.access.clone(),
+                p2p_control.clone(),
+                Some(gossip_transport.clone()),
+            )
+            .await?;
+        {
+            let mut nodes = self.nodes.borrow_mut();
+            let slot = &mut nodes[self.index];
+            slot.storage_failed = false;
+            slot.node = Some(Node {
+                actor: runtime.actor.clone(),
+                store: store.clone(),
+                store_change_port: store_change_port.clone(),
+                chain_actor: runtime.chain_actor.clone(),
+                chain_client: runtime.chain_client.clone(),
+                signing_events: runtime.signing_events.clone(),
+                gossip: runtime.gossip.clone(),
+                network_graph: runtime.network_graph.clone(),
+            });
+        }
+        record(
+            &self.trace,
+            format_args!("{} start {generation}", NAMES[self.index]),
+        );
+
+        let mut tasks = tokio::task::JoinSet::new();
+        let _lsp_runtime = if let Some(lsp_cfg) = &self.lsp {
+            let lsp_runtime = Rc::new(
+                start_lsp_runtime(
+                    &runtime,
+                    config.clone(),
+                    self.key.clone(),
+                    store.clone(),
+                    lsp_cfg.dir.clone(),
+                    lsp_cfg.biscuit_seed,
+                    lsp_cfg.config.clone(),
+                )
+                .await?,
+            );
+            lsp_cfg.slot.replace(Some(LspHandle {
+                actor: lsp_runtime.lsp_actor.clone(),
+                admin_token: lsp_runtime.admin_token.clone(),
+                _runtime: lsp_runtime.clone(),
+            }));
+            let rpc_runtime = lsp_runtime.clone();
+            let rpc_disk = self.disk.clone();
+            tasks.spawn_local(async move { serve_lsp_rpc(rpc_runtime, rpc_disk).await });
+            record(
+                &self.trace,
+                format_args!("{} LSP service started", NAMES[self.index]),
+            );
+            Some(lsp_runtime)
+        } else {
+            None
+        };
+        let forward = match &self.watchtower {
+            Some(tower) if tower.mode == TowerMode::BuiltIn => {
+                let (tower, store, chain, key, signing_events) = (
+                    tower.clone(),
+                    store.clone(),
+                    self.chain.clone(),
+                    self.key.clone(),
+                    runtime.signing_events.clone(),
+                );
+                tasks
+                    .spawn_local(async move { tower.run(store, chain, key, signing_events).await });
+                None
+            }
+            Some(tower) => {
+                let (sender, receiver, pending, pending_removals) = tower.start_forward_queue();
+                let (observer, task) = self
+                    .chain
+                    .start_watchtower(
+                        store.clone(),
+                        self.key.clone(),
+                        self.access.clone(),
+                        false,
+                        runtime.signing_events.clone(),
+                    )
+                    .await?;
+                self.nodes.borrow_mut()[self.index].settlement_observer = Some(observer);
+                let tower = tower.clone();
+                let forward_pending = pending.clone();
+                let forward_removals = pending_removals.clone();
+                tasks.spawn_local(async move {
+                    tower
+                        .forward(receiver, forward_pending, forward_removals)
+                        .await
+                });
+                tasks.spawn_local(async move {
+                    task.await.context("settlement observer task failed")?;
+                    bail!("settlement observer exited");
+                });
+                Some((sender, pending, pending_removals))
+            }
+            None => None,
+        };
+
+        for peer in &self.peers {
+            let host = self.clone();
+            let actor = runtime.actor.clone();
+            let conn_peer = peer.clone();
+            let peer_policy = runtime.peer_policy.clone();
+            let p2p_control = p2p_control.clone();
+            tasks.spawn_local(async move {
+                host.connection(&actor, conn_peer, peer_policy, p2p_control)
+                    .await
+            });
+            if let Some(gossip) = runtime.gossip.clone() {
+                let host = self.clone();
+                let gossip_peer = peer.clone();
+                let gossip_transport = gossip_transport.clone();
+                tasks.spawn_local(async move {
+                    host.gossip_connection(gossip_peer, gossip, gossip_transport)
+                        .await
+                });
+            }
+        }
+        macro_rules! stop_on_sqlite_fault {
+            ($fault:expr) => {{
+                let fault = $fault;
+                let disconnected = {
+                    let mut nodes = self.nodes.borrow_mut();
+                    let slot = &mut nodes[self.index];
+                    slot.storage_failed = true;
+                    std::mem::take(&mut slot.connected)
+                };
+                for peer in disconnected {
+                    record(
+                        &self.trace,
+                        format_args!("{} disconnected from {}", NAMES[self.index], NAMES[peer]),
+                    );
+                }
+                if let Some(lsp_cfg) = &self.lsp {
+                    lsp_cfg.slot.replace(None);
+                }
+                record(
+                    &self.trace,
+                    format_args!("{} SQLite fault {fault:?} stopped Fiber", NAMES[self.index]),
+                );
+                drop(tasks);
+                return std::future::pending().await;
+            }};
+        }
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut runtime.task => {
+                    if let Some(fault) = self.disk.fatal_hit() {
+                        stop_on_sqlite_fault!(fault);
+                    }
+                    result.context("Fiber actor task failed")?;
+                    bail!("{} Fiber actor exited", NAMES[self.index]);
+                }
+                Some(result) = tasks.join_next() => {
+                    if let Some(fault) = self.disk.fatal_hit() {
+                        stop_on_sqlite_fault!(fault);
+                    }
+                    result.context("Fiber host child task failed")??;
+                    bail!("{} Fiber host child task exited", NAMES[self.index]);
+                }
+                Some(broadcast) = runtime.broadcasts.recv() => {
+                    self.nodes.borrow_mut()[self.index].broadcasts.extend(broadcast);
+                }
+                notification = runtime.events.recv() => {
+                    if let Some(fault) = self.disk.fatal_hit() {
+                        stop_on_sqlite_fault!(fault);
+                    }
+                    let event = notification.context("Fiber events closed")?;
+                    if self.watchtower.is_some() {
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            fnn::event_handler::forward_event_to_watchtower_store(
+                                &runtime.signing_events,
+                                event.clone(),
+                                &store,
+                                fnn::fiber_types::NodeId::local(),
+                                &Default::default(),
+                            );
+                        }));
+                        if let Err(payload) = res {
+                            if let Some(fault) = self.disk.fatal_hit() {
+                                stop_on_sqlite_fault!(fault);
+                            }
+                            std::panic::resume_unwind(payload);
+                        }
+                    }
+                    if let Some((forward, pending, pending_removals)) = &forward {
+                        let is_removal = matches!(
+                            event,
+                            NetworkServiceEvent::ChannelClosed(..)
+                                | NetworkServiceEvent::ChannelAbandon(..)
+                                | NetworkServiceEvent::ChannelFundingAborted(..)
+                        );
+                        let is_watchtower_event = is_removal
+                            || matches!(
+                                event,
+                                NetworkServiceEvent::RemoteTxComplete(..)
+                                    | NetworkServiceEvent::RevokeAndAckReceived(..)
+                                    | NetworkServiceEvent::RemoteCommitmentSigned(..)
+                                    | NetworkServiceEvent::LocalCommitmentSigned(..)
+                                    | NetworkServiceEvent::PreimageCreated(..)
+                                    | NetworkServiceEvent::PreimageRemoved(..)
+                            );
+                        if is_watchtower_event {
+                            pending.fetch_add(1, Ordering::Relaxed);
+                            if is_removal {
+                                pending_removals.fetch_add(1, Ordering::Relaxed);
+                            }
+                            forward.send(event.clone()).map_err(|_| {
+                                anyhow!("external watchtower forwarder stopped")
+                            })?;
+                        }
+                    }
+                    match event {
+                        NetworkServiceEvent::ChannelPendingToBeAccepted(peer, id) => {
+                            self.nodes.borrow_mut()[self.index].pending_channels.insert(id);
+                            if let Some(lsp_cfg) = &self.lsp {
+                                if self.peers.iter().all(|known| known.key != peer) {
+                                    let (reply, _rx) = oneshot::channel();
+                                    let _ = send(
+                                        &runtime.actor,
+                                        NetworkActorMessage::new_command(
+                                            FiberActorCommand::AcceptChannel(
+                                                fnn::fiber::network::AcceptChannelCommand {
+                                                    temp_channel_id: id,
+                                                    funding_amount: lsp_cfg.tenant_liquidity,
+                                                    shutdown_script: None,
+                                                    max_tlc_value_in_flight: None,
+                                                    max_tlc_number_in_flight: None,
+                                                    min_tlc_value: None,
+                                                    tlc_fee_proportional_millionths: Some(0),
+                                                    tlc_expiry_delta: None,
+                                                },
+                                                reply.into(),
+                                            ),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        NetworkServiceEvent::ChannelAbandon(id) => {
+                            self.nodes.borrow_mut()[self.index]
+                                .pending_channels
+                                .remove(&id);
+                        }
+                        NetworkServiceEvent::PendingChannelOfferExpired(id) => {
+                            let mut nodes = self.nodes.borrow_mut();
+                            nodes[self.index].pending_channels.remove(&id);
+                            nodes[self.index].expired_pending_offers.insert(id);
+                            record(
+                                &self.trace,
+                                format_args!("{} pending offer expired {id}", NAMES[self.index]),
+                            );
+                        }
+                        NetworkServiceEvent::ChannelFundingAborted(id) => {
+                            self.nodes.borrow_mut()[self.index].aborted_channels.insert(id);
+                            record(
+                                &self.trace,
+                                format_args!("{} funding aborted {id}", NAMES[self.index]),
+                            );
+                        }
+                        NetworkServiceEvent::ChannelReady(_, id, _) => {
+                            self.nodes.borrow_mut()[self.index]
+                                .ready_channels
+                                .insert(id);
+                        }
+                        NetworkServiceEvent::ChannelClosed(_, id, tx_hash) => {
+                            let tx: Hash256 = tx_hash.into();
+                            self.nodes.borrow_mut()[self.index]
+                                .closed_events
+                                .push((id, tx));
+                            record(
+                                &self.trace,
+                                format_args!("{} channel closed {id} tx={tx}", NAMES[self.index]),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+
+            }
+        }
+    }
+
+    async fn gossip_connection(
+        &self,
+        peer: Peer,
+        gossip: SimulatedGossipHandle,
+        transport: Arc<SimulatedGossipLinkTransport>,
+    ) -> Result<()> {
+        let port = GOSSIP_PORT + self.index.min(peer.index) as u16;
+        let listener = if self.index > peer.index {
+            Some(TcpListener::bind(("0.0.0.0", port)).await?)
+        } else {
+            None
+        };
+        let mut reset = peer.control.reset.subscribe();
+        let mut gossip_reset = peer.control.gossip_reset.subscribe();
+        loop {
+            let socket = if let Some(listener) = &listener {
+                listener.accept().await?.0
+            } else {
+                let dial = TcpStream::connect((NAMES[peer.index], port));
+                match tokio::time::timeout(CONNECT_TIMEOUT, dial).await {
+                    Ok(Ok(socket)) => socket,
+                    _ => {
+                        tokio::time::sleep(RECONNECT_DELAY).await;
+                        continue;
+                    }
+                }
+            };
+            reset.borrow_and_update();
+            gossip_reset.borrow_and_update();
+            let outbound = listener.is_none();
+            let (outbox, mut outgoing) = mpsc::unbounded_channel::<Vec<u8>>();
+            let session_id = transport.register_session(outbox);
+            let _ = gossip.peer_connected(peer.key, session_id.into(), outbound);
+            let (mut reader, mut writer) = socket.into_split();
+            let read_loop = async {
+                loop {
+                    let mut hdr = [0u8; 4];
+                    if reader.read_exact(&mut hdr).await.is_err() {
+                        break;
+                    }
+                    let len = u32::from_be_bytes(hdr) as usize;
+                    if len > MAX_FRAME_SIZE {
+                        break;
+                    }
+                    let mut payload = vec![0u8; len];
+                    if reader.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    if let Ok(msg) = GossipMessage::from_molecule_slice(&payload) {
+                        let _ = gossip.receive_message(peer.key, msg);
+                    }
+                }
+            };
+            let write_loop = async {
+                while let Some(payload) = outgoing.recv().await {
+                    match peer.control.take_gossip_fault() {
+                        Some(GossipLinkFault::DropFrame | GossipLinkFault::Blackhole) => {
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} dropped gossip frame to {}",
+                                    NAMES[self.index], NAMES[peer.index]
+                                ),
+                            );
+                            continue;
+                        }
+                        Some(GossipLinkFault::DelayFrame(dur)) => {
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} delayed gossip frame to {} {}ms",
+                                    NAMES[self.index],
+                                    NAMES[peer.index],
+                                    dur.as_millis()
+                                ),
+                            );
+                            tokio::time::sleep(dur).await;
+                        }
+                        Some(GossipLinkFault::PartialFrameEof) => {
+                            let len = payload.len() as u32;
+                            let _ = writer.write_all(&len.to_be_bytes()).await;
+                            let half = payload.len() / 2;
+                            let _ = writer.write_all(&payload[..half]).await;
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} truncated gossip frame EOF to {}",
+                                    NAMES[self.index], NAMES[peer.index]
+                                ),
+                            );
+                            break;
+                        }
+                        None => {}
+                    }
+                    let len = payload.len() as u32;
+                    if writer.write_all(&len.to_be_bytes()).await.is_err() {
+                        break;
+                    }
+                    if writer.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = reset.changed() => {}
+                _ = gossip_reset.changed() => {}
+                _ = read_loop => {}
+                _ = write_loop => {}
+            }
+            transport.unregister_session(session_id);
+            let _ = gossip.peer_disconnected(peer.key);
+            if self.disk.fatal_hit().is_some() {
+                return std::future::pending().await;
+            }
+            tokio::time::sleep(RECONNECT_DELAY).await;
+        }
+    }
+
+    async fn connection(
+        &self,
+        actor: &ActorRef<NetworkActorMessage>,
+        peer: Peer,
+        peer_policy: fnn::simulation::SimulatedPeerPolicy,
+        p2p_control: Arc<SimulatedP2pControl>,
+    ) -> Result<()> {
+        let port = PORT + self.index.min(peer.index) as u16;
+        let listener = if self.index > peer.index {
+            Some(TcpListener::bind(("0.0.0.0", port)).await?)
+        } else {
+            None
+        };
+        let mut reset = peer.control.reset.subscribe();
+        loop {
+            let socket = if let Some(listener) = &listener {
+                let socket = listener.accept().await?.0;
+                if peer_policy.is_banned(&peer.key) {
+                    record(
+                        &self.trace,
+                        format_args!(
+                            "{} rejected banned peer {}",
+                            NAMES[self.index], NAMES[peer.index]
+                        ),
+                    );
+                    drop(socket);
+                    continue;
+                }
+                socket
+            } else {
+                if peer_policy.is_banned(&peer.key) {
+                    tokio::time::sleep(RECONNECT_DELAY).await;
+                    continue;
+                }
+                let dial = async {
+                    peer.control.fail(TcpFault::Dial)?;
+                    TcpStream::connect((NAMES[peer.index], port)).await
+                };
+                match tokio::time::timeout(CONNECT_TIMEOUT, dial).await {
+                    Ok(Ok(socket)) => socket,
+                    _ => {
+                        tokio::time::sleep(RECONNECT_DELAY).await;
+                        continue;
+                    }
+                }
+            };
+            reset.borrow_and_update();
+            let outbound = listener.is_none();
+            let (outbox, outgoing) = mpsc::channel(QUEUE_FRAMES);
+            let session_id = p2p_control.register_session(
+                outbox,
+                peer.control.blocked.clone(),
+                peer.control.reset.clone(),
+            );
+            let session = PeerSession::from_raw(session_id.value(), outbound);
+            send(
+                actor,
+                NetworkActorMessage::new_event(PublicNetworkEvent::PeerConnected(
+                    peer.key,
+                    session.clone(),
+                )),
+            )?;
+            let wire = self.wire(&peer, socket, actor, outgoing, &peer_policy);
+            let result = tokio::select! {
+                biased;
+                _ = reset.changed() => Ok(()),
+                result = wire => result,
+            };
+            p2p_control.unregister_session(session_id);
+
+            if self.disk.fatal_hit().is_some() {
+                return std::future::pending().await;
+            }
+            peer_policy.on_disconnected(&peer.key);
+            if self.nodes.borrow_mut()[self.index]
+                .connected
+                .remove(&peer.index)
+            {
+                record(
+                    &self.trace,
+                    format_args!(
+                        "{} disconnected from {}",
+                        NAMES[self.index], NAMES[peer.index]
+                    ),
+                );
+            }
+            send(
+                actor,
+                NetworkActorMessage::new_event(PublicNetworkEvent::PeerDisconnected(
+                    peer.key, session,
+                )),
+            )?;
+            result?;
+            tokio::time::sleep(RECONNECT_DELAY).await;
+        }
+    }
+
+    async fn wire(
+        &self,
+        peer: &Peer,
+        socket: TcpStream,
+        actor: &ActorRef<NetworkActorMessage>,
+        mut outgoing: mpsc::Receiver<PeerFrameBytes>,
+        peer_policy: &fnn::simulation::SimulatedPeerPolicy,
+    ) -> Result<()> {
+        let (mut reader, mut writer) = socket.into_split();
+        let read = async {
+            let mut deferred = tokio::task::JoinSet::new();
+            let mut idle_rx = peer.control.idle_timeout.subscribe();
+            loop {
+                let mut hdr = [0u8; 4];
+                let mut hdr_pos = 0usize;
+                let len = loop {
+                    if hdr_pos == 4 {
+                        break u32::from_be_bytes(hdr) as usize;
+                    }
+                    let timeout_opt = *idle_rx.borrow_and_update();
+                    let sleep = async {
+                        if let Some(d) = timeout_opt {
+                            tokio::time::sleep(d).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        Some(result) = deferred.join_next(), if !deferred.is_empty() => {
+                            result.context("deferred peer frame task failed")??;
+                            continue;
+                        }
+                        changed = idle_rx.changed() => {
+                            let _ = changed;
+                            continue;
+                        }
+                        () = sleep => {
+                            peer.control
+                                .idle_disconnects
+                                .set(peer.control.idle_disconnects.get() + 1);
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} idle keepalive timeout disconnecting {}",
+                                    NAMES[self.index], NAMES[peer.index]
+                                ),
+                            );
+                            return Ok(());
+                        }
+                        n = reader.read(&mut hdr[hdr_pos..]) => {
+                            let n = n?;
+                            if n == 0 {
+                                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed").into());
+                            }
+                            hdr_pos += n;
+                        }
+                    }
+                };
+                if len > MAX_FRAME_SIZE {
+                    peer_policy.record_invalid(&peer.key);
+                    if peer.control.allow_malformed_disconnect.get() {
+                        peer.control
+                            .malformed_disconnects
+                            .set(peer.control.malformed_disconnects.get() + 1);
+                        record(
+                            &self.trace,
+                            format_args!(
+                                "{} disconnected {} on oversized Fiber frame len={len}",
+                                NAMES[self.index], NAMES[peer.index]
+                            ),
+                        );
+                        return Ok(());
+                    }
+                    bail!("oversized Fiber frame");
+                }
+                let mut bytes = vec![0; len];
+                reader.read_exact(&mut bytes).await?;
+                peer.control.fail(TcpFault::Read)?;
+                let message = match FiberMessage::from_molecule_slice(&bytes) {
+                    Ok(message) => message,
+                    Err(error) => {
+                        peer_policy.record_invalid(&peer.key);
+                        if peer.control.allow_malformed_disconnect.get() {
+                            peer.control
+                                .malformed_disconnects
+                                .set(peer.control.malformed_disconnects.get() + 1);
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} disconnected {} on malformed Fiber frame: {error}",
+                                    NAMES[self.index], NAMES[peer.index]
+                                ),
+                            );
+                            return Ok(());
+                        }
+                        return Err(error.into());
+                    }
+                };
+                let permit = match peer_policy.admit(&peer.key, bytes.len() as u64) {
+                    fnn::simulation::SimulatedPeerAdmission::Admitted(permit) => permit,
+                    decision @ (fnn::simulation::SimulatedPeerAdmission::Disconnect
+                    | fnn::simulation::SimulatedPeerAdmission::Ban) => {
+                        peer.control
+                            .malformed_disconnects
+                            .set(peer.control.malformed_disconnects.get() + 1);
+                        record(
+                            &self.trace,
+                            format_args!(
+                                "{} policy {:?} disconnecting {} len={}",
+                                NAMES[self.index],
+                                decision,
+                                NAMES[peer.index],
+                                bytes.len()
+                            ),
+                        );
+                        return Ok(());
+                    }
+                };
+                peer.control.capture_received_frame(&message);
+                let kind = frame_kind(&message);
+                let mut digest = DefaultHasher::new();
+                bytes.hash(&mut digest);
+                let digest = digest.finish();
+                if peer.control.blackhole_received_frame(&message) {
+                    record(
+                        &self.trace,
+                        format_args!(
+                            "{} blackholed peer frame from {} {kind} {digest:016x}",
+                            NAMES[self.index], NAMES[peer.index]
+                        ),
+                    );
+                    continue;
+                }
+                if peer.control.drop_received_frame(&message) {
+                    record(
+                        &self.trace,
+                        format_args!(
+                            "{} dropped peer frame from {} {kind} {digest:016x}",
+                            NAMES[self.index], NAMES[peer.index]
+                        ),
+                    );
+                    continue;
+                }
+                if let Some(delay) = peer.control.next_adv_delay(&message, true) {
+                    record(
+                        &self.trace,
+                        format_args!(
+                            "{} deferring out-of-order peer frame from {} {kind} {}ms {digest:016x}",
+                            NAMES[self.index],
+                            NAMES[peer.index],
+                            delay.as_millis()
+                        ),
+                    );
+                    let actor = actor.clone();
+                    let peer_key = peer.key;
+                    let trace = self.trace.clone();
+                    let nodes = self.nodes.clone();
+                    let local_index = self.index;
+                    let remote_index = peer.index;
+                    let local_name = NAMES[self.index];
+                    let remote_name = NAMES[peer.index];
+                    let is_init = matches!(message, FiberMessage::Init(_));
+                    let received_ann_channel = match &message {
+                        FiberMessage::ChannelNormalOperation(
+                            FiberChannelMessage::AnnouncementSignatures(ann),
+                        ) => Some(ann.channel_id),
+                        _ => None,
+                    };
+                    deferred.spawn_local(async move {
+                        tokio::time::sleep(delay).await;
+                        record(
+                            &trace,
+                            format_args!(
+                                "{local_name} delivering deferred peer frame from {remote_name} {kind} {digest:016x}"
+                            ),
+                        );
+                        if is_init {
+                            nodes.borrow_mut()[local_index]
+                                .connected
+                                .insert(remote_index);
+                        }
+                        if let Some(channel_id) = received_ann_channel {
+                            nodes.borrow_mut()[local_index]
+                                .received_announcement_signatures
+                                .insert((remote_index, channel_id));
+                        }
+                        send(
+                            &actor,
+                            NetworkActorMessage::new_event(PublicNetworkEvent::FiberMessage(
+                                peer_key,
+                                message,
+                                Some(permit),
+                            )),
+                        )
+                    });
+                    continue;
+                }
+                let is_init = matches!(message, FiberMessage::Init(_));
+                let received_ann_channel = match &message {
+                    FiberMessage::ChannelNormalOperation(
+                        FiberChannelMessage::AnnouncementSignatures(ann),
+                    ) => Some(ann.channel_id),
+                    _ => None,
+                };
+                record(
+                    &self.trace,
+                    format_args!(
+                        "{} receive from {} {kind} {digest:016x}",
+                        NAMES[self.index], NAMES[peer.index]
+                    ),
+                );
+                if let Some(channel_id) = received_ann_channel {
+                    self.nodes.borrow_mut()[self.index]
+                        .received_announcement_signatures
+                        .insert((peer.index, channel_id));
+                }
+                send(
+                    actor,
+                    NetworkActorMessage::new_event(PublicNetworkEvent::FiberMessage(
+                        peer.key,
+                        message,
+                        Some(permit),
+                    )),
+                )?;
+                if is_init
+                    && self.nodes.borrow_mut()[self.index]
+                        .connected
+                        .insert(peer.index)
+                {
+                    record(
+                        &self.trace,
+                        format_args!("{} connected to {}", NAMES[self.index], NAMES[peer.index]),
+                    );
+                }
+            }
+        };
+        let write = async {
+            let mut paused = peer.control.paused.subscribe();
+            let mut injected = peer.control.injected_notify.subscribe();
+            loop {
+                paused.wait_for(|paused| !paused).await?;
+                injected.borrow_and_update();
+                if let Some(action) = peer.control.pop_wire_action() {
+                    match action {
+                        InjectedWireAction::SendFrame(message) => {
+                            let kind = frame_kind(&message);
+                            let bytes = message.to_molecule_bytes();
+                            anyhow::ensure!(bytes.len() <= MAX_FRAME_SIZE, "oversized Fiber frame");
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} injecting peer frame to {} {kind}",
+                                    NAMES[self.index], NAMES[peer.index]
+                                ),
+                            );
+                            writer.write_u32(bytes.len() as u32).await?;
+                            writer.write_all(&bytes).await?;
+                        }
+                        InjectedWireAction::SendRawFrame {
+                            declared_len,
+                            payload,
+                        } => {
+                            record(
+                                &self.trace,
+                                format_args!(
+                                    "{} injecting raw frame to {} declared_len={declared_len} payload_len={}",
+                                    NAMES[self.index],
+                                    NAMES[peer.index],
+                                    payload.len()
+                                ),
+                            );
+                            writer.write_u32(declared_len).await?;
+                            if !payload.is_empty() {
+                                writer.write_all(&payload).await?;
+                            }
+                        }
+                    }
+                    peer.control
+                        .injected_sent
+                        .set(peer.control.injected_sent.get() + 1);
+                    continue;
+                }
+                // Observe a newly paused writer or newly queued injected action while waiting for the next frame.
+                let bytes = tokio::select! {
+                    biased;
+                    result = paused.changed() => {
+                        result?;
+                        continue;
+                    }
+                    result = injected.changed() => {
+                        result?;
+                        continue;
+                    }
+                    bytes = outgoing.recv() => {
+                        let Some(bytes) = bytes else {
+                            return Ok(());
+                        };
+                        bytes
+                    }
+                };
+                let control = &peer.control;
+                let frame_delay = control.next_frame_delay();
+                let decoded = FiberMessage::from_molecule_slice(&bytes)
+                    .map_err(|err| anyhow!("decode outbound FiberMessage: {err}"))?;
+                if let FiberMessage::ChannelNormalOperation(
+                    FiberChannelMessage::AnnouncementSignatures(ann),
+                ) = &decoded
+                {
+                    let channel_id = ann.channel_id;
+                    let (peer_already_ready, peer_had_received_announcement) = {
+                        let borrowed = self.nodes.borrow();
+                        let peer_slot = &borrowed[peer.index];
+                        (
+                            peer_slot.ready_channels.contains(&channel_id),
+                            peer_slot
+                                .received_announcement_signatures
+                                .contains(&(self.index, channel_id)),
+                        )
+                    };
+                    let mut nodes = self.nodes.borrow_mut();
+                    let slot = &mut nodes[self.index];
+                    let send_count_for_channel = slot
+                        .sent_announcement_signatures
+                        .iter()
+                        .filter(|ev| ev.peer == peer.index && ev.channel_id == channel_id)
+                        .count()
+                        + 1;
+                    slot.sent_announcement_signatures
+                        .push(AnnouncementSignatureEvent {
+                            peer: peer.index,
+                            channel_id,
+                            peer_already_ready,
+                            peer_had_received_announcement,
+                            send_count_for_channel,
+                            elapsed_ms: turmoil::sim_elapsed().unwrap_or_default().as_millis(),
+                        });
+                }
+                let message = (frame_delay.is_some()
+                    || control
+                        .adv_delay_tx
+                        .get()
+                        .is_some_and(|rule| !rule.out_of_order)
+                    || control.duplicate.get().is_some())
+                .then_some(decoded);
+                if let Some((message, delay)) = message.as_ref().and_then(|message| {
+                    frame_delay
+                        .or_else(|| control.next_adv_delay(message, false))
+                        .map(|delay| (message, delay))
+                }) {
+                    let kind = frame_kind(message);
+                    record(
+                        &self.trace,
+                        format_args!(
+                            "{} delaying peer frame to {} {kind} {}ms",
+                            NAMES[self.index],
+                            NAMES[peer.index],
+                            delay.as_millis()
+                        ),
+                    );
+                    // A TCP stream cannot deliver the later frames ahead of this one.
+                    tokio::time::sleep(delay).await;
+                }
+                peer.control.fail(TcpFault::Write)?;
+                let copies = message
+                    .as_ref()
+                    .map_or(1, |message| control.duplicate_copies(message));
+                anyhow::ensure!(bytes.len() <= MAX_FRAME_SIZE, "oversized Fiber frame");
+                if let Some(message) = message.as_ref().filter(|_| copies > 1) {
+                    let kind = frame_kind(message);
+                    record(
+                        &self.trace,
+                        format_args!(
+                            "{} duplicating peer frame to {} {kind} copies={copies}",
+                            NAMES[self.index], NAMES[peer.index]
+                        ),
+                    );
+                }
+                for _ in 0..copies {
+                    if *peer.control.fault.borrow() == Some(TcpFault::MidFrameEof) {
+                        peer.control.fault.take();
+                        peer.control.hits.borrow_mut().push(TcpFault::MidFrameEof);
+                        writer.write_u32(bytes.len() as u32).await?;
+                        let prefix = (bytes.len() / 2).max(1).min(bytes.len());
+                        writer.write_all(&bytes[..prefix]).await?;
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "simulated TCP MidFrameEof",
+                        )
+                        .into());
+                    }
+                    if let Some(chunk) = peer.control.chunk_size.get() {
+                        peer.control
+                            .chunked_frames
+                            .set(peer.control.chunked_frames.get().saturating_add(1));
+                        let mut framed = Vec::with_capacity(4 + bytes.len());
+                        framed.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                        framed.extend_from_slice(&bytes);
+                        for piece in framed.chunks(chunk) {
+                            writer.write_all(piece).await?;
+                            tokio::task::yield_now().await;
+                        }
+                    } else {
+                        writer.write_u32(bytes.len() as u32).await?;
+                        writer.write_all(&bytes).await?;
+                    }
+                }
+            }
+        };
+        let result: Result<()> = tokio::select! {
+            biased;
+            result = read => result,
+            result = write => result,
+        };
+        match result {
+            Err(error)
+                if error.downcast_ref::<io::Error>().is_some_and(|io| {
+                    matches!(
+                        io.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                    )
+                }) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+}
+
+fn frame_kind(message: &FiberMessage) -> String {
+    match message {
+        FiberMessage::Init(_) => "Init".to_owned(),
+        FiberMessage::ChannelInitializationV2(_) => "OpenChannelV2".to_owned(),
+        FiberMessage::ChannelNormalOperation(FiberChannelMessage::AddTlc(add)) => {
+            format!(
+                "AddTlc channel={} TLC={} payment={} amount={}",
+                add.channel_id, add.tlc_id, add.payment_hash, add.amount
+            )
+        }
+        FiberMessage::ChannelNormalOperation(FiberChannelMessage::TxUpdate(update)) => {
+            format!("TxUpdate channel={}", update.channel_id)
+        }
+        FiberMessage::ChannelNormalOperation(message) => message.to_string(),
+    }
+}
+
+pub(crate) fn send<M: ractor::Message>(actor: &ActorRef<M>, message: M) -> Result<()> {
+    actor
+        .send_message(message)
+        .map_err(|error| anyhow!(error.to_string()))
+}

@@ -8,6 +8,8 @@ pub mod signer;
 mod tx_tracing_actor;
 
 pub use actor::{CkbChainActor, CkbChainMessage};
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub use actor::{SimulatedCkbActorBackend, SimulatedCkbChainActor};
 
 pub use client::{GetCellsResponse, GetShutdownTxResponse, GetTxResponse};
 pub use config::{CkbConfig, UdtCfgInfosExt, DEFAULT_CKB_BASE_DIR_NAME};
@@ -15,6 +17,8 @@ pub use error::{CkbChainError, FundingError};
 pub use fiber_types::{UdtArgInfo, UdtCellDep, UdtCfgInfos, UdtDep, UdtScript};
 #[cfg(test)]
 pub(crate) use funding::FundingContext;
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub use funding::LiveCellsExclusionMap;
 pub(crate) use funding::{
     is_secp_sighash_placeholder_witness, validate_peer_funding_tx_complexity,
 };
@@ -25,12 +29,18 @@ pub(crate) use tx_tracing_actor::{
 };
 pub use tx_tracing_actor::{CkbTxTracer, CkbTxTracingMask, CkbTxTracingResult};
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "simulation", not(target_arch = "wasm32")))))]
 pub(crate) use tx_tracing_actor::{CkbTxTracingActor, CkbTxTracingArguments, CkbTxTracingMessage};
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+pub use tx_tracing_actor::{CkbTxTracingActor, CkbTxTracingArguments, CkbTxTracingMessage};
 
 pub mod client;
 pub mod config;
 pub mod contracts;
 
-#[cfg(any(test, feature = "bench"))]
+#[cfg(any(
+    test,
+    feature = "bench",
+    all(feature = "simulation", not(target_arch = "wasm32"))
+))]
 pub mod tests;

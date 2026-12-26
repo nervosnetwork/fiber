@@ -56,7 +56,7 @@ impl ActionExecutor for CancelLightningIncomingInvoiceExecutor {
             payment_hash: self.payment_hash.as_ref().to_vec(),
         };
 
-        let mut client = self.lnd_connection.create_invoices_client().await?;
+        let client = self.lnd_connection.create_invoices_client().await?;
         match client.cancel_invoice(req).await {
             Ok(_) => Ok(()),
             Err(err) if Self::is_permanent_error(&err) => {

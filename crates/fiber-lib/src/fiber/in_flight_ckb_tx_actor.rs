@@ -149,6 +149,8 @@ where
         message: Self::Msg,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        crate::simulation::before_actor_message(myself.get_id()).await;
         let _handle_log_guard = ActorHandleLogGuard::new(
             "InFlightCkbTxActor",
             message.as_ref().to_string(),
@@ -342,7 +344,11 @@ where
         // already committed tx returns `-301 TransactionFailedToResolve` from
         // CKB because the inputs are already spent. Defer to the tracer for
         // status rather than re-broadcasting.
-        match self.chain_client.get_transaction(self.tx_hash.into()).await {
+        match self
+            .chain_client
+            .get_transaction_status(self.tx_hash.into())
+            .await
+        {
             Ok(response) => match response.tx_status {
                 TxStatus::Committed(..) | TxStatus::Rejected(_) => {
                     tracing::debug!(

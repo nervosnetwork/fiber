@@ -682,6 +682,303 @@ pub(crate) fn validate_stored_channel_record(
     }
 }
 
+/// Both durable records read from a single database snapshot.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[derive(PartialEq, Eq)]
+pub struct ChannelRecords {
+    id: Hash256,
+    mutable: Vec<u8>,
+    immutable: Vec<u8>,
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+impl ChannelRecords {
+    /// Decode the captured records without consulting Fiber's cache.
+    pub fn decode(&self) -> ChannelActorState {
+        deserialize_channel_state_parts(&self.id, &self.mutable, &self.immutable)
+    }
+
+    /// Bytes of the record that must stay fixed once the channel is established.
+    pub fn immutable(&self) -> &[u8] {
+        &self.immutable
+    }
+
+    fn from_rows(id: Hash256, [mutable, immutable]: [Option<Vec<u8>>; 2]) -> Option<Self> {
+        match (mutable, immutable) {
+            (Some(mutable), Some(immutable)) => Some(Self {
+                id,
+                mutable,
+                immutable,
+            }),
+            (None, None) => None,
+            (Some(_), None) => panic!("DST channel {id}: missing immutable record"),
+            (None, Some(_)) => panic!("DST channel {id}: missing mutable record"),
+        }
+    }
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+impl Store {
+    pub(crate) fn simulation_channel_records(&self, id: &Hash256) -> Option<ChannelRecords> {
+        let rows = self.multi_get(&[channel_mutable_key(id), channel_immutable_key(id)]);
+        ChannelRecords::from_rows(*id, rows.try_into().expect("two keys requested"))
+    }
+
+    pub(crate) fn simulation_cached_channel_matches_disk(&self, id: &Hash256) -> Option<bool> {
+        let cached = self.channel_states().cache_peek(id)?;
+        let (immutable, mutable) = cached.core.into_parts();
+        Some(self.simulation_channel_records(id).is_some_and(|records| {
+            serialize_to_vec(&immutable, "ChannelImmutableState") == records.immutable
+                && serialize_to_vec(&mutable, "ChannelMutableState") == records.mutable
+        }))
+    }
+
+    pub(crate) fn simulation_indexed_funding_outpoints(&self, id: &Hash256) -> Vec<OutPoint> {
+        self.collect_by_prefix(&[CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX])
+            .into_iter()
+            .filter(|kv| deserialize_from::<Hash256>(&kv.value, "ChannelId") == *id)
+            .map(|kv| OutPoint::from_slice(&kv.key[1..]).expect("decode indexed funding outpoint"))
+            .collect()
+    }
+
+    pub(crate) fn simulation_all_invoice_statuses(&self) -> Vec<(Hash256, CkbInvoiceStatus)> {
+        let mut out: Vec<(Hash256, CkbInvoiceStatus)> = self
+            .collect_by_prefix(&[CKB_INVOICE_STATUS_PREFIX])
+            .into_iter()
+            .filter_map(|kv| {
+                let raw: [u8; 32] = kv.key.get(1..)?.try_into().ok()?;
+                let status: CkbInvoiceStatus = deserialize_from(&kv.value, "CkbInvoiceStatus");
+                Some((Hash256::from(raw), status))
+            })
+            .collect();
+        out.sort_by_key(|(hash, _)| *hash);
+        out
+    }
+
+    pub(crate) fn simulation_unpaid_invoice_preimages(&self) -> Vec<(Hash256, Hash256)> {
+        let mut out = Vec::new();
+        for (hash, status) in self.simulation_all_invoice_statuses() {
+            if status != CkbInvoiceStatus::Paid {
+                if let Some(preimage) = self.get_preimage(&hash) {
+                    out.push((hash, preimage));
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn simulation_verify_payment_hash_index(&self) -> Result<(), String> {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut expected_by_channel: BTreeMap<Hash256, BTreeSet<Hash256>> = BTreeMap::new();
+        let mut expected_pairs: BTreeSet<(Hash256, Hash256)> = BTreeSet::new();
+        for kv in self.collect_by_prefix(&[CHANNEL_ACTOR_STATE_PREFIX]) {
+            let channel_id: [u8; 32] = kv
+                .key
+                .get(1..)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| format!("malformed channel key len={}", kv.key.len()))?;
+            let channel_id = Hash256::from(channel_id);
+            let Some(records) = self.simulation_channel_records(&channel_id) else {
+                continue;
+            };
+            let state = records.decode();
+            let hashes = state.pending_payment_hashes();
+            if !hashes.is_empty() {
+                for &hash in &hashes {
+                    expected_pairs.insert((hash, channel_id));
+                }
+                expected_by_channel.insert(channel_id, hashes);
+            }
+        }
+
+        let mut actual_by_channel: BTreeMap<Hash256, BTreeSet<Hash256>> = BTreeMap::new();
+        for kv in self.collect_by_prefix(&[CHANNEL_PAYMENT_HASHES_PREFIX]) {
+            let channel_id: [u8; 32] = kv
+                .key
+                .get(1..)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| {
+                    format!("malformed channel-payment-hashes key len={}", kv.key.len())
+                })?;
+            let channel_id = Hash256::from(channel_id);
+            let hashes: Vec<Hash256> = deserialize_from(kv.value.as_ref(), "ChannelPaymentHashes");
+            if hashes.is_empty() {
+                return Err(format!(
+                    "empty CHANNEL_PAYMENT_HASHES_PREFIX row for channel {channel_id}"
+                ));
+            }
+            if !hashes.windows(2).all(|pair| pair[0] < pair[1]) {
+                return Err(format!(
+                    "unsorted or duplicate CHANNEL_PAYMENT_HASHES_PREFIX row for channel {channel_id}"
+                ));
+            }
+            actual_by_channel.insert(channel_id, hashes.into_iter().collect());
+        }
+        if actual_by_channel != expected_by_channel {
+            return Err(format!(
+                "CHANNEL_PAYMENT_HASHES_PREFIX mismatch: actual={actual_by_channel:?}, expected={expected_by_channel:?}"
+            ));
+        }
+
+        let mut actual_pairs: BTreeSet<(Hash256, Hash256)> = BTreeSet::new();
+        for kv in self.collect_by_prefix(&[PAYMENT_HASH_CHANNEL_ID_PREFIX]) {
+            if kv.key.len() != 65 || !kv.value.is_empty() {
+                return Err(format!(
+                    "malformed PAYMENT_HASH_CHANNEL_ID_PREFIX row: key_len={}, val_len={}",
+                    kv.key.len(),
+                    kv.value.len()
+                ));
+            }
+            let payment_hash =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte payment hash"));
+            let channel_id =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[33..65]).expect("32-byte channel id"));
+            actual_pairs.insert((payment_hash, channel_id));
+        }
+        if actual_pairs != expected_pairs {
+            return Err(format!(
+                "PAYMENT_HASH_CHANNEL_ID_PREFIX mismatch: actual={actual_pairs:?}, expected={expected_pairs:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub(crate) fn simulation_verify_store_index_bijections(&self) -> Result<(), String> {
+        use std::collections::BTreeSet;
+
+        let mut actor_channel_ids: BTreeSet<Hash256> = BTreeSet::new();
+        for kv in self.collect_by_prefix(&[CHANNEL_ACTOR_STATE_PREFIX]) {
+            if kv.key.len() == 33 {
+                actor_channel_ids.insert(Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte channel id"),
+                ));
+            }
+        }
+        // Prefix 1 (CHANNEL_IMMUTABLE_STATE_PREFIX) must never outlive prefix 0.
+        for kv in self.collect_by_prefix(&[CHANNEL_IMMUTABLE_STATE_PREFIX]) {
+            if kv.key.len() != 33 {
+                return Err(format!(
+                    "malformed CHANNEL_IMMUTABLE_STATE_PREFIX key len={}",
+                    kv.key.len()
+                ));
+            }
+            let cid =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte channel id"));
+            if !actor_channel_ids.contains(&cid) {
+                return Err(format!(
+                    "orphan CHANNEL_IMMUTABLE_STATE_PREFIX row for missing channel {cid}"
+                ));
+            }
+        }
+        // Prefix 64 (PUBKEY_CHANNEL_ID_PREFIX) must only reference existing channels.
+        for kv in self.collect_by_prefix(&[PUBKEY_CHANNEL_ID_PREFIX]) {
+            if kv.key.len() != 66 {
+                return Err(format!(
+                    "malformed PUBKEY_CHANNEL_ID_PREFIX key len={}",
+                    kv.key.len()
+                ));
+            }
+            let cid =
+                Hash256::from(<[u8; 32]>::try_from(&kv.key[34..66]).expect("32-byte channel id"));
+            if !actor_channel_ids.contains(&cid) {
+                return Err(format!(
+                    "orphan PUBKEY_CHANNEL_ID_PREFIX row for missing channel {cid}"
+                ));
+            }
+        }
+        // Prefix 65 (CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX) must only reference existing channels.
+        for kv in self.collect_by_prefix(&[CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX]) {
+            let cid: Hash256 = deserialize_from(kv.value.as_ref(), "ChannelId");
+            if !actor_channel_ids.contains(&cid) {
+                return Err(format!(
+                    "orphan CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX row for missing channel {cid}"
+                ));
+            }
+        }
+        // Watchtower preimage primary (225: [225, payment_hash(32), node_id(..)]) and reverse
+        // index (226: [226, node_id(..), payment_hash(32)]) must be in exact bijection.
+        #[cfg(feature = "watchtower")]
+        {
+            let mut primary_pairs: BTreeSet<(Vec<u8>, Hash256)> = BTreeSet::new();
+            for kv in self.collect_by_prefix(&[WATCHTOWER_PREIMAGE_PREFIX]) {
+                if kv.key.len() < 33 {
+                    return Err(format!(
+                        "malformed WATCHTOWER_PREIMAGE_PREFIX key len={}",
+                        kv.key.len()
+                    ));
+                }
+                let hash = Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[1..33]).expect("32-byte payment hash"),
+                );
+                let node_id = kv.key[33..].to_vec();
+                primary_pairs.insert((node_id, hash));
+            }
+            let mut reverse_pairs: BTreeSet<(Vec<u8>, Hash256)> = BTreeSet::new();
+            for kv in self.collect_by_prefix(&[WATCHTOWER_NODE_PAYMENTHASH_PREFIX]) {
+                if kv.key.len() < 33 {
+                    return Err(format!(
+                        "malformed WATCHTOWER_NODE_PAYMENTHASH_PREFIX key len={}",
+                        kv.key.len()
+                    ));
+                }
+                let split = kv.key.len() - 32;
+                let node_id = kv.key[1..split].to_vec();
+                let hash = Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[split..]).expect("32-byte payment hash"),
+                );
+                reverse_pairs.insert((node_id, hash));
+            }
+            if primary_pairs != reverse_pairs {
+                return Err(format!(
+                    "WATCHTOWER_PREIMAGE_PREFIX / WATCHTOWER_NODE_PAYMENTHASH_PREFIX mismatch: primary={} reverse={}",
+                    primary_pairs.len(),
+                    reverse_pairs.len()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub(crate) fn simulation_verify_attempt_channel_index(&self) -> Result<(), String> {
+        use fiber_types::PaymentSessionKey;
+
+        for kv in self.collect_by_prefix(&[ATTEMPT_CHANNEL_INDEX_PREFIX]) {
+            if !matches!(kv.key.len(), 77 | 117) || !kv.value.is_empty() {
+                return Err(format!(
+                    "malformed ATTEMPT_CHANNEL_INDEX_PREFIX row: key_len={}, val_len={}",
+                    kv.key.len(),
+                    kv.value.len()
+                ));
+            }
+            let session_end = kv.key.len() - 8;
+            let session_key = PaymentSessionKey {
+                payment_hash: Hash256::from(
+                    <[u8; 32]>::try_from(&kv.key[37..69]).expect("32-byte payment hash"),
+                ),
+                upstream_tlc_key: (session_end == 109).then(|| UpstreamTlcKey {
+                    incoming_channel_id: Hash256::from(
+                        <[u8; 32]>::try_from(&kv.key[69..101]).expect("32-byte upstream channel"),
+                    ),
+                    incoming_tlc_id: u64::from_le_bytes(
+                        kv.key[101..109].try_into().expect("8-byte upstream TLC"),
+                    ),
+                }),
+            };
+            let attempt_id =
+                u64::from_le_bytes(kv.key[session_end..].try_into().expect("8-byte attempt id"));
+            if self.get_attempt(session_key, attempt_id).is_none() {
+                return Err(format!(
+                    "orphan ATTEMPT_CHANNEL_INDEX_PREFIX row for missing attempt ({session_key:?}, {attempt_id})"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Open a store at `path`, running auto-migration with auto-confirm.
 /// Use this when no user interaction is needed (e.g. tests, simple setups).
 pub fn open_store<P: AsRef<Path>>(path: P) -> Result<Store, String> {
@@ -1731,7 +2028,20 @@ impl ChannelActorStateStore for Store {
     }
 
     fn insert_channel_actor_state(&self, state: ChannelActorState) {
-        self.channel_states().insert(state)
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let settlements = if crate::simulation::is_running() {
+            Some(crate::simulation::diff_tlc_settlements(
+                self.channel_states().get(&state.id).as_ref(),
+                &state,
+            ))
+        } else {
+            None
+        };
+        self.channel_states().insert(state);
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        if let Some(settlements) = settlements {
+            crate::simulation::publish_tlc_settlements(settlements);
+        }
     }
 
     fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState) {

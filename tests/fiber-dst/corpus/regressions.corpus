@@ -1,0 +1,97 @@
+# Permanent Fiber DST Regression Corpus
+# Format:
+#   random <seed> [--payments N] [--phases N] [--chaos | --chaos-payments] [--no-lsp] # description
+#   fixture <fixture-name> <seed> # description
+
+# Historical DST-discovered bug seeds (Random exploration)
+random 1 --payments 32 --phases 5 --no-lsp # startup TCP dial fault + external watchtower settlement
+random 1 --payments 32 --phases 5 --chaos --no-lsp # force-close + on-chain TLC timeout + staggered MPP hold-deadline rebuild
+random 2 --payments 12 --phases 3 --no-lsp # long peer frame delay (5700ms)
+random 3 --payments 12 --phases 3 --chaos-payments --no-lsp # MPP first-hop rejection leaves no undispatched attempt
+random 4 --payments 16 --phases 3 --chaos # integrated mesh/LSP/UDT chaos + forced oversized SDK snapshot rejection
+random 6 --payments 32 --phases 5 --chaos --no-lsp # continuous chaos funding/relay crash + force-close + watchtower
+random 8 --payments 12 --phases 3 --chaos --no-lsp # parallel funding under CKB delay
+random 9 --payments 12 --phases 3 --chaos --no-lsp # TxAbort while syncing cleans up and allows retry
+random 9 --payments 12 --phases 3 --chaos-payments --no-lsp # targeted SQLite WriteIo batch fault recovery
+random 14 --payments 32 --phases 5 --chaos --no-lsp # CommitmentAck crash/restart recovery
+random 236 --payments 24 --phases 4 --chaos # payee crash after immediate invoice marked Received
+random 3027 --payments 24 --phases 4 --chaos # hosted SDK TLC-removal rejection then persisted signer retry
+random 13661109889927125842 --payments 128 --phases 8 --no-lsp # receiver restart expires incomplete MPP hold
+random 601187 --payments 16 --phases 3 --chaos # hosted tenant and payer recovery after simulated LSP restart
+random 601189 --payments 1 --phases 1 --chaos --no-lsp # drain pending endpoint cuts before a protected channel-open RPC
+random 601219 --payments 16 --phases 3 --chaos --no-lsp # excluded unapplied RemoveWaitPrevAck TLC on force close
+random 710001 --payments 8 --phases 2 --chaos --no-lsp # payment success persisted before channel removal outbox acknowledgement
+random 710002 --payments 8 --phases 2 --chaos --no-lsp # channel fulfillment persisted before payment actor notification
+random 710009 --payments 8 --phases 2 --chaos --no-lsp # attempt preimage persisted before aggregate payment session success
+random 320009 --payments 24 --phases 3 --chaos --no-lsp # MPP sole attempt retry exhaustion must fail session instead of stalling in Created
+random 4248596418355577597 --payments 12 --phases 3 --chaos # parallel MPP delay faults must occupy distinct directed-peer blackhole slots
+random 109291004 --payments 32 --phases 5 --chaos # Received manual hold invoice must expire after on-chain TLC timeout instead of sticking in Received
+random 16592289708169359894 --payments 128 --phases 8 --chaos # a39703b4: PaymentSession(Created) must not be persisted before first indexed attempt under ReadIo in update_graph
+random 9480352843854924195 --payments 128 --phases 8 --chaos # 1370b02c: defer applying inbound RemoveAckConfirmed until local commitment excludes TLC and reconcile on-chain timeouts (CheckChannel trigger)
+random 8762628740431838892 --payments 128 --phases 8 --chaos # 1370b02c: defer applying inbound RemoveAckConfirmed until local commitment excludes TLC (ReestablishChannelV2 trigger)
+
+# Production close and settlement regressions. Seeds 5 and 6 select the close cuts with Swarm FaultProfile.
+random 6 --payments 4 --phases 1 --chaos --no-lsp # 0174855f: ForceCloseBroadcastBeforePersist must recover a local close confirmed before persistence
+random 5 --payments 4 --phases 1 --chaos --no-lsp # 0174855f: CoopCloseBroadcastBeforePersist must publish ChannelClosed only after the closed state is durable
+random 3 --payments 4 --phases 1 --chaos --no-lsp # b694b470 & 1ea1694b: conflicting commitment reorg replaces WAITING_ONCHAIN_SETTLEMENT tx + CKB 1-block drop-penalty watchtower resweep
+random 9 --payments 4 --phases 1 --chaos --no-lsp # 1ea1694b: watchtower must release held fee cells on 2-block SimpleUDT swap-breach reorg (shared external watchtower)
+
+# Targeted Wave 1-4 Adversarial, Security, Dual-Write, and Subsystem Regressions
+fixture swarm 510069 # PaymentHistory::cannot_send zero fail_amount must relax exponentially instead of blackholing route for hours
+fixture faults 42 # WriteIo/TornWrite/DiskFull/SyncIo/Locked/Busy + WAL power-loss + MidFrameEof + chunked TCP + idle keepalive
+fixture multihop 42 # ForwardFulfill + ForwardRemoveFail + ClosingSignedPersisted dual-write crash recovery
+fixture lsp-offline-delivery 42 # LspInvoiceRegistered + LspDispatching + LspSettlingUpstream + offline buffering/expiry
+fixture lsp-signer-faults 42 # CrashBetweenStoreAndSessionFile + concurrent duplicate sigs + watchtower sig drop/replay
+fixture lsp-rpc-buffer-dos 42 # Biscuit TTL expiry + auth bypass matrix + delivery/watchtower quotas + clock skew + NTP backward step
+fixture hardening-offer-collision-watchtower 42 # OpenChannelV2 offer collision must not prune watchtower state
+fixture hardening-upstream-force-close-preimage-relay 42 # PR #1798: force-closed upstream channel awaiting settlement still receives preimage relay
+fixture hardening-coop-close-reorg-preserves-watch 42 # PR #1798: cooperative close confirmation goes through tracer and survives reorg
+fixture hardening-mpp-split-write-hold-recovery 42 # PR #1798: restart rebuilds missing hold index rows after split-write crash
+fixture hardening-independent-commit-shutdown-deadlines 42 # PR #1798: commit-ack and shutdown peer-response deadlines tracked independently
+fixture hardening-external-signer-resign-deadline 42 # PR #1798: external-signer reconnect resign preserves accrued peer-response wait
+fixture hardening-hosted-tenant-pending-delivery-eviction 42 # PR #1798: hosted tenant with pending TLC delivery is not evicted after close
+fixture hardening-orphan-hold-row-cleaned-restart 42 # PR #1798: stale orphan payment_hold_tlc rows cleaned on restart
+fixture hardening-single-close-notification 42 # PR #1798: ChannelClosed notification published at most once per (channel_id, tx_hash)
+fixture hardening-expired-offer-direct-accept 42 # PR #1798: AcceptChannel prunes expired to_be_accepted_channels before accepting
+fixture hardening-sdk-oversized-snapshot-refund 42 # PR #1798: SDK rejects oversized snapshot (> MAX_WITNESS_TLC_COUNT) before refund scan
+fixture hardening-cross-asset-force-close-mpp-settlement 42 # CH-01: wrong-asset/unapplied CKB TLC on force-closed channel must not settle UDT MPP invoice
+fixture hardening-shutdown-hold-invoice-expired-settle 42 # DIFF-01: peer ShutdownV2 during hold TLC must not allow settle_invoice after expiry
+fixture udt-multihop 42 # Multi-hop UDT + real RISC-V SimpleUDT force-close watchtower settlement & token conservation
+fixture historical-p0 42 # 7 Track B P0 regressions (expiring TLC claim, omitted LocalAnnounced, underfunded TxUpdate, same-hash isolation + MPP HoldTlcSettledBeforeRelay crash, trampoline mismatch + upstream force-close, AnnouncementSignatures no-replay + 5-channel reestablish, mid-pagination watchtower timeout + WatchtowerTxSent crash)
+fixture subsystem-suite 42 # StoreActor backup/restore/zero-cache + GossipPolicyState/cursors + CCH state machine + CKB mempool/reorg/-1111
+fixture lsp-cross-tenant-delivery-isolation 42 # LSP-01: cross-tenant duplicate payment_hash must not block victim deliveries
+fixture rpc-watchtower-notify-spoofing 42 # RPC-01: watchtower JSON-RPC notifications (standalone & batch) must not spoof RpcContext
+fixture gossip-net-security-regressions 42 # NET-01..NET-05: gossip limiter isolation, Cursor::max ban gate, pre-RPC CA sig check & backlog cap, FundingLock/live-cell CA check, shutdown short-args no-panic
+fixture watchtower-terminal-sweep-pending-htlc 42 # WT-01: counterparty early balance sweep must not trigger terminal sweep while pending_htlcs non-empty
+fixture watchtower-combined-terminal-witness 42 # WT-02: combined terminal settlement witness must preserve HTLC preimage proof
+fixture cch-zero-cltv-limit 42 # CCH-01: outgoing LND payment with 1..=599s remaining expiry must fail safely instead of cltv_limit=0
+fixture lsp-active-tenant-lru-eviction 42 # LSP-02: idle active tenants must be automatically LRU-evicted without evicting busy tenants
+fixture hardening-pre-validation-store-writes-hold-preimage 42 # CH-02: wrong-asset TLC must not poison custom_records & onion preimage must not bypass hold invoice
+fixture hardening-unbounded-commitment-fee-rate-blocks-shutdown 42 # CH-03: excessive commitment_fee_rate in OpenChannelV2 must be rejected before blocking shutdown
+fixture hardening-oversized-peer-close-script-inflates-fee 42 # CH-04: oversized peer close_script in ShutdownV2 must not inflate initiator fee past local budget
+fixture network-types-security-regressions 42 # NET-06, NET-07, TM-03: inbound eviction order & p2p_peers leak, Sybil unaccepted offer cap, and 2^64 fee rate rejection/saturation
+fixture cch-payment-source-isolation 42 # CCH-02: Fiber PaymentChanged(Failed) for same payment_hash must not cancel active SendBTC hold invoice
+fixture cch-tracker-starvation-and-receive-nonblocking 42 # CCH-03: 100 unpaid orders must not starve subsequent orders for 36h and ReceiveBTC must not block CchActor::handle
+fixture amountless-mpp-partial-onchain 42 # Amountless manual MPP invoice with partial shard on force-closed channel must stay Open until full total arrives
+fixture hold-expiry-split-write-crash 42 # PR #1798 Issue #4: crash after remove_payment_hold_tlc before CKB_INVOICE_STATUS_PREFIX write must recover expiry on restart
+fixture cch-restart-accepted-eviction 42 # PR #1798 Issue #5: restarted IncomingAccepted ReceiveBTC order must not be evicted as unpaid under LND tracker capacity pressure
+fixture gossip-stale-spent-announcement 42 # PR #1798 Issue #6: drop stale spent-cell ChannelAnnouncement without banning honest peer or stalling active sync
+fixture lsp-eviction-start-failure 42 # PR #1798 Issue #8: evicting an idle tenant before replacement startup failure must still mark its channels offline
+fixture onchain-watchtower-reorg-resweep 42 # P1: watchtower re-detects unspent commitment after settlement reorg and re-sweeps on new canonical fork
+fixture onchain-timeout-preimage-race 42 # P1: payee watchtower wins on-chain preimage claim race against adversarial payer force-close near TLC expiry
+fixture cch-send-btc-force-close-reorg 42 # 1738d4d3: live CCH SendBTC force-close + 1-block reorg + CchActor restart settlement and LND failure hold cancel
+fixture pr-1904-tlc-slot-routing 42 # pending-pr:#1904 small max_tlc_number_in_flight slot exhaustion must not blackhole route in PaymentHistory
+fixture pr-1888-private-addr-gossip 42 # pending-pr:#1888 valid private-addr NodeAnnouncement ignored without banning peer; forged sig still bans
+fixture pr-1893-list-channels-removed-tlc 42 # pending-pr:#1893 list_channels RPC omits locally-removed pre-GC TLCs
+fixture pr-1830-review-hardening 42 # PR #1830: intermediate opening states block LRU eviction + idle eviction reload
+fixture pr-1831-review-hardening 42 # PR #1831: MPP settlement idempotency & consistency hardening
+fixture pr-1827-and-draft-fixes 42 # PR #1827 reverse ConflictingReceiveBTCRequest + 5649de39 committed outbound TLC force-close exclusion
+fixture extreme-high-density-htlc-force-close 42 # M4 64 mixed in-flight TLCs force-close + RISC-V settlement
+fixture extreme-deep-reorg-multi-channel 42 # M4 5-block deep chain reorg across 3-node multi-channel topology
+fixture extreme-cascade-force-close-split-brain-rbf 42 # M4 3-hop concurrent force-close cascade + IndexerLag(8) + RBF storm
+fixture extreme-clock-skew-eclipse-conflicting-rpc 42 # M4 ±10-15min clock skew + NTP jump + one-way eclipse + same-tick conflicting RPCs
+fixture pr-1767-concurrent-overpay-hold 42 # pending-pr:#1767 concurrent overpaying hold TLC rejected while first fulfilling
+fixture pr-1900-mpp-restart-first-hop 42 # pending-pr:#1900 MPP payer restart recovers failed first-hop shard after reconnect
+fixture pr-1532-invalid-channel-msg-ban 42 # pending-pr:#1532 21 unknown-channel frames disconnect and ban peer for 10 minutes
+fixture pr-1851-premature-party-settlement 42 # pending-pr:#1851 external-signer premature 0xFE/0xFF party settlement guard
+random 10660547626079694262 --payments 128 --phases 8 --chaos # PROD_BUG #11: V2 reestablish replayed AddTlc created_at divergence after reverse commitment advance + external watchtower drain before clock jump

@@ -97,16 +97,17 @@ fn collect_backup_tenant_keys(
         return Ok(Vec::new());
     }
     let mut tenant_keys = Vec::new();
-    let entries = std::fs::read_dir(&backup_tenants_dir).map_err(|e| {
-        Error::DBInternalError(format!(
-            "Failed to read backed up tenant keys directory {:?}: {e}",
-            backup_tenants_dir
-        ))
-    })?;
+    let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&backup_tenants_dir)
+        .map_err(|e| {
+            Error::DBInternalError(format!(
+                "Failed to read backed up tenant keys directory {:?}: {e}",
+                backup_tenants_dir
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| Error::DBInternalError(format!("Failed to read tenant backup entry: {e}")))?;
+    entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
-        let entry = entry.map_err(|e| {
-            Error::DBInternalError(format!("Failed to read tenant backup entry: {e}"))
-        })?;
         let file_type = entry.file_type().map_err(|e| {
             Error::DBInternalError(format!(
                 "Failed to inspect tenant backup entry {:?}: {e}",

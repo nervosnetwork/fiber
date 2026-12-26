@@ -99,8 +99,15 @@ impl BiscuitTokenIssuer {
                 &[Term::Str("dev".to_string())],
             ))?;
         }
-        builder
-            .build(&self.root)?
+        #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+        let built = if crate::simulation::is_running() {
+            crate::simulation::build_biscuit(builder, &self.root)?
+        } else {
+            builder.build(&self.root)?
+        };
+        #[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+        let built = builder.build(&self.root)?;
+        built
             .to_vec()
             .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
             .context("failed to encode tenant Biscuit token")

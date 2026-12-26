@@ -7,10 +7,29 @@ use crate::backend::{BatchWriter, StorageBackend, TakeWhileFn};
 use crate::error::StoreError;
 use crate::iterator::{IteratorDirection, KVPair};
 
+#[cfg(feature = "simulation")]
+fn key_matches_prefix(key: &[u8], prefix: &[u8]) -> bool {
+    if key.starts_with(prefix) {
+        return true;
+    }
+    const NS_MAGIC: &[u8] = b"\xfffnn/node-namespace/v1/";
+    if let Some(rest) = key.strip_prefix(NS_MAGIC) {
+        if rest.len() >= 4 {
+            let ns_len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+            if let Some(logical) = rest.get(4 + ns_len..) {
+                return logical.starts_with(prefix);
+            }
+        }
+    }
+    false
+}
+
 /// SQLite-backed key-value store.
 #[derive(Clone, Debug)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    #[cfg(feature = "simulation")]
+    batch_faults: Option<Arc<dyn crate::simulation::BatchCommitHook>>,
 }
 
 impl Store {
@@ -28,7 +47,17 @@ impl Store {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
         }
         let db_file = path.join("data.sqlite");
-        let conn = Connection::open(&db_file).map_err(|e| e.to_string())?;
+        #[cfg(feature = "simulation")]
+        let (connection, batch_faults) = match crate::simulation::vfs_for(path)? {
+            Some((vfs, batch_faults)) => (
+                Connection::open_with_flags_and_vfs(&db_file, rusqlite::OpenFlags::default(), vfs),
+                Some(batch_faults),
+            ),
+            None => (Connection::open(&db_file), None),
+        };
+        #[cfg(not(feature = "simulation"))]
+        let connection = Connection::open(&db_file);
+        let conn = connection.map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -58,6 +87,8 @@ impl Store {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            #[cfg(feature = "simulation")]
+            batch_faults,
         })
     }
 
@@ -89,6 +120,13 @@ impl StorageBackend for Store {
 
     fn get<K: AsRef<[u8]>>(&self, key: K) -> Option<Vec<u8>> {
         let conn = self.conn.lock().expect("lock poisoned");
+        #[cfg(feature = "simulation")]
+        if let Some(hook) = &self.batch_faults {
+            hook.record_read(1);
+            if hook.should_flush_read_cache() {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+        }
         match conn.query_row(
             "SELECT value FROM kv_store WHERE key = ?1",
             [key.as_ref()],
@@ -108,6 +146,13 @@ impl StorageBackend for Store {
         // lands right after. The connection is shared through this lock because `Connection` is not
         // `Sync`, and commits take the same lock, so a batch is never observed half applied.
         let conn = self.conn.lock().expect("lock poisoned");
+        #[cfg(feature = "simulation")]
+        if let Some(hook) = &self.batch_faults {
+            hook.record_read(keys.len() as u64);
+            if hook.should_flush_read_cache() {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+        }
         let placeholders = vec!["?"; keys.len()].join(",");
         let mut statement = conn
             .prepare(&format!(
@@ -130,23 +175,37 @@ impl StorageBackend for Store {
 
     fn put<K: AsRef<[u8]>, V: AsRef<[u8]>>(&self, key: K, value: V) {
         let conn = self.conn.lock().expect("lock poisoned");
-        conn.execute(
-            "INSERT OR REPLACE INTO kv_store (key, value) VALUES (?1, ?2)",
-            rusqlite::params![key.as_ref(), value.as_ref()],
-        )
-        .expect("put should be ok");
+        let key_bytes = key.as_ref();
+        #[cfg(feature = "simulation")]
+        let _batch_scope = self.batch_faults.as_ref().and_then(|faults| {
+            faults.enter_batch(&|prefix| key_matches_prefix(key_bytes, prefix), &|_| false)
+        });
+        let mut stmt = conn
+            .prepare_cached("INSERT OR REPLACE INTO kv_store (key, value) VALUES (?1, ?2)")
+            .expect("prepare should be ok");
+        stmt.execute(rusqlite::params![key_bytes, value.as_ref()])
+            .expect("put should be ok");
     }
 
     fn delete<K: AsRef<[u8]>>(&self, key: K) {
         let conn = self.conn.lock().expect("lock poisoned");
-        conn.execute("DELETE FROM kv_store WHERE key = ?1", [key.as_ref()])
-            .expect("delete should be ok");
+        let key_bytes = key.as_ref();
+        #[cfg(feature = "simulation")]
+        let _batch_scope = self.batch_faults.as_ref().and_then(|faults| {
+            faults.enter_batch(&|_| false, &|prefix| key_matches_prefix(key_bytes, prefix))
+        });
+        let mut stmt = conn
+            .prepare_cached("DELETE FROM kv_store WHERE key = ?1")
+            .expect("prepare should be ok");
+        stmt.execute([key_bytes]).expect("delete should be ok");
     }
 
     fn batch(&self) -> Self::Batch {
         Batch {
             conn: Arc::clone(&self.conn),
             operations: Vec::new(),
+            #[cfg(feature = "simulation")]
+            batch_faults: self.batch_faults.clone(),
         }
     }
 
@@ -158,6 +217,12 @@ impl StorageBackend for Store {
         limit: usize,
     ) -> Vec<KVPair> {
         let conn = self.conn.lock().expect("lock poisoned");
+        #[cfg(feature = "simulation")]
+        if let Some(hook) = &self.batch_faults {
+            if hook.should_flush_read_cache() {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+        }
 
         // Use LIMIT ?2 as a bind parameter so SQLite can cache the prepared
         // statement across calls with different limit values.  A limit of -1
@@ -182,13 +247,19 @@ impl StorageBackend for Store {
         // LIMIT is enforced by SQLite, so we never materialize more rows
         // than needed.
         let mut results = Vec::new();
+        let mut scanned: u64 = 0;
         while let Some(row) = rows.next().expect("row read failed") {
+            scanned = scanned.saturating_add(1);
             let key: Vec<u8> = row.get(0).expect("get key failed");
             if !take_while_fn(&key) {
                 break;
             }
             let value: Vec<u8> = row.get(1).expect("get value failed");
             results.push(KVPair { key, value });
+        }
+        #[cfg(feature = "simulation")]
+        if let Some(hook) = &self.batch_faults {
+            hook.record_read(scanned.max(1));
         }
         results
     }
@@ -254,10 +325,7 @@ impl Store {
         }
 
         if target_file.exists() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("Duration since unix epoch")
-                .as_millis() as u64;
+            let now = fiber_types::now_timestamp_as_millis_u64();
             // Prevent accidental deletion of the current database
             let backup_name = format!("data.sqlite.bak.{}", now);
             let safety_bak_path = db_path.join(backup_name);
@@ -295,6 +363,8 @@ enum BatchOp {
 pub struct Batch {
     conn: Arc<Mutex<Connection>>,
     operations: Vec<BatchOp>,
+    #[cfg(feature = "simulation")]
+    batch_faults: Option<Arc<dyn crate::simulation::BatchCommitHook>>,
 }
 
 impl BatchWriter for Batch {
@@ -313,6 +383,21 @@ impl BatchWriter for Batch {
 
     fn commit(self) {
         let mut conn = self.conn.lock().expect("lock poisoned");
+        #[cfg(feature = "simulation")]
+        let _batch_scope = self.batch_faults.as_ref().and_then(|faults| {
+            faults.enter_batch(
+                &|prefix| {
+                    self.operations.iter().any(|op| {
+                        matches!(op, BatchOp::Put { key, .. } if key_matches_prefix(key, prefix))
+                    })
+                },
+                &|prefix| {
+                    self.operations.iter().any(|op| {
+                        matches!(op, BatchOp::Delete { key } if key_matches_prefix(key, prefix))
+                    })
+                },
+            )
+        });
         let tx = conn.transaction().expect("begin transaction");
         for op in &self.operations {
             match op {
