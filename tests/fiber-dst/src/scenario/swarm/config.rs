@@ -122,9 +122,11 @@ impl SwarmConfig {
             .saturating_add_signed(delta_offsets[cfg_rng.index(delta_offsets.len())])
             .max(60_000);
 
-        // Keep per-hop fee choices <= 1_500 ppm so 2-3 hop and LSP trampoline routes remain
-        // routable under Fiber's default `DEFAULT_MAX_FEE_RATE = 5 / 1000` (5_000 ppm total).
-        let fee_choices = [0u128, 500, 1_000, 1_500];
+        // Keep per-hop fee choices in `250..=1_500 ppm` so:
+        // (1) 2-3 hop and LSP trampoline routes remain routable under `DEFAULT_MAX_FEE_RATE = 5/1000`,
+        // (2) acceptor-side default relay fees stay non-zero so `max_fee_amount: Some(0)` probes
+        //     (hot-edge 125-TLC saturation, Bug #29) stay strictly single-hop without relay detours.
+        let fee_choices = [250u128, 500, 1_000, 1_500];
         let tlc_fee_proportional_millionths = fee_choices[cfg_rng.index(fee_choices.len())];
 
         let funding_choices = [8u64, 10, 15, 20];
