@@ -2100,11 +2100,11 @@ impl Driver {
                 if s.runtime.elapsed().as_millis().is_multiple_of(25) {
                     s.scan_onchain([core_peer])?;
                 }
-                let settled = s.runtime.chain.commitment_settled(commitment);
+                let core_spent = s.runtime.chain.commitment_spend(commitment).is_some();
                 let core_closed = s.runtime.channel(core_peer, &victim_ch).is_some_and(|st| {
                     st.is_closed() && !st.is_waiting_onchain_settlement()
                 });
-                Ok((settled && core_closed).then_some(()))
+                Ok((core_spent && core_closed).then_some(()))
             },
         )?;
 
@@ -2182,6 +2182,7 @@ impl Driver {
             if s.runtime.elapsed().as_millis().is_multiple_of(25) {
                 s.scan_onchain([victim])?;
             }
+            let full_settled = s.runtime.chain.commitment_settled(commitment);
             let settled_close = s
                 .runtime
                 .channel(victim, &victim_ch)
@@ -2201,7 +2202,7 @@ impl Driver {
                         })
                     })
             });
-            Ok((settled_close && no_reestablishing).then_some(()))
+            Ok((full_settled && settled_close && no_reestablishing).then_some(()))
         })?;
         Ok(())
     }
