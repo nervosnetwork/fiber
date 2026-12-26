@@ -332,7 +332,7 @@ Accepts a channel opening request from a peer.
  Not that, we use outbound channel to calculate the fee for TLC forwarding. For example,
  if we have a path A -> B -> C, then the fee B requires for TLC forwarding, is calculated
  the channel configuration of B and C, not A and B.
-* `tlc_expiry_delta` - <em>`Option<u64>`</em>, The expiry delta to forward a tlc, in milliseconds, default to 1 day, which is 24 * 60 * 60 * 1000 milliseconds
+* `tlc_expiry_delta` - <em>`Option<u64>`</em>, The expiry delta to forward a tlc, in milliseconds, default to 4 hours, which is 4 * 60 * 60 * 1000 milliseconds
  This parameter can be updated with rpc `update_channel` later.
 
 ##### Returns
@@ -1112,8 +1112,8 @@ Sends a payment to a peer.
  If not set and there is a `payment_hash` in the invoice, it will be used.
  Otherwise, `payment_hash` need to be set.
 * `final_tlc_expiry_delta` - <em>`Option<u64>`</em>, the TLC expiry delta should be used to set the timelock for the final hop, in milliseconds
-* `tlc_expiry_limit` - <em>`Option<u64>`</em>, the TLC expiry limit for the whole payment, in milliseconds, each hop is with a default tlc delta of 1 day
- suppose the payment router is with N hops, the total tlc expiry limit is at least (N-1) days
+* `tlc_expiry_limit` - <em>`Option<u64>`</em>, the TLC expiry limit for the whole payment, in milliseconds, each hop is with a default tlc delta of 4 hours
+ suppose the payment router is with N hops, the total tlc expiry limit is at least (N-1) * 4 hours
  this is also the default value for the payment if this parameter is not provided
 * `invoice` - <em>`Option<String>`</em>, the encoded invoice to send to the recipient
 * `timeout` - <em>`Option<u64>`</em>, the payment timeout in seconds, if the payment is not completed within this time, it will be cancelled
@@ -1912,7 +1912,7 @@ The channel data structure.
 * `latest_commitment_transaction_hash` - <em>`Option<H256>`</em>, The hash of the latest commitment transaction
 * `created_at` - <em>`u64`</em>, The time the channel was created at, in milliseconds from UNIX epoch
 * `enabled` - <em>`bool`</em>, Whether the channel is enabled
-* `tlc_expiry_delta` - <em>`u64`</em>, The expiry delta to forward a tlc, in milliseconds, default to 1 day, which is 24 * 60 * 60 * 1000 milliseconds
+* `tlc_expiry_delta` - <em>`u64`</em>, The expiry delta to forward a tlc, in milliseconds, default to 4 hours, which is 4 * 60 * 60 * 1000 milliseconds
  This parameter can be updated with rpc `update_channel` later.
 * `tlc_fee_proportional_millionths` - <em>`u128`</em>, The fee proportional millionths for a TLC, proportional to the amount of the forwarded tlc.
  The unit is millionths of the amount. default is 1000 which means 0.1%.
