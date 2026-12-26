@@ -3571,6 +3571,187 @@ async fn temporary_dispatch_failure_and_payment_outcome_ready_coalesce_to_single
 }
 
 #[tokio::test]
+async fn tenant_channel_online_resets_backoff_for_matching_channel_only() {
+    let root = tempdir().expect("temporary directory");
+    let config = lsp_config(root.path().join("lsp"));
+    let store = open_lsp_store(&config);
+    let manager = LspPaymentDeliveryManager::new(store.clone());
+    let factory = Arc::new(FakeRuntimeFactory::new(Arc::new(AtomicUsize::new(0))));
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let upstream_failures = Arc::new(AtomicUsize::new(0));
+    let tenant_key = Privkey::from(&[1; 32]);
+    let lsp_key = Privkey::from(&[9; 32]);
+    let service = start_test_lsp_service_with_dispatch_failures(
+        store,
+        config,
+        factory,
+        lsp_key.clone(),
+        dispatches.clone(),
+        Arc::new(AtomicUsize::new(4)),
+        upstream_failures.clone(),
+    )
+    .await;
+    let tenant_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
+    let payment_hash = Hash256::from([27; 32]);
+    register_test_invoice(&service, tenant_id.clone(), &tenant_key, payment_hash).await;
+    let primary_channel_id = Hash256::from([37; 32]);
+    let unrelated_channel_id = Hash256::from([38; 32]);
+    service
+        .send_message(LspServiceMessage::TenantChannelOnline(
+            tenant_key.pubkey(),
+            primary_channel_id,
+        ))
+        .unwrap();
+    let tenant = HostedTenantRecord {
+        tenant_id,
+        root_signer_pubkey: None,
+        tenant_pubkey: tenant_key.pubkey(),
+        created_at: 42,
+        token_epoch: 0,
+    };
+
+    tokio::time::pause();
+    ractor::call!(service, |reply| {
+        LspServiceMessage::AcceptTrampolineDelivery(
+            hosted_forwarding_request(&tenant, payment_hash, crate::now_timestamp_as_millis_u64()),
+            reply,
+        )
+    })
+    .unwrap()
+    .unwrap();
+
+    // Attempt #1 fails immediately and schedules a 1s retry.
+    ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
+    assert_eq!(dispatches.load(Ordering::Relaxed), 1);
+
+    // Attempt #2 fires after 1s, fails temporarily, and schedules a 2s retry.
+    tokio::time::advance(Duration::from_millis(1_050)).await;
+    ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
+    assert_eq!(dispatches.load(Ordering::Relaxed), 2);
+
+    // After 500ms, an unrelated TenantChannelOnline must neither wake nor reset backoff
+    // because the delivery has already attempted dispatch (can_reselect_channel == false).
+    tokio::time::advance(Duration::from_millis(500)).await;
+    service
+        .send_message(LspServiceMessage::TenantChannelOnline(
+            tenant_key.pubkey(),
+            unrelated_channel_id,
+        ))
+        .unwrap();
+    ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
+    assert_eq!(dispatches.load(Ordering::Relaxed), 2);
+
+    // Advancing another 1_000ms (1.5s total since attempt #2) must still not trigger attempt #3.
+    tokio::time::advance(Duration::from_millis(1_000)).await;
+    ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
+    assert_eq!(dispatches.load(Ordering::Relaxed), 2);
+
+    // Completing the 2s backoff triggers attempt #3, which fails and arms a 4s backoff.
+    tokio::time::advance(Duration::from_millis(600)).await;
+    ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
+    assert_eq!(dispatches.load(Ordering::Relaxed), 3);
+
+    // A matching TenantChannelOnline cancels the 4s timer, resets backoff, and immediately
+    // dispatches attempt #4 (which fails temporarily and re-arms a fresh 1s backoff).
+    tokio::time::advance(Duration::from_millis(500)).await;
+    service
+        .send_message(LspServiceMessage::TenantChannelOnline(
+            tenant_key.pubkey(),
+            primary_channel_id,
+        ))
+        .unwrap();
+    ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
+    assert_eq!(dispatches.load(Ordering::Relaxed), 4);
+
+    // Verify the reset 1s delay (not 4s or 8s): still pending at 500ms, succeeds by 1.1s.
+    tokio::time::advance(Duration::from_millis(500)).await;
+    ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
+    assert_eq!(dispatches.load(Ordering::Relaxed), 4);
+
+    tokio::time::advance(Duration::from_millis(600)).await;
+    ractor::call!(service, LspServiceMessage::GetStatus).unwrap();
+    let settled = manager.get_by_payment_hash(&payment_hash).unwrap().unwrap();
+    assert_eq!(dispatches.load(Ordering::Relaxed), 5);
+    assert_eq!(settled.attempt_count, 5);
+    assert_eq!(settled.status, LspPaymentDeliveryStatus::InFlight);
+    assert_eq!(upstream_failures.load(Ordering::Relaxed), 0);
+    service.stop(None);
+}
+
+#[tokio::test]
+async fn delivery_retry_clamps_to_remaining_deadline_and_expires() {
+    let root = tempdir().expect("temporary directory");
+    let config = lsp_config(root.path().join("lsp"));
+    let store = open_lsp_store(&config);
+    let manager = LspPaymentDeliveryManager::new(store.clone());
+    let factory = Arc::new(FakeRuntimeFactory::new(Arc::new(AtomicUsize::new(0))));
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let upstream_failures = Arc::new(AtomicUsize::new(0));
+    let tenant_key = Privkey::from(&[1; 32]);
+    let lsp_key = Privkey::from(&[9; 32]);
+    let service = start_test_lsp_service_with_dispatch_failures(
+        store,
+        config,
+        factory,
+        lsp_key.clone(),
+        dispatches.clone(),
+        Arc::new(AtomicUsize::new(5)),
+        upstream_failures.clone(),
+    )
+    .await;
+    let tenant_id =
+        register_authenticated_test_tenant(&service, &lsp_key, &test_root_signer()).await;
+    let payment_hash = Hash256::from([28; 32]);
+    register_test_invoice(&service, tenant_id.clone(), &tenant_key, payment_hash).await;
+    let private_channel_id = Hash256::from([39; 32]);
+    service
+        .send_message(LspServiceMessage::TenantChannelOnline(
+            tenant_key.pubkey(),
+            private_channel_id,
+        ))
+        .unwrap();
+    let tenant = HostedTenantRecord {
+        tenant_id,
+        root_signer_pubkey: None,
+        tenant_pubkey: tenant_key.pubkey(),
+        created_at: 42,
+        token_epoch: 0,
+    };
+
+    // Set buffer_deadline ~1.8s out: attempt #1 fails at ~0s (1s backoff), attempt #2 fails at ~1s
+    // with only ~0.8s remaining (< 2s backoff), so retry must clamp and expire cleanly at deadline.
+    let now = crate::now_timestamp_as_millis_u64();
+    let mut request = hosted_forwarding_request(&tenant, payment_hash, now);
+    request.max_outgoing_tlc_expiry =
+        now + request.tlc_expiry_delta + LSP_DELIVERY_SAFETY_MARGIN_MS + 1_800;
+
+    let started = std::time::Instant::now();
+    ractor::call!(service, |reply| {
+        LspServiceMessage::AcceptTrampolineDelivery(request, reply)
+    })
+    .unwrap()
+    .unwrap();
+
+    wait_for_delivery_status(
+        &manager,
+        payment_hash,
+        LspPaymentDeliveryStatus::Failed {
+            reason: "hosted tenant was unavailable before the buffer deadline".to_string(),
+        },
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_millis(2_800),
+        "delivery took too long to expire: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(dispatches.load(Ordering::Relaxed), 2);
+    assert_eq!(upstream_failures.load(Ordering::Relaxed), 1);
+    service.stop(None);
+}
+
+#[tokio::test]
 async fn permanent_dispatch_failure_fails_upstream_without_retrying() {
     let root = tempdir().expect("temporary directory");
     let config = lsp_config(root.path().join("lsp"));
