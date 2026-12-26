@@ -1040,6 +1040,7 @@ impl fnn::ckb::client::CkbChainClient for SimulatedChain {
             order,
             limit,
             after,
+            None,
         ))
     }
 

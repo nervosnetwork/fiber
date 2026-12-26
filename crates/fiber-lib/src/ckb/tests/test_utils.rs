@@ -567,6 +567,7 @@ pub trait SimulatedChainDriver: Send + Sync + std::fmt::Debug {
         order: ckb_sdk::rpc::ckb_indexer::Order,
         limit: u32,
         after: Option<ckb_jsonrpc_types::JsonBytes>,
+        visible_tip: Option<u64>,
     ) -> ckb_sdk::rpc::ckb_indexer::Pagination<ckb_sdk::rpc::ckb_indexer::Tx>;
 }
 
@@ -1695,18 +1696,15 @@ impl CkbChainClient for MockCkbChainClient {
         {
             let state = self.state.read().unwrap();
             if let Some(driver) = state.driver.as_ref().filter(|driver| driver.is_active()) {
-                let mut page = driver.query_transactions(&state, &search_key, order, limit, after);
-                if let Some(visible_tip) = self.visible_tip_limit(&state) {
-                    page.objects.retain(|tx| match tx {
-                        ckb_sdk::rpc::ckb_indexer::Tx::Ungrouped(u) => {
-                            u.block_number.value() <= visible_tip
-                        }
-                        ckb_sdk::rpc::ckb_indexer::Tx::Grouped(g) => {
-                            g.block_number.value() <= visible_tip
-                        }
-                    });
-                }
-                return Ok(page);
+                let visible_tip = self.visible_tip_limit(&state);
+                return Ok(driver.query_transactions(
+                    &state,
+                    &search_key,
+                    order,
+                    limit,
+                    after,
+                    visible_tip,
+                ));
             }
         }
         let _ = (order, limit);

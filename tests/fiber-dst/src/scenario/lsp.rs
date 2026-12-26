@@ -2845,6 +2845,7 @@ impl Driver {
                             }
                             self.runtime.crash(lsp_node);
                             self.runtime.disks[lsp_node].clear();
+                            self.runtime.snapshot_offline_hold_deadlines(lsp_node);
                             self.runtime.restart(lsp_node);
                             lsp_crashes_injected += 1;
                             crashes_injected += 1;
@@ -4055,17 +4056,17 @@ impl Driver {
                 break;
             }
         }
+        // LSP-02: always exercise automatic LRU eviction of idle SDK-1 when SDK-0 & SDK-1 occupy
+        // both active slots, even if depleted public mesh liquidity skipped the buffered payment.
+        self.wait_tenant_idle(&tenant_ids[0])?;
+        self.wait_tenant_idle(&tenant_ids[1])?;
+        let _ =
+            self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[0].clone(), reply))?;
+        let _ =
+            self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[2].clone(), reply))?;
+        self.assert_all_cold_tenants_channels_offline()?;
+        self.coverage.hit("lsp_random_auto_lru_eviction");
         if let Some(payer) = buffered_payer {
-            // LSP-02: when both active slots hold idle tenants, touching SDK-0 makes SDK-1 LRU
-            // so EnsureTenant(SDK-2) automatically evicts idle SDK-1 without manual intervention.
-            self.wait_tenant_idle(&tenant_ids[0])?;
-            self.wait_tenant_idle(&tenant_ids[1])?;
-            let _ = self
-                .lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[0].clone(), reply))?;
-            let _ = self
-                .lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[2].clone(), reply))?;
-            self.assert_all_cold_tenants_channels_offline()?;
-            self.coverage.hit("lsp_random_auto_lru_eviction");
             self.until("woken SDK-2 receives buffered hold invoice", |s| {
                 Ok((s
                     .wallet_invoice_status_from_store(&tenant_ids[2], payment_hash)

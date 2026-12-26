@@ -298,6 +298,7 @@ struct PaymentWave {
     close_points: Vec<ProtocolPoint>,
     post_expiry_bursts: usize,
     post_expiry_only_until: Option<Duration>,
+    tcp_chunking_fired: bool,
 }
 
 impl PaymentWave {
@@ -322,6 +323,7 @@ pub(in crate::scenario) struct Chaos {
     stop: Option<Duration>,
     opening_deadline: Option<Duration>,
     active: Vec<Active>,
+    external_reservations: Vec<(usize, FaultCategory)>,
     protected_open: Option<(usize, usize)>,
     protected_node: Option<usize>,
     cuts: Vec<Cut>,
@@ -348,6 +350,7 @@ impl Chaos {
             stop: None,
             opening_deadline: None,
             active: Vec::new(),
+            external_reservations: Vec::new(),
             protected_open: None,
             protected_node: None,
             cuts: Vec::new(),
@@ -481,6 +484,7 @@ impl Chaos {
             close_points,
             post_expiry_bursts: 0,
             post_expiry_only_until: None,
+            tcp_chunking_fired: false,
         });
         self.next = now + Duration::from_millis(self.rng.random_range(15..=35));
         self.stop_at(stop);
@@ -650,17 +654,86 @@ impl Chaos {
         evicted.fault.heal(harness);
     }
 
-    /// Release all currently armed protocol pause cuts before temporarily suspending `Chaos`.
-    /// Without this, a channel actor paused on a cut (e.g. `ReestablishBeforePersist`) would
-    /// remain frozen while `self.chaos` is taken out of the driver.
-    pub(in crate::scenario) fn has_active_node_or_watchtower_fault(&self, node: usize) -> bool {
+    fn resolve_watchtower_node(harness: &Harness, node: usize) -> usize {
+        harness
+            .watchtowers
+            .as_ref()
+            .and_then(|towers| towers.get(node))
+            .map_or(node, |tower| tower.server_index())
+    }
+
+    pub(in crate::scenario) fn has_active_node_or_watchtower_fault(
+        &self,
+        harness: &Harness,
+        node: usize,
+    ) -> bool {
+        let server_idx = Self::resolve_watchtower_node(harness, node);
+        self.active.iter().any(|a| {
+            let cat = active_label_category(a.label);
+            (a.target == Target::Node(node)
+                && matches!(
+                    cat,
+                    Some(FaultCategory::Storage | FaultCategory::Watchtower | FaultCategory::Crash)
+                ))
+                || (a.target == Target::Node(server_idx) && cat == Some(FaultCategory::Watchtower))
+        }) || self.external_reservations.iter().any(|&(n, cat)| {
+            (n == node
+                && matches!(
+                    cat,
+                    FaultCategory::Storage | FaultCategory::Watchtower | FaultCategory::Crash
+                ))
+                || (n == server_idx && cat == FaultCategory::Watchtower)
+        })
+    }
+
+    pub(in crate::scenario) fn has_active_node_fault_in(
+        &self,
+        node: usize,
+        categories: &[FaultCategory],
+    ) -> bool {
         self.active.iter().any(|a| {
             a.target == Target::Node(node)
-                && matches!(
-                    active_label_category(a.label),
-                    Some(FaultCategory::Storage | FaultCategory::Watchtower | FaultCategory::Crash)
-                )
-        })
+                && active_label_category(a.label).is_some_and(|cat| categories.contains(&cat))
+        }) || self
+            .external_reservations
+            .iter()
+            .any(|&(n, cat)| n == node && categories.contains(&cat))
+    }
+
+    pub(in crate::scenario) fn try_reserve_external(
+        &mut self,
+        harness: &Harness,
+        node: usize,
+        category: FaultCategory,
+    ) -> Option<usize> {
+        let target_node = if category == FaultCategory::Watchtower {
+            Self::resolve_watchtower_node(harness, node)
+        } else {
+            node
+        };
+        if self.has_active_node_fault_in(target_node, &[FaultCategory::Crash, category]) {
+            return None;
+        }
+        if category == FaultCategory::Watchtower
+            && self
+                .active
+                .iter()
+                .any(|a| a.target == Target::Node(node) && a.label.starts_with("tower-rpc"))
+        {
+            return None;
+        }
+        self.external_reservations.push((target_node, category));
+        Some(target_node)
+    }
+
+    pub(in crate::scenario) fn release_external(&mut self, node: usize, category: FaultCategory) {
+        if let Some(pos) = self
+            .external_reservations
+            .iter()
+            .position(|&(n, c)| n == node && c == category)
+        {
+            self.external_reservations.swap_remove(pos);
+        }
     }
 
     pub(in crate::scenario) fn release_cuts(&mut self, harness: &mut Harness) {
@@ -1329,9 +1402,14 @@ impl Chaos {
                         (0..towers.len()).collect()
                     };
                     tower_candidates.retain(|&idx| {
+                        let server_idx = Self::resolve_watchtower_node(harness, idx);
                         towers
                             .get(idx)
                             .is_some_and(|t| *t.enabled.borrow() && t.actor.borrow().is_some())
+                            && !self.has_active_node_fault_in(
+                                server_idx,
+                                &[FaultCategory::Watchtower, FaultCategory::Crash],
+                            )
                     });
                     if let Some(idx) = tower_candidates.into_iter().choose(&mut self.rng) {
                         let use_wt_sqlite = !harness.watchtower_disks.is_empty()
@@ -2337,6 +2415,19 @@ impl Chaos {
             })
         });
         let link_busy = link_has_active_traffic(harness, a, b);
+        let prefer_tcp_chunking = action == 3
+            && self
+                .payment_wave
+                .as_ref()
+                .is_some_and(|w| !w.tcp_chunking_fired);
+        let sample_chunk_size = |rng: &mut StdRng| {
+            // 50% header-splitting (1..=3 bytes splits the 4-byte length prefix), 50% body-splitting.
+            if rng.random_bool(0.5) {
+                rng.random_range(1..=3)
+            } else {
+                rng.random_range(5..=29)
+            }
+        };
         let (fault, label, length) = match (action, delay) {
             (_, Some(rule)) if link_busy => {
                 self.long_delay_rng = None;
@@ -2355,6 +2446,20 @@ impl Chaos {
                 "partition",
                 self.rng.random_range(25..=120),
             ),
+            (3, _) if prefer_tcp_chunking => {
+                if let Some(wave) = self.payment_wave.as_mut() {
+                    wave.tcp_chunking_fired = true;
+                }
+                (
+                    Fault::TcpChunking {
+                        from,
+                        to,
+                        chunk_size: sample_chunk_size(&mut self.rng),
+                    },
+                    "tcp-chunking",
+                    self.rng.random_range(120..=240),
+                )
+            }
             (3, _) if link_busy => match self.rng.random_range(0..9) {
                 0 => (
                     Fault::Tcp {
@@ -2401,15 +2506,20 @@ impl Chaos {
                     "tcp-dial-err",
                     self.rng.random_range(80..=180),
                 ),
-                5 => (
-                    Fault::TcpChunking {
-                        from,
-                        to,
-                        chunk_size: self.rng.random_range(7..=31),
-                    },
-                    "tcp-chunking",
-                    self.rng.random_range(100..=220),
-                ),
+                5 => {
+                    if let Some(wave) = self.payment_wave.as_mut() {
+                        wave.tcp_chunking_fired = true;
+                    }
+                    (
+                        Fault::TcpChunking {
+                            from,
+                            to,
+                            chunk_size: sample_chunk_size(&mut self.rng),
+                        },
+                        "tcp-chunking",
+                        self.rng.random_range(100..=220),
+                    )
+                }
                 6 => (
                     Fault::IdleTimeout {
                         from,
@@ -2447,7 +2557,7 @@ impl Chaos {
                     self.rng.random_range(120..=260),
                 ),
             },
-            (3, _) => match self.rng.random_range(0..2) {
+            (3, _) => match self.rng.random_range(0..3) {
                 0 => (
                     Fault::IdleTimeout {
                         from,
@@ -2457,6 +2567,20 @@ impl Chaos {
                     "tcp-idle-timeout",
                     self.rng.random_range(120..=220),
                 ),
+                1 => {
+                    if let Some(wave) = self.payment_wave.as_mut() {
+                        wave.tcp_chunking_fired = true;
+                    }
+                    (
+                        Fault::TcpChunking {
+                            from,
+                            to,
+                            chunk_size: sample_chunk_size(&mut self.rng),
+                        },
+                        "tcp-chunking",
+                        self.rng.random_range(120..=220),
+                    )
+                }
                 _ => {
                     let gfault = match self.rng.random_range(0..3) {
                         0 => crate::host::GossipLinkFault::DropFrame,
@@ -2574,6 +2698,10 @@ impl Chaos {
         }
         if category == FaultCategory::Crash {
             return !self.cuts.iter().any(|cut| cut.node == node)
+                && !self
+                    .external_reservations
+                    .iter()
+                    .any(|&(n, _)| n == node)
                 && !self.active.iter().any(|active| {
                     active.target == Target::Node(node)
                         && (active.label == "crash"
@@ -2591,8 +2719,20 @@ impl Chaos {
         if category == FaultCategory::ProtocolPause {
             return !self.cuts.iter().any(|cut| cut.node == node);
         }
+        let check_node = if category == FaultCategory::Watchtower {
+            Self::resolve_watchtower_node(harness, node)
+        } else {
+            node
+        };
+        if self
+            .external_reservations
+            .iter()
+            .any(|&(n, cat)| n == check_node && (cat == FaultCategory::Crash || cat == category))
+        {
+            return false;
+        }
         !self.active.iter().any(|active| {
-            active.target == Target::Node(node)
+            active.target == Target::Node(check_node)
                 && active_label_category(active.label)
                     .is_some_and(|cat| cat == FaultCategory::Crash || cat == category)
         })
@@ -2633,7 +2773,12 @@ impl Chaos {
             .iter()
             .enumerate()
             .filter_map(|(idx, tower)| {
+                let server_idx = tower.server_index();
                 (!has_chain_on(idx)
+                    && !has_chain_on(server_idx)
+                    && !self.external_reservations.iter().any(|&(n, cat)| {
+                        n == server_idx && cat == FaultCategory::Watchtower
+                    })
                     && *tower.enabled.borrow()
                     && tower.actor.borrow().is_some())
                 .then_some(idx)
@@ -3297,12 +3442,10 @@ impl LiveMeshSnapshot {
         let mut nodes = Vec::with_capacity(harness.peers.len());
         for node in 0..harness.peers.len() {
             let entry = harness.store(node).ok().map(|store| {
-                let mut channels = store.get_channel_states(None);
-                channels.sort_unstable_by_key(|(_, channel, _)| *channel);
-                let live: Vec<std::rc::Rc<ChannelActorState>> = channels
+                let live: Vec<std::rc::Rc<ChannelActorState>> = harness
+                    .channel_ready_ids(node)
                     .into_iter()
-                    .filter(|(_, _, state)| *state == ChannelState::ChannelReady)
-                    .filter_map(|(_, channel, _)| harness.channel(node, &channel))
+                    .filter_map(|channel| harness.channel(node, &channel))
                     .filter(|state| state.connectivity_state == ChannelConnectivityState::Online)
                     .collect();
                 (store, live)

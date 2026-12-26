@@ -240,8 +240,9 @@ impl SimulatedChainDriver for SimulatedChainClock {
         order: Order,
         limit: u32,
         after: Option<JsonBytes>,
+        visible_tip: Option<u64>,
     ) -> Pagination<Tx> {
-        simulated_transactions(state, key, order, limit, after)
+        simulated_transactions(state, key, order, limit, after, visible_tip)
     }
 }
 
@@ -394,8 +395,11 @@ pub(crate) fn simulated_transactions(
     order: Order,
     limit: u32,
     after: Option<JsonBytes>,
+    visible_tip: Option<u64>,
 ) -> Pagination<Tx> {
-    let mut transactions: Vec<_> = confirmed_transactions(state).collect();
+    let mut transactions: Vec<_> = confirmed_transactions(state)
+        .filter(|(block, _, _)| visible_tip.is_none_or(|vtip| *block <= vtip))
+        .collect();
     transactions.sort_by_key(|(block, index, tx)| (*block, *index, tx.hash()));
     let mut entries = Vec::new();
     for (block, index, tx) in transactions {
@@ -677,22 +681,16 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
             // pagination loop and hits the targeted mid-pagination RPC fault (a1550c68).
             effective_limit = 1;
         }
-        let mut page = simulated_transactions(
+        let lag = self.access.indexer_lag_blocks();
+        let visible_tip = (lag > 0).then(|| self.clock.tip().number().saturating_sub(lag));
+        Ok(simulated_transactions(
             &self.state.read().unwrap(),
             &key,
             order,
             effective_limit,
             after,
-        );
-        let lag = self.access.indexer_lag_blocks();
-        if lag > 0 {
-            let visible_tip = self.clock.tip().number().saturating_sub(lag);
-            page.objects.retain(|tx| match tx {
-                Tx::Ungrouped(u) => u.block_number.value() <= visible_tip,
-                Tx::Grouped(g) => g.block_number.value() <= visible_tip,
-            });
-        }
-        Ok(page)
+            visible_tip,
+        ))
     }
 
     async fn send_transaction(

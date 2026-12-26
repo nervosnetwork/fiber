@@ -1112,6 +1112,10 @@ impl OnChainConservationOracle {
         let mut extra_in_udt: u128 = 0;
         let mut terminal_out_ckb: u128 = 0;
         let mut terminal_out_udt: u128 = 0;
+        let mut extra_in_ckb_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
+        let mut extra_in_udt_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
+        let mut terminal_out_ckb_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
+        let mut terminal_out_udt_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
 
         for (tx_idx, (tx_hash, tx)) in lineage.iter().enumerate() {
             let mut tx_in_ckb: u128 = 0;
@@ -1143,8 +1147,11 @@ impl OnChainConservationOracle {
                 tx_in_ckb = tx_in_ckb.saturating_add(in_ckb);
                 tx_in_udt = tx_in_udt.saturating_add(in_udt);
                 if !internal_outpoints.contains(&(prev_hash, prev_idx)) {
+                    let prev_lock_hash: [u8; 32] = prev_output.lock().calc_script_hash().unpack();
                     extra_in_ckb = extra_in_ckb.saturating_add(in_ckb);
                     extra_in_udt = extra_in_udt.saturating_add(in_udt);
+                    *extra_in_ckb_by_lock.entry(prev_lock_hash).or_default() += in_ckb;
+                    *extra_in_udt_by_lock.entry(prev_lock_hash).or_default() += in_udt;
                 }
             }
 
@@ -1169,8 +1176,11 @@ impl OnChainConservationOracle {
                 tx_out_ckb = tx_out_ckb.saturating_add(out_ckb);
                 tx_out_udt = tx_out_udt.saturating_add(out_udt);
                 if !internal_outpoints.contains(&(*tx_hash, out_idx)) {
+                    let out_lock_hash: [u8; 32] = output.lock().calc_script_hash().unpack();
                     terminal_out_ckb = terminal_out_ckb.saturating_add(out_ckb);
                     terminal_out_udt = terminal_out_udt.saturating_add(out_udt);
+                    *terminal_out_ckb_by_lock.entry(out_lock_hash).or_default() += out_ckb;
+                    *terminal_out_udt_by_lock.entry(out_lock_hash).or_default() += out_udt;
                 }
             }
 
@@ -1299,6 +1309,45 @@ impl OnChainConservationOracle {
                         "OnChainConservationOracle: {scope} cooperative close {channel_id} CKB attribution mismatch (actual=({local_ckb}, {remote_ckb}) expected=({expected_local}, {expected_remote}) max_fee={max_lineage_fees})"
                     );
                 }
+            }
+        } else {
+            // Non-cooperative close / watchtower settlement / revocation sweep lock attribution:
+            // every terminal output MUST pay either an authorized channel endpoint lock script or
+            // an external fee-provider input lock, and non-endpoint fee providers MUST NOT extract
+            // more CKB or UDT than they contributed.
+            let mut authorized_endpoint_locks: BTreeSet<[u8; 32]> = BTreeSet::new();
+            authorized_endpoint_locks
+                .insert(state.get_local_shutdown_script().calc_script_hash().unpack());
+            authorized_endpoint_locks.insert(
+                state
+                    .get_remote_shutdown_script()
+                    .calc_script_hash()
+                    .unpack(),
+            );
+            if let Some(info) = &state.local_shutdown_info {
+                authorized_endpoint_locks.insert(info.close_script.calc_script_hash().unpack());
+            }
+            if let Some(info) = &state.remote_shutdown_info {
+                authorized_endpoint_locks.insert(info.close_script.calc_script_hash().unpack());
+            }
+            for (&lock_hash, &out_ckb) in &terminal_out_ckb_by_lock {
+                let out_udt = terminal_out_udt_by_lock
+                    .get(&lock_hash)
+                    .copied()
+                    .unwrap_or(0);
+                if authorized_endpoint_locks.contains(&lock_hash) {
+                    continue;
+                }
+                let in_ckb = extra_in_ckb_by_lock.get(&lock_hash).copied().unwrap_or(0);
+                let in_udt = extra_in_udt_by_lock.get(&lock_hash).copied().unwrap_or(0);
+                ensure!(
+                    extra_in_ckb_by_lock.contains_key(&lock_hash),
+                    "OnChainConservationOracle: {scope} non-cooperative close {channel_id} terminal output paid unauthorized lock_hash {lock_hash:?} (ckb={out_ckb}, udt={out_udt})"
+                );
+                ensure!(
+                    out_ckb <= in_ckb && out_udt <= in_udt,
+                    "OnChainConservationOracle: {scope} non-cooperative close {channel_id} external fee-provider lock {lock_hash:?} gained value (in=({in_ckb},{in_udt}) < out=({out_ckb},{out_udt}))"
+                );
             }
         }
         ensure!(
@@ -1999,11 +2048,30 @@ pub(crate) fn audit_cch_orders(
                         );
                     }
                 }
+                (CchInvoice::Fiber(_), CchOrderStatus::OutgoingSuccess) => {
+                    let inv_status = fstore.get_invoice_status(&hash);
+                    ensure!(
+                        !matches!(
+                            inv_status,
+                            Some(CkbInvoiceStatus::Cancelled | CkbInvoiceStatus::Expired)
+                        ),
+                        "ConsistencyOracle: {label} OutgoingSuccess SendBTC CchOrder {hash} has Cancelled/Expired incoming Fiber invoice ({inv_status:?}) — uncompensated outgoing BTC payout"
+                    );
+                }
                 (CchInvoice::Fiber(_), CchOrderStatus::Success) => {
                     let inv_status = fstore.get_invoice_status(&hash);
                     ensure!(
                         inv_status == Some(CkbInvoiceStatus::Paid),
                         "ConsistencyOracle: {label} succeeded SendBTC CchOrder {hash} has non-Paid Fiber invoice status {inv_status:?}"
+                    );
+                    let preimage = order.payment_preimage.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "ConsistencyOracle: {label} succeeded SendBTC CchOrder {hash} is missing payment_preimage"
+                        )
+                    })?;
+                    ensure!(
+                        Hash256::from(HashAlgorithm::Sha256.hash(preimage)) == hash,
+                        "ConsistencyOracle: {label} succeeded SendBTC CchOrder {hash} preimage hash mismatch"
                     );
                 }
                 _ => {}
@@ -2693,6 +2761,7 @@ impl HoldDeadlinePreservationOracle {
         }
         let nodes_with_records: BTreeSet<usize> = recorded.keys().map(|(n, ..)| *n).collect();
         let slots = harness.nodes.borrow();
+        let mut watermarks = harness.hold_deadline_audit_watermarks.borrow_mut();
         let mut to_prune = Vec::new();
         for node in nodes_with_records {
             if node >= harness.peers.len() {
@@ -2705,6 +2774,10 @@ impl HoldDeadlinePreservationOracle {
             let Some(live) = slot.node.as_ref() else {
                 continue;
             };
+            let current_mark = (slot.generation, harness.disks[node].write_ops());
+            if watermarks.get(&node) == Some(&current_mark) {
+                continue;
+            }
             let mut present_keys: BTreeSet<(usize, Hash256, Hash256, u64)> = BTreeSet::new();
             let mut check_store = |scope: &str, store: &Store| -> Result<()> {
                 for (payment_hash, hold_tlcs) in store.get_node_hold_tlcs() {
@@ -2738,6 +2811,7 @@ impl HoldDeadlinePreservationOracle {
                     to_prune.push(key);
                 }
             }
+            watermarks.insert(node, current_mark);
         }
         for key in to_prune {
             recorded.remove(&key);
@@ -3090,6 +3164,21 @@ impl HostedChannelConservationOracle {
             }
         }
 
+        Self::audit_hosted_state(harness, &received, coverage)
+    }
+
+    /// Universal end-of-scenario hosted channel & LSP delivery conservation audit (mounted in
+    /// `scenario.rs` for every scenario with an LSP node, without requiring settlement capture).
+    pub(crate) fn audit_universal(harness: &Harness, coverage: &CoverageTracker) -> Result<()> {
+        let empty = BTreeMap::new();
+        Self::audit_hosted_state(harness, &empty, coverage)
+    }
+
+    fn audit_hosted_state(
+        harness: &Harness,
+        received: &BTreeMap<(Hash256, fnn::fiber::types::Pubkey, u64), (Hash256, u128)>,
+        coverage: &CoverageTracker,
+    ) -> Result<()> {
         let Some(lsp_node) = harness.lsp_node else {
             return Ok(());
         };
@@ -4233,6 +4322,28 @@ impl ResourceLifecycleOracle {
         }
 
         // 2. Closed channels must not linger in `reestablishing` or hold pending TLCs.
+        Self::audit_closed_channels(harness, coverage)?;
+
+        // 3. Hosted tenant idle-evictability (`ensure_idle`) when all openings/channels are terminal.
+        if let Some((tenant_id, err)) = terminal_tenant_evict_errors.first() {
+            coverage.record_never_violation("never:resource_lifecycle_violation");
+            bail!(
+                "ResourceLifecycleOracle: terminal hosted tenant {tenant_id} failed idle eviction (ensure_idle): {err}"
+            );
+        }
+
+        // 4. Zero duplicate `send_after` hold-TLC timeout timers within a single actor lifecycle
+        //    (catches periodic sweep timer leaks such as PR #1908 Review #2).
+        Self::check_duplicate_hold_timers(coverage)?;
+
+        coverage.hit("global_oracle_resource_lifecycle_checked");
+        Ok(())
+    }
+
+    pub(crate) fn audit_closed_channels(
+        harness: &Harness,
+        coverage: &CoverageTracker,
+    ) -> Result<()> {
         let check_closed_channels = |scope: &str, store: &Store| -> Result<()> {
             for state in store.get_all_channel_states() {
                 if !state.is_closed() {
@@ -4297,20 +4408,6 @@ impl ResourceLifecycleOracle {
                 }
             }
         }
-
-        // 3. Hosted tenant idle-evictability (`ensure_idle`) when all openings/channels are terminal.
-        if let Some((tenant_id, err)) = terminal_tenant_evict_errors.first() {
-            coverage.record_never_violation("never:resource_lifecycle_violation");
-            bail!(
-                "ResourceLifecycleOracle: terminal hosted tenant {tenant_id} failed idle eviction (ensure_idle): {err}"
-            );
-        }
-
-        // 4. Zero duplicate `send_after` hold-TLC timeout timers within a single actor lifecycle
-        //    (catches periodic sweep timer leaks such as PR #1908 Review #2).
-        Self::check_duplicate_hold_timers(coverage)?;
-
-        coverage.hit("global_oracle_resource_lifecycle_checked");
         Ok(())
     }
 

@@ -36,7 +36,7 @@ struct InvoiceIntent {
 }
 
 pub(super) struct Ledger<'a> {
-    edges: &'a [Edge],
+    pub(super) edges: &'a [Edge],
     balances: Vec<[u128; 2]>,
     high_water: Vec<[(u64, u64, u64, u64); 2]>,
     final_payment_statuses: BTreeMap<(usize, Hash256), PaymentStatus>,

@@ -4598,4 +4598,251 @@ impl Driver {
 
         Ok(())
     }
+
+    /// Bug #14 live swarm probe: when a mid-hop relay raises its outgoing channel fee via
+    /// `UpdateChannel` while gossip from the relay is blocked, a 2-hop payment whose first attempt
+    /// uses the stale fee receives `RemoveTlcFail(FeeInsufficient)` carrying the relay's signed
+    /// `ChannelUpdate`. `PaymentActor::handle_remove_tlc_event` MUST apply that embedded update via
+    /// `update_graph_with_tlc_fail` -> `BroadcastMessages` so the payer's gossip store learns the
+    /// updated `fee_rate` without any gossip packet from the relay.
+    pub(super) fn run_random_midhop_dynamic_channel_update_probe(
+        &mut self,
+        edges: &[Edge],
+        excluded: &[Hash256],
+        core: [usize; 4],
+        rng: &mut StdRng,
+    ) -> Result<()> {
+        use fnn::fiber::gossip::GossipMessageStore;
+
+        const RAISED_FEE_RATE: u64 = 50_000;
+        const AMOUNT: u128 = 1_000_000;
+        let min_bal = 20_000_000u128;
+
+        let live: Vec<&Edge> = edges
+            .iter()
+            .filter(|e| {
+                !excluded.contains(&e.channel)
+                    && self.runtime.channel_online(e.sender, e.receiver, &e.channel)
+            })
+            .collect();
+
+        // Find a 2-hop path `payer -> relay -> payee` with sufficient balance on both hops.
+        let mut candidates: Vec<(usize, usize, usize, Hash256, Hash256)> = Vec::new();
+        for e1 in &live {
+            for e2 in &live {
+                if e1.channel == e2.channel {
+                    continue;
+                }
+                for (u1, v1) in [(e1.sender, e1.receiver), (e1.receiver, e1.sender)] {
+                    for (u2, v2) in [(e2.sender, e2.receiver), (e2.receiver, e2.sender)] {
+                        if v1 == u2
+                            && u1 != v2
+                            && self
+                                .runtime
+                                .channel(u1, &e1.channel)
+                                .is_some_and(|st| st.get_local_balance() >= min_bal)
+                            && self
+                                .runtime
+                                .channel(v1, &e2.channel)
+                                .is_some_and(|st| st.get_local_balance() >= min_bal)
+                        {
+                            candidates.push((u1, v1, v2, e1.channel, e2.channel));
+                        }
+                    }
+                }
+            }
+        }
+        let chosen = if let Some(&pick) = candidates.choose(rng) {
+            pick
+        } else {
+            let [a, b, c, _] = core;
+            let e1 = self.open_between(
+                a,
+                b,
+                FUNDING_AMOUNT,
+                super::RELAY_FEE_PPM,
+                true,
+                OpeningFault::None,
+            )?;
+            let e2 = self.open_between(
+                b,
+                c,
+                FUNDING_AMOUNT,
+                super::RELAY_FEE_PPM,
+                true,
+                OpeningFault::None,
+            )?;
+            self.runtime.sync_gossip()?;
+            (a, b, c, e1.channel, e2.channel)
+        };
+        let (payer, relay, payee, ch1, ch2) = chosen;
+
+        let Some(st1) = self.runtime.channel(payer, &ch1) else {
+            return Ok(());
+        };
+        let Some(st2) = self.runtime.channel(relay, &ch2) else {
+            return Ok(());
+        };
+        let (Some(op1), Some(op2)) = (
+            st1.get_funding_transaction_outpoint(),
+            st2.get_funding_transaction_outpoint(),
+        ) else {
+            return Ok(());
+        };
+        let relay_pk = self.runtime.peers[relay];
+        let payee_pk = self.runtime.peers[payee];
+        let is_node1 = relay_pk < payee_pk;
+        let orig_fee_rate = st2.local_tlc_info.tlc_fee_proportional_millionths;
+
+        // Block all outbound gossip from `relay` so `payer` CANNOT learn the updated fee via gossip.
+        let linked_peers: Vec<usize> = self
+            .runtime
+            .links
+            .keys()
+            .filter_map(|&(from, to)| (from == relay).then_some(to))
+            .collect();
+        let mut gossip_blocks = Vec::new();
+        for peer in linked_peers {
+            if let Ok(inj) = (Fault::GossipLink {
+                from: relay,
+                to: peer,
+                fault: crate::host::GossipLinkFault::DropFrame,
+            })
+            .inject(&mut self.runtime)
+            {
+                gossip_blocks.push(inj);
+            }
+        }
+
+        // Advance virtual clock so the new ChannelUpdate carries a strictly newer timestamp.
+        self.advance_clock_by(5_000);
+        let update_res = (|| -> Result<()> {
+            let mut upd_rx = self.runtime.request(relay, |reply| {
+                FiberActorCommand::ControlFiberChannel(
+                    fnn::fiber::channel::ChannelCommandWithId {
+                        channel_id: ch2,
+                        command: fnn::fiber::channel::ChannelCommand::Update(
+                            fnn::fiber::channel::UpdateCommand {
+                                enabled: Some(true),
+                                tlc_expiry_delta: None,
+                                tlc_minimum_value: None,
+                                tlc_fee_proportional_millionths: Some(RAISED_FEE_RATE as u128),
+                            },
+                            reply,
+                        ),
+                    },
+                )
+            })?;
+            self.until("midhop probe relay updates outgoing fee rate", |_| {
+                crate::scenario::receive(&mut upd_rx)?
+                    .transpose()
+                    .map_err(|e| anyhow::anyhow!("midhop UpdateChannel: {e}"))
+            })?;
+            for _ in 0..8 {
+                self.step()?;
+            }
+
+            // Confirm `payer` still has the stale fee rate before sending the payment.
+            let stale_seen = self
+                .runtime
+                .store(payer)?
+                .get_latest_channel_update(&op2, is_node1)
+                .map(|cu| cu.tlc_fee_proportional_millionths);
+            ensure!(
+                stale_seen != Some(RAISED_FEE_RATE as u128),
+                "midhop probe: payer unexpectedly already had raised fee rate before payment (gossip block failed)"
+            );
+
+            // Build an explicit 2-hop router using the stale fee so `relay` is guaranteed to reject
+            // with `FeeInsufficient` embedding its freshly signed `ChannelUpdate`.
+            let preimage = Hash256::from(rng.random::<[u8; 32]>());
+            let payment_hash: Hash256 =
+                fnn::fiber_types::HashAlgorithm::CkbHash.hash(preimage).into();
+            let invoice = self.create_public_hold_invoice(payee, AMOUNT, payment_hash)?;
+            let final_expiry = fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
+            let first_expiry = final_expiry.saturating_add(
+                st2.local_tlc_info
+                    .tlc_expiry_delta
+                    .max(fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA),
+            );
+            let stale_fee = (AMOUNT * orig_fee_rate).div_ceil(1_000_000).max(1);
+            let stale_hops = vec![
+                fnn::fiber_types::RouterHop {
+                    target: relay_pk,
+                    channel_outpoint: op1.clone(),
+                    amount_received: AMOUNT + stale_fee,
+                    incoming_tlc_expiry: first_expiry,
+                },
+                fnn::fiber_types::RouterHop {
+                    target: payee_pk,
+                    channel_outpoint: op2.clone(),
+                    amount_received: AMOUNT,
+                    incoming_tlc_expiry: final_expiry,
+                },
+            ];
+            let sent_reply = self.runtime.request(payer, |reply| {
+                FiberActorCommand::SendPaymentWithRouter(
+                    fnn::fiber::payment::SendPaymentWithRouterCommand {
+                        router: stale_hops,
+                        invoice: Some(invoice),
+                        ..Default::default()
+                    },
+                    reply,
+                )
+            })?;
+            let sent = self.reply("midhop probe SendPaymentWithRouter", sent_reply)?;
+            ensure!(sent.payment_hash == payment_hash);
+
+            self.until("midhop probe stale-fee payment fails with FeeInsufficient", |s| {
+                Ok((s.runtime.payment_status(payer, payment_hash)
+                    == Some(fnn::fiber::PaymentStatus::Failed))
+                .then_some(()))
+            })?;
+
+            // While gossip from `relay` is STILL blocked, `payer`'s gossip store MUST now contain
+            // the raised fee rate learned directly from `RemoveTlcFail`'s embedded ChannelUpdate.
+            self.until(
+                "midhop probe payer learns raised fee from RemoveTlcFail embedded ChannelUpdate",
+                |s| {
+                    let fee = s
+                        .runtime
+                        .store(payer)?
+                        .get_latest_channel_update(&op2, is_node1)
+                        .map(|cu| cu.tlc_fee_proportional_millionths);
+                    Ok((fee == Some(RAISED_FEE_RATE as u128)).then_some(()))
+                },
+            )?;
+            self.coverage
+                .hit("swarm_midhop_dynamic_channel_update_reroute");
+            Ok(())
+        })();
+
+        // Always heal gossip blocks and restore original fee rate before propagating any error.
+        for inj in gossip_blocks {
+            inj.heal(&mut self.runtime);
+        }
+        self.advance_clock_by(5_000);
+        if let Ok(mut restore_rx) = self.runtime.request(relay, |reply| {
+            FiberActorCommand::ControlFiberChannel(fnn::fiber::channel::ChannelCommandWithId {
+                channel_id: ch2,
+                command: fnn::fiber::channel::ChannelCommand::Update(
+                    fnn::fiber::channel::UpdateCommand {
+                        enabled: Some(true),
+                        tlc_expiry_delta: None,
+                        tlc_minimum_value: None,
+                        tlc_fee_proportional_millionths: Some(orig_fee_rate),
+                    },
+                    reply,
+                ),
+            })
+        }) {
+            let _ = self.until("midhop probe restore original fee rate", |_| {
+                crate::scenario::receive(&mut restore_rx)?
+                    .transpose()
+                    .map_err(|e| anyhow::anyhow!("restore UpdateChannel: {e}"))
+            });
+        }
+        self.runtime.sync_gossip()?;
+        update_res
+    }
 }

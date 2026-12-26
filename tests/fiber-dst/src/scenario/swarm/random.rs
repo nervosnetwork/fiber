@@ -549,14 +549,20 @@ impl Driver {
                     None
                 };
                 let hot_link = hot_edge.as_ref().map(|(u, v, ..)| link(*u, *v));
-                let hot_fwd_count = hot_edge.as_ref().map_or(0, |(_, _, ch_cnt, _, _)| {
-                    fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize * ch_cnt + 25
-                });
-                let hot_rev_count = hot_edge.as_ref().map_or(0, |(_, _, ch_cnt, bidir, _)| {
-                    if *bidir {
-                        16 * ch_cnt
+                let hot_fwd_count = hot_edge.as_ref().map_or(0, |(_, _, ch_cnt, _, outpoint)| {
+                    if outpoint.is_some() {
+                        fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize + 15
                     } else {
+                        fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize * ch_cnt + 25
+                    }
+                });
+                let hot_rev_count = hot_edge.as_ref().map_or(0, |(_, _, ch_cnt, bidir, outpoint)| {
+                    if !*bidir {
                         0
+                    } else if outpoint.is_some() {
+                        16
+                    } else {
+                        16 * ch_cnt
                     }
                 });
                 let hot_count = (hot_fwd_count + hot_rev_count)
@@ -582,45 +588,28 @@ impl Driver {
                     .map(|e| (e.sender, e.receiver));
 
                 let mut hot_rev_sent = 0usize;
-                let mut hot_pinned_fwd = 0usize;
-                let mut hot_pinned_rev = 0usize;
                 for index in 0..planned_orders {
-                    let payment = if let Some((hot_from, hot_to, ch_cnt, bidir, hot_outpoint)) =
+                    let payment = if let Some((hot_from, hot_to, _ch_cnt, bidir, hot_outpoint)) =
                         hot_edge.as_ref().filter(|_| index < hot_count)
                     {
-                        let (hot_from, hot_to, ch_cnt, bidir) =
-                            (*hot_from, *hot_to, *ch_cnt, *bidir);
+                        let (hot_from, hot_to, bidir) = (*hot_from, *hot_to, *bidir);
                         hot_edge_indices.insert(index);
-                        // Keep >= 125*ch_cnt+25 orders in the forward direction so
-                        // `MAX_TLC_NUMBER_IN_FLIGHT = 125` genuinely saturates while
-                        // interleaving reverse orders to exercise concurrent bidirectional
-                        // commitment updates. On multi-channel hot pairs (`ch_cnt >= 2`),
-                        // pin the first 16 forward + 16 reverse slots to `hot_outpoint` so
-                        // `in_wave_bidirectional_hot_edge_saturation` fires reliably on one channel.
-                        let pin_slot = bidir && ch_cnt >= 2 && hot_outpoint.is_some();
-                        let (from, to, pinned) = if pin_slot && index < 32 {
-                            if index % 2 == 1 && hot_pinned_rev < 16 {
-                                hot_pinned_rev += 1;
-                                hot_rev_sent += 1;
-                                (hot_to, hot_from, hot_outpoint.clone())
-                            } else if hot_pinned_fwd < 16 {
-                                hot_pinned_fwd += 1;
-                                (hot_from, hot_to, hot_outpoint.clone())
-                            } else {
-                                (hot_from, hot_to, None)
-                            }
-                        } else if bidir && hot_rev_sent < hot_rev_count && index % 8 == 7 {
+                        // Pin all hot-edge orders (140 forward + 16 reverse) to the single
+                        // `hot_outpoint` so `MAX_TLC_NUMBER_IN_FLIGHT = 125` and bidirectional
+                        // >=10/<>=10 TLC saturation both fire reliably regardless of `ch_cnt`.
+                        let (from, to) = if bidir && hot_rev_sent < hot_rev_count && index % 8 == 7
+                        {
                             hot_rev_sent += 1;
-                            (hot_to, hot_from, None)
+                            (hot_to, hot_from)
                         } else {
-                            (hot_from, hot_to, None)
+                            (hot_from, hot_to)
                         };
                         let amount = workload.random_range(100_000..300_000);
                         let mut p = order(index / submit_rate, from, to, Kind::Direct, amount);
                         // Forbid 2-hop/3-hop detours (all relays charge RELAY_FEE_PPM=1000) so
                         // hot-edge orders genuinely saturate `MAX_TLC_NUMBER_IN_FLIGHT = 125`.
                         p.max_fee_amount = Some(0);
-                        p.pinned_channel_outpoint = pinned;
+                        p.pinned_channel_outpoint = hot_outpoint.clone();
                         p
                     } else if index >= mpp_burst_start && index < mpp_burst_start + mpp_burst_len {
                         let slot = index - mpp_burst_start;
@@ -989,10 +978,12 @@ impl Driver {
             let stop = now + TICK * u32::try_from(stop_ticks)?;
             let hot_ramp_ticks = match concurrency_tier {
                 ConcurrencyTier::Extreme => start / 2,
-                ConcurrencyTier::Burst => ((wave_hot_count / submit_rate.max(1)) + 6)
+                ConcurrencyTier::Burst => ((wave_hot_count / submit_rate.max(1)) + 14)
                     .min(start / 2)
-                    .max(10),
-                ConcurrencyTier::High => ((wave_hot_count / submit_rate.max(1)) + 4).min(16),
+                    .max(14),
+                ConcurrencyTier::High => ((wave_hot_count / submit_rate.max(1)) + 14)
+                    .min(start / 2)
+                    .max(14),
                 ConcurrencyTier::Normal => 0,
             };
             let chaos_start = now + TICK * u32::try_from(hot_ramp_ticks)?;
@@ -1275,6 +1266,12 @@ impl Driver {
             self.run_swarm_m3_variant_diversification(&edges, topology.core, seed, lsp)?;
             self.run_random_cross_asset_tlc_probe(topology.core, &mut ch_hold_rng)?;
             self.run_random_channel_fee_and_onion_adversarial_probe(
+                &edges,
+                &excluded,
+                topology.core,
+                &mut ch_hold_rng,
+            )?;
+            self.run_random_midhop_dynamic_channel_update_probe(
                 &edges,
                 &excluded,
                 topology.core,

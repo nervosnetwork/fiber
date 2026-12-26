@@ -801,6 +801,10 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                 ) {
                     crate::oracle::LivenessOracle::audit_universal(&driver.runtime)?;
                     crate::oracle::PublicChannelSymmetryOracle::audit(&driver.runtime)?;
+                    crate::oracle::HostedChannelConservationOracle::audit_universal(
+                        &driver.runtime,
+                        &driver.coverage,
+                    )?;
                 }
                 if let Err(err) = crate::oracle::OnChainConservationOracle::audit(&driver.runtime) {
                     driver
@@ -844,6 +848,10 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         .record_never_violation("never:hold_deadline_regression");
                     return Err(err);
                 }
+                crate::oracle::ResourceLifecycleOracle::audit_closed_channels(
+                    &driver.runtime,
+                    &driver.coverage,
+                )?;
                 crate::oracle::ResourceLifecycleOracle::check_duplicate_hold_timers(
                     &driver.coverage,
                 )?;

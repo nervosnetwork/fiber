@@ -44,7 +44,9 @@ pub(crate) struct Harness {
     pub(crate) trace: Trace,
     pub(crate) storage_root: PathBuf,
     snapshots: RefCell<BTreeMap<(usize, Hash256), ChannelSnapshot>>,
+    channel_id_cache: RefCell<ChannelIdCache>,
     pub(crate) recorded_hold_deadlines: RefCell<BTreeMap<(usize, Hash256, Hash256, u64), u64>>,
+    pub(crate) hold_deadline_audit_watermarks: RefCell<BTreeMap<usize, (u64, u64)>>,
     pub(crate) links: BTreeMap<(usize, usize), LinkControl>,
     pub(crate) chain: SimulatedChain,
     pub(crate) chain_access: Vec<SimulatedChainAccess>,
@@ -64,6 +66,8 @@ pub(crate) struct Harness {
     // A fixture can take ownership of peer advertisement delivery.
     pub(crate) captured_gossip: Option<Vec<(usize, BroadcastMessageWithTimestamp)>>,
 }
+
+type ChannelIdCache = BTreeMap<usize, (u64, u64, Vec<Hash256>)>;
 
 struct ChannelSnapshot {
     generation: u64,
@@ -325,7 +329,9 @@ impl Harness {
             trace,
             storage_root: path.to_path_buf(),
             snapshots: RefCell::default(),
+            channel_id_cache: RefCell::default(),
             recorded_hold_deadlines: RefCell::default(),
+            hold_deadline_audit_watermarks: RefCell::default(),
             links,
             chain,
             chain_access,
@@ -615,6 +621,40 @@ impl Harness {
             },
         );
         Some(state)
+    }
+
+    pub(crate) fn channel_ready_ids(&self, node: usize) -> Vec<Hash256> {
+        let nodes = self.nodes.borrow();
+        if node >= nodes.len()
+            || nodes[node].storage_failed
+            || self.disks[node].fatal_hit().is_some()
+        {
+            return Vec::new();
+        }
+        let generation = nodes[node].generation;
+        let write_ops = self.disks[node].write_ops();
+        {
+            let cache = self.channel_id_cache.borrow();
+            if let Some((cached_gen, cached_ops, ids)) = cache.get(&node) {
+                if *cached_gen == generation && *cached_ops == write_ops {
+                    return ids.clone();
+                }
+            }
+        }
+        let Some(live) = nodes[node].node.as_ref() else {
+            return Vec::new();
+        };
+        let mut ids: Vec<Hash256> = live
+            .store
+            .get_channel_states(None)
+            .into_iter()
+            .filter_map(|(_, ch, state)| (state == ChannelState::ChannelReady).then_some(ch))
+            .collect();
+        ids.sort_unstable();
+        self.channel_id_cache
+            .borrow_mut()
+            .insert(node, (generation, write_ops, ids.clone()));
+        ids
     }
 
     pub(crate) fn channel_online(&self, a: usize, b: usize, channel: &Hash256) -> bool {

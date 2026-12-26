@@ -238,6 +238,7 @@ enum InWaveConflictRpcState {
 struct ForceCloseCompoundFault {
     partition: super::faults::Injection,
     secondary_fault: Option<super::faults::Injection>,
+    reserved: Option<(usize, super::faults::FaultCategory)>,
     closer: usize,
     peer: usize,
 }
@@ -247,6 +248,11 @@ impl ForceCloseCompoundFault {
         self.partition.heal(&mut driver.runtime);
         if let Some(secondary) = self.secondary_fault {
             secondary.heal(&mut driver.runtime);
+        }
+        if let Some((node, cat)) = self.reserved {
+            if let Some(chaos) = driver.chaos.as_mut() {
+                chaos.release_external(node, cat);
+            }
         }
         driver.set_node_clock_skew(self.closer, 0);
         driver.set_node_clock_skew(self.peer, 0);
@@ -274,6 +280,7 @@ enum InWaveForceCloseState {
         channel: Hash256,
         funding_tx: Hash256,
         deadline_tick: usize,
+        retries: u8,
         compound_fault: Option<ForceCloseCompoundFault>,
     },
     ReorgHold {
@@ -353,6 +360,15 @@ impl InWaveChaosScheduler {
             | InWaveForceCloseState::AwaitCommitmentConfirmed { channel, .. } => Some(*channel),
             _ => None,
         }
+    }
+
+    fn has_active_close(&self) -> bool {
+        matches!(
+            self.force_close_state,
+            InWaveForceCloseState::AwaitShutdownReply { .. }
+                | InWaveForceCloseState::AwaitCommitmentConfirmed { .. }
+                | InWaveForceCloseState::ReorgHold { .. }
+        )
     }
 
     fn advance(
@@ -644,9 +660,18 @@ impl InWaveChaosScheduler {
                             *online_per_link.entry(key).or_default() += 1;
                         }
                     }
-                    if total_per_link.values().all(|&cnt| cnt < 2) {
-                        InWaveForceCloseState::Done
+                    let allow_single_non_bridge = tick >= next_tick + 24;
+                    if total_per_link.values().all(|&cnt| cnt < 2) && !allow_single_non_bridge {
+                        InWaveForceCloseState::Idle { next_tick, retries }
                     } else {
+                        let mut node_degree: std::collections::BTreeMap<usize, usize> =
+                            std::collections::BTreeMap::new();
+                        for (&(u, v), &cnt) in &online_per_link {
+                            if cnt > 0 {
+                                *node_degree.entry(u).or_default() += 1;
+                                *node_degree.entry(v).or_default() += 1;
+                            }
+                        }
                         let update_ch = match &self.update_state {
                             InWaveUpdateState::AwaitOverflow { channel, .. }
                             | InWaveUpdateState::AwaitDisable { channel, .. }
@@ -660,8 +685,13 @@ impl InWaveChaosScheduler {
                             .copied()
                             .filter_map(|(s, r, ch, ftx)| {
                                 let key = (s.min(r), s.max(r));
+                                let link_online = online_per_link.get(&key).copied().unwrap_or(0);
+                                let non_bridge_ok = allow_single_non_bridge
+                                    && link_online >= 1
+                                    && node_degree.get(&s).copied().unwrap_or(0) >= 2
+                                    && node_degree.get(&r).copied().unwrap_or(0) >= 2;
                                 if (tick < self.hot_ramp_ticks && self.hot_link == Some(key))
-                                    || online_per_link.get(&key).copied().unwrap_or(0) < 2
+                                    || (link_online < 2 && !non_bridge_ok)
                                     || self.disabled_channels.contains(&(s, ch))
                                     || update_ch == Some(ch)
                                     || !driver.runtime.channel_online(s, r, &ch)
@@ -696,7 +726,31 @@ impl InWaveChaosScheduler {
                                 .flatten()
                         });
                         if let Some((s, r, ch, ftx, _)) = picked {
-                            let (closer, peer) = if self.rng.random() { (s, r) } else { (r, s) };
+                            let (mut closer, mut peer) =
+                                if self.rng.random() { (s, r) } else { (r, s) };
+                            let closer_faulted = |n: usize| {
+                                driver.chaos.as_ref().is_some_and(|c| {
+                                    c.has_active_node_fault_in(
+                                        n,
+                                        &[
+                                            super::faults::FaultCategory::Crash,
+                                            super::faults::FaultCategory::Chain,
+                                            super::faults::FaultCategory::Storage,
+                                        ],
+                                    )
+                                })
+                            };
+                            if closer_faulted(closer) {
+                                if !closer_faulted(peer) {
+                                    std::mem::swap(&mut closer, &mut peer);
+                                } else {
+                                    self.force_close_state = InWaveForceCloseState::Idle {
+                                        next_tick: tick + 4,
+                                        retries,
+                                    };
+                                    return Ok(());
+                                }
+                            }
                             if let Ok(rx) = driver.runtime.request(closer, |reply| {
                                 FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
                                     channel_id: ch,
@@ -730,22 +784,58 @@ impl InWaveChaosScheduler {
                                                 .chaos
                                                 .as_ref()
                                                 .is_some_and(|c| {
-                                                    c.has_active_node_or_watchtower_fault(peer)
+                                                    c.has_active_node_or_watchtower_fault(
+                                                        &driver.runtime,
+                                                        peer,
+                                                    )
                                                 });
-                                            let secondary_fault = if chaos_busy_on_peer {
-                                                None
+                                            let (secondary_fault, reserved) = if chaos_busy_on_peer
+                                            {
+                                                (None, None)
                                             } else {
                                                 match self.rng.random_range(0..3) {
                                                     0 if driver.runtime.watchtowers.is_some() => {
-                                                        super::faults::Fault::WatchtowerChain {
-                                                            node: peer,
-                                                            request: None,
-                                                            fault: crate::chain_fault::ChainFault::IndexerLag(
-                                                                self.rng.random_range(1..=4),
-                                                            ),
+                                                        let res = driver.chaos.as_mut().and_then(
+                                                            |c| {
+                                                                c.try_reserve_external(
+                                                                    &driver.runtime,
+                                                                    peer,
+                                                                    super::faults::FaultCategory::Watchtower,
+                                                                )
+                                                            },
+                                                        );
+                                                        if let Some(res_node) = res {
+                                                            let inj = super::faults::Fault::WatchtowerChain {
+                                                                node: peer,
+                                                                request: None,
+                                                                fault: crate::chain_fault::ChainFault::IndexerLag(
+                                                                    self.rng.random_range(1..=4),
+                                                                ),
+                                                            }
+                                                            .inject(&mut driver.runtime)
+                                                            .ok();
+                                                            if inj.is_some() {
+                                                                (
+                                                                    inj,
+                                                                    Some((
+                                                                        res_node,
+                                                                        super::faults::FaultCategory::Watchtower,
+                                                                    )),
+                                                                )
+                                                            } else {
+                                                                if let Some(c) =
+                                                                    driver.chaos.as_mut()
+                                                                {
+                                                                    c.release_external(
+                                                                        res_node,
+                                                                        super::faults::FaultCategory::Watchtower,
+                                                                    );
+                                                                }
+                                                                (None, None)
+                                                            }
+                                                        } else {
+                                                            (None, None)
                                                         }
-                                                        .inject(&mut driver.runtime)
-                                                        .ok()
                                                     }
                                                     1 if driver
                                                         .runtime
@@ -753,34 +843,102 @@ impl InWaveChaosScheduler {
                                                         .as_ref()
                                                         .and_then(|t| t.get(peer))
                                                         .is_some_and(|t| {
-                                                            t.mode == crate::tower::TowerMode::External
+                                                            t.mode
+                                                                == crate::tower::TowerMode::External
                                                         }) =>
                                                     {
-                                                        super::faults::Fault::TowerRpc {
-                                                            node: peer,
-                                                            fault: crate::tower::TowerRpcFault::DelayRequest {
-                                                                method: None,
-                                                                duration: Duration::from_millis(
-                                                                    self.rng.random_range(20..=60),
-                                                                ),
-                                                                once: true,
+                                                        let res = driver.chaos.as_mut().and_then(
+                                                            |c| {
+                                                                c.try_reserve_external(
+                                                                    &driver.runtime,
+                                                                    peer,
+                                                                    super::faults::FaultCategory::Watchtower,
+                                                                )
                                                             },
+                                                        );
+                                                        if let Some(res_node) = res {
+                                                            let inj = super::faults::Fault::TowerRpc {
+                                                                node: peer,
+                                                                fault: crate::tower::TowerRpcFault::DelayRequest {
+                                                                    method: None,
+                                                                    duration: Duration::from_millis(
+                                                                        self.rng.random_range(20..=60),
+                                                                    ),
+                                                                    once: true,
+                                                                },
+                                                            }
+                                                            .inject(&mut driver.runtime)
+                                                            .ok();
+                                                            if inj.is_some() {
+                                                                (
+                                                                    inj,
+                                                                    Some((
+                                                                        res_node,
+                                                                        super::faults::FaultCategory::Watchtower,
+                                                                    )),
+                                                                )
+                                                            } else {
+                                                                if let Some(c) =
+                                                                    driver.chaos.as_mut()
+                                                                {
+                                                                    c.release_external(
+                                                                        res_node,
+                                                                        super::faults::FaultCategory::Watchtower,
+                                                                    );
+                                                                }
+                                                                (None, None)
+                                                            }
+                                                        } else {
+                                                            (None, None)
                                                         }
-                                                        .inject(&mut driver.runtime)
-                                                        .ok()
                                                     }
-                                                    _ => super::faults::Fault::Sqlite {
-                                                        node: peer,
-                                                        fault: crate::sqlite_vfs::DiskFault::Busy,
-                                                        batch: None,
+                                                    _ => {
+                                                        let res = driver.chaos.as_mut().and_then(
+                                                            |c| {
+                                                                c.try_reserve_external(
+                                                                    &driver.runtime,
+                                                                    peer,
+                                                                    super::faults::FaultCategory::Storage,
+                                                                )
+                                                            },
+                                                        );
+                                                        if let Some(res_node) = res {
+                                                            let inj = super::faults::Fault::Sqlite {
+                                                                node: peer,
+                                                                fault: crate::sqlite_vfs::DiskFault::Busy,
+                                                                batch: None,
+                                                            }
+                                                            .inject(&mut driver.runtime)
+                                                            .ok();
+                                                            if inj.is_some() {
+                                                                (
+                                                                    inj,
+                                                                    Some((
+                                                                        res_node,
+                                                                        super::faults::FaultCategory::Storage,
+                                                                    )),
+                                                                )
+                                                            } else {
+                                                                if let Some(c) =
+                                                                    driver.chaos.as_mut()
+                                                                {
+                                                                    c.release_external(
+                                                                        res_node,
+                                                                        super::faults::FaultCategory::Storage,
+                                                                    );
+                                                                }
+                                                                (None, None)
+                                                            }
+                                                        } else {
+                                                            (None, None)
+                                                        }
                                                     }
-                                                    .inject(&mut driver.runtime)
-                                                    .ok(),
                                                 }
                                             };
                                             Some(ForceCloseCompoundFault {
                                                 partition,
                                                 secondary_fault,
+                                                reserved,
                                                 closer,
                                                 peer,
                                             })
@@ -834,6 +992,7 @@ impl InWaveChaosScheduler {
                     channel,
                     funding_tx,
                     deadline_tick: tick + 240,
+                    retries,
                     compound_fault,
                 },
                 Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {
@@ -881,6 +1040,7 @@ impl InWaveChaosScheduler {
                 channel,
                 funding_tx,
                 deadline_tick,
+                retries,
                 compound_fault,
             } => {
                 if let Some(commitment) = driver.runtime.chain.funding_spend(funding_tx) {
@@ -922,7 +1082,14 @@ impl InWaveChaosScheduler {
                         if let Some(cf) = compound_fault {
                             cf.heal(driver);
                         }
-                        InWaveForceCloseState::Done
+                        if retries < 8 {
+                            InWaveForceCloseState::Idle {
+                                next_tick: tick + 5,
+                                retries: retries + 1,
+                            }
+                        } else {
+                            InWaveForceCloseState::Done
+                        }
                     } else {
                         InWaveForceCloseState::AwaitCommitmentConfirmed {
                             closer,
@@ -930,6 +1097,7 @@ impl InWaveChaosScheduler {
                             channel,
                             funding_tx,
                             deadline_tick,
+                            retries,
                             compound_fault,
                         }
                     }
@@ -937,7 +1105,14 @@ impl InWaveChaosScheduler {
                     if let Some(cf) = compound_fault {
                         cf.heal(driver);
                     }
-                    InWaveForceCloseState::Done
+                    if retries < 8 {
+                        InWaveForceCloseState::Idle {
+                            next_tick: tick + 5,
+                            retries: retries + 1,
+                        }
+                    } else {
+                        InWaveForceCloseState::Done
+                    }
                 } else {
                     InWaveForceCloseState::AwaitCommitmentConfirmed {
                         closer,
@@ -945,6 +1120,7 @@ impl InWaveChaosScheduler {
                         channel,
                         funding_tx,
                         deadline_tick,
+                        retries,
                         compound_fault,
                     }
                 }
@@ -1612,10 +1788,27 @@ impl InWaveChaosScheduler {
 
     fn finish(&mut self, driver: &mut Driver) -> Result<()> {
         match std::mem::replace(&mut self.force_close_state, InWaveForceCloseState::Done) {
-            InWaveForceCloseState::AwaitShutdownReply { compound_fault, .. }
-            | InWaveForceCloseState::AwaitCommitmentConfirmed { compound_fault, .. } => {
+            InWaveForceCloseState::AwaitShutdownReply {
+                funding_tx,
+                compound_fault,
+                ..
+            }
+            | InWaveForceCloseState::AwaitCommitmentConfirmed {
+                funding_tx,
+                compound_fault,
+                ..
+            } => {
+                let confirmed = driver.runtime.chain.funding_spend(funding_tx).is_some();
                 if let Some(cf) = compound_fault {
+                    if confirmed {
+                        driver
+                            .coverage
+                            .hit("in_wave_force_close_eclipse_opposing_skew");
+                    }
                     cf.heal(driver);
+                }
+                if confirmed {
+                    driver.coverage.hit("in_wave_force_close");
                 }
             }
             InWaveForceCloseState::ReorgHold {
@@ -2241,6 +2434,7 @@ impl Driver {
                 Err(oneshot::error::TryRecvError::Empty) => true,
             });
             let throttle_extreme_poll = payments.len() > 256 && prev_pending > 64;
+            let ultra_large = payments.len() > 1000 && prev_pending > 128;
             for (idx, (payment, completed)) in payments.iter_mut().zip(&mut completed).enumerate() {
                 self.observe_hold_reply(payment);
                 if *completed {
@@ -2254,11 +2448,15 @@ impl Driver {
                     )
                 {
                     let stride = match payment.hold_state {
-                        HoldState::TriggeredAt(target) if tick < target => 8,
+                        HoldState::TriggeredAt(target) if tick < target => {
+                            if ultra_large { 16 } else { 8 }
+                        }
                         HoldState::WaitingReceived
                         | HoldState::None
                         | HoldState::Dispatched(_)
-                        | HoldState::Acknowledged => 4,
+                        | HoldState::Acknowledged => {
+                            if ultra_large { 8 } else { 4 }
+                        }
                         _ => 1,
                     };
                     if stride > 1 && (tick + idx) % stride != 0 {
@@ -2515,14 +2713,11 @@ impl Driver {
             }
             if (!hot_edge_saturated || !bidir_hot_saturated)
                 && in_flight >= 20
-                && tick.is_multiple_of(16)
+                && tick.is_multiple_of(4)
             {
-                for node in 0..self.runtime.peers.len() {
-                    let Ok(store) = self.runtime.store(node) else {
-                        continue;
-                    };
-                    for (_, ch_id, _) in store.get_channel_states(None) {
-                        let Some(st) = self.runtime.channel(node, &ch_id) else {
+                for edge in ledger.edges {
+                    for node in [edge.sender, edge.receiver] {
+                        let Some(st) = self.runtime.channel(node, &edge.channel) else {
                             continue;
                         };
                         let off = st.tlc_state.offered_tlcs.tlcs.len();
@@ -2565,6 +2760,7 @@ impl Driver {
                 && in_flight == 0
                 && concurrent_dry_runs.is_empty()
                 && payments.iter().all(|payment| payment.hold_reply.is_none())
+                && in_wave_chaos.as_ref().is_none_or(|s| !s.has_active_close())
                 && ledger.channels_drained(self)
             {
                 if let Some(scheduler) = in_wave_chaos.as_deref_mut() {
