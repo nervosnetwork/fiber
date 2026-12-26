@@ -1,13 +1,13 @@
 //! Native test hooks used by the deterministic simulation harness.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::Duration;
 
 use fiber_types::{Hash256, Pubkey};
 use ractor::{ActorCell, ActorId};
-use rand::{rngs::StdRng, RngCore, SeedableRng};
+use rand::RngCore;
 use tokio::sync::oneshot;
 
 use crate::store::Store;
@@ -31,9 +31,77 @@ thread_local! {
     static ENVIRONMENT: RefCell<Option<Environment>> = const { RefCell::new(None) };
 }
 
+/// Deterministic zero-float `Xoshiro256++` PRNG used per-runtime inside simulation so Tokio
+/// task poll ordering on one node can never perturb another node's RNG stream.
+struct SimRng {
+    s: [u64; 4],
+}
+
+impl SimRng {
+    fn from_seed(seed: u64, slot: u64) -> Self {
+        let mut h = ckb_hash::new_blake2b();
+        h.update(b"fiber-sim-runtime-rng-v1");
+        h.update(&seed.to_le_bytes());
+        h.update(&slot.to_le_bytes());
+        let mut digest = [0u8; 32];
+        h.finalize(&mut digest);
+        let mut s = [
+            u64::from_le_bytes(digest[0..8].try_into().unwrap()),
+            u64::from_le_bytes(digest[8..16].try_into().unwrap()),
+            u64::from_le_bytes(digest[16..24].try_into().unwrap()),
+            u64::from_le_bytes(digest[24..32].try_into().unwrap()),
+        ];
+        if s == [0; 4] {
+            s[0] = 0x9E37_79B9_7F4A_7C15;
+        }
+        Self { s }
+    }
+
+    #[inline]
+    fn next_u64_inner(&mut self) -> u64 {
+        let result = self.s[0]
+            .wrapping_add(self.s[3])
+            .rotate_left(23)
+            .wrapping_add(self.s[0]);
+        let t = self.s[1] << 17;
+        self.s[2] ^= self.s[0];
+        self.s[3] ^= self.s[1];
+        self.s[1] ^= self.s[2];
+        self.s[0] ^= self.s[3];
+        self.s[2] ^= t;
+        self.s[3] = self.s[3].rotate_left(45);
+        result
+    }
+}
+
+impl RngCore for SimRng {
+    fn next_u32(&mut self) -> u32 {
+        (self.next_u64_inner() >> 32) as u32
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.next_u64_inner()
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        let mut chunks = dest.chunks_exact_mut(8);
+        for chunk in &mut chunks {
+            chunk.copy_from_slice(&self.next_u64_inner().to_le_bytes());
+        }
+        let rem = chunks.into_remainder();
+        if !rem.is_empty() {
+            let tail = self.next_u64_inner().to_le_bytes();
+            rem.copy_from_slice(&tail[..rem.len()]);
+        }
+    }
+}
+
 struct Environment {
     seed: u64,
-    random: StdRng,
+    fallback_rng: SimRng,
+    runtime_slot_map: HashMap<tokio::runtime::Id, u64>,
+    per_runtime_rngs: BTreeMap<u64, SimRng>,
+    next_auto_slot: u64,
     pauses: BTreeMap<(PausePoint, Option<Pubkey>, Hash256), Pause>,
     mailbox_delays: BTreeMap<ActorId, MailboxRule>,
     settlements: Option<Vec<TlcSettlement>>,
@@ -74,7 +142,10 @@ pub fn run<T>(seed: u64, clock: fn() -> Option<u64>, run: impl FnOnce() -> T) ->
         assert!(environment.is_none(), "cannot nest Fiber simulations");
         *environment = Some(Environment {
             seed,
-            random: StdRng::seed_from_u64(seed),
+            fallback_rng: SimRng::from_seed(seed, u64::MAX),
+            runtime_slot_map: HashMap::new(),
+            per_runtime_rngs: BTreeMap::new(),
+            next_auto_slot: 1_000_000,
             pauses: BTreeMap::new(),
             mailbox_delays: BTreeMap::new(),
             settlements: None,
@@ -135,13 +206,45 @@ pub fn build_biscuit(
     )
 }
 
+/// Bind `runtime_id` to an explicit deterministic RNG slot (for example, Turmoil node index)
+/// so every simulated node/wallet gets an isolated RNG stream independent of Tokio poll ordering
+/// and process-local `tokio::runtime::Id` numbering.
+pub fn register_runtime_rng_slot(runtime_id: tokio::runtime::Id, slot: u64) {
+    ENVIRONMENT.with_borrow_mut(|environment| {
+        if let Some(env) = environment.as_mut() {
+            env.runtime_slot_map.insert(runtime_id, slot);
+            let seed = env.seed;
+            env.per_runtime_rngs
+                .entry(slot)
+                .or_insert_with(|| SimRng::from_seed(seed, slot));
+        }
+    });
+}
+
+fn current_rng_mut(env: &mut Environment) -> &mut SimRng {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return &mut env.fallback_rng;
+    };
+    let rt_id = handle.id();
+    let slot = *env.runtime_slot_map.entry(rt_id).or_insert_with(|| {
+        let s = env.next_auto_slot;
+        env.next_auto_slot = env.next_auto_slot.saturating_add(1);
+        s
+    });
+    let seed = env.seed;
+    env.per_runtime_rngs
+        .entry(slot)
+        .or_insert_with(|| SimRng::from_seed(seed, slot))
+}
+
 pub(crate) fn is_running() -> bool {
     ENVIRONMENT.with_borrow(Option::is_some)
 }
 
 pub(crate) fn with_random<T>(f: impl FnOnce(&mut dyn rand::RngCore) -> T) -> T {
     ENVIRONMENT.with_borrow_mut(|environment| {
-        f(&mut environment.as_mut().expect("active simulation").random)
+        let env = environment.as_mut().expect("active simulation");
+        f(current_rng_mut(env))
     })
 }
 
@@ -154,7 +257,7 @@ pub fn fill_random(dest: &mut [u8]) {
 pub fn try_fill_random(dest: &mut [u8]) -> bool {
     ENVIRONMENT.with_borrow_mut(|environment| {
         if let Some(env) = environment.as_mut() {
-            env.random.fill_bytes(dest);
+            current_rng_mut(env).fill_bytes(dest);
             true
         } else {
             false

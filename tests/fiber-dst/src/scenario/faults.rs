@@ -10,10 +10,11 @@ use fnn::fiber::channel::{
 use fnn::fiber::{ChannelState, FiberActorCommand, Hash256, PaymentStatus};
 use fnn::fiber_types::CloseFlags;
 use ractor::ActorRef;
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::Rng;
 use tokio::sync::oneshot;
 
 use crate::host::{FrameDelay, TcpFault, NAMES};
+use crate::prng::SimPrng;
 
 use super::{funding::OpeningFault, receive, Driver, FUNDING_AMOUNT, TICK};
 
@@ -29,12 +30,12 @@ pub(crate) use chaos::current_fault_profile_override;
 pub(super) use injection::{Fault, Injection, MailboxTarget, ProtocolPoint};
 pub(super) use window::{schedule_fault_windows, FaultWindow};
 
-pub(super) fn long_delay_rng(seed: u64) -> Option<StdRng> {
-    let mut rng = StdRng::seed_from_u64(seed ^ 0x6465_6c61_792d_6473);
+pub(super) fn long_delay_rng(seed: u64) -> Option<SimPrng> {
+    let mut rng = SimPrng::from_seed(seed).fork("long_delay_dst");
     rng.random_ratio(1, 3).then_some(rng)
 }
 
-pub(super) fn sample_long_delay(rng: &mut StdRng, after: usize) -> FrameDelay {
+pub(super) fn sample_long_delay(rng: &mut SimPrng, after: usize) -> FrameDelay {
     FrameDelay {
         after,
         duration: TICK * rng.random_range(1_000..=2_000),

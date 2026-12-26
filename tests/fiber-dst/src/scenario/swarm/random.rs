@@ -6,9 +6,10 @@ use fnn::fiber::{FiberActorCommand, Hash256};
 use fnn::simulation;
 
 use rand::seq::{IndexedRandom, IteratorRandom, SliceRandom};
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::Rng;
 
 use crate::host::{TcpFault, NAMES};
+use crate::prng::SimPrng;
 
 use crate::scenario::faults::{
     long_delay_rng, sample_long_delay, schedule_fault_windows, Chaos, Fault, FaultProfile,
@@ -17,6 +18,8 @@ use crate::scenario::faults::{
 use crate::scenario::funding::{BatchFault, FundingOrder, OpeningFault};
 use crate::scenario::{domain_rng, RandomFaultPolicy, TICK};
 
+use super::config::{SwarmConfig, TopologyFamily};
+use super::workload::{ReactiveChurnAction, WorkloadEngine};
 use super::{
     Driver, Edge, HoldAction, HoldPlan, InWaveChaosScheduler, Kind, Ledger, Order, FUNDING_AMOUNT,
     MPP_AMOUNT, RELAY_FEE_PPM,
@@ -106,40 +109,194 @@ impl ConcurrencyTier {
     }
 }
 
-/// The seeded peer graph contains a two-path core and two peers for each added node.
+/// Seeded peer graph supporting 5 distinct topology families (`Line`, `Star`, `Ring`,
+/// `DiamondMesh`, `RandomConnected`) across `2..=10` nodes.
 pub(crate) struct Topology {
     pub(crate) links: Vec<(usize, usize)>,
     pub(super) core: [usize; 4],
+    pub(crate) family: TopologyFamily,
+    has_diamond_core: bool,
     nodes: usize,
 }
 
 impl Topology {
+    #[allow(dead_code)]
     pub(crate) fn generate(seed: u64) -> Self {
-        let mut rng = StdRng::seed_from_u64(seed ^ 0x746f_706f_6c6f_6779);
-        let nodes = rng.random_range(6..=NAMES.len());
-        let mut labels: Vec<_> = (0..nodes).collect();
-        labels.shuffle(&mut rng);
-        let [a, b, c, d] = labels[..4].try_into().expect("at least four nodes");
-        let mut links = vec![link(a, b), link(a, c), link(b, d), link(c, d)];
-        for (index, &node) in labels.iter().enumerate().skip(4) {
-            links.extend(
-                labels[..index]
-                    .choose_multiple(&mut rng, 2)
-                    .map(|&peer| link(node, peer)),
-            );
-        }
+        let cfg = SwarmConfig::from_seed(seed, crate::harness::EPOCH.as_millis() as u64, true);
+        Self::generate_with_family(seed, cfg.topology_family)
+    }
+
+    pub(crate) fn generate_with_family(seed: u64, family: TopologyFamily) -> Self {
+        let mut rng = SimPrng::from_seed(seed).fork("topology_graph");
+        let nodes = family.node_count().clamp(2, NAMES.len());
+        let mut labels: Vec<usize> = (0..nodes).collect();
+        rng.shuffle(&mut labels);
+
+        let mut links: Vec<(usize, usize)> = Vec::new();
+        let (core, has_diamond_core) = match family {
+            TopologyFamily::DiamondMesh(_) if nodes >= 4 => {
+                let [a, b, c, d] = [labels[0], labels[1], labels[2], labels[3]];
+                links.extend([link(a, b), link(a, c), link(b, d), link(c, d)]);
+                for (index, &node) in labels.iter().enumerate().skip(4) {
+                    let mut chosen = BTreeSet::new();
+                    while chosen.len() < 2.min(index) {
+                        chosen.insert(labels[rng.index(index)]);
+                    }
+                    for peer in chosen {
+                        links.push(link(node, peer));
+                    }
+                }
+                ([a, b, c, d], true)
+            }
+            TopologyFamily::Line(_) => {
+                for pair in labels.windows(2) {
+                    links.push(link(pair[0], pair[1]));
+                }
+                let core = [
+                    labels[0],
+                    labels[1 % nodes],
+                    labels[2 % nodes],
+                    labels[nodes - 1],
+                ];
+                (core, false)
+            }
+            TopologyFamily::Star(_) => {
+                let hub = labels[0];
+                for &spoke in &labels[1..] {
+                    links.push(link(hub, spoke));
+                }
+                // Add one cross-spoke chord when >= 4 nodes so multi-path routing can occur too.
+                if nodes >= 4 {
+                    links.push(link(labels[1], labels[2]));
+                }
+                let core = [
+                    labels[0],
+                    labels[1 % nodes],
+                    labels[2 % nodes],
+                    labels[3 % nodes],
+                ];
+                (core, false)
+            }
+            TopologyFamily::Ring(_) => {
+                for i in 0..nodes {
+                    links.push(link(labels[i], labels[(i + 1) % nodes]));
+                }
+                let core = [
+                    labels[0],
+                    labels[1 % nodes],
+                    labels[2 % nodes],
+                    labels[3 % nodes],
+                ];
+                (core, false)
+            }
+            TopologyFamily::RandomConnected(_) | TopologyFamily::DiamondMesh(_) => {
+                // Random spanning tree guarantees 100% connectivity, then add 1..=nodes extra chords.
+                for i in 1..nodes {
+                    let parent = labels[rng.index(i)];
+                    links.push(link(labels[i], parent));
+                }
+                let extra_target = rng.range_usize(1, nodes);
+                let mut attempts = 0;
+                while links.len() < (nodes - 1) + extra_target && attempts < nodes * 4 {
+                    attempts += 1;
+                    let u = labels[rng.index(nodes)];
+                    let v = labels[rng.index(nodes)];
+                    if u != v {
+                        let e = link(u, v);
+                        if !links.contains(&e) {
+                            links.push(e);
+                        }
+                    }
+                }
+                let core = [
+                    labels[0],
+                    labels[1 % nodes],
+                    labels[2 % nodes],
+                    labels[3 % nodes],
+                ];
+                (core, false)
+            }
+        };
         links.sort_unstable();
+        links.dedup();
         Self {
             links,
-            core: [a, b, c, d],
+            core,
+            family,
+            has_diamond_core,
             nodes,
         }
     }
 
+    pub(crate) fn has_diamond_core(&self) -> bool {
+        self.has_diamond_core
+    }
+
+    /// Return a real 2-hop chain `[x, y, z]` (`x != z`, `(x, y)` and `(y, z)` both in `self.links`)
+    /// so multi-hop UDT/probe workloads work on ALL topology families (`Line`, `Star`, `Ring`,
+    /// `DiamondMesh`, `RandomConnected`) whenever `nodes >= 3`.
+    pub(crate) fn find_two_hop_triple(&self) -> Option<[usize; 3]> {
+        if self.has_diamond_core {
+            let [a, b, _, d] = self.core;
+            return Some([a, b, d]);
+        }
+        if self.nodes < 3 {
+            return None;
+        }
+        for y in 0..self.nodes {
+            let neighbors: Vec<usize> = self
+                .links
+                .iter()
+                .filter_map(|&(u, v)| {
+                    if u == y {
+                        Some(v)
+                    } else if v == y {
+                        Some(u)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if neighbors.len() >= 2 {
+                return Some([neighbors[0], y, neighbors[1]]);
+            }
+        }
+        None
+    }
+
     pub(crate) fn lsp_node(&self, seed: u64) -> usize {
-        // Pick one of the two diamond-core relay nodes so LSP has both inbound and outbound
-        // multi-hop paths across the full 6-8 node mesh.
-        self.core[domain_rng(seed, b"lsprelay").random_range(1..=2)]
+        if self.has_diamond_core {
+            self.core[domain_rng(seed, b"lsprelay").random_range(1..=2)]
+        } else if self.nodes >= 3 {
+            // Prefer an interior / hub node with highest degree so LSP sits centrally.
+            let mut deg = vec![0usize; self.nodes];
+            for &(u, v) in &self.links {
+                deg[u] += 1;
+                deg[v] += 1;
+            }
+            let max_deg = deg.iter().copied().max().unwrap_or(1);
+            let candidates: Vec<usize> = (0..self.nodes).filter(|&n| deg[n] == max_deg).collect();
+            candidates[domain_rng(seed, b"lsprelay").random_range(0..candidates.len())]
+        } else {
+            self.core[0]
+        }
+    }
+
+    fn core_and_extra_links(&self) -> [Vec<(usize, usize)>; 2] {
+        if self.has_diamond_core {
+            let [a, b, c, d] = self.core;
+            let core_links = vec![(a, b), (a, c), (b, d), (c, d)];
+            let extra_links = self
+                .links
+                .iter()
+                .copied()
+                .filter(|(u, v)| !self.core.contains(u) || !self.core.contains(v))
+                .collect();
+            [core_links, extra_links]
+        } else {
+            let split = self.links.len().min(4);
+            [self.links[..split].to_vec(), self.links[split..].to_vec()]
+        }
     }
 
     fn pairs(&self, adjacent: bool) -> Vec<(usize, usize)> {
@@ -155,26 +312,39 @@ impl Topology {
 }
 
 impl Driver {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::scenario) fn random(
         &mut self,
         seed: u64,
         topology: &Topology,
+        swarm_config: &SwarmConfig,
         payments: usize,
         phases: usize,
         fault_policy: RandomFaultPolicy,
         lsp: bool,
     ) -> Result<()> {
-        let mut setup = StdRng::seed_from_u64(seed ^ 0x6361_6d70_7365_7475);
-        let mut workload = StdRng::seed_from_u64(seed ^ 0x6361_6d70_776f_726b);
-        let mut faults = StdRng::seed_from_u64(seed ^ 0x6361_6d70_6661_756c);
-        let mut invoices = StdRng::seed_from_u64(seed ^ 0x6361_6d70_696e_766f);
-        let mut parallel = StdRng::seed_from_u64(seed ^ 0x7061_7261_6675_6e64);
+        let root_prng = SimPrng::from_seed(seed);
+        let mut setup = root_prng.fork("random_setup");
+        let mut workload = root_prng.fork("random_workload");
+        let mut faults = root_prng.fork("random_faults");
+        let mut invoices = root_prng.fork("random_invoices");
+        let mut parallel = root_prng.fork("random_parallel");
         let links = &topology.links;
         let named_links: Vec<_> = links.iter().map(|&(a, b)| (NAMES[a], NAMES[b])).collect();
         self.runtime.note(format_args!(
-            "random topology nodes={} links={named_links:?}",
+            "{swarm_config} nodes={} links={named_links:?}",
             topology.nodes
         ));
+        self.coverage
+            .hit(format!("swarm_topology:{}", topology.family.kind_name()));
+        self.coverage.hit(format!(
+            "swarm_cache_cap:{}",
+            swarm_config.store_channel_cache_capacity
+        ));
+        for clk in &swarm_config.node_clocks {
+            self.coverage
+                .hit(format!("swarm_clock_mode:{}", clk.kind_name()));
+        }
         // External towers must receive commitment snapshots as channels are opened.
         for tower in self
             .runtime
@@ -206,6 +376,7 @@ impl Driver {
         if fault_policy == RandomFaultPolicy::Continuous {
             self.runtime.chain.enable_tx_mutator(seed);
             let chaos = Chaos::new(seed)
+                .with_groce_weights(swarm_config.fault_category_weights)
                 .with_swarm_funding(seed)
                 .with_adversarial(seed)
                 .with_storage_chaos(seed);
@@ -222,14 +393,11 @@ impl Driver {
         }
 
         let [a, b, c, d] = topology.core;
-        let core_links = [(a, b), (a, c), (b, d), (c, d)];
-        let mut extra_links: Vec<_> = links
-            .iter()
-            .copied()
-            .filter(|(a, b)| !topology.core.contains(a) || !topology.core.contains(b))
-            .collect();
+        let [core_links, mut extra_links] = topology.core_and_extra_links();
         extra_links.shuffle(&mut setup);
-        let batch = if fault_policy == RandomFaultPolicy::Continuous && parallel.random_ratio(1, 3)
+        let batch = if fault_policy == RandomFaultPolicy::Continuous
+            && !extra_links.is_empty()
+            && parallel.random_ratio(1, 3)
         {
             let index = parallel.random_range(0..extra_links.len());
             let (from, to) = extra_links[index];
@@ -260,13 +428,15 @@ impl Driver {
             1
         };
         let mut edges = self.random_fund(
-            core_links.map(|(from, to)| (from, to, FUNDING_AMOUNT)),
+            core_links
+                .into_iter()
+                .map(|(from, to)| (from, to, FUNDING_AMOUNT)),
             &mut funding_txs,
             None,
             core_channels,
         )?;
         self.runtime.sync_gossip()?;
-        if self.chaos.is_none() {
+        if self.chaos.is_none() && topology.has_diamond_core() {
             simulation::observe_tlc_settlements();
             let mut ledger = Ledger::new(&edges);
             for (name, orders) in [
@@ -471,13 +641,23 @@ impl Driver {
         let mut peak = 0;
         let mut planned_orders = payments;
         if continuous {
-            // Inject asymmetric per-node clock skew on one non-LSP node and a backward NTP step
-            // while continuous payments & chaos are active, verifying TLC/reestablish safety.
+            // Install continuous per-node `NodeSimClock` profiles (Linear ppm drift, Periodic,
+            // Step NTP jump, Noisy) derived from `SwarmConfig` across non-LSP nodes plus a
+            // backward global NTP step while continuous payments & chaos are active.
+            for (node_idx, &clk) in swarm_config.node_clocks.iter().enumerate() {
+                if Some(node_idx) != self.runtime.lsp_node {
+                    self.set_node_clock(node_idx, clk);
+                }
+            }
             let skew_node = (0..topology.nodes)
                 .find(|&n| Some(n) != self.runtime.lsp_node)
                 .unwrap_or(0);
-            let skew_ms = swarm_clock_skew(seed);
-            self.set_node_clock_skew(skew_node, skew_ms);
+            if swarm_config.node_clocks.get(skew_node)
+                == Some(&crate::clock::NodeSimClock::Offset(0))
+            {
+                let skew_ms = swarm_clock_skew(seed);
+                self.set_node_clock_skew(skew_node, skew_ms);
+            }
             self.step_clock_backward_by(2_000);
             self.coverage.hit("chaos_per_node_clock_skew_and_ntp_step");
 
@@ -627,12 +807,13 @@ impl Driver {
                         p
                     } else if index >= mpp_burst_start && index < mpp_burst_start + mpp_burst_len {
                         let slot = index - mpp_burst_start;
-                        // Size the first 4 burst slots on the core diamond diagonals `(a, d)`,
-                        // `(d, a)`, `(b, c)`, `(c, b)` at `FUNDING_AMOUNT * 11 / 10` (> any single
-                        // channel's capacity) so pathfinder genuinely splits into >=2 concurrent
-                        // MPP shards across disjoint paths instead of collapsing onto 1 edge.
+                        // On DiamondMesh topologies, size the first 4 burst slots on the core
+                        // diamond diagonals `(a, d)`, `(d, a)`, `(b, c)`, `(c, b)` at
+                        // `FUNDING_AMOUNT * 11 / 10` (> any single channel's capacity) so
+                        // pathfinder genuinely splits into >=2 concurrent MPP shards across
+                        // disjoint paths. On non-diamond topologies, sample valid `multihop` pairs.
                         let core_diagonals = [(a, d), (d, a), (b, c), (c, b)];
-                        if slot < core_diagonals.len() {
+                        if topology.has_diamond_core() && slot < core_diagonals.len() {
                             let (from, to) = core_diagonals[slot];
                             order(mpp_burst_tick, from, to, Kind::Mpp, FUNDING_AMOUNT * 11 / 10)
                         } else {
@@ -645,8 +826,14 @@ impl Driver {
                         let amount = workload.random_range(100_000..1_000_000);
                         order(index / submit_rate, from, to, Kind::Direct, amount)
                     } else {
-                        let mut p =
-                            sample_order(index, &mut workload, &direct, &multihop, &deep_multihop);
+                        let mut p = sample_order(
+                            index,
+                            &mut workload,
+                            &direct,
+                            &multihop,
+                            &deep_multihop,
+                            &swarm_config.payment_kind_weights,
+                        );
                         p.tick = index / submit_rate;
                         if p.amount == MPP_AMOUNT {
                             if mpp_large_budget > 0 {
@@ -691,8 +878,14 @@ impl Driver {
                         phases
                     ));
                     for index in 0..count {
-                        let mut payment =
-                            sample_order(index, &mut workload, &direct, &multihop, &deep_multihop);
+                        let mut payment = sample_order(
+                            index,
+                            &mut workload,
+                            &direct,
+                            &multihop,
+                            &deep_multihop,
+                            &swarm_config.payment_kind_weights,
+                        );
                         payment.tick += start;
                         orders.push(payment);
                     }
@@ -705,9 +898,9 @@ impl Driver {
             } else {
                 None
             };
-            let mut hold_rng = StdRng::seed_from_u64(seed ^ 0x686f_6c64_7761_7665);
-            let mut amountless_rng = StdRng::seed_from_u64(seed ^ 0x616d_746c_6573_7331);
-            let mut variant_rng = StdRng::seed_from_u64(seed ^ 0x7661_7269_616e_7433);
+            let mut hold_rng = root_prng.fork("random_hold_wave");
+            let mut amountless_rng = root_prng.fork("random_amountless_wave");
+            let mut variant_rng = root_prng.fork("random_variant_wave");
             for order in &mut orders {
                 // Mix ~25% amountless (`amount: None`) invoices across single-path and MPP
                 // orders (both immediate and manual hold) so random seeds naturally exercise
@@ -978,6 +1171,7 @@ impl Driver {
             let mut batch = self.prepare_payments(orders, &mut invoices, &mut ledger)?;
             let mut chaos = self.chaos.take().unwrap_or_else(|| {
                 Chaos::new(seed)
+                    .with_groce_weights(swarm_config.fault_category_weights)
                     .with_adversarial(seed)
                     .with_storage_chaos(seed)
             });
@@ -1003,6 +1197,12 @@ impl Driver {
             let chaos_start = now + TICK * u32::try_from(hot_ramp_ticks)?;
             chaos.begin_payment_wave(seed, chaos_start, stop, batch.len());
             self.chaos = Some(chaos);
+            // Activate zero-float per-link background WAN packet/connection loss during live chaos
+            // whenever `FaultCategory::NetworkFrame` (index 3) is enabled by Groce weights.
+            if swarm_config.base_drop_rate_ppm > 0 && swarm_config.fault_category_weights[3] > 0 {
+                self.runtime
+                    .set_base_drop_rate_ppm(seed, swarm_config.base_drop_rate_ppm);
+            }
             let mut in_wave_chaos =
                 InWaveChaosScheduler::new(seed, &edges, wave_hot_link, hot_ramp_ticks);
             let outcome = self.drive_payment_wave_with_chaos(
@@ -1040,14 +1240,29 @@ impl Driver {
                 && payments >= 16
                 && !crate::shrink::is_filtered()
             {
-                let min_overlap: usize = std::env::var("FIBER_DST_MIN_FAULT_OVERLAP")
+                let mut min_overlap: usize = std::env::var("FIBER_DST_MIN_FAULT_OVERLAP")
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(3);
-                let min_categories: usize = std::env::var("FIBER_DST_MIN_FAULT_CATEGORIES")
+                let mut min_categories: usize = std::env::var("FIBER_DST_MIN_FAULT_CATEGORIES")
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(4);
+                // Small 2-3 node topologies (`Line(2..3)`, `RandomConnected(3)`) have fewer
+                // independent links/nodes to stack simultaneous orthogonal faults.
+                if topology.nodes <= 3 {
+                    min_overlap = min_overlap.min(2);
+                    min_categories = min_categories.min(3);
+                }
+                // Respect Groce-disabled fault categories so valid 5-category subsets on 2-node
+                // topologies (where Crash cannot fire) do not falsely fail the diversity gate.
+                let fireable_cats = swarm_config
+                    .fault_category_weights
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, &w)| w > 0 && !(idx == 0 && topology.nodes < 3))
+                    .count();
+                min_categories = min_categories.min(fireable_cats);
                 ensure!(
                     overlaps >= min_overlap,
                     "chaos concurrency gate failed: max_concurrent_faults={overlaps} < {min_overlap} (distinct_fault_categories={distinct_fault_categories}, peak_inflight={peak})"
@@ -1057,18 +1272,42 @@ impl Driver {
                     "chaos diversity gate failed: distinct_fault_categories={distinct_fault_categories} < {min_categories} (max_concurrent_faults={overlaps}, peak_inflight={peak})"
                 );
             }
+            // Run the live tick-driven reactive WorkloadEngine phase WITH active `Chaos`,
+            // active `NodeSimClock` profiles, and active WAN `base_drop_rate_ppm` before healing.
+            if !crate::shrink::is_filtered() {
+                let reactive_count = self.run_reactive_workload_phase(
+                    seed,
+                    topology,
+                    swarm_config,
+                    &mut edges,
+                    &mut invoices,
+                    &mut ledger,
+                )?;
+                reconciled += reactive_count;
+                planned_orders += reactive_count;
+            }
+            if self.runtime.total_base_drop_hits() > 0 {
+                self.coverage.hit("swarm_wan_base_drop_hit");
+            }
+            self.runtime.set_base_drop_rate_ppm(seed, 0);
             self.chaos.take();
             self.clear_node_clock_skews();
             self.runtime.note("chaos recovery probes start");
         } else {
             let mut delay_rng = long_delay_rng(seed);
-            let mut amountless_rng = StdRng::seed_from_u64(seed ^ 0x616d_746c_6573_7331);
+            let mut amountless_rng = root_prng.fork("random_amountless_wave");
             let delay_phase = delay_rng.as_mut().map(|rng| rng.random_range(0..phases));
             for phase in 0..phases {
                 let count = payments / phases + usize::from(phase < payments % phases);
                 let orders = (0..count).map(|index| {
-                    let mut payment =
-                        sample_order(index, &mut workload, &direct, &multihop, &deep_multihop);
+                    let mut payment = sample_order(
+                        index,
+                        &mut workload,
+                        &direct,
+                        &multihop,
+                        &deep_multihop,
+                        &swarm_config.payment_kind_weights,
+                    );
                     if amountless_rng.random_ratio(1, 4) {
                         payment.amountless = true;
                     }
@@ -1233,20 +1472,24 @@ impl Driver {
             self.verify_lsp_indexes(&public_nodes, &lsp_state.tenant_ids)?;
         }
         if continuous {
-            // Exercise UDT multi-hop channels, relay crash recovery, hold-invoice cancel, and 2
-            // close variants unconditionally on every continuous seed (independent of LSP flag).
-            let _udt = self.run_udt_multihop_workload(seed, [a, b, d], true)?;
-            if StdRng::seed_from_u64(seed ^ 0x7564_745f_6663_7365).random_range(0..4u8) == 2 {
-                udt_deferred_breach_pair = Some((a, b));
+            if let Some([u0, u1, u2]) = topology.find_two_hop_triple() {
+                // Exercise UDT multi-hop channels, relay crash recovery, hold-invoice cancel, and 2
+                // close variants on a verified 2-hop chain `[u0, u1, u2]`.
+                let _udt = self.run_udt_multihop_workload(seed, [u0, u1, u2], true)?;
+                if SimPrng::from_seed(seed).fork("udt_fc_sel").below_u64(4) == 2 {
+                    udt_deferred_breach_pair = Some((u0, u1));
+                }
             }
         }
         if continuous {
-            let mut post_rng = StdRng::seed_from_u64(seed ^ 0x0072_6576_6965_7731);
+            let mut post_rng = SimPrng::from_seed(seed).fork("post_wave_probes");
             let mut excluded = vec![edge.channel];
             // Run non-destructive live-mesh probes BEFORE destructive close/reorg probes so
             // self_payment, 2-hop trampoline, keysend, and invoiceless preimage probes observe
             // intact multi-hop mesh liquidity.
-            self.run_swarm_m3_variant_diversification(&edges, topology.core, seed, lsp)?;
+            if topology.has_diamond_core() {
+                self.run_swarm_m3_variant_diversification(&edges, topology.core, seed, lsp)?;
+            }
             self.run_random_bug20_preimage_oracle_probe(seed, &edges)?;
             self.run_random_manual_hold_and_relay_collision(&edges, &excluded, &mut post_rng)?;
             self.run_random_abandon_channel_restart(topology.nodes, links, &mut post_rng)?;
@@ -1270,36 +1513,40 @@ impl Driver {
             {
                 excluded.push(tramp_mpp_ch);
             }
-            self.run_random_double_adjacent_force_close(
-                &edges,
-                topology.core,
-                &excluded,
-                &mut post_rng,
-            )?;
+            if topology.has_diamond_core() {
+                self.run_random_double_adjacent_force_close(
+                    &edges,
+                    topology.core,
+                    &excluded,
+                    &mut post_rng,
+                )?;
+            }
             self.run_random_watchtower_early_sweep_and_combined_terminal(
                 &edges,
                 &excluded,
                 &mut post_rng,
             )?;
-            self.run_random_staggered_mpp_deadline_probe(topology.core, &mut post_rng)?;
-            let mut ch_hold_rng = StdRng::seed_from_u64(seed ^ 0x4348_3031_4449_4631);
-            self.run_random_peer_shutdown_during_hold_tlc(topology.core, &mut ch_hold_rng)?;
-            self.run_random_cross_asset_tlc_probe(topology.core, &mut ch_hold_rng)?;
-            self.run_random_channel_fee_and_onion_adversarial_probe(
-                &edges,
-                &excluded,
-                topology.core,
-                &mut ch_hold_rng,
-            )?;
-            self.run_random_midhop_dynamic_channel_update_probe(
-                &edges,
-                &excluded,
-                topology.core,
-                &mut ch_hold_rng,
-            )?;
-            self.run_random_adversarial_gossip_chaos(seed)?;
-            self.run_random_bug28_and_bug29_mpp_probes(seed, topology.core)?;
-            self.run_random_bugs40_44_50_probes(topology.core)?;
+            if topology.has_diamond_core() {
+                self.run_random_staggered_mpp_deadline_probe(topology.core, &mut post_rng)?;
+                let mut ch_hold_rng = SimPrng::from_seed(seed).fork("ch_hold_probes");
+                self.run_random_peer_shutdown_during_hold_tlc(topology.core, &mut ch_hold_rng)?;
+                self.run_random_cross_asset_tlc_probe(topology.core, &mut ch_hold_rng)?;
+                self.run_random_channel_fee_and_onion_adversarial_probe(
+                    &edges,
+                    &excluded,
+                    topology.core,
+                    &mut ch_hold_rng,
+                )?;
+                self.run_random_midhop_dynamic_channel_update_probe(
+                    &edges,
+                    &excluded,
+                    topology.core,
+                    &mut ch_hold_rng,
+                )?;
+                self.run_random_adversarial_gossip_chaos(seed)?;
+                self.run_random_bug28_and_bug29_mpp_probes(seed, topology.core)?;
+                self.run_random_bugs40_44_50_probes(topology.core)?;
+            }
             self.run_random_network_types_chaos(seed, topology, &edges)?;
             self.run_seeded_cch_chaos_probe(seed)?;
             self.run_seeded_gossip_stale_spent_chaos_probe(seed)?;
@@ -1349,7 +1596,7 @@ impl Driver {
             self.run_seeded_superseded_multi_tlc_probe(seed)?;
             if let Some(udt_breach_pair) = udt_deferred_breach_pair {
                 self.udt_revoked_commitment_breach_on(
-                    seed ^ 0x5345_4546,
+                    root_prng.fork("udt_deferred_breach").next_u64(),
                     udt_breach_pair.0,
                     udt_breach_pair.1,
                 )?;
@@ -1466,7 +1713,7 @@ impl Driver {
         &mut self,
         orders: impl IntoIterator<Item = (usize, usize, u128)>,
         funding_txs: &mut BTreeSet<Hash256>,
-        mut batch: Option<(usize, &mut StdRng)>,
+        mut batch: Option<(usize, &mut SimPrng)>,
         channels_per_link: usize,
     ) -> Result<Vec<Edge>> {
         let mut edges = Vec::new();
@@ -1570,7 +1817,7 @@ impl Driver {
         Ok(edges)
     }
 
-    fn random_startup(&mut self, links: &[(usize, usize)], setup: &mut StdRng) -> Result<()> {
+    fn random_startup(&mut self, links: &[(usize, usize)], setup: &mut SimPrng) -> Result<()> {
         let &(from, to) = links.choose(setup).expect("non-empty topology");
         self.runtime.note(format_args!(
             "random startup arm TCP Dial {}->{}",
@@ -1625,6 +1872,267 @@ impl Driver {
             NAMES[from]
         ));
         Ok(())
+    }
+
+    /// Open-ended tick-driven reactive workload phase driven by [`WorkloadEngine`] **while
+    /// `self.chaos`, continuous `NodeSimClock` profiles, and WAN `base_drop_rate_ppm` remain
+    /// live**:
+    /// observes live online nodes and real channel liquidity on every tick, switches between
+    /// Markov `Idle` / `Burst` regimes, samples bimodal hot/cold `(payer, payee)` pairs using
+    /// Groce `payment_kind_weights`, immediately prepares and dispatches `SendPayment` RPCs on
+    /// that tick, and organically interleaves mid-wave fee updates (`RELAY_FEE_PPM` /
+    /// `MUTATED_RELAY_FEE_PPM`), newly opened Ledger-registered hot channels, and LSP wallet link
+    /// toggles.
+    fn run_reactive_workload_phase(
+        &mut self,
+        seed: u64,
+        topology: &Topology,
+        swarm_config: &SwarmConfig,
+        edges: &mut Vec<Edge>,
+        invoices: &mut SimPrng,
+        ledger: &mut Ledger,
+    ) -> Result<usize> {
+        let mut all_pairs = topology.pairs(true);
+        all_pairs.extend(topology.pairs(false));
+        if all_pairs.is_empty() {
+            return Ok(0);
+        }
+        let budget = 16usize;
+        let mut engine = WorkloadEngine::new(
+            seed,
+            all_pairs,
+            swarm_config.payment_kind_weights,
+            budget,
+            4,
+        );
+        let wallet_count = self.runtime.wallets.borrow().len();
+        let mut live_payments = Vec::with_capacity(budget);
+        let mut fee_updates_applied = 0usize;
+        let mut channels_opened = 0usize;
+        let mut tenant_toggles = 0usize;
+
+        // Re-arm Chaos for the live reactive window so faults overlap with tick-driven orders
+        // and organic churn instead of running against a quiet healed mesh.
+        if let Some(chaos) = self.chaos.as_mut() {
+            let now = self.runtime.elapsed();
+            let reactive_chaos_seed = SimPrng::from_seed(seed).fork("reactive_chaos_wave").next_u64();
+            chaos.begin_payment_wave(
+                reactive_chaos_seed,
+                now + TICK * 4,
+                now + TICK * 90,
+                budget,
+            );
+        }
+
+        for tick in 0..80usize {
+            let specs = engine.next_tick_orders(|from, to| {
+                if !self.runtime.node_available(from) || !self.runtime.node_available(to) {
+                    return None;
+                }
+                // Live outbound liquidity available on `from`'s online channels at this tick.
+                let mut max_liq = 0u128;
+                for e in edges.iter() {
+                    if !self.runtime.channel_online(e.sender, e.receiver, &e.channel) {
+                        continue;
+                    }
+                    if e.sender == from || e.receiver == from {
+                        if let Some(st) = self.runtime.channel(from, &e.channel) {
+                            max_liq = max_liq.max(st.get_local_balance());
+                        }
+                    }
+                }
+                (max_liq > 0).then_some(max_liq)
+            });
+
+            // Immediately create invoices, register in Ledger, and submit `SendPayment` on THIS
+            // tick while live chaos and earlier reactive payments are in flight.
+            for spec in specs {
+                if !self.runtime.node_available(spec.from) || !self.runtime.node_available(spec.to)
+                {
+                    continue;
+                }
+                let is_adj = topology
+                    .links
+                    .binary_search(&link(spec.from, spec.to))
+                    .is_ok();
+                let kind = match spec.kind_idx {
+                    0 => Kind::Direct,
+                    1 if !is_adj => Kind::Multihop,
+                    2 if !is_adj && topology.has_diamond_core() => Kind::Mpp,
+                    _ if is_adj => Kind::Direct,
+                    _ => Kind::Multihop,
+                };
+                let mut ord = order(0, spec.from, spec.to, kind, spec.amount);
+                if spec.kind_idx == 3 {
+                    ord.hold = Some(HoldPlan {
+                        action: HoldAction::Settle,
+                        delay_ticks: 0,
+                        release_after_tick: Some(2),
+                    });
+                } else if spec.kind_idx == 4 {
+                    ord.amountless = true;
+                }
+                let Ok(mut payment) = self.prepare_payment_unchecked(ord, invoices, ledger) else {
+                    continue;
+                };
+                let max_parts = if payment.order.kind == Kind::Mpp {
+                    2 + u64::from(payment.hash.as_ref()[0] % 3)
+                } else {
+                    1
+                };
+                if let Ok(reply) = self.runtime.request(payment.order.from, |reply| {
+                    FiberActorCommand::SendPayment(
+                        fnn::fiber::payment::SendPaymentCommand {
+                            invoice: Some(payment.invoice.clone()),
+                            amount: payment.order.amountless.then_some(payment.order.amount),
+                            max_parts: Some(max_parts),
+                            max_fee_rate: Some(5),
+                            ..Default::default()
+                        },
+                        reply,
+                    )
+                }) {
+                    payment.admission = super::Admission::Submitted(reply);
+                }
+                live_payments.push(payment);
+            }
+
+            if let Some(churn) = engine.maybe_propose_churn(tick, edges.len(), wallet_count, 3) {
+                match churn {
+                    ReactiveChurnAction::UpdateChannelFee {
+                        edge_idx,
+                        new_fee_ppm,
+                    } => {
+                        if let Some(edge) = edges.get(edge_idx) {
+                            if self
+                                .runtime
+                                .channel_online(edge.sender, edge.receiver, &edge.channel)
+                            {
+                                // Map baseline `RELAY_FEE_PPM` back to `edge.fee` (which may be
+                                // `1_050` on the pre-mutated core edge) so `Ledger::check_attempt`
+                                // always observes either `edge.fee` or `MUTATED_RELAY_FEE_PPM`.
+                                let applied_fee = if new_fee_ppm == RELAY_FEE_PPM {
+                                    edge.fee
+                                } else {
+                                    new_fee_ppm
+                                };
+                                if let Ok(mut reply) = self.runtime.request(edge.sender, |reply| {
+                                    FiberActorCommand::ControlFiberChannel(
+                                        fnn::fiber::channel::ChannelCommandWithId {
+                                            channel_id: edge.channel,
+                                            command: fnn::fiber::channel::ChannelCommand::Update(
+                                                fnn::fiber::channel::UpdateCommand {
+                                                    enabled: None,
+                                                    tlc_expiry_delta: None,
+                                                    tlc_minimum_value: None,
+                                                    tlc_fee_proportional_millionths: Some(
+                                                        applied_fee,
+                                                    ),
+                                                },
+                                                reply,
+                                            ),
+                                        },
+                                    )
+                                }) {
+                                    // Step a few ticks to observe the RPC completion under live chaos.
+                                    for _ in 0..8 {
+                                        if let Ok(Ok(())) = reply.try_recv() {
+                                            fee_updates_applied += 1;
+                                            break;
+                                        }
+                                        self.step()?;
+                                        ledger.observe(self)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ReactiveChurnAction::OpenHotChannel { from, to } => {
+                        if channels_opened == 0
+                            && topology.links.binary_search(&link(from, to)).is_ok()
+                            && self.runtime.link(from, to)
+                            && self.runtime.node_available(from)
+                            && self.runtime.node_available(to)
+                            && self.chaos.as_ref().is_none_or(|c| {
+                                !c.has_active_node_fault_in(
+                                    from,
+                                    &[
+                                        crate::scenario::faults::FaultCategory::Crash,
+                                        crate::scenario::faults::FaultCategory::Storage,
+                                    ],
+                                ) && !c.has_active_node_fault_in(
+                                    to,
+                                    &[
+                                        crate::scenario::faults::FaultCategory::Crash,
+                                        crate::scenario::faults::FaultCategory::Storage,
+                                    ],
+                                )
+                            })
+                        {
+                            // Open a live hot-link channel and register it in BOTH `edges` and
+                            // `ledger` so every TLC routed through it is 100% balance-audited.
+                            if let Ok(new_edge) = self.open_between(
+                                from,
+                                to,
+                                FUNDING_AMOUNT / 4,
+                                RELAY_FEE_PPM,
+                                false,
+                                OpeningFault::None,
+                            ) {
+                                ledger.add_edge(new_edge.clone());
+                                edges.push(new_edge);
+                                channels_opened += 1;
+                            }
+                        }
+                    }
+                    ReactiveChurnAction::ToggleTenantLink { wallet } => {
+                        if wallet < wallet_count {
+                            let _ = self.runtime.partition_wallet(wallet, true);
+                            self.step()?;
+                            ledger.observe(self)?;
+                            let _ = self.runtime.partition_wallet(wallet, false);
+                            tenant_toggles += 1;
+                        }
+                    }
+                }
+            }
+            // Step live simulation + audit TLC settlements on every tick while payments are in flight.
+            self.step()?;
+            ledger.observe(self)?;
+            if engine.is_exhausted() {
+                break;
+            }
+        }
+
+        let count = live_payments.len();
+        if !live_payments.is_empty() {
+            let _ = self.drive_payment_wave("reactive workload", &mut live_payments, &mut [], ledger)?;
+            ledger.check_payments(self, &live_payments, false)?;
+            self.coverage.hit("swarm_reactive_workload_engine");
+        } else if let Some(chaos) = self.chaos.as_mut() {
+            // Heal any active reactive-phase faults cleanly when zero payments were dispatched
+            // so crashed nodes, partitions, or disk faults never leak into downstream probes.
+            chaos.stop_at(self.runtime.elapsed());
+            chaos.release_cuts(&mut self.runtime);
+            self.until("reactive chaos healed with empty batch", |s| {
+                let now = s.runtime.elapsed();
+                Ok((s.chaos.as_ref().is_some_and(|c| c.quiescent(now))
+                    && (0..s.runtime.peers.len()).all(|node| s.runtime.node_available(node)))
+                .then_some(()))
+            })?;
+        }
+        if fee_updates_applied + channels_opened + tenant_toggles > 0 {
+            self.coverage.hit("swarm_reactive_churn");
+        }
+        self.runtime.note(format_args!(
+            "reactive workload finished emitted={} dispatched={count} regime_transitions={} fee_updates={} opened={} tenant_toggles={}",
+            engine.emitted_payments(),
+            engine.regime_transitions(),
+            fee_updates_applied,
+            channels_opened,
+            tenant_toggles
+        ));
+        Ok(count)
     }
 
     fn select_recovery_probes(&self, topology: &Topology, edges: &[Edge]) -> Vec<Order> {
@@ -1790,18 +2298,35 @@ pub(super) fn swarm_clock_skew(seed: u64) -> i64 {
 
 fn sample_order(
     index: usize,
-    rng: &mut StdRng,
+    rng: &mut SimPrng,
     direct: &[(usize, usize)],
     multihop: &[(usize, usize)],
     deep_multihop: &[(usize, usize)],
+    payment_kind_weights: &[u64; 5],
 ) -> Order {
-    let kind = [Kind::Direct, Kind::Multihop, Kind::Mpp][rng.random_range(0..3)];
+    let kind = if multihop.is_empty() {
+        Kind::Direct
+    } else {
+        // Honor Groce `payment_kind_weights[0..3]` (`Direct`, `Multihop`, `Mpp`), falling back to
+        // equal weights if all 3 happen to be zero.
+        let w = [
+            payment_kind_weights[0].max(1),
+            payment_kind_weights[1],
+            payment_kind_weights[2],
+        ];
+        match rng.choose_weighted(&w) {
+            0 => Kind::Direct,
+            1 => Kind::Multihop,
+            _ => Kind::Mpp,
+        }
+    };
     let pairs = match kind {
         Kind::Direct => direct,
         Kind::Multihop if !deep_multihop.is_empty() && rng.random_ratio(1, 4) => deep_multihop,
-        Kind::Multihop | Kind::Mpp => multihop,
+        Kind::Multihop | Kind::Mpp if !multihop.is_empty() => multihop,
+        _ => direct,
     };
-    let &(from, to) = pairs.choose(rng).expect("both pair classes exist");
+    let &(from, to) = pairs.choose(rng).expect("non-empty pair class");
     let amount = if kind == Kind::Mpp && rng.random_ratio(1, 2) {
         MPP_AMOUNT
     } else {

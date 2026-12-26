@@ -1171,7 +1171,7 @@ impl Driver {
         };
 
         let send_advance_payment =
-            |driver: &mut Self, rng: &mut StdRng, step_label: &str| -> Result<()> {
+            |driver: &mut Self, rng: &mut crate::prng::SimPrng, step_label: &str| -> Result<()> {
                 let preimage = Hash256::from(rng.random::<[u8; 32]>());
                 let payment_hash: Hash256 = HashAlgorithm::CkbHash.hash(preimage).into();
                 let victim_key = Privkey::from([(victim + 1) as u8; 32]);

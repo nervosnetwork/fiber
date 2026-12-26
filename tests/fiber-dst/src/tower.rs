@@ -64,7 +64,10 @@ pub(crate) enum TowerMode {
     External,
 }
 
-const EXTERNAL_HOSTS: [&str; 8] = ["W-A", "W-B", "W-C", "W-D", "W-E", "W-F", "W-G", "W-H"];
+const EXTERNAL_HOSTS: [&str; 10] = [
+    "W-A", "W-B", "W-C", "W-D", "W-E", "W-F", "W-G", "W-H", "W-I", "W-J",
+];
+const _: () = assert!(EXTERNAL_HOSTS.len() == crate::host::NAMES.len());
 
 /// Fault injected on external watchtower JSON-RPC transport calls.
 #[allow(dead_code)]
@@ -333,6 +336,10 @@ impl Tower {
         key: Privkey,
         disk: SimulatedDisk,
     ) -> Result<()> {
+        fnn::simulation::register_runtime_rng_slot(
+            tokio::runtime::Handle::current().id(),
+            2_000 + self.shared_server.unwrap_or(self.owner) as u64,
+        );
         let store = open_store_with_migration(
             &path,
             true,

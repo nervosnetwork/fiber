@@ -31,7 +31,7 @@ impl Driver {
     pub(super) fn run_random_staggered_mpp_deadline_probe(
         &mut self,
         core: [usize; 4],
-        rng: &mut StdRng,
+        rng: &mut impl Rng,
     ) -> Result<()> {
         let [payer, left, right, payee] = core;
         let relays = if rng.random() {
@@ -245,7 +245,7 @@ impl Driver {
         &mut self,
         edges: &[Edge],
         excluded: &[Hash256],
-        rng: &mut StdRng,
+        rng: &mut impl Rng,
     ) -> Result<()> {
         let amount: u128 = 50_000;
         let min_bal: u128 = 500_000;
@@ -803,7 +803,7 @@ impl Driver {
         &mut self,
         nodes: usize,
         links: &[(usize, usize)],
-        rng: &mut StdRng,
+        rng: &mut impl Rng,
     ) -> Result<()> {
         use rand::seq::IndexedRandom;
 
@@ -891,7 +891,7 @@ impl Driver {
         edges: &[Edge],
         links: &[(usize, usize)],
         excluded: &[Hash256],
-        rng: &mut StdRng,
+        rng: &mut impl Rng,
     ) -> Result<Option<Hash256>> {
         let candidates: Vec<&Edge> = edges
             .iter()
@@ -1158,7 +1158,7 @@ impl Driver {
         edges: &[Edge],
         core: [usize; 4],
         excluded: &[Hash256],
-        rng: &mut StdRng,
+        rng: &mut impl Rng,
     ) -> Result<()> {
         let amount: u128 = 100_000;
         let min_bal: u128 = 1_000_000;
@@ -1627,9 +1627,10 @@ impl Driver {
             self.coverage.hit("chaos_rpc_watchtower_notify_isolation");
         }
 
-        // 2. LSP-02 chaos op (unconditional — requires zero public payers!): saturate
-        //    max_active_tenants=2 with idle tenants in seeded LRU order, activate cold tenant[0]
-        //    without manual eviction, verify the exact LRU tenant is evicted, then restore.
+        // 2. LSP-02 chaos op (unconditional — requires zero public payers!): saturate all
+        //    `max_active_tenants` (`tenant_ids.len() - 1`, 2 or 3) slots with idle tenants in
+        //    seeded LRU order, activate cold `tenant[0]` without manual eviction, verify the exact
+        //    LRU tenant is evicted while all MRU tenants & cold stay active, then restore.
         if lsp_state.tenant_ids.len() < 3 {
             return Ok(());
         }
@@ -1641,21 +1642,20 @@ impl Driver {
         let _ = self.lsp_call(|reply| {
             LspServiceMessage::EvictTenant(cold_id.clone(), reply)
         });
-        for w in [victim_w, attacker_w] {
+        for w in 1..lsp_state.tenant_ids.len() {
             if !is_wallet_online(&self.runtime, w) {
                 self.runtime.restart_wallet(w);
                 self.wait_wallet_online(w)?;
             }
         }
-        let (lru_id, mru_id) = if rng.random_bool(0.5) {
-            (victim_id.clone(), attacker_id.clone())
-        } else {
-            (attacker_id.clone(), victim_id.clone())
-        };
-        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(lru_id.clone(), reply))?;
-        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(mru_id.clone(), reply))?;
-        self.wait_tenant_idle(&lru_id)?;
-        self.wait_tenant_idle(&mru_id)?;
+        let mut active_order: Vec<_> = lsp_state.tenant_ids[1..].to_vec();
+        active_order.shuffle(&mut rng);
+        let lru_id = active_order[0].clone();
+        let mru_ids = active_order[1..].to_vec();
+        for tid in &active_order {
+            let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tid.clone(), reply))?;
+            self.wait_tenant_idle(tid)?;
+        }
 
         let _ = self
             .lsp_call(|reply| LspServiceMessage::EnsureTenant(cold_id.clone(), reply))
@@ -1668,12 +1668,14 @@ impl Driver {
                 .is_some_and(|s| s.runtime_status == fnn::lsp::TenantRuntimeStatus::Active)
         };
         ensure!(
-            !is_active(&lru_id) && is_active(&mru_id) && is_active(&cold_id),
-            "chaos LSP-02 expected LRU {lru_id} evicted while {mru_id} & {cold_id} active; got {:?}",
+            !is_active(&lru_id) && mru_ids.iter().all(is_active) && is_active(&cold_id),
+            "chaos LSP-02 expected LRU {lru_id} evicted while {mru_ids:?} & {cold_id} active; got {:?}",
             statuses
         );
         // Restore victim & attacker active via automatic LRU eviction of cold_id.
-        let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(mru_id.clone(), reply))?;
+        for tid in &mru_ids {
+            let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tid.clone(), reply))?;
+        }
         let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(lru_id.clone(), reply))?;
         self.wait_tenant_idle(&lru_id)?;
         self.coverage.hit("chaos_lsp_active_tenant_lru_eviction");
@@ -1835,7 +1837,7 @@ impl Driver {
     pub(super) fn run_random_peer_shutdown_during_hold_tlc(
         &mut self,
         core: [usize; 4],
-        rng: &mut StdRng,
+        rng: &mut impl Rng,
     ) -> Result<()> {
         use fnn::fiber::channel::{
             ChannelCommand, ChannelCommandWithId, ShutdownCommand, DEFAULT_COMMITMENT_FEE_RATE,
@@ -1997,7 +1999,7 @@ impl Driver {
     pub(super) fn run_random_cross_asset_tlc_probe(
         &mut self,
         core: [usize; 4],
-        rng: &mut StdRng,
+        rng: &mut impl Rng,
     ) -> Result<()> {
         let pairs = [(core[0], core[1]), (core[1], core[3]), (core[0], core[2])];
         let &(payer, payee) = pairs.choose(rng).expect("non-empty core pairs");
@@ -3345,13 +3347,12 @@ impl Driver {
         &mut self,
         edges: &[Edge],
         excluded: &[Hash256],
-        rng: &mut StdRng,
+        rng: &mut impl Rng,
     ) -> Result<()> {
         use crate::scenario::receive;
         use fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
         use fnn::fiber::payment::SendPaymentWithRouterCommand;
         use fnn::fiber_types::RouterHop;
-        use rand::RngCore;
 
         if self.runtime.watchtowers.is_none() {
             return Ok(());
@@ -3538,7 +3539,7 @@ impl Driver {
         edges: &[Edge],
         excluded: &[Hash256],
         core: [usize; 4],
-        rng: &mut StdRng,
+        rng: &mut impl Rng,
     ) -> Result<()> {
         use crate::host::{FrameKindFilter, FrameMatcher};
         use crate::scenario::receive;
@@ -3561,7 +3562,6 @@ impl Driver {
         use fnn::invoice::{
             CkbInvoiceStatus, Currency, InvoiceBuilder, InvoiceStore, PreimageStore,
         };
-        use rand::RngCore;
         use secp256k1::SECP256K1;
 
         // 1. CH-02 + CH-03 on a live ready CKB edge from the mesh
@@ -4766,7 +4766,7 @@ impl Driver {
         edges: &[Edge],
         excluded: &[Hash256],
         core: [usize; 4],
-        rng: &mut StdRng,
+        rng: &mut impl Rng,
     ) -> Result<()> {
         use fnn::fiber::gossip::GossipMessageStore;
 

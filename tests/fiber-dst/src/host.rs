@@ -587,7 +587,7 @@ pub(crate) struct Node {
     pub network_graph: Arc<tokio::sync::RwLock<fnn::fiber::graph::NetworkGraph<Store>>>,
 }
 
-pub(crate) const NAMES: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
+pub(crate) const NAMES: [&str; 10] = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
 
 pub(crate) fn record(trace: &Trace, message: impl std::fmt::Display) {
     let ms = turmoil::sim_elapsed().unwrap_or_default().as_millis();
@@ -824,9 +824,41 @@ pub(crate) struct LinkControl {
     chunked_frames: Rc<Cell<u64>>,
     idle_timeout: watch::Sender<Option<Duration>>,
     idle_disconnects: Rc<Cell<u64>>,
+    base_drop_rate_ppm: Rc<Cell<u64>>,
+    base_drop_rng: Rc<Cell<u64>>,
+    base_drop_hits: Rc<Cell<u64>>,
 }
 
 impl LinkControl {
+    pub fn set_base_drop_rate(&self, ppm: u64, link_seed: u64) {
+        self.base_drop_rate_ppm.set(ppm);
+        if ppm > 0 && self.base_drop_rng.get() == 0 {
+            self.base_drop_rng.set(link_seed | 1);
+        }
+    }
+
+    pub fn base_drop_hits(&self) -> u64 {
+        self.base_drop_hits.get()
+    }
+
+    fn should_base_drop(&self) -> bool {
+        let ppm = self.base_drop_rate_ppm.get();
+        if ppm == 0 {
+            return false;
+        }
+        let mut z = self.base_drop_rng.get().wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.base_drop_rng.set(z);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        if z % 1_000_000 < ppm {
+            self.base_drop_hits
+                .set(self.base_drop_hits.get().saturating_add(1));
+            true
+        } else {
+            false
+        }
+    }
     #[allow(dead_code)]
     pub fn set_gossip_fault(&self, fault: Option<GossipLinkFault>) {
         self.gossip_fault.set(fault);
@@ -1144,6 +1176,7 @@ pub(crate) struct Host {
     pub funding_timeout_seconds: Option<u64>,
     pub store_channel_cache_capacity: Option<usize>,
     pub diversify_node_config: bool,
+    pub fiber_overrides: Option<crate::scenario::swarm::SwarmFiberOverrides>,
     pub lsp: Option<LspHostConfig>,
 }
 
@@ -1208,8 +1241,38 @@ impl Host {
         }
         let mut config = FiberConfig::default();
         config.auto_accept_channel_ckb_funding_amount = Some(0);
-        if self.diversify_node_config {
-            let selector = self.index ^ (self.entropy[0] as usize);
+        let selector = self.index ^ (self.entropy[0] as usize);
+        if let Some(overrides) = self.fiber_overrides {
+            // Preserve per-node heterogeneity around the seed's `SwarmFiberOverrides` when
+            // `diversify_node_config` is enabled, keeping `tlc_min_value <= 2_000`.
+            let min_val = if self.diversify_node_config && selector & 1 != 0 {
+                overrides.tlc_min_value.saturating_add(250).min(2_000)
+            } else {
+                overrides.tlc_min_value
+            };
+            let expiry_delta = if self.diversify_node_config && selector & 2 != 0 {
+                overrides
+                    .tlc_expiry_delta_ms
+                    .saturating_sub(30_000)
+                    .max(60_000)
+            } else {
+                overrides.tlc_expiry_delta_ms
+            };
+            config.tlc_min_value = Some(min_val);
+            config.tlc_expiry_delta = Some(expiry_delta);
+            config.tlc_fee_proportional_millionths =
+                Some(overrides.tlc_fee_proportional_millionths);
+            if self.diversify_node_config && self.lsp.is_none() {
+                let auto_announce = selector & 4 == 0;
+                config.auto_announce_node = Some(auto_announce);
+                if auto_announce {
+                    config.set_simulation_announced_addr(
+                        format!("/ip4/1.2.3.{}/tcp/8228", self.index + 1),
+                        3600,
+                    );
+                }
+            }
+        } else if self.diversify_node_config {
             config.tlc_min_value = Some(if selector & 1 == 0 { 0 } else { 1_000 });
             config.tlc_expiry_delta = Some(if selector & 2 == 0 {
                 fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA
@@ -1593,6 +1656,16 @@ impl Host {
             };
             let write_loop = async {
                 while let Some(payload) = outgoing.recv().await {
+                    if peer.control.should_base_drop() {
+                        record(
+                            &self.trace,
+                            format_args!(
+                                "{} wan-drop gossip frame to {}",
+                                NAMES[self.index], NAMES[peer.index]
+                            ),
+                        );
+                        continue;
+                    }
                     match peer.control.take_gossip_fault() {
                         Some(GossipLinkFault::DropFrame | GossipLinkFault::Blackhole) => {
                             record(
@@ -1887,6 +1960,16 @@ impl Host {
                         ),
                     );
                     continue;
+                }
+                if peer.control.should_base_drop() {
+                    record(
+                        &self.trace,
+                        format_args!(
+                            "{} wan-drop reset from {} {kind} {digest:016x}",
+                            NAMES[self.index], NAMES[peer.index]
+                        ),
+                    );
+                    return Ok(());
                 }
                 if peer.control.drop_received_frame(&message) {
                     record(

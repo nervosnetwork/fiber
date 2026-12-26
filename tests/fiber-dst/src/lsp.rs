@@ -1060,6 +1060,9 @@ pub(crate) struct WalletHost {
 
 impl WalletHost {
     pub async fn run(self) -> Result<()> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            fnn::simulation::register_runtime_rng_slot(handle.id(), 1_000 + self.index as u64);
+        }
         let name = WALLET_HOSTS[self.index];
         let store_file = self.path.join("sdk_store.bin");
         let session_file = self.path.join("session_state.json");

@@ -45,8 +45,8 @@ struct AuditedClose {
     is_coop: bool,
 }
 
-pub(super) struct Ledger<'a> {
-    pub(super) edges: &'a [Edge],
+pub(super) struct Ledger {
+    pub(super) edges: Vec<Edge>,
     balances: Vec<[u128; 2]>,
     high_water: Vec<[(u64, u64, u64, u64); 2]>,
     final_payment_statuses: BTreeMap<(usize, Hash256), PaymentStatus>,
@@ -61,10 +61,10 @@ pub(super) struct Ledger<'a> {
     closed: BTreeMap<Hash256, AuditedClose>,
 }
 
-impl<'a> Ledger<'a> {
-    pub(super) fn new(edges: &'a [Edge]) -> Self {
+impl Ledger {
+    pub(super) fn new(edges: &[Edge]) -> Self {
         Self {
-            edges,
+            edges: edges.to_vec(),
             balances: edges.iter().map(|edge| edge.before).collect(),
             high_water: vec![[(0, 0, 0, 0); 2]; edges.len()],
             final_payment_statuses: BTreeMap::new(),
@@ -78,6 +78,15 @@ impl<'a> Ledger<'a> {
             consumed: BTreeSet::new(),
             closed: BTreeMap::new(),
         }
+    }
+
+    pub(super) fn add_edge(&mut self, edge: Edge) {
+        if self.edges.iter().any(|e| e.channel == edge.channel) {
+            return;
+        }
+        self.balances.push(edge.before);
+        self.high_water.push([(0, 0, 0, 0); 2]);
+        self.edges.push(edge);
     }
 
     fn close_still_canonical(&self, driver: &Driver, edge: &Edge) -> bool {
@@ -161,7 +170,7 @@ impl<'a> Ledger<'a> {
                 receipt.payment, key.channel, NAMES[key.from], key.id, NAMES[node], receipt.amount
             ));
         }
-        let edges = self.edges;
+        let edges = self.edges.clone();
         for (index, edge) in edges.iter().enumerate() {
             if self.closed.contains_key(&edge.channel) {
                 if self.close_still_canonical(driver, edge) {
@@ -1619,7 +1628,7 @@ impl<'a> Ledger<'a> {
                 })?;
             succeeded += usize::from(success);
         }
-        for edge in self.edges {
+        for edge in &self.edges {
             let a = driver
                 .runtime
                 .channel(edge.sender, &edge.channel)

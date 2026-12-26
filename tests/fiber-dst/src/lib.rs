@@ -4,11 +4,13 @@
 
 mod chain;
 mod chain_fault;
+mod clock;
 mod harness;
 mod host;
 mod lsp;
 mod lsp_runtime;
 mod oracle;
+mod prng;
 mod scenario;
 mod shrink;
 mod sqlite_vfs;

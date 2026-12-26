@@ -25,8 +25,9 @@ use crate::chain_fault::{ChainFaultHit, SimulatedChainAccess};
 use crate::sqlite_vfs::SimulatedDisk;
 use fnn::store::{open_store_with_migration, Store};
 use ractor::{ActorRef, RpcReplyPort};
-use rand::{rngs::StdRng, Rng, SeedableRng};
 use tokio::sync::oneshot;
+
+use crate::prng::SimPrng;
 
 use crate::host::{send, Host, LinkControl, Nodes, Peer, Slot, Trace, NAMES};
 use crate::lsp::{
@@ -93,11 +94,14 @@ pub(crate) struct LspSetup {
 pub(crate) struct HarnessOptions {
     pub(crate) duration: Duration,
     pub(crate) tcp_capacity: Option<usize>,
+    pub(crate) min_message_latency: Option<Duration>,
+    pub(crate) max_message_latency: Option<Duration>,
     pub(crate) tower_mode: Option<TowerMode>,
     pub(crate) funding_timeout_seconds: Option<u64>,
     pub(crate) store_channel_cache_capacity: Option<usize>,
     pub(crate) disk_backed_storage: bool,
     pub(crate) diversify_node_config: bool,
+    pub(crate) fiber_overrides: Option<crate::scenario::swarm::SwarmFiberOverrides>,
     pub(crate) lsp: Option<LspSetup>,
 }
 
@@ -130,20 +134,27 @@ impl Harness {
         let HarnessOptions {
             duration,
             tcp_capacity,
+            min_message_latency,
+            max_message_latency,
             tower_mode,
             funding_timeout_seconds,
             store_channel_cache_capacity,
             disk_backed_storage,
             diversify_node_config,
+            fiber_overrides,
             lsp,
         } = options;
+        let min_lat = min_message_latency.unwrap_or(Duration::from_millis(1));
+        let max_lat = max_message_latency
+            .unwrap_or(Duration::from_millis(4))
+            .max(min_lat);
         let mut builder = turmoil::Builder::new();
         builder
             .rng_seed(seed)
             .epoch(UNIX_EPOCH + EPOCH)
             .tick_duration(TICK)
-            .min_message_latency(Duration::from_millis(1))
-            .max_message_latency(Duration::from_millis(4))
+            .min_message_latency(min_lat)
+            .max_message_latency(max_lat)
             .simulation_duration(duration);
         if let Some(capacity) = tcp_capacity {
             builder.tcp_capacity(capacity);
@@ -157,7 +168,7 @@ impl Harness {
             + 1;
         let nodes = Rc::new(RefCell::new((0..count).map(|_| Slot::default()).collect()));
         let chain = SimulatedChain::default();
-        let mut identities = StdRng::seed_from_u64(seed ^ 0x6e6f_6465);
+        let mut identities = SimPrng::from_seed(seed).fork("harness_identities");
         let keys: Vec<_> = (1..=count)
             .map(|id| Privkey::from([id as u8; 32]))
             .collect();
@@ -238,7 +249,7 @@ impl Harness {
                         control: control.clone(),
                     })
                     .collect(),
-                entropy: identities.random(),
+                entropy: identities.random_array::<32>(),
                 path,
                 chain: chain.clone(),
                 access: chain_access[index].clone(),
@@ -249,6 +260,7 @@ impl Harness {
                 funding_timeout_seconds,
                 store_channel_cache_capacity,
                 diversify_node_config,
+                fiber_overrides,
                 lsp: lsp_cfg,
             };
             world.host(NAMES[index], move || {
@@ -466,6 +478,17 @@ impl Harness {
 
     pub(crate) fn elapsed(&self) -> Duration {
         self.world.elapsed()
+    }
+
+    pub(crate) fn set_base_drop_rate_ppm(&self, seed: u64, ppm: u64) {
+        let mut rng = SimPrng::from_seed(seed).fork("wan_base_drop");
+        for control in self.links.values() {
+            control.set_base_drop_rate(ppm, rng.next_u64());
+        }
+    }
+
+    pub(crate) fn total_base_drop_hits(&self) -> u64 {
+        self.links.values().map(LinkControl::base_drop_hits).sum()
     }
 
     pub(crate) fn step(&mut self) -> Result<()> {
@@ -1422,12 +1445,15 @@ mod tests {
                     HarnessOptions {
                         duration: Duration::from_secs(1),
                         tcp_capacity: None,
+                        min_message_latency: None,
+                        max_message_latency: None,
                         tower_mode: None,
                         funding_timeout_seconds: None,
                         lsp: None,
                         store_channel_cache_capacity: None,
                         disk_backed_storage: false,
                         diversify_node_config: false,
+                        fiber_overrides: None,
                     },
                 )
                 .unwrap();
@@ -1478,12 +1504,15 @@ mod tests {
                     HarnessOptions {
                         duration: Duration::from_secs(10),
                         tcp_capacity: None,
+                        min_message_latency: None,
+                        max_message_latency: None,
                         tower_mode: None,
                         funding_timeout_seconds: None,
                         lsp: None,
                         store_channel_cache_capacity: None,
                         disk_backed_storage: false,
                         diversify_node_config: false,
+                        fiber_overrides: None,
                     },
                 )
                 .unwrap();

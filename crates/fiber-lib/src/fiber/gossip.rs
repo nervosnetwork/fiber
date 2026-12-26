@@ -2,7 +2,7 @@ use core::panic;
 use secp256k1::SECP256K1;
 use std::{
     cmp::max,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     marker::PhantomData,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -1184,7 +1184,7 @@ struct DelayedGossipMessage {
 #[derive(Debug, Default)]
 struct DelayedGossipMessageQueue {
     per_peer_capacity: usize,
-    per_peer_bytes: HashMap<Pubkey, u64>,
+    per_peer_bytes: BTreeMap<Pubkey, u64>,
     total_bytes: u64,
     messages: VecDeque<DelayedGossipMessage>,
 }
@@ -1193,7 +1193,7 @@ impl DelayedGossipMessageQueue {
     fn new(capacity: usize) -> Self {
         Self {
             per_peer_capacity: capacity,
-            per_peer_bytes: HashMap::new(),
+            per_peer_bytes: BTreeMap::new(),
             total_bytes: 0,
             messages: VecDeque::new(),
         }
@@ -1298,7 +1298,7 @@ pub struct GossipSyncingActorState<S> {
     // some bandwidth by requesting the same messages from different peers.
     cursor: Cursor,
     request_id: u64,
-    inflight_requests: HashMap<u64, InflightGetBroadcastMessagesRequest>,
+    inflight_requests: BTreeMap<u64, InflightGetBroadcastMessagesRequest>,
     consecutive_no_progress: usize,
 }
 
@@ -2217,16 +2217,16 @@ pub struct ExtendedGossipMessageStoreState<S, C> {
     chain_actor: ActorRef<CkbChainMessage>,
     chain_client: C,
     next_id: u64,
-    output_ports: HashMap<u64, BroadcastMessageOutput>,
+    output_ports: BTreeMap<u64, BroadcastMessageOutput>,
     // A map from peer pubkey to the messages that need to be saved.
     // Our own messages are always saved directly to the store.
-    messages_to_be_saved: HashMap<Pubkey, HashSet<BroadcastMessage>>,
+    messages_to_be_saved: BTreeMap<Pubkey, BTreeSet<BroadcastMessage>>,
     // Bounded cache of channel outpoints already verified on-chain as spent
     // (StaleChannelAnnouncement), so dependent ChannelUpdates are also discarded
     // as stale and advance active-sync cursors without penalizing the peer.
     verified_spent_channel_outpoints: VerifiedSpentOutpoints,
     num_query_tasks_running: usize,
-    in_flight_query_peers: HashSet<Pubkey>,
+    in_flight_query_peers: BTreeSet<Pubkey>,
 }
 
 impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
@@ -2316,7 +2316,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
     // check their validity and then save valid messages to store and
     // return the list of saved messages that can be sent to the subscribers.
     async fn prune_messages_to_be_saved(&mut self) -> Vec<BroadcastMessageWithTimestamp> {
-        let mut complete_messages = HashMap::<BroadcastMessage, Vec<Pubkey>>::new();
+        let mut complete_messages = BTreeMap::<BroadcastMessage, Vec<Pubkey>>::new();
         for (peer, messages) in &self.messages_to_be_saved {
             for message in messages {
                 if self.has_dependencies_available(message) {
@@ -2442,7 +2442,7 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
 
         // After concurrent verification, some CUs may now have their CAs
         // available (just verified above). Re-check and process remaining.
-        let mut recheck_complete = HashMap::<BroadcastMessage, Vec<Pubkey>>::new();
+        let mut recheck_complete = BTreeMap::<BroadcastMessage, Vec<Pubkey>>::new();
         for (peer, msgs) in &self.messages_to_be_saved {
             for msg in msgs {
                 if self.has_dependencies_available(msg) {
@@ -2607,18 +2607,21 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             ractor::concurrency::spawn(async move {
                 let mut is_success = true;
                 let n_queries = incomplete_messages.len();
-                let mut grouped_by_outpoint: HashMap<OutPoint, Vec<BroadcastMessage>> =
-                    HashMap::new();
+                let mut grouped_by_outpoint: BTreeMap<Vec<u8>, (OutPoint, Vec<BroadcastMessage>)> =
+                    BTreeMap::new();
                 for message in incomplete_messages {
                     if let BroadcastMessage::ChannelUpdate(ref channel_update) = message {
                         grouped_by_outpoint
-                            .entry(channel_update.channel_outpoint.clone())
-                            .or_default()
+                            .entry(channel_update.channel_outpoint.as_slice().to_vec())
+                            .or_insert_with(|| {
+                                (channel_update.channel_outpoint.clone(), Vec::new())
+                            })
+                            .1
                             .push(message);
                     }
                 }
                 let grouped_outpoints: Vec<(OutPoint, Vec<BroadcastMessage>)> =
-                    grouped_by_outpoint.into_iter().collect();
+                    grouped_by_outpoint.into_values().collect();
                 for chunk in grouped_outpoints.chunks(MAX_DEPENDENCY_QUERIES_PER_REQUEST) {
                     let queries = chunk
                         .iter()
@@ -3705,8 +3708,8 @@ pub(crate) struct GossipActorState<S> {
     myself: ActorRef<GossipActorMessage>,
     delayed_outbound_messages: DelayedGossipMessageQueue,
     next_delayed_flush_at_ms: Option<u64>,
-    query_reply_ports: HashMap<(Pubkey, u64), PendingQueryBroadcastMessages>,
-    peer_states: std::collections::BTreeMap<Pubkey, PeerState>,
+    query_reply_ports: BTreeMap<(Pubkey, u64), PendingQueryBroadcastMessages>,
+    peer_states: BTreeMap<Pubkey, PeerState>,
     latest_remote_broadcast_timestamp: Arc<AtomicU64>,
 }
 

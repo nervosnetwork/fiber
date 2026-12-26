@@ -6,11 +6,13 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use fnn::fiber::payment::SendPaymentCommand;
 use fnn::fiber::{FiberActorCommand, Hash256};
 use fnn::simulation;
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::Rng;
 use tokio::sync::oneshot;
 
+use crate::clock::NodeSimClock;
 use crate::harness::{Harness, HarnessOptions, LspSetup, EPOCH, TICK};
 use crate::host::{Trace, TraceMode};
+use crate::prng::SimPrng;
 use crate::tower::TowerMode;
 
 pub use self::faults::{with_fault_profile_override, FaultProfile};
@@ -37,15 +39,16 @@ mod review_repros;
 mod routes;
 pub mod spec;
 mod subsystems;
-mod swarm;
+pub(crate) mod swarm;
 mod two_node;
 mod udt;
 mod write_boundary;
 
 const PHASE_TICKS: usize = 6_000;
 
-fn domain_rng(seed: u64, domain: &[u8; 8]) -> StdRng {
-    StdRng::seed_from_u64(seed ^ u64::from_le_bytes(*domain))
+fn domain_rng(seed: u64, domain: &[u8; 8]) -> SimPrng {
+    let label = std::str::from_utf8(domain).unwrap_or("domain");
+    SimPrng::from_seed(seed).fork(label)
 }
 
 fn swarm_tower_mode(seed: u64) -> TowerMode {
@@ -69,7 +72,7 @@ thread_local! {
     static CLOCK_OFFSET_MS: Cell<i64> = const { Cell::new(0) };
     static DRIVER_ELAPSED_MS: Cell<u64> = const { Cell::new(0) };
     static RUNTIME_NODE_MAP: RefCell<HashMap<tokio::runtime::Id, usize>> = RefCell::new(HashMap::new());
-    static NODE_CLOCK_SKEW_MS: RefCell<BTreeMap<usize, i64>> = const { RefCell::new(BTreeMap::new()) };
+    static NODE_CLOCKS: RefCell<BTreeMap<usize, NodeSimClock>> = const { RefCell::new(BTreeMap::new()) };
     static TRACE_MODE_OVERRIDE: Cell<TraceMode> = const { Cell::new(TraceMode::Full) };
 }
 
@@ -91,13 +94,17 @@ pub(crate) fn current_trace_mode() -> TraceMode {
     TRACE_MODE_OVERRIDE.get()
 }
 
-/// Associate the active Turmoil host Tokio runtime with node `index` so per-node clock skew applies
-/// automatically to all `fnn::now_timestamp_as_millis_u64()` / `system_time_now()` calls on that node.
+/// Associate the active Turmoil host Tokio runtime with node `index` so per-node continuous
+/// clock models (`NodeSimClock`) AND per-node isolated `SimRng` streams apply automatically to
+/// all `fnn::now_timestamp_as_millis_u64()`, `system_time_now()`, and `simulation::with_random()`
+/// calls on that node.
 pub(crate) fn register_host_runtime(node: usize) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let id = handle.id();
         RUNTIME_NODE_MAP.with_borrow_mut(|map| {
-            map.insert(handle.id(), node);
+            map.insert(id, node);
         });
+        fnn::simulation::register_runtime_rng_slot(id, node as u64);
     }
 }
 
@@ -390,16 +397,16 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         CLOCK_OFFSET_MS.set(0);
                         DRIVER_ELAPSED_MS.set(0);
                         RUNTIME_NODE_MAP.with_borrow_mut(HashMap::clear);
-                        NODE_CLOCK_SKEW_MS.with_borrow_mut(BTreeMap::clear);
+                        NODE_CLOCKS.with_borrow_mut(BTreeMap::clear);
                     }
                 }
                 CLOCK_OFFSET_MS.set(0);
                 DRIVER_ELAPSED_MS.set(0);
                 RUNTIME_NODE_MAP.with_borrow_mut(HashMap::clear);
-                NODE_CLOCK_SKEW_MS.with_borrow_mut(BTreeMap::clear);
+                NODE_CLOCKS.with_borrow_mut(BTreeMap::clear);
                 let _clock = ResetClock;
                 let directory = tempfile::tempdir()?;
-                let topology = if let Scenario::Random {
+                let swarm_config = if let Scenario::Random {
                     payments, phases, ..
                 } = scenario
                 {
@@ -407,10 +414,19 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         phases > 0 && phases <= payments,
                         "random requires 1 <= phases <= payments"
                     );
-                    Some(swarm::random::Topology::generate(seed))
+                    // Never change topology family or Groce weights under `shrink::is_filtered()`:
+                    // shrinking must reproduce the exact same `SwarmConfig` as the failing run.
+                    Some(swarm::SwarmConfig::from_seed(
+                        seed,
+                        EPOCH.as_millis() as u64,
+                        false,
+                    ))
                 } else {
                     None
                 };
+                let topology = swarm_config.as_ref().map(|cfg| {
+                    swarm::random::Topology::generate_with_family(seed, cfg.topology_family)
+                });
                 let edges: &[(usize, usize)] = match scenario {
                     Scenario::Multihop
                     | Scenario::UdtMultihop
@@ -548,7 +564,12 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         1
                     };
                     let mut config = Driver::lsp_config_for_scenario();
-                    if lsp_multi_wallet {
+                    if let Some(scfg) = swarm_config.as_ref() {
+                        config.max_active_tenants = scfg.lsp_max_active_tenants;
+                        config.token_ttl_secs = scfg.lsp_token_ttl_secs;
+                        config.max_watch_channels_per_tenant =
+                            scfg.lsp_max_watch_channels_per_tenant;
+                    } else if lsp_multi_wallet {
                         // 3 wallets competing for 2 active tenant slots exercises capacity-bound
                         // eviction and cold/hot runtime churn.
                         config.max_active_tenants = 2;
@@ -573,6 +594,9 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         lsp_node,
                         wallet_count: if matches!(scenario, Scenario::LspEvictionStartFailure) {
                             2
+                        } else if let Some(scfg) = swarm_config.as_ref().filter(|_| random_has_lsp)
+                        {
+                            (scfg.lsp_max_active_tenants + 1).min(crate::lsp::WALLET_HOSTS.len())
                         } else if lsp_multi_wallet {
                             3
                         } else {
@@ -611,6 +635,12 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     } else {
                         (continuous || has_lsp).then_some(512)
                     },
+                    min_message_latency: swarm_config
+                        .as_ref()
+                        .map(|c| Duration::from_millis(c.wan_min_latency_ms)),
+                    max_message_latency: swarm_config
+                        .as_ref()
+                        .map(|c| Duration::from_millis(c.wan_max_latency_ms)),
                     tower_mode,
                     // A peer that misses the terminal abort frame follows its funding timer.
                     funding_timeout_seconds: match scenario {
@@ -620,15 +650,24 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         Scenario::Random {
                             fault_policy: RandomFaultPolicy::Continuous,
                             ..
-                        } => Some(10),
+                        } => swarm_config
+                            .as_ref()
+                            .map(|c| c.funding_timeout_seconds)
+                            .or(Some(10)),
                         // Match the pending-offer deadline checked by the Swarm lifecycle oracle.
                         Scenario::Random { .. } => Some(300),
                         _ => None,
                     },
-                    store_channel_cache_capacity: matches!(scenario, Scenario::SubsystemSuite)
-                        .then_some(0),
+                    store_channel_cache_capacity: if matches!(scenario, Scenario::SubsystemSuite) {
+                        Some(0)
+                    } else {
+                        swarm_config
+                            .as_ref()
+                            .map(|c| c.store_channel_cache_capacity)
+                    },
                     disk_backed_storage: matches!(scenario, Scenario::SubsystemSuite),
                     diversify_node_config: topology.is_some(),
+                    fiber_overrides: swarm_config.as_ref().map(|c| c.fiber_overrides),
                     lsp,
                 };
                 let mut runtime = if shared_watchtower.is_some() {
@@ -691,6 +730,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     } => driver.random(
                         seed,
                         topology.as_ref().expect("random topology"),
+                        swarm_config.as_ref().expect("swarm config"),
                         payments,
                         phases,
                         fault_policy,
@@ -1000,7 +1040,9 @@ fn virtual_time() -> Option<u64> {
     let skew_ms = tokio::runtime::Handle::try_current()
         .ok()
         .and_then(|handle| RUNTIME_NODE_MAP.with_borrow(|map| map.get(&handle.id()).copied()))
-        .and_then(|node| NODE_CLOCK_SKEW_MS.with_borrow(|skews| skews.get(&node).copied()))
+        .and_then(|node| {
+            NODE_CLOCKS.with_borrow(|clocks| clocks.get(&node).map(|c| c.skew_at(base_ms)))
+        })
         .unwrap_or(0);
     Some(base_ms.saturating_add_signed(skew_ms))
 }
@@ -1021,12 +1063,35 @@ impl Driver {
     }
 
     #[allow(dead_code)]
-    fn set_node_clock_skew(&self, node: usize, skew_ms: i64) {
-        NODE_CLOCK_SKEW_MS.with_borrow_mut(|skews| {
-            if skew_ms == 0 {
-                skews.remove(&node);
+    fn has_continuous_node_clock(&self, node: usize) -> bool {
+        NODE_CLOCKS.with_borrow(|clocks| {
+            clocks
+                .get(&node)
+                .is_some_and(|clk| !matches!(clk, NodeSimClock::Offset(_)))
+        })
+    }
+
+    fn set_node_clock(&self, node: usize, clock: NodeSimClock) {
+        NODE_CLOCKS.with_borrow_mut(|clocks| {
+            if clock == NodeSimClock::Offset(0) {
+                clocks.remove(&node);
             } else {
-                skews.insert(node, skew_ms);
+                clocks.insert(node, clock);
+            }
+        });
+        self.runtime.note(format_args!(
+            "set node {} clock model={clock:?}",
+            crate::host::NAMES[node]
+        ));
+    }
+
+    #[allow(dead_code)]
+    fn set_node_clock_skew(&self, node: usize, skew_ms: i64) {
+        NODE_CLOCKS.with_borrow_mut(|clocks| {
+            if skew_ms == 0 {
+                clocks.remove(&node);
+            } else {
+                clocks.insert(node, NodeSimClock::Offset(skew_ms));
             }
         });
         self.runtime.note(format_args!(
@@ -1037,7 +1102,7 @@ impl Driver {
 
     #[allow(dead_code)]
     fn clear_node_clock_skews(&self) {
-        NODE_CLOCK_SKEW_MS.with_borrow_mut(BTreeMap::clear);
+        NODE_CLOCKS.with_borrow_mut(BTreeMap::clear);
     }
 
     fn drain_external_watchtowers(&mut self) -> Result<()> {

@@ -16,9 +16,8 @@ use fnn::fiber_types::schema::{
     CKB_INVOICE_STATUS_PREFIX, HOLD_TLC_PREFIX, PAYMENT_SESSION_PREFIX, PREIMAGE_PREFIX,
 };
 use fnn::fiber_types::{HashAlgorithm, RemoveTlcFulfill, RemoveTlcReason};
-use rand::rngs::StdRng;
 use rand::seq::{IteratorRandom, SliceRandom};
-use rand::{Rng, SeedableRng};
+use rand::Rng;
 use serde_json::{json, Value};
 
 use crate::harness::Harness;
@@ -26,6 +25,7 @@ use crate::host::{
     AdversarialDelayRule, FrameKindFilter, FrameLoss, FrameMatcher, InjectedWireAction, TcpFault,
     NAMES,
 };
+use crate::prng::SimPrng;
 use crate::scenario::domain_rng;
 use crate::scenario::funding::mutable_key;
 use crate::tower::{TowerMode, TowerRpcFault};
@@ -106,6 +106,21 @@ pub(in crate::scenario) enum FaultCategory {
     Chain,
     Watchtower,
     ProtocolPause,
+}
+
+impl FaultCategory {
+    const fn index(self) -> usize {
+        match self {
+            Self::Crash => 0,
+            Self::Partition => 1,
+            Self::Storage => 2,
+            Self::NetworkFrame => 3,
+            Self::Mailbox => 4,
+            Self::Chain => 5,
+            Self::Watchtower => 6,
+            Self::ProtocolPause => 7,
+        }
+    }
 }
 
 fn active_label_category(label: &str) -> Option<FaultCategory> {
@@ -351,7 +366,7 @@ impl PaymentWave {
 }
 
 pub(in crate::scenario) struct Chaos {
-    rng: StdRng,
+    rng: SimPrng,
     next: Duration,
     stop: Option<Duration>,
     opening_deadline: Option<Duration>,
@@ -367,16 +382,17 @@ pub(in crate::scenario) struct Chaos {
     funding_abort_cuts: usize,
     gentle_funding: bool,
     payment_wave: Option<PaymentWave>,
-    long_delay_rng: Option<StdRng>,
-    adversarial_rng: Option<StdRng>,
-    eclipse_rng: Option<StdRng>,
-    storage_chaos_rng: Option<StdRng>,
+    long_delay_rng: Option<SimPrng>,
+    adversarial_rng: Option<SimPrng>,
+    eclipse_rng: Option<SimPrng>,
+    storage_chaos_rng: Option<SimPrng>,
     profile: FaultProfile,
+    groce_weights: [u64; 8],
 }
 
 impl Chaos {
     pub(in crate::scenario) fn new(seed: u64) -> Self {
-        let mut rng = StdRng::seed_from_u64(seed ^ 0x6368_616f_7364_7374);
+        let mut rng = SimPrng::from_seed(seed).fork("chaos_main");
         Self {
             next: Duration::from_millis(rng.random_range(5..=30)),
             rng,
@@ -399,17 +415,29 @@ impl Chaos {
             eclipse_rng: None,
             storage_chaos_rng: None,
             profile: FaultProfile::from_seed(seed),
+            groce_weights: [4u64; 8],
         }
     }
 
+    /// Apply Groce-style swarm fault-category weights: any category with weight `0` is disabled
+    /// for this seed to unmask deeper interactions among the remaining categories.
+    pub(in crate::scenario) fn with_groce_weights(mut self, weights: [u64; 8]) -> Self {
+        self.groce_weights = weights;
+        self
+    }
+
+    fn category_enabled(&self, cat: FaultCategory) -> bool {
+        self.groce_weights[cat.index()] > 0
+    }
+
     pub(in crate::scenario) fn with_adversarial(mut self, seed: u64) -> Self {
-        self.adversarial_rng = Some(StdRng::seed_from_u64(seed ^ 0x6164_7663_6861_6f73));
+        self.adversarial_rng = Some(SimPrng::from_seed(seed).fork("chaos_adversarial"));
         self.eclipse_rng = Some(domain_rng(seed, b"eclipsen"));
         self
     }
 
     pub(in crate::scenario) fn with_storage_chaos(mut self, seed: u64) -> Self {
-        self.storage_chaos_rng = Some(StdRng::seed_from_u64(seed ^ 0x7374_6f72_6167_6563));
+        self.storage_chaos_rng = Some(SimPrng::from_seed(seed).fork("chaos_storage"));
         self
     }
 
@@ -489,7 +517,7 @@ impl Chaos {
         }
 
         let mut close_rng = domain_rng(seed, b"closecut");
-        let coop_close = if close_rng.random_bool(0.5) {
+        let coop_close = if close_rng.random_ratio(1, 2) {
             ProtocolPoint::ClosingSignedPersisted
         } else if close_rng.random() {
             ProtocolPoint::ShutdownPersistedBeforeSend
@@ -1083,7 +1111,7 @@ impl Chaos {
                     let should_drop = self
                         .storage_chaos_rng
                         .as_mut()
-                        .is_some_and(|rng| rng.random_bool(0.35));
+                        .is_some_and(|rng| rng.random_ratio(7, 20));
                     if should_drop {
                         let tower_fault = TowerRpcFault::DropRequest {
                             method: Some("create_preimage"),
@@ -1467,7 +1495,7 @@ impl Chaos {
                     if let Some(idx) = tower_candidates.into_iter().choose(&mut self.rng) {
                         let use_wt_sqlite = !harness.watchtower_disks.is_empty()
                             && idx < harness.watchtower_disks.len()
-                            && self.rng.random_bool(0.5);
+                            && self.rng.random_ratio(1, 2);
                         if use_wt_sqlite {
                             let fault = match self.rng.random_range(0..4) {
                                 0 => DiskFault::Busy,
@@ -1495,7 +1523,7 @@ impl Chaos {
                             watchtower_sqlite_armed = true;
                             armed_any = true;
                         } else if harness.chain.rbf_storm_remaining() == 0
-                            && self.rng.random_bool(0.25)
+                            && self.rng.random_ratio(1, 4)
                         {
                             harness.chain.arm_rbf_storm(1);
                             harness.note(format_args!(
@@ -1622,7 +1650,7 @@ impl Chaos {
                         .active
                         .iter()
                         .any(|a| a.target == Target::Node(node) && a.label == "chain-fault");
-                    if !has_node_chain && harness.node_available(node) && self.rng.random_bool(0.5)
+                    if !has_node_chain && harness.node_available(node) && self.rng.random_ratio(1, 2)
                     {
                         let fault = ChainFault::IndexerLag(self.rng.random_range(1..=4));
                         harness.note(format_args!(
@@ -1684,7 +1712,7 @@ impl Chaos {
                         && self.node_can_fault_for(harness, node, FaultCategory::Storage)
                         && harness.disks[node].fatal_hit().is_none()
                     {
-                        let fault = if self.rng.random_bool(0.5) {
+                        let fault = if self.rng.random_ratio(1, 2) {
                             DiskFault::Busy
                         } else {
                             DiskFault::WriteIo
@@ -1879,7 +1907,7 @@ impl Chaos {
                         && self
                             .storage_chaos_rng
                             .as_mut()
-                            .is_some_and(|rng| rng.random_bool(0.35))
+                            .is_some_and(|rng| rng.random_ratio(7, 20))
                     {
                         // Use `DiskFault::Busy` (retried by SQLite `busy_timeout` during
                         // `open_store_with_migration` & startup reconciliation) rather than
@@ -2200,18 +2228,20 @@ impl Chaos {
                 now >= wave.wave_start && wave.post_expiry_only_until.is_none_or(|u| now >= u)
             })
         {
-            let need_cut = self
-                .payment_wave
-                .as_ref()
-                .is_some_and(|wave| self.cuts.len() < 3 && wave.cut_hits < wave.cut_limit);
+            let need_cut = self.category_enabled(FaultCategory::ProtocolPause)
+                && self
+                    .payment_wave
+                    .as_ref()
+                    .is_some_and(|wave| self.cuts.len() < 3 && wave.cut_hits < wave.cut_limit);
             let active_batches = self
                 .active
                 .iter()
                 .filter(|a| batch_label_index(a.label).is_some())
                 .count();
-            let need_batch = self.payment_wave.as_ref().is_some_and(|wave| {
-                active_batches < 2 && wave.total_batch_hits() < PAYMENT_BATCH_TOTAL_LIMIT
-            });
+            let need_batch = self.category_enabled(FaultCategory::Storage)
+                && self.payment_wave.as_ref().is_some_and(|wave| {
+                    active_batches < 2 && wave.total_batch_hits() < PAYMENT_BATCH_TOTAL_LIMIT
+                });
             let snapshot_due = self.payment_wave.as_mut().is_some_and(|wave| {
                 wave.snapshot_ticks = wave.snapshot_ticks.saturating_add(1);
                 !wave.large_wave || wave.snapshot_ticks.is_multiple_of(2)
@@ -2244,67 +2274,57 @@ impl Chaos {
         self.next = now + Duration::from_millis(self.rng.random_range(interval));
 
         if self.payment_wave.is_some() {
+            const DECK_CATS: [FaultCategory; 7] = [
+                FaultCategory::Crash,
+                FaultCategory::Partition,
+                FaultCategory::Storage,
+                FaultCategory::NetworkFrame,
+                FaultCategory::Mailbox,
+                FaultCategory::Chain,
+                FaultCategory::Watchtower,
+            ];
+            let profile = self.profile;
+            let profile_weight = |cat: FaultCategory| -> u64 {
+                match (profile, cat) {
+                    (FaultProfile::Balanced, _) => 1,
+                    (FaultProfile::WatchtowerHostile, FaultCategory::Watchtower) => 3,
+                    (
+                        FaultProfile::WatchtowerHostile,
+                        FaultCategory::Chain | FaultCategory::Storage,
+                    ) => 2,
+                    (FaultProfile::WatchtowerHostile, _) => 1,
+                    (FaultProfile::RelayCrashStorm, FaultCategory::Crash) => 3,
+                    (
+                        FaultProfile::RelayCrashStorm,
+                        FaultCategory::Partition
+                        | FaultCategory::Storage
+                        | FaultCategory::NetworkFrame,
+                    ) => 2,
+                    (FaultProfile::RelayCrashStorm, _) => 1,
+                    (FaultProfile::ChainReorgStress, FaultCategory::Chain) => 3,
+                    (
+                        FaultProfile::ChainReorgStress,
+                        FaultCategory::Watchtower | FaultCategory::Crash,
+                    ) => 2,
+                    (FaultProfile::ChainReorgStress, _) => 1,
+                }
+            };
             let target_concurrency = self.rng.random_range(3..=5);
             let mut launched_this_tick = 0usize;
             while self.active_fault_count() < target_concurrency && launched_this_tick < 3 {
                 let active_cats = self.active_categories();
-                let mut weighted_deck: Vec<FaultCategory> = match self.profile {
-                    FaultProfile::Balanced => vec![
-                        FaultCategory::Crash,
-                        FaultCategory::Partition,
-                        FaultCategory::Storage,
-                        FaultCategory::NetworkFrame,
-                        FaultCategory::Mailbox,
-                        FaultCategory::Chain,
-                        FaultCategory::Watchtower,
-                    ],
-                    FaultProfile::WatchtowerHostile => vec![
-                        FaultCategory::Watchtower,
-                        FaultCategory::Watchtower,
-                        FaultCategory::Watchtower,
-                        FaultCategory::Chain,
-                        FaultCategory::Chain,
-                        FaultCategory::Storage,
-                        FaultCategory::Storage,
-                        FaultCategory::Crash,
-                        FaultCategory::Partition,
-                        FaultCategory::NetworkFrame,
-                        FaultCategory::Mailbox,
-                    ],
-                    FaultProfile::RelayCrashStorm => vec![
-                        FaultCategory::Crash,
-                        FaultCategory::Crash,
-                        FaultCategory::Crash,
-                        FaultCategory::Partition,
-                        FaultCategory::Partition,
-                        FaultCategory::Storage,
-                        FaultCategory::Storage,
-                        FaultCategory::NetworkFrame,
-                        FaultCategory::NetworkFrame,
-                        FaultCategory::Mailbox,
-                        FaultCategory::Chain,
-                        FaultCategory::Watchtower,
-                    ],
-                    FaultProfile::ChainReorgStress => vec![
-                        FaultCategory::Chain,
-                        FaultCategory::Chain,
-                        FaultCategory::Chain,
-                        FaultCategory::Watchtower,
-                        FaultCategory::Watchtower,
-                        FaultCategory::Crash,
-                        FaultCategory::Crash,
-                        FaultCategory::Partition,
-                        FaultCategory::Storage,
-                        FaultCategory::NetworkFrame,
-                        FaultCategory::Mailbox,
-                    ],
-                };
-                weighted_deck.shuffle(&mut self.rng);
-                let mut deck = Vec::with_capacity(7);
-                for cat in weighted_deck {
-                    if !deck.contains(&cat) {
-                        deck.push(cat);
-                    }
+                // True weighted sampling without replacement honoring full Groce `groce_weights`
+                // multiplied by the seed's `FaultProfile` weights.
+                let mut remaining: Vec<(FaultCategory, u64)> = DECK_CATS
+                    .into_iter()
+                    .filter(|&cat| self.category_enabled(cat))
+                    .map(|cat| (cat, self.groce_weights[cat.index()] * profile_weight(cat)))
+                    .collect();
+                let mut deck = Vec::with_capacity(remaining.len());
+                while !remaining.is_empty() {
+                    let weights: Vec<u64> = remaining.iter().map(|&(_, w)| w).collect();
+                    let pick = self.rng.choose_weighted(&weights);
+                    deck.push(remaining.swap_remove(pick).0);
                 }
                 // Prefer categories not currently active so concurrent faults span diverse
                 // failure domains, while allowing non-Balanced profiles to stack their signature
@@ -2315,7 +2335,7 @@ impl Chaos {
                     FaultProfile::RelayCrashStorm => Some(FaultCategory::Crash),
                     FaultProfile::ChainReorgStress => Some(FaultCategory::Chain),
                 }
-                .filter(|_| self.rng.random_bool(0.40));
+                .filter(|_| self.rng.random_ratio(2, 5));
                 let mut ordered = Vec::with_capacity(deck.len());
                 if let Some(primary) = primary_stack {
                     if deck.contains(&primary) {
@@ -2354,6 +2374,7 @@ impl Chaos {
             (1, 10)
         };
         if self.launched > 1
+            && self.category_enabled(FaultCategory::Storage)
             && self
                 .storage_chaos_rng
                 .as_mut()
@@ -2365,6 +2386,7 @@ impl Chaos {
         }
 
         if self.launched > 0
+            && self.category_enabled(FaultCategory::NetworkFrame)
             && self
                 .adversarial_rng
                 .as_mut()
@@ -2375,13 +2397,21 @@ impl Chaos {
             return Ok(());
         }
 
-        let action = if self.launched == 0 {
-            // Even a short startup exercises recovery.
+        let action = if self.launched == 0 && self.category_enabled(FaultCategory::Crash) {
+            // Even a short startup exercises recovery when Crash is enabled.
             0
         } else {
             self.rng.random_range(0..=4)
         };
-        let _ = self.launch_legacy_action(action, harness, coverage, now)?;
+        let action_cat = match action {
+            0 | 1 => FaultCategory::Crash,
+            2 => FaultCategory::Partition,
+            3 => FaultCategory::NetworkFrame,
+            _ => FaultCategory::Mailbox,
+        };
+        if self.category_enabled(action_cat) {
+            let _ = self.launch_legacy_action(action, harness, coverage, now)?;
+        }
         Ok(())
     }
 
@@ -2508,7 +2538,7 @@ impl Chaos {
                 let length = delay_ms * 3;
                 // 50% target an individual child actor (e.g. ChannelActor) so sibling channels
                 // keep progressing while one actor stalls; 50% target the whole NetworkActor.
-                let child_target = if self.rng.random_bool(0.5) {
+                let child_target = if self.rng.random_ratio(1, 2) {
                     let nodes = harness.nodes.borrow();
                     let mut children: Vec<_> = nodes[node]
                         .node
@@ -2592,9 +2622,9 @@ impl Chaos {
                 .payment_wave
                 .as_ref()
                 .is_some_and(|w| !w.tcp_chunking_fired);
-        let sample_chunk_size = |rng: &mut StdRng| {
+        let sample_chunk_size = |rng: &mut SimPrng| {
             // 50% header-splitting (1..=3 bytes splits the 4-byte length prefix), 50% body-splitting.
-            if rng.random_bool(0.5) {
+            if rng.random_ratio(1, 2) {
                 rng.random_range(1..=3)
             } else {
                 rng.random_range(5..=29)
@@ -3107,12 +3137,12 @@ impl Chaos {
         let Some(rng) = &mut self.storage_chaos_rng else {
             return Ok(false);
         };
-        let sqlite_prob = if self.profile == FaultProfile::WatchtowerHostile {
-            0.25
+        let sqlite_num = if self.profile == FaultProfile::WatchtowerHostile {
+            1u32
         } else {
-            0.5
+            2u32
         };
-        if rng.random_bool(sqlite_prob) && !server_candidates.is_empty() {
+        if rng.random_ratio(sqlite_num, 4) && !server_candidates.is_empty() {
             let server = server_candidates
                 .into_iter()
                 .choose(rng)
@@ -3130,7 +3160,7 @@ impl Chaos {
             let wt_batch = if matches!(
                 wt_fault,
                 DiskFault::Busy | DiskFault::Locked | DiskFault::ReadIo
-            ) || rng.random_bool(0.5)
+            ) || rng.random_ratio(1, 2)
             {
                 None
             } else {
@@ -3170,7 +3200,7 @@ impl Chaos {
         // ~20% of external watchtower draws inject a sustained TCP partition (bidirectional or
         // one-way) between the node and its external watchtower server.
         if rng.random_ratio(1, 5) {
-            let one_way = rng.random_bool(0.5);
+            let one_way = rng.random_ratio(1, 2);
             let length = rng.random_range(150..=400);
             harness.note(format_args!(
                 "chaos tower-partition {} one_way={one_way} duration={length}ms",
@@ -3320,7 +3350,7 @@ impl Chaos {
             .as_ref()
             .is_some_and(|w| !w.read_io_fired);
         let disk_fault = if need_read_io
-            || (self.profile == FaultProfile::RelayCrashStorm && rng.random_bool(0.5))
+            || (self.profile == FaultProfile::RelayCrashStorm && rng.random_ratio(1, 2))
         {
             DiskFault::ReadIo
         } else {
@@ -3462,7 +3492,7 @@ impl Chaos {
         let Some((hub, incident)) = candidates.into_iter().choose(rng) else {
             return Ok(false);
         };
-        let one_way = rng.random_bool(0.5);
+        let one_way = rng.random_ratio(1, 2);
         let length = rng.random_range(120..=360);
         let ends = now + Duration::from_millis(length);
         harness.note(format_args!(
@@ -3471,7 +3501,7 @@ impl Chaos {
             incident.len()
         ));
         coverage.arm("chaos:eclipse-partition");
-        let inbound_eclipse = one_way && rng.random_bool(0.5);
+        let inbound_eclipse = one_way && rng.random_ratio(1, 2);
         for (idx, (a, b)) in incident.into_iter().enumerate() {
             let peer = if a == hub { b } else { a };
             let (from, to) = if inbound_eclipse {
@@ -3579,7 +3609,7 @@ impl Chaos {
         let Some((a, b, bridge)) = candidates.into_iter().choose(rng) else {
             return Ok(false);
         };
-        let one_way = rng.random_bool(0.5);
+        let one_way = rng.random_ratio(1, 2);
         let (from, to) = if rng.random() { (a, b) } else { (b, a) };
         let length = rng.random_range(250..=500);
         harness.note(format_args!(
@@ -3662,8 +3692,8 @@ impl Chaos {
         let (fault, label, length): (Fault, &'static str, u64) = match choice {
             0 => {
                 let delay_ms = rng.random_range(25..=250);
-                let out_of_order = rng.random_bool(0.5);
-                let persistent = rng.random_bool(0.35);
+                let out_of_order = rng.random_ratio(1, 2);
+                let persistent = rng.random_ratio(7, 20);
                 let matcher = if bidirectional_busy {
                     FrameMatcher::any()
                 } else {
@@ -4134,7 +4164,7 @@ fn find_online_channel(harness: &Harness, from: usize, to: usize) -> Option<(Has
 }
 
 fn build_protocol_fuzz_burst(
-    rng: &mut StdRng,
+    rng: &mut SimPrng,
     channel_id: Hash256,
     nonce_json: &Value,
 ) -> Result<Vec<InjectedWireAction>> {

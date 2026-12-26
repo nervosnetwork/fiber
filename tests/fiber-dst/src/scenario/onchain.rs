@@ -1470,7 +1470,7 @@ impl Driver {
         parent_tx_hash: Hash256,
         parent_witness_body: &[u8],
         preimage: Hash256,
-        rng: &mut rand::rngs::StdRng,
+        rng: &mut impl rand::Rng,
     ) -> Result<Hash256> {
         use ckb_types::bytes::Bytes as CkbBytes;
         use ckb_types::core::{Capacity, TransactionBuilder};
@@ -1479,7 +1479,6 @@ impl Driver {
         use fnn::ckb::contracts::{get_cell_deps_sync, get_script_by_contract, Contract};
         use fnn::fiber::channel::XUDT_COMPATIBLE_WITNESS;
         use fnn::utils::tx::compute_tx_message;
-        use rand::Rng as _;
 
         let parent_tx = self
             .runtime

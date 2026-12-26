@@ -577,15 +577,19 @@ impl Driver {
             "PR #1798 #9: EvictTenant succeeded while HostedTenantRpcContext lease was still held!"
         );
 
-        // If we have >= 3 tenants (with max_active_tenants = 2), hold leases on BOTH active
-        // tenants and verify a 3rd tenant arriving at capacity cannot evict either mid-RPC.
+        // If we have >= 3 tenants (with max_active_tenants = tenant_ids.len() - 1), hold leases
+        // on ALL `max_active_tenants` active slots (`t0` + `tenant_ids[2..]`) and verify cold `t1`
+        // arriving at capacity cannot evict any leased tenant mid-RPC.
         if tenant_ids.len() >= 3 {
             let t1 = tenant_ids[1].clone();
-            let t2 = tenant_ids[2].clone();
-            let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(t2.clone(), reply))?;
-            self.wait_tenant_idle(&t2)?;
-            let leased_ctx2 =
-                self.lsp_call(|reply| LspServiceMessage::GetTenantRpcContext(t2.clone(), reply))?;
+            let mut extra_leases = Vec::new();
+            for extra_id in &tenant_ids[2..] {
+                let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(extra_id.clone(), reply))?;
+                self.wait_tenant_idle(extra_id)?;
+                let ctx = self
+                    .lsp_call(|reply| LspServiceMessage::GetTenantRpcContext(extra_id.clone(), reply))?;
+                extra_leases.push(ctx);
+            }
             for _ in 0..5 {
                 self.step()?;
             }
@@ -595,9 +599,9 @@ impl Driver {
                 ensure_t1_blocked.is_err(),
                 "PR #1798 #9: EnsureTenant({t1}) evicted a tenant holding an active HostedTenantRpcContext lease!"
             );
-            // Release t2's lease while keeping t0's lease: t1 must now activate by evicting t2,
-            // leaving leased t0 Active!
-            drop(leased_ctx2);
+            // Release ONE extra tenant's lease while keeping t0's lease: t1 must now activate by
+            // evicting the unleased tenant, leaving leased t0 Active!
+            let _ = extra_leases.pop();
             let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(t1.clone(), reply))?;
             let statuses = self.lsp_call(LspServiceMessage::ListTenants)?;
             let t0_active = statuses.iter().any(|s| {
@@ -608,6 +612,7 @@ impl Driver {
                 t0_active,
                 "PR #1798 #9: leased tenant {t0} was evicted when cold tenant {t1} activated!"
             );
+            drop(extra_leases);
         }
 
         // Drop the lease: now t0 can be evicted cleanly!
@@ -2002,9 +2007,10 @@ impl Driver {
         self.wait_lsp_ready()?;
         self.sync_lsp_trampoline_gossip(public_nodes)?;
 
-        let mut tenant_ids = Vec::new();
-        let mut tenant_channels = Vec::new();
-        for wallet in 0..3 {
+        let wallet_count = self.runtime.wallets.borrow().len();
+        let mut tenant_ids = Vec::with_capacity(wallet_count);
+        let mut tenant_channels = Vec::with_capacity(wallet_count);
+        for wallet in 0..wallet_count {
             self.wait_wallet_online(wallet)?;
             if wallet == 0 {
                 self.wallet_rpc(wallet)
@@ -2047,41 +2053,56 @@ impl Driver {
         })?;
         self.wait_tenant_channel_online(&tenant_ids[0], secondary_channel_0)?;
 
-        // Open SDK-1's hosted channel (fills active tenant slots 2/2).
+        // Open SDK-1's hosted channel.
         let ch1 = self.wallet_call(1, |reply| WalletCommand::OpenChannel {
             funding_amount: TENANT_FUNDING_AMOUNT,
             reply,
         })?;
         self.wait_tenant_channel_online(&tenant_ids[1], ch1)?;
 
-        // LSP-02: with max_active_tenants=2 occupied by idle SDK-0 and SDK-1, touching SDK-0
-        // makes SDK-1 LRU so EnsureTenant(SDK-2) automatically evicts SDK-1 and opens ch2, then
-        // touching SDK-0 and EnsureTenant(SDK-1) automatically evicts SDK-2 cleanly.
-        self.wait_tenant_idle(&tenant_ids[0])?;
-        self.wait_tenant_idle(&tenant_ids[1])?;
-        let _ =
-            self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[0].clone(), reply))?;
-        let _ =
-            self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[2].clone(), reply))?;
-        let ch2 = self.wallet_call(2, |reply| WalletCommand::OpenChannel {
-            funding_amount: TENANT_FUNDING_AMOUNT,
-            reply,
-        })?;
-        self.wait_tenant_channel_online(&tenant_ids[2], ch2)?;
-        self.wait_tenant_idle(&tenant_ids[2])?;
+        tenant_channels.push(ch0_primary);
+        tenant_channels.push(ch1);
+
+        // Open hosted channels for all remaining wallets (`2..wallet_count`), saturating
+        // `max_active_tenants = wallet_count - 1` and exercising automatic LRU eviction cleanly.
+        for wallet in 2..wallet_count {
+            for prev_id in tenant_ids.iter().take(wallet) {
+                self.wait_tenant_idle(prev_id)?;
+            }
+            let _ = self.lsp_call(|reply| {
+                LspServiceMessage::EnsureTenant(tenant_ids[0].clone(), reply)
+            })?;
+            let _ = self.lsp_call(|reply| {
+                LspServiceMessage::EnsureTenant(tenant_ids[wallet].clone(), reply)
+            })?;
+            let ch = self.wallet_call(wallet, |reply| WalletCommand::OpenChannel {
+                funding_amount: TENANT_FUNDING_AMOUNT,
+                reply,
+            })?;
+            self.wait_tenant_channel_online(&tenant_ids[wallet], ch)?;
+            self.wait_tenant_idle(&tenant_ids[wallet])?;
+            tenant_channels.push(ch);
+        }
+
+        // Restore all non-SDK-2 tenants (`0`, `1`, and `3..wallet_count`) active so all
+        // `max_active_tenants` slots are filled and `SDK-2` starts Cold for downstream probes.
         let _ =
             self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[0].clone(), reply))?;
         let _ =
             self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[1].clone(), reply))?;
+        for extra_id in tenant_ids.iter().take(wallet_count).skip(3) {
+            let _ = self.lsp_call(|reply| {
+                LspServiceMessage::EnsureTenant(extra_id.clone(), reply)
+            })?;
+        }
         self.wait_tenant_channel_online(&tenant_ids[1], ch1)?;
 
-        tenant_channels.push(ch0_primary);
-        tenant_channels.push(ch1);
-        tenant_channels.push(ch2);
-
         self.runtime.note(format_args!(
-            "random LSP {} bootstrapped {} public peers and 3 SDK wallets (max_active_tenants=2, SDK-0 dual-channel)",
-            NAMES[lsp_node], public_nodes
+            "random LSP {} bootstrapped {} public peers and {} SDK wallets (max_active_tenants={}, SDK-0 dual-channel)",
+            NAMES[lsp_node],
+            public_nodes,
+            wallet_count,
+            wallet_count.saturating_sub(1)
         ));
         Ok(RandomLspState {
             lsp_node,
@@ -4058,12 +4079,19 @@ impl Driver {
                 break;
             }
         }
-        // LSP-02: always exercise automatic LRU eviction of idle SDK-1 when SDK-0 & SDK-1 occupy
-        // both active slots, even if depleted public mesh liquidity skipped the buffered payment.
-        self.wait_tenant_idle(&tenant_ids[0])?;
-        self.wait_tenant_idle(&tenant_ids[1])?;
+        // LSP-02: always exercise automatic LRU eviction of idle SDK-1 when all
+        // `max_active_tenants = tenant_ids.len() - 1` non-SDK-2 slots are occupied and idle,
+        // even if depleted public mesh liquidity skipped the buffered payment.
         let _ =
-            self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[0].clone(), reply))?;
+            self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[1].clone(), reply))?;
+        self.wait_tenant_idle(&tenant_ids[1])?;
+        for (idx, tid) in tenant_ids.iter().enumerate() {
+            if idx == 1 || idx == 2 {
+                continue;
+            }
+            let _ = self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tid.clone(), reply))?;
+            self.wait_tenant_idle(tid)?;
+        }
         let _ =
             self.lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[2].clone(), reply))?;
         self.assert_all_cold_tenants_channels_offline()?;

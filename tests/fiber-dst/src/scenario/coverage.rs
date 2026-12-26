@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 
-use super::{Driver, CLOCK_OFFSET_MS, DRIVER_ELAPSED_MS, NODE_CLOCK_SKEW_MS, RUNTIME_NODE_MAP};
+use super::{Driver, CLOCK_OFFSET_MS, DRIVER_ELAPSED_MS, NODE_CLOCKS, RUNTIME_NODE_MAP};
 use crate::harness::{Harness, HarnessOptions};
 use crate::host::Trace;
 use crate::oracle::{
@@ -16,7 +16,7 @@ impl Drop for ResetClock {
         CLOCK_OFFSET_MS.set(0);
         DRIVER_ELAPSED_MS.set(0);
         RUNTIME_NODE_MAP.with_borrow_mut(|nodes| nodes.clear());
-        NODE_CLOCK_SKEW_MS.with_borrow_mut(|skew| skew.clear());
+        NODE_CLOCKS.with_borrow_mut(|clocks| clocks.clear());
     }
 }
 
@@ -79,11 +79,14 @@ pub fn run_coverage_fixture(name: &str, seed: u64) -> Result<Option<RunOutput>> 
                 HarnessOptions {
                     duration: std::time::Duration::from_secs(180),
                     tcp_capacity: None,
+                    min_message_latency: None,
+                    max_message_latency: None,
                     tower_mode,
                     funding_timeout_seconds: None,
                     store_channel_cache_capacity: None,
                     disk_backed_storage: false,
                     diversify_node_config: false,
+                    fiber_overrides: None,
                     lsp: None,
                 },
                 (name == "shared-watchtower-contention").then_some(0),

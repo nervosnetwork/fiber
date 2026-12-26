@@ -34,11 +34,14 @@ use super::{
     Driver, FUNDING_AMOUNT, PHASE_TICKS, TICK,
 };
 
+pub(crate) mod config;
 mod ledger;
 pub(super) mod random;
 mod random_probes;
 #[cfg(test)]
 mod random_tests;
+pub(crate) mod workload;
+pub(crate) use config::{SwarmConfig, SwarmFiberOverrides};
 use ledger::Ledger;
 
 const RELAY_FEE_PPM: u128 = 1_000;
@@ -496,17 +499,17 @@ impl InWaveChaosScheduler {
 
         // 2. In-wave multi-node asymmetric clock skew + mid-flight NTP jump (kept within
         //    gossip's 60s future-timestamp drift bound so peers aren't permanently banned;
-        //    extreme ±10..15min skew is exercised in `extreme-clock-skew-eclipse-conflicting-rpc`).
+        //    preserves continuous `NodeSimClock` profiles on nodes that already carry one).
         if !self.clock_skew_applied && tick >= 4 && in_flight > 0 {
             self.clock_skew_applied = true;
             let n = driver.runtime.peers.len();
             if n >= 2 {
                 let a = self.rng.random_range(0..n);
                 let b = (a + 1) % n;
-                if driver.runtime.lsp_node != Some(a) {
+                if driver.runtime.lsp_node != Some(a) && !driver.has_continuous_node_clock(a) {
                     driver.set_node_clock_skew(a, 20_000);
                 }
-                if driver.runtime.lsp_node != Some(b) {
+                if driver.runtime.lsp_node != Some(b) && !driver.has_continuous_node_clock(b) {
                     driver.set_node_clock_skew(b, -20_000);
                 }
             }
@@ -515,7 +518,7 @@ impl InWaveChaosScheduler {
             let n = driver.runtime.peers.len();
             if n >= 2 {
                 let a = self.rng.random_range(0..n);
-                if driver.runtime.lsp_node != Some(a) {
+                if driver.runtime.lsp_node != Some(a) && !driver.has_continuous_node_clock(a) {
                     let jump = if self.rng.random() { 15_000 } else { -15_000 };
                     driver.set_node_clock_skew(a, jump);
                 }
@@ -2281,8 +2284,8 @@ impl Driver {
     fn prepare_payments(
         &mut self,
         orders: impl IntoIterator<Item = Order>,
-        invoices: &mut StdRng,
-        ledger: &mut Ledger<'_>,
+        invoices: &mut impl Rng,
+        ledger: &mut Ledger,
     ) -> Result<Vec<Payment>> {
         let mut payments = Vec::new();
         for order in orders {
@@ -2291,55 +2294,64 @@ impl Driver {
                     Ok(s.runtime.node_available(order.to).then_some(()))
                 })?;
             }
-            let preimage = Hash256::from(invoices.random::<[u8; 32]>());
-            let key = Privkey::from([(order.to + 1) as u8; 32]);
-            let is_manual_hold = order.hold.is_some();
-            if order.amountless {
-                self.coverage.hit("chaos_wave_amountless_invoice");
-                if order.kind == Kind::Mpp {
-                    self.coverage.hit("chaos_wave_amountless_mpp_invoice");
-                }
-            }
-            let mut builder = InvoiceBuilder::new(Currency::Fibd)
-                .amount((!order.amountless).then_some(order.amount))
-                .payment_secret(Hash256::from(invoices.random::<[u8; 32]>()))
-                .payee_pub_key(self.runtime.peers[order.to].into())
-                .allow_mpp(order.kind == Kind::Mpp);
-            builder = if is_manual_hold {
-                let payment_hash: Hash256 = order.hash_algorithm.hash(preimage).into();
-                builder.payment_hash(payment_hash)
-            } else {
-                builder.payment_preimage(preimage)
-            }
-            .hash_algorithm(order.hash_algorithm);
-            if order.hash_algorithm == HashAlgorithm::Sha256 {
-                self.coverage.hit("swarm_variant_sha256");
-            }
-            let invoice = builder
-                .build_with_sign(|message| SECP256K1.sign_ecdsa_recoverable(message, &key.0))?;
-            let hash = *invoice.payment_hash();
-            self.runtime.nodes.borrow()[order.to]
-                .node
-                .as_ref()
-                .context("payee offline while preparing workload")?
-                .store
-                .insert_invoice(invoice.clone(), (!is_manual_hold).then_some(preimage))?;
-            ledger.register(hash, order.from, order.to, order.amount)?;
-            payments.push(Payment {
-                order,
-                hash,
-                preimage: is_manual_hold.then_some(preimage),
-                invoice: invoice.to_string(),
-                admission: Admission::Scheduled,
-                hold_state: if is_manual_hold {
-                    HoldState::WaitingReceived
-                } else {
-                    HoldState::None
-                },
-                hold_reply: None,
-            });
+            payments.push(self.prepare_payment_unchecked(order, invoices, ledger)?);
         }
         Ok(payments)
+    }
+
+    fn prepare_payment_unchecked(
+        &mut self,
+        order: Order,
+        invoices: &mut impl Rng,
+        ledger: &mut Ledger,
+    ) -> Result<Payment> {
+        let preimage = Hash256::from(invoices.random::<[u8; 32]>());
+        let key = Privkey::from([(order.to + 1) as u8; 32]);
+        let is_manual_hold = order.hold.is_some();
+        if order.amountless {
+            self.coverage.hit("chaos_wave_amountless_invoice");
+            if order.kind == Kind::Mpp {
+                self.coverage.hit("chaos_wave_amountless_mpp_invoice");
+            }
+        }
+        let mut builder = InvoiceBuilder::new(Currency::Fibd)
+            .amount((!order.amountless).then_some(order.amount))
+            .payment_secret(Hash256::from(invoices.random::<[u8; 32]>()))
+            .payee_pub_key(self.runtime.peers[order.to].into())
+            .allow_mpp(order.kind == Kind::Mpp);
+        builder = if is_manual_hold {
+            let payment_hash: Hash256 = order.hash_algorithm.hash(preimage).into();
+            builder.payment_hash(payment_hash)
+        } else {
+            builder.payment_preimage(preimage)
+        }
+        .hash_algorithm(order.hash_algorithm);
+        if order.hash_algorithm == HashAlgorithm::Sha256 {
+            self.coverage.hit("swarm_variant_sha256");
+        }
+        let invoice = builder
+            .build_with_sign(|message| SECP256K1.sign_ecdsa_recoverable(message, &key.0))?;
+        let hash = *invoice.payment_hash();
+        self.runtime.nodes.borrow()[order.to]
+            .node
+            .as_ref()
+            .context("payee offline while preparing workload")?
+            .store
+            .insert_invoice(invoice.clone(), (!is_manual_hold).then_some(preimage))?;
+        ledger.register(hash, order.from, order.to, order.amount)?;
+        Ok(Payment {
+            order,
+            hash,
+            preimage: is_manual_hold.then_some(preimage),
+            invoice: invoice.to_string(),
+            admission: Admission::Scheduled,
+            hold_state: if is_manual_hold {
+                HoldState::WaitingReceived
+            } else {
+                HoldState::None
+            },
+            hold_reply: None,
+        })
     }
 
     fn dispatch_hold_action(&mut self, payment: &mut Payment, action: HoldAction) -> Result<()> {
@@ -2417,7 +2429,7 @@ impl Driver {
         phase: &str,
         payments: &mut [Payment],
         faults: &mut [FaultWindow],
-        ledger: &mut Ledger<'_>,
+        ledger: &mut Ledger,
     ) -> Result<WaveResult> {
         self.drive_payment_wave_with_chaos(phase, payments, faults, ledger, None)
     }
@@ -2427,7 +2439,7 @@ impl Driver {
         phase: &str,
         payments: &mut [Payment],
         faults: &mut [FaultWindow],
-        ledger: &mut Ledger<'_>,
+        ledger: &mut Ledger,
         mut in_wave_chaos: Option<&mut InWaveChaosScheduler>,
     ) -> Result<WaveResult> {
         self.runtime.note(format_args!("swarm {phase} starts"));
@@ -3050,7 +3062,7 @@ impl Driver {
                 && in_flight >= 20
                 && tick.is_multiple_of(4)
             {
-                for edge in ledger.edges {
+                for edge in &ledger.edges {
                     for node in [edge.sender, edge.receiver] {
                         let Some(st) = self.runtime.channel(node, &edge.channel) else {
                             continue;

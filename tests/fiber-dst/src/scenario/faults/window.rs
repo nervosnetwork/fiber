@@ -1,5 +1,4 @@
 use anyhow::Result;
-use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::Rng;
 
@@ -16,7 +15,7 @@ pub(in crate::scenario) struct FaultWindow {
 }
 
 pub(in crate::scenario) fn schedule_fault_windows(
-    rng: &mut StdRng,
+    rng: &mut impl Rng,
     links: &[(usize, usize)],
     nodes: usize,
     slot_probability: i32,
