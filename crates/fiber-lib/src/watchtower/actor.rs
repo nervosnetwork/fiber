@@ -303,19 +303,24 @@ fn run_periodic_check<S>(
         rpc_url.clone(),
     );
     let channels = store.get_watch_channels_with_nodes();
-    let now_ms = crate::now_timestamp_as_millis_u64();
-    // Not the cells an opening put in its funding, nor those of this watchtower's own
-    // transactions still in the pool (`held_cells`).
-    if let Err(err) = crate::ckb::held_cells::lock_held(&mut cell_collector, now_ms) {
-        error!("Failed to lock held cells: {:?}", err);
-    }
-
     // One client for the round: building one loads the TLS root store, about 6 ms of CPU, and it
     // was built for every watched channel.
     let ckb_client = CkbRpcClient::with_builder(&rpc_url, |builder| {
         builder.timeout(CKB_RPC_TIMEOUT).no_proxy()
     })
     .expect("create ckb rpc client should not fail");
+    let now_ms = crate::now_timestamp_as_millis_u64();
+    // Release held fee cells of any watchtower transaction that is no longer in the mempool or
+    // canonical chain (for example after a 1-2 block reorg or pool eviction), so the watchtower
+    // can immediately re-sweep revoked commitments or pending settlements instead of stalling
+    // for `WATCHTOWER_HOLD_MS`.
+    reconcile_watchtower_held_cells(&ckb_client, now_ms);
+    // Not the cells an opening put in its funding, nor those of this watchtower's own
+    // transactions still in the pool (`held_cells`).
+    if let Err(err) = crate::ckb::held_cells::lock_held(&mut cell_collector, now_ms) {
+        error!("Failed to lock held cells: {:?}", err);
+    }
+
     for (channel_node_id, channel_data) in channels {
         let channel_id = channel_data.channel_id;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -491,7 +496,7 @@ fn check_watch_channel<S: WatchtowerStore>(
                                                                 None,
                                                             ) {
                                                                 Ok(tx_hash) => {
-                                                                    info!("Revocation tx: {:?} sent, tx_hash: {:?}", tx, tx_hash);
+                                                                    info!("Revocation tx sent, tx_hash: {:?}", tx_hash);
                                                                     hold_sent(&tx, cell_collector);
                                                                 }
                                                                 Err(err) => {
@@ -1001,11 +1006,40 @@ pub(crate) fn expire_channel_external_signing_requests<S: WatchtowerStore>(
     );
 }
 
+/// Reconciles watchtower-held cells against current chain/mempool state, releasing holds for
+/// transactions that are neither in the mempool (`Pending`/`Proposed`) nor `Committed` on chain.
+fn reconcile_watchtower_held_cells(ckb_client: &CkbRpcClient, now_ms: u64) {
+    for tx_hash in crate::ckb::held_cells::watchtower_held_tx_hashes(now_ms) {
+        match ckb_client.get_transaction(tx_hash.into()) {
+            Ok(Some(resp))
+                if matches!(
+                    resp.tx_status.status,
+                    Status::Pending | Status::Proposed | Status::Committed
+                ) => {}
+            Ok(_) => {
+                info!(
+                    %tx_hash,
+                    "Watchtower transaction no longer on chain or in pool; releasing held cells"
+                );
+                crate::ckb::held_cells::release_for_watchtower_tx(tx_hash);
+            }
+            Err(err) => {
+                debug!(
+                    %tx_hash,
+                    "Failed to query watchtower transaction status while reconciling held cells: {:?}",
+                    err
+                );
+            }
+        }
+    }
+}
+
 /// Holds the cells `tx` spends (`held_cells`), and locks them in `cell_collector` for the rest of
 /// this round.
 fn hold_sent(tx: &TransactionView, cell_collector: &mut dyn CellCollector) {
     let cells: Vec<OutPoint> = tx.input_pts_iter().collect();
-    crate::ckb::held_cells::hold_for_watchtower(
+    crate::ckb::held_cells::hold_for_watchtower_tx(
+        tx.hash().into(),
         cells.iter().cloned(),
         crate::now_timestamp_as_millis_u64(),
     );
@@ -1383,7 +1417,7 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                             let is_local_signer = channel_data.local_settlement_key.is_some();
                             match ckb_client.send_transaction(tx.data().into(), None) {
                                 Ok(tx_hash) => {
-                                    info!("Settlement tx: {:?} sent, tx_hash: {:#x}", tx, tx_hash);
+                                    info!("Settlement tx sent, tx_hash: {:#x}", tx_hash);
                                     if is_local_signer {
                                         hold_sent(&tx, cell_collector);
                                     } else {
@@ -1412,7 +1446,8 @@ fn try_settle_commitment_tx<S: WatchtowerStore>(
                                             );
                                             error!(
                                                 "Failed to send settlement tx: {:?}, error: {:?}",
-                                                tx, err
+                                                tx.hash(),
+                                                err
                                             );
                                         }
                                     } else {
@@ -1839,7 +1874,8 @@ fn handle_external_settlement_send_error<S: WatchtowerStore>(
                 );
                 error!(
                     "Failed to send settlement tx (-301): {:?}, error: {:?}",
-                    tx, err
+                    tx.hash(),
+                    err
                 );
                 return;
             };
@@ -1992,7 +2028,8 @@ fn handle_external_settlement_send_error<S: WatchtowerStore>(
                             );
                             error!(
                                 "Failed to send settlement tx (-301): {:?}, error: {:?}",
-                                tx, err
+                                tx.hash(),
+                                err
                             );
                         }
                     }
@@ -2011,7 +2048,11 @@ fn handle_external_settlement_send_error<S: WatchtowerStore>(
                 failed_raw.as_slice(),
                 now_ms,
             );
-            error!("Failed to send settlement tx: {:?}, error: {:?}", tx, err);
+            error!(
+                "Failed to send settlement tx: {:?}, error: {:?}",
+                tx.hash(),
+                err
+            );
         }
         _ => {
             // Retryable RPC error (e.g. PoolIsFull / MaxAncestorsCountLimit / Immature /
@@ -2654,12 +2695,21 @@ fn build_settlement_tx<S: WatchtowerStore>(
     let is_udt_channel = channel_data.funding_udt_type_script.is_some();
     let self_fundable_min =
         fiber_types::watchtower::EXTERNAL_SELF_FUNDABLE_CKB_MIN_CAPACITY as u128;
-    // Rank eligible TLC candidates for externally funded channels so a wallet without spare cells
-    // can claim a self-fundable CKB preimage payout (>= 61 CKB + fee buffer) instead of starving
-    // behind a smaller or timeout TLC that requires an auxiliary wallet input.
-    let tlc_candidate_priority = |with_preimage: bool, amount: u128| -> (bool, u128) {
-        let self_fundable = !is_udt_channel && with_preimage && amount >= self_fundable_min;
-        (self_fundable, amount)
+    // Rank eligible TLC candidates so raced preimage claims always outrank non-raced timeouts
+    // (earliest expiry first), while preserving self-fundable CKB priority for externally funded
+    // channels so a wallet without spare cells does not starve behind a smaller or timeout TLC.
+    let tlc_candidate_priority = |with_preimage: bool,
+                                  expiry: u64,
+                                  amount: u128|
+     -> (bool, bool, std::cmp::Reverse<u64>, u128) {
+        let self_fundable =
+            external_signer && !is_udt_channel && with_preimage && amount >= self_fundable_min;
+        (
+            self_fundable,
+            with_preimage,
+            std::cmp::Reverse(expiry),
+            amount,
+        )
     };
     let is_unlock_pending = |base_settlement_witness: &[u8], unlock: &Unlock| -> bool {
         let Some(ext) = existing_external_state.as_ref() else {
@@ -2733,7 +2783,9 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 if !local_balance_unsettled && our_slot != [0u8; 20] {
                     return Ok(None);
                 }
-                two_parties_all_settled = local_balance_unsettled && other_slot == [0u8; 20];
+                two_parties_all_settled = local_balance_unsettled
+                    && other_slot == [0u8; 20]
+                    && sw.pending_htlcs.is_empty();
                 if two_parties_all_settled {
                     (
                         Unlock {
@@ -2750,7 +2802,8 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     let mut pending_tlcs_count = sw.pending_htlcs.len();
                     let mut all_tlcs_expired = true;
                     let mut unlock_option: Option<(Unlock, u128, Option<Privkey>)> = None;
-                    let mut best_priority: Option<(bool, u128)> = None;
+                    let mut best_priority: Option<(bool, bool, std::cmp::Reverse<u64>, u128)> =
+                        None;
                     for (i, tlc) in sw.pending_htlcs.iter().enumerate() {
                         let expiry = match tlc.absolute_expiry() {
                             Some(expiry) => expiry,
@@ -2799,11 +2852,8 @@ fn build_settlement_tx<S: WatchtowerStore>(
                             None
                         };
                         if let Some(cand) = candidate {
-                            if !external_signer {
-                                unlock_option = Some(cand);
-                                break;
-                            }
-                            let priority = tlc_candidate_priority(cand.0.with_preimage, cand.1);
+                            let priority =
+                                tlc_candidate_priority(cand.0.with_preimage, expiry, cand.1);
                             if best_priority.is_none_or(|best| priority > best) {
                                 best_priority = Some(priority);
                                 unlock_option = Some(cand);
@@ -2817,7 +2867,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                         && local_balance_unsettled
                         && all_tlcs_expired
                         && our_balance_amount >= self_fundable_min
-                        && (best_priority.is_none_or(|(self_fundable, _)| !self_fundable)
+                        && (best_priority.is_none_or(|(self_fundable, _, _, _)| !self_fundable)
                             || unlock_option.as_ref().is_some_and(
                                 |(cand_unlock, cand_amount, _)| {
                                     our_balance_amount > *cand_amount
@@ -2876,7 +2926,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 Option<Privkey>,
                 EpochNumberWithFraction,
             )> = None;
-            let mut best_priority: Option<(bool, u128)> = None;
+            let mut best_priority: Option<(bool, bool, std::cmp::Reverse<u64>, u128)> = None;
             for (i, tlc) in settlement_data.tlcs.iter().enumerate() {
                 if current_time <= tlc.expiry {
                     all_tlcs_expired = false;
@@ -2945,11 +2995,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     }
                 };
                 if let Some(cand) = candidate {
-                    if !external_signer {
-                        unlock_option = Some(cand);
-                        break;
-                    }
-                    let priority = tlc_candidate_priority(cand.0.with_preimage, cand.1);
+                    let priority = tlc_candidate_priority(cand.0.with_preimage, tlc.expiry, cand.1);
                     if best_priority.is_none_or(|best| priority > best) {
                         best_priority = Some(priority);
                         unlock_option = Some(cand);
@@ -2970,7 +3016,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
                 && full_delay_matured
                 && all_tlcs_expired
                 && settlement_data.local_amount >= self_fundable_min
-                && (best_priority.is_none_or(|(self_fundable, _)| !self_fundable)
+                && (best_priority.is_none_or(|(self_fundable, _, _, _)| !self_fundable)
                     || unlock_option
                         .as_ref()
                         .is_some_and(|(cand_unlock, cand_amount, _, _)| {
