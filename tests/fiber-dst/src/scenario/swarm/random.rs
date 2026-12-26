@@ -1738,6 +1738,7 @@ impl Driver {
     /// suppresses faults on this isolated scratch disk.
     fn run_storage_corruption_fail_closed_probe(&mut self, seed: u64) -> Result<()> {
         use crate::sqlite_vfs::{allow_faults_for_standalone_disk, DiskFault, SimulatedDisk};
+        use fiber_store::migration::{LATEST_DB_VERSION, MIGRATION_VERSION_KEY};
         use fiber_store::StorageBackend as _;
         use fnn::store::open_store_with_migration;
 
@@ -1759,8 +1760,9 @@ impl Driver {
                     Box::new(|_| {}),
                 )
                 .map_err(|e| anyhow::anyhow!("storage corruption probe open: {e}"))?;
+                store.put(MIGRATION_VERSION_KEY, LATEST_DB_VERSION.as_bytes());
                 for i in 0..16u8 {
-                    store.put([0xE0, i], sentinel_val);
+                    store.put([0xFA, i], sentinel_val);
                 }
             }
             let clean_snap = disk
@@ -1821,7 +1823,7 @@ impl Driver {
                 .map_err(|e| anyhow::anyhow!("reopen for PhantomWrite: {e}"))?;
                 disk.arm(DiskFault::PhantomWrite);
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    store.put([0xE1, 0x01], [0x55; 128]);
+                    store.put([0xFB, 0x01], [0x55; 128]);
                 }));
                 ensure!(
                     disk.hit() == Some(DiskFault::PhantomWrite),
@@ -1839,11 +1841,11 @@ impl Driver {
                 );
                 if let Ok(reopened) = after_phantom {
                     ensure!(
-                        reopened.get([0xE1, 0x01]).is_none(),
+                        reopened.get([0xFB, 0x01]).is_none(),
                         "PhantomWrite key unexpectedly persisted after dropped xWrite"
                     );
                     ensure!(
-                        reopened.get([0xE0, 7]).as_deref() == Some(sentinel_val.as_slice()),
+                        reopened.get([0xFA, 7]).as_deref() == Some(sentinel_val.as_slice()),
                         "PhantomWrite corrupted pre-existing synced sentinel key"
                     );
                 }
@@ -1865,7 +1867,7 @@ impl Driver {
                 .map_err(|e| anyhow::anyhow!("reopen for MisdirectPage: {e}"))?;
                 disk.arm(DiskFault::MisdirectPage);
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    store.put([0xE2, 0x01], [0xAA; 512]);
+                    store.put([0xFC, 0x01], [0xAA; 512]);
                 }));
                 ensure!(
                     disk.hit() == Some(DiskFault::MisdirectPage),
@@ -1878,7 +1880,7 @@ impl Driver {
                 {
                     Err(_) => {} // Fail-closed on corrupt DB/WAL: valid!
                     Ok(reopened) => {
-                        let key_absent = reopened.get([0xE2, 0x01]).is_none();
+                        let key_absent = reopened.get([0xFC, 0x01]).is_none();
                         let integrity = crate::sqlite_vfs::open_readonly_connection(&db_path)
                             .and_then(|c| {
                                 c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
@@ -1906,7 +1908,7 @@ impl Driver {
             )
             .map_err(|e| anyhow::anyhow!("verify restored store: {e}"))?;
             ensure!(
-                verified.get([0xE0, 7]).as_deref() == Some(sentinel_val.as_slice()),
+                verified.get([0xFA, 7]).as_deref() == Some(sentinel_val.as_slice()),
                 "DiskSnapshot restoration lost committed sentinel key"
             );
             Ok(())

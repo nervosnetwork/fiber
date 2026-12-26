@@ -87,17 +87,20 @@ pub fn is_legal_channel_transition(prev: ChannelState, next: ChannelState) -> bo
             ChannelState::ShuttingDown(_),
             ChannelState::ShuttingDown(_) | ChannelState::Stale | ChannelState::Closed(_),
         ) => true,
-        // Closed -> Closed must preserve the exact close-class bits and may only progress
-        // on-chain settlement flags forward (`WAITING -> WAITING|CONFIRMED -> settled`).
+        // Closed -> Closed must preserve the exact close-class once settled; while
+        // `WAITING_ONCHAIN_SETTLEMENT` is still active on both states, a competing force-close
+        // chain reorg may legitimately switch between live on-chain close classes
+        // (`UNCOOPERATIVE_LOCAL` <-> `UNCOOPERATIVE_REMOTE` / `COOPERATIVE`), never mixing with
+        // `ABANDONED`/`FUNDING_ABORTED` and never re-entering `WAITING_ONCHAIN_SETTLEMENT`.
         (ChannelState::Closed(old_flags), ChannelState::Closed(new_flags)) => {
+            let abort_mask = CloseFlags::ABANDONED | CloseFlags::FUNDING_ABORTED;
+            if (old_flags & abort_mask) != (new_flags & abort_mask) {
+                return false;
+            }
             let class_mask = CloseFlags::COOPERATIVE
                 | CloseFlags::UNCOOPERATIVE_LOCAL
                 | CloseFlags::UNCOOPERATIVE_REMOTE
-                | CloseFlags::ABANDONED
-                | CloseFlags::FUNDING_ABORTED;
-            if (old_flags & class_mask) != (new_flags & class_mask) {
-                return false;
-            }
+                | abort_mask;
             let old_wait = old_flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT);
             let new_wait = new_flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT);
             let old_conf = old_flags.contains(CloseFlags::ONCHAIN_SETTLEMENT_CONFIRMED);
@@ -109,6 +112,12 @@ pub fn is_legal_channel_transition(prev: ChannelState, next: ChannelState) -> bo
             }
             if old_wait && new_wait && old_conf && !new_conf {
                 return false;
+            }
+            if (old_flags & class_mask) != (new_flags & class_mask) {
+                // Only legal if BOTH states are still awaiting on-chain settlement (competing
+                // commitment reorg) and the new close class is non-empty.
+                let new_class = new_flags & class_mask;
+                return old_wait && new_wait && !new_class.is_empty();
             }
             true
         }
