@@ -135,6 +135,8 @@ impl MemFile {
     }
 }
 
+type TornWalWrite = (PathBuf, usize, Vec<u8>, Option<[u8; 32]>);
+
 #[derive(Default)]
 struct DiskState {
     in_memory: bool,
@@ -167,8 +169,9 @@ struct DiskState {
     pending_power_loss: Option<(bool, u64)>,
     /// Last partial `-wal` write produced by `DiskFault::TornWrite`, re-applied after
     /// `complete_power_loss` restores synced bytes so SQLite's real WAL recovery validates
-    /// and truncates the torn tail on reopen.
-    torn_wal_write: Option<(PathBuf, usize, Vec<u8>)>,
+    /// and truncates the torn tail on reopen. Carries an optional 32-byte unsynced WAL header
+    /// so fresh-WAL frame-0 torn writes (`wal.synced.is_none()`) are preserved too.
+    torn_wal_write: Option<TornWalWrite>,
     active_rw_handles: u32,
     enforce_exclusive_writer: bool,
 }
@@ -563,6 +566,11 @@ impl SimulatedDisk {
         });
     }
 
+    /// Return the currently armed fault (if any).
+    pub fn armed(&self) -> Option<DiskFault> {
+        lock(&self.0.state).armed
+    }
+
     /// Return the fault actually delivered to SQLite since the last `clear()`.
     pub fn hit(&self) -> Option<DiskFault> {
         lock(&self.0.state).hit
@@ -723,8 +731,23 @@ impl SimulatedDisk {
                 ..
             } = &mut *state;
             restore_synced_mem_files(mem_files, retired_shm_regions, &wal_path);
-            if let Some((path, offset, bytes)) = torn_wal_write.take() {
+            if let Some((path, offset, bytes, header)) = torn_wal_write.take() {
                 if offset >= 32 {
+                    if !mem_files.contains_key(&path) {
+                        if let Some(hdr) = header {
+                            let mut data = Vec::with_capacity(offset.saturating_add(bytes.len()));
+                            data.extend_from_slice(&hdr);
+                            mem_files.insert(
+                                path.clone(),
+                                MemFile {
+                                    is_wal: true,
+                                    synced: None,
+                                    data,
+                                    ..MemFile::default()
+                                },
+                            );
+                        }
+                    }
                     if let Some(wal) = mem_files.get_mut(&path) {
                         if wal.data.len() >= 32 {
                             let end = offset.saturating_add(bytes.len());
@@ -752,16 +775,27 @@ impl SimulatedDisk {
             ),
         };
         restore_synced_images(&self.0.path, &mut state.images, &wal_path)?;
-        if let Some((path, offset, bytes)) = state.torn_wal_write.take() {
-            if offset >= 32
-                && path.exists()
-                && std::fs::metadata(&path).is_ok_and(|m| m.len() >= 32)
-            {
+        if let Some((path, offset, bytes, header)) = state.torn_wal_write.take() {
+            if offset >= 32 {
                 use std::io::{Seek, SeekFrom, Write};
-                if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&path) {
-                    if f.seek(SeekFrom::Start(offset as u64)).is_ok() {
-                        let _ = f.write_all(&bytes);
-                        let _ = f.sync_all();
+                if !path.exists() {
+                    if let Some(hdr) = header {
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .open(&path)
+                        {
+                            let _ = f.write_all(&hdr);
+                        }
+                    }
+                }
+                if path.exists() && std::fs::metadata(&path).is_ok_and(|m| m.len() >= 32) {
+                    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&path) {
+                        if f.seek(SeekFrom::Start(offset as u64)).is_ok() {
+                            let _ = f.write_all(&bytes);
+                            let _ = f.sync_all();
+                        }
                     }
                 }
             }
@@ -1081,7 +1115,7 @@ unsafe extern "C" fn delete_file(
                 if state
                     .torn_wal_write
                     .as_ref()
-                    .is_some_and(|(p, _, _)| p == &path)
+                    .is_some_and(|(p, _, _, _)| p == &path)
                 {
                     state.torn_wal_write = None;
                 }
@@ -1477,7 +1511,11 @@ unsafe extern "C" fn write(
         }
         if is_torn && is_wal_path && bytes > 0 && offset >= 32 {
             let written = std::slice::from_raw_parts(data.cast::<u8>(), bytes as usize);
-            state.torn_wal_write = Some((tail.path.clone(), offset as usize, written.to_vec()));
+            let header = std::fs::read(&tail.path)
+                .ok()
+                .and_then(|b| b.get(..32).and_then(|s| <[u8; 32]>::try_from(s).ok()));
+            state.torn_wal_write =
+                Some((tail.path.clone(), offset as usize, written.to_vec(), header));
         }
         injected_error.unwrap_or(code)
     }
@@ -1507,7 +1545,7 @@ unsafe extern "C" fn truncate_file(file: *mut sqlite3_file, size: sqlite3_int64)
             && state
                 .torn_wal_write
                 .as_ref()
-                .is_some_and(|(p, _, _)| p == &tail.path)
+                .is_some_and(|(p, _, _, _)| p == &tail.path)
         {
             state.torn_wal_write = None;
         }
@@ -1570,7 +1608,7 @@ unsafe extern "C" fn sync(file: *mut sqlite3_file, _flags: c_int) -> c_int {
         if state
             .torn_wal_write
             .as_ref()
-            .is_some_and(|(p, _, _)| p == &tail.path)
+            .is_some_and(|(p, _, _, _)| p == &tail.path)
         {
             state.torn_wal_write = None;
         }
@@ -1820,7 +1858,7 @@ unsafe extern "C" fn mem_delete(
         }
         if torn_wal_write
             .as_ref()
-            .is_some_and(|(p, _, _)| p == &file_path)
+            .is_some_and(|(p, _, _, _)| p == &file_path)
         {
             *torn_wal_write = None;
         }
@@ -2107,7 +2145,12 @@ unsafe extern "C" fn mem_write(
     let src = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), write_len) };
     let is_wal = handle.is_wal;
     if is_torn && is_wal && write_len > 0 && start >= 32 {
-        state.torn_wal_write = Some((handle.path.clone(), start, src.to_vec()));
+        let header = state
+            .mem_files
+            .get(&handle.path)
+            .and_then(|f| f.data.get(..32))
+            .and_then(|s| <[u8; 32]>::try_from(s).ok());
+        state.torn_wal_write = Some((handle.path.clone(), start, src.to_vec(), header));
     }
     let mem_file = state
         .mem_files
@@ -2144,7 +2187,7 @@ unsafe extern "C" fn mem_truncate(file: *mut sqlite3_file, size: sqlite3_int64) 
     if state
         .torn_wal_write
         .as_ref()
-        .is_some_and(|(p, _, _)| p == &handle.path)
+        .is_some_and(|(p, _, _, _)| p == &handle.path)
     {
         state.torn_wal_write = None;
     }
@@ -2166,7 +2209,7 @@ unsafe extern "C" fn mem_sync(file: *mut sqlite3_file, _flags: c_int) -> c_int {
     if state
         .torn_wal_write
         .as_ref()
-        .is_some_and(|(p, _, _)| p == &handle.path)
+        .is_some_and(|(p, _, _, _)| p == &handle.path)
     {
         state.torn_wal_write = None;
     }

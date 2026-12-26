@@ -320,7 +320,8 @@ struct PaymentWave {
     batch_hits: [usize; 6],
     batch_cooldown_until: [Duration; 6],
     close_points: Vec<ProtocolPoint>,
-    post_expiry_bursts: usize,
+    hold_expire_bursts: usize,
+    onchain_sweep_bursts: usize,
     post_expiry_only_until: Option<Duration>,
     tcp_chunking_fired: bool,
     read_io_fired: bool,
@@ -511,7 +512,8 @@ impl Chaos {
             batch_hits: [0; 6],
             batch_cooldown_until: [Duration::ZERO; 6],
             close_points,
-            post_expiry_bursts: 0,
+            hold_expire_bursts: 0,
+            onchain_sweep_bursts: 0,
             post_expiry_only_until: None,
             tcp_chunking_fired: false,
             read_io_fired: false,
@@ -1418,7 +1420,11 @@ impl Chaos {
         let Some(wave) = self.payment_wave.as_mut() else {
             return Ok(());
         };
-        if wave.post_expiry_bursts >= 2 {
+        let burst_count = match kind {
+            PostExpiryBurstKind::HoldExpire => wave.hold_expire_bursts,
+            PostExpiryBurstKind::OnchainSweep => wave.onchain_sweep_bursts,
+        };
+        if burst_count >= 2 {
             return Ok(());
         }
         let now = harness.elapsed();
@@ -1476,7 +1482,7 @@ impl Chaos {
                             }
                             .inject(harness)?;
                             self.active.push(Active {
-                                target: Target::Node(idx),
+                                target: Target::Node(Self::resolve_watchtower_node(harness, idx)),
                                 ends: now + dur,
                                 fault: injection,
                                 label: "watchtower-sqlite",
@@ -1673,7 +1679,10 @@ impl Chaos {
         if armed_any {
             let burst_end = now + dur;
             if let Some(wave) = self.payment_wave.as_mut() {
-                wave.post_expiry_bursts += 1;
+                match kind {
+                    PostExpiryBurstKind::HoldExpire => wave.hold_expire_bursts += 1,
+                    PostExpiryBurstKind::OnchainSweep => wave.onchain_sweep_bursts += 1,
+                }
                 wave.post_expiry_only_until = Some(
                     wave.post_expiry_only_until
                         .map_or(burst_end, |prev| prev.max(burst_end)),

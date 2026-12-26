@@ -19,7 +19,7 @@ use fnn::fiber::channel::{ChannelActorState, ChannelActorStateStore};
 use fnn::fiber::graph::NetworkGraphStateStore;
 use fnn::fiber::payment::PaymentSessionExt;
 use fnn::fiber::{ChannelState, Hash256, PaymentStatus};
-use fnn::fiber_types::{CloseFlags, NodeId, ShuttingDownFlags, TlcErrorCode};
+use fnn::fiber_types::{CloseFlags, NodeId, TlcErrorCode};
 use fnn::invoice::{CkbInvoiceStatus, InvoiceStore, PreimageStore};
 use fnn::lsp::{LspPaymentDeliveryStatus, LspPaymentDeliveryStore, TenantId};
 use fnn::simulation;
@@ -1911,7 +1911,7 @@ fn audit_store_scope(
         Hash256,
         BTreeSet<fnn::fiber_types::PaymentSessionKey>,
     > = BTreeMap::new();
-    let cached_store = CachedChannelStore::new(store);
+    let cached_store = CachedChannelStore::from_preloaded(store, &all_channels);
     let mut effective_statuses: Vec<PaymentStatus> = Vec::with_capacity(all_sessions.len());
     for session in &all_sessions {
         let eff = session.effective_status(&cached_store);
@@ -3699,33 +3699,52 @@ impl WatchtowerWatchSetOracle {
                         watch_data,
                     )?;
                     if !state.tlc_state.waiting_ack {
-                        if let Some(peer_idx) = harness
+                        let peer_state_opt = if let Some(peer_idx) = harness
                             .peers
                             .iter()
                             .position(|pk| *pk == state.remote_pubkey)
                         {
-                            if harness.node_available(peer_idx) {
-                                if let Some(peer_state) = harness.channel(peer_idx, &channel_id) {
-                                    if peer_state.state == ChannelState::ChannelReady
-                                        && !peer_state.tlc_state.waiting_ack
-                                    {
-                                        if let Some(remote_commit_tx) =
-                                            peer_state.latest_commitment_transaction()
-                                        {
-                                            ensure!(
-                                                fnn::fiber_types::settlement_matches_commitment_tx(
-                                                    &remote_commit_tx,
-                                                    &watch_data.remote_settlement_data,
-                                                    watch_data.local_settlement_pubkey(),
-                                                    watch_data.remote_settlement_key,
-                                                    Some(true),
-                                                ),
-                                                "WatchtowerWatchSetOracle: node {} channel {channel_id} remote_settlement_data does not match peer {} latest_commitment_transaction",
-                                                NAMES[node],
-                                                NAMES[peer_idx],
-                                            );
-                                        }
-                                    }
+                            harness
+                                .node_available(peer_idx)
+                                .then(|| harness.channel(peer_idx, &channel_id))
+                                .flatten()
+                                .map(|st| (NAMES[peer_idx].to_string(), st))
+                        } else if harness.lsp_node == Some(node) {
+                            let lsp_meta = node_store.namespaced(NodeNamespace::lsp_metadata());
+                            fnn::lsp::TenantRegistryStore::tenant_id_by_tenant_pubkey(
+                                &lsp_meta,
+                                &state.remote_pubkey,
+                            )
+                                .ok()
+                                .flatten()
+                                .and_then(|tid| {
+                                    let tstore = node_store
+                                        .namespaced(NodeNamespace::hosted_tenant(tid.as_str()));
+                                    tstore
+                                        .get_channel_actor_state(&channel_id)
+                                        .map(|st| (format!("tenant:{tid}"), std::rc::Rc::new(st)))
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some((peer_label, peer_state)) = peer_state_opt {
+                            if peer_state.state == ChannelState::ChannelReady
+                                && !peer_state.tlc_state.waiting_ack
+                            {
+                                if let Some(remote_commit_tx) =
+                                    peer_state.latest_commitment_transaction()
+                                {
+                                    ensure!(
+                                        fnn::fiber_types::settlement_matches_commitment_tx(
+                                            &remote_commit_tx,
+                                            &watch_data.remote_settlement_data,
+                                            watch_data.local_settlement_pubkey(),
+                                            watch_data.remote_settlement_key,
+                                            Some(true),
+                                        ),
+                                        "WatchtowerWatchSetOracle: node {} channel {channel_id} remote_settlement_data does not match peer {peer_label} latest_commitment_transaction",
+                                        NAMES[node],
+                                    );
                                 }
                             }
                         }
@@ -3845,23 +3864,49 @@ impl WatchtowerWatchSetOracle {
                                     state,
                                     watch_data,
                                 )?;
+                                if !state.tlc_state.waiting_ack {
+                                    if let Some(lsp_state) =
+                                        node_store.get_channel_actor_state(&channel_id)
+                                    {
+                                        if lsp_state.state == ChannelState::ChannelReady
+                                            && !lsp_state.tlc_state.waiting_ack
+                                        {
+                                            if let Some(lsp_commit_tx) =
+                                                lsp_state.latest_commitment_transaction()
+                                            {
+                                                ensure!(
+                                                    fnn::fiber_types::settlement_matches_commitment_tx(
+                                                        &lsp_commit_tx,
+                                                        &watch_data.remote_settlement_data,
+                                                        watch_data.local_settlement_pubkey(),
+                                                        watch_data.remote_settlement_key,
+                                                        Some(true),
+                                                    ),
+                                                    "WatchtowerWatchSetOracle: hosted tenant {} channel {channel_id} remote_settlement_data does not match LSP latest_commitment_transaction",
+                                                    tenant.tenant_id,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                             } else if matches!(
                                 state.state,
                                 ChannelState::Closed(flags)
                                     if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
-                            ) || matches!(
-                                state.state,
-                                ChannelState::ShuttingDown(flags)
-                                    if flags.contains(
-                                        ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION
-                                    )
-                            ) {
-                                ensure!(
-                                    tenant_watched.contains_key(&channel_id),
-                                    "WatchtowerWatchSetOracle: hosted tenant {} closing channel {channel_id} ({:?}) was prematurely removed from LSP watchtower store under {tenant_node_id:?} before on-chain settlement completed",
-                                    tenant.tenant_id,
-                                    state.state,
-                                );
+                            ) || matches!(state.state, ChannelState::ShuttingDown(_))
+                            {
+                                let Some(watch_data) = tenant_watched.get(&channel_id) else {
+                                    bail!(
+                                        "WatchtowerWatchSetOracle: hosted tenant {} closing channel {channel_id} ({:?}) was prematurely removed from LSP watchtower store under {tenant_node_id:?} before on-chain settlement completed",
+                                        tenant.tenant_id,
+                                        state.state,
+                                    );
+                                };
+                                audit_watchtower_channel_parity(
+                                    &format!("hosted tenant {} closing", tenant.tenant_id),
+                                    state,
+                                    watch_data,
+                                )?;
                                 audit_closing_channel_watch_preimages(
                                     &format!("hosted tenant {}", tenant.tenant_id),
                                     state,
@@ -4811,9 +4856,13 @@ impl UniversalPaymentAndRelayOracle {
                     .map(|a| a.route.nodes.first().map_or(0, |hop| hop.amount))
                     .sum();
                 let mut upstream_total: u128 = 0;
+                let mut seen_prev: BTreeSet<(Hash256, u64)> = BTreeSet::new();
                 for prev in &trampoline.previous_tlcs {
                     let in_ch = prev.prev_channel_id;
                     let in_tlc = prev.prev_tlc_id;
+                    if !seen_prev.insert((in_ch, in_tlc)) {
+                        continue;
+                    }
                     // Verify each upstream TLC is fulfilled with matching hash & preimage.
                     verify_upstream(
                         in_ch,
@@ -4830,8 +4879,25 @@ impl UniversalPaymentAndRelayOracle {
                         .and_then(|ch| ch.get_received_tlc(fnn::fiber_types::TLCId::Received(in_tlc)))
                     {
                         upstream_total = upstream_total.saturating_add(tlc.amount);
+                    } else if let Some(record) =
+                        ChannelActorStateStore::get_shutdown_settlement_record(relay_store, &in_ch)
+                    {
+                        let onchain_amt: u128 = record
+                            .settlement_data
+                            .tlcs
+                            .iter()
+                            .filter(|t| t.payment_hash == out_hash)
+                            .map(|t| t.payment_amount)
+                            .sum();
+                        ensure!(
+                            onchain_amt > 0,
+                            "UniversalPaymentAndRelayOracle: trampoline relay {relay_name} session {out_hash} upstream ({in_ch}, {in_tlc}) missing from shutdown settlement record"
+                        );
+                        upstream_total = upstream_total.saturating_add(onchain_amt);
                     } else {
-                        upstream_total = upstream_total.saturating_add(downstream_paid);
+                        bail!(
+                            "UniversalPaymentAndRelayOracle: trampoline relay {relay_name} session {out_hash} upstream ({in_ch}, {in_tlc}) amount unrecoverable"
+                        );
                     }
                 }
                 ensure!(

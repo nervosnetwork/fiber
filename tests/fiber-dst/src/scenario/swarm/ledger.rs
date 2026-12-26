@@ -35,6 +35,13 @@ struct InvoiceIntent {
     started_shards: BTreeSet<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AuditedClose {
+    close_tx: Hash256,
+    settlements: BTreeSet<Hash256>,
+    is_coop: bool,
+}
+
 pub(super) struct Ledger<'a> {
     pub(super) edges: &'a [Edge],
     balances: Vec<[u128; 2]>,
@@ -48,7 +55,7 @@ pub(super) struct Ledger<'a> {
     tlcs_by_payment: BTreeMap<Hash256, BTreeSet<TlcKey>>,
     fulfillment_count: usize,
     consumed: BTreeSet<TlcKey>,
-    closed: BTreeSet<Hash256>,
+    closed: BTreeMap<Hash256, AuditedClose>,
 }
 
 impl<'a> Ledger<'a> {
@@ -66,8 +73,32 @@ impl<'a> Ledger<'a> {
             tlcs_by_payment: BTreeMap::new(),
             fulfillment_count: 0,
             consumed: BTreeSet::new(),
-            closed: BTreeSet::new(),
+            closed: BTreeMap::new(),
         }
+    }
+
+    fn close_still_canonical(&self, driver: &Driver, edge: &Edge) -> bool {
+        let Some(audited) = self.closed.get(&edge.channel) else {
+            return false;
+        };
+        if driver.runtime.chain.funding_spend(edge.funding_tx) != Some(audited.close_tx) {
+            return false;
+        }
+        if !audited.is_coop {
+            if !driver.runtime.chain.commitment_settled(audited.close_tx) {
+                return false;
+            }
+            let current: BTreeSet<Hash256> = driver
+                .runtime
+                .chain
+                .commitment_settlements(audited.close_tx)
+                .into_iter()
+                .collect();
+            if current != audited.settlements {
+                return false;
+            }
+        }
+        true
     }
 
     pub(super) fn register(
@@ -129,8 +160,11 @@ impl<'a> Ledger<'a> {
         }
         let edges = self.edges;
         for (index, edge) in edges.iter().enumerate() {
-            if self.closed.contains(&edge.channel) {
-                continue;
+            if self.closed.contains_key(&edge.channel) {
+                if self.close_still_canonical(driver, edge) {
+                    continue;
+                }
+                self.closed.remove(&edge.channel);
             }
             let endpoints = [edge.sender, edge.receiver];
             let [a, b] = endpoints.map(|node| driver.runtime.channel(node, &edge.channel));
@@ -139,7 +173,14 @@ impl<'a> Ledger<'a> {
             });
             if let Some((close_tx_hash, states)) = coop_close {
                 self.audit_coop_close(driver, index, edge, close_tx_hash, states)?;
-                self.closed.insert(edge.channel);
+                self.closed.insert(
+                    edge.channel,
+                    AuditedClose {
+                        close_tx: close_tx_hash,
+                        settlements: BTreeSet::new(),
+                        is_coop: true,
+                    },
+                );
                 driver.runtime.note(format_args!(
                     "swarm audited coop-close channel={} tx={close_tx_hash}",
                     edge.channel
@@ -151,7 +192,20 @@ impl<'a> Ledger<'a> {
             });
             if let Some((commitment, states)) = close {
                 self.audit_close(driver, index, edge, commitment, states)?;
-                self.closed.insert(edge.channel);
+                let settlements = driver
+                    .runtime
+                    .chain
+                    .commitment_settlements(commitment)
+                    .into_iter()
+                    .collect();
+                self.closed.insert(
+                    edge.channel,
+                    AuditedClose {
+                        close_tx: commitment,
+                        settlements,
+                        is_coop: false,
+                    },
+                );
                 driver.runtime.note(format_args!(
                     "swarm audited close channel={} commitment={commitment}",
                     edge.channel
@@ -1132,7 +1186,7 @@ impl<'a> Ledger<'a> {
         self.edges
             .iter()
             .filter(|edge| {
-                !self.closed.contains(&edge.channel)
+                !self.closed.contains_key(&edge.channel)
                     && driver
                         .runtime
                         .chain
@@ -1147,7 +1201,7 @@ impl<'a> Ledger<'a> {
         self.edges
             .iter()
             .filter(|edge| {
-                !self.closed.contains(&edge.channel)
+                !self.closed.contains_key(&edge.channel)
                     && driver
                         .runtime
                         .chain
@@ -1429,7 +1483,7 @@ impl<'a> Ledger<'a> {
                 return false;
             };
             if a.is_closed() || b.is_closed() {
-                return self.closed.contains(&edge.channel);
+                return self.close_still_canonical(driver, edge);
             }
             driver.runtime.link(edge.sender, edge.receiver)
                 && [a, b].into_iter().all(|state| {
@@ -1540,7 +1594,7 @@ impl<'a> Ledger<'a> {
                 .runtime
                 .channel(edge.receiver, &edge.channel)
                 .context("missing channel receiver")?;
-            if self.closed.contains(&edge.channel) {
+            if self.close_still_canonical(driver, edge) {
                 continue;
             }
             let a_round = a.get_current_commitment_numbers();

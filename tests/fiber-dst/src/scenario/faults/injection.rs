@@ -838,7 +838,10 @@ impl Injection {
     pub(in crate::scenario) fn heal(self, harness: &mut Harness) {
         match self {
             Self::Crash(node) => {
-                if harness.disks[node].fatal_hit().is_none() {
+                // Preserve active overlapping `DiskFault::Busy` receipts when Crash heals first.
+                if harness.disks[node].fatal_hit().is_none()
+                    && !matches!(harness.disks[node].armed(), Some(DiskFault::Busy))
+                {
                     harness.disks[node].clear();
                 }
                 harness.restart(node);

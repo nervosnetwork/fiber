@@ -330,7 +330,7 @@ impl Driver {
         }
 
         // Part 2: Same-hash open local invoice on relay + restart (#1)
-        let mut two_hop_candidates: Vec<(usize, usize, usize)> = Vec::new();
+        let mut two_hop_candidates: Vec<(usize, usize, usize, Hash256, Hash256)> = Vec::new();
         for (i, e1) in live.iter().enumerate() {
             for (j, e2) in live.iter().enumerate() {
                 if i == j {
@@ -351,25 +351,80 @@ impl Driver {
                                 st.get_local_balance() >= min_bal && st.local_tlc_info.enabled
                             })
                         {
-                            two_hop_candidates.push((u1, v1, v2));
+                            two_hop_candidates.push((u1, v1, v2, e1.channel, e2.channel));
                         }
                     }
                 }
             }
         }
-        if let Some(&(payer, _hint_relay, payee)) = two_hop_candidates.choose(rng) {
+        if let Some(&(payer, hint_relay, payee, ch1, ch2)) = two_hop_candidates.choose(rng) {
             let preimage = Hash256::from(rng.random::<[u8; 32]>());
             let payment_hash: Hash256 = fnn::fiber_types::HashAlgorithm::CkbHash
                 .hash(preimage)
                 .into();
             let invoice = self.create_public_hold_invoice(payee, amount, payment_hash)?;
-            let sent = self.pay(
+            let sent = match self.pay(
                 payer,
                 fnn::fiber::payment::SendPaymentCommand {
-                    invoice: Some(invoice),
+                    invoice: Some(invoice.clone()),
                     ..Default::default()
                 },
-            )?;
+            ) {
+                Ok(h) => h,
+                Err(_) => {
+                    // Chaos-wave `PaymentHistory` penalties may temporarily suppress implicit
+                    // pathfinding; fall back to an explicit 2-hop router over `(ch1, ch2)`.
+                    let op1 = self
+                        .runtime
+                        .channel(payer, &ch1)
+                        .and_then(|st| st.get_funding_transaction_outpoint())
+                        .context("same-hash-relay fallback missing op1")?;
+                    let op2 = self
+                        .runtime
+                        .channel(hint_relay, &ch2)
+                        .and_then(|st| st.get_funding_transaction_outpoint())
+                        .context("same-hash-relay fallback missing op2")?;
+                    let fee_rate = self
+                        .runtime
+                        .channel(hint_relay, &ch2)
+                        .map_or(super::RELAY_FEE_PPM, |st| {
+                            st.local_tlc_info.tlc_fee_proportional_millionths
+                        });
+                    let relay_fee = (amount.saturating_mul(fee_rate)).div_ceil(1_000_000).max(1);
+                    let relay_delta = self
+                        .runtime
+                        .channel(hint_relay, &ch2)
+                        .map_or(fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA, |st| {
+                            st.local_tlc_info.tlc_expiry_delta
+                        });
+                    let final_delta = fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
+                    let reply = self.runtime.request(payer, |reply| {
+                        FiberActorCommand::SendPaymentWithRouter(
+                            fnn::fiber::payment::SendPaymentWithRouterCommand {
+                                invoice: Some(invoice),
+                                router: vec![
+                                    fnn::fiber_types::RouterHop {
+                                        target: self.runtime.peers[hint_relay],
+                                        channel_outpoint: op1,
+                                        amount_received: amount.saturating_add(relay_fee),
+                                        incoming_tlc_expiry: final_delta.saturating_add(relay_delta),
+                                    },
+                                    fnn::fiber_types::RouterHop {
+                                        target: self.runtime.peers[payee],
+                                        channel_outpoint: op2,
+                                        amount_received: amount,
+                                        incoming_tlc_expiry: final_delta,
+                                    },
+                                ],
+                                ..Default::default()
+                            },
+                            reply,
+                        )
+                    })?;
+                    self.reply("same-hash-relay fallback SendPaymentWithRouter", reply)?
+                        .payment_hash
+                }
+            };
             ensure!(sent == payment_hash);
             let received = self.until("random same-hash-relay payee receives hold TLC", |s| {
                 use fnn::invoice::InvoiceStore;

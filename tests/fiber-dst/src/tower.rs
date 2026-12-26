@@ -561,6 +561,7 @@ impl Tower {
                             Err(error) => {
                                 let non_retryable = error
                                     .contains("simulated dropped watchtower RPC request")
+                                    || error.contains("ORACLE VIOLATION")
                                     || error.contains("InvalidParams")
                                     || error.contains("Unauthorized")
                                     || error.contains("Forbidden")
@@ -580,6 +581,9 @@ impl Tower {
                         pending_removals.fetch_sub(1, Ordering::Relaxed);
                     }
                     if let Err(error) = result {
+                        if is_removal {
+                            client.rpc.record_dropped_remove_watch_channel(1);
+                        }
                         record(
                             &trace,
                             format_args!(
@@ -833,9 +837,6 @@ impl ClientT for TowerClient {
         };
         if response.is_err() && method == "create_preimage" {
             self.preimage_failures.fetch_add(1, Ordering::Relaxed);
-        }
-        if response.is_err() && method == "remove_watch_channel" {
-            self.rpc.record_dropped_remove_watch_channel(1);
         }
         let response = response?;
         let response: Value = serde_json::from_str(&response)?;
