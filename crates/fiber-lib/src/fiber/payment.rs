@@ -50,6 +50,7 @@ use tracing::{debug, error, instrument, warn};
 const MAX_TRAMPOLINE_HOPS_LIMIT: u16 = 5;
 const DEFAULT_MAX_FEE_RATE: u64 = 5;
 pub(crate) const MAX_FEE_RATE_DENOMINATOR: u128 = 1000;
+const MPP_INSUFFICIENT_ROUTES: &str = "Failed to build enough routes for MPP payment";
 
 fn check_trampoline_outgoing_tlc_expiry(
     session: &mut PaymentSession,
@@ -665,6 +666,22 @@ pub(crate) fn attempt_has_channel_work(
         })
 }
 
+/// A failed MPP part may be replaced after restart only when no channel can
+/// still settle it. The other active parts already reserve their amounts.
+pub(crate) fn can_recover_failed_mpp_part(
+    session: &PaymentSession,
+    store: &impl ChannelActorStateStore,
+) -> bool {
+    if !session.allow_mpp() || session.is_payment_with_router() || !session.allow_more_attempts() {
+        return false;
+    }
+    let mut failed = session
+        .attempts()
+        .filter(|attempt| attempt.is_failed())
+        .peekable();
+    failed.peek().is_some() && failed.all(|attempt| !attempt_has_channel_work(attempt, store))
+}
+
 impl PaymentSessionExt for PaymentSession {
     fn has_pending_payment_work(&self, store: &impl ChannelActorStateStore) -> bool {
         self.has_outstanding_channel_work(store)
@@ -988,6 +1005,8 @@ pub enum PaymentActorMessage {
     // SendPayment
     SendPayment(SendPaymentData, RpcReplyPort<PaymentStartResult>),
     RetrySendPayment(Option<u64>),
+    /// Retry a persisted failed MPP part when a route returns after restart.
+    RecoverFailedMpp,
     /// Resume startup work unless this actor already scheduled or handled this attempt.
     ResumeAfterClosedChannel(u64),
     /// Acknowledge a closed source only after its queued Add's outcome is persisted.
@@ -1282,14 +1301,25 @@ where
             PaymentActorMessage::ResumeAfterClosedChannel(attempt_id) => {
                 if state.attempts_with_retry_work.insert(attempt_id) {
                     let _ = self
-                        .resume_payment_session(myself.clone(), state, Some(attempt_id))
+                        .resume_payment_session(myself.clone(), state, Some(attempt_id), false)
                         .await;
                 }
             }
             PaymentActorMessage::RetrySendPayment(attempt_id) => {
                 let _ = self
-                    .resume_payment_session(myself.clone(), state, attempt_id)
+                    .resume_payment_session(myself.clone(), state, attempt_id, false)
                     .await;
+            }
+            PaymentActorMessage::RecoverFailedMpp => {
+                if self
+                    .store
+                    .get_payment_session(state.session_key)
+                    .is_some_and(|session| can_recover_failed_mpp_part(&session, &self.store))
+                {
+                    let _ = self
+                        .resume_payment_session(myself.clone(), state, None, true)
+                        .await;
+                }
             }
             PaymentActorMessage::CompleteClosedLocalAdd {
                 channel_id,
@@ -1708,7 +1738,7 @@ where
                 })?
                 < remain_amount
             {
-                let error = "Failed to build enough routes for MPP payment".to_string();
+                let error = MPP_INSUFFICIENT_ROUTES.to_string();
                 return Err(Error::SendPaymentError(error));
             }
             single_path_max = Some(path_max);
@@ -1860,7 +1890,7 @@ where
         }
 
         if remain_amount > 0 {
-            let error = "Failed to build enough routes for MPP payment".to_string();
+            let error = MPP_INSUFFICIENT_ROUTES.to_string();
             return Err(Error::SendPaymentError(error));
         }
 
@@ -2123,6 +2153,7 @@ where
         myself: ActorRef<PaymentActorMessage>,
         state: &mut PaymentActorState,
         attempt_id: Option<u64>,
+        defer_unavailable_route: bool,
     ) -> Result<(), Error> {
         let session_key = state.session_key;
 
@@ -2146,13 +2177,34 @@ where
         // it depends on the path finding algorithm to create how many of attempts,
         // if a payment can not be met in the network graph, an build path error will be returned
         // and no attempts be stored in the payment session and db.
-        let mut attempts = self
-            .build_payment_routes(&mut session)
-            .await
-            .inspect_err(|e| {
-                let code = Self::update_route_failure_code(&mut session, e);
-                self.set_payment_fail_with_error(&mut session, &e.to_string(), code);
-            })?;
+        let mut attempts = match self.build_payment_routes(&mut session).await {
+            Ok(attempts) => attempts,
+            Err(error) => {
+                let unavailable_route = defer_unavailable_route
+                    && match &error {
+                        Error::BuildPaymentRouteError(path) | Error::NetworkGraphError(path) => {
+                            matches!(
+                                path,
+                                PathFindError::NoPathFound
+                                    | PathFindError::UnknownNode(_)
+                                    | PathFindError::InsufficientBalance(_)
+                                    | PathFindError::TlcMinValue(_)
+                            )
+                        }
+                        Error::SendPaymentError(message) => message == MPP_INSUFFICIENT_ROUTES,
+                        _ => false,
+                    };
+                if unavailable_route {
+                    // A different channel may become usable later. Do not turn the
+                    // persisted retry budget into a terminal failure on an unrelated Up.
+                    debug!("Deferring MPP recovery until a route is available: {error}");
+                    return Ok(());
+                }
+                let code = Self::update_route_failure_code(&mut session, &error);
+                self.set_payment_fail_with_error(&mut session, &error.to_string(), code);
+                return Err(error);
+            }
+        };
 
         for attempt in attempts.iter_mut() {
             self.send_attempt(myself.clone(), state, &mut session, attempt)
@@ -2814,7 +2866,9 @@ where
             .all(|attempt| attempt.is_success()));
         self.store.insert_payment_session(payment_session.clone());
 
-        let dispatch = self.resume_payment_session(myself, state, None).await;
+        let dispatch = self
+            .resume_payment_session(myself, state, None, false)
+            .await;
         self.advance_payment_result(state);
         payment_session.flush_attempts(&self.store);
         if let Err(error) = dispatch {

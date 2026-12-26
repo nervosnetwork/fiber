@@ -13,6 +13,124 @@ use super::{
 
 struct RetryMailbox;
 
+#[tokio::test]
+async fn test_restart_replaces_failed_mpp_part_with_original_first_hop_offline() {
+    use crate::invoice::{Currency, InvoiceBuilder};
+    use crate::tests::test_utils::{
+        create_n_nodes_network, establish_channel_between_nodes, ChannelParameters,
+        MIN_RESERVED_CKB,
+    };
+    use crate::{fiber::PaymentStatus, gen_rand_sha256_hash};
+    use fiber_types::PaymentSession;
+
+    // The only route at the time of the failed attempt is A -> B -> C.
+    let funding = (100_000_000_000, MIN_RESERVED_CKB);
+    let (nodes, channels) = create_n_nodes_network(
+        &[((0, 1), funding), ((1, 2), funding), ((0, 3), funding)],
+        4,
+    )
+    .await;
+    let [mut a, mut b, mut c, mut d] = nodes.try_into().expect("four nodes");
+    let preimage = gen_rand_sha256_hash();
+    let invoice = InvoiceBuilder::new(Currency::Fibd)
+        .amount(Some(1000))
+        .payment_preimage(preimage)
+        .payee_pub_key(c.pubkey.into())
+        .allow_mpp(true)
+        .payment_secret(gen_rand_sha256_hash())
+        .build_with_sign(|hash| secp256k1::SECP256K1.sign_ecdsa_recoverable(hash, &c.private_key.0))
+        .unwrap();
+    c.insert_invoice(invoice.clone(), Some(preimage));
+    let request = super::SendPaymentCommand {
+        invoice: Some(invoice.to_string()),
+        max_parts: Some(4),
+        ..Default::default()
+    }
+    .build_send_payment_data(Currency::Fibd)
+    .unwrap();
+    let hash = request.payment_hash;
+    let mut session = PaymentSession::new_session(&a.store, request, 12);
+    let actor = PaymentActor::new(
+        a.store.clone(),
+        a.network_graph.clone(),
+        FiberActorRef::from_network(&a.network_actor),
+    );
+    let mut attempt = actor
+        .build_payment_routes(&mut session)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(
+        attempt.first_hop_channel_outpoint(),
+        a.get_channel_outpoint(&channels[0]).as_ref()
+    );
+    let (_, direct_tx) = establish_channel_between_nodes(
+        &mut a,
+        &mut c,
+        ChannelParameters::new(funding.0, funding.1),
+    )
+    .await;
+
+    // Crash after persisting the exhausted part but before allocating its replacement.
+    attempt.tried_times = attempt.try_limit + 1;
+    attempt.set_failed_status("temporary first-hop failure", true);
+    assert_eq!(attempt.status, AttemptStatus::Failed);
+    a.store.insert_payment_session(session);
+    a.store.insert_attempt(attempt);
+    assert!(a.get_payment_session(hash).unwrap().allow_more_attempts());
+    let unrelated = a.get_channel_outpoint(&channels[2]).unwrap();
+    b.stop().await;
+    c.stop().await;
+    a.restart().await;
+
+    // A -> D comes back first. It cannot reach C and must not fail the session.
+    a.connect_to(&mut d).await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while a
+            .network_graph
+            .read()
+            .await
+            .get_channel(&unrelated)
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("unrelated channel reestablished");
+    assert_eq!(
+        a.get_payment_session(hash).unwrap().status,
+        PaymentStatus::Created
+    );
+    assert_eq!(a.store.get_attempts(hash).len(), 1);
+    c.start().await;
+    a.connect_to(&mut c).await;
+    let finished = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        a.wait_until_payment_finished(hash),
+    )
+    .await;
+    let current = a.get_payment_session(hash).unwrap();
+    assert!(
+        finished.is_ok(),
+        "recovered payment did not finish: status {:?}, attempts {:?}",
+        current.status,
+        current
+            .attempts()
+            .map(|attempt| (attempt.id, attempt.status))
+            .collect::<Vec<_>>()
+    );
+    let attempts = a.store.get_attempts(hash);
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].status, AttemptStatus::Failed);
+    assert!(attempts[1].is_success());
+    assert_eq!(
+        attempts[1].first_hop_channel_outpoint().unwrap().tx_hash(),
+        direct_tx.into()
+    );
+}
+
 #[async_trait::async_trait]
 impl Actor for RetryMailbox {
     type Msg = PaymentActorMessage;
