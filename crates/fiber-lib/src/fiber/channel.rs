@@ -3907,7 +3907,7 @@ where
             state.tlc_state.set_received_tlc_removed(id, reason);
         }
 
-        let invoice_hashes: HashSet<_> = state
+        let invoice_hashes: std::collections::BTreeSet<_> = state
             .tlc_state
             .received_tlcs
             .tlcs

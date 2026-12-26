@@ -5065,7 +5065,7 @@ where
             EpochNumberWithFraction::from_full_value(actor_state.commitment_delay_epoch);
         let expect_expiry = now.saturating_add(tlc_expiry_delay(&delay_epoch));
         let mut actor_state_changed = false;
-        let mut updated_payments = HashSet::new();
+        let mut updated_payments = std::collections::BTreeSet::new();
 
         // Resolve offered TLCs that have timed out on chain. Forwarded TLCs must first relay a
         // matching failure upstream; origin-payer TLCs can notify the local payment state directly.
@@ -5234,7 +5234,7 @@ where
 
         // Received TLCs that timed out on chain are terminal for the payee side: remove the hold
         // record and advance any unfulfillable Received manual hold invoice to Expired.
-        let mut timed_out_received_hashes = HashSet::new();
+        let mut timed_out_received_hashes = std::collections::BTreeSet::new();
         for tlc in collect_onchain_received_timeout_settled_tlcs(actor_state, &self.store) {
             let tlc_id = TLCId::Received(tlc.tlc_id);
             let payment_hash = if actor_state
@@ -5541,9 +5541,11 @@ where
     ) {
         // Trigger hold tlc fulfill retry and timeout checks at startup.
         self.retry_hold_tlc_sets(myself, true);
-        // Recover only channel-owned work and indexed attempts. Scanning payment
-        // history here makes every restart grow with the node's lifetime traffic.
-        for payment_hash in payment_hashes {
+        // Recover only channel-owned work and indexed attempts in canonical order. Scanning
+        // payment history here makes every restart grow with the node's lifetime traffic.
+        let mut sorted_payment_hashes: Vec<_> = payment_hashes.into_iter().collect();
+        sorted_payment_hashes.sort_unstable();
+        for payment_hash in sorted_payment_hashes {
             let Some(session) = self.store.get_payment_session(payment_hash) else {
                 continue;
             };

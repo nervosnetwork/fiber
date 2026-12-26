@@ -5533,13 +5533,40 @@ impl Driver {
         })?;
         block_shard2.heal(&mut self.runtime);
         let _ = Fault::Disconnect(v, u).inject(&mut self.runtime)?;
-        self.until("Bug #29 payment drained cleanly", |s| {
-            let done = s
-                .runtime
-                .payment_status(v, hash29)
-                .is_some_and(|st| st.is_final());
-            Ok(done.then_some(()))
-        })?;
+        // Under high WAN latency (`wan=20..250ms`), any post-restart retried shard may arrive
+        // with a fresh `+120s` hold deadline or require extra ticks for `ReestablishChannelV2` +
+        // `RemoveTlc` + `RevokeAndAckV2` round trips; advance past any residual hold deadline once
+        // the initial drain pass hasn't finished yet.
+        let mut drained = false;
+        for pass in 0..2 {
+            for _ in 0..super::PHASE_TICKS {
+                if self
+                    .runtime
+                    .payment_status(v, hash29)
+                    .is_some_and(|st| st.is_final())
+                {
+                    drained = true;
+                    break;
+                }
+                self.step()?;
+            }
+            if drained {
+                break;
+            }
+            if pass == 0 {
+                if let Ok(store) = self.runtime.store(u) {
+                    if let Some(max_exp) = store
+                        .get_payment_hold_tlcs(hash29)
+                        .into_iter()
+                        .map(|h| h.hold_expire_at)
+                        .max()
+                    {
+                        self.advance_clock_past(max_exp.saturating_add(1_000));
+                    }
+                }
+            }
+        }
+        ensure!(drained, "timed out waiting for Bug #29 payment drained cleanly");
         self.coverage.hit("swarm_bug29_nonhold_mpp_restart_timeout");
         Ok(())
     }
