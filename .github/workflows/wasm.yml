@@ -17,7 +17,7 @@ jobs:
       - uses: dsherret/rust-toolchain-file@v1
 
       - name: Install wasm-pack
-        run: cargo install wasm-pack
+        run: cargo install wasm-pack --locked
 
       - uses: actions/setup-node@v4
         with:
