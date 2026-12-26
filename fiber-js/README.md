@@ -69,6 +69,8 @@ import { Fiber, randomSecretKey } from "@nervosnetwork/fiber-js";
 import { parseDocument } from "yaml";
 
 const fiber = new Fiber();
+// Keep the "failsafe" schema: other schemas parse 0x-prefixed hashes as numbers and corrupt them.
+// It only supports strings, so scalar values passed to `setIn` must be strings too.
 const config = parseDocument(
   fiber.getDefaultConfig("testnet", "https://testnet.ckbapp.dev/"),
   { schema: "failsafe" },
@@ -80,7 +82,7 @@ config.setIn(["fiber", "bootnode_addrs"], [
   "/dns4/thrall.fiber.channel/tcp/443/wss/p2p/Qmes1EBD4yNo9Ywkfe6eRw9tG1nVNGLDmMud1xJMsoYFKy",
   "/dns4/onyxia.fiber.channel/tcp/443/wss/p2p/QmdyQWjPtbK4NWWsvy8s69NGJaQULwgeQDT5ZpNDrTNaeV",
 ]);
-config.setIn(["fiber", "announce_listening_addr"], false);
+config.setIn(["fiber", "announce_listening_addr"], "false");
 
 await fiber.start(
   config.toString({ lineWidth: 0 }),
