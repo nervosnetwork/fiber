@@ -5338,12 +5338,56 @@ where
         }
     }
 
+    fn republish_live_tlc_preimages(&self, myself: &FiberActorRef) {
+        let mut published = std::collections::BTreeSet::new();
+        for (_pubkey, channel_id, channel_state) in self.store.get_channel_states(None) {
+            let needs_watchtower = match channel_state {
+                ChannelState::Closed(flags) => {
+                    flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+                }
+                _ => true,
+            };
+            if !needs_watchtower {
+                continue;
+            }
+            let Some(actor_state) = self.store.get_channel_actor_state(&channel_id) else {
+                continue;
+            };
+            for tlc in &actor_state.tlc_state.received_tlcs.tlcs {
+                let should_republish = match &tlc.removed_reason {
+                    Some(RemoveTlcReason::RemoveTlcFulfill(_)) => true,
+                    Some(RemoveTlcReason::RemoveTlcFail(_)) => false,
+                    None => !matches!(
+                        self.store.get_invoice_status(&tlc.payment_hash),
+                        Some(
+                            CkbInvoiceStatus::Open
+                                | CkbInvoiceStatus::Cancelled
+                                | CkbInvoiceStatus::Expired
+                        )
+                    ),
+                };
+                if !should_republish || !published.insert(tlc.payment_hash) {
+                    continue;
+                }
+                if let Some(preimage) = self.store.get_preimage(&tlc.payment_hash) {
+                    let _ = myself.send_message(FiberActorMessage::new_notification(
+                        NetworkServiceEvent::PreimageCreated(tlc.payment_hash, preimage),
+                    ));
+                }
+            }
+        }
+    }
+
     async fn recover_persisted_payments(
         &self,
         myself: &FiberActorRef,
         state: &mut FiberActorState<S, C>,
         payment_hashes: HashSet<PaymentSessionKey>,
     ) {
+        // Re-sync persisted preimages for any open or on-chain-settling received TLCs so an
+        // external watchtower that missed `PreimageCreated` due to a pre-crash drop can still
+        // claim them if the channel later force-closes.
+        self.republish_live_tlc_preimages(myself);
         // Trigger hold tlc fulfill retry and timeout checks at startup.
         self.retry_hold_tlc_sets(myself);
         // Recover only channel-owned work and indexed attempts. Scanning payment
@@ -6045,6 +6089,51 @@ where
         let channel_id = match state.outpoint_channel_map.get(&channel_outpoint) {
             Some(channel_id) if state.is_channel_online(channel_id) => *channel_id,
             _ => {
+                // Never fail an upstream relay TLC with `UnknownNextPeer` while the
+                // downstream channel is temporarily offline/reestablishing if it already
+                // durably owns a created or queued forward for `previous_tlc`. Failing
+                // upstream while the downstream TLC can still fulfill causes permanent
+                // relay fund loss.
+                if let Some(prev) = previous_tlc {
+                    if let Some(ch) = self.store.get_channel_state_by_outpoint(&channel_outpoint) {
+                        if let Some(existing) = ch
+                            .tlc_state
+                            .offered_tlcs
+                            .tlcs
+                            .iter()
+                            .chain(ch.session.remove_effects.iter().map(|(tlc, _)| tlc))
+                            .find(|tlc| {
+                                tlc.forwarding_tlc == Some((prev.prev_channel_id, prev.prev_tlc_id))
+                                    && tlc.payment_hash == payment_hash
+                            })
+                        {
+                            let _ = state.network.send_message(FiberActorMessage::new_event(
+                                FiberActorEvent::AddTlcResult(
+                                    PaymentSessionKey {
+                                        payment_hash,
+                                        upstream_tlc_key,
+                                    },
+                                    attempt_id,
+                                    Ok((ch.get_id(), u64::from(existing.tlc_id))),
+                                    previous_tlc,
+                                ),
+                            ));
+                            return Ok(None);
+                        }
+                        if !ch.is_closed()
+                            && ch.retryable_tlc_operations.iter().any(|op| {
+                                matches!(
+                                    op,
+                                    fiber_types::RetryableTlcOperation::AddTlc(cmd)
+                                        if cmd.previous_tlc == Some(prev)
+                                            && cmd.payment_hash == payment_hash
+                                )
+                            })
+                        {
+                            return Ok(None);
+                        }
+                    }
+                }
                 error!(
                     "Channel id not found in outpoint_channel_map with {:?}, are we connected to the peer?",
                     channel_outpoint

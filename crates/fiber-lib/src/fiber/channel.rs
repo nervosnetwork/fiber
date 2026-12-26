@@ -1780,12 +1780,11 @@ where
                 last_hop_inner_onion,
             )?;
         } else {
-            let min_forward_expiry = peeled_onion_packet
-                .current
-                .expiry
-                .checked_add(state.local_tlc_info.tlc_expiry_delta)
-                .ok_or(ProcessingChannelError::IncorrectTlcExpiry)?;
-            if add_tlc.expiry < min_forward_expiry && !is_trampoline {
+            // Outgoing expiry cannot exceed incoming expiry; the relay's exact `tlc_expiry_delta`
+            // requirement belongs to the outbound forwarding channel (matching `graph.rs` route
+            // construction and `check_add_tlc_fee`), so it is enforced in
+            // `check_normal_forward_tlc_consistent` on the outbound channel.
+            if add_tlc.expiry < peeled_onion_packet.current.expiry && !is_trampoline {
                 return Err(ProcessingChannelError::IncorrectTlcExpiry);
             }
 
@@ -2259,6 +2258,26 @@ where
             return Err(ProcessingChannelError::InvalidParameter(
                 "refusing to relay a TLC into a hosted tenant channel".to_string(),
             ));
+        }
+        // Idempotently deduplicate a re-dispatched or retried forward whose downstream TLC was
+        // already created on this channel. Returning an error here would notify the upstream
+        // channel to fail the incoming TLC while the live downstream TLC can still be fulfilled
+        // by the next hop, causing permanent relay fund loss.
+        if let Some(prev_tlc_info) = command.previous_tlc {
+            if let Some(existing) = state
+                .tlc_state
+                .offered_tlcs
+                .tlcs
+                .iter()
+                .chain(state.session.remove_effects.iter().map(|(tlc, _)| tlc))
+                .find(|tlc| {
+                    tlc.forwarding_tlc
+                        == Some((prev_tlc_info.prev_channel_id, prev_tlc_info.prev_tlc_id))
+                        && tlc.payment_hash == command.payment_hash
+                })
+            {
+                return Ok(u64::from(existing.tlc_id));
+            }
         }
         let tlc_id = self.add_tlc_update(state, command)?;
         self.handle_commitment_signed_command(myself, state).await?;
@@ -2819,6 +2838,50 @@ where
                 // and just ignore the error here
             }
             Err((_, tlc_err)) => {
+                if state
+                    .tlc_state
+                    .get(&TLCId::Received(result.tlc_id))
+                    .is_some_and(|tlc| tlc.forwarding_tlc.is_some())
+                {
+                    warn!(
+                        "Ignoring late forward error for TLC {:?} on channel {} because a downstream TLC is already linked",
+                        result.tlc_id,
+                        state.get_id()
+                    );
+                    return;
+                }
+                match self.forwarded_tlc_index().get(&(
+                    state.get_id(),
+                    result.tlc_id,
+                    result.payment_hash,
+                )) {
+                    Some(ForwardTlcRecovery::Created { channel_id, tlc_id }) => {
+                        warn!(
+                            "Ignoring forward error for TLC {:?} on channel {} because downstream channel {} TLC {} already exists",
+                            result.tlc_id,
+                            state.get_id(),
+                            channel_id,
+                            tlc_id
+                        );
+                        if let Some(tlc) = state.tlc_state.get_mut(&TLCId::Received(result.tlc_id))
+                        {
+                            tlc.forwarding_tlc = Some((*channel_id, *tlc_id));
+                        }
+                        return;
+                    }
+                    Some(ForwardTlcRecovery::Queued) => {
+                        warn!(
+                            "Ignoring forward error for TLC {:?} on channel {} because downstream AddTlc is already queued",
+                            result.tlc_id,
+                            state.get_id()
+                        );
+                        state
+                            .waiting_forward_tlc_tasks
+                            .insert(TLCId::Received(result.tlc_id), shared_secret);
+                        return;
+                    }
+                    None => {}
+                }
                 let error = ProcessingChannelError::TlcForwardingError(tlc_err)
                     .with_shared_secret(shared_secret);
                 self.process_add_tlc_error(
@@ -4872,7 +4935,8 @@ where
                 ));
             }
             let prev_id = TLCId::Received(prev_tlc_info.prev_tlc_id);
-            let backed = prev_state.tlc_state.get(&prev_id).is_some_and(|tlc| {
+            let prev_tlc = prev_state.tlc_state.get(&prev_id);
+            let backed = prev_tlc.is_some_and(|tlc| {
                 tlc.payment_hash == command.payment_hash
                     && tlc.hash_algorithm == command.hash_algorithm
                     && tlc.removed_reason.is_none()
@@ -4895,6 +4959,15 @@ where
                     "Previous TLC {:?} on channel {} no longer backs this forward",
                     prev_id, prev_state.id
                 )));
+            }
+            if let Some(prev_tlc) = prev_tlc {
+                let min_forward_expiry = command
+                    .expiry
+                    .checked_add(current_state.local_tlc_info.tlc_expiry_delta)
+                    .ok_or(ProcessingChannelError::IncorrectTlcExpiry)?;
+                if prev_tlc.expiry < min_forward_expiry {
+                    return Err(ProcessingChannelError::IncorrectTlcExpiry);
+                }
             }
         }
         Ok(())
