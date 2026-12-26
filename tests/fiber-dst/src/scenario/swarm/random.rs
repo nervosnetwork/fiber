@@ -2015,6 +2015,9 @@ impl Driver {
             return Ok(());
         };
 
+        // Ensure watchtowers are running BEFORE opening `victim_edge` so External watchtowers
+        // receive `CreateChannel` upon funding confirmation.
+        self.start_watchtowers([core_peer, victim])?;
         // Open a fresh channel `(core_peer, victim)` and a fresh core channel `(pay_from, pay_to)`
         // before permanently killing or partitioning `victim`.
         let victim_edge = self.public_edge(core_peer, victim, FUNDING_AMOUNT / 2, 0)?;
@@ -2027,7 +2030,6 @@ impl Driver {
             .channel(pay_from, &core_ch)
             .and_then(|st| st.get_funding_transaction_outpoint())
             .context("partial-core liveness missing core funding outpoint")?;
-        self.start_watchtowers([core_peer, victim])?;
         self.drain_external_watchtowers()?;
 
         // Keep `victim` permanently dead (50%) or permanently partitioned (50%) throughout the
@@ -2086,6 +2088,9 @@ impl Driver {
         let commitment = self.until("partial-core commitment confirmed on-chain", |s| {
             Ok(s.runtime.chain.funding_spend(victim_funding_tx))
         })?;
+        // Advance past `commitment_delay_epoch` so CKB `since` maturity allows `core_peer`'s
+        // watchtower to settle the commitment while `victim` stays permanently down/partitioned.
+        self.advance_clock_by(10_000);
         // Drive ONLY `core_peer`'s watchtower + chain scan while `victim` stays permanently
         // dead or partitioned.
         self.scan_onchain([core_peer])?;
