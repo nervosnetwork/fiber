@@ -226,6 +226,7 @@ enum InWaveOfferState {
     Done,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum InWaveConflictRpcState {
     Idle {
         retries: u8,

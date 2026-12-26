@@ -1180,6 +1180,38 @@ pub(crate) struct Host {
     pub lsp: Option<LspHostConfig>,
 }
 
+pub(crate) async fn catch_unwind_future<F: std::future::Future>(
+    fut: F,
+) -> std::thread::Result<F::Output> {
+    let mut fut = std::pin::pin!(fut);
+    std::future::poll_fn(|cx| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Ok(std::task::Poll::Ready(val)) => std::task::Poll::Ready(Ok(val)),
+            Err(payload) => std::task::Poll::Ready(Err(payload)),
+        }
+    })
+    .await
+}
+
+async fn guard_sqlite_panic(
+    disk: SimulatedDisk,
+    fut: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    match catch_unwind_future(fut).await {
+        Ok(res) => res,
+        Err(payload) => {
+            if disk.fatal_hit().is_some() {
+                // Simulated SQLite fault already latched: yield cleanly so `Host::run`
+                // handles `stop_on_sqlite_fault!` without tripping Tokio's `LocalSet`
+                // `UnhandledPanic::ShutdownRuntime` under `--cfg tokio_unstable`.
+                return std::future::pending().await;
+            }
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
 impl Host {
     pub async fn run(self) -> Result<()> {
         struct ClearHeldCellsOnDrop(tokio::runtime::Id);
@@ -1363,7 +1395,10 @@ impl Host {
             }));
             let rpc_runtime = lsp_runtime.clone();
             let rpc_disk = self.disk.clone();
-            tasks.spawn_local(async move { serve_lsp_rpc(rpc_runtime, rpc_disk).await });
+            let guard_disk = self.disk.clone();
+            tasks.spawn_local(guard_sqlite_panic(guard_disk, async move {
+                serve_lsp_rpc(rpc_runtime, rpc_disk).await
+            }));
             record(
                 &self.trace,
                 format_args!("{} LSP service started", NAMES[self.index]),
@@ -1381,8 +1416,10 @@ impl Host {
                     self.key.clone(),
                     runtime.signing_events.clone(),
                 );
-                tasks
-                    .spawn_local(async move { tower.run(store, chain, key, signing_events).await });
+                let guard_disk = self.disk.clone();
+                tasks.spawn_local(guard_sqlite_panic(guard_disk, async move {
+                    tower.run(store, chain, key, signing_events).await
+                }));
                 None
             }
             Some(tower) => {
@@ -1401,15 +1438,17 @@ impl Host {
                 let tower = tower.clone();
                 let forward_pending = pending.clone();
                 let forward_removals = pending_removals.clone();
-                tasks.spawn_local(async move {
+                let guard_disk = self.disk.clone();
+                tasks.spawn_local(guard_sqlite_panic(guard_disk, async move {
                     tower
                         .forward(receiver, forward_pending, forward_removals)
                         .await
-                });
-                tasks.spawn_local(async move {
+                }));
+                let guard_disk = self.disk.clone();
+                tasks.spawn_local(guard_sqlite_panic(guard_disk, async move {
                     task.await.context("settlement observer task failed")?;
                     bail!("settlement observer exited");
-                });
+                }));
                 Some((sender, pending, pending_removals))
             }
             None => None,
@@ -1421,18 +1460,20 @@ impl Host {
             let conn_peer = peer.clone();
             let peer_policy = runtime.peer_policy.clone();
             let p2p_control = p2p_control.clone();
-            tasks.spawn_local(async move {
+            let guard_disk = self.disk.clone();
+            tasks.spawn_local(guard_sqlite_panic(guard_disk, async move {
                 host.connection(&actor, conn_peer, peer_policy, p2p_control)
                     .await
-            });
+            }));
             if let Some(gossip) = runtime.gossip.clone() {
                 let host = self.clone();
                 let gossip_peer = peer.clone();
                 let gossip_transport = gossip_transport.clone();
-                tasks.spawn_local(async move {
+                let guard_disk = self.disk.clone();
+                tasks.spawn_local(guard_sqlite_panic(guard_disk, async move {
                     host.gossip_connection(gossip_peer, gossip, gossip_transport)
                         .await
-                });
+                }));
             }
         }
         macro_rules! stop_on_sqlite_fault {

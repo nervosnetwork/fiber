@@ -2930,6 +2930,13 @@ impl Driver {
                         Ok(None)
                     })?;
                     if !received {
+                        self.wallet_rpc(wallet).set_fault(None);
+                        self.runtime.wallets.borrow()[wallet]
+                            .sdk_policy
+                            .borrow_mut()
+                            .lsp_tamper = None;
+                        self.wait_tenant_idle(tenant_id)?;
+                        self.wait_tenant_channel_online(tenant_id, tenant_channels[wallet])?;
                         continue;
                     }
                     if let Some(before) = oversized_rejections_before {
@@ -4522,6 +4529,13 @@ impl Driver {
                             Ok(None)
                         })?;
                     if !received {
+                        self.wallet_rpc(wallet).set_fault(None);
+                        self.runtime.wallets.borrow()[wallet]
+                            .sdk_policy
+                            .borrow_mut()
+                            .lsp_tamper = None;
+                        self.wait_tenant_idle(tenant_id)?;
+                        self.wait_tenant_channel_online(tenant_id, tenant_channels[wallet])?;
                         continue;
                     }
                     self.coverage.arm("pause:LspSettlingUpstream");
@@ -4634,6 +4648,13 @@ impl Driver {
                         },
                     )?;
                     if !received {
+                        self.wallet_rpc(wallet).set_fault(None);
+                        self.runtime.wallets.borrow()[wallet]
+                            .sdk_policy
+                            .borrow_mut()
+                            .lsp_tamper = None;
+                        self.wait_tenant_idle(tenant_id)?;
+                        self.wait_tenant_channel_online(tenant_id, tenant_channels[wallet])?;
                         continue;
                     }
                     self.coverage.arm("pause:InvoiceCancelledBeforeLspNotify");
@@ -5828,6 +5849,8 @@ impl Driver {
         chaos: bool,
         rng: &mut StdRng,
     ) -> Result<()> {
+        self.wait_tenant_channel_online(&tenant_ids[from_wallet], tenant_channels[from_wallet])?;
+        self.wait_tenant_channel_online(&tenant_ids[to_wallet], tenant_channels[to_wallet])?;
         if chaos && rng.random_ratio(1, 2) {
             self.wallet_rpc(to_wallet)
                 .set_fault(Some(LspRpcFault::DelayRequest {

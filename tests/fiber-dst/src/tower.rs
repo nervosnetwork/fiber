@@ -405,88 +405,101 @@ impl Tower {
                     let stop_handle = stop_handle.clone();
                     let disk = disk.clone();
                     requests.spawn_local(async move {
-                        let server_config = fnn::rpc::server::build_rpc_server_config(false);
-                        let mut cached_svc = None;
-                        while let Ok(len) = socket.read_u32().await {
-                            let length = len as usize;
-                            if disk.fatal_hit().is_some() {
-                                break;
-                            }
-                            let disk_ref = disk.clone();
-                            // Bound the lifetime of half-open requests and lost responses while
-                            // keeping idle keep-alive connections open across virtual time.
-                            let step = tokio::time::timeout(RPC_TIMEOUT, async {
-                                let raw = read_message_body(&mut socket, length).await?;
-                                if disk_ref.fatal_hit().is_some() {
-                                    return Ok::<_, anyhow::Error>(false);
+                        let guard_disk = disk.clone();
+                        let task = async move {
+                            let server_config = fnn::rpc::server::build_rpc_server_config(false);
+                            let mut cached_svc = None;
+                            while let Ok(len) = socket.read_u32().await {
+                                let length = len as usize;
+                                if disk.fatal_hit().is_some() {
+                                    break;
                                 }
-                                let envelope: TowerWireEnvelope = serde_json::from_str(&raw)?;
-                                let mut req_builder = hyper::Request::builder()
-                                    .method(hyper::Method::POST)
-                                    .uri("/")
-                                    .header(
-                                        CONTENT_TYPE,
-                                        HeaderValue::from_static("application/json"),
-                                    );
-                                if let Some(token) = envelope.token.as_deref() {
-                                    req_builder = req_builder.header(
-                                        AUTHORIZATION,
-                                        HeaderValue::from_str(&format!("Bearer {token}"))?,
-                                    );
-                                }
-                                let req = req_builder.body(HttpBody::from(envelope.payload))?;
-                                let needs_rebuild = match cached_svc.as_ref() {
-                                    Some((cached_token, _)) => *cached_token != envelope.token,
-                                    None => true,
-                                };
-                                if needs_rebuild {
-                                    let headers = req.headers().clone();
-                                    let auth_ref = auth.clone();
-                                    let rpc_middleware =
-                                        RpcServiceBuilder::new().layer_fn(move |service| {
-                                            BiscuitAuthMiddleware {
-                                                headers: headers.clone(),
-                                                inner: service,
-                                                auth: auth_ref.clone(),
-                                                enable_auth: true,
-                                            }
-                                        });
-                                    let svc = jsonrpsee::server::Server::builder()
-                                        .set_config(server_config.clone())
-                                        .to_service_builder()
-                                        .set_rpc_middleware(rpc_middleware)
-                                        .build(methods.clone(), stop_handle.clone());
-                                    cached_svc = Some((envelope.token, svc));
-                                }
-                                let svc = &mut cached_svc.as_mut().expect("cached rpc svc").1;
-                                let response = svc.call(req).await.map_err(|err| {
-                                    anyhow::anyhow!("watchtower RPC service error: {err}")
-                                })?;
-                                if disk_ref.fatal_hit().is_some() {
-                                    return Ok::<_, anyhow::Error>(false);
-                                }
-                                let mut body = response.into_body();
-                                let mut bytes = Vec::new();
-                                while let Some(frame) = std::future::poll_fn(|cx| {
-                                    hyper::body::Body::poll_frame(std::pin::Pin::new(&mut body), cx)
-                                })
-                                .await
-                                {
-                                    let frame = frame.map_err(|err| {
-                                        anyhow::anyhow!("read watchtower RPC response body: {err}")
-                                    })?;
-                                    if let Ok(data) = frame.into_data() {
-                                        bytes.extend_from_slice(&data);
+                                let disk_ref = disk.clone();
+                                // Bound the lifetime of half-open requests and lost responses while
+                                // keeping idle keep-alive connections open across virtual time.
+                                let step = tokio::time::timeout(RPC_TIMEOUT, async {
+                                    let raw = read_message_body(&mut socket, length).await?;
+                                    if disk_ref.fatal_hit().is_some() {
+                                        return Ok::<_, anyhow::Error>(false);
                                     }
+                                    let envelope: TowerWireEnvelope = serde_json::from_str(&raw)?;
+                                    let mut req_builder = hyper::Request::builder()
+                                        .method(hyper::Method::POST)
+                                        .uri("/")
+                                        .header(
+                                            CONTENT_TYPE,
+                                            HeaderValue::from_static("application/json"),
+                                        );
+                                    if let Some(token) = envelope.token.as_deref() {
+                                        req_builder = req_builder.header(
+                                            AUTHORIZATION,
+                                            HeaderValue::from_str(&format!("Bearer {token}"))?,
+                                        );
+                                    }
+                                    let req = req_builder.body(HttpBody::from(envelope.payload))?;
+                                    let needs_rebuild = match cached_svc.as_ref() {
+                                        Some((cached_token, _)) => *cached_token != envelope.token,
+                                        None => true,
+                                    };
+                                    if needs_rebuild {
+                                        let headers = req.headers().clone();
+                                        let auth_ref = auth.clone();
+                                        let rpc_middleware =
+                                            RpcServiceBuilder::new().layer_fn(move |service| {
+                                                BiscuitAuthMiddleware {
+                                                    headers: headers.clone(),
+                                                    inner: service,
+                                                    auth: auth_ref.clone(),
+                                                    enable_auth: true,
+                                                }
+                                            });
+                                        let svc = jsonrpsee::server::Server::builder()
+                                            .set_config(server_config.clone())
+                                            .to_service_builder()
+                                            .set_rpc_middleware(rpc_middleware)
+                                            .build(methods.clone(), stop_handle.clone());
+                                        cached_svc = Some((envelope.token, svc));
+                                    }
+                                    let svc = &mut cached_svc.as_mut().expect("cached rpc svc").1;
+                                    let response = svc.call(req).await.map_err(|err| {
+                                        anyhow::anyhow!("watchtower RPC service error: {err}")
+                                    })?;
+                                    if disk_ref.fatal_hit().is_some() {
+                                        return Ok::<_, anyhow::Error>(false);
+                                    }
+                                    let mut body = response.into_body();
+                                    let mut bytes = Vec::new();
+                                    while let Some(frame) = std::future::poll_fn(|cx| {
+                                        hyper::body::Body::poll_frame(
+                                            std::pin::Pin::new(&mut body),
+                                            cx,
+                                        )
+                                    })
+                                    .await
+                                    {
+                                        let frame = frame.map_err(|err| {
+                                            anyhow::anyhow!(
+                                                "read watchtower RPC response body: {err}"
+                                            )
+                                        })?;
+                                        if let Ok(data) = frame.into_data() {
+                                            bytes.extend_from_slice(&data);
+                                        }
+                                    }
+                                    let response_text = String::from_utf8(bytes)?;
+                                    write_message(&mut socket, &response_text).await?;
+                                    Ok::<_, anyhow::Error>(true)
+                                })
+                                .await;
+                                match step {
+                                    Ok(Ok(true)) => {}
+                                    _ => break,
                                 }
-                                let response_text = String::from_utf8(bytes)?;
-                                write_message(&mut socket, &response_text).await?;
-                                Ok::<_, anyhow::Error>(true)
-                            })
-                            .await;
-                            match step {
-                                Ok(Ok(true)) => {}
-                                _ => break,
+                            }
+                        };
+                        if let Err(payload) = crate::host::catch_unwind_future(task).await {
+                            if guard_disk.fatal_hit().is_none() {
+                                std::panic::resume_unwind(payload);
                             }
                         }
                     });

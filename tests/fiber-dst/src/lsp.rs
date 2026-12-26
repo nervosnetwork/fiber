@@ -105,9 +105,22 @@ pub(crate) async fn serve_lsp_rpc(
                 }
             } => {
                 let runtime = runtime.clone();
+                let sub_disk = disk.clone();
                 requests.spawn_local(async move {
-                    let res = runtime.subscribe_raw(token.as_deref(), &payload).await;
-                    let _ = reply.send(res);
+                    let res = crate::host::catch_unwind_future(
+                        runtime.subscribe_raw(token.as_deref(), &payload),
+                    )
+                    .await;
+                    match res {
+                        Ok(out) => {
+                            let _ = reply.send(out);
+                        }
+                        Err(payload) => {
+                            if sub_disk.fatal_hit().is_none() {
+                                std::panic::resume_unwind(payload);
+                            }
+                        }
+                    }
                 });
             }
             result = listener.accept() => {
@@ -119,7 +132,8 @@ pub(crate) async fn serve_lsp_rpc(
                 let runtime = runtime.clone();
                 let disk = disk.clone();
                 requests.spawn_local(async move {
-                    let _ = tokio::time::timeout(RPC_TIMEOUT * 4, async {
+                    let guard_disk = disk.clone();
+                    let fut = tokio::time::timeout(RPC_TIMEOUT * 4, async {
                         let raw = read_message(&mut socket).await?;
                         if disk.fatal_hit().is_some() {
                             return Ok::<_, anyhow::Error>(());
@@ -130,7 +144,12 @@ pub(crate) async fn serve_lsp_rpc(
                             .await?;
                         write_message(&mut socket, &response).await?;
                         Ok::<_, anyhow::Error>(())
-                    }).await;
+                    });
+                    if let Err(payload) = crate::host::catch_unwind_future(fut).await {
+                        if guard_disk.fatal_hit().is_none() {
+                            std::panic::resume_unwind(payload);
+                        }
+                    }
                 });
             }
         }
