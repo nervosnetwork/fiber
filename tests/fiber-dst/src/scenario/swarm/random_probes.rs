@@ -5027,135 +5027,113 @@ impl Driver {
         seed: u64,
         core: [usize; 4],
     ) -> Result<()> {
-        let [payer, left, right, payee] = core;
-        self.until("Bug #28/#29 MPP core links connected", |s| {
-            Ok(
-                [(payer, left), (payer, right), (left, payee), (right, payee)]
-                    .iter()
-                    .all(|&(a, b)| s.runtime.link(a, b))
-                    .then_some(()),
-            )
+        let [u, v, _, _] = core;
+        self.until("Bug #28/#29 MPP direct link connected", |s| {
+            Ok((s.runtime.node_available(u)
+                && s.runtime.node_available(v)
+                && s.runtime.link(u, v))
+            .then_some(()))
         })?;
         let mut rng = StdRng::seed_from_u64(seed ^ 0x6275_6732_3832_3900);
+        let cap = FUNDING_AMOUNT * 5;
 
-        let side_capacity = |driver: &Driver, from: usize, relay: usize, to: usize| -> u128 {
-            let hop1 = driver
+        let direct_cap_excluding = |driver: &Driver, from: usize, to: usize, exclude: Hash256| -> u128 {
+            driver
                 .runtime
                 .store(from)
                 .ok()
                 .map(|st| {
                     st.get_all_channel_states()
                         .into_iter()
-                        .filter(|c| c.is_ready() && c.remote_pubkey == driver.runtime.peers[relay])
+                        .filter(|c| {
+                            c.is_ready()
+                                && c.remote_pubkey == driver.runtime.peers[to]
+                                && c.get_id() != exclude
+                        })
                         .map(|c| c.get_local_balance())
                         .sum::<u128>()
                 })
-                .unwrap_or(0);
-            let hop2 = driver
-                .runtime
-                .store(relay)
-                .ok()
-                .map(|st| {
-                    st.get_all_channel_states()
-                        .into_iter()
-                        .filter(|c| c.is_ready() && c.remote_pubkey == driver.runtime.peers[to])
-                        .map(|c| c.get_local_balance())
-                        .sum::<u128>()
-                })
-                .unwrap_or(0);
-            hop1.min(hop2)
+                .unwrap_or(0)
         };
 
-        let open_mpp_pair =
-            |driver: &mut Driver, from: usize, r1: usize, r2: usize, to: usize| -> Result<u128> {
-                let cap = FUNDING_AMOUNT * 8;
-                let _ = driver.public_edge(from, r1, cap, 0)?;
-                let _ = driver.public_edge(from, r2, cap, 0)?;
-                let _ = driver.public_edge(r1, to, cap * 6 / 5, 0)?;
-                let _ = driver.public_edge(r2, to, cap * 6 / 5, 0)?;
-                driver.step()?;
-                let r1_cap = side_capacity(driver, from, r1, to);
-                let r2_cap = side_capacity(driver, from, r2, to);
-                let max_single = r1_cap.max(r2_cap);
-                let combined = r1_cap.saturating_add(r2_cap);
-                let amount = (max_single * 11 / 10).min(combined * 4 / 5);
-                ensure!(
-                    amount > max_single && amount < combined,
-                    "Bug #28/#29 MPP probe unable to force 2-path split (r1={r1_cap}, r2={r2_cap})"
-                );
-                Ok(amount)
-            };
-
         // --- Bug #28 probe: partial MPP settle + payee crash/restart before shard 2 settles ---
-        // Use the reverse core diagonal `[payee -> {left, right} -> payer]` so `staggered_mpp`'s
-        // forward `10x` channels do not skew liquidity or inflate funding sizes.
-        let (p28_from, p28_r1, p28_r2, p28_to) = (payee, left, right, payer);
-        let p28_to_key = Privkey::from([(p28_to + 1) as u8; 32]);
-        let amount28 = open_mpp_pair(self, p28_from, p28_r1, p28_r2, p28_to)?;
+        let _ch28_a = self.public_edge(u, v, cap, 0)?.channel;
+        let ch28_b = self.public_edge(u, v, cap, 0)?.channel;
+        self.step()?;
+        let non_b28 = direct_cap_excluding(self, u, v, ch28_b);
+        let amount28 = non_b28 + FUNDING_AMOUNT * 2;
+        let v_key = Privkey::from([(v + 1) as u8; 32]);
         let pre28 = Hash256::from(rng.random::<[u8; 32]>());
         let hash28: Hash256 = HashAlgorithm::CkbHash.hash(pre28).into();
         let secret28 = Hash256::from(rng.random::<[u8; 32]>());
         let inv28 = InvoiceBuilder::new(Currency::Fibd)
             .amount(Some(amount28))
             .payment_hash(hash28)
-            .payee_pub_key(self.runtime.peers[p28_to].into())
+            .payee_pub_key(self.runtime.peers[v].into())
             .allow_mpp(true)
             .payment_secret(secret28)
-            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &p28_to_key.0))?;
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &v_key.0))?;
         let inv28_str = inv28.to_string();
-        let mut add28 = self.runtime.request(p28_to, |reply| {
-            FiberActorCommand::AddInvoice(inv28, None, reply)
-        })?;
+        let mut add28 = self
+            .runtime
+            .request(v, |reply| FiberActorCommand::AddInvoice(inv28, None, reply))?;
         self.until("Bug #28 MPP hold invoice added", |_| {
             crate::scenario::receive(&mut add28)?
                 .transpose()
                 .map_err(Into::into)
         })?;
         let sent28 = self.pay(
-            p28_from,
+            u,
             SendPaymentCommand {
                 invoice: Some(inv28_str),
-                max_parts: Some(4),
-                max_fee_rate: Some(20_000),
+                max_parts: Some(8),
+                max_fee_amount: Some(0),
                 ..Default::default()
             },
         )?;
         ensure!(sent28 == hash28);
-        self.until("Bug #28 both left & right MPP shards received on payee", |s| {
-            let Ok(store) = s.runtime.store(p28_to) else {
-                return Ok(None);
-            };
-            let received = store.get_invoice_status(&hash28) == Some(CkbInvoiceStatus::Received);
-            let channels = store.get_all_channel_states();
-            let has_left = channels.iter().any(|ch| {
-                ch.remote_pubkey == s.runtime.peers[p28_r1]
-                    && ch
-                        .tlc_state
-                        .received_tlcs
-                        .tlcs
-                        .iter()
-                        .any(|t| t.payment_hash == hash28)
-            });
-            let has_right = channels.iter().any(|ch| {
-                ch.remote_pubkey == s.runtime.peers[p28_r2]
-                    && ch
-                        .tlc_state
-                        .received_tlcs
-                        .tlcs
-                        .iter()
-                        .any(|t| t.payment_hash == hash28)
-            });
-            Ok((received && has_left && has_right).then_some(()))
-        })?;
-        // Stall ALL p28_to -> p28_r2 frames so r1 shards settle completely while r2 shards
-        // remain unsettled, then crash & restart p28_to.
-        let stall_right = Fault::BlackholePeer {
-            from: p28_to,
-            to: p28_r2,
-            matcher: crate::host::FrameMatcher::any(),
+        let (ch28_first, ch28_stall) =
+            self.until("Bug #28 >=2 MPP shards received on distinct channels", |s| {
+                let Ok(store) = s.runtime.store(v) else {
+                    return Ok(None);
+                };
+                if store.get_invoice_status(&hash28) != Some(CkbInvoiceStatus::Received) {
+                    return Ok(None);
+                }
+                let mut distinct_channels: Vec<Hash256> = store
+                    .get_payment_hold_tlcs(hash28)
+                    .into_iter()
+                    .map(|h| h.channel_id)
+                    .collect();
+                distinct_channels.sort();
+                distinct_channels.dedup();
+                if distinct_channels.len() < 2 {
+                    return Ok(None);
+                }
+                Ok(Some((distinct_channels[0], distinct_channels[1])))
+            })?;
+        // Stall only `ch28_stall` from v -> u so `ch28_first` settles completely while `ch28_stall`
+        // remains unsettled, then crash & restart `v`.
+        let stall_peer = self
+            .runtime
+            .channel(v, &ch28_stall)
+            .and_then(|st| {
+                self.runtime
+                    .peers
+                    .iter()
+                    .position(|pk| *pk == st.remote_pubkey)
+            })
+            .unwrap_or(u);
+        let stall_second = Fault::BlackholePeer {
+            from: v,
+            to: stall_peer,
+            matcher: crate::host::FrameMatcher::channel(
+                crate::host::FrameKindFilter::Any,
+                ch28_stall,
+            ),
         }
         .inject(&mut self.runtime)?;
-        let mut settle28 = self.runtime.request(p28_to, |reply| {
+        let mut settle28 = self.runtime.request(v, |reply| {
             FiberActorCommand::SettleInvoice(hash28, pre28, reply)
         })?;
         self.until("Bug #28 SettleInvoice accepted", |_| {
@@ -5164,92 +5142,81 @@ impl Driver {
                 .map_err(Into::into)
         })?;
         self.until(
-            "Bug #28 left shards settled while right shards still pending",
+            "Bug #28 first shard settled while stalled shard still pending",
             |s| {
-                let Ok(store) = s.runtime.store(p28_to) else {
-                    return Ok(None);
-                };
-                let channels = store.get_all_channel_states();
-                let left_clear = channels
-                    .iter()
-                    .filter(|ch| ch.remote_pubkey == s.runtime.peers[p28_r1])
-                    .all(|ch| {
-                        !ch.tlc_state
-                            .received_tlcs
-                            .tlcs
-                            .iter()
-                            .any(|t| t.payment_hash == hash28)
-                    });
-                let right_still_pending = channels
-                    .iter()
-                    .filter(|ch| ch.remote_pubkey == s.runtime.peers[p28_r2])
-                    .any(|ch| {
-                        ch.tlc_state
-                            .received_tlcs
-                            .tlcs
-                            .iter()
-                            .any(|t| t.payment_hash == hash28)
-                    });
-                Ok((left_clear && right_still_pending).then_some(()))
-            },
-        )?;
-        // With Bug #28 unfixed, settling shard 1 flips invoice to `Paid` immediately, causing
-        // restart recovery (`CheckChannels` / `retry_hold_tlc_sets`) to reject/refund shard 2.
-        let payee_crash = Fault::Crash(p28_to).inject(&mut self.runtime)?;
-        for _ in 0..4 {
-            self.step()?;
-        }
-        payee_crash.heal(&mut self.runtime);
-        self.until("Bug #28 payee online after partial-MPP restart", |s| {
-            Ok((s.runtime.node_available(p28_to) && s.runtime.link(p28_to, p28_r1)).then_some(()))
-        })?;
-        stall_right.heal(&mut self.runtime);
-        self.until("Bug #28 MPP payment completes with both shards paid", |s| {
-            let payer_status = s.runtime.payment_status(p28_from, hash28);
-            if payer_status == Some(PaymentStatus::Failed) {
-                anyhow::bail!(
-                    "Bug #28 VIOLATION: MPP payment {hash28} failed/refunded shard 2 after partial-settle restart"
-                );
-            }
-            let Ok(store) = s.runtime.store(p28_to) else {
-                return Ok(None);
-            };
-            let payee_paid = store.get_invoice_status(&hash28) == Some(CkbInvoiceStatus::Paid);
-            let right_clear = store
-                .get_all_channel_states()
-                .into_iter()
-                .filter(|ch| ch.remote_pubkey == s.runtime.peers[p28_r2])
-                .all(|ch| {
+                let first_clear = s.runtime.channel(v, &ch28_first).is_some_and(|ch| {
                     !ch.tlc_state
                         .received_tlcs
                         .tlcs
                         .iter()
                         .any(|t| t.payment_hash == hash28)
                 });
+                let second_pending = s.runtime.channel(v, &ch28_stall).is_some_and(|ch| {
+                    ch.tlc_state
+                        .received_tlcs
+                        .tlcs
+                        .iter()
+                        .any(|t| t.payment_hash == hash28)
+                });
+                Ok((first_clear && second_pending).then_some(()))
+            },
+        )?;
+        // With Bug #28 unfixed, settling shard 1 flips invoice to `Paid` immediately, causing
+        // restart recovery (`CheckChannels` / `retry_hold_tlc_sets`) to reject/refund shard 2.
+        let payee_crash = Fault::Crash(v).inject(&mut self.runtime)?;
+        for _ in 0..4 {
+            self.step()?;
+        }
+        payee_crash.heal(&mut self.runtime);
+        self.until("Bug #28 payee online after partial-MPP restart", |s| {
+            Ok((s.runtime.node_available(v) && s.runtime.link(v, u)).then_some(()))
+        })?;
+        stall_second.heal(&mut self.runtime);
+        self.until("Bug #28 MPP payment completes with all shards paid", |s| {
+            let payer_status = s.runtime.payment_status(u, hash28);
+            if payer_status == Some(PaymentStatus::Failed) {
+                anyhow::bail!(
+                    "Bug #28 VIOLATION: MPP payment {hash28} failed/refunded shard 2 after partial-settle restart"
+                );
+            }
+            let Ok(store) = s.runtime.store(v) else {
+                return Ok(None);
+            };
+            let payee_paid = store.get_invoice_status(&hash28) == Some(CkbInvoiceStatus::Paid);
+            let stall_clear = s.runtime.channel(v, &ch28_stall).is_some_and(|ch| {
+                !ch.tlc_state
+                    .received_tlcs
+                    .tlcs
+                    .iter()
+                    .any(|t| t.payment_hash == hash28)
+            });
             Ok(
-                (payer_status == Some(PaymentStatus::Success) && payee_paid && right_clear)
+                (payer_status == Some(PaymentStatus::Success) && payee_paid && stall_clear)
                     .then_some(()),
             )
         })?;
         self.coverage.hit("swarm_bug28_mpp_partial_settle_safe");
 
         // --- Bug #29 probe: incomplete non-hold MPP shard (preimage stored) across restart ---
-        // Use the orthogonal core diagonal `[left -> {payer, payee} -> right]` for clean balance.
-        let (p29_from, p29_r1, p29_r2, p29_to) = (left, payer, payee, right);
-        let p29_to_key = Privkey::from([(p29_to + 1) as u8; 32]);
-        let amount29 = open_mpp_pair(self, p29_from, p29_r1, p29_r2, p29_to)?;
+        // Use the reverse direct link `v -> u` with two fresh channels (`ch29_a`, `ch29_b`).
+        let _ch29_a = self.public_edge(v, u, cap, 0)?.channel;
+        let ch29_b = self.public_edge(v, u, cap, 0)?.channel;
+        self.step()?;
+        let non_b29 = direct_cap_excluding(self, v, u, ch29_b);
+        let amount29 = non_b29 + FUNDING_AMOUNT * 2;
+        let u_key = Privkey::from([(u + 1) as u8; 32]);
         let pre29 = Hash256::from(rng.random::<[u8; 32]>());
         let hash29: Hash256 = HashAlgorithm::CkbHash.hash(pre29).into();
         let secret29 = Hash256::from(rng.random::<[u8; 32]>());
         let inv29 = InvoiceBuilder::new(Currency::Fibd)
             .amount(Some(amount29))
             .payment_hash(hash29)
-            .payee_pub_key(self.runtime.peers[p29_to].into())
+            .payee_pub_key(self.runtime.peers[u].into())
             .allow_mpp(true)
             .payment_secret(secret29)
-            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &p29_to_key.0))?;
+            .build_with_sign(|msg| SECP256K1.sign_ecdsa_recoverable(msg, &u_key.0))?;
         let inv29_str = inv29.to_string();
-        let mut add29 = self.runtime.request(p29_to, |reply| {
+        let mut add29 = self.runtime.request(u, |reply| {
             FiberActorCommand::AddInvoice(inv29, Some(pre29), reply)
         })?;
         self.until("Bug #29 non-hold MPP invoice added", |_| {
@@ -5257,26 +5224,30 @@ impl Driver {
                 .transpose()
                 .map_err(Into::into)
         })?;
-        // Block ALL p29_r2 -> p29_to frames so r1 shards arrive while r2 shards stall, leaving
-        // `p29_to` holding an incomplete shard on an `Open` non-hold invoice (preimage persisted).
+        // Block `ch29_b` from `v -> u`: because `amount29 > non_b29`, the remaining direct
+        // channels deliver partial shard(s) to `u` that CANNOT complete `amount29` without `ch29_b`,
+        // leaving `u` holding an incomplete shard on an `Open` non-hold invoice (preimage persisted).
         let block_shard2 = Fault::BlackholePeer {
-            from: p29_r2,
-            to: p29_to,
-            matcher: crate::host::FrameMatcher::any(),
+            from: v,
+            to: u,
+            matcher: crate::host::FrameMatcher::channel(
+                crate::host::FrameKindFilter::Any,
+                ch29_b,
+            ),
         }
         .inject(&mut self.runtime)?;
         let sent29 = self.pay(
-            p29_from,
+            v,
             SendPaymentCommand {
                 invoice: Some(inv29_str),
-                max_parts: Some(4),
-                max_fee_rate: Some(20_000),
+                max_parts: Some(8),
+                max_fee_amount: Some(0),
                 ..Default::default()
             },
         )?;
         ensure!(sent29 == hash29);
         self.until("Bug #29 shard 1 held on payee with Open invoice", |s| {
-            let Ok(store) = s.runtime.store(p29_to) else {
+            let Ok(store) = s.runtime.store(u) else {
                 return Ok(None);
             };
             let is_open = store.get_invoice_status(&hash29) == Some(CkbInvoiceStatus::Open);
@@ -5284,18 +5255,18 @@ impl Driver {
             Ok((is_open && !holds.is_empty()).then_some(()))
         })?;
         // Crash & restart payee while holding incomplete non-hold shard 1.
-        let payee_crash2 = Fault::Crash(p29_to).inject(&mut self.runtime)?;
+        let payee_crash2 = Fault::Crash(u).inject(&mut self.runtime)?;
         for _ in 0..4 {
             self.step()?;
         }
         payee_crash2.heal(&mut self.runtime);
         self.until("Bug #29 payee online after restart with shard still held", |s| {
-            Ok((s.runtime.node_available(p29_to) && s.runtime.link(p29_to, p29_r1)).then_some(()))
+            Ok((s.runtime.node_available(u) && s.runtime.link(u, v)).then_some(()))
         })?;
         ensure!(
             !self
                 .runtime
-                .store(p29_to)?
+                .store(u)?
                 .get_payment_hold_tlcs(hash29)
                 .is_empty(),
             "Bug #29 probe expected incomplete non-hold shard to remain held right after restart before timeout"
@@ -5304,28 +5275,31 @@ impl Driver {
         // and is removed instead of remaining wedged forever (Bug #29).
         let expire_at = self.clock_ms() + 65_000;
         self.advance_clock_past(expire_at);
-        self.until("Bug #29 incomplete non-hold MPP shard timed out after restart", |s| {
-            let Ok(store) = s.runtime.store(p29_to) else {
-                return Ok(None);
-            };
-            let left_clear = store
-                .get_all_channel_states()
-                .into_iter()
-                .filter(|ch| ch.remote_pubkey == s.runtime.peers[p29_r1])
-                .all(|ch| {
-                    !ch.tlc_state
-                        .received_tlcs
-                        .tlcs
-                        .iter()
-                        .any(|t| t.payment_hash == hash29)
-                });
-            Ok((store.get_payment_hold_tlcs(hash29).is_empty() && left_clear).then_some(()))
-        })?;
+        self.until(
+            "Bug #29 incomplete non-hold MPP shard timed out after restart",
+            |s| {
+                let Ok(store) = s.runtime.store(u) else {
+                    return Ok(None);
+                };
+                let all_clear = store
+                    .get_all_channel_states()
+                    .into_iter()
+                    .filter(|ch| ch.remote_pubkey == s.runtime.peers[v])
+                    .all(|ch| {
+                        !ch.tlc_state
+                            .received_tlcs
+                            .tlcs
+                            .iter()
+                            .any(|t| t.payment_hash == hash29)
+                    });
+                Ok((store.get_payment_hold_tlcs(hash29).is_empty() && all_clear).then_some(()))
+            },
+        )?;
         block_shard2.heal(&mut self.runtime);
         self.until("Bug #29 payment drained cleanly", |s| {
             let done = s
                 .runtime
-                .payment_status(p29_from, hash29)
+                .payment_status(v, hash29)
                 .is_some_and(|st| st.is_final());
             Ok(done.then_some(()))
         })?;
