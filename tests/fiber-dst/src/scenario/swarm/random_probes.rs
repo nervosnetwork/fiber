@@ -4690,14 +4690,42 @@ impl Driver {
         let payee_pk = self.runtime.peers[payee];
         let is_node1 = relay_pk < payee_pk;
         let orig_fee_rate = st2.local_tlc_info.tlc_fee_proportional_millionths;
-        let payer_cached_fee_rate = self
-            .runtime
-            .store(payer)?
-            .get_latest_channel_update(&op2, is_node1)
-            .map_or(orig_fee_rate, |cu| cu.tlc_fee_proportional_millionths)
+
+        // Build the exact stale 2-hop router directly from `payer`'s live `NetworkGraph` BEFORE
+        // raising `relay`'s fee rate, so `SendPaymentWithRouter` is guaranteed to pass `payer`'s
+        // local route validation while `relay` rejects with `FeeInsufficient`.
+        let build_reply = self.runtime.request(payer, |reply| {
+            FiberActorCommand::BuildPaymentRouter(
+                fnn::fiber::network::BuildRouterCommand {
+                    amount: Some(AMOUNT),
+                    udt_type_script: None,
+                    hops_info: vec![
+                        fnn::fiber::network::HopRequire {
+                            pubkey: relay_pk,
+                            channel_outpoint: Some(op1.clone()),
+                        },
+                        fnn::fiber::network::HopRequire {
+                            pubkey: payee_pk,
+                            channel_outpoint: Some(op2.clone()),
+                        },
+                    ],
+                    final_tlc_expiry_delta: None,
+                },
+                reply,
+            )
+        })?;
+        let stale_hops = match self.reply("midhop probe BuildPaymentRouter", build_reply) {
+            Ok(res) if res.router_hops.len() == 2 => res.router_hops,
+            _ => return Ok(()),
+        };
+        let built_fee = stale_hops[0]
+            .amount_received
+            .saturating_sub(stale_hops[1].amount_received);
+        let implied_fee_rate = built_fee.saturating_mul(1_000_000).div_ceil(AMOUNT);
+        let raised_fee_rate = implied_fee_rate
             .max(orig_fee_rate)
-            .max(1_000);
-        let raised_fee_rate = payer_cached_fee_rate.max(10_000).saturating_mul(5);
+            .max(10_000)
+            .saturating_mul(5);
 
         // Block all outbound gossip from `relay` so `payer` CANNOT learn the updated fee via gossip.
         let linked_peers: Vec<usize> = self
@@ -4758,36 +4786,10 @@ impl Driver {
                 "midhop probe: payer unexpectedly already had raised fee rate before payment (gossip block failed)"
             );
 
-            // Build an explicit 2-hop router using `payer_cached_fee_rate` so `payer`'s own
-            // graph validation accepts it while `relay` is guaranteed to reject with
-            // `FeeInsufficient` embedding its freshly signed `ChannelUpdate`.
             let preimage = Hash256::from(rng.random::<[u8; 32]>());
             let payment_hash: Hash256 =
                 fnn::fiber_types::HashAlgorithm::CkbHash.hash(preimage).into();
             let invoice = self.create_public_hold_invoice(payee, AMOUNT, payment_hash)?;
-            let final_expiry = fnn::fiber::config::DEFAULT_FINAL_TLC_EXPIRY_DELTA;
-            let first_expiry = final_expiry.saturating_add(
-                st2.local_tlc_info
-                    .tlc_expiry_delta
-                    .max(fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA),
-            );
-            let stale_fee = (AMOUNT * payer_cached_fee_rate)
-                .div_ceil(1_000_000)
-                .saturating_add(10);
-            let stale_hops = vec![
-                fnn::fiber_types::RouterHop {
-                    target: relay_pk,
-                    channel_outpoint: op1.clone(),
-                    amount_received: AMOUNT + stale_fee,
-                    incoming_tlc_expiry: first_expiry,
-                },
-                fnn::fiber_types::RouterHop {
-                    target: payee_pk,
-                    channel_outpoint: op2.clone(),
-                    amount_received: AMOUNT,
-                    incoming_tlc_expiry: final_expiry,
-                },
-            ];
             let sent_reply = self.runtime.request(payer, |reply| {
                 FiberActorCommand::SendPaymentWithRouter(
                     fnn::fiber::payment::SendPaymentWithRouterCommand {
