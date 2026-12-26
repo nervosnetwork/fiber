@@ -1515,9 +1515,6 @@ impl Driver {
         use rand::seq::IndexedRandom;
 
         let mut rng = super::domain_rng(seed, b"mutshut0");
-        if !rng.random_bool(0.5) {
-            return Ok(());
-        }
 
         let n_peers = self.runtime.peers.len();
         let mut pairs = Vec::new();

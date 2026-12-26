@@ -549,7 +549,12 @@ impl<'a> Ledger<'a> {
                 .get_funding_transaction_outpoint()
                 .and_then(|op| driver.runtime.chain.cell_output(&op))
                 .map(|out| u128::from(Unpack::<u64>::unpack(&out.capacity())))
-                .unwrap_or(commit_outputs);
+                .with_context(|| {
+                    format!(
+                        "Ledger::audit_close: missing funding cell output for channel {}",
+                        edge.channel
+                    )
+                })?;
             let commit_fee = funding_capacity.saturating_sub(commit_outputs);
             let mut consumed_internal: BTreeSet<(Hash256, u32)> = BTreeSet::new();
             let mut external_inputs_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
@@ -1258,7 +1263,19 @@ impl<'a> Ledger<'a> {
                 .map(|i| i.close_script.clone())
                 .unwrap_or_else(|| states[1].get_local_shutdown_script()),
         ];
-        let is_udt = states[0].funding_udt_type_script.is_some();
+        ensure!(
+            states[0].funding_udt_type_script == states[1].funding_udt_type_script,
+            "Ledger::audit_coop_close: endpoints disagree on funding_udt_type_script for channel {}",
+            edge.channel
+        );
+        ensure!(
+            close_tx.inputs().len() == 1,
+            "Ledger::audit_coop_close: channel {} coop close tx {close_tx_hash} has {} inputs (expected 1)",
+            edge.channel,
+            close_tx.inputs().len()
+        );
+        let udt_type = states[0].funding_udt_type_script.as_ref();
+        let is_udt = udt_type.is_some();
         let mut out_ckb = [0u128; 2];
         let mut out_udt = [0u128; 2];
         let mut close_out_cap: u128 = 0;
@@ -1267,16 +1284,20 @@ impl<'a> Ledger<'a> {
             let cap = u128::from(Unpack::<u64>::unpack(&output.capacity()));
             let lock = output.lock();
             close_out_cap = close_out_cap.saturating_add(cap);
-            let udt_amt = if is_udt {
-                close_tx
-                    .outputs_data()
-                    .get(idx)
-                    .and_then(|d| {
-                        let raw = d.raw_data();
-                        (raw.len() >= 16)
-                            .then(|| u128::from_le_bytes(raw[..16].try_into().unwrap()))
-                    })
-                    .unwrap_or(0)
+            let udt_amt = if let Some(expected_udt) = udt_type {
+                if output.type_().to_opt().as_ref() == Some(expected_udt) {
+                    close_tx
+                        .outputs_data()
+                        .get(idx)
+                        .and_then(|d| {
+                            let raw = d.raw_data();
+                            (raw.len() >= 16)
+                                .then(|| u128::from_le_bytes(raw[..16].try_into().unwrap()))
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                }
             } else {
                 0
             };

@@ -326,7 +326,8 @@ pub(crate) fn compute_state_digest(harness: &Harness) -> String {
         if let Ok(store) = harness.store(node) {
             let mut channels = store.get_all_channel_states();
             channels.sort_by_key(|c| c.id);
-            for ch in channels {
+            let cached_store = CachedChannelStore::from_preloaded(&store, &channels);
+            for ch in &channels {
                 summary.push_str(&format!(
                     "  ch:{:?} st:{:?} l:{} r:{} cn:{:?} tlcs:{}/{} next:{}/{}\n",
                     ch.id,
@@ -347,7 +348,7 @@ pub(crate) fn compute_state_digest(harness: &Harness) -> String {
                     "  pay:{:?} st:{:?} eff:{:?} pre:{}\n",
                     sess.payment_hash(),
                     sess.status,
-                    sess.effective_status(&store),
+                    sess.effective_status(&cached_store),
                     sess.payment_preimage().is_some(),
                 ));
             }
@@ -371,7 +372,8 @@ pub(crate) fn compute_state_digest(harness: &Harness) -> String {
                 let tstore = store.namespaced(tenant_ns);
                 let mut tchannels = tstore.get_all_channel_states();
                 tchannels.sort_by_key(|c| c.id);
-                for ch in tchannels {
+                let cached_tstore = CachedChannelStore::from_preloaded(&tstore, &tchannels);
+                for ch in &tchannels {
                     summary.push_str(&format!(
                         "    tch:{:?} st:{:?} l:{} r:{} cn:{:?} next:{}/{}\n",
                         ch.id,
@@ -390,7 +392,7 @@ pub(crate) fn compute_state_digest(harness: &Harness) -> String {
                         "    tpay:{:?} st:{:?} eff:{:?}\n",
                         sess.payment_hash(),
                         sess.status,
-                        sess.effective_status(&tstore),
+                        sess.effective_status(&cached_tstore),
                     ));
                 }
                 for (inv_hash, inv_status) in simulation::all_invoice_statuses(&tstore) {
@@ -712,6 +714,7 @@ fn check_channel_liveness(
 
 fn check_invoice_liveness(
     store: &Store,
+    channels: &[ChannelActorState],
     scope_label: &str,
     payment_hash: Hash256,
     status: CkbInvoiceStatus,
@@ -725,8 +728,7 @@ fn check_invoice_liveness(
     );
 
     let holds = store.get_payment_hold_tlcs(payment_hash);
-    let channel_states = store.get_all_channel_states();
-    let unresolved_tlcs = channel_states
+    let unresolved_tlcs = channels
         .iter()
         .flat_map(|state| &state.tlc_state.received_tlcs.tlcs)
         .filter(|tlc| tlc.payment_hash == payment_hash && tlc.removed_reason.is_none())
@@ -822,13 +824,15 @@ impl LivenessOracle {
             let store = harness.store(node)?;
             let label = format!("node {name}");
             let is_lsp = harness.lsp_node == Some(node);
-            for state in store.get_all_channel_states() {
+            let channels = store.get_all_channel_states();
+            let cached_store = CachedChannelStore::from_preloaded(&store, &channels);
+            for state in &channels {
                 let cold_tenant =
                     is_lsp && is_hosted_tenant_peer(&store, &state.get_remote_pubkey());
-                check_channel_liveness(harness, &label, &state, cold_tenant)?;
+                check_channel_liveness(harness, &label, state, cold_tenant)?;
             }
             for session in store.get_all_payment_sessions() {
-                let eff = session.effective_status(&store);
+                let eff = session.effective_status(&cached_store);
                 ensure!(
                     eff.is_final(),
                     "LivenessOracle: {label} payment {} stuck in non-final status {:?} (stored={:?})",
@@ -838,7 +842,7 @@ impl LivenessOracle {
                 );
             }
             for (inv_hash, inv_status) in simulation::all_invoice_statuses(&store) {
-                check_invoice_liveness(&store, &label, inv_hash, inv_status)?;
+                check_invoice_liveness(&store, &channels, &label, inv_hash, inv_status)?;
             }
             audit_watchtower_preimage_preservation(
                 harness,
@@ -857,11 +861,13 @@ impl LivenessOracle {
                 for ns in store.hosted_tenant_namespaces() {
                     let tenant_store = store.namespaced(ns.clone());
                     let label = format!("tenant {ns:?}");
-                    for state in tenant_store.get_all_channel_states() {
-                        check_channel_liveness(harness, &label, &state, true)?;
+                    let tchannels = tenant_store.get_all_channel_states();
+                    let cached_tstore = CachedChannelStore::from_preloaded(&tenant_store, &tchannels);
+                    for state in &tchannels {
+                        check_channel_liveness(harness, &label, state, true)?;
                     }
                     for session in tenant_store.get_all_payment_sessions() {
-                        let eff = session.effective_status(&tenant_store);
+                        let eff = session.effective_status(&cached_tstore);
                         ensure!(
                             eff.is_final(),
                             "LivenessOracle: {label} payment {} stuck in non-final status {:?} (stored={:?})",
@@ -871,7 +877,7 @@ impl LivenessOracle {
                         );
                     }
                     for (inv_hash, inv_status) in simulation::all_invoice_statuses(&tenant_store) {
-                        check_invoice_liveness(&tenant_store, &label, inv_hash, inv_status)?;
+                        check_invoice_liveness(&tenant_store, &tchannels, &label, inv_hash, inv_status)?;
                     }
                 }
                 let lsp_store = store.namespaced(NodeNamespace::lsp_metadata());
@@ -1274,6 +1280,11 @@ impl OnChainConservationOracle {
             let local_lock_hash: [u8; 32] = local_script.calc_script_hash().unpack();
             let remote_lock_hash: [u8; 32] = remote_script.calc_script_hash().unpack();
             let close_tx = &lineage[0].1;
+            ensure!(
+                close_tx.inputs().len() == 1,
+                "OnChainConservationOracle: {scope} cooperative close {channel_id} has {} inputs (expected 1)",
+                close_tx.inputs().len()
+            );
             let mut ckb_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
             let mut udt_by_lock: BTreeMap<[u8; 32], u128> = BTreeMap::new();
             for (idx, output) in close_tx.outputs().into_iter().enumerate() {
@@ -1309,10 +1320,10 @@ impl OnChainConservationOracle {
                     let remote_ckb = ckb_by_lock.get(&remote_lock_hash).copied().unwrap_or(0);
                     ensure!(
                         local_ckb <= expected_local_ckb
-                            && expected_local_ckb - local_ckb <= max_lineage_fees
+                            && expected_local_ckb - local_ckb <= total_fees
                             && remote_ckb <= expected_remote_ckb
-                            && expected_remote_ckb - remote_ckb <= max_lineage_fees,
-                        "OnChainConservationOracle: {scope} cooperative close {channel_id} UDT CKB-reserve attribution mismatch (actual=({local_ckb}, {remote_ckb}) expected=({expected_local_ckb}, {expected_remote_ckb}) max_fee={max_lineage_fees})"
+                            && expected_remote_ckb - remote_ckb <= total_fees,
+                        "OnChainConservationOracle: {scope} cooperative close {channel_id} UDT CKB-reserve attribution mismatch (actual=({local_ckb}, {remote_ckb}) expected=({expected_local_ckb}, {expected_remote_ckb}) total_fees={total_fees})"
                     );
                 } else {
                     let expected_local = state
@@ -1325,12 +1336,21 @@ impl OnChainConservationOracle {
                     let remote_ckb = ckb_by_lock.get(&remote_lock_hash).copied().unwrap_or(0);
                     ensure!(
                         local_ckb <= expected_local
-                            && expected_local - local_ckb <= max_lineage_fees
+                            && expected_local - local_ckb <= total_fees
                             && remote_ckb <= expected_remote
-                            && expected_remote - remote_ckb <= max_lineage_fees,
-                        "OnChainConservationOracle: {scope} cooperative close {channel_id} CKB attribution mismatch (actual=({local_ckb}, {remote_ckb}) expected=({expected_local}, {expected_remote}) max_fee={max_lineage_fees})"
+                            && expected_remote - remote_ckb <= total_fees,
+                        "OnChainConservationOracle: {scope} cooperative close {channel_id} CKB attribution mismatch (actual=({local_ckb}, {remote_ckb}) expected=({expected_local}, {expected_remote}) total_fees={total_fees})"
                     );
                 }
+            } else if udt_type.is_some() {
+                let total_udt = udt_by_lock.get(&local_lock_hash).copied().unwrap_or(0);
+                let expected_udt = state
+                    .get_local_balance()
+                    .saturating_add(state.get_remote_balance());
+                ensure!(
+                    total_udt == expected_udt,
+                    "OnChainConservationOracle: {scope} cooperative close {channel_id} shared-lock UDT total mismatch (actual={total_udt} != expected={expected_udt})"
+                );
             }
         } else {
             // Non-cooperative close / watchtower settlement / revocation sweep lock attribution:
@@ -1385,8 +1405,36 @@ impl OnChainConservationOracle {
                 );
                 authorized_endpoint_locks.insert(shared_lock.calc_script_hash().unpack());
             }
-            if harness.lsp_node.is_some() {
-                authorized_endpoint_locks.extend(harness.wallet_lock_hashes.iter().copied());
+            if let Some(lsp_node) = harness.lsp_node {
+                use fnn::lsp::TenantRegistryStore;
+                let owning_tenants: BTreeSet<String> = harness
+                    .store(lsp_node)
+                    .ok()
+                    .map(|lsp_store| {
+                        let lsp_meta = lsp_store.namespaced(NodeNamespace::lsp_metadata());
+                        [state.local_pubkey, state.remote_pubkey]
+                            .into_iter()
+                            .filter_map(|pk| {
+                                lsp_meta
+                                    .tenant_id_by_tenant_pubkey(&pk)
+                                    .ok()
+                                    .flatten()
+                                    .map(|id| id.as_str().to_string())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let wallets = harness.wallets.borrow();
+                for (idx, wallet) in wallets.iter().enumerate() {
+                    let bound = wallet.bound_channels.contains(&channel_id);
+                    let owns_tenant = wallet
+                        .tenant_id
+                        .as_ref()
+                        .is_some_and(|tid| owning_tenants.contains(tid.as_str()));
+                    if (bound || owns_tenant) && idx < harness.wallet_lock_hashes.len() {
+                        authorized_endpoint_locks.insert(harness.wallet_lock_hashes[idx]);
+                    }
+                }
             }
             for (&lock_hash, &out_ckb) in &terminal_out_ckb_by_lock {
                 let out_udt = terminal_out_udt_by_lock
@@ -1921,6 +1969,24 @@ fn audit_store_scope(
                     "ConsistencyOracle: {label} succeeded payment {} underpaid receiver (receiver_delivered={receiver_delivered} < request.amount={})",
                     session.payment_hash(),
                     session.request.amount
+                );
+                let max_allowed = if session
+                    .request
+                    .trampoline_hops
+                    .as_ref()
+                    .is_none_or(Vec::is_empty)
+                {
+                    session.request.amount
+                } else {
+                    session
+                        .request
+                        .amount
+                        .saturating_add(session.request.max_fee_amount.unwrap_or(u128::MAX))
+                };
+                ensure!(
+                    receiver_delivered <= max_allowed,
+                    "ConsistencyOracle: {label} succeeded payment {} overpaid receiver (receiver_delivered={receiver_delivered} > max_allowed={max_allowed})",
+                    session.payment_hash()
                 );
                 ensure!(
                     total_sent >= receiver_delivered,
@@ -4277,6 +4343,22 @@ impl<'a, S> CachedChannelStore<'a, S> {
             by_id: std::cell::RefCell::new(BTreeMap::new()),
         }
     }
+
+    pub(crate) fn from_preloaded(inner: &'a S, channels: &[ChannelActorState]) -> Self {
+        let mut by_id = BTreeMap::new();
+        let mut by_outpoint = BTreeMap::new();
+        for ch in channels {
+            by_id.insert(ch.id, Some(ch.clone()));
+            if let Some(op) = ch.get_funding_transaction_outpoint() {
+                by_outpoint.insert(op, Some(ch.clone()));
+            }
+        }
+        Self {
+            inner,
+            by_outpoint: std::cell::RefCell::new(by_outpoint),
+            by_id: std::cell::RefCell::new(by_id),
+        }
+    }
 }
 
 impl<S: ChannelActorStateStore> ChannelActorStateStore for CachedChannelStore<'_, S> {
@@ -4444,18 +4526,60 @@ pub(crate) struct UniversalPaymentAndRelayOracle;
 
 impl UniversalPaymentAndRelayOracle {
     pub(crate) fn audit(harness: &Harness) -> Result<()> {
-        let mut node_stores: BTreeMap<fnn::fiber::Pubkey, (usize, Store)> = BTreeMap::new();
-        for node in 0..harness.peers.len() {
+        use fnn::cch::CchOrderStore;
+        use fnn::lsp::TenantRegistryStore;
+        let mut node_stores: BTreeMap<fnn::fiber::Pubkey, (String, Store)> = BTreeMap::new();
+        let mut all_nodes_online = true;
+        for (node, &name) in NAMES.iter().enumerate().take(harness.peers.len()) {
             if !harness.node_available(node) {
+                all_nodes_online = false;
                 continue;
             }
             if let Ok(store) = harness.store(node) {
-                node_stores.insert(harness.peers[node], (node, store));
+                node_stores.insert(harness.peers[node], (name.to_string(), store));
             }
         }
+        if let Some(lsp_node) = harness.lsp_node {
+            if harness.node_available(lsp_node) {
+                if let Ok(lsp_store) = harness.store(lsp_node) {
+                    let lsp_meta = lsp_store.namespaced(NodeNamespace::lsp_metadata());
+                    if let Ok(tenants) = lsp_meta.list_tenants() {
+                        for t in tenants {
+                            let tstore = lsp_store
+                                .namespaced(NodeNamespace::hosted_tenant(t.tenant_id.as_str()));
+                            node_stores.entry(t.tenant_pubkey).or_insert_with(|| {
+                                (format!("tenant:{}", t.tenant_id.as_str()), tstore)
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // Collect all payment hashes that succeeded on ANY store (or belong to CCH orders) so we
+        // can detect a `Failed` payment vs `Paid` invoice split-brain without false positives when
+        // a second payer legitimately won a race for the same invoice.
+        let mut succeeded_hashes: BTreeSet<Hash256> = BTreeSet::new();
+        let mut cached_by_pk: BTreeMap<fnn::fiber::Pubkey, Vec<ChannelActorState>> =
+            BTreeMap::new();
+        for (&pk, (_, store)) in &node_stores {
+            let channels = store.get_all_channel_states();
+            let cached = CachedChannelStore::from_preloaded(store, &channels);
+            for session in store.get_all_payment_sessions() {
+                if !session.is_dry_run()
+                    && session.effective_status(&cached) == PaymentStatus::Success
+                {
+                    succeeded_hashes.insert(session.payment_hash());
+                }
+            }
+            for hash in store.get_cch_order_keys_iter() {
+                succeeded_hashes.insert(hash);
+            }
+            cached_by_pk.insert(pk, channels);
+        }
         // 1. Cross-node Payment <-> Invoice bijection & preimage consistency.
-        for (&payer_pk, (payer_idx, payer_store)) in &node_stores {
-            let cached_payer = CachedChannelStore::new(payer_store);
+        for (&payer_pk, (payer_name, payer_store)) in &node_stores {
+            let cached_payer =
+                CachedChannelStore::from_preloaded(payer_store, &cached_by_pk[&payer_pk]);
             for session in payer_store.get_all_payment_sessions() {
                 if session.is_dry_run()
                     || session.session_key().upstream_tlc_key.is_some()
@@ -4464,38 +4588,45 @@ impl UniversalPaymentAndRelayOracle {
                 {
                     continue;
                 }
-                if session.effective_status(&cached_payer) != PaymentStatus::Success {
-                    continue;
-                }
+                let eff = session.effective_status(&cached_payer);
                 let hash = session.payment_hash();
-                let Some((payee_idx, payee_store)) = node_stores.get(&session.request.target_pubkey)
+                let Some((payee_name, payee_store)) =
+                    node_stores.get(&session.request.target_pubkey)
                 else {
                     continue;
                 };
+                if eff == PaymentStatus::Failed {
+                    if all_nodes_online
+                        && !succeeded_hashes.contains(&hash)
+                        && payee_store.get_invoice_status(&hash) == Some(CkbInvoiceStatus::Paid)
+                    {
+                        bail!(
+                            "UniversalPaymentAndRelayOracle: payer {payer_name} ({payer_pk:?}) has Failed payment {hash} while payee {payee_name} marked invoice Paid with no winning payer"
+                        );
+                    }
+                    continue;
+                }
+                if eff != PaymentStatus::Success {
+                    continue;
+                }
                 if payee_store.get_invoice(&hash).is_none() {
                     ensure!(
                         session.request.invoice.is_none(),
-                        "UniversalPaymentAndRelayOracle: payer {} ({payer_pk:?}) has invoice-backed Success payment {hash} but payee {} has no stored invoice",
-                        NAMES[*payer_idx],
-                        NAMES[*payee_idx]
+                        "UniversalPaymentAndRelayOracle: payer {payer_name} ({payer_pk:?}) has invoice-backed Success payment {hash} but payee {payee_name} has no stored invoice"
                     );
                     continue;
                 }
                 let inv_status = payee_store.get_invoice_status(&hash);
                 ensure!(
                     inv_status == Some(CkbInvoiceStatus::Paid),
-                    "UniversalPaymentAndRelayOracle: payer {} ({payer_pk:?}) has Success payment {hash} but payee {} invoice status is {inv_status:?}",
-                    NAMES[*payer_idx],
-                    NAMES[*payee_idx]
+                    "UniversalPaymentAndRelayOracle: payer {payer_name} ({payer_pk:?}) has Success payment {hash} but payee {payee_name} invoice status is {inv_status:?}"
                 );
                 if let (Some(sess_pre), Some(inv_pre)) =
                     (session.payment_preimage(), payee_store.get_preimage(&hash))
                 {
                     ensure!(
                         sess_pre == inv_pre,
-                        "UniversalPaymentAndRelayOracle: payer {} payment {hash} preimage disagrees with payee {} invoice store",
-                        NAMES[*payer_idx],
-                        NAMES[*payee_idx]
+                        "UniversalPaymentAndRelayOracle: payer {payer_name} payment {hash} preimage disagrees with payee {payee_name} invoice store"
                     );
                 }
             }
@@ -4503,11 +4634,10 @@ impl UniversalPaymentAndRelayOracle {
         // 2. Universal relay zero-loss + value/preimage conservation: every fulfilled forwarded
         //    `Offered` TLC (pruned or live) must have its paired upstream `Received` TLC fulfilled
         //    (pruned, live, or on-chain) with matching hash, matching preimage, and `in_amount >= out_amount`.
-        for (&relay_pk, (relay_idx, relay_store)) in &node_stores {
-            let channels: BTreeMap<Hash256, ChannelActorState> = relay_store
-                .get_all_channel_states()
-                .into_iter()
-                .map(|st| (st.get_id(), st))
+        for (&relay_pk, (relay_name, relay_store)) in &node_stores {
+            let channels: BTreeMap<Hash256, ChannelActorState> = cached_by_pk[&relay_pk]
+                .iter()
+                .map(|st| (st.get_id(), st.clone()))
                 .collect();
             let verify_upstream = |in_channel: Hash256,
                                    in_tlc_id: u64,
@@ -4520,21 +4650,18 @@ impl UniversalPaymentAndRelayOracle {
                 {
                     ensure!(
                         rec.payment_hash == out_hash,
-                        "UniversalPaymentAndRelayOracle: relay {} {desc} upstream Received ({in_channel}, {in_tlc_id}) payment_hash {} != downstream {out_hash}",
-                        NAMES[*relay_idx],
+                        "UniversalPaymentAndRelayOracle: relay {relay_name} {desc} upstream Received ({in_channel}, {in_tlc_id}) payment_hash {} != downstream {out_hash}",
                         rec.payment_hash
                     );
                     ensure!(
                         rec.amount >= out_amount,
-                        "UniversalPaymentAndRelayOracle: relay {} {desc} upstream Received ({in_channel}, {in_tlc_id}) amount {} < downstream {out_amount} — relay fee/value loss",
-                        NAMES[*relay_idx],
+                        "UniversalPaymentAndRelayOracle: relay {relay_name} {desc} upstream Received ({in_channel}, {in_tlc_id}) amount {} < downstream {out_amount} — relay fee/value loss",
                         rec.amount
                     );
                     if let (Some(in_pre), Some(out_pre)) = (rec.payment_preimage, out_preimage) {
                         ensure!(
                             in_pre == out_pre,
-                            "UniversalPaymentAndRelayOracle: relay {} {desc} upstream Received ({in_channel}, {in_tlc_id}) preimage disagrees with downstream",
-                            NAMES[*relay_idx]
+                            "UniversalPaymentAndRelayOracle: relay {relay_name} {desc} upstream Received ({in_channel}, {in_tlc_id}) preimage disagrees with downstream"
                         );
                     }
                     return Ok(());
@@ -4547,15 +4674,28 @@ impl UniversalPaymentAndRelayOracle {
                 ) {
                     let Some(in_pre) = onchain.preimage else {
                         bail!(
-                            "UniversalPaymentAndRelayOracle: relay {} {desc} upstream Received ({in_channel}, {in_tlc_id}) settled on-chain WITHOUT preimage (timeout loss)",
-                            NAMES[*relay_idx]
+                            "UniversalPaymentAndRelayOracle: relay {relay_name} {desc} upstream Received ({in_channel}, {in_tlc_id}) settled on-chain WITHOUT preimage (timeout loss)"
                         );
                     };
+                    let computed_hash: Hash256 = onchain.hash_algorithm.hash(in_pre).into();
+                    ensure!(
+                        computed_hash == out_hash,
+                        "UniversalPaymentAndRelayOracle: relay {relay_name} {desc} on-chain upstream preimage hashes to {computed_hash} != {out_hash}"
+                    );
                     if let Some(out_pre) = out_preimage {
                         ensure!(
                             in_pre == out_pre,
-                            "UniversalPaymentAndRelayOracle: relay {} {desc} on-chain upstream Received ({in_channel}, {in_tlc_id}) preimage disagrees with downstream",
-                            NAMES[*relay_idx]
+                            "UniversalPaymentAndRelayOracle: relay {relay_name} {desc} on-chain upstream Received ({in_channel}, {in_tlc_id}) preimage disagrees with downstream"
+                        );
+                    }
+                    if let Some(tlc) = channels
+                        .get(&in_channel)
+                        .and_then(|ch| ch.get_received_tlc(fnn::fiber_types::TLCId::Received(in_tlc_id)))
+                    {
+                        ensure!(
+                            tlc.amount >= out_amount,
+                            "UniversalPaymentAndRelayOracle: relay {relay_name} {desc} on-chain upstream Received ({in_channel}, {in_tlc_id}) amount {} < downstream {out_amount}",
+                            tlc.amount
                         );
                     }
                     return Ok(());
@@ -4569,15 +4709,13 @@ impl UniversalPaymentAndRelayOracle {
                         {
                             ensure!(
                                 tlc.payment_hash == out_hash && tlc.amount >= out_amount,
-                                "UniversalPaymentAndRelayOracle: relay {} {desc} live upstream Received ({in_channel}, {in_tlc_id}) hash/amount mismatch (in={}, out={out_amount})",
-                                NAMES[*relay_idx],
+                                "UniversalPaymentAndRelayOracle: relay {relay_name} {desc} live upstream Received ({in_channel}, {in_tlc_id}) hash/amount mismatch (in={}, out={out_amount})",
                                 tlc.amount
                             );
                             if let Some(out_pre) = out_preimage {
                                 ensure!(
                                     f.payment_preimage == out_pre,
-                                    "UniversalPaymentAndRelayOracle: relay {} {desc} live upstream Received ({in_channel}, {in_tlc_id}) preimage disagrees with downstream",
-                                    NAMES[*relay_idx]
+                                    "UniversalPaymentAndRelayOracle: relay {relay_name} {desc} live upstream Received ({in_channel}, {in_tlc_id}) preimage disagrees with downstream"
                                 );
                             }
                             return Ok(());
@@ -4590,16 +4728,14 @@ impl UniversalPaymentAndRelayOracle {
                         {
                             ensure!(
                                 tlc.payment_hash == out_hash && tlc.amount >= out_amount,
-                                "UniversalPaymentAndRelayOracle: relay {} {desc} waiting-onchain upstream Received ({in_channel}, {in_tlc_id}) hash/amount mismatch",
-                                NAMES[*relay_idx]
+                                "UniversalPaymentAndRelayOracle: relay {relay_name} {desc} waiting-onchain upstream Received ({in_channel}, {in_tlc_id}) hash/amount mismatch"
                             );
                             return Ok(());
                         }
                     }
                 }
                 bail!(
-                    "UniversalPaymentAndRelayOracle: relay {} {desc} without fulfilling upstream Received TLC ({in_channel}, {in_tlc_id}) — uncompensated relay loss",
-                    NAMES[*relay_idx]
+                    "UniversalPaymentAndRelayOracle: relay {relay_name} {desc} without fulfilling upstream Received TLC ({in_channel}, {in_tlc_id}) — uncompensated relay loss"
                 )
             };
             for pruned in simulation::pruned_relay_offered_fulfills(relay_pk) {
@@ -4777,21 +4913,26 @@ impl PublicChannelSymmetryOracle {
                     NAMES[*node_b]
                 );
             }
-            if let (Some(tx_a), Some(tx_b)) = (
-                a.shutdown_transaction_hash.as_ref(),
-                b.shutdown_transaction_hash.as_ref(),
-            ) {
-                let is_canonical_closed = |st: &ChannelActorState| {
-                    matches!(
-                        st.state,
-                        ChannelState::Closed(f)
-                            if !f.intersects(CloseFlags::FUNDING_ABORTED | CloseFlags::ABANDONED)
-                    )
-                };
-                if is_canonical_closed(a) && is_canonical_closed(b) {
+            let is_canonical_closed = |st: &ChannelActorState| {
+                matches!(
+                    st.state,
+                    ChannelState::Closed(f)
+                        if !f.intersects(CloseFlags::FUNDING_ABORTED | CloseFlags::ABANDONED)
+                )
+            };
+            if is_canonical_closed(a) && is_canonical_closed(b) {
+                ensure!(
+                    a.shutdown_transaction_hash.is_some()
+                        && a.shutdown_transaction_hash == b.shutdown_transaction_hash,
+                    "PublicChannelSymmetryOracle: closed channel {channel_id} disagrees on shutdown_transaction_hash ({:?} vs {:?})",
+                    a.shutdown_transaction_hash,
+                    b.shutdown_transaction_hash
+                );
+                if let (ChannelState::Closed(fa), ChannelState::Closed(fb)) = (a.state, b.state) {
                     ensure!(
-                        tx_a == tx_b,
-                        "PublicChannelSymmetryOracle: closed channel {channel_id} disagrees on shutdown_transaction_hash ({tx_a} vs {tx_b})"
+                        fa.contains(CloseFlags::COOPERATIVE)
+                            == fb.contains(CloseFlags::COOPERATIVE),
+                        "PublicChannelSymmetryOracle: closed channel {channel_id} disagrees on COOPERATIVE flag ({fa:?} vs {fb:?})"
                     );
                 }
             }

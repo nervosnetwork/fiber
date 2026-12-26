@@ -1059,7 +1059,7 @@ pub(crate) struct SimulatedNodeCellCollector {
 
 impl SimulatedNodeCellCollector {
     fn maybe_topup(&self, query: &CellQueryOptions) {
-        if !self.auto_topup.load(Ordering::Relaxed) {
+        if !self.auto_topup.load(Ordering::Relaxed) || self.access.indexer_lag_blocks() > 0 {
             return;
         }
         let (lock, udt_type) = match query.primary_type {

@@ -1629,12 +1629,21 @@ impl Chaos {
                     } else {
                         let peers: Vec<usize> = (0..harness.peers.len())
                             .filter(|&p| {
-                                p != node && harness.link(node, p) && harness.node_available(p)
+                                let pair = (node.min(p), node.max(p));
+                                p != node
+                                    && harness.link(node, p)
+                                    && harness.node_available(p)
+                                    && self.protected_node != Some(p)
+                                    && self.protected_open != Some(pair)
+                                    && !self
+                                        .active
+                                        .iter()
+                                        .any(|w| w.target.conflicts_directed(node, p))
                             })
                             .collect();
                         if let Some(peer) = peers.into_iter().choose(&mut self.rng) {
                             harness.note(format_args!(
-                                "chaos post-expiry partition {}-{} dur={dur_ms}ms",
+                                "chaos post-expiry partition {}->{} dur={dur_ms}ms",
                                 NAMES[node], NAMES[peer]
                             ));
                             coverage.arm("chaos:partition");
@@ -1645,7 +1654,7 @@ impl Chaos {
                             }
                             .inject(harness)?;
                             self.active.push(Active {
-                                target: Target::Link(node.min(peer), node.max(peer)),
+                                target: Target::DirectedLink(node, peer),
                                 ends: now + dur,
                                 fault: injection,
                                 label: "partition",
@@ -3295,6 +3304,8 @@ impl Chaos {
                     let all_eligible = incident.iter().all(|&(a, b)| {
                         harness.link(a, b)
                             && self.protected_open != Some((a, b))
+                            && self.protected_node != Some(a)
+                            && self.protected_node != Some(b)
                             && !self
                                 .active
                                 .iter()

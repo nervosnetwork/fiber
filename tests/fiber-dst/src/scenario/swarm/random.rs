@@ -71,7 +71,7 @@ impl ConcurrencyTier {
     fn planned_orders(self, seed: u64, base_payments: usize) -> usize {
         let mut rng = domain_rng(seed, b"concsize");
         match self {
-            Self::Normal => base_payments.max(64),
+            Self::Normal => base_payments.max(176),
             Self::High => rng.random_range(185..=260).max(base_payments),
             Self::Burst => rng.random_range(380..=780).max(base_payments),
             Self::Extreme => rng.random_range(1550..=2100).max(base_payments),
@@ -80,7 +80,7 @@ impl ConcurrencyTier {
 
     fn submit_rate_per_tick(self) -> usize {
         match self {
-            Self::Normal => 6,
+            Self::Normal => 12,
             Self::High => 16,
             Self::Burst => 32,
             Self::Extreme => 80,
@@ -560,9 +560,7 @@ impl Driver {
                 };
                 let hot_link = hot_edge.as_ref().map(|(u, v, ..)| link(*u, *v));
                 let hot_fwd_count = hot_edge.as_ref().map_or(0, |(_, _, ch_cnt, _, outpoint)| {
-                    if concurrency_tier == ConcurrencyTier::Normal {
-                        14
-                    } else if outpoint.is_some() {
+                    if outpoint.is_some() {
                         fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize + 15
                     } else {
                         fnn::fiber::channel::MAX_TLC_NUMBER_IN_FLIGHT as usize * ch_cnt + 25
@@ -572,11 +570,11 @@ impl Driver {
                     if !*bidir {
                         0
                     } else if concurrency_tier == ConcurrencyTier::Normal {
-                        14
+                        18
                     } else if outpoint.is_some() {
-                        16
+                        24
                     } else {
-                        16 * ch_cnt
+                        24 * ch_cnt
                     }
                 });
                 let hot_count = (hot_fwd_count + hot_rev_count)
@@ -613,8 +611,7 @@ impl Driver {
                         // >=10/<>=10 TLC saturation both fire reliably regardless of `ch_cnt`.
                         let (from, to) = if bidir
                             && hot_rev_sent < hot_rev_count
-                            && ((concurrency_tier == ConcurrencyTier::Normal && index % 2 == 1)
-                                || (concurrency_tier != ConcurrencyTier::Normal && index % 8 == 7))
+                            && index % 4 == 3
                         {
                             hot_rev_sent += 1;
                             (hot_to, hot_from)
@@ -1001,7 +998,7 @@ impl Driver {
                 ConcurrencyTier::High => ((wave_hot_count / submit_rate.max(1)) + 14)
                     .min(start / 2)
                     .max(14),
-                ConcurrencyTier::Normal => 10,
+                ConcurrencyTier::Normal => 18,
             };
             let chaos_start = now + TICK * u32::try_from(hot_ramp_ticks)?;
             chaos.begin_payment_wave(seed, chaos_start, stop, batch.len());

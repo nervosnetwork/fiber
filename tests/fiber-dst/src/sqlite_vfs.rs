@@ -165,6 +165,10 @@ struct DiskState {
     active_shm_handles: u32,
     power_loss_active: bool,
     pending_power_loss: Option<(bool, u64)>,
+    /// Last partial `-wal` write produced by `DiskFault::TornWrite`, re-applied after
+    /// `complete_power_loss` restores synced bytes so SQLite's real WAL recovery validates
+    /// and truncates the torn tail on reopen.
+    torn_wal_write: Option<(PathBuf, usize, Vec<u8>)>,
     active_rw_handles: u32,
     enforce_exclusive_writer: bool,
 }
@@ -714,9 +718,23 @@ impl SimulatedDisk {
                 retired_shm_regions,
                 active_shm_handles,
                 write_ops,
+                torn_wal_write,
                 ..
             } = &mut *state;
             restore_synced_mem_files(mem_files, retired_shm_regions, &wal_path);
+            if let Some((path, offset, bytes)) = torn_wal_write.take() {
+                if offset >= 32 {
+                    if let Some(wal) = mem_files.get_mut(&path) {
+                        if wal.data.len() >= 32 {
+                            let end = offset.saturating_add(bytes.len());
+                            if wal.data.len() < end {
+                                wal.data.resize(end, 0);
+                            }
+                            wal.data[offset..end].copy_from_slice(&bytes);
+                        }
+                    }
+                }
+            }
             if *active_shm_handles == 0 {
                 retired_shm_regions.clear();
             }
@@ -733,6 +751,20 @@ impl SimulatedDisk {
             ),
         };
         restore_synced_images(&self.0.path, &mut state.images, &wal_path)?;
+        if let Some((path, offset, bytes)) = state.torn_wal_write.take() {
+            if offset >= 32
+                && path.exists()
+                && std::fs::metadata(&path).is_ok_and(|m| m.len() >= 32)
+            {
+                use std::io::{Seek, SeekFrom, Write};
+                if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&path) {
+                    if f.seek(SeekFrom::Start(offset as u64)).is_ok() {
+                        let _ = f.write_all(&bytes);
+                        let _ = f.sync_all();
+                    }
+                }
+            }
+        }
         state.images.retain(|_, image| {
             image.discard_dirty();
             !image.is_wal
@@ -1408,15 +1440,21 @@ unsafe extern "C" fn write(
         if state.power_loss_active {
             return ffi::SQLITE_OK;
         }
-        let (bytes, injected_error) = match fault(&tail.disk, &mut state, VfsOp::Write) {
+        let (bytes, injected_error, is_torn) = match fault(&tail.disk, &mut state, VfsOp::Write) {
             // Write a torn half-page/half-frame prefix before returning the injected error.
-            Some((DiskFault::TornWrite, code)) if bytes > 1 => (bytes / 2, Some(code)),
+            Some((DiskFault::TornWrite, code)) if bytes > 1 => (bytes / 2, Some(code), true),
             Some((_, code)) => return code,
-            None => (bytes, None),
+            None => (bytes, None, false),
         };
         let Some(parent_write) = (*tail.original).xWrite else {
             return injected_error.unwrap_or(ffi::SQLITE_IOERR_WRITE);
         };
+        let is_wal_path = state.wal_path.as_ref() == Some(&tail.path)
+            || tail
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with("-wal"));
         let mut image = state.images.get_mut(&tail.path);
         if let Some(image) = image.as_deref_mut() {
             image.before_mutation(&tail.path);
@@ -1428,6 +1466,10 @@ unsafe extern "C" fn write(
                 let written = std::slice::from_raw_parts(data.cast::<u8>(), bytes as usize);
                 image.write(offset as usize, written);
             }
+        }
+        if is_torn && is_wal_path && bytes > 0 && offset >= 32 {
+            let written = std::slice::from_raw_parts(data.cast::<u8>(), bytes as usize);
+            state.torn_wal_write = Some((tail.path.clone(), offset as usize, written.to_vec()));
         }
         injected_error.unwrap_or(code)
     }
@@ -2025,15 +2067,18 @@ unsafe extern "C" fn mem_write(
     if state.power_loss_active {
         return ffi::SQLITE_OK;
     }
-    let (write_len, injected_error) = match fault(&handle.disk, &mut state, VfsOp::Write) {
-        Some((DiskFault::TornWrite, code)) if bytes > 1 => ((bytes / 2) as usize, Some(code)),
+    let (write_len, injected_error, is_torn) = match fault(&handle.disk, &mut state, VfsOp::Write) {
+        Some((DiskFault::TornWrite, code)) if bytes > 1 => ((bytes / 2) as usize, Some(code), true),
         Some((_, code)) => return code,
-        None => (bytes as usize, None),
+        None => (bytes as usize, None, false),
     };
     let start = offset as usize;
     let end = start + write_len;
     let src = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), write_len) };
     let is_wal = handle.is_wal;
+    if is_torn && is_wal && write_len > 0 && start >= 32 {
+        state.torn_wal_write = Some((handle.path.clone(), start, src.to_vec()));
+    }
     let mem_file = state
         .mem_files
         .entry(handle.path.clone())
