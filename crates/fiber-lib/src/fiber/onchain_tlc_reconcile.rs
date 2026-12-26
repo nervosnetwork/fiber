@@ -620,9 +620,13 @@ pub(crate) fn collect_onchain_excluded_tlcs(
             !tlc.applied_flags.contains(AppliedFlags::REMOVE)
                 && (tlc.removed_confirmed_at.is_none() || !has_pending_remove_effect(state, tlc))
                 && (
-                    // Uncommitted outgoing adds excluded from the confirmed commitment cannot pay.
-                    (tlc.outbound_status() == OutboundTlcStatus::LocalAnnounced
-                        && tlc.removed_reason.is_none())
+                    // Outgoing adds excluded from the confirmed commitment cannot pay on-chain,
+                    // including Committed TLCs that received peer RevokeAndAckV2 before the peer
+                    // echoed CommitmentSignedV2 onto our local commitment.
+                    (matches!(
+                        tlc.outbound_status(),
+                        OutboundTlcStatus::LocalAnnounced | OutboundTlcStatus::Committed
+                    ) && tlc.removed_reason.is_none())
                         // Peer-failed removals already folded out of the confirmed commitment
                         // refunded our balance on-chain; finish delivering the failure locally.
                         || matches!(tlc.removed_reason, Some(RemoveTlcReason::RemoveTlcFail(_)))
@@ -658,8 +662,9 @@ pub(crate) fn collect_onchain_excluded_tlcs(
         .collect()
 }
 
-/// Offered fulfillments already folded into a confirmed commitment's balances before the
-/// off-chain remove handshake finished must still settle upstream or notify the payer.
+/// Offered and received fulfillments already folded into a confirmed commitment's balances
+/// before the off-chain remove handshake finished must still settle upstream, notify the payer,
+/// or settle the payee invoice.
 pub(crate) fn collect_onchain_excluded_fulfilled_tlcs(
     state: &ChannelActorState,
     store: &impl ChannelActorStateStore,
@@ -669,9 +674,7 @@ pub(crate) fn collect_onchain_excluded_fulfilled_tlcs(
     };
     state
         .tlc_state
-        .offered_tlcs
-        .tlcs
-        .iter()
+        .all_tlcs()
         .filter_map(|tlc| {
             if tlc.applied_flags.contains(AppliedFlags::REMOVE) {
                 return None;
