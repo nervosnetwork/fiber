@@ -5524,6 +5524,7 @@ impl Driver {
     ) -> Result<()> {
         use crate::host::{FrameKindFilter, FrameMatcher};
         use fnn::fiber::channel::{ChannelCommand, ChannelCommandWithId};
+        use fnn::fiber::graph::NetworkGraphStateStore as _;
         use fnn::fiber::network::OpenChannelCommand;
 
         let [a, b, c, d] = core;
@@ -5703,9 +5704,10 @@ impl Driver {
         self.coverage.hit("swarm_bug40_build_router_expiry_and_policy");
 
         // --- Bug #50: Self-payment must reject routes exceeding max_fee_amount ---
-        // Core diamond has cycle a -> b -> d -> c -> a. Ensure every public inbound channel
-        // pointing into `a` charges at least `RELAY_FEE_PPM` (1000 ppm -> >= 500 shannons on
-        // 500_000) so no 0-fee parallel back-edge can legitimately satisfy `max_fee_amount=1`.
+        // Core diamond has cycle a -> b -> d -> c -> a. Pick a core node `self_node` with no
+        // live private inbound channels (whose fee cannot be updated via `UpdateChannel`), then
+        // ensure every public inbound channel pointing into `self_node` charges at least
+        // `RELAY_FEE_PPM` (1000 ppm -> >= 500 shannons on 500_000) so no 0-fee back-edge exists.
         let _e_ca = self.open_between(
             c,
             a,
@@ -5714,17 +5716,43 @@ impl Driver {
             true,
             OpeningFault::None,
         )?;
-        let a_pk = self.runtime.peers[a];
+        let has_private_inbound = |target: usize| -> bool {
+            let target_pk = self.runtime.peers[target];
+            (0..self.runtime.peers.len()).any(|peer| {
+                peer != target
+                    && self.runtime.node_available(peer)
+                    && self.runtime.store(peer).ok().is_some_and(|store| {
+                        store
+                            .get_channel_states(Some(target_pk))
+                            .into_iter()
+                            .filter(|(_, _, st)| *st == fnn::fiber::ChannelState::ChannelReady)
+                            .any(|(_, ch_id, _)| {
+                                self.runtime.channel(peer, &ch_id).is_some_and(|st| {
+                                    !st.is_public()
+                                        && st.local_tlc_info.enabled
+                                        && st.local_tlc_info.tlc_fee_proportional_millionths
+                                            < super::RELAY_FEE_PPM
+                                })
+                            })
+                    })
+            })
+        };
+        let self_node = [a, b, c, d]
+            .into_iter()
+            .find(|&n| !has_private_inbound(n))
+            .unwrap_or(a);
+        let self_has_zero_fee_private = has_private_inbound(self_node);
+        let self_pk = self.runtime.peers[self_node];
         let mut saved_inbound_fees: Vec<(usize, Hash256, u128)> = Vec::new();
         for peer in 0..self.runtime.peers.len() {
-            if peer == a || !self.runtime.node_available(peer) {
+            if peer == self_node || !self.runtime.node_available(peer) {
                 continue;
             }
             let Ok(store) = self.runtime.store(peer) else {
                 continue;
             };
             let peer_channels: Vec<(Hash256, u128)> = store
-                .get_channel_states(Some(a_pk))
+                .get_channel_states(Some(self_pk))
                 .into_iter()
                 .filter(|(_, _, st)| *st == fnn::fiber::ChannelState::ChannelReady)
                 .filter_map(|(_, ch_id, _)| {
@@ -5759,10 +5787,10 @@ impl Driver {
             }
         }
         self.runtime.sync_gossip()?;
-        let self_pay_rx = self.runtime.request(a, |reply| {
+        let self_pay_rx = self.runtime.request(self_node, |reply| {
             FiberActorCommand::SendPayment(
                 SendPaymentCommand {
-                    target_pubkey: Some(a_pk),
+                    target_pubkey: Some(self_pk),
                     amount: Some(500_000),
                     keysend: Some(true),
                     allow_self_payment: true,
@@ -5775,12 +5803,18 @@ impl Driver {
         let bug50_check = if let Ok(submitted) = self.reply("bug50 self-payment max_fee", self_pay_rx)
         {
             let status = self.until("bug50 self-payment resolves", |s| {
-                let st = s.runtime.payment_status(a, submitted.payment_hash);
+                let st = s.runtime.payment_status(self_node, submitted.payment_hash);
                 Ok(st.filter(|st| st.is_final()))
             })?;
-            if status != PaymentStatus::Failed {
+            let fee_paid = self
+                .runtime
+                .store(self_node)
+                .ok()
+                .and_then(|s| s.get_payment_session(submitted.payment_hash))
+                .map_or(u128::MAX, |sess| sess.fee_paid());
+            if status != PaymentStatus::Failed && (!self_has_zero_fee_private || fee_paid > 1) {
                 Err(anyhow::anyhow!(
-                    "Bug #50 VIOLATION: self-payment bypassed max_fee_amount=1 with status {status:?}"
+                    "Bug #50 VIOLATION: self-payment bypassed max_fee_amount=1 with status {status:?} fee_paid={fee_paid}"
                 ))
             } else {
                 Ok(())
