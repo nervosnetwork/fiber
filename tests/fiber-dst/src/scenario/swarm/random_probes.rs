@@ -5703,7 +5703,9 @@ impl Driver {
         self.coverage.hit("swarm_bug40_build_router_expiry_and_policy");
 
         // --- Bug #50: Self-payment must reject routes exceeding max_fee_amount ---
-        // Core diamond has cycle a -> b -> d -> c -> a with 1000 ppm fees (500_000 -> fee >= 500).
+        // Core diamond has cycle a -> b -> d -> c -> a. Ensure every public inbound channel
+        // pointing into `a` charges at least `RELAY_FEE_PPM` (1000 ppm -> >= 500 shannons on
+        // 500_000) so no 0-fee parallel back-edge can legitimately satisfy `max_fee_amount=1`.
         let _e_ca = self.open_between(
             c,
             a,
@@ -5712,11 +5714,55 @@ impl Driver {
             true,
             OpeningFault::None,
         )?;
+        let a_pk = self.runtime.peers[a];
+        let mut saved_inbound_fees: Vec<(usize, Hash256, u128)> = Vec::new();
+        for peer in 0..self.runtime.peers.len() {
+            if peer == a || !self.runtime.node_available(peer) {
+                continue;
+            }
+            let Ok(store) = self.runtime.store(peer) else {
+                continue;
+            };
+            let peer_channels: Vec<(Hash256, u128)> = store
+                .get_channel_states(Some(a_pk))
+                .into_iter()
+                .filter(|(_, _, st)| *st == fnn::fiber::ChannelState::ChannelReady)
+                .filter_map(|(_, ch_id, _)| {
+                    let st = self.runtime.channel(peer, &ch_id)?;
+                    (st.is_public()
+                        && st.local_tlc_info.enabled
+                        && st.local_tlc_info.tlc_fee_proportional_millionths < super::RELAY_FEE_PPM)
+                        .then_some((ch_id, st.local_tlc_info.tlc_fee_proportional_millionths))
+                })
+                .collect();
+            if !peer_channels.is_empty() {
+                self.advance_clock_by(2_000);
+            }
+            for (ch_id, orig_fee) in peer_channels {
+                let rx = self.runtime.request(peer, |reply| {
+                    FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                        channel_id: ch_id,
+                        command: ChannelCommand::Update(
+                            fnn::fiber::channel::UpdateCommand {
+                                enabled: None,
+                                tlc_expiry_delta: None,
+                                tlc_minimum_value: None,
+                                tlc_fee_proportional_millionths: Some(super::RELAY_FEE_PPM),
+                            },
+                            reply,
+                        ),
+                    })
+                })?;
+                if self.reply("bug50 raise inbound fee", rx).is_ok() {
+                    saved_inbound_fees.push((peer, ch_id, orig_fee));
+                }
+            }
+        }
         self.runtime.sync_gossip()?;
         let self_pay_rx = self.runtime.request(a, |reply| {
             FiberActorCommand::SendPayment(
                 SendPaymentCommand {
-                    target_pubkey: Some(self.runtime.peers[a]),
+                    target_pubkey: Some(a_pk),
                     amount: Some(500_000),
                     keysend: Some(true),
                     allow_self_payment: true,
@@ -5726,16 +5772,45 @@ impl Driver {
                 reply,
             )
         })?;
-        if let Ok(submitted) = self.reply("bug50 self-payment max_fee", self_pay_rx) {
+        let bug50_check = if let Ok(submitted) = self.reply("bug50 self-payment max_fee", self_pay_rx)
+        {
             let status = self.until("bug50 self-payment resolves", |s| {
                 let st = s.runtime.payment_status(a, submitted.payment_hash);
                 Ok(st.filter(|st| st.is_final()))
             })?;
-            ensure!(
-                status == PaymentStatus::Failed,
-                "Bug #50 VIOLATION: self-payment bypassed max_fee_amount=1 with status {status:?}"
-            );
+            if status != PaymentStatus::Failed {
+                Err(anyhow::anyhow!(
+                    "Bug #50 VIOLATION: self-payment bypassed max_fee_amount=1 with status {status:?}"
+                ))
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        if !saved_inbound_fees.is_empty() {
+            self.advance_clock_by(2_000);
+            for (peer, ch_id, orig_fee) in saved_inbound_fees {
+                if let Ok(rx) = self.runtime.request(peer, |reply| {
+                    FiberActorCommand::ControlFiberChannel(ChannelCommandWithId {
+                        channel_id: ch_id,
+                        command: ChannelCommand::Update(
+                            fnn::fiber::channel::UpdateCommand {
+                                enabled: None,
+                                tlc_expiry_delta: None,
+                                tlc_minimum_value: None,
+                                tlc_fee_proportional_millionths: Some(orig_fee),
+                            },
+                            reply,
+                        ),
+                    })
+                }) {
+                    let _ = self.reply("bug50 restore inbound fee", rx);
+                }
+            }
+            self.runtime.sync_gossip()?;
         }
+        bug50_check?;
         self.coverage.hit("swarm_bug50_self_payment_max_fee_enforced");
 
         // --- Bug #44: AwaitingChannelReady with signed commitment must report is_risk_of_penalty() ---
