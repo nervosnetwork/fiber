@@ -826,6 +826,14 @@ async fn assert_cch_real_mpp_outcome(stop_retry: bool, success: bool, restart: b
     })
     .await;
     let held = payee.store.get_payment_hold_tlcs(hash);
+    // Detach the committed shards from payee's hold-invoice auto-cleanup so
+    // failing `held[0]` does not cause payee's periodic expired-hold sweep to
+    // automatically fail `held[1]` before the test drives its outcome manually.
+    for part in &held {
+        payee
+            .store
+            .remove_payment_hold_tlc(&hash, &part.channel_id, part.tlc_id);
+    }
     let attempts = payer.store.get_attempts(hash);
     let failure = |part: &crate::fiber::types::HoldTlc| {
         let tlc = payee
