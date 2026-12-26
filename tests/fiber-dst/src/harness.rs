@@ -68,6 +68,7 @@ pub(crate) struct Harness {
     pub(crate) wallet_lock_hashes: Vec<[u8; 32]>,
     pub(crate) secrets: Vec<(String, String)>,
     pub(crate) step_count: u64,
+    pub(crate) max_message_latency: Duration,
     partitioned_links: BTreeMap<(usize, usize), usize>,
     partitioned_towers: RefCell<BTreeMap<(usize, bool), usize>>,
     // A fixture can take ownership of peer advertisement delivery.
@@ -378,6 +379,7 @@ impl Harness {
             wallet_lock_hashes,
             secrets,
             step_count: 0,
+            max_message_latency: max_lat,
             partitioned_links: BTreeMap::new(),
             partitioned_towers: RefCell::new(BTreeMap::new()),
             captured_gossip: None,
@@ -614,6 +616,8 @@ impl Harness {
     }
     /// signed gossip advertisements and active/passive sync queries propagate across online links.
     pub(crate) fn sync_gossip(&mut self) -> Result<()> {
+        let lat_ticks =
+            (self.max_message_latency.as_millis() as usize / TICK.as_millis() as usize).max(1);
         for round in 0..3 {
             {
                 let nodes = self.nodes.borrow();
@@ -625,7 +629,11 @@ impl Harness {
                     }
                 }
             }
-            let ticks = if round == 0 { 12 } else { 8 };
+            let ticks = if round == 0 {
+                (lat_ticks * 2).max(12)
+            } else {
+                (lat_ticks + 4).max(8)
+            };
             for _ in 0..ticks {
                 self.step()?;
             }
