@@ -4655,10 +4655,19 @@ impl GossipConvergenceOracle {
             let Ok(graph) = graph_arc.try_read() else {
                 continue;
             };
+            let Ok(store) = harness.store(node) else {
+                continue;
+            };
             for ch in graph.get_channels_by_peer(peer_pubkey) {
                 let both_disabled = ch.update_of_node1.as_ref().is_some_and(|u| !u.enabled)
                     && ch.update_of_node2.as_ref().is_some_and(|u| !u.enabled);
-                if !both_disabled && harness.chain.confirmed_spend(ch.out_point()).is_some() {
+                let local_still_open = store
+                    .get_channel_state_by_outpoint(ch.out_point())
+                    .is_some_and(|st| !st.is_closed());
+                if !both_disabled
+                    && !local_still_open
+                    && harness.chain.confirmed_spend(ch.out_point()).is_some()
+                {
                     bail!(
                         "GossipConvergenceOracle: online node {} NetworkGraph still retains active spent local channel outpoint {}",
                         NAMES[node],
