@@ -1740,6 +1740,50 @@ fn test_direct_channel_other_final_hop_errors_do_not_fail_node() {
 
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_tlc_slot_limit_does_not_record_liquidity_failure() {
+    let source = gen_rand_fiber_public_key();
+    let middle = gen_rand_fiber_public_key();
+    let target = gen_rand_fiber_public_key();
+    let first_channel = gen_rand_channel_outpoint();
+    let second_channel = gen_rand_channel_outpoint();
+    let route = vec![
+        SessionRouteNode {
+            pubkey: source,
+            amount: 50_000_000,
+            channel_outpoint: first_channel.clone(),
+        },
+        SessionRouteNode {
+            pubkey: middle,
+            amount: 50_000_000,
+            channel_outpoint: second_channel.clone(),
+        },
+        SessionRouteNode {
+            pubkey: target,
+            amount: 50_000_000,
+            channel_outpoint: OutPoint::default(),
+        },
+    ];
+
+    // An authenticated slot-limit failure can originate at the source, a
+    // forwarding node, or the destination. None constrains channel balance.
+    for index in 0..route.len() {
+        let mut result = InternalResult::default();
+        let need_retry = result.record_payment_fail_at_hop(
+            &route,
+            index,
+            TlcErr::new(TlcErrorCode::TlcNumberExceedLimit),
+        );
+        assert!(
+            !need_retry,
+            "full TLC slots must stop this payment at hop {index}"
+        );
+        assert!(result.fail_node.is_none());
+        assert!(result.pairs.is_empty(), "liquidity penalty at hop {index}");
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 fn test_history_success_clears_amount_zero_failure() {
     struct ClearMockedTime;
     impl Drop for ClearMockedTime {

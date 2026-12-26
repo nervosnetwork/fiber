@@ -5363,7 +5363,7 @@ async fn test_open_channel_constraints_limit_incoming_tlcs() {
         if i == node_a_max_accepted_tlc_number + 1 {
             assert!(add_tlc_result.is_err());
             let code = add_tlc_result.unwrap_err();
-            assert_eq!(code.error_code, TlcErrorCode::TemporaryChannelFailure);
+            assert_eq!(code.error_code, TlcErrorCode::TlcNumberExceedLimit);
         } else {
             assert!(add_tlc_result.is_ok());
             wait_for_tlc_sync(&node_b, &node_a, new_channel_id, i as usize).await;
@@ -5444,7 +5444,7 @@ async fn do_test_add_tlc_with_number_limit() {
         if i == node_a_max_tlc_number + 1 {
             assert!(add_tlc_result.is_err());
             let code = add_tlc_result.unwrap_err();
-            assert_eq!(code.error_code, TlcErrorCode::TemporaryChannelFailure);
+            assert_eq!(code.error_code, TlcErrorCode::TlcNumberExceedLimit);
         } else {
             dbg!(&add_tlc_result);
             assert!(add_tlc_result.is_ok());
@@ -5525,7 +5525,7 @@ async fn do_test_add_tlc_number_limit_reverse() {
         if i == node_b_max_tlc_number + 1 {
             assert!(add_tlc_result.is_err());
             let code = add_tlc_result.unwrap_err();
-            assert_eq!(code.error_code, TlcErrorCode::TemporaryChannelFailure);
+            assert_eq!(code.error_code, TlcErrorCode::TlcNumberExceedLimit);
         } else {
             dbg!(&add_tlc_result);
             assert!(add_tlc_result.is_ok());

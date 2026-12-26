@@ -1568,6 +1568,7 @@ fn hosted_payment_failure_classification_matches_retry_policy() {
     for code in [
         TlcErrorCode::TemporaryNodeFailure,
         TlcErrorCode::TemporaryChannelFailure,
+        TlcErrorCode::TlcNumberExceedLimit,
         TlcErrorCode::PermanentChannelFailure,
         TlcErrorCode::UnknownNextPeer,
         TlcErrorCode::ChannelDisabled,
