@@ -175,12 +175,17 @@ fn new_shutdown_tx_search_key(funding_lock_script: &Script) -> SearchKey {
 pub(crate) fn find_first_input_tx_hash(
     client: &ckb_sdk::CkbRpcClient,
     funding_lock_script: &Script,
+    cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<H256>, anyhow::Error> {
     let search_key = new_shutdown_tx_search_key(funding_lock_script);
 
     const PAGE_SIZE: u32 = 100;
     let mut after_cursor: Option<JsonBytes> = None;
     loop {
+        anyhow::ensure!(
+            !cancellation.is_cancelled(),
+            "funding history scan cancelled"
+        );
         let txs = client
             .get_transactions(
                 search_key.clone(),
