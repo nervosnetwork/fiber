@@ -115,7 +115,9 @@ impl SwarmConfig {
         let tlc_min_value = tlc_min_choices[cfg_rng.index(tlc_min_choices.len())];
 
         let default_delta = fnn::fiber::config::DEFAULT_TLC_EXPIRY_DELTA;
-        let delta_offsets: [i64; 3] = [-60_000, 0, 60_000];
+        // `graph.rs` rejects channel updates with `tlc_expiry_delta > DEFAULT_TLC_EXPIRY_DELTA`,
+        // so sample strictly <= `DEFAULT_TLC_EXPIRY_DELTA`.
+        let delta_offsets: [i64; 3] = [-120_000, -60_000, 0];
         let tlc_expiry_delta_ms = default_delta
             .saturating_add_signed(delta_offsets[cfg_rng.index(delta_offsets.len())])
             .max(60_000);
