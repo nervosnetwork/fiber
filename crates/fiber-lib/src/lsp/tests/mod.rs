@@ -774,12 +774,14 @@ async fn tenant_supervisor_rehydrates_a_stopped_runtime() {
 #[test]
 fn hosted_tenant_config_is_private() {
     let root = tempdir().expect("temporary directory");
-    let public_config = crate::tests::get_fiber_config(root.path().join("public"), Some("T"));
+    let mut public_config = crate::tests::get_fiber_config(root.path().join("public"), Some("T"));
+    public_config.default_trampoline_nodes = vec![crate::gen_rand_fiber_public_key()];
     let u1 = public_config.hosted_tenant_config(root.path().join("lsp/tenants/u1"));
     let u2 = public_config.hosted_tenant_config(root.path().join("lsp/tenants/u2"));
 
     assert!(!u1.sync_network_graph());
     assert!(!u1.auto_announce_node());
+    assert!(u1.default_trampoline_nodes().is_empty());
     assert_eq!(u1.listening_addr(), "/ip4/127.0.0.1/tcp/0");
     assert_ne!(u1.store_path(), u2.store_path());
     assert_ne!(u1.public_key().inner_ref(), u2.public_key().inner_ref());
