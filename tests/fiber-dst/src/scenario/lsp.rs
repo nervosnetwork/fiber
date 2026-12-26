@@ -5849,6 +5849,11 @@ impl Driver {
         chaos: bool,
         rng: &mut StdRng,
     ) -> Result<()> {
+        for w in [from_wallet, to_wallet] {
+            self.ensure_wallet_online(w)?;
+            let _ = self
+                .lsp_call(|reply| LspServiceMessage::EnsureTenant(tenant_ids[w].clone(), reply))?;
+        }
         self.wait_tenant_channel_online(&tenant_ids[from_wallet], tenant_channels[from_wallet])?;
         self.wait_tenant_channel_online(&tenant_ids[to_wallet], tenant_channels[to_wallet])?;
         if chaos && rng.random_ratio(1, 2) {
