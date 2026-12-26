@@ -120,7 +120,9 @@ impl SwarmConfig {
             .saturating_add_signed(delta_offsets[cfg_rng.index(delta_offsets.len())])
             .max(60_000);
 
-        let fee_choices = [0u128, 1_000, 2_500, 5_000];
+        // Keep per-hop fee choices <= 1_500 ppm so 2-3 hop and LSP trampoline routes remain
+        // routable under Fiber's default `DEFAULT_MAX_FEE_RATE = 5 / 1000` (5_000 ppm total).
+        let fee_choices = [0u128, 500, 1_000, 1_500];
         let tlc_fee_proportional_millionths = fee_choices[cfg_rng.index(fee_choices.len())];
 
         let funding_choices = [8u64, 10, 15, 20];

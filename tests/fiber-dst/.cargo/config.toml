@@ -1,0 +1,6 @@
+# Enable Tokio's unstable `rng_seed` support so `turmoil 0.7` seeds every
+# simulated host's `tokio::runtime::Runtime` deterministically from
+# `Builder::rng_seed(seed)`, eliminating cross-process Tokio task-poll and
+# `select!` drift.
+[build]
+rustflags = ["--cfg", "tokio_unstable"]

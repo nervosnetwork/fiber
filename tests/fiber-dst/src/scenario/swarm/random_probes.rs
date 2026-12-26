@@ -5105,9 +5105,21 @@ impl Driver {
         {
             pick
         } else {
+            let (u, v) = self
+                .runtime
+                .links
+                .keys()
+                .copied()
+                .find(|&(a, b)| {
+                    a < b
+                        && self.runtime.node_available(a)
+                        && self.runtime.node_available(b)
+                        && self.runtime.link(a, b)
+                })
+                .context("bug20 fallback: no connected peer link available")?;
             let e = self.open_between(
-                0,
-                1,
+                u,
+                v,
                 FUNDING_AMOUNT,
                 super::RELAY_FEE_PPM,
                 true,
@@ -5115,10 +5127,10 @@ impl Driver {
             )?;
             let op = self
                 .runtime
-                .channel(0, &e.channel)
+                .channel(u, &e.channel)
                 .and_then(|st| st.get_funding_transaction_outpoint())
                 .context("bug20 fallback missing funding outpoint")?;
-            (0, 1, op)
+            (u, v, op)
         };
         let secret_preimage = Hash256::from(rng.random::<[u8; 32]>());
         let secret_hash: Hash256 = HashAlgorithm::CkbHash.hash(secret_preimage).into();
@@ -5428,12 +5440,16 @@ impl Driver {
         // then restart `u`. On restart `retry_hold_tlc_sets` runs with `now >= hold_expire_at`
         // and must immediately time out and remove shard 1 instead of skipping timeout because
         // `get_preimage().is_some()` (Bug #29).
-        let max_hold_expire_at = self
+        let pre_crash_holds: Vec<(Hash256, u64, u64)> = self
             .runtime
             .store(u)?
             .get_payment_hold_tlcs(hash29)
             .into_iter()
-            .map(|h| h.hold_expire_at)
+            .map(|h| (h.channel_id, h.tlc_id, h.hold_expire_at))
+            .collect();
+        let max_hold_expire_at = pre_crash_holds
+            .iter()
+            .map(|&(_, _, exp)| exp)
             .max()
             .unwrap_or_else(|| self.clock_ms() + 125_000);
         let payee_crash2 = Fault::Crash(u).inject(&mut self.runtime)?;
@@ -5445,20 +5461,29 @@ impl Driver {
         self.until("Bug #29 payee online after restart", |s| {
             Ok((s.runtime.node_available(u) && s.runtime.link(u, v)).then_some(()))
         })?;
+        // Verify every pre-crash persisted incomplete non-hold MPP shard timed out immediately on
+        // restart instead of being skipped because `get_preimage().is_some()` (Bug #29). Note:
+        // under high WAN latency, `v`'s live `PaymentActor` may retry new shards after `u`
+        // restarts with fresh `+120s` deadlines, so check specifically the pre-crash `(channel, tlc)`
+        // set and then heal `block_shard2` so any retried attempt completes cleanly.
         if let Err(err) = self.until(
             "Bug #29 incomplete non-hold MPP shard timed out after restart",
             |s| {
                 let Ok(store) = s.runtime.store(u) else {
                     return Ok(None);
                 };
-                let all_clear = store
-                    .get_all_channel_states()
-                    .into_iter()
-                    .filter(|ch| ch.remote_pubkey == s.runtime.peers[v])
-                    .all(|ch| {
-                        !ch.tlc_state.received_tlcs.tlcs.iter().any(|t| {
-                            t.payment_hash == hash29
-                                && !matches!(
+                let current_holds = store.get_payment_hold_tlcs(hash29);
+                let pre_crash_holds_cleared = pre_crash_holds.iter().all(|&(ch_id, tlc_id, _)| {
+                    !current_holds
+                        .iter()
+                        .any(|h| h.channel_id == ch_id && h.tlc_id == tlc_id)
+                });
+                let all_pre_crash_failed = pre_crash_holds.iter().all(|&(ch_id, tlc_id, _)| {
+                    store.get_channel_actor_state(&ch_id).is_some_and(|ch| {
+                        ch.tlc_state.received_tlcs.tlcs.iter().any(|t| {
+                            t.id() == tlc_id
+                                && t.payment_hash == hash29
+                                && matches!(
                                     (&t.status, &t.removed_reason),
                                     (
                                         fnn::fiber_types::TlcStatus::Inbound(
@@ -5468,8 +5493,9 @@ impl Driver {
                                     )
                                 )
                         })
-                    });
-                Ok((store.get_payment_hold_tlcs(hash29).is_empty() && all_clear).then_some(()))
+                    })
+                });
+                Ok((pre_crash_holds_cleared && all_pre_crash_failed).then_some(()))
             },
         ) {
             let store = self.runtime.store(u)?;

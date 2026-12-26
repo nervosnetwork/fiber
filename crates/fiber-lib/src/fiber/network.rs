@@ -7601,7 +7601,7 @@ where
                     "PeerReconnectBackoffAttempt"
                 );
                 let addresses = state.get_peer_addresses_by_pubkey(&pubkey);
-                if let Some(addr) = addresses.iter().choose(&mut rand::rng()) {
+                if let Some(addr) = crate::with_random(|rng| addresses.iter().choose(rng)) {
                     myself
                         .send_message(NetworkActorMessage::new_command(
                             PublicNetworkCommand::ConnectPeer(
@@ -7799,7 +7799,7 @@ where
                 "Reconnecting channel {:x} peers {:?} in state {:?} with addresses {:?}",
                 channel_id, pubkey, channel_state, addresses
             );
-            if let Some(addr) = addresses.iter().choose(&mut rand::rng()) {
+            if let Some(addr) = crate::with_random(|rng| addresses.iter().choose(rng)) {
                 myself
                     .send_message(NetworkActorMessage::new_command(
                         PublicNetworkCommand::ConnectPeer(
@@ -7842,14 +7842,13 @@ where
             )
         };
 
-        let mut rng = rand::rng();
         for (pubkey, addresses) in saved_peers.into_iter().chain(graph_peers) {
             if state.public.peer_session_map.contains_key(&pubkey)
                 || state.public.requested_disconnect_peers.contains(&pubkey)
             {
                 continue;
             }
-            if let Some(addr) = addresses.choose(&mut rng) {
+            if let Some(addr) = crate::with_random(|rng| addresses.choose(rng)) {
                 state
                     .fiber
                     .network
@@ -12558,18 +12557,16 @@ pub(crate) fn select_connect_peer_address<I>(
 where
     I: IntoIterator<Item = Multiaddr>,
 {
-    let mut rng = rand::rng();
-
-    match addr_type {
+    crate::with_random(|rng| match addr_type {
         Some(transport) => addresses
             .into_iter()
             .filter(|addr| find_type(addr) == transport)
-            .choose(&mut rng),
+            .choose(rng),
         None => addresses
             .into_iter()
             .filter(target_default_transport_matches)
-            .choose(&mut rng),
-    }
+            .choose(rng),
+    })
 }
 
 #[cfg(target_arch = "wasm32")]

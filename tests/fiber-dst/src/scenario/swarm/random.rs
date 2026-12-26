@@ -612,6 +612,9 @@ impl Driver {
             }
             self.chaos = saved_chaos;
         }
+        // Always enable TLC settlement observation before constructing the workload `Ledger`
+        // (including non-diamond topologies running without `--chaos`).
+        simulation::observe_tlc_settlements();
         let mut ledger = Ledger::new(&edges);
 
         let direct = topology.pairs(true);
@@ -1292,6 +1295,7 @@ impl Driver {
             self.runtime.set_base_drop_rate_ppm(seed, 0);
             self.chaos.take();
             self.clear_node_clock_skews();
+            self.runtime.sync_gossip()?;
             self.runtime.note("chaos recovery probes start");
         } else {
             let mut delay_rng = long_delay_rng(seed);

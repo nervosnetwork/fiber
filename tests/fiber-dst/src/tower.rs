@@ -314,6 +314,7 @@ impl Tower {
             );
 
             tokio::select! {
+                biased;
                 result = &mut task => {
                     result.context("watchtower task failed")?;
                     bail!("{} watchtower exited", self.name());
@@ -391,6 +392,7 @@ impl Tower {
         let mut requests = JoinSet::new();
         loop {
             tokio::select! {
+                biased;
                 result = listener.accept() => {
                     if disk.fatal_hit().is_some() {
                         self.server_generation.fetch_add(1, Ordering::Release);
