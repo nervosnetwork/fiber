@@ -44,11 +44,20 @@ pub fn drop_v1_channels(
     fiber_store::migrations::drop_v1_channels(&store, channel_ids, apply)
 }
 
+/// The file whose presence shows that `store_path` holds a store: `data.sqlite` for SQLite, and
+/// `CURRENT` for RocksDB.
+#[cfg(not(target_arch = "wasm32"))]
+fn store_marker(store_path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(feature = "sqlite")]
+    let marker = "data.sqlite";
+    #[cfg(not(feature = "sqlite"))]
+    let marker = "CURRENT";
+    store_path.join(marker)
+}
+
 fn open_existing_archive_store(store_path: &std::path::Path) -> Result<fiber_store::Store, String> {
-    #[cfg(all(not(target_arch = "wasm32"), feature = "sqlite"))]
-    let marker = store_path.join("data.sqlite");
-    #[cfg(all(not(target_arch = "wasm32"), not(feature = "sqlite")))]
-    let marker = store_path.join("CURRENT");
+    #[cfg(not(target_arch = "wasm32"))]
+    let marker = store_marker(store_path);
     #[cfg(not(target_arch = "wasm32"))]
     if !marker.is_file() {
         return Err(format!(
