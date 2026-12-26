@@ -1713,7 +1713,7 @@ impl InWaveChaosScheduler {
                     self.update_cycles_done = self.update_cycles_done.saturating_add(1);
                     if self.update_cycles_done < 3 {
                         InWaveUpdateState::Idle {
-                            next_tick: tick + 80,
+                            next_tick: tick + 20,
                         }
                     } else {
                         InWaveUpdateState::Done
@@ -3171,72 +3171,71 @@ impl Driver {
                 && chaos_drained
                 && max_ticks < hard_max_ticks
             {
-                if (tick == max_ticks || quiet_hold_ready)
-                    && self.next_pending_hold_expire_at(payments).is_some()
-                {
-                    if let Some(hold_target_ms) = self.next_pending_hold_expire_at(payments) {
-                        // Never teleport past an earlier live TLC's expiry in one step, which
-                        // would collapse multi-hop CLTV safety margins simultaneously.
-                        let target_ms = self
-                            .earliest_live_tlc_expiry()
-                            .map_or(hold_target_ms, |earliest| earliest.min(hold_target_ms));
-                        self.advance_clock_past(target_ms);
-                        if let Some(mut chaos) = self.chaos.take() {
-                            let focus: Vec<usize> = payments
-                                .iter()
-                                .zip(&completed)
-                                .filter(|(_, &done)| !done)
-                                .flat_map(|(p, _)| [p.order.from, p.order.to])
-                                .collect();
-                            let burst_res = chaos.arm_post_expiry_burst(
-                                &mut self.runtime,
-                                &self.coverage,
-                                super::faults::PostExpiryBurstKind::HoldExpire,
-                                &focus,
-                                None,
-                            );
-                            self.chaos = Some(chaos);
-                            burst_res?;
-                        }
-                        self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
-                        quiet_ticks = 0;
-                        max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
-                        self.runtime.note(format_args!(
-                            "swarm {phase} fast-forwarding virtual clock to {target_ms} for pending hold TLC timeout (hold_target={hold_target_ms})"
-                        ));
+                let hold_expire_target = (tick == max_ticks || quiet_hold_ready)
+                    .then(|| self.next_pending_hold_expire_at(payments))
+                    .flatten();
+                let expiring_hold_target = (hold_expire_target.is_none()
+                    && (tick == max_ticks || quiet_hold_ready))
+                    .then(|| self.next_expiring_hold_tlc_target(payments))
+                    .flatten();
+                if let Some(hold_target_ms) = hold_expire_target {
+                    // Never teleport past an earlier live TLC's expiry in one step, which
+                    // would collapse multi-hop CLTV safety margins simultaneously.
+                    let target_ms = self
+                        .earliest_live_tlc_expiry()
+                        .map_or(hold_target_ms, |earliest| earliest.min(hold_target_ms));
+                    self.advance_clock_past(target_ms);
+                    if let Some(mut chaos) = self.chaos.take() {
+                        let focus: Vec<usize> = payments
+                            .iter()
+                            .zip(&completed)
+                            .filter(|(_, &done)| !done)
+                            .flat_map(|(p, _)| [p.order.from, p.order.to])
+                            .collect();
+                        let burst_res = chaos.arm_post_expiry_burst(
+                            &mut self.runtime,
+                            &self.coverage,
+                            super::faults::PostExpiryBurstKind::HoldExpire,
+                            &focus,
+                            None,
+                        );
+                        self.chaos = Some(chaos);
+                        burst_res?;
                     }
-                } else if (tick == max_ticks || quiet_hold_ready)
-                    && self.next_expiring_hold_tlc_target(payments).is_some()
-                {
-                    if let Some(hold_target_ms) = self.next_expiring_hold_tlc_target(payments) {
-                        let target_ms = self
-                            .earliest_live_tlc_expiry()
-                            .map_or(hold_target_ms, |earliest| earliest.min(hold_target_ms));
-                        self.advance_clock_past(target_ms);
-                        if let Some(mut chaos) = self.chaos.take() {
-                            let focus: Vec<usize> = payments
-                                .iter()
-                                .zip(&completed)
-                                .filter(|(_, &done)| !done)
-                                .flat_map(|(p, _)| [p.order.from, p.order.to])
-                                .collect();
-                            let burst_res = chaos.arm_post_expiry_burst(
-                                &mut self.runtime,
-                                &self.coverage,
-                                super::faults::PostExpiryBurstKind::HoldExpire,
-                                &focus,
-                                None,
-                            );
-                            self.chaos = Some(chaos);
-                            burst_res?;
-                        }
-                        self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
-                        quiet_ticks = 0;
-                        max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
-                        self.runtime.note(format_args!(
-                            "swarm {phase} fast-forwarding virtual clock to {target_ms} for HoldAction::Expire (hold_target={hold_target_ms})"
-                        ));
+                    self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
+                    quiet_ticks = 0;
+                    max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
+                    self.runtime.note(format_args!(
+                        "swarm {phase} fast-forwarding virtual clock to {target_ms} for pending hold TLC timeout (hold_target={hold_target_ms})"
+                    ));
+                } else if let Some(hold_target_ms) = expiring_hold_target {
+                    let target_ms = self
+                        .earliest_live_tlc_expiry()
+                        .map_or(hold_target_ms, |earliest| earliest.min(hold_target_ms));
+                    self.advance_clock_past(target_ms);
+                    if let Some(mut chaos) = self.chaos.take() {
+                        let focus: Vec<usize> = payments
+                            .iter()
+                            .zip(&completed)
+                            .filter(|(_, &done)| !done)
+                            .flat_map(|(p, _)| [p.order.from, p.order.to])
+                            .collect();
+                        let burst_res = chaos.arm_post_expiry_burst(
+                            &mut self.runtime,
+                            &self.coverage,
+                            super::faults::PostExpiryBurstKind::HoldExpire,
+                            &focus,
+                            None,
+                        );
+                        self.chaos = Some(chaos);
+                        burst_res?;
                     }
+                    self.trigger_channel_maintenance(0..self.runtime.peers.len())?;
+                    quiet_ticks = 0;
+                    max_ticks = max_ticks.max((tick + PHASE_TICKS).min(hard_max_ticks));
+                    self.runtime.note(format_args!(
+                        "swarm {phase} fast-forwarding virtual clock to {target_ms} for HoldAction::Expire (hold_target={hold_target_ms})"
+                    ));
                 } else if self.runtime.watchtowers.is_some() {
                     if let Some(expiry) = ledger.next_onchain_expiry(self) {
                         // Never teleport past an earlier live downstream hop's TLC expiry, or an
@@ -3388,22 +3387,36 @@ impl Driver {
 
     fn next_pending_hold_expire_at(&self, payments: &[Payment]) -> Option<u64> {
         let now = self.clock_ms();
-        let mut target: Option<u64> = None;
+        let mut by_receiver: std::collections::BTreeMap<usize, BTreeSet<Hash256>> =
+            std::collections::BTreeMap::new();
         for payment in payments {
-            let Ok(store) = self.runtime.store(payment.order.to) else {
+            by_receiver
+                .entry(payment.order.to)
+                .or_default()
+                .insert(payment.hash);
+        }
+        let mut target: Option<u64> = None;
+        for (receiver, hashes) in by_receiver {
+            let Ok(store) = self.runtime.store(receiver) else {
                 continue;
             };
-            // Only fast-forward `DEFAULT_HOLD_TLC_TIMEOUT` for holds on non-Received invoices
-            // (e.g. late-arriving partial MPP shards). Received manual holds ignore
-            // `hold.expire_at` and are handled by `next_expiring_hold_tlc_target`.
-            if store.get_invoice_status(&payment.hash) == Some(CkbInvoiceStatus::Received) {
-                continue;
-            }
-            for hold in store.get_payment_hold_tlcs(payment.hash) {
-                if hold.hold_expire_at > now {
-                    target = Some(
-                        target.map_or(hold.hold_expire_at, |cur| cur.min(hold.hold_expire_at)),
-                    );
+            // Single prefix scan per receiver instead of per-payment SQLite lookups.
+            for (hash, holds) in store.get_node_hold_tlcs() {
+                if !hashes.contains(&hash) {
+                    continue;
+                }
+                // Only fast-forward `DEFAULT_HOLD_TLC_TIMEOUT` for holds on non-Received invoices
+                // (e.g. late-arriving partial MPP shards). Received manual holds ignore
+                // `hold.expire_at` and are handled by `next_expiring_hold_tlc_target`.
+                if store.get_invoice_status(&hash) == Some(CkbInvoiceStatus::Received) {
+                    continue;
+                }
+                for hold in holds {
+                    if hold.hold_expire_at > now {
+                        target = Some(
+                            target.map_or(hold.hold_expire_at, |cur| cur.min(hold.hold_expire_at)),
+                        );
+                    }
                 }
             }
         }

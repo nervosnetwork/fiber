@@ -86,6 +86,8 @@ pub const SWARM_COVERAGE_PROBES: &[&str] = &[
     "in_wave_gossip_maintenance_tick",
     "swarm_variant_trampoline_2hop",
     "swarm_bug20_invoiceless_preimage_oracle_blocked",
+    "swarm_bug28_mpp_partial_settle_safe",
+    "swarm_bug29_nonhold_mpp_restart_timeout",
 ];
 
 /// Machine-readable report emitted by `--report-json` for mechanical telemetry and determinism gates.
@@ -1385,9 +1387,6 @@ impl OnChainConservationOracle {
             }
             if harness.lsp_node.is_some() {
                 authorized_endpoint_locks.extend(harness.wallet_lock_hashes.iter().copied());
-            }
-            for output in funding_tx.outputs().into_iter().skip(1) {
-                authorized_endpoint_locks.insert(output.lock().calc_script_hash().unpack());
             }
             for (&lock_hash, &out_ckb) in &terminal_out_ckb_by_lock {
                 let out_udt = terminal_out_udt_by_lock
@@ -4322,14 +4321,23 @@ impl<S: ChannelActorStateStore> ChannelActorStateStore for CachedChannelStore<'_
     }
 
     fn insert_channel_actor_state(&self, state: ChannelActorState) {
+        self.by_id.borrow_mut().remove(&state.id);
+        if let Some(op) = state.get_funding_transaction_outpoint() {
+            self.by_outpoint.borrow_mut().remove(&op);
+        }
         self.inner.insert_channel_actor_state(state);
     }
 
     fn move_channel_actor_state(&self, old_id: &Hash256, state: ChannelActorState) {
+        self.by_id.borrow_mut().remove(old_id);
+        self.by_id.borrow_mut().remove(&state.id);
+        self.by_outpoint.borrow_mut().clear();
         self.inner.move_channel_actor_state(old_id, state);
     }
 
     fn delete_channel_actor_state(&self, id: &Hash256) {
+        self.by_id.borrow_mut().remove(id);
+        self.by_outpoint.borrow_mut().clear();
         self.inner.delete_channel_actor_state(id);
     }
 
@@ -4465,6 +4473,12 @@ impl UniversalPaymentAndRelayOracle {
                     continue;
                 };
                 if payee_store.get_invoice(&hash).is_none() {
+                    ensure!(
+                        session.request.invoice.is_none(),
+                        "UniversalPaymentAndRelayOracle: payer {} ({payer_pk:?}) has invoice-backed Success payment {hash} but payee {} has no stored invoice",
+                        NAMES[*payer_idx],
+                        NAMES[*payee_idx]
+                    );
                     continue;
                 }
                 let inv_status = payee_store.get_invoice_status(&hash);
@@ -4531,16 +4545,20 @@ impl UniversalPaymentAndRelayOracle {
                     fnn::fiber_types::TLCId::Received(in_tlc_id),
                     &out_hash,
                 ) {
-                    if let Some(in_pre) = onchain.preimage {
-                        if let Some(out_pre) = out_preimage {
-                            ensure!(
-                                in_pre == out_pre,
-                                "UniversalPaymentAndRelayOracle: relay {} {desc} on-chain upstream Received ({in_channel}, {in_tlc_id}) preimage disagrees with downstream",
-                                NAMES[*relay_idx]
-                            );
-                        }
-                        return Ok(());
+                    let Some(in_pre) = onchain.preimage else {
+                        bail!(
+                            "UniversalPaymentAndRelayOracle: relay {} {desc} upstream Received ({in_channel}, {in_tlc_id}) settled on-chain WITHOUT preimage (timeout loss)",
+                            NAMES[*relay_idx]
+                        );
+                    };
+                    if let Some(out_pre) = out_preimage {
+                        ensure!(
+                            in_pre == out_pre,
+                            "UniversalPaymentAndRelayOracle: relay {} {desc} on-chain upstream Received ({in_channel}, {in_tlc_id}) preimage disagrees with downstream",
+                            NAMES[*relay_idx]
+                        );
                     }
+                    return Ok(());
                 }
                 if let Some(ch) = channels.get(&in_channel) {
                     if let Some(tlc) =

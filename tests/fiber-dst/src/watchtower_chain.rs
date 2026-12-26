@@ -736,9 +736,10 @@ impl WatchtowerChain for SimulatedWatchtowerChain {
 
 fn map_submit_error_301(err: RpcError) -> RpcError {
     let msg = err.to_string();
-    if msg.contains("already consumed")
-        || msg.contains("already spent")
-        || msg.contains("Unknown")
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("already consumed")
+        || lower.contains("already spent")
+        || lower.contains("unknown")
     {
         let rpc_err = serde_json::from_value(serde_json::json!({
             "code": -301,
@@ -1028,10 +1029,13 @@ impl TransactionDependencyProvider for SimulatedTxDepProvider {
                 }
             }
         }
-        Ok(match visible_tip {
-            Some(vtip) => self.clock.header(vtip),
-            None => self.clock.tip(),
-        })
+        let genesis = self.clock.header(0);
+        if genesis.hash() == *block_hash {
+            return Ok(genesis);
+        }
+        Err(TransactionDependencyError::NotFound(format!(
+            "header {block_hash}"
+        )))
     }
 
     fn get_block_extension(

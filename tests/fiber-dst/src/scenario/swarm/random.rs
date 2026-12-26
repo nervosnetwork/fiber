@@ -1001,7 +1001,7 @@ impl Driver {
                 ConcurrencyTier::High => ((wave_hot_count / submit_rate.max(1)) + 14)
                     .min(start / 2)
                     .max(14),
-                ConcurrencyTier::Normal => 0,
+                ConcurrencyTier::Normal => 10,
             };
             let chaos_start = now + TICK * u32::try_from(hot_ramp_ticks)?;
             chaos.begin_payment_wave(seed, chaos_start, stop, batch.len());
@@ -1246,6 +1246,11 @@ impl Driver {
         if continuous {
             let mut post_rng = StdRng::seed_from_u64(seed ^ 0x0072_6576_6965_7731);
             let mut excluded = vec![edge.channel];
+            // Run non-destructive live-mesh probes BEFORE destructive close/reorg probes so
+            // self_payment, 2-hop trampoline, keysend, and invoiceless preimage probes observe
+            // intact multi-hop mesh liquidity.
+            self.run_swarm_m3_variant_diversification(&edges, topology.core, seed, lsp)?;
+            self.run_random_bug20_preimage_oracle_probe(seed, &edges)?;
             self.run_random_manual_hold_and_relay_collision(&edges, &excluded, &mut post_rng)?;
             self.run_random_abandon_channel_restart(topology.nodes, links, &mut post_rng)?;
             self.run_wave_opening_cut(seed)?;
@@ -1282,7 +1287,6 @@ impl Driver {
             self.run_random_staggered_mpp_deadline_probe(topology.core, &mut post_rng)?;
             let mut ch_hold_rng = StdRng::seed_from_u64(seed ^ 0x4348_3031_4449_4631);
             self.run_random_peer_shutdown_during_hold_tlc(topology.core, &mut ch_hold_rng)?;
-            self.run_swarm_m3_variant_diversification(&edges, topology.core, seed, lsp)?;
             self.run_random_cross_asset_tlc_probe(topology.core, &mut ch_hold_rng)?;
             self.run_random_channel_fee_and_onion_adversarial_probe(
                 &edges,
@@ -1297,7 +1301,6 @@ impl Driver {
                 &mut ch_hold_rng,
             )?;
             self.run_random_adversarial_gossip_chaos(seed)?;
-            self.run_random_bug20_preimage_oracle_probe(seed, &edges)?;
             self.run_random_bug28_and_bug29_mpp_probes(seed, topology.core)?;
             self.run_random_network_types_chaos(seed, topology, &edges)?;
             self.run_seeded_cch_chaos_probe(seed)?;

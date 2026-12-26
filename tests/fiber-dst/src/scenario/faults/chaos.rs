@@ -2437,6 +2437,8 @@ impl Chaos {
                 let (a, b) = (from.min(to), from.max(to));
                 harness.link(a, b)
                     && self.protected_open != Some((a, b))
+                    && self.protected_node != Some(a)
+                    && self.protected_node != Some(b)
                     && !self
                         .active
                         .iter()
@@ -2457,6 +2459,10 @@ impl Chaos {
             return Ok(false);
         };
         let (a, b) = (from.min(to), from.max(to));
+        let unordered_clear = !self
+            .active
+            .iter()
+            .any(|window| window.target.touches_unordered_link(a, b));
         let delay = self.long_delay_rng.as_mut().and_then(|rng| {
             rng.random_ratio(1, 4).then(|| {
                 let after = rng.random_range(0..3);
@@ -2490,7 +2496,11 @@ impl Chaos {
                 Fault::Partition {
                     from,
                     to,
-                    one_way: self.rng.random(),
+                    one_way: if unordered_clear {
+                        self.rng.random()
+                    } else {
+                        true
+                    },
                 },
                 "partition",
                 self.rng.random_range(25..=120),
@@ -2545,7 +2555,7 @@ impl Chaos {
                     "tcp-writer-pause",
                     self.rng.random_range(60..=160),
                 ),
-                4 => (
+                4 if unordered_clear => (
                     Fault::Tcp {
                         from: a.min(b),
                         to: a.max(b),
@@ -2554,6 +2564,16 @@ impl Chaos {
                     },
                     "tcp-dial-err",
                     self.rng.random_range(80..=180),
+                ),
+                4 => (
+                    Fault::Tcp {
+                        from,
+                        to,
+                        fault: TcpFault::Write,
+                        reconnect: false,
+                    },
+                    "tcp-write-err",
+                    self.rng.random_range(100..=220),
                 ),
                 5 => {
                     if let Some(wave) = self.payment_wave.as_mut() {
@@ -2651,7 +2671,8 @@ impl Chaos {
                     )
                 }
             },
-            _ => (Fault::Disconnect(from, to), "disconnect", 15),
+            _ if unordered_clear => (Fault::Disconnect(from, to), "disconnect", 15),
+            _ => return Ok(false),
         };
         harness.note(format_args!(
             "chaos {label} {}->{} duration={length}ms",
@@ -3332,14 +3353,26 @@ impl Chaos {
     }
 
     /// Partial non-transitive partition: partition a single edge `(u, v)` (bidirectional or
-    /// one-way) while verifying a live bridge node `w` keeps both `(u, w)` and `(w, v)` up so
-    /// gossip/routing/onion traffic still bridges across the split.
+    /// Pick a direct link `(a, b)` that remains reachable via an alternative 2- or 3-hop live
+    /// bridge path (avoiding `(a, b)` and active link faults) and inject a non-transitive
+    /// partition on `(a, b)` so gossip/routing/onion traffic must route around the split.
     fn launch_nontransitive_partition(
         &mut self,
         harness: &mut Harness,
         coverage: &crate::oracle::CoverageTracker,
         now: Duration,
     ) -> Result<bool> {
+        let num_nodes = harness.peers.len();
+        let edge_healthy = |u: usize, v: usize, blocked: (usize, usize)| -> bool {
+            let pair = (u.min(v), u.max(v));
+            pair != blocked
+                && harness.links.contains_key(&(u, v))
+                && harness.link(u, v)
+                && !self
+                    .active
+                    .iter()
+                    .any(|win| win.target.touches_unordered_link(pair.0, pair.1))
+        };
         let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
         for &(a, b) in harness.links.keys() {
             if a >= b
@@ -3356,24 +3389,37 @@ impl Chaos {
             {
                 continue;
             }
-            let bridge = (0..harness.peers.len()).find(|&w| {
-                w != a
-                    && w != b
-                    && harness.node_available(w)
-                    && harness.links.contains_key(&(a, w))
-                    && harness.links.contains_key(&(b, w))
-                    && harness.link(a, w)
-                    && harness.link(b, w)
-                    && !self
-                        .active
-                        .iter()
-                        .any(|win| win.target.touches_unordered_link(a.min(w), a.max(w)))
-                    && !self
-                        .active
-                        .iter()
-                        .any(|win| win.target.touches_unordered_link(b.min(w), b.max(w)))
-            });
-            if let Some(w) = bridge {
+            // BFS up to 3 hops avoiding direct edge (a, b) so non-triangle 6-node meshes also qualify.
+            let mut visited = vec![false; num_nodes];
+            visited[a] = true;
+            let mut queue = std::collections::VecDeque::new();
+            let mut bridge_first_hop = None;
+            for (w, seen) in visited.iter_mut().enumerate() {
+                if w != a && w != b && harness.node_available(w) && edge_healthy(a, w, (a, b)) {
+                    *seen = true;
+                    queue.push_back((w, w, 1usize));
+                }
+            }
+            while let Some((cur, first_hop, depth)) = queue.pop_front() {
+                if edge_healthy(cur, b, (a, b)) {
+                    bridge_first_hop = Some(first_hop);
+                    break;
+                }
+                if depth >= 2 {
+                    continue;
+                }
+                for (next, seen) in visited.iter_mut().enumerate() {
+                    if !*seen
+                        && next != b
+                        && harness.node_available(next)
+                        && edge_healthy(cur, next, (a, b))
+                    {
+                        *seen = true;
+                        queue.push_back((next, first_hop, depth + 1));
+                    }
+                }
+            }
+            if let Some(w) = bridge_first_hop {
                 candidates.push((a, b, w));
             }
         }

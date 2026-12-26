@@ -960,6 +960,16 @@ impl Driver {
             .runtime
             .channel(a, &channel_id)
             .context("UDT coop shutdown channel state")?;
+        let udt_script = state_before
+            .funding_udt_type_script
+            .clone()
+            .context("UDT coop shutdown udt_type_script")?;
+        let expected_a = state_before.to_local_amount;
+        let expected_b = state_before.to_remote_amount;
+        let lock_a = state_before.get_local_shutdown_script().clone();
+        let lock_b = state_before.get_remote_shutdown_script().clone();
+        let before_a = self.runtime.chain.lock_udt_balance(&lock_a, &udt_script);
+        let before_b = self.runtime.chain.lock_udt_balance(&lock_b, &udt_script);
         let funding = state_before
             .get_funding_transaction_outpoint()
             .context("UDT coop shutdown funding outpoint")?;
@@ -999,6 +1009,17 @@ impl Driver {
             });
             Ok(closed.then_some(tx))
         })?;
+        let after_a = self.runtime.chain.lock_udt_balance(&lock_a, &udt_script);
+        let after_b = self.runtime.chain.lock_udt_balance(&lock_b, &udt_script);
+        ensure!(
+            after_a.saturating_sub(before_a) == expected_a
+                && after_b.saturating_sub(before_b) == expected_b,
+            "UDT cooperative shutdown balance mismatch on {}-{}: expected=({expected_a},{expected_b}) actual=({},{})",
+            NAMES[a],
+            NAMES[b],
+            after_a.saturating_sub(before_a),
+            after_b.saturating_sub(before_b),
+        );
         self.coverage.hit("udt_coop_shutdown_settled");
         self.runtime.note(format_args!(
             "UDT cooperative shutdown settled {}-{} channel={channel_id} tx={tx_hash}",

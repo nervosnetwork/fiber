@@ -46,6 +46,7 @@ pub(super) struct Ledger<'a> {
     payments: BTreeMap<Hash256, InvoiceIntent>,
     tlcs: BTreeMap<TlcKey, Fulfillment>,
     tlcs_by_payment: BTreeMap<Hash256, BTreeSet<TlcKey>>,
+    fulfillment_count: usize,
     consumed: BTreeSet<TlcKey>,
     closed: BTreeSet<Hash256>,
 }
@@ -63,6 +64,7 @@ impl<'a> Ledger<'a> {
             payments: BTreeMap::new(),
             tlcs: BTreeMap::new(),
             tlcs_by_payment: BTreeMap::new(),
+            fulfillment_count: 0,
             consumed: BTreeSet::new(),
             closed: BTreeSet::new(),
         }
@@ -90,10 +92,7 @@ impl<'a> Ledger<'a> {
     }
 
     pub(super) fn fulfillment_count(&self) -> usize {
-        self.tlcs
-            .values()
-            .map(|f| usize::from(f.offered.is_some()) + usize::from(f.received.is_some()))
-            .sum()
+        self.fulfillment_count
     }
 
     pub(super) fn observe(&mut self, driver: &Driver) -> Result<()> {
@@ -238,6 +237,11 @@ impl<'a> Ledger<'a> {
                 }
             })
             .collect();
+        let cached_stores: Vec<Option<crate::oracle::CachedChannelStore<'_, fnn::store::Store>>> =
+            stores
+                .iter()
+                .map(|s| s.as_ref().map(crate::oracle::CachedChannelStore::new))
+                .collect();
 
         for (&payment_hash, intent) in &self.payments {
             let sender = intent.sender;
@@ -252,13 +256,16 @@ impl<'a> Ledger<'a> {
                     || sender_restarted
                 {
                     let name = NAMES[sender];
-                    let status = stores[sender].as_ref().and_then(|store| {
-                        use fnn::fiber::graph::NetworkGraphStateStore;
-                        use fnn::fiber::payment::PaymentSessionExt;
-                        store
-                            .get_payment_session(payment_hash)
-                            .map(|session| session.effective_status(store))
-                    });
+                    let status = stores[sender]
+                        .as_ref()
+                        .zip(cached_stores[sender].as_ref())
+                        .and_then(|(store, cached)| {
+                            use fnn::fiber::graph::NetworkGraphStateStore;
+                            use fnn::fiber::payment::PaymentSessionExt;
+                            store
+                                .get_payment_session(payment_hash)
+                                .map(|session| session.effective_status(cached))
+                        });
                     match status {
                         Some(status) => {
                             if let Some(&prev) =
@@ -923,7 +930,40 @@ impl<'a> Ledger<'a> {
                             edge.channel
                         );
                     }
+                    // Also verify exact CKB-reserve conservation on UDT channel closes.
+                    let ckb_received = terminal_by_lock.get(&lock_hash).copied().unwrap_or(0);
+                    let ckb_contributed = external_inputs_by_lock
+                        .get(&lock_hash)
+                        .copied()
+                        .unwrap_or(0);
+                    let Some(net_ckb) = ckb_received.checked_sub(ckb_contributed) else {
+                        driver
+                            .coverage
+                            .record_never_violation("never:balance_conservation_violation");
+                        anyhow::bail!(
+                            "Ledger::audit_close: shared watchtower UDT CKB-reserve payout underflowed (received={ckb_received} < contributed={ckb_contributed}) on channel {}",
+                            edge.channel
+                        );
+                    };
+                    let expected_ckb_total: u128 = states
+                        .iter()
+                        .map(|s| u128::from(s.local_reserved_ckb_amount))
+                        .sum();
+                    let expected_ckb_net = expected_ckb_total
+                        .saturating_sub(commit_fee.saturating_add(total_settlement_fees));
+                    if net_ckb != expected_ckb_net {
+                        driver
+                            .coverage
+                            .record_never_violation("never:balance_conservation_violation");
+                        anyhow::bail!(
+                            "Ledger::audit_close: shared watchtower UDT CKB-reserve mismatch on channel {} commitment={commitment}: net_ckb={net_ckb} expected_ckb_net={expected_ckb_net}",
+                            edge.channel
+                        );
+                    }
                 } else {
+                    let exact_fee_budget = commit_fee.saturating_add(total_settlement_fees);
+                    let mut sum_net_ckb: u128 = 0;
+                    let mut sum_expected_ckb: u128 = 0;
                     for (side, &node) in endpoints.iter().enumerate() {
                         let wallet_lock = crate::chain::SimulatedChain::wallet_lock_script(
                             fnn::fiber::Privkey::from([(node + 1) as u8; 32]),
@@ -957,6 +997,45 @@ impl<'a> Ledger<'a> {
                                 edge.channel
                             );
                         }
+                        let ckb_received = terminal_by_lock.get(&lock_hash).copied().unwrap_or(0);
+                        let ckb_contributed = external_inputs_by_lock
+                            .get(&lock_hash)
+                            .copied()
+                            .unwrap_or(0);
+                        let Some(net_ckb) = ckb_received.checked_sub(ckb_contributed) else {
+                            driver
+                                .coverage
+                                .record_never_violation("never:balance_conservation_violation");
+                            anyhow::bail!(
+                                "Ledger::audit_close: node {} UDT CKB-reserve payout underflowed (received={ckb_received} < contributed={ckb_contributed}) on channel {}",
+                                NAMES[node],
+                                edge.channel
+                            );
+                        };
+                        let expected_ckb = u128::from(states[side].local_reserved_ckb_amount);
+                        sum_net_ckb = sum_net_ckb.saturating_add(net_ckb);
+                        sum_expected_ckb = sum_expected_ckb.saturating_add(expected_ckb);
+                        if net_ckb > expected_ckb || expected_ckb - net_ckb > exact_fee_budget {
+                            driver
+                                .coverage
+                                .record_never_violation("never:balance_conservation_violation");
+                            anyhow::bail!(
+                                "Ledger::audit_close: per-endpoint UDT CKB-reserve mismatch for node {} channel {} commitment={commitment}: net_ckb={net_ckb} expected_ckb={expected_ckb} exact_fee_budget={exact_fee_budget}",
+                                NAMES[node],
+                                edge.channel
+                            );
+                        }
+                    }
+                    let expected_combined_ckb =
+                        sum_expected_ckb.saturating_sub(exact_fee_budget);
+                    if sum_net_ckb != expected_combined_ckb {
+                        driver
+                            .coverage
+                            .record_never_violation("never:balance_conservation_violation");
+                        anyhow::bail!(
+                            "Ledger::audit_close: combined UDT CKB-reserve payout mismatch on channel {} commitment={commitment}: sum_net_ckb={sum_net_ckb} expected_combined_ckb={expected_combined_ckb}",
+                            edge.channel
+                        );
                     }
                 }
             }
@@ -1040,6 +1119,7 @@ impl<'a> Ledger<'a> {
             "channel capacity exceeded: {receipt:?}"
         );
         *own = Some(receipt.clone());
+        self.fulfillment_count += 1;
         Ok((key, nodes[side]))
     }
 
