@@ -45,6 +45,7 @@ pub(super) struct Ledger<'a> {
     observe_calls: u64,
     payments: BTreeMap<Hash256, InvoiceIntent>,
     tlcs: BTreeMap<TlcKey, Fulfillment>,
+    tlcs_by_payment: BTreeMap<Hash256, BTreeSet<TlcKey>>,
     consumed: BTreeSet<TlcKey>,
     closed: BTreeSet<Hash256>,
 }
@@ -61,6 +62,7 @@ impl<'a> Ledger<'a> {
             observe_calls: 0,
             payments: BTreeMap::new(),
             tlcs: BTreeMap::new(),
+            tlcs_by_payment: BTreeMap::new(),
             consumed: BTreeSet::new(),
             closed: BTreeSet::new(),
         }
@@ -983,6 +985,10 @@ impl<'a> Ledger<'a> {
             from: nodes[if receipt.offered { side } else { 1 - side }],
             id: receipt.id,
         };
+        self.tlcs_by_payment
+            .entry(receipt.payment)
+            .or_default()
+            .insert(key);
         let fulfillment = self.tlcs.entry(key).or_default();
         let (own, peer) = if receipt.offered {
             (&mut fulfillment.offered, &fulfillment.received)
@@ -1160,30 +1166,129 @@ impl<'a> Ledger<'a> {
                     edge.channel
                 )
             })?;
-        let close_out_cap: u128 = close_tx
-            .outputs()
-            .into_iter()
-            .map(|o| u128::from(Unpack::<u64>::unpack(&o.capacity())))
-            .sum();
+        let close_scripts = [
+            states[0]
+                .local_shutdown_info
+                .as_ref()
+                .map(|i| i.close_script.clone())
+                .unwrap_or_else(|| states[0].get_local_shutdown_script()),
+            states[1]
+                .local_shutdown_info
+                .as_ref()
+                .map(|i| i.close_script.clone())
+                .unwrap_or_else(|| states[1].get_local_shutdown_script()),
+        ];
+        let is_udt = states[0].funding_udt_type_script.is_some();
+        let mut out_ckb = [0u128; 2];
+        let mut out_udt = [0u128; 2];
+        let mut close_out_cap: u128 = 0;
+        let mut close_out_udt: u128 = 0;
+        for (idx, output) in close_tx.outputs().into_iter().enumerate() {
+            let cap = u128::from(Unpack::<u64>::unpack(&output.capacity()));
+            let lock = output.lock();
+            close_out_cap = close_out_cap.saturating_add(cap);
+            let udt_amt = if is_udt {
+                close_tx
+                    .outputs_data()
+                    .get(idx)
+                    .and_then(|d| {
+                        let raw = d.raw_data();
+                        (raw.len() >= 16)
+                            .then(|| u128::from_le_bytes(raw[..16].try_into().unwrap()))
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            close_out_udt = close_out_udt.saturating_add(udt_amt);
+            if lock == close_scripts[0] {
+                out_ckb[0] = out_ckb[0].saturating_add(cap);
+                out_udt[0] = out_udt[0].saturating_add(udt_amt);
+            } else if lock == close_scripts[1] {
+                out_ckb[1] = out_ckb[1].saturating_add(cap);
+                out_udt[1] = out_udt[1].saturating_add(udt_amt);
+            } else {
+                anyhow::bail!(
+                    "Ledger::audit_coop_close: channel {} coop close output {idx} pays unauthorized lock",
+                    edge.channel
+                );
+            }
+        }
         ensure!(
             close_out_cap <= funding_cap,
             "Ledger::audit_coop_close: channel {} coop close inflated CKB ({close_out_cap} > {funding_cap})",
             edge.channel
         );
         let close_fee = funding_cap - close_out_cap;
-        let expected_total: u128 = states
-            .iter()
-            .enumerate()
-            .map(|(side, st)| {
-                self.balances[edge_index][side]
-                    .saturating_add(u128::from(st.local_reserved_ckb_amount))
-            })
-            .sum();
+        const MAX_COOP_CLOSE_FEE: u128 = 2_000_000;
         ensure!(
-            close_out_cap == expected_total.saturating_sub(close_fee),
-            "Ledger::audit_coop_close: channel {} CKB total mismatch (out={close_out_cap}, expected_total={expected_total}, fee={close_fee})",
+            close_fee <= MAX_COOP_CLOSE_FEE,
+            "Ledger::audit_coop_close: channel {} coop close fee {close_fee} exceeds cap {MAX_COOP_CLOSE_FEE}",
             edge.channel
         );
+        let distinct_scripts = close_scripts[0] != close_scripts[1];
+        if is_udt {
+            let expected_ckb = [
+                u128::from(states[0].local_reserved_ckb_amount),
+                u128::from(states[1].local_reserved_ckb_amount),
+            ];
+            let expected_udt = self.balances[edge_index];
+            ensure!(
+                expected_ckb[0].saturating_add(expected_ckb[1]) == funding_cap,
+                "Ledger::audit_coop_close: UDT channel {} reserved CKB sum != funding_cap ({funding_cap})",
+                edge.channel
+            );
+            ensure!(
+                close_out_udt == expected_udt[0].saturating_add(expected_udt[1]),
+                "Ledger::audit_coop_close: UDT channel {} total UDT mismatch ({close_out_udt} != {})",
+                edge.channel,
+                expected_udt[0].saturating_add(expected_udt[1])
+            );
+            if distinct_scripts {
+                for side in 0..2 {
+                    ensure!(
+                        out_udt[side] == expected_udt[side],
+                        "Ledger::audit_coop_close: UDT channel {} side {side} UDT payout {} != expected {}",
+                        edge.channel,
+                        out_udt[side],
+                        expected_udt[side]
+                    );
+                    ensure!(
+                        out_ckb[side] <= expected_ckb[side]
+                            && expected_ckb[side] - out_ckb[side] <= close_fee,
+                        "Ledger::audit_coop_close: UDT channel {} side {side} CKB payout {} outside [expected-fee, expected] ({}, fee={close_fee})",
+                        edge.channel,
+                        out_ckb[side],
+                        expected_ckb[side]
+                    );
+                }
+            }
+        } else {
+            let expected = [
+                self.balances[edge_index][0]
+                    .saturating_add(u128::from(states[0].local_reserved_ckb_amount)),
+                self.balances[edge_index][1]
+                    .saturating_add(u128::from(states[1].local_reserved_ckb_amount)),
+            ];
+            ensure!(
+                expected[0].saturating_add(expected[1]) == funding_cap,
+                "Ledger::audit_coop_close: CKB channel {} ledger expected total {} != funding_cap {funding_cap}",
+                edge.channel,
+                expected[0].saturating_add(expected[1])
+            );
+            if distinct_scripts {
+                for side in 0..2 {
+                    ensure!(
+                        out_ckb[side] <= expected[side]
+                            && expected[side] - out_ckb[side] <= close_fee,
+                        "Ledger::audit_coop_close: CKB channel {} side {side} payout {} outside [expected-fee, expected] ({}, fee={close_fee})",
+                        edge.channel,
+                        out_ckb[side],
+                        expected[side]
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1538,13 +1643,8 @@ impl<'a> Ledger<'a> {
                 ids.len()
             );
         }
-        for (key, tlc) in &self.tlcs {
-            if tlc
-                .offered
-                .as_ref()
-                .or(tlc.received.as_ref())
-                .is_some_and(|receipt| receipt.payment == payment.hash)
-            {
+        if let Some(keys) = self.tlcs_by_payment.get(&payment.hash) {
+            for key in keys {
                 ensure!(
                     self.consumed.contains(key),
                     "fulfilled TLC {key:?} has no successful attempt"
@@ -1600,10 +1700,17 @@ impl<'a> Ledger<'a> {
                 );
                 edge.receiver
             };
-            let mut matches = self.tlcs.iter().filter(|(key, tlc)| {
-                key.channel == edge.channel
-                    && key.from == sender
-                    && tlc.offered.as_ref().is_some_and(|receipt| {
+            let mut matches = self
+                .tlcs_by_payment
+                .get(&payment.hash)
+                .into_iter()
+                .flat_map(|keys| keys.iter())
+                .filter_map(|key| {
+                    if key.channel != edge.channel || key.from != sender {
+                        return None;
+                    }
+                    let tlc = self.tlcs.get(key)?;
+                    let matched = tlc.offered.as_ref().is_some_and(|receipt| {
                         receipt.payment == payment.hash
                             && match previous {
                                 Some((upstream, _)) => {
@@ -1614,8 +1721,9 @@ impl<'a> Ledger<'a> {
                                         && receipt.previous.is_none()
                                 }
                             }
-                    })
-            });
+                    });
+                    matched.then_some((key, tlc))
+                });
             let (&key, tlc) = matches.next().with_context(|| {
                 format!(
                     "no fulfilled TLC for attempt {} on {} from {} after {previous:?}",

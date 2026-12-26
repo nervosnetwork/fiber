@@ -1523,11 +1523,13 @@ impl Driver {
                     Err(err)
                         if attempt < max_attempts
                             && err.chain().any(|c| {
-                                c.to_string().contains("funding aborted on both endpoints")
+                                let msg = c.to_string();
+                                msg.contains("funding aborted on both endpoints")
+                                    || msg.contains("timed out waiting for acceptance request")
                             }) =>
                     {
                         self.runtime.note(format_args!(
-                            "random single open {}-{} cleanly aborted under chaos (attempt {attempt}/{max_attempts}); retrying",
+                            "random single open {}-{} interrupted under chaos (attempt {attempt}/{max_attempts}): {err:#}; retrying",
                             NAMES[from], NAMES[to]
                         ));
                     }

@@ -641,14 +641,26 @@ impl SimulatedChain {
         let Some(prefix) = args.get(..36) else {
             return false;
         };
-        !live_cells(&state).into_iter().any(|cell| {
-            if self.tx_mutator.is_spam_outpoint(&cell.out_point) {
+        !state.txs.values().any(|record| {
+            if !matches!(record.tx_status, TxStatus::Committed(..)) {
                 return false;
             }
-            let lock = cell.output.lock();
-            lock.code_hash() == commitment_lock.code_hash()
-                && lock.hash_type() == commitment_lock.hash_type()
-                && lock.args().raw_data().starts_with(prefix)
+            let Some(tx) = record.transaction.as_ref() else {
+                return false;
+            };
+            let tx_hash = tx.hash();
+            tx.outputs().into_iter().enumerate().any(|(idx, output)| {
+                let outpoint = OutPoint::new(tx_hash.clone(), idx as u32);
+                if state.cell_status.contains_key(&outpoint)
+                    || self.tx_mutator.is_spam_outpoint(&outpoint)
+                {
+                    return false;
+                }
+                let lock = output.lock();
+                lock.code_hash() == commitment_lock.code_hash()
+                    && lock.hash_type() == commitment_lock.hash_type()
+                    && lock.args().raw_data().starts_with(prefix)
+            })
         })
     }
 
@@ -692,10 +704,24 @@ impl SimulatedChain {
 
     /// Look up a live cell on the simulated chain for independent wallet verification.
     pub fn live_cell(&self, outpoint: &OutPoint) -> Option<(CellOutput, Vec<u8>)> {
-        live_cells(&self.state.read().unwrap())
-            .into_iter()
-            .find(|cell| &cell.out_point == outpoint)
-            .map(|cell| (cell.output, cell.output_data.to_vec()))
+        let state = self.state.read().unwrap();
+        if state.cell_status.contains_key(outpoint) {
+            return None;
+        }
+        let tx_hash = Hash256::from(outpoint.tx_hash());
+        let record = state.txs.get(&tx_hash)?;
+        if !matches!(record.tx_status, TxStatus::Committed(..)) {
+            return None;
+        }
+        let tx = record.transaction.as_ref()?;
+        let index: u32 = outpoint.index().unpack();
+        let output = tx.output(index as usize)?;
+        let data = tx
+            .outputs_data()
+            .get(index as usize)
+            .map(|d| d.raw_data().to_vec())
+            .unwrap_or_default();
+        Some((output, data))
     }
 
     /// Look up any confirmed cell output (live or spent) created by a committed transaction.

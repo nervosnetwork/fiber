@@ -1848,8 +1848,23 @@ fn audit_store_scope(
             );
         }
     }
-    for session in store.get_all_payment_sessions() {
+    let all_sessions = store.get_all_payment_sessions();
+    let mut succeeded_sessions_by_hash: BTreeMap<
+        Hash256,
+        BTreeSet<fnn::fiber_types::PaymentSessionKey>,
+    > = BTreeMap::new();
+    let mut effective_statuses: Vec<PaymentStatus> = Vec::with_capacity(all_sessions.len());
+    for session in &all_sessions {
         let eff = session.effective_status(store);
+        if eff == PaymentStatus::Success {
+            succeeded_sessions_by_hash
+                .entry(session.payment_hash())
+                .or_default()
+                .insert(session.session_key());
+        }
+        effective_statuses.push(eff);
+    }
+    for (session, eff) in all_sessions.iter().zip(effective_statuses) {
         if session.status.is_final() {
             ensure!(
                 eff == session.status,
@@ -1933,31 +1948,30 @@ fn audit_store_scope(
                 session.payment_hash()
             );
             if let Some(pubkey) = node_pubkey {
-                let all_sessions = store.get_all_payment_sessions();
-                let sibling_succeeded = all_sessions.iter().any(|other| {
-                    other.payment_hash() == session.payment_hash()
-                        && other.session_key() != session.session_key()
-                        && other.effective_status(store) == PaymentStatus::Success
-                });
-                for pruned in
-                    simulation::pruned_payer_offered_fulfills(pubkey, session.payment_hash())
-                {
-                    let matches_attempt = attempts.iter().any(|a| {
-                        a.id == pruned.attempt_id
-                            && match (&pruned.funding_outpoint, a.route.nodes.first()) {
-                                (Some(op), Some(first_hop)) => &first_hop.channel_outpoint == op,
-                                _ => !sibling_succeeded,
-                            }
-                    });
-                    if matches_attempt || (attempts.is_empty() && !sibling_succeeded) {
-                        bail!(
-                            "ConsistencyOracle: {label} failed payment {} has pruned fulfilled offered TLC {} (attempt={}) on channel {} (amount={}) — rollback violated",
-                            session.payment_hash(),
-                            pruned.tlc_id,
-                            pruned.attempt_id,
-                            pruned.channel,
-                            pruned.amount
-                        );
+                let pruned_list =
+                    simulation::pruned_payer_offered_fulfills(pubkey, session.payment_hash());
+                if !pruned_list.is_empty() {
+                    let sibling_succeeded = succeeded_sessions_by_hash
+                        .get(&session.payment_hash())
+                        .is_some_and(|keys| keys.iter().any(|k| *k != session.session_key()));
+                    for pruned in pruned_list {
+                        let matches_attempt = attempts.iter().any(|a| {
+                            a.id == pruned.attempt_id
+                                && match (&pruned.funding_outpoint, a.route.nodes.first()) {
+                                    (Some(op), Some(first_hop)) => &first_hop.channel_outpoint == op,
+                                    _ => !sibling_succeeded,
+                                }
+                        });
+                        if matches_attempt || (attempts.is_empty() && !sibling_succeeded) {
+                            bail!(
+                                "ConsistencyOracle: {label} failed payment {} has pruned fulfilled offered TLC {} (attempt={}) on channel {} (amount={}) — rollback violated",
+                                session.payment_hash(),
+                                pruned.tlc_id,
+                                pruned.attempt_id,
+                                pruned.channel,
+                                pruned.amount
+                            );
+                        }
                     }
                 }
             }

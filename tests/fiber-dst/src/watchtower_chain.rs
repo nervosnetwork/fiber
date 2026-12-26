@@ -352,10 +352,14 @@ fn cell_spent_by_block(state: &MockChainState, outpoint: &OutPoint, visible_tip:
 }
 
 fn live_cells_as_of(state: &MockChainState, visible_tip: u64) -> Vec<LiveCell> {
+    let spent_by_tip: std::collections::HashSet<OutPoint> = confirmed_transactions(state)
+        .filter(|(block, _, _)| *block <= visible_tip)
+        .flat_map(|(_, _, tx)| tx.input_pts_iter())
+        .collect();
     let mut cells: Vec<_> = confirmed_transactions(state)
         .filter(|(block, _, _)| *block <= visible_tip)
         .flat_map(|(_, _, tx)| tx.output_pts())
-        .filter(|outpoint| !cell_spent_by_block(state, outpoint, visible_tip))
+        .filter(|outpoint| !spent_by_tip.contains(outpoint))
         .filter_map(|outpoint| confirmed_cell(state, &outpoint))
         .collect();
     cells.sort_by_key(|cell| (cell.block_number, cell.tx_index, cell.out_point.clone()));
